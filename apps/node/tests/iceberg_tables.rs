@@ -14,8 +14,8 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shared::{
-    SeedNode, TestResult, create_bearer_token, create_group_http, create_s3_credentials, run_step,
-    s3_client, spawn_complete_seed,
+    S3Credentials, SeedNode, TestResult, create_bearer_token, create_group_http,
+    create_s3_credentials, run_step, s3_client, spawn_complete_seed,
 };
 use ulid::Ulid;
 
@@ -26,6 +26,7 @@ struct Tenant {
     token: String,
     group_id: String,
     s3: S3Client,
+    credentials: S3Credentials,
 }
 
 async fn tenant(seed: &SeedNode) -> TestResult<Tenant> {
@@ -43,6 +44,7 @@ async fn tenant(seed: &SeedNode) -> TestResult<Tenant> {
         token,
         group_id: group.group_id,
         s3: s3_client(endpoint, &credentials),
+        credentials,
     })
 }
 
@@ -88,6 +90,11 @@ async fn table_bucket_scenario() -> TestResult<()> {
         let location = tables_are_created(&seed, &tenant).await?;
         run_step("s3_writes_confined", s3_writes_confined(&tenant, &location)).await?;
         run_step("commits_move_pointer", commits_move_pointer(&seed, &tenant)).await?;
+        run_step(
+            "releases_pin_snapshots",
+            releases_pin_snapshots(&seed, &tenant),
+        )
+        .await?;
         run_step("strangers_are_refused", strangers_are_refused(&seed)).await?;
         run_step("locking_is_refused", locking_is_refused(&seed, &tenant)).await?;
         run_step(
@@ -405,4 +412,207 @@ async fn drops_empty_namespaces(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     .await?;
     assert_eq!(listed["namespaces"], json!([]));
     Ok(())
+}
+
+async fn releases_pin_snapshots(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let base = format!("/api/v1/data/buckets/{LAKE}/tables/sensors/readings");
+    let table = json!({ "table": "sensors.readings" });
+    let sql = json!({ "sql": "SELECT count(*) AS n FROM r", "tables": { "r": table } });
+    let path = format!("/api/v1/data/buckets/{LAKE}/sql");
+    let (status, answer) = call(seed, &tenant.token, (Method::POST, &path), Some(sql)).await?;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["rows"][0]["n"], 0);
+    let (status, inspected) = call(
+        seed,
+        &tenant.token,
+        (Method::GET, &format!("{base}/inspect")),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    assert_eq!(inspected["columns"][1]["name"], "site");
+
+    let release = json!({ "label": "v1" });
+    let releases = format!("{base}/releases");
+    let (status, released) = call(
+        seed,
+        &tenant.token,
+        (Method::POST, &releases),
+        Some(release),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(
+        released["key"],
+        "_releases/sensors/readings/v1.rocrate.json"
+    );
+    let bad = json!({ "label": "../v2" });
+    let (status, _) = call(seed, &tenant.token, (Method::POST, &releases), Some(bad)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A later commit moves the pointer; the release still reads the metadata it pinned.
+    let commit =
+        json!({ "updates": [{ "action": "set-properties", "updates": { "quality": "checked" } }] });
+    let table_path = format!("{CATALOG}/namespaces/sensors/tables/readings");
+    let (status, _) = call(
+        seed,
+        &tenant.token,
+        (Method::POST, &table_path),
+        Some(commit),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let pinned = format!("{base}/inspect?release=v1");
+    let (status, inspected) = call(seed, &tenant.token, (Method::GET, &pinned), None).await?;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    assert_eq!(
+        inspected["metadata_location"],
+        released["metadata_location"]
+    );
+    let (_, current) = call(
+        seed,
+        &tenant.token,
+        (Method::GET, &format!("{base}/inspect")),
+        None,
+    )
+    .await?;
+    assert_ne!(current["metadata_location"], released["metadata_location"]);
+    let missing = format!("{base}/inspect?release=v9");
+    let (status, _) = call(seed, &tenant.token, (Method::GET, &missing), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Only the release route writes release crates; S3 may delete one only by its version.
+    let crate_key = "_releases/sensors/readings/v1.rocrate.json";
+    let body = ByteStream::from(b"{}".to_vec());
+    let put = tenant
+        .s3
+        .put_object()
+        .bucket(LAKE)
+        .key(crate_key)
+        .body(body)
+        .send()
+        .await;
+    let code = put.err().and_then(|error| error.code().map(str::to_string));
+    assert_eq!(code.as_deref(), Some("AccessDenied"));
+    let ordinary = json!({ "key": "_releases/sensors/readings/v3.rocrate.json", "label": "v3",
+        "prefix": "_tables/sensors/readings/" });
+    let path = format!("/api/v1/data/buckets/{LAKE}/releases");
+    let (status, answer) = call(seed, &tenant.token, (Method::POST, &path), Some(ordinary)).await?;
+    assert_ne!(status, StatusCode::OK, "{answer}");
+    let version = released["version_id"]
+        .as_str()
+        .ok_or("no release version")?;
+    let delete = tenant
+        .s3
+        .delete_object()
+        .bucket(LAKE)
+        .key(crate_key)
+        .version_id(version);
+    delete.send().await?;
+    let (status, _) = call(seed, &tenant.token, (Method::GET, &pinned), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+/// A PyIceberg client creating, appending to and scanning a table, its writes going to the
+/// node's S3 surface with the tenant's own credentials.
+const PYICEBERG: &str = r#"
+import os
+import pyarrow as pa
+from pyiceberg.catalog.rest import RestCatalog
+from pyiceberg.schema import Schema
+from pyiceberg.types import LongType, NestedField, StringType
+
+env = os.environ
+catalog = RestCatalog("aruna", **{
+    "uri": env["ICEBERG_URI"], "warehouse": env["WAREHOUSE"], "token": env["TOKEN"],
+    "s3.endpoint": env["S3_ENDPOINT"], "s3.access-key-id": env["S3_KEY"],
+    "s3.secret-access-key": env["S3_SECRET"], "s3.region": "us-east-1",
+})
+catalog.create_namespace("lab")
+schema = Schema(
+    NestedField(1, "id", LongType(), required=True),
+    NestedField(2, "site", StringType(), required=False),
+)
+table = catalog.create_table("lab.samples", schema=schema)
+arrow = table.schema().as_arrow()
+table.append(pa.Table.from_pylist([{"id": 1, "site": "a"}, {"id": 2, "site": "b"}], schema=arrow))
+table.append(pa.Table.from_pylist([{"id": 3, "site": "c"}], schema=arrow))
+table = catalog.load_table("lab.samples")
+assert table.scan().to_arrow().num_rows == 3
+assert ("lab", "samples") in catalog.list_tables("lab")
+print(table.metadata.snapshots[0].snapshot_id)
+"#;
+
+/// Runs a real PyIceberg client against the node; needs `uv` and the PyPI packages.
+#[tokio::test]
+#[ignore = "fetches pyiceberg and pyarrow with uv"]
+async fn pyiceberg_interop() -> TestResult<()> {
+    let seed = spawn_complete_seed().await?;
+    let result = async {
+        let tenant = tenant(&seed).await?;
+        let path = format!("/api/v1/data/groups/{}/table-buckets", tenant.group_id);
+        let body = json!({ "name": "pylake" });
+        let (status, _) = call(&seed, &tenant.token, (Method::POST, &path), Some(body)).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let endpoint = (seed.s3.as_ref()).ok_or("the seed node runs no S3 server")?;
+        let output = tokio::process::Command::new("uv")
+            .args([
+                "run",
+                "--no-project",
+                "--with",
+                "pyiceberg[pyarrow]==0.12.0",
+            ])
+            .args(["python", "-I", "-c", PYICEBERG])
+            .env("ICEBERG_URI", format!("{}/iceberg", seed.base_url))
+            .env("WAREHOUSE", "pylake")
+            .env("TOKEN", &tenant.token)
+            .env("S3_ENDPOINT", &endpoint.endpoint_url)
+            .env("S3_KEY", &tenant.credentials.access_key_id)
+            .env("S3_SECRET", &tenant.credentials.access_secret)
+            .output()
+            .await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{}",
+            stderr.lines().rev().take(25).collect::<Vec<_>>().join("\n")
+        );
+        let first: i64 = String::from_utf8(output.stdout)?.trim().parse()?;
+
+        let sql = |snapshot: Option<i64>| {
+            let table = json!({ "table": "lab.samples", "snapshot_id": snapshot });
+            json!({ "sql": "SELECT count(*) AS n, sum(id) AS s FROM t", "tables": { "t": table } })
+        };
+        let path = "/api/v1/data/buckets/pylake/sql";
+        let (status, answer) =
+            call(&seed, &tenant.token, (Method::POST, path), Some(sql(None))).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["rows"][0], json!({ "n": 3, "s": 6 }));
+        let (_, answer) = call(
+            &seed,
+            &tenant.token,
+            (Method::POST, path),
+            Some(sql(Some(first))),
+        )
+        .await?;
+        assert_eq!(answer["rows"][0], json!({ "n": 2, "s": 3 }), "{answer}");
+        let releases = "/api/v1/data/buckets/pylake/tables/lab/samples/releases";
+        let (status, released) = call(
+            &seed,
+            &tenant.token,
+            (Method::POST, releases),
+            Some(json!({ "label": "v1" })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{released}");
+        let pinned = "/api/v1/data/buckets/pylake/tables/lab/samples/inspect?release=v1";
+        let (status, inspected) = call(&seed, &tenant.token, (Method::GET, pinned), None).await?;
+        assert_eq!(status, StatusCode::OK, "{inspected}");
+        assert_eq!(inspected["row_count"], 3);
+        Ok(())
+    }
+    .await;
+    seed.shutdown().await;
+    result
 }
