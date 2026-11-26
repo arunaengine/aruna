@@ -1,6 +1,5 @@
-//! Inspects tabular files and runs read-only SQL over a bucket's files in query workers. Every
-//! input object is resolved and authorized before a worker starts, and read again by it under
-//! the caller's own authority, so one denied or unreadable file fails the whole query.
+//! Inspects tabular files and runs read-only SQL over a bucket in query workers; every input is
+//! authorized before a worker starts and read again under the caller, so one denial fails all.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
