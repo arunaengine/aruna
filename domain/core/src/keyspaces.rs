@@ -301,6 +301,10 @@ pub const PURGE_FENCE_KEYSPACE: &str = "s3_purge_fences";
 pub const UPLOAD_RECEIPT_KEYSPACE: &str = "table_upload_receipts";
 /// Expiring query results by due time and query id, with the version each one published.
 pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
+/// Table bucket registrations by bucket name, and namespace create markers below each.
+pub const TABLE_BUCKET_KEYSPACE: &str = "table_buckets";
+/// Retired table metadata roots and dropped tables, by bucket, table uuid and retirement time.
+pub const TABLE_RETIREMENT_KEYSPACE: &str = "table_retirements";
 /// Durable inventory and batch counters for resumable permanent-purge jobs.
 pub const PURGE_CHECKPOINT_KEYSPACE: &str = "s3_purge_checkpoints";
 /// Linked-storage files a purge releases once its versions are gone, and its pause marker,
@@ -816,6 +820,8 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     PURGE_FENCE_KEYSPACE,
     UPLOAD_RECEIPT_KEYSPACE,
     RESULT_EXPIRY_KEYSPACE,
+    TABLE_BUCKET_KEYSPACE,
+    TABLE_RETIREMENT_KEYSPACE,
     PURGE_CHECKPOINT_KEYSPACE,
     PURGE_FILES_KEYSPACE,
     REPLICATION_JOB_KEYSPACE,
