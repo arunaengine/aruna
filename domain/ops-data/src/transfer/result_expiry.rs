@@ -351,3 +351,7 @@ impl Operation for ExpireResultsOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "result_expiry_tests.rs"]
+mod tests;
