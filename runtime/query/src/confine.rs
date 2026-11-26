@@ -127,7 +127,7 @@ pub(crate) mod windows {
                     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
                 limits.JobMemoryLimit = usize::try_from(limit).unwrap_or(usize::MAX);
                 let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-                let info = (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast();
+                let info = std::ptr::from_ref(&limits).cast();
                 let set =
                     SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, info, size);
                 if set == 0 {
