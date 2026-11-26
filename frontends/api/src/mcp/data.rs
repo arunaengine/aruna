@@ -1229,6 +1229,7 @@ pub(crate) async fn store_text(
         (&input.bucket, &input.key),
         (body, Some(size as u64)),
         (metadata, false),
+        |operation| operation,
     )
     .await?;
     Ok(WriteObjectOutput {
@@ -1244,7 +1245,7 @@ pub(crate) async fn store_text(
 /// Stores `body` as a new version of `key` with the caller's quota, routing and restrictions,
 /// then queues replication like every other write.
 pub(crate) async fn store_stream(
-    state: &Arc<ServerState>,
+    state: &ServerState,
     auth: &AuthContext,
     bucket_info: &BucketInfo,
     (bucket, key): (&str, &str),
@@ -1253,6 +1254,7 @@ pub(crate) async fn store_stream(
         Option<u64>,
     ),
     (metadata, create_only): (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
 ) -> Result<PutObjectResult, crate::error::ServerError> {
     use crate::error::ServerError;
     let internal =
@@ -1308,7 +1310,7 @@ pub(crate) async fn store_stream(
     if create_only {
         operation = operation.create_only();
     }
-    let result = drive(operation, &state.get_ctx())
+    let result = drive(shape(operation), &state.get_ctx())
         .await
         .map_err(put_server_error)?;
     drive(
@@ -1492,6 +1494,7 @@ fn map_head_error(error: HeadObjectError) -> CallToolResult {
 
 fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
     use crate::error::ServerError;
+    use aruna_ops_data::s3::purge_fence::PurgeFenceError;
     match error {
         error @ (PutObjectError::MissingBody
         | PutObjectError::IncompleteBody
@@ -1529,6 +1532,10 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         PutObjectError::PutObjectFailed => {
             ServerError::InternalError("object write failed".to_string().into())
         }
+        error @ (PutObjectError::HeadChanged | PutObjectError::FenceTaken) => {
+            ServerError::Conflict(error.to_string())
+        }
+        PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => ServerError::Forbidden,
         error @ (PutObjectError::StorageError(_)
         | PutObjectError::WriteFailed(_)
         | PutObjectError::BlobWriteFailed(_)
@@ -1541,11 +1548,9 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         | PutObjectError::PolicyError(_)
         | PutObjectError::PolicyGate(_)
         | PutObjectError::PurgeFence(_)
-        | PutObjectError::HeadChanged
         | PutObjectError::ImportRemoved
         | PutObjectError::VersionExists
-        | PutObjectError::HistoryDeleted
-        | PutObjectError::FenceTaken) => ServerError::InternalError(error.into()),
+        | PutObjectError::HistoryDeleted) => ServerError::InternalError(error.into()),
     }
 }
 

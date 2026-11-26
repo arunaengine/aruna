@@ -24,6 +24,7 @@ pub mod features;
 pub mod federation;
 pub mod git;
 pub mod hooks;
+pub mod iceberg;
 pub mod identifiers;
 pub mod info;
 pub mod install_changes;
@@ -186,6 +187,21 @@ pub fn rest_router(state: Arc<ServerState>) -> Router {
             request_tracing_middleware,
         ))
         .layer(axum::middleware::from_fn(crate::object_key::middleware))
+        .with_state(state)
+}
+
+/// The Iceberg REST catalog, behind the same authentication, limits and tracing as REST.
+pub fn iceberg_router(state: Arc<ServerState>) -> Router {
+    iceberg::routes()
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::rate_limit::principal_middleware,
+        ))
+        .layer(from_fn_with_state(state.clone(), auth_middleware))
+        .layer(from_fn_with_state(
+            state.clone(),
+            request_tracing_middleware,
+        ))
         .with_state(state)
 }
 

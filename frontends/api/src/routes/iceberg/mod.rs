@@ -1,0 +1,22 @@
+//! Serves the Apache Iceberg REST catalog of table buckets under `/iceberg/v1`: the warehouse is
+//! the bucket, tables live where the server puts them, and every change is a fenced object write.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+mod config;
+mod error;
+mod warehouse;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::routing::get;
+
+use crate::server::state::ServerState;
+use error::{Answer, IcebergError, internal};
+use warehouse::Warehouse;
+
+/// The catalog routes, relative to `/iceberg/v1`.
+pub fn routes() -> Router<Arc<ServerState>> {
+    Router::new().route("/config", get(config::config))
+}

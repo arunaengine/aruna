@@ -8,8 +8,8 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
-use aruna_core::types::{GroupId, Key};
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, namespace_marker};
+use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
 
 /// Registrations one listing page reads; markers between them are skipped.
@@ -99,7 +99,7 @@ fn cursor_key(cursor: &str) -> Option<Vec<u8>> {
     let bytes = pairs.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
     bytes
         .collect::<Option<Vec<u8>>>()
-        .filter(|_| cursor.len() % 2 == 0)
+        .filter(|_| cursor.len().is_multiple_of(2))
 }
 
 impl Operation for ListTablesOperation {
@@ -145,6 +145,35 @@ impl Operation for ListTablesOperation {
         }
         let next = self.next.take().map(|key| key_cursor(&key));
         Ok(Next::Done((owned, next)))
+    }
+}
+
+/// The namespace marker of `namespace` in `bucket`: the id of the last catalog change there,
+/// which a namespace delete and a table create guard on so they never interleave.
+#[derive(Debug, PartialEq)]
+pub struct ReadMarkerOperation {
+    key: Key,
+}
+
+impl ReadMarkerOperation {
+    pub fn new(bucket: &str, namespace: &str) -> Self {
+        Self {
+            key: namespace_marker(bucket, namespace).into(),
+        }
+    }
+}
+
+impl Operation for ReadMarkerOperation {
+    type Output = Option<Value>;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
+        let space = TABLE_BUCKET_KEYSPACE.to_string();
+        Ok(Next::Call(IoCall::Read(vec![(space, self.key.clone())])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
+        Ok(Next::Done(result.values()?.into_iter().next().flatten()))
     }
 }
 
