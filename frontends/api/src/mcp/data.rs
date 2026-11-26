@@ -10,6 +10,10 @@ use super::{
 use crate::error::ServerError;
 use crate::lookup::ObjectOutput;
 use crate::routes::storage::objects::object_page;
+use crate::routes::storage::query::{
+    InlineFormat, InspectParams, InspectReport, SqlAnswer, SqlOutput, SqlRequest, SqlRows,
+    SqlStored, TableSource, answer_sql, inspect_file,
+};
 use crate::routes::storage::relay::{relay_json, rest_target};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -330,6 +334,44 @@ pub struct SearchInput {
     /// and the users section is present only for a caller with admin read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SearchKind>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct InspectFileInput {
+    /// The bucket holding the file, as list_buckets reports it.
+    pub bucket: String,
+    /// The file's key; its extension names the format, such as .parquet or .csv.gz.
+    pub key: String,
+    /// The first sample row, counted from zero.
+    pub offset: Option<u64>,
+    /// Sample rows to return; 50 by default.
+    pub rows: Option<u64>,
+    /// The node holding the bucket, as list_buckets reports it; found by name when omitted.
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct QuerySqlInput {
+    /// The bucket whose files the tables name.
+    pub bucket: String,
+    /// One read-only SELECT, WITH or EXPLAIN statement.
+    pub sql: String,
+    /// Each table name with its source: {"key": "..."} or {"prefix": "...", "format": "csv"}.
+    pub tables: BTreeMap<String, TableSource>,
+    /// Encoded inline bytes at most; 4 MiB by default.
+    pub inline_max_bytes: Option<u64>,
+    /// Store the whole result instead of returning rows.
+    pub output: Option<SqlOutput>,
+    /// The node holding the bucket, as list_buckets reports it; found by name when omitted.
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct QuerySqlOutput {
+    /// The inline rows, when no output was named.
+    pub rows: Option<SqlRows>,
+    /// The stored result, when an output was named.
+    pub stored: Option<SqlStored>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -772,6 +814,87 @@ impl McpServer {
         Ok(Json(SearchOutput {
             results: JsonPayload(results),
         }))
+    }
+
+    #[tool(
+        description = "Inspect one tabular file without downloading it: its columns and types, Parquet row count and row group statistics, and sample rows as JSON objects from an offset. Supports Parquet, Arrow IPC, CSV, TSV and JSON Lines, text also gzip or zstd compressed, chosen by the key's extension. Call list_objects for a valid key; use query_sql to filter or aggregate the rows.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn inspect_file(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<InspectFileInput>,
+    ) -> Result<Json<InspectReport>, CallToolResult> {
+        let auth = request_auth(&parts)?;
+        let call = (&parts, &auth);
+        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), &input.key);
+        if let Some(node_id) = node.await? {
+            return Ok(Json(
+                self.forward(&parts, node_id, "inspect_file", &input)
+                    .await?,
+            ));
+        }
+        let params = InspectParams {
+            key: input.key,
+            offset: input.offset.unwrap_or_default(),
+            rows: input.rows,
+        };
+        let bearer = request_bearer(&parts);
+        let report = inspect_file(&self.state, &auth, bearer.as_ref(), &input.bucket, params);
+        Ok(Json(report.await.map_err(server_error)?))
+    }
+
+    #[tool(
+        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files of one bucket, each table named by a key or by a prefix and format. Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV or Arrow IPC object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn query_sql(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<QuerySqlInput>,
+    ) -> Result<Json<QuerySqlOutput>, CallToolResult> {
+        let auth = request_auth(&parts)?;
+        let call = (&parts, &auth);
+        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), "");
+        if let Some(node_id) = node.await? {
+            return Ok(Json(
+                self.forward(&parts, node_id, "query_sql", &input).await?,
+            ));
+        }
+        let request = SqlRequest {
+            sql: input.sql,
+            tables: input.tables,
+            format: InlineFormat::Json,
+            inline_max_bytes: input.inline_max_bytes,
+            strict_inline: false,
+            output: input.output,
+        };
+        let bearer = request_bearer(&parts);
+        let answer = answer_sql(&self.state, &auth, bearer.as_ref(), &input.bucket, request);
+        let output = match answer.await.map_err(server_error)? {
+            SqlAnswer::Rows(rows) => QuerySqlOutput {
+                rows: Some(rows),
+                stored: None,
+            },
+            SqlAnswer::Stored(stored) => QuerySqlOutput {
+                rows: None,
+                stored: Some(stored),
+            },
+            SqlAnswer::Stream { .. } => {
+                return Err(server_error(ServerError::InternalError(
+                    "the tool answers JSON rows only".to_string().into(),
+                )));
+            }
+        };
+        Ok(Json(output))
     }
 
     async fn bucket_info(&self, bucket: &str) -> Result<BucketInfo, CallToolResult> {
