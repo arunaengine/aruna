@@ -16,6 +16,9 @@ mod linked_import;
 mod multipart;
 #[path = "public_access.rs"]
 mod public_access;
+#[cfg(feature = "query")]
+#[path = "query_sql.rs"]
+mod query_sql;
 #[path = "s3_attributes.rs"]
 mod s3_attributes;
 #[path = "s3_copy.rs"]

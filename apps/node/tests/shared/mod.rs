@@ -188,9 +188,82 @@ pub(crate) struct SeedNode {
     ops_task: JoinHandle<()>,
     /// Keeps the test inbound handler installed while the node lives.
     _incoming: Option<IncomingFixture>,
+    /// The loopback listener and credentials of this node's query workers.
+    query: Option<QueryWorkers>,
+}
+
+/// The query workers of a test node: the real `aruna` binary re-executed as `query-worker`.
+#[allow(dead_code)]
+pub(crate) struct QueryWorkers {
+    pub(crate) keys: aruna_api::s3::query_keys::QueryKeys,
+    pub(crate) endpoint: S3Endpoint,
+    handle: S3ServerHandle,
+    _spill: TempDir,
+}
+
+/// Binds the loopback S3 listener of query workers and their supervisor.
+#[cfg(feature = "query")]
+async fn spawn_query_workers(
+    context: Arc<DriverContext>,
+    realm_id: RealmId,
+    node_id: iroh::PublicKey,
+) -> TestResult<(Arc<dyn aruna_core::query::QueryRunner>, QueryWorkers)> {
+    let keys = aruna_api::s3::query_keys::QueryKeys::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let encryption_key = context
+        .net_handle
+        .as_ref()
+        .map(|net| net.credential_encryption_key())
+        .unwrap_or_else(aruna_core::credential_encryption::CredentialEncryptionKey::random);
+    let server = S3Server::new(
+        address.to_string().as_str(),
+        "localhost",
+        context,
+        realm_id,
+        node_id,
+        encryption_key,
+        Default::default(),
+        test_cors_config(),
+        Arc::new(NodeMetrics::new()),
+    )
+    .await?
+    .with_query_keys(keys.clone(), true)?;
+    let (_, handle) =
+        server.run_with_listener(listener, tokio_util::sync::CancellationToken::new())?;
+    let endpoint = format!("http://{address}");
+    let spill = tempfile::tempdir()?;
+    let config = aruna_query::supervisor::SupervisorConfig::server(
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_aruna")),
+        endpoint.clone(),
+        spill.path().join("spill"),
+    );
+    let registrar = Arc::new(keys.clone());
+    let runner = Arc::new(aruna_query::supervisor::QuerySupervisor::new(
+        config, registrar,
+    ));
+    let workers = QueryWorkers {
+        keys,
+        endpoint: S3Endpoint {
+            endpoint_url: endpoint,
+            host: address.to_string(),
+        },
+        handle,
+        _spill: spill,
+    };
+    Ok((runner, workers))
 }
 
 impl SeedNode {
+    /// This node's query workers; absent without the `query` feature.
+    #[allow(dead_code)]
+    pub(crate) fn query(&self) -> TestResult<&QueryWorkers> {
+        Ok(self
+            .query
+            .as_ref()
+            .ok_or("the node runs no query workers")?)
+    }
+
     pub(crate) async fn shutdown(self) {
         stop_timers(self.context.as_ref()).await;
         self.server_task.abort();
@@ -202,6 +275,10 @@ impl SeedNode {
         let _ = self.ops_task.await;
         if let Some(s3_task) = self.s3_task {
             s3_task.wait().await;
+        }
+        if let Some(query) = self.query {
+            query.handle.abort();
+            query.handle.wait().await;
         }
         hang_cap("seed net shutdown", self.net.shutdown()).await;
     }
@@ -983,11 +1060,19 @@ async fn spawn_seed_at(
     announce_realm_presence(context.as_ref(), &realm_id, net.node_id()).await?;
 
     let capabilities = NodeCapabilities::management_node(realm_signing_key)?;
+    #[cfg(feature = "query")]
+    let (runner, query) = {
+        let (runner, query) = spawn_query_workers(context.clone(), realm_id, net.node_id()).await?;
+        (Some(runner), Some(query))
+    };
+    #[cfg(not(feature = "query"))]
+    let (runner, query) = (None, None);
     let (base_url, state, server_task) = spawn_rest_server(
         context.clone(),
         realm_id,
         net.node_id(),
         capabilities.clone(),
+        runner,
     )
     .await?;
     let metrics = state.metrics();
@@ -1017,6 +1102,7 @@ async fn spawn_seed_at(
         s3_task,
         ops_task,
         _incoming: incoming,
+        query,
     })
 }
 
@@ -1149,6 +1235,7 @@ async fn spawn_joiner_mode(
         config.realm_id,
         config.node_id,
         config.node_capabilities.clone(),
+        None,
     )
     .await?;
     let (s3, s3_task) = spawn_optional_s3(
@@ -1280,19 +1367,22 @@ async fn spawn_rest_server(
     realm_id: RealmId,
     node_id: iroh::PublicKey,
     capabilities: NodeCapabilities,
+    query: Option<Arc<dyn aruna_core::query::QueryRunner>>,
 ) -> TestResult<(String, Arc<ServerState>, JoinHandle<()>)> {
-    let state = Arc::new(
-        ServerState::new(
-            context,
-            realm_id,
-            node_id,
-            capabilities,
-            false,
-            None,
-            aruna_runner::jobs::runtime::JobsRuntime::new(),
-        )
-        .await,
-    );
+    let mut state = ServerState::new(
+        context,
+        realm_id,
+        node_id,
+        capabilities,
+        false,
+        None,
+        aruna_runner::jobs::runtime::JobsRuntime::new(),
+    )
+    .await;
+    if let Some(runner) = query {
+        state = state.with_query_runner(runner);
+    }
+    let state = Arc::new(state);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     state.register_rest_interface(addr).await;
