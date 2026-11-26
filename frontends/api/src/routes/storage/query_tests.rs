@@ -1,0 +1,110 @@
+//! Tests the query routes' request reading and refusals: formats by extension, result expiry
+//! presence, the grant's narrow scope and the status of each worker outcome.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::user::id::UserId;
+
+use super::*;
+
+#[test]
+fn unknown_formats_refused() {
+    assert!(input_file("data", "runs/a.parquet").is_ok());
+    assert_eq!(
+        input_file("data", "a.csv.gz").unwrap().compression,
+        FileCompression::Gzip
+    );
+    for key in ["a.txt", "a.parquet.gz", "noext"] {
+        assert!(
+            matches!(
+                input_file("data", key),
+                Err(ServerError::BadRequestReason(_))
+            ),
+            "{key}"
+        );
+    }
+}
+
+#[test]
+fn expiry_null_keeps() {
+    let parse = |json: &str| {
+        serde_json::from_str::<SqlOutput>(json)
+            .unwrap()
+            .expires_in_seconds
+    };
+    assert_eq!(parse(r#"{"bucket":"b","format":"parquet"}"#), None);
+    assert_eq!(
+        parse(r#"{"bucket":"b","format":"parquet","expires_in_seconds":null}"#),
+        Some(None)
+    );
+    assert_eq!(
+        parse(r#"{"bucket":"b","format":"csv","expires_in_seconds":600}"#),
+        Some(Some(600))
+    );
+}
+
+#[test]
+fn sources_read_untagged() {
+    let request: SqlRequest = serde_json::from_str(
+        r#"{"sql":"SELECT 1","tables":{"a":{"key":"x.parquet"},"b":{"prefix":"runs/","format":"json_lines"}}}"#,
+    )
+    .unwrap();
+    assert!(matches!(request.tables["a"], TableSource::Key { .. }));
+    assert!(matches!(
+        request.tables["b"],
+        TableSource::Prefix {
+            format: SourceFormat::JsonLines,
+            ..
+        }
+    ));
+    assert_eq!(request.format, InlineFormat::Json);
+}
+
+#[test]
+fn grants_stay_narrow() {
+    // A worker may read exactly the admitted keys, never past the caller's own token.
+    let realm = RealmId::from_bytes([1; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid(5), realm), realm);
+    let info = BucketInfo {
+        group_id: Ulid(3),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: aruna_core::structs::storage::format::Compression::Off,
+        distribution: None,
+    };
+    let bearer = ValidatedBearer::new_for_test("token");
+
+    let grant = grant(
+        &auth,
+        Some(&bearer),
+        &info,
+        "data",
+        vec!["runs/a.csv".to_string()],
+    );
+
+    assert_eq!(grant.auth, auth);
+    assert!(grant.reads("data", Some("runs/a.csv")).is_some());
+    assert!(grant.reads("data", Some("runs/b.csv")).is_none());
+    assert!(grant.write.is_none());
+    assert!(grant.expires_at_ms <= unix_ms() + 2 * INTERACTIVE_DEADLINE.as_millis() as u64);
+}
+
+#[test]
+fn worker_errors_map() {
+    let status = |error| query_error(error).status_code();
+    assert_eq!(
+        status(QueryError::Refused("DDL".into())),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(QueryError::Failed("denied".into())),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(status(QueryError::Busy), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status(QueryError::Deadline), StatusCode::GATEWAY_TIMEOUT);
+}

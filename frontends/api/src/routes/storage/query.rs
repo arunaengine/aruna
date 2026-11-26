@@ -801,3 +801,7 @@ fn query_error(error: QueryError) -> ServerError {
         QueryError::Unavailable(reason) => ServerError::ServiceUnavailableReason(reason),
     }
 }
+
+#[cfg(test)]
+#[path = "query_tests.rs"]
+mod tests;
