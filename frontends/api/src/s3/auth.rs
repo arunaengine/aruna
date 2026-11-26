@@ -37,6 +37,7 @@ use aruna_ops_data::s3::access::admit::{
     PathRequest, build_authorization_path, check_credential_usable,
 };
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
+use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
 use aruna_ops_data::s3::session::S3SessionError;
 use aruna_ops_data::s3::session::get::GetS3Operation;
@@ -1073,16 +1074,33 @@ impl AuthProvider {
         }
         let bucket = cx.s3_path().get_bucket_name();
         let key = cx.s3_path().get_object_key();
-        let group_id = match (action, bucket) {
-            (Action::Read, Some(bucket)) => grant.reads(bucket, key).map(|scope| scope.group_id),
+        let scope = match (action, bucket) {
+            (Action::Read, Some(bucket)) => {
+                (grant.reads(bucket, key)).map(|scope| (scope.group_id, scope.incarnation))
+            }
             (Action::Write, Some(bucket)) => (grant.write.as_ref())
                 .filter(|_| operation_name == "PutObject")
                 .filter(|scope| scope.bucket == bucket && Some(scope.key.as_str()) == key)
-                .map(|scope| scope.group_id),
+                .map(|scope| (scope.group_id, scope.incarnation)),
             (_, None) => None,
         };
-        let group_id = group_id
-            .ok_or_else(|| s3_error!(AccessDenied, "The query may not reach this object"))?;
+        let (group_id, incarnation) =
+            scope.ok_or_else(|| s3_error!(AccessDenied, "The query may not reach this object"))?;
+        // A bucket dropped and created again under the name is not the bucket the query admitted.
+        let bucket = bucket.unwrap_or_default();
+        let current = drive(
+            ReadIncarnationOperation::new(bucket),
+            self.driver_ctx.as_ref(),
+        );
+        let current = current
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "The bucket state is unavailable"))?;
+        if current != incarnation {
+            return Err(s3_error!(
+                AccessDenied,
+                "The bucket was recreated after the query started"
+            ));
+        }
         let permit = self.rate_limits.try_acquire_local(LocalKey::Query(user_id));
         let permit = permit.ok_or_else(|| s3_error!(SlowDown, "Reduce your request rate"))?;
         let expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(grant.expires_at_ms);

@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
@@ -30,6 +31,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::encode::{columns, encode_all, failed, inline, json_lines};
 use crate::frames::{WorkerLimits, WorkerReply, WorkerRequest};
+use crate::pinned::PinnedStore;
 
 /// Key characters kept as they are in an object URL; the rest is percent-encoded.
 const KEY_SAFE: &AsciiSet = &NON_ALPHANUMERIC
@@ -73,6 +75,7 @@ struct Worker<'a> {
     context: SessionContext,
     request: &'a WorkerRequest,
     stores: std::sync::Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
+    pins: AtomicUsize,
 }
 
 impl<'a> Worker<'a> {
@@ -82,6 +85,7 @@ impl<'a> Worker<'a> {
             context,
             request,
             stores: Default::default(),
+            pins: AtomicUsize::new(0),
         })
     }
 
@@ -94,6 +98,21 @@ impl<'a> Worker<'a> {
             .lock()
             .unwrap()
             .insert(bucket.to_string(), store);
+    }
+
+    /// A store that reads `version` of `bucket`'s objects, registered under its own host so two
+    /// versions of one key never share a URL; the host is no valid bucket name.
+    fn pin(
+        &self,
+        bucket: &str,
+        version: &str,
+    ) -> Result<(String, Arc<dyn ObjectStore>), QueryError> {
+        let inner = self.store(bucket)?;
+        let host = format!("pinned_{}", self.pins.fetch_add(1, Ordering::Relaxed));
+        let store: Arc<dyn ObjectStore> = Arc::new(PinnedStore::new(inner, version.to_string()));
+        let url = url::Url::parse(&format!("s3://{host}")).map_err(refused)?;
+        self.context.register_object_store(&url, store.clone());
+        Ok((host, store))
     }
 
     /// The loopback client of `bucket`, registered with DataFusion on first use.
@@ -133,8 +152,14 @@ impl<'a> Worker<'a> {
         }
         let mut urls = Vec::with_capacity(files.len());
         for file in files {
-            self.store(&file.bucket)?;
-            urls.push(object_url(file));
+            let host = match file.version_id.as_ref() {
+                Some(version) => self.pin(&file.bucket, version)?.0,
+                None => {
+                    self.store(&file.bucket)?;
+                    file.bucket.clone()
+                }
+            };
+            urls.push(object_url(&host, &file.key));
         }
         let compression = match first.compression {
             FileCompression::None => FileCompressionType::UNCOMPRESSED,
@@ -229,7 +254,10 @@ impl<'a> Worker<'a> {
         &self,
         file: &InputFile,
     ) -> Result<(Option<u64>, Vec<RowGroupInfo>), QueryError> {
-        let store = self.store(&file.bucket)?;
+        let store = match file.version_id.as_ref() {
+            Some(version) => self.pin(&file.bucket, version)?.1,
+            None => self.store(&file.bucket)?,
+        };
         let reader = ParquetObjectReader::new(store, Path::from(file.key.as_str()));
         let builder = ParquetRecordBatchStreamBuilder::new(reader)
             .await
@@ -298,16 +326,12 @@ fn session(limits: &WorkerLimits) -> Result<SessionContext, DataFusionError> {
     ))
 }
 
-fn object_url(file: &InputFile) -> String {
-    let segments = file
-        .key
+/// The object URL of `key` below `host`, a bucket or a pinned version's own store.
+fn object_url(host: &str, key: &str) -> String {
+    let segments = key
         .split('/')
         .map(|segment| utf8_percent_encode(segment, KEY_SAFE).to_string());
-    format!(
-        "s3://{}/{}",
-        file.bucket,
-        segments.collect::<Vec<_>>().join("/")
-    )
+    format!("s3://{host}/{}", segments.collect::<Vec<_>>().join("/"))
 }
 
 /// A Parquet bound as text; byte arrays show as UTF-8 when they are.

@@ -73,6 +73,7 @@ fn task() -> QueryTask {
         file: InputFile {
             bucket: "data".to_string(),
             key: "a.csv".to_string(),
+            version_id: None,
             format: FileFormat::Csv,
             compression: FileCompression::None,
         },

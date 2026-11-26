@@ -18,6 +18,8 @@ pub const QUERY_KEY_PREFIX: &str = "AQRY";
 pub struct ReadScope {
     pub group_id: Ulid,
     pub bucket: String,
+    /// The bucket's incarnation at admission; a bucket recreated under the name is another one.
+    pub incarnation: u128,
     pub prefix: Option<String>,
 }
 
@@ -26,6 +28,7 @@ pub struct ReadScope {
 pub struct ResultScope {
     pub group_id: Ulid,
     pub bucket: String,
+    pub incarnation: u128,
     pub key: String,
     pub query_id: Ulid,
     /// The expiry intent the publication must still find open; `None` keeps the result.
@@ -199,6 +202,8 @@ impl FileFormat {
 pub struct InputFile {
     pub bucket: String,
     pub key: String,
+    /// The exact version to read; the current version when absent.
+    pub version_id: Option<String>,
     pub format: FileFormat,
     pub compression: FileCompression,
 }
@@ -392,6 +397,7 @@ mod tests {
         let scope = |prefix: Option<&str>| ReadScope {
             group_id: Ulid(1),
             bucket: "data".to_string(),
+            incarnation: 7,
             prefix: prefix.map(str::to_string),
         };
         let grant = QueryGrant {

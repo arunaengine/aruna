@@ -16,6 +16,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
+use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
 use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
 use aruna_ops_data::transfer::result_expiry::OpenIntentOperation;
@@ -163,6 +164,8 @@ pub struct InspectParams {
     pub offset: u64,
     /// Sample rows to return; 50 by default.
     pub rows: Option<u64>,
+    /// The exact version to read; the current version when absent.
+    pub version_id: Option<String>,
 }
 
 #[utoipa::path(
@@ -223,10 +226,11 @@ pub(crate) async fn inspect_file(
     params: InspectParams,
 ) -> ServerResult<InspectReport> {
     let (state, auth, bucket) = (state, auth, bucket.to_string());
-    let info = readable_bucket(state, &bucket).await?;
-    let file = input_file(&bucket, &params.key)?;
+    let (info, incarnation) = readable_bucket(state, &bucket).await?;
+    let file = input_file(&bucket, &params.key, params.version_id.clone())?;
     authorize_read(state, auth, &info, &bucket, &params.key).await?;
-    let grant = grant(auth, bearer, &info, &bucket, vec![params.key.clone()]);
+    let scope = (&info, incarnation);
+    let grant = grant(auth, bearer, scope, &bucket, vec![params.key.clone()]);
     let task = QueryTask::Inspect {
         file,
         offset: params.offset,
@@ -246,6 +250,9 @@ pub(crate) async fn inspect_file(
 pub enum TableSource {
     Key {
         key: String,
+        /// The exact version to read; the current version when absent.
+        #[serde(default)]
+        version_id: Option<String>,
     },
     Prefix {
         prefix: String,
@@ -446,7 +453,7 @@ pub(crate) async fn answer_sql(
     request: SqlRequest,
 ) -> ServerResult<SqlAnswer> {
     let (state, auth, bucket) = (state, auth, bucket.to_string());
-    let info = readable_bucket(state, &bucket).await?;
+    let (info, incarnation) = readable_bucket(state, &bucket).await?;
     let mut tables = Vec::with_capacity(request.tables.len());
     let mut keys = Vec::new();
     for (alias, source) in &request.tables {
@@ -460,7 +467,7 @@ pub(crate) async fn answer_sql(
             files,
         });
     }
-    let mut grant = grant(auth, bearer, &info, &bucket, keys);
+    let mut grant = grant(auth, bearer, (&info, incarnation), &bucket, keys);
     let inline_max_bytes = request.inline_max_bytes.unwrap_or(INLINE_MAX_BYTES);
     let query_id = Ulid::generate();
     let (target, expires_at_ms) = match &request.output {
@@ -537,8 +544,14 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u
 }
 
 /// A bucket this node holds that is not vault locked.
-async fn readable_bucket(state: &ServerState, bucket: &str) -> ServerResult<BucketInfo> {
+/// Answers the bucket with its incarnation, which every grant pins.
+async fn readable_bucket(state: &ServerState, bucket: &str) -> ServerResult<(BucketInfo, u128)> {
     let info = bucket_info(state, bucket).await?;
+    let context = state.get_ctx();
+    let incarnation = drive(ReadIncarnationOperation::new(bucket), context.as_ref());
+    let incarnation = incarnation
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
     let mode = drive(ReadModeOperation::new(bucket), state.get_ctx().as_ref()).await;
     match mode.map_err(|error| ServerError::InternalError(error.into()))? {
         EncryptionMode::VaultLocked => Err(ServerError::Refused(
@@ -546,11 +559,11 @@ async fn readable_bucket(state: &ServerState, bucket: &str) -> ServerResult<Buck
             "bucket_locked",
             "server-side SQL and inspection do not read vault locked buckets".to_string(),
         )),
-        _ => Ok(info),
+        _ => Ok((info, incarnation)),
     }
 }
 
-fn input_file(bucket: &str, key: &str) -> ServerResult<InputFile> {
+fn input_file(bucket: &str, key: &str, version_id: Option<String>) -> ServerResult<InputFile> {
     crate::s3::util::validate_object_key(key)
         .map_err(|_| ServerError::BadRequestReason("the key is not a valid object key".into()))?;
     let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
@@ -562,6 +575,7 @@ fn input_file(bucket: &str, key: &str) -> ServerResult<InputFile> {
     Ok(InputFile {
         bucket: bucket.to_string(),
         key: key.to_string(),
+        version_id,
         format,
         compression,
     })
@@ -593,7 +607,9 @@ async fn resolve(
     source: &TableSource,
 ) -> ServerResult<Vec<InputFile>> {
     let (prefix, format) = match source {
-        TableSource::Key { key } => return Ok(vec![input_file(bucket, key)?]),
+        TableSource::Key { key, version_id } => {
+            return Ok(vec![input_file(bucket, key, version_id.clone())?]);
+        }
         TableSource::Prefix { prefix, format } => (prefix, *format),
     };
     let format = match format {
@@ -629,6 +645,7 @@ async fn resolve(
             files.push(InputFile {
                 bucket: bucket.to_string(),
                 key,
+                version_id: None,
                 format,
                 compression,
             });
@@ -661,7 +678,7 @@ fn unix_ms() -> u64 {
 fn grant(
     auth: &AuthContext,
     bearer: Option<&ValidatedBearer>,
-    info: &BucketInfo,
+    (info, incarnation): (&BucketInfo, u128),
     bucket: &str,
     keys: Vec<String>,
 ) -> QueryGrant {
@@ -676,6 +693,7 @@ fn grant(
             .map(|key| ReadScope {
                 group_id: info.group_id,
                 bucket: bucket.to_string(),
+                incarnation,
                 prefix: Some(key),
             })
             .collect(),
@@ -692,7 +710,7 @@ async fn result_scope(
     output: &SqlOutput,
     query_id: Ulid,
 ) -> ServerResult<(ResultScope, ResultTarget, Option<u64>)> {
-    let info = readable_bucket(state, &output.bucket).await?;
+    let (info, incarnation) = readable_bucket(state, &output.bucket).await?;
     // An offered directory or a synced folder is read-only to every writer.
     drive(
         BucketGuardOperation::new(output.bucket.as_str()),
@@ -738,6 +756,7 @@ async fn result_scope(
     let mut scope = ResultScope {
         group_id: info.group_id,
         bucket: output.bucket.clone(),
+        incarnation,
         key: key.clone(),
         query_id,
         intent: None,

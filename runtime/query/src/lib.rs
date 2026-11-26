@@ -5,6 +5,7 @@
 mod encode;
 mod execute;
 pub mod frames;
+mod pinned;
 pub mod storage;
 pub mod supervisor;
 pub mod worker;

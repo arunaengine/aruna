@@ -171,6 +171,39 @@ impl Operation for PutMetadataOperation {
     }
 }
 
+/// Reads the incarnation of `bucket` from its creation row, which a recreated bucket of the same
+/// name replaces; an absent bucket reads as incarnation 0.
+#[derive(Debug, PartialEq)]
+pub struct ReadIncarnationOperation {
+    bucket: String,
+}
+
+impl ReadIncarnationOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
+    }
+}
+
+impl Operation for ReadIncarnationOperation {
+    type Output = u128;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<u128>, IoError> {
+        let key = Key::from(self.bucket.as_bytes().to_vec());
+        Ok(Next::Call(IoCall::Read(vec![(
+            BUCKET_CREATION_KEYSPACE.to_string(),
+            key,
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<u128>, IoError> {
+        let row = result.values()?.into_iter().next().flatten();
+        Ok(Next::Done(incarnation(row.as_deref())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

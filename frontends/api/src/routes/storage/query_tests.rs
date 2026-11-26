@@ -10,15 +10,15 @@ use super::*;
 
 #[test]
 fn unknown_formats_refused() {
-    assert!(input_file("data", "runs/a.parquet").is_ok());
+    assert!(input_file("data", "runs/a.parquet", None).is_ok());
     assert_eq!(
-        input_file("data", "a.csv.gz").unwrap().compression,
+        input_file("data", "a.csv.gz", None).unwrap().compression,
         FileCompression::Gzip
     );
     for key in ["a.txt", "a.parquet.gz", "noext"] {
         assert!(
             matches!(
-                input_file("data", key),
+                input_file("data", key, None),
                 Err(ServerError::BadRequestReason(_))
             ),
             "{key}"
@@ -82,7 +82,7 @@ fn grants_stay_narrow() {
     let grant = grant(
         &auth,
         Some(&bearer),
-        &info,
+        (&info, 9),
         "data",
         vec!["runs/a.csv".to_string()],
     );
@@ -91,6 +91,7 @@ fn grants_stay_narrow() {
     assert!(grant.reads("data", Some("runs/a.csv")).is_some());
     assert!(grant.reads("data", Some("runs/b.csv")).is_none());
     assert!(grant.write.is_none());
+    assert!(grant.reads.iter().all(|scope| scope.incarnation == 9));
     assert!(grant.expires_at_ms <= unix_ms() + 2 * INTERACTIVE_DEADLINE.as_millis() as u64);
 }
 

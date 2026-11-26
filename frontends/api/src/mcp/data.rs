@@ -346,6 +346,8 @@ pub struct InspectFileInput {
     pub offset: Option<u64>,
     /// Sample rows to return; 50 by default.
     pub rows: Option<u64>,
+    /// The exact version to read, as list_objects or stat_object report it; the latest otherwise.
+    pub version_id: Option<String>,
     /// The node holding the bucket, as list_buckets reports it; found by name when omitted.
     pub node_id: Option<String>,
 }
@@ -842,6 +844,7 @@ impl McpServer {
             key: input.key,
             offset: input.offset.unwrap_or_default(),
             rows: input.rows,
+            version_id: input.version_id.clone(),
         };
         let bearer = request_bearer(&parts);
         let report = inspect_file(&self.state, &auth, bearer.as_ref(), &input.bucket, params);

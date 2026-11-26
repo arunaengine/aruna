@@ -37,6 +37,7 @@ fn input(key: &str, format: FileFormat, compression: FileCompression) -> InputFi
     InputFile {
         bucket: "data".to_string(),
         key: key.to_string(),
+        version_id: None,
         format,
         compression,
     }

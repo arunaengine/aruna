@@ -10,6 +10,7 @@ use aruna_core::query::{
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
+use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::transfer::result_expiry::{ExpireResultsOperation, OpenIntentOperation};
 use aruna_runner::driver::drive;
 use aws_sdk_s3::Client as S3Client;
@@ -264,12 +265,14 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
     drive(open, seed.context.as_ref()).await?;
     let sweep = ExpireResultsOperation::new(1, seed.realm_id, seed.net.node_id());
     drive(sweep, seed.context.as_ref()).await?;
+    let incarnation = drive(ReadIncarnationOperation::new(BUCKET), seed.context.as_ref()).await?;
     let credential = seed.query()?.keys.register(QueryGrant {
         auth: AuthContext::new(seed.user_id, seed.realm_id),
         reads: Vec::new(),
         write: Some(ResultScope {
             group_id,
             bucket: BUCKET.to_string(),
+            incarnation,
             key: intent.key.clone(),
             query_id: intent.query_id,
             intent: Some(intent.fence(intent_key)?),
