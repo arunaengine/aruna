@@ -220,6 +220,18 @@ pub struct ServerState {
     started: (SystemTime, Instant),
     archive_links: Arc<crate::routes::storage::archive::ArchiveLinks>,
     signin_codes: Arc<crate::routes::applets::signin::SigninCodes>,
+    /// Runs SQL and file inspection in query workers; absent without the `query` feature.
+    query: Option<QueryWorkers>,
+}
+
+/// The node's query runner, shown by name only.
+#[derive(Clone)]
+struct QueryWorkers(Arc<dyn aruna_core::query::QueryRunner>);
+
+impl std::fmt::Debug for QueryWorkers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QueryWorkers")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -344,6 +356,7 @@ impl ServerState {
             started: (SystemTime::now(), Instant::now()),
             archive_links: Arc::default(),
             signin_codes: Arc::default(),
+            query: None,
         };
         state
             .identity
@@ -470,6 +483,15 @@ impl ServerState {
 
     pub fn applet_settings(&self) -> &aruna_core::applet::settings::AppletSettings {
         &self.applets
+    }
+
+    pub fn with_query_runner(mut self, runner: Arc<dyn aruna_core::query::QueryRunner>) -> Self {
+        self.query = Some(QueryWorkers(runner));
+        self
+    }
+
+    pub fn query_runner(&self) -> Option<&Arc<dyn aruna_core::query::QueryRunner>> {
+        self.query.as_ref().map(|workers| &workers.0)
     }
 
     pub fn with_import_roots(mut self, roots: BTreeMap<String, ImportRoot>) -> Self {

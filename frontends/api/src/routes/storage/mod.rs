@@ -22,6 +22,7 @@ pub mod objects;
 pub mod organize;
 pub mod origin;
 pub mod provenance;
+pub mod query;
 pub mod relay;
 pub mod releases;
 pub mod rename;

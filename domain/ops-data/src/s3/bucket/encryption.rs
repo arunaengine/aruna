@@ -19,8 +19,8 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE,
-    BUCKET_HOLDER_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE, NFS_STATE_KEYSPACE, TRANSITION_KEYSPACE,
-    UPLOAD_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE, NFS_STATE_KEYSPACE,
+    TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -745,6 +745,44 @@ fn encrypt_rows(
             Vec::new().into(),
         ),
     ])
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum ModeReadError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+}
+
+/// Reads a bucket's encryption mode; a bucket without a settings row is plain.
+#[derive(Debug, PartialEq)]
+pub struct ReadModeOperation {
+    bucket: String,
+}
+
+impl ReadModeOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
+    }
+}
+
+impl Operation for ReadModeOperation {
+    type Output = aruna_core::structs::storage::encryption::EncryptionMode;
+    type Error = ModeReadError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ModeReadError> {
+        let key = self.bucket.as_bytes().to_vec();
+        Ok(Next::Call(read_row(BUCKET_ENCRYPTION_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ModeReadError> {
+        let row = result.value()?;
+        let settings = BucketEncryption::from_row(row.as_deref())?;
+        Ok(Next::Done(settings.mode))
+    }
 }
 
 #[cfg(test)]
