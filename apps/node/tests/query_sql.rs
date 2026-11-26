@@ -5,17 +5,23 @@
 
 use crate::shared;
 
+use std::sync::Arc;
+
 use aruna_core::query::{
-    IntentState, QueryCredentialRegistrar, QueryGrant, ResultIntent, ResultScope,
+    FileCompression, FileFormat, InputFile, IntentState, QueryCredentialRegistrar, QueryError,
+    QueryGrant, QueryRunner, QueryTask, ReadScope, ResultIntent, ResultScope, WorkClass,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::transfer::result_expiry::{ExpireResultsOperation, OpenIntentOperation};
+use aruna_query::supervisor::{QuerySupervisor, SupervisorConfig};
 use aruna_runner::driver::drive;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use shared::{
@@ -103,6 +109,22 @@ async fn query_node_scenario() -> TestResult<()> {
         )
         .await?;
         run_step("late_upload_refused", late_upload_refused(&seed, &tenant)).await?;
+        run_step("large_results_stream", large_results_stream(&seed, &tenant)).await?;
+        run_step(
+            "worker_death_tolerated",
+            worker_death_tolerated(&seed, &tenant),
+        )
+        .await?;
+        run_step(
+            "locked_buckets_refused",
+            locked_buckets_refused(&seed, &tenant),
+        )
+        .await?;
+        run_step(
+            "policies_deny_queries",
+            policies_deny_queries(&seed, &tenant),
+        )
+        .await?;
         Ok(())
     }
     .await;
@@ -199,8 +221,8 @@ async fn results_expire_exactly(seed: &SeedNode, tenant: &Tenant) -> TestResult<
 
     // A key with history is never a result key.
     body["output"]["key"] = json!("runs/a.csv");
-    let (status, _) = post(seed, &tenant.token, &path, body).await?;
-    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let (status, refused) = post(seed, &tenant.token, &path, body).await?;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{refused}");
 
     // A later object at the result's key outlives the result's expiry.
     let result = tenant
@@ -313,4 +335,163 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
     assert!(listed.is_err());
     seed.query()?.keys.revoke(&credential.access_key);
     Ok(())
+}
+
+async fn large_results_stream(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    // A result past the worker's upload buffer goes up as a fenced multipart upload.
+    let path = format!("/data/buckets/{BUCKET}/sql");
+    let body = json!({
+        "sql": "SELECT value, value * 2 AS twice FROM generate_series(1, 2000000)",
+        "tables": {},
+        "output": { "bucket": BUCKET, "format": "csv" }
+    });
+    let (status, stored) = post(seed, &tenant.token, &path, body).await?;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(stored["row_count"], 2_000_000);
+    let key = stored["key"].as_str().ok_or("no result key")?;
+    let head = tenant
+        .s3
+        .head_object()
+        .bucket(BUCKET)
+        .key(key)
+        .send()
+        .await?;
+    assert_eq!(head.content_length(), stored["bytes"].as_i64());
+    assert!(stored["bytes"].as_u64() > Some(20 << 20));
+    Ok(())
+}
+
+async fn worker_death_tolerated(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    // A worker past its resident limit is ended by its watchdog; the node keeps serving.
+    let workers = seed.query()?;
+    let spill = tempfile::tempdir()?;
+    let mut config = SupervisorConfig::server(
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_aruna")),
+        workers.endpoint.endpoint_url.clone(),
+        spill.path().join("spill"),
+    );
+    config.headroom_bytes = 0;
+    for limits in config.classes.values_mut() {
+        limits.memory_bytes = 1 << 20;
+    }
+    let tiny = QuerySupervisor::new(config, Arc::new(workers.keys.clone()));
+    let group_id = Ulid::from_string(&tenant.group_id)?;
+    let incarnation = drive(ReadIncarnationOperation::new(BUCKET), seed.context.as_ref()).await?;
+    let grant = QueryGrant {
+        auth: AuthContext::new(seed.user_id, seed.realm_id),
+        reads: vec![ReadScope {
+            group_id,
+            bucket: BUCKET.to_string(),
+            incarnation,
+            prefix: Some("runs/a.csv".to_string()),
+        }],
+        write: None,
+        expires_at_ms: u64::MAX,
+        issued_at_ms: aruna_core::time::unix_timestamp_millis(),
+    };
+    let task = QueryTask::Inspect {
+        file: InputFile {
+            bucket: BUCKET.to_string(),
+            key: "runs/a.csv".to_string(),
+            version_id: None,
+            format: FileFormat::Csv,
+            compression: FileCompression::None,
+        },
+        offset: 0,
+        rows: 1,
+    };
+    let ended = tiny.run(WorkClass::Interactive, grant, task).await;
+    assert!(
+        matches!(ended, Err(QueryError::Unavailable(_))),
+        "{ended:?}"
+    );
+    assert_eq!(workers.keys.live_count(), 0);
+    inspect_reads_file(seed, tenant).await
+}
+
+async fn locked_buckets_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let locked = "querylocked";
+    tenant.s3.create_bucket().bucket(locked).send().await?;
+    let body = ByteStream::from(SAMPLES.as_bytes().to_vec());
+    tenant
+        .s3
+        .put_object()
+        .bucket(locked)
+        .key("a.csv")
+        .body(body)
+        .send()
+        .await?;
+    let client = reqwest::Client::new();
+    let private = aruna_core::compute::SecretBytes::new(vec![7; 32]);
+    let public =
+        aruna_core::structs::storage::encryption::public_key_of(&private).ok_or("no public key")?;
+    let key = json!({"key_id": "query-client", "public_key": STANDARD.encode(public), "has_recovery": true});
+    let response = (client.post(format!("{}/api/v1/access/users/me/keys", seed.base_url)))
+        .bearer_auth(&tenant.token)
+        .json(&key)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let encryption = format!(
+        "{}/api/v1/data/buckets/{locked}/storage/encryption",
+        seed.base_url
+    );
+    let response = (client.put(&encryption).bearer_auth(&tenant.token))
+        .json(&json!({"mode": "vault_locked", "expected_generation": 0}))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let inspect = (client.get(format!(
+        "{}/api/v1/data/buckets/{locked}/objects/inspect",
+        seed.base_url
+    )))
+    .query(&[("key", "a.csv")])
+    .bearer_auth(&tenant.token)
+    .send()
+    .await?;
+    assert_eq!(inspect.status(), StatusCode::FORBIDDEN);
+    let path = format!("/data/buckets/{locked}/sql");
+    let body = json!({"sql": "SELECT * FROM t", "tables": {"t": {"key": "a.csv"}}});
+    let (status, answer) = post(seed, &tenant.token, &path, body).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(answer["code"], "bucket_locked");
+    Ok(())
+}
+
+async fn set_policies(seed: &SeedNode, tenant: &Tenant, policies: Value) -> TestResult<()> {
+    let url = format!(
+        "{}/api/v1/access/policies/group/{}",
+        seed.base_url, tenant.group_id
+    );
+    let response = (reqwest::Client::new().put(&url).bearer_auth(&tenant.token))
+        .json(&json!({ "policies": policies }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(())
+}
+
+async fn policies_deny_queries(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let path = format!("/data/buckets/{BUCKET}/sql");
+    // Denied at admission: the node refuses before any worker starts.
+    let admission = json!([{"name": "no-samples", "kind": "deny", "enabled": true,
+        "expression": "operation == 'rest' && path.endsWith('runs/a.csv')"}]);
+    set_policies(seed, tenant, admission).await?;
+    let (status, _) = post(seed, &tenant.token, &path, sql("SELECT * FROM samples")).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Denied only at the object read: one refused input fails the whole query, never a part.
+    let read = json!([{"name": "no-more", "kind": "deny", "enabled": true,
+        "expression": "operation == 's3.GetObject' && path.endsWith('runs/b.jsonl')"}]);
+    set_policies(seed, tenant, read).await?;
+    let text = "SELECT species FROM samples UNION ALL SELECT species FROM more";
+    let (status, answer) = post(seed, &tenant.token, &path, sql(text)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert!(answer.get("rows").is_none());
+    let alone =
+        json!({"sql": "SELECT * FROM samples", "tables": {"samples": {"key": "runs/a.csv"}}});
+    let (status, _) = post(seed, &tenant.token, &path, alone).await?;
+    assert_eq!(status, StatusCode::OK);
+    set_policies(seed, tenant, json!([])).await
 }

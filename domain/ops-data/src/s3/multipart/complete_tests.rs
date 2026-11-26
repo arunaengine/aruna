@@ -2200,3 +2200,46 @@ fn finalize_commits_receipt() {
         (receipt.version_id, location)
     );
 }
+
+/// The finalize child of a completion fenced like a query result, at its head lookup.
+fn result_child(fence: Option<RowFence>) -> CompleteUploadOperation {
+    let input = receipt_input();
+    let mut parent = CompleteUploadOperation::new(input.clone()).with_expected_head(None);
+    parent.row_fence = fence;
+    parent.upload_record = Some(open_upload_record(&input));
+    parent.composed_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    let mut child = parent.finalize_child();
+    child.state = CompleteUploadState::ReadObjectLookup;
+    child
+}
+
+#[test]
+fn fresh_key_refused() {
+    // A result key must have no head at all, not even a delete marker.
+    let mut child = result_child(None);
+    let head = CurrentVersionPointer::next_deleted(None, Ulid::from_parts(5, 5)).unwrap();
+
+    let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
+
+    assert_eq!(turn.err(), Some(CompleteUploadError::HeadChanged));
+}
+
+#[test]
+fn taken_fence_refused() {
+    // The intent closed since the worker started, so the completion may not publish.
+    let guard = (
+        "intents".to_string(),
+        Key::from(b"intent".to_vec()),
+        Some(Value::from(vec![1])),
+    );
+    let mut child = result_child(Some(RowFence::new(vec![guard], Vec::new())));
+    child.final_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    child.version_id = Some(Ulid::from_parts(9, 9));
+    child.resolved_parts = vec![part_record(1, 5)];
+
+    let turn = child.finish_finalize();
+    assert_eq!(read_spaces(&turn), ["intents"]);
+    let turn = child.next(values(vec![Some(Value::from(vec![2]))]));
+
+    assert_eq!(turn.err(), Some(CompleteUploadError::FenceTaken));
+}

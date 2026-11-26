@@ -659,6 +659,47 @@ mod tests {
             .expect("storage opens")
     }
 
+    // Workers, jobs and timers read and write through the loopback listener while they drain, so
+    // a child still draining reaches it, and it is closed once the sequence returns.
+    #[tokio::test]
+    async fn query_stops_last() {
+        let dir = tempdir().unwrap();
+        let storage = open_storage(&dir);
+        let context = Arc::new(DriverContext::storage_only(storage.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = aruna_api::s3::server::S3Server::new(
+            address.to_string().as_str(),
+            "localhost",
+            context,
+            aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]),
+            iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            aruna_core::credential_encryption::CredentialEncryptionKey::random(),
+            Default::default(),
+            aruna_api::cors::CorsConfig::new(Vec::new()),
+            Arc::new(aruna_core::metrics::NodeMetrics::new()),
+        )
+        .await
+        .unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (_, handle) = server.run_with_listener(listener, stop.clone()).unwrap();
+        let shutdown = Shutdown::new();
+        let (reached, token) = (Arc::new(AtomicBool::new(false)), shutdown.token());
+        let seen = reached.clone();
+        shutdown.spawn(async move {
+            token.cancelled().await;
+            let connected = tokio::net::TcpStream::connect(address).await.is_ok();
+            seen.store(connected, Ordering::SeqCst);
+        });
+        let mut owners = node_shutdown(shutdown, storage);
+        owners.query = Some(crate::startup::query::QueryListener { handle, stop });
+
+        owners.run().await;
+
+        assert!(reached.load(Ordering::SeqCst));
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    }
+
     // A phase whose future never resolves must return without running the rest
     // of it; an ignored budget hangs the test until the job timeout.
     #[tokio::test]
