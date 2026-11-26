@@ -49,6 +49,8 @@ pub struct SupervisorConfig {
     pub spill_root: PathBuf,
     /// Resident memory of all workers together.
     pub budget_bytes: u64,
+    /// Resident memory a worker may use beyond its pool before its watchdog ends it.
+    pub headroom_bytes: u64,
     pub spill_bytes: u64,
     pub classes: HashMap<WorkClass, ClassLimits>,
 }
@@ -87,6 +89,7 @@ impl SupervisorConfig {
             endpoint,
             spill_root,
             budget_bytes,
+            headroom_bytes: RESIDENT_HEADROOM,
             spill_bytes: 2 << 30,
             classes,
         }
@@ -144,7 +147,7 @@ impl QuerySupervisor {
             .clone()
             .try_acquire_owned()
             .map_err(|_| QueryError::Busy)?;
-        let mib = (limits.memory_bytes + RESIDENT_HEADROOM).div_ceil(MIB);
+        let mib = (limits.memory_bytes + self.config.headroom_bytes).div_ceil(MIB);
         let mib = u32::try_from(mib).map_err(|_| QueryError::Busy)?;
         let memory = self.budget.clone().try_acquire_many_owned(mib);
         Ok((slot, memory.map_err(|_| QueryError::Busy)?))
@@ -176,7 +179,7 @@ impl QueryRunner for QuerySupervisor {
             credential: lease.credential.clone(),
             limits: WorkerLimits {
                 memory_bytes: limits.memory_bytes,
-                resident_bytes: limits.memory_bytes + RESIDENT_HEADROOM,
+                resident_bytes: limits.memory_bytes + self.config.headroom_bytes,
                 spill_bytes: self.config.spill_bytes,
                 spill_dir: spill.path().display().to_string(),
             },
