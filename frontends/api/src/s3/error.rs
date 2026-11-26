@@ -498,6 +498,14 @@ impl IntoS3Error for PutObjectError {
                 PreconditionFailed,
                 "At least one of the pre-conditions you specified did not hold"
             ),
+            PutObjectError::HeadChanged => s3_error!(
+                PreconditionFailed,
+                "The key's current version changed or the key is not new"
+            ),
+            PutObjectError::FenceTaken => s3_error!(
+                PreconditionFailed,
+                "The write's condition no longer holds; the result expired or was taken"
+            ),
             err => internal_error(err),
         }
     }

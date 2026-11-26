@@ -9,6 +9,7 @@ mod cors;
 mod error;
 mod join_registry;
 pub mod multipart_join;
+pub mod query_keys;
 mod scope;
 pub mod server;
 pub mod service;

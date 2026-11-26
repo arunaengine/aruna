@@ -18,6 +18,8 @@ use crate::s3::util::{
     validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
+use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
@@ -161,6 +163,7 @@ pub(super) async fn put_object(
     let copied = forward::copy_context(&req.extensions, &req.headers)?;
     let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let if_match = req.input.if_match.as_ref().map(delete_if_match);
+    let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());
     let routing = match bucket_info.as_ref() {
         Some(info) => {
             drive(
@@ -228,6 +231,20 @@ pub(super) async fn put_object(
     }
     if let Some(etag) = if_match {
         operation = operation.with_if_match(etag);
+    }
+    // A query result goes only to a key without history, and only while its intent is open.
+    if let Some(scope) = result_scope {
+        operation = operation.with_expected_head(None);
+        if let Some(fence) = scope.intent {
+            let space = RESULT_EXPIRY_KEYSPACE.to_string();
+            let guard = (
+                space.clone(),
+                fence.intent_key.into(),
+                Some(fence.open.into()),
+            );
+            operation =
+                operation.with_fence(vec![guard], vec![(space, fence.published_key.into())]);
+        }
     }
 
     let result = drive(operation, &adapter.state)

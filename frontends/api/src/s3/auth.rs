@@ -8,12 +8,14 @@ use super::service::forward::forwarded_digest;
 use super::util::{anonymous_read_allowed, operation_permission};
 use crate::object_key::ObjectKey;
 use crate::rate_limit::{LocalKey, LocalLease, LocalPermit};
+use crate::s3::query_keys::QueryKeys;
 use crate::s3::service::view::InputView;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
 use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
+use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
@@ -40,6 +42,7 @@ use aruna_ops_data::s3::session::S3SessionError;
 use aruna_ops_data::s3::session::get::GetS3Operation;
 use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
+use aruna_ops_identity::auth::bearer_token::{AccountDeactivatedOperation, UserCutoffOperation};
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
@@ -134,11 +137,30 @@ pub struct AuthProvider {
     pub(crate) node_id: NodeId,
     pub(crate) encryption_key: CredentialEncryptionKey,
     pub(crate) rate_limits: Arc<crate::rate_limit::ApiRateLimits>,
+    /// The in-memory credentials of query workers.
+    pub(crate) query_keys: QueryKeys,
+    /// Only the loopback listener of query workers accepts their credentials.
+    pub(crate) query_access: bool,
+}
+
+/// The answer to an unknown or refused access key, the same for every kind of key.
+fn unknown_key() -> s3s::S3Error {
+    s3_error!(
+        InvalidAccessKeyId,
+        "The Access Key Id you provided does not exist in our records."
+    )
 }
 
 #[async_trait::async_trait]
 impl S3Auth for AuthProvider {
     async fn get_secret_key(&self, access_key_id: &str) -> S3Result<SecretKey> {
+        if QueryKeys::is_query_key(access_key_id) {
+            let secret = self
+                .query_access
+                .then(|| self.query_keys.secret(access_key_id));
+            let secret = secret.flatten().ok_or_else(unknown_key)?;
+            return Ok(SecretKey::from(secret.as_str()));
+        }
         if S3Session::is_session_key(access_key_id) {
             let session = self.query_session(access_key_id).await?;
             if session.issued_by != *self.node_id.as_bytes() {
@@ -206,8 +228,15 @@ impl S3Access for AuthProvider {
         };
 
         let now = SystemTime::now();
-        let (user_access, permit, session_token_hash) = if S3Session::is_session_key(&access_key_id)
-        {
+        let query = QueryKeys::is_query_key(&access_key_id);
+        let mut query_grant = None;
+        let (user_access, permit, session_token_hash) = if query {
+            let (user_access, permit, grant) = self
+                .admit_query(cx, &access_key_id, &action, &operation_name)
+                .await?;
+            query_grant = Some(grant);
+            (user_access, permit, None)
+        } else if S3Session::is_session_key(&access_key_id) {
             let session = self.query_session(&access_key_id).await?;
             let token_hash = request_token_hash(cx.headers(), cx.uri())?;
             let permit = self.admit_session(&session, &token_hash, now)?;
@@ -231,13 +260,17 @@ impl S3Access for AuthProvider {
 
         // Decryption proves this node issued the credential; it must still belong to the realm.
         let credential = session_token_hash.is_none();
-        let (user_id, issued_by) = (user_access.user_identity, user_access.issued_by);
-        self.admit_owner(&access_key_id, &user_id, issued_by, credential)
-            .await?;
+        // A query credential was minted in memory by this node for this call.
+        if !query {
+            let (user_id, issued_by) = (user_access.user_identity, user_access.issued_by);
+            self.admit_owner(&access_key_id, &user_id, issued_by, credential)
+                .await?;
+        }
 
         // A run's own credential reads its input view; each read is authorized at its source.
-        let view =
-            (cx.s3_path().get_bucket_name()).and_then(|bucket| view_job(&access_key_id, bucket));
+        let view = (cx.s3_path().get_bucket_name())
+            .filter(|_| !query)
+            .and_then(|bucket| view_job(&access_key_id, bucket));
         if let Some(job_id) = view {
             if !matches!(action, Action::Read) {
                 return Err(s3_error!(AccessDenied, "The input view is read only"));
@@ -254,6 +287,15 @@ impl S3Access for AuthProvider {
 
         let mut user_access = user_access;
         let (path, auth_context) = self.authorization_path(cx, &mut user_access).await?;
+        // A query reads with its caller's authority only, never as Everyone of another group.
+        if let Some(grant) = query_grant.as_ref()
+            && auth_context.user_id != grant.auth.user_id
+        {
+            return Err(s3_error!(
+                AccessDenied,
+                "The query may not read this bucket"
+            ));
+        }
 
         // An offered directory is an observation of the owner's own files: it is
         // served read-only, so no write may claim to change it.
@@ -317,6 +359,9 @@ impl S3Access for AuthProvider {
 
         cx.extensions_mut().insert(extras);
         cx.extensions_mut().insert(user_access);
+        if let Some(grant) = query_grant {
+            cx.extensions_mut().insert(grant);
+        }
         if let Some(key) = object_key {
             cx.extensions_mut().insert(ObjectKey(Ok(Some(key))));
         }
@@ -995,6 +1040,77 @@ impl AuthProvider {
             })
     }
 
+    /// Admits a query worker's request: only on the loopback listener, before the grant expires,
+    /// while its caller stays active and uncut, and only inside the grant's scopes. The worker
+    /// is charged to its own budget, apart from the caller's other clients.
+    async fn admit_query(
+        &self,
+        cx: &S3AccessContext<'_>,
+        access_key_id: &str,
+        action: &Action,
+        operation_name: &str,
+    ) -> S3Result<(UserAccess, LocalPermit, QueryGrant)> {
+        let grant = self
+            .query_access
+            .then(|| self.query_keys.grant(access_key_id));
+        let grant = grant.flatten().ok_or_else(unknown_key)?;
+        let now_ms = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
+            .map_or(0, |since| since.as_millis() as u64);
+        if now_ms >= grant.expires_at_ms {
+            return Err(s3_error!(AccessDenied, "Credential has expired"));
+        }
+        let user_id = grant.auth.user_id;
+        self.check_status(&user_id).await?;
+        let cutoff = drive(
+            UserCutoffOperation::new(self.realm_id, &user_id),
+            &self.driver_ctx,
+        );
+        let cutoff = cutoff
+            .await
+            .map_err(|_| s3_error!(ServiceUnavailable, "Revocation state is unavailable"))?;
+        if cutoff.is_some_and(|cutoff| grant.issued_at_ms / 1000 < cutoff) {
+            return Err(s3_error!(AccessDenied, "Credential has been revoked"));
+        }
+        let bucket = cx.s3_path().get_bucket_name();
+        let key = cx.s3_path().get_object_key();
+        let group_id = match (action, bucket) {
+            (Action::Read, Some(bucket)) => grant.reads(bucket, key).map(|scope| scope.group_id),
+            (Action::Write, Some(bucket)) => (grant.write.as_ref())
+                .filter(|_| operation_name == "PutObject")
+                .filter(|scope| scope.bucket == bucket && Some(scope.key.as_str()) == key)
+                .map(|scope| scope.group_id),
+            (_, None) => None,
+        };
+        let group_id = group_id
+            .ok_or_else(|| s3_error!(AccessDenied, "The query may not reach this object"))?;
+        let permit = self.rate_limits.try_acquire_local(LocalKey::Query(user_id));
+        let permit = permit.ok_or_else(|| s3_error!(SlowDown, "Reduce your request rate"))?;
+        let expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(grant.expires_at_ms);
+        let user_access = UserAccess {
+            access_key: access_key_id.to_string(),
+            user_identity: user_id,
+            group_id,
+            secret: aruna_core::credential_encryption::EncryptedS3Secret::empty(),
+            expiry,
+            path_restrictions: grant.auth.path_restrictions.clone(),
+            issued_by: *self.node_id.as_bytes(),
+            revoked_at: None,
+        };
+        Ok((user_access, permit, grant))
+    }
+
+    /// Denies every key of an account this realm's replicated record marks deactivated.
+    async fn check_status(&self, user_id: &UserId) -> S3Result<()> {
+        match drive(AccountDeactivatedOperation::new(user_id), &self.driver_ctx).await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(s3_error!(AccessDenied, "Account is deactivated")),
+            Err(_) => Err(s3_error!(
+                ServiceUnavailable,
+                "Account state is unavailable"
+            )),
+        }
+    }
+
     #[tracing::instrument(level = "trace", skip(self))]
     async fn query_user_access(&self, access_key_id: &str) -> S3Result<UserAccess> {
         // Legacy-format key ids can never match a stored credential; reject them
@@ -1173,6 +1289,8 @@ mod tests {
             node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
             encryption_key: CredentialEncryptionKey::derive(&[7u8; 32]),
             rate_limits: Arc::new(crate::rate_limit::ApiRateLimits::default()),
+            query_keys: QueryKeys::default(),
+            query_access: false,
         }
     }
 
