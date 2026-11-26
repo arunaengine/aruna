@@ -16,7 +16,8 @@ impl CompleteUploadOperation {
     /// parts were still being uploaded.
     pub(super) fn publication_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
         let (bucket, key) = (&self.input.bucket, &self.input.key);
-        check_published(values, bucket, key, self.authority.as_ref())?;
+        let scope = (bucket.as_str(), key.as_str());
+        check_published(values, scope, self.authority.as_ref(), self.table.as_ref())?;
         let reads = vec![
             (S3_BUCKET_KEYSPACE.to_string(), bucket.as_bytes().into()),
             (

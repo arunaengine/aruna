@@ -138,6 +138,7 @@ impl PurgeVersionsOperation {
             deleted_by: input.auth.user_id,
             restrictions: None,
             guards: fences,
+            table: None,
         });
         self.step = Step::Deletes(free);
         Ok(Next::Call(IoCall::child(delete)))

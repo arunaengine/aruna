@@ -15,7 +15,7 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, GROUP_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{StagedCall, outside_answer, read_row};
@@ -26,6 +26,7 @@ use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{GroupStorage, template_bucket, valid_bucket};
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
@@ -61,6 +62,8 @@ pub enum CreateBucketError {
     UsageUpdateError(#[from] UsageUpdateError),
     #[error("CreateBucket failed")]
     CreateBucketFailed,
+    #[error("a table bucket cannot be distributed")]
+    TableDistributed,
 }
 
 impl From<IoError> for CreateBucketError {
@@ -90,6 +93,8 @@ pub struct CreateBucketOperation {
     preflight: bool,
     /// The provider bucket ensured before the transaction, and whether Aruna created it.
     ensured: Option<(ulid::Ulid, String, bool)>,
+    /// Registers the bucket as a table bucket in its creation transaction.
+    table: bool,
 }
 
 /// Rules one scan page of the automatic link check reads.
@@ -110,7 +115,14 @@ impl CreateBucketOperation {
             provider: None,
             preflight: false,
             ensured: None,
+            table: false,
         }
+    }
+
+    /// Creates a table bucket: its registration commits with the bucket, bound to its incarnation.
+    pub fn as_table(mut self) -> Self {
+        self.table = true;
+        self
     }
 
     /// Links a new bucket to its own provider bucket when the group default storage sets a
@@ -311,11 +323,30 @@ impl CreateBucketOperation {
         let bytes = self.bucket_info.to_bytes()?;
         self.state = CreateBucketState::CreateBucket;
         let key: Key = self.bucket.as_bytes().into();
-        let creation = creation.to_vec();
-        Ok(Next::Call(IoCall::Write(vec![
+        let mut writes = vec![
             (S3_BUCKET_KEYSPACE.to_string(), key.clone(), bytes.into()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), key, creation.into()),
-        ])))
+            (
+                BUCKET_CREATION_KEYSPACE.to_string(),
+                key,
+                creation.to_vec().into(),
+            ),
+        ];
+        if self.table {
+            if self.bucket_info.distribution.is_some() {
+                return Err(CreateBucketError::TableDistributed);
+            }
+            let table = TableBucket {
+                incarnation: u128::from_be_bytes(creation),
+                created_at_ms: self.now_ms,
+                created_by: self.bucket_info.created_by,
+            };
+            let row = (
+                TABLE_BUCKET_KEYSPACE.to_string(),
+                bucket_key(&self.bucket).into(),
+            );
+            writes.push((row.0, row.1, table.to_bytes()?.into()));
+        }
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 
     fn handle_bucket_created(&mut self) -> Turn {

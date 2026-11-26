@@ -10,7 +10,7 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, NODE_STATS_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    PENDING_LOCATION_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, PURGE_FENCE_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::SourceMetadata;
@@ -59,6 +59,11 @@ fn read(value: Option<aruna_core::types::Value>) -> IoResult {
 
 fn head_read(value: Option<aruna_core::types::Value>) -> IoResult {
     IoResult::Values(vec![value, None])
+}
+
+/// The purge fence and table registration rows of an ordinary bucket.
+fn fences() -> IoResult {
+    IoResult::Values(vec![None, None])
 }
 
 fn test_node_id() -> aruna_core::id::NodeId {
@@ -482,7 +487,8 @@ fn delete_until_lookup(
         node_id: iroh::SecretKey::generate().public(),
         deleted_by: user_id,
     });
-    assert_eq!(space(&op.first()), S3_BUCKET_KEYSPACE);
+    assert_eq!(space(&op.first()), PURGE_FENCE_KEYSPACE);
+    assert_eq!(space(&op.next(fences())), S3_BUCKET_KEYSPACE);
     // An ordinary bucket goes on to the version.
     assert_eq!(space(&op.next(read(None))), BLOB_VERSIONS_KEYSPACE);
     let turn = op.next(read(Some(deleted_version_value(user_id))));
@@ -586,6 +592,7 @@ fn unreadable_version_stops() {
         deleted_by: user_id,
     });
     op.first().unwrap();
+    op.next(fences()).unwrap();
     op.next(read(None)).unwrap();
     op.next(read(Some(deleted_version_value(user_id)))).unwrap();
     op.next(head_answer(target_version_id)).unwrap();
@@ -637,6 +644,7 @@ fn purge_skips_history() {
     })
     .purging(binding.clone());
     op.first().unwrap();
+    op.next(fences()).unwrap();
     let info = BucketInfo {
         group_id: Ulid::generate(),
         created_at: std::time::SystemTime::UNIX_EPOCH,
@@ -1927,7 +1935,7 @@ fn marker_carries_hint() {
     let marker = |binding: Option<DistributionBinding>, record: Option<Vec<u8>>| {
         let mut operation = audit_op(None);
         operation.state = DeleteObjectState::CheckPurgeFence;
-        assert_eq!(space(&operation.next(read(None))), S3_BUCKET_KEYSPACE);
+        assert_eq!(space(&operation.next(fences())), S3_BUCKET_KEYSPACE);
         let info = BucketInfo {
             group_id: Ulid::from_bytes([2u8; 16]),
             created_at: SystemTime::UNIX_EPOCH,
@@ -1980,7 +1988,8 @@ fn distributed_version_refused() {
     use aruna_core::structs::storage::format::Compression;
     let (snapshot, _) = crate::distribution::test_record::record(true);
     let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
-    assert_eq!(space(&operation.first()), S3_BUCKET_KEYSPACE);
+    assert_eq!(space(&operation.first()), PURGE_FENCE_KEYSPACE);
+    assert_eq!(space(&operation.next(fences())), S3_BUCKET_KEYSPACE);
     let info = BucketInfo {
         group_id: Ulid::from_bytes([2u8; 16]),
         created_at: SystemTime::UNIX_EPOCH,
@@ -2015,6 +2024,7 @@ fn purge_bound_only() {
     let run = |purge: DistributionBinding| {
         let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16]))).purging(purge);
         operation.first().unwrap();
+        operation.next(fences()).unwrap();
         let turn = operation.next(read(Some(info.to_bytes().unwrap().into())));
         (operation, turn)
     };
@@ -2169,4 +2179,30 @@ fn if_match_guards() {
         .unwrap();
     assert_eq!(ver_ok.state, DeleteObjectState::ReadCurrentLookup);
     assert!(matches!(turn, Next::Call(IoCall::Read(_))));
+}
+
+#[test]
+fn table_deletes_classed() {
+    // A table bucket refuses an unclassed delete in its transaction and takes a release delete.
+    use aruna_core::structs::storage::table_bucket::{TableBucket, TableClass, TableWrite};
+    let row = TableBucket {
+        incarnation: 6,
+        created_at_ms: 0,
+        created_by: test_user_id(),
+    };
+    let registration = || IoResult::Values(vec![None, Some(row.to_bytes().unwrap().into())]);
+    let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
+    operation.first().unwrap();
+    assert_eq!(
+        operation.next(registration()).err(),
+        Some(DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket))
+    );
+    let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
+    operation.input.key = "_releases/ns/events/v1.rocrate.json".to_string();
+    let mut operation = operation.with_table(TableWrite {
+        class: TableClass::ReleaseDelete,
+        incarnation: 6,
+    });
+    operation.first().unwrap();
+    assert_eq!(space(&operation.next(registration())), S3_BUCKET_KEYSPACE);
 }

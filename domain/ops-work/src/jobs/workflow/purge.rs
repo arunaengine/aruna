@@ -24,6 +24,7 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::storage_purge::{
     StoragePurgeCheckpoint, StoragePurgeResult, StoragePurgeScope, StoragePurgeSpec,
 };
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::types::Key;
 use ulid::Ulid;
 
@@ -93,7 +94,9 @@ fn retry(message: impl Into<String>) -> PurgeStop {
 /// A fence that cannot be acquired fails the job only when no retry can change that.
 fn fence_error(error: PurgeFenceError) -> JobError {
     match error {
-        PurgeFenceError::Invalid => JobError::permanent(error.to_string()),
+        PurgeFenceError::Invalid | PurgeFenceError::TableBucket => {
+            JobError::permanent(error.to_string())
+        }
         PurgeFenceError::Suspended
         | PurgeFenceError::Busy
         | PurgeFenceError::Storage(_)
@@ -762,6 +765,10 @@ impl PurgeTurnOperation {
             deleted_by: spec.auth_context.user_id,
             restrictions: spec.auth_context.path_restrictions.clone(),
             guards: run.guards.clone().unwrap_or_default(),
+            table: (run.incarnation).map(|incarnation| TableWrite {
+                class: TableClass::Teardown,
+                incarnation,
+            }),
         });
         self.call(TurnStep::Deleted { indexes, batch }, IoCall::child(delete))
     }

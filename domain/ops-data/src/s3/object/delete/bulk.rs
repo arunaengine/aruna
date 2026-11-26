@@ -10,6 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::PathRestriction;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::collections::VecDeque;
@@ -32,6 +33,8 @@ pub struct BulkDeleteInput {
     pub restrictions: Option<Vec<PathRestriction>>,
     /// Rows each permanent delete's transaction must still read as given.
     pub guards: Vec<(String, Key, Option<Value>)>,
+    /// The class every delete was admitted as on a table bucket.
+    pub table: Option<TableWrite>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -79,12 +82,16 @@ impl BulkDeleteOperation {
             deleted_by: input.deleted_by,
         };
         let restrictions = input.restrictions.clone();
+        let table = input.table;
         let guards = (entry.version_id.is_some()).then(|| input.guards.clone());
         let guards = guards.filter(|guards| !guards.is_empty());
         // A lost commit conflict deletes again after a backoff; nothing moves before the commit.
         let build = move || {
-            let operation =
+            let mut operation =
                 DeleteObjectOperation::new(delete.clone()).with_restrictions(restrictions.clone());
+            if let Some(table) = table {
+                operation = operation.with_table(table);
+            }
             match guards.clone() {
                 Some(guards) => operation.with_fence(guards, Vec::new()),
                 None => operation,
@@ -180,6 +187,7 @@ mod test {
             deleted_by: UserId::nil(realm_id),
             restrictions: None,
             guards: Vec::new(),
+            table: None,
         }
     }
 
@@ -267,6 +275,7 @@ mod test {
                 deleted_by: user_id,
                 restrictions: None,
                 guards: Vec::new(),
+                table: None,
             }),
             &context,
         )
@@ -320,6 +329,7 @@ mod test {
                 deleted_by: user_id,
                 restrictions: None,
                 guards: Vec::new(),
+                table: None,
             }),
             &context,
         )

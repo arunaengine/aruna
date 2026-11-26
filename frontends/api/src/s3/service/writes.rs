@@ -24,6 +24,7 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
 use aruna_core::structs::storage::origin::VersionOrigin;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_ops_data::s3::object::delete::bulk::{
     BulkDeleteEntry, BulkDeleteInput, BulkDeleteOperation,
 };
@@ -164,6 +165,7 @@ pub(super) async fn put_object(
     let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let if_match = req.input.if_match.as_ref().map(delete_if_match);
     let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());
+    let table = req.extensions.get::<TableWrite>().copied();
     let routing = match bucket_info.as_ref() {
         Some(info) => {
             drive(
@@ -231,6 +233,10 @@ pub(super) async fn put_object(
     }
     if let Some(etag) = if_match {
         operation = operation.with_if_match(etag);
+    }
+    // A table file is written once, so a second write of its key is refused.
+    if let Some(table) = table {
+        operation = operation.with_table(table).create_only();
     }
     // A query result goes only to a key without history, and only while its intent is open.
     if let Some(scope) = result_scope {
@@ -529,6 +535,7 @@ pub(super) async fn delete_object(
     let expected_head = parse_head_guard(&req.headers, version_id.is_some())?;
     let if_match_header = req.input.if_match.as_ref().map(format_etag_condition);
     let if_match = req.input.if_match.as_ref().map(delete_if_match);
+    let table = req.extensions.get::<TableWrite>().copied();
     // A delete marker for a key another member coordinates is forwarded there.
     let bucket_info = req.extensions.get::<BucketInfo>();
     if version_id.is_none()
@@ -602,6 +609,9 @@ pub(super) async fn delete_object(
         }
         if let Some(etag) = &if_match {
             operation = operation.with_if_match(etag.clone());
+        }
+        if let Some(table) = table {
+            operation = operation.with_table(table);
         }
         match guards.is_empty() {
             true => operation,
@@ -815,6 +825,7 @@ pub(super) async fn delete_objects(
             deleted_by: user_access.user_identity,
             restrictions: replication_auth.path_restrictions.clone(),
             guards,
+            table: None,
         }),
         &adapter.state,
     )

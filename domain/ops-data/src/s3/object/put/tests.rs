@@ -9,7 +9,7 @@ use aruna_blob::blob::registry::{BackendRegistry, NodeBackend};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::effects::StorageEffect;
 use aruna_core::egress::EgressPolicy;
-use aruna_core::keyspaces::{DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE};
+use aruna_core::keyspaces::{DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE, TABLE_BUCKET_KEYSPACE};
 use aruna_core::structs::checksum::{ChecksumAlgorithm, HASH_BLAKE3};
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef, HashIndex};
 use aruna_core::structs::storage::format::{Compression, StoredFormat};
@@ -170,8 +170,11 @@ fn bucket(group_id: Ulid, created_by: UserId, compression: Compression) -> Bucke
 /// Runs the version transaction up to its bucket read and answers it with `bucket`.
 fn bucket_answer(child: &mut PutObjectOperation, bucket: &BucketInfo) -> Turn {
     assert_eq!(child.transaction(), TransactionMode::Write);
-    assert_eq!(read_spaces(&child.first()), [PURGE_FENCE_KEYSPACE]);
-    let turn = child.next(values(vec![None]));
+    assert_eq!(
+        read_spaces(&child.first()),
+        [PURGE_FENCE_KEYSPACE, TABLE_BUCKET_KEYSPACE]
+    );
+    let turn = child.next(values(vec![None, None]));
     assert_eq!(
         read_spaces(&turn),
         [S3_BUCKET_KEYSPACE, NODE_SUBJECT_KEYSPACE]
@@ -223,6 +226,23 @@ fn stale_encoding_rejected() {
     let turn = bucket_answer(&mut child, &current);
 
     assert_eq!(turn.err(), Some(StorageError::TransactionConflict.into()));
+}
+
+#[test]
+fn table_put_refused() {
+    // A table bucket registration read in the version transaction refuses an unclassed write.
+    use aruna_core::structs::storage::table_bucket::TableBucket;
+    let config = config();
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 0,
+        created_by: config.user_id,
+    };
+    let created_by = config.user_id;
+    let mut child = publisher(PutObjectOperation::new(config), test_location(created_by));
+    child.first().unwrap();
+    let turn = child.next(values(vec![None, Some(row.to_bytes().unwrap().into())]));
+    assert_eq!(turn.err(), Some(PurgeFenceError::TableBucket.into()));
 }
 
 #[test]
@@ -2393,7 +2413,7 @@ mod sealed {
         op.seal_plan = plan;
         let mut child = publisher(op, location);
         child.first().unwrap();
-        child.next(row(None)).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![None, None])).unwrap();
         let turn = child.next(row(Some(current.to_bytes().unwrap())));
         (child, turn)
@@ -2760,7 +2780,7 @@ mod routing {
 
         let mut child = operation.publish_child();
         child.first().unwrap();
-        child.next(values(vec![None])).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![None, None])).unwrap();
         let turn = child.next(values(vec![None]));
         assert_eq!(read_spaces(&turn), [STORAGE_BACKEND_KEYSPACE]);
@@ -3066,7 +3086,7 @@ mod decisions {
         operation.next(event(Event::blob(finished))).unwrap();
         let mut child = operation.publish_child();
         child.first().unwrap();
-        child.next(values(vec![None])).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![Some(bucket_now), subject]))
     }
 

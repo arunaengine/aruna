@@ -68,6 +68,7 @@ use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
 use aruna_core::structs::storage::routing::{PlainTarget, RoutingSnapshot};
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
@@ -426,6 +427,8 @@ pub struct CompleteUploadOperation {
     /// The head the caller saw, `None` for no head; another head refuses the completion.
     expected_head: Option<Option<Ulid>>,
     row_fence: Option<RowFence>,
+    /// The class a completion in a table bucket was admitted as; any other is refused there.
+    table: Option<TableWrite>,
 }
 
 impl CompleteUploadOperation {
@@ -498,7 +501,14 @@ impl CompleteUploadOperation {
             receipt: false,
             expected_head: None,
             row_fence: None,
+            table: None,
         }
+    }
+
+    /// Admits the completion on a table bucket as `table`, checked in the finalize transaction.
+    pub fn with_table(mut self, table: TableWrite) -> Self {
+        self.table = Some(table);
+        self
     }
 
     /// Refuses the completion with `HeadChanged` unless the key's head is still `head`.
@@ -1140,6 +1150,7 @@ impl CompleteUploadOperation {
         child.receipt = self.receipt;
         child.expected_head = self.expected_head;
         child.row_fence = self.row_fence.clone();
+        child.table = self.table;
         child
     }
 

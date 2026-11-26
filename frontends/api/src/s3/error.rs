@@ -111,6 +111,11 @@ fn placement_unavailable_error() -> S3Error {
     error
 }
 
+/// A write a table bucket's layout or incarnation does not admit.
+fn table_refusal() -> S3Error {
+    s3_error!(AccessDenied, "This table bucket takes no such write")
+}
+
 fn purge_progress_error() -> S3Error {
     let mut error = S3Error::with_message(
         S3ErrorCode::Custom("PurgeInProgress".into()),
@@ -483,6 +488,7 @@ impl IntoS3Error for PutObjectError {
             PutObjectError::PolicyGate(ref error) => policy_gate_error(error, "PutObject"),
             PutObjectError::ManagedCopyError(ref error) => managed_copy_error(error),
             PutObjectError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             PutObjectError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }
@@ -654,6 +660,7 @@ impl IntoS3Error for CompleteUploadError {
             }
             CompleteUploadError::ManagedCopyError(ref error) => managed_copy_error(error),
             CompleteUploadError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            CompleteUploadError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             CompleteUploadError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }
@@ -862,6 +869,7 @@ impl IntoS3Error for DeleteObjectError {
         match self {
             DeleteObjectError::NoSuchVersion => missing_version_error(),
             DeleteObjectError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             DeleteObjectError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }

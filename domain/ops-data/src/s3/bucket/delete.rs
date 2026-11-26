@@ -17,7 +17,8 @@ use aruna_core::keyspaces::{
     IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
     MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
     RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE,
+    USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -441,6 +442,8 @@ impl DeleteBucketOperation {
             // A bucket created again under this name starts without its predecessor's count.
             (COVERAGE_COUNT_KEYSPACE.to_string(), bucket.clone().into()),
             (COUNT_QUEUE_KEYSPACE.to_string(), bucket.clone().into()),
+            // A bucket created again under this name is no table bucket unless created as one.
+            (TABLE_BUCKET_KEYSPACE.to_string(), bucket.clone().into()),
             (BUCKET_CREATION_KEYSPACE.to_string(), bucket.into()),
             (
                 USAGE_STATS_KEYSPACE.to_string(),

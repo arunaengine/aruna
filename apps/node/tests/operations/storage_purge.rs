@@ -419,6 +419,7 @@ async fn scoped_fence_isolates() {
             deleted_by: context.user_id,
             restrictions: None,
             guards: Vec::new(),
+            table: None,
         }),
         &context.driver,
     )

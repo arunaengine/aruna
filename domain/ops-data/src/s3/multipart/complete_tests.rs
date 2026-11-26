@@ -241,8 +241,14 @@ fn refuses_disabled_backend() {
     assert_eq!(child.transaction(), TransactionMode::Write);
 
     let turn = child.first();
-    assert_eq!(read_spaces(&turn), [PURGE_FENCE_KEYSPACE]);
-    let turn = child.next(values(vec![None]));
+    assert_eq!(
+        read_spaces(&turn),
+        [
+            PURGE_FENCE_KEYSPACE,
+            aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE
+        ]
+    );
+    let turn = child.next(values(vec![None, None]));
     assert_eq!(
         read_spaces(&turn),
         [S3_BUCKET_KEYSPACE, NODE_SUBJECT_KEYSPACE]
@@ -267,7 +273,7 @@ fn stale_encoding_aborts() {
     let composed = composed_location(Ulid::from_bytes([5u8; 16]));
     let mut child = finalizing(open_upload_record(&input), composed);
     child.first().unwrap();
-    child.next(values(vec![None])).unwrap();
+    child.next(values(vec![None, None])).unwrap();
     let bucket = BucketInfo {
         group_id: Ulid::from_bytes([6u8; 16]),
         created_at: std::time::SystemTime::UNIX_EPOCH,

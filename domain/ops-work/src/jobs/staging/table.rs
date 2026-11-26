@@ -1456,7 +1456,7 @@ fn lasting_put(error: &PutObjectError) -> bool {
         },
         Put::PolicyGate(error) => lasting_gate(error),
         Put::PurgeFence(error) => match error {
-            PurgeFenceError::Invalid => true,
+            PurgeFenceError::Invalid | PurgeFenceError::TableBucket => true,
             PurgeFenceError::Suspended
             | PurgeFenceError::Busy
             | PurgeFenceError::Storage(_)

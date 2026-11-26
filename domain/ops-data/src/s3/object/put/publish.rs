@@ -23,7 +23,8 @@ impl PutObjectOperation {
     pub(super) fn publication_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
         let request = &self.config.request;
         let authority = self.authority.as_ref();
-        check_published(values, &request.bucket, &request.key, authority)?;
+        let scope = (request.bucket.as_str(), request.key.as_str());
+        check_published(values, scope, authority, self.table.as_ref())?;
         let reads = vec![
             (
                 S3_BUCKET_KEYSPACE.to_string(),

@@ -35,6 +35,7 @@ use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::{Payload, body_digest};
 use aruna_core::structs::storage::distribution::upload::UploadTag;
 use aruna_core::structs::storage::origin::VersionOrigin;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_ops_data::s3::multipart::abort::{AbortUploadInput, AbortUploadOperation};
 use aruna_ops_data::s3::multipart::complete::{CompleteUploadInput, CompleteUploadOperation};
 use aruna_ops_data::s3::multipart::create::{CreateMultipartInput, CreateMultipartOperation};
@@ -655,6 +656,10 @@ pub(super) async fn complete_multipart_upload(
     }
     if create_only {
         operation = operation.create_only();
+    }
+    // A table file is written once; a retried completion gets the version it published.
+    if let Some(table) = req.extensions.get::<TableWrite>().copied() {
+        operation = operation.with_table(table).create_only().with_receipt();
     }
     // A query result goes only to a key without history, and only while its intent is open.
     let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());

@@ -64,6 +64,7 @@ use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
 use aruna_core::structs::storage::routing::{RoutingError, RoutingSnapshot, resolve_backend};
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
@@ -463,6 +464,8 @@ pub struct PutObjectOperation {
     /// An import registered the version with the same bytes, so nothing is written.
     registered: bool,
     row_fence: Option<RowFence>,
+    /// The class a write to a table bucket was admitted as; any other write there is refused.
+    table: Option<TableWrite>,
     /// The set hint of a distributed bucket; ordinary buckets mint plain ULIDs.
     pub set_hint: Option<SetHint>,
     /// The bucket's distribution binding, whose inventory the version transaction maintains.
@@ -568,6 +571,7 @@ impl PutObjectOperation {
             replayed: false,
             registered: false,
             row_fence: None,
+            table: None,
             set_hint: None,
             binding: None,
             authority: None,
@@ -749,6 +753,12 @@ impl PutObjectOperation {
     /// The full fence: its guards are read before the version rows, its rows written after.
     pub fn with_row_fence(mut self, fence: RowFence) -> Self {
         self.row_fence = Some(fence);
+        self
+    }
+
+    /// Admits the write on a table bucket as `table`, checked in the version transaction.
+    pub fn with_table(mut self, table: TableWrite) -> Self {
+        self.table = Some(table);
         self
     }
 
@@ -1129,6 +1139,7 @@ impl PutObjectOperation {
         child.trail_scan = self.trail_scan.clone();
         child.rule_scan = self.rule_scan.clone();
         child.row_fence = self.row_fence.clone();
+        child.table = self.table;
         child.set_hint = self.set_hint;
         child.binding = self.binding.clone();
         child.authority = self.authority.clone();
