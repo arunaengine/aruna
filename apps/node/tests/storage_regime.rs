@@ -10,6 +10,9 @@ mod compression;
 mod drs;
 #[path = "elabftw_storage.rs"]
 mod elabftw_storage;
+#[cfg(feature = "query")]
+#[path = "iceberg_tables.rs"]
+mod iceberg_tables;
 #[path = "operations/linked_import.rs"]
 mod linked_import;
 #[path = "operations/multipart.rs"]
