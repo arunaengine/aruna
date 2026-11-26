@@ -119,6 +119,7 @@ CRATE_TARGETS = {
         "aruna-rdf-graph",
         "aruna-egress",
         "aruna-vfs",
+        "aruna-query",
     ),
     "aruna-storage": ("aruna-core", "aruna-clock"),
     "aruna-vfs": ("aruna-core",),
@@ -133,6 +134,8 @@ CRATE_TARGETS = {
     "aruna-workflow": ("aruna-core", "aruna-compute", "aruna-workflow-contract"),
     "aruna-rdf-graph": ("aruna-core",),
     "aruna-egress": ("aruna-core",),
+    # DataFusion and Iceberg for query workers; only the node and the runner reach it.
+    "aruna-query": ("aruna-core",),
     # Test helpers that drive operations; only dev-dependencies name it.
     "aruna-test-harness": (
         "aruna-core",

@@ -1,0 +1,5 @@
+//! SQL and Apache Iceberg tables for Aruna's query workers, outside the node process.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+pub mod storage;

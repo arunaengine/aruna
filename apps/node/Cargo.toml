@@ -13,11 +13,13 @@ rust-version.workspace = true
 autotests = false
 
 [features]
-default = ["docker", "apptainer", "kubernetes"]
+default = ["docker", "apptainer", "kubernetes", "query"]
 docker = ["aruna-compute/docker"]
 apptainer = ["aruna-compute/apptainer"]
 kubernetes = ["aruna-compute/kubernetes"]
 slurm = ["aruna-compute/slurm"]
+# DataFusion SQL and Iceberg tables, run in query worker processes.
+query = ["dep:aruna-query"]
 
 [dependencies]
 # Aruna modules
@@ -42,6 +44,7 @@ aruna-vfs = { workspace = true }
 aruna-egress = { workspace = true }
 aruna-gateway = { workspace = true }
 aruna-plugin-contract = { workspace = true }
+aruna-query = { workspace = true, optional = true }
 aruna-wasm-host = { workspace = true, features = ["runtime"] }
 aruna-scheduler = { workspace = true }
 aruna-workflow = { workspace = true }
