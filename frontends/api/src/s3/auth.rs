@@ -28,6 +28,7 @@ use aruna_core::structs::storage::distribution::delegation::{
 };
 use aruna_core::structs::storage::encryption::TokenCredential;
 use aruna_core::structs::storage::share::SHARE_CREDENTIAL_PREFIX;
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::user::id::UserId;
 use aruna_ops_data::distribution::accept_delegation::DelegateError;
 use aruna_ops_data::distribution::delegate::accept_delegation;
@@ -38,7 +39,8 @@ use aruna_ops_data::s3::access::admit::{
 };
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
-use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
+use aruna_ops_data::s3::bucket::table::ReadTableOperation;
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_data::s3::session::S3SessionError;
 use aruna_ops_data::s3::session::get::GetS3Operation;
 use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
@@ -53,6 +55,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderMap, Uri};
 use s3s::access::{S3Access, S3AccessContext};
 use s3s::auth::{S3Auth, SecretKey};
+use s3s::path::S3Path;
 use s3s::{S3Result, s3_error};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -311,17 +314,29 @@ impl S3Access for AuthProvider {
         }
 
         // An offered directory is an observation of the owner's own files: it is
-        // served read-only, so no write may claim to change it.
+        // served read-only, so no write may claim to change it. A table bucket takes
+        // only the writes of its layout, each bound to the bucket incarnation.
         if matches!(action, Action::Write)
             && let Some(bucket) = cx.s3_path().get_bucket_name().map(str::to_owned)
         {
-            drive(
-                BucketGuardOperation::new(bucket.as_str()),
-                self.driver_ctx.as_ref(),
-            )
-            .await
-            .map_err(OfferedDirectoryError::from)
-            .map_err(map_offered_error)?;
+            let key = match cx.s3_path() {
+                S3Path::Object { key, .. } => Some(key.to_string()),
+                _ => None,
+            };
+            let version = (cx.uri().query().unwrap_or_default().split('&'))
+                .any(|pair| pair.starts_with("versionId="));
+            let guard = BucketGuardOperation::for_s3(
+                bucket.as_str(),
+                &operation_name,
+                key.as_deref(),
+                version,
+            );
+            drive(guard, self.driver_ctx.as_ref())
+                .await
+                .map_err(map_guard_error)?;
+            if let Some(table) = self.table_write(&bucket, &operation_name).await? {
+                cx.extensions_mut().insert(table);
+            }
         }
 
         // Reuse this request context for ordinary and per-object policy checks.
@@ -385,6 +400,23 @@ impl S3Access for AuthProvider {
 /// Listings a member holding only part of a bucket may still run, because their
 /// result is narrowed to that part. The location probe leads the listings every
 /// AWS client makes, so it is admitted with them.
+impl AuthProvider {
+    /// The class an admitted write on a table bucket takes, bound to the bucket incarnation.
+    async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
+        let row = drive(ReadTableOperation::new(bucket), self.driver_ctx.as_ref()).await;
+        let row = row.map_err(|error| s3_error!(InternalError, "{error}"))?;
+        let class = match operation {
+            "DeleteObject" => TableClass::ReleaseDelete,
+            "DeleteBucket" => TableClass::Teardown,
+            _ => TableClass::DataOrMetadata,
+        };
+        Ok(row.map(|row| TableWrite {
+            class,
+            incarnation: row.incarnation,
+        }))
+    }
+}
+
 fn is_listing_operation(operation_name: &str) -> bool {
     matches!(
         operation_name,
@@ -730,6 +762,16 @@ fn map_session_error(error: S3SessionError) -> s3s::S3Error {
         S3SessionError::InvalidToken => s3_error!(InvalidToken, "Invalid session token"),
         S3SessionError::Expired => s3_error!(ExpiredToken, "Session token has expired"),
         _ => s3_error!(InternalError, "Failed to update session activity"),
+    }
+}
+
+fn map_guard_error(error: BucketGuardError) -> s3s::S3Error {
+    match error {
+        BucketGuardError::TableBucket(bucket) => s3_error!(
+            AccessDenied,
+            "Bucket {bucket} is a table bucket and takes no such write"
+        ),
+        error => map_offered_error(error.into()),
     }
 }
 

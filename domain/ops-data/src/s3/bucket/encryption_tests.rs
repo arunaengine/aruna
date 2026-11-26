@@ -107,6 +107,9 @@ fn opened(operation: &mut EnableEncryptionOperation) -> Turn {
     if operation.input.mode != EncryptionMode::VaultLocked {
         return turn;
     }
+    // A vault locked change first finds the bucket is no table bucket.
+    assert_eq!(operation.state, EnableState::ReadTable);
+    operation.next(row(None)).unwrap();
     assert_eq!(operation.state, EnableState::ReadCreation);
     let creation = Value::from(7u128.to_be_bytes().to_vec());
     let turn = operation.next(row(Some(creation)));
@@ -618,4 +621,15 @@ fn managed_refuses_limit() {
         operation.first(),
         Err(EnableError::Key(BucketKeyError::ManagedLimit))
     );
+}
+
+#[test]
+fn table_refuses_locking() {
+    // Query workers read table buckets on the server, which vault locking would forbid.
+    let mut operation =
+        EnableEncryptionOperation::new(input(EncryptionMode::VaultLocked, BTreeMap::new()));
+    let registration = Some(Value::from(vec![1]));
+    operation.first().unwrap();
+    let refused = operation.next(IoResult::Values(vec![registration]));
+    assert_eq!(refused.err(), Some(EnableError::TableBucket));
 }

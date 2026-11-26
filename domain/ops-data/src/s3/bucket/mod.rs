@@ -28,5 +28,6 @@ pub mod search;
 pub mod sources;
 pub mod storage_check;
 pub mod storage_move;
+pub mod table;
 pub mod token_list;
 pub mod write_guard;

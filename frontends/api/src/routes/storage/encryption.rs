@@ -1056,6 +1056,11 @@ pub(crate) fn enable_refusal(error: EnableError) -> ServerError {
             aruna_ops_data::s3::imports::MAPPED_REASON,
         ),
         EnableError::PlainStages => plain_stages(),
+        EnableError::TableBucket => refused(
+            StatusCode::CONFLICT,
+            "table_bucket",
+            "a table bucket cannot be vault locked",
+        ),
         other => ServerError::InternalError(other.into()),
     }
 }

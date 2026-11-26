@@ -169,6 +169,9 @@ fn enable_error(error: EnableError) -> S3Error {
             )
         }
         EnableError::NotAdmin => s3_error!(AccessDenied, "The caller is no group admin"),
+        EnableError::TableBucket => {
+            s3_error!(InvalidRequest, "A table bucket cannot be vault locked")
+        }
         EnableError::Mapped => s3_error!(
             InvalidRequest,
             "{}",

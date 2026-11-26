@@ -1,0 +1,162 @@
+//! Reads the table bucket registration of a bucket, which admits table writes and binds them to
+//! the bucket incarnation, and lists the table buckets of a group page by page.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::errors::{ConversionError, StorageError};
+use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
+use aruna_core::operation::Operation;
+use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+use aruna_core::types::{GroupId, Key};
+use thiserror::Error;
+
+/// Registrations one listing page reads; markers between them are skipped.
+const PAGE_ROWS: usize = 256;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum ReadTableError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+}
+
+impl From<aruna_core::calls::IoError> for ReadTableError {
+    fn from(error: aruna_core::calls::IoError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+/// The registration of `bucket`, `None` for an ordinary bucket.
+#[derive(Debug, PartialEq)]
+pub struct ReadTableOperation {
+    bucket: String,
+}
+
+impl ReadTableOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
+    }
+}
+
+impl Operation for ReadTableOperation {
+    type Output = Option<TableBucket>;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
+        let key = bucket_key(&self.bucket).into();
+        Ok(Next::Call(IoCall::Read(vec![(
+            TABLE_BUCKET_KEYSPACE.to_string(),
+            key,
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
+        let row = result.values()?.into_iter().next().flatten();
+        let row = row.map(|row| TableBucket::from_bytes(&row)).transpose()?;
+        Ok(Next::Done(row))
+    }
+}
+
+/// One page of a group's table buckets, by name, after a cursor; the next cursor if any is left.
+#[derive(Debug, PartialEq)]
+pub struct ListTablesOperation {
+    group_id: GroupId,
+    after: Option<Key>,
+    /// Whether the page is read and its buckets are being read.
+    paged: bool,
+    rows: Vec<(String, TableBucket)>,
+    next: Option<Key>,
+}
+
+/// The table buckets of one page and the cursor of the next.
+pub type TablePage = (Vec<(String, TableBucket)>, Option<String>);
+
+impl ListTablesOperation {
+    /// Lists after `cursor`, a cursor an earlier page returned; a malformed one starts over.
+    pub fn new(group_id: GroupId, cursor: Option<&str>) -> Self {
+        Self {
+            group_id,
+            after: cursor.and_then(cursor_key).map(Key::from),
+            paged: false,
+            rows: Vec::new(),
+            next: None,
+        }
+    }
+}
+
+/// A page cursor as hex text, since a marker key between registrations holds a zero byte.
+fn key_cursor(key: &[u8]) -> String {
+    key.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn cursor_key(cursor: &str) -> Option<Vec<u8>> {
+    let pairs = cursor.as_bytes().chunks(2);
+    let bytes = pairs.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
+    bytes
+        .collect::<Option<Vec<u8>>>()
+        .filter(|_| cursor.len() % 2 == 0)
+}
+
+impl Operation for ListTablesOperation {
+    type Output = TablePage;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<TablePage>, ReadTableError> {
+        Ok(Next::Call(IoCall::Page {
+            space: TABLE_BUCKET_KEYSPACE.to_string(),
+            prefix: Key::from(Vec::new()),
+            after: self.after.clone(),
+            limit: PAGE_ROWS,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<TablePage>, ReadTableError> {
+        if !self.paged {
+            self.paged = true;
+            let (rows, next) = result.page()?;
+            self.next = next;
+            for (key, value) in rows.iter().filter(|(key, _)| !key.contains(&0)) {
+                let name = String::from_utf8_lossy(key).into_owned();
+                self.rows.push((name, TableBucket::from_bytes(value)?));
+            }
+            if self.rows.is_empty() {
+                let next = self.next.take().map(|key| key_cursor(&key));
+                return Ok(Next::Done((Vec::new(), next)));
+            }
+            let reads = (self.rows.iter())
+                .map(|(name, _)| (S3_BUCKET_KEYSPACE.to_string(), name.as_bytes().into()));
+            return Ok(Next::Call(IoCall::Read(reads.collect())));
+        }
+        let buckets = result.values()?;
+        let rows = std::mem::take(&mut self.rows).into_iter().zip(buckets);
+        let mut owned = Vec::new();
+        for ((name, row), bucket) in rows {
+            let info = bucket
+                .map(|value| BucketInfo::from_bytes(&value))
+                .transpose()?;
+            if info.is_some_and(|info| info.group_id == self.group_id) {
+                owned.push((name, row));
+            }
+        }
+        let next = self.next.take().map(|key| key_cursor(&key));
+        Ok(Next::Done((owned, next)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursors_round_trip() {
+        let marker = aruna_core::structs::storage::table_bucket::namespace_marker("tables", "ns");
+        assert_eq!(cursor_key(&key_cursor(&marker)), Some(marker));
+        assert_eq!(cursor_key("abc"), None);
+        assert_eq!(cursor_key("zz"), None);
+    }
+}

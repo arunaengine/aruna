@@ -345,7 +345,7 @@ fn read_bucket(result: IoResult, bucket: &str) -> Result<BucketInfo, SyncRefusal
 /// A pull writes like a client, so a bucket that is read-only for clients refuses it too.
 fn guard_refusal(error: BucketGuardError, bucket: &str) -> SyncRefusal {
     match error {
-        BucketGuardError::ReadOnly(_) => SyncRefusal::Forbidden,
+        BucketGuardError::ReadOnly(_) | BucketGuardError::TableBucket(_) => SyncRefusal::Forbidden,
         error => {
             debug!(error = %error, bucket = %bucket, "A sync pull could not check its target bucket");
             SyncRefusal::Unavailable
