@@ -15,8 +15,9 @@ use aruna_core::query::{
     QueryTask, WorkClass,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::warn;
+use tracing::{info, warn};
 
+use crate::confine::{confine, enforced};
 use crate::frames::{
     BUILD_ID, Hello, WorkerLimits, WorkerReply, WorkerRequest, read_frame, write_frame,
 };
@@ -118,6 +119,12 @@ impl QuerySupervisor {
             .map(|(class, limits)| (*class, Arc::new(Semaphore::new(limits.slots))))
             .collect();
         let budget = usize::try_from(config.budget_bytes / MIB).unwrap_or(usize::MAX);
+        if !enforced() {
+            info!(
+                "Query workers run without an operating system memory limit: this cgroup is not \
+                 delegated, so their pool, resident watchdog and deadline bound them"
+            );
+        }
         Self {
             config,
             registrar,
@@ -210,6 +217,17 @@ async fn run_worker(
     let unavailable = |error: std::io::Error| QueryError::Unavailable(error.to_string());
     // Rust opens every other descriptor close-on-exec, so the pipes are all the child inherits.
     let mut child = worker_command(executable).spawn().map_err(unavailable)?;
+    // The worker is confined before it is sent anything; it holds no credential until then.
+    let _confinement = match confine(&child, request.limits.resident_bytes) {
+        Ok(confinement) => confinement,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(QueryError::Unavailable(format!(
+                "the worker was not confined: {error}"
+            )));
+        }
+    };
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (Some(input), Some(output), Some(errors)) = pipes else {
         let _ = child.kill();

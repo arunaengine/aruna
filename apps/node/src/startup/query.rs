@@ -81,11 +81,7 @@ mod bind {
             NodeCapabilities::User { .. } => SupervisorConfig::desktop(executable, endpoint, spill),
             _ => SupervisorConfig::server(executable, endpoint, spill),
         };
-        info!(
-            %address,
-            "Query workers read through the loopback S3 listener; their memory is bounded by \
-             their pool and a resident watchdog, not by a cgroup of their own"
-        );
+        info!(%address, "Query workers read through the loopback S3 listener");
         let supervisor = QuerySupervisor::new(settings, Arc::new(keys));
         Ok((Arc::new(supervisor), QueryListener { handle, stop }))
     }
