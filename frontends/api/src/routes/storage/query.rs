@@ -802,6 +802,27 @@ async fn run(state: &ServerState, grant: QueryGrant, task: QueryTask) -> ServerR
         .map_err(query_error)
 }
 
+/// Runs a catalog task in a slot SQL never takes; the grant admits no read or write.
+pub(crate) async fn run_catalog(
+    state: &ServerState,
+    auth: &AuthContext,
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
+    let runner = state.query_runner().ok_or_else(|| {
+        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
+    })?;
+    let now = unix_ms();
+    let grant = QueryGrant {
+        auth: auth.clone(),
+        reads: Vec::new(),
+        write: None,
+        expires_at_ms: now + INTERACTIVE_DEADLINE.as_millis() as u64,
+        issued_at_ms: now,
+    };
+    let output = runner.run(WorkClass::Catalog, grant, task).await;
+    output.map_err(query_error)
+}
+
 fn query_error(error: QueryError) -> ServerError {
     match error {
         QueryError::Refused(reason) => ServerError::BadRequestReason(reason),

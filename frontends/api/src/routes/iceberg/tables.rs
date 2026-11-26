@@ -1,0 +1,369 @@
+//! Creates, loads, commits and drops the tables of a namespace: `pointer.json` names the current
+//! metadata file, and a commit writes the next one create-only and moves the pointer by CAS.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::sync::Arc;
+
+use aruna_core::keyspaces::TABLE_RETIREMENT_KEYSPACE;
+use aruna_core::query::{QueryOutput, QueryTask};
+use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::storage::table_bucket::{
+    TABLES_PREFIX, TablePointer, namespace_key, pointer_key, retirement_key, table_root, valid_name,
+};
+use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
+use aruna_runner::driver::drive;
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ulid::Ulid;
+
+use super::namespaces::{is_raced, marker, marker_fence};
+use super::{Answer, IcebergError, Warehouse, internal, namespace_name};
+use crate::auth::RealmAuth;
+use crate::routes::storage::query::run_catalog;
+use crate::server::state::ServerState;
+
+type TablePath = Path<(String, String, String)>;
+
+fn no_table(namespace: &str, table: &str) -> IcebergError {
+    IcebergError::missing(
+        "NoSuchTableException",
+        format!("table {namespace}.{table} does not exist"),
+    )
+}
+
+fn no_namespace(namespace: &str) -> IcebergError {
+    IcebergError::missing(
+        "NoSuchNamespaceException",
+        format!("namespace {namespace} does not exist"),
+    )
+}
+
+/// The checked namespace and table names of a request path.
+fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
+    let namespace = namespace_name(std::slice::from_ref(namespace))?;
+    match valid_name(table) {
+        true => Ok((namespace, table)),
+        false => Err(IcebergError::bad(
+            "table names are lowercase letters, digits and underscores",
+        )),
+    }
+}
+
+fn table_path(namespace: &str, table: &str) -> String {
+    format!("{TABLES_PREFIX}{namespace}/{table}")
+}
+
+/// A table's pointer and its version, `None` when the table does not exist.
+async fn pointer(
+    warehouse: &Warehouse<'_>,
+    namespace: &str,
+    table: &str,
+) -> Answer<Option<(Ulid, TablePointer)>> {
+    let Some((version, bytes)) = warehouse.read(&pointer_key(namespace, table), None).await? else {
+        return Ok(None);
+    };
+    let pointer = TablePointer::from_json(&bytes).map_err(internal)?;
+    Ok(Some((version, pointer)))
+}
+
+/// The metadata JSON the pointer names, which must be one of its table's own files.
+async fn metadata(warehouse: &Warehouse<'_>, pointer: &TablePointer) -> Answer<String> {
+    let key = warehouse.key_of(&pointer.metadata_location);
+    let key = key.ok_or_else(|| internal("the pointer names a file of another bucket"))?;
+    let Some((_, bytes)) = warehouse.read(key, None).await? else {
+        return Err(internal("the pointer names a missing metadata file"));
+    };
+    String::from_utf8(bytes.to_vec()).map_err(internal)
+}
+
+/// The metadata file the worker built, checked to lie in `root`'s metadata folder.
+fn built(warehouse: &Warehouse<'_>, output: QueryOutput, root: &str) -> Answer<(String, String)> {
+    let QueryOutput::Metadata { location, json } = output else {
+        return Err(internal("the worker answered another task"));
+    };
+    let key = warehouse.key_of(&location).unwrap_or_default();
+    match key.starts_with(&format!("{root}metadata/")) {
+        true => Ok((key.to_string(), json)),
+        false => Err(internal("the worker named a file outside the table")),
+    }
+}
+
+fn loaded(location: &str, json: &str) -> Answer<Json<Value>> {
+    let metadata: Value = serde_json::from_str(json).map_err(internal)?;
+    Ok(Json(json!({
+        "metadata-location": location,
+        "metadata": metadata,
+        "config": {},
+    })))
+}
+
+fn unix_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis() as u64)
+}
+
+pub(super) async fn list(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace)): Path<(String, String)>,
+) -> Answer<Json<Value>> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let namespace = namespace_name(std::slice::from_ref(&namespace))?;
+    warehouse
+        .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
+        .await?;
+    if warehouse
+        .read(&namespace_key(namespace), None)
+        .await?
+        .is_none()
+    {
+        return Err(no_namespace(namespace));
+    }
+    let mut identifiers = Vec::new();
+    for table in warehouse
+        .children(&format!("{TABLES_PREFIX}{namespace}/"))
+        .await?
+    {
+        if valid_name(&table) && pointer(&warehouse, namespace, &table).await?.is_some() {
+            identifiers.push(json!({ "namespace": [namespace], "name": table }));
+        }
+    }
+    Ok(Json(json!({ "identifiers": identifiers })))
+}
+
+/// Creates a table at a location the server chooses, `_tables/<ns>/<table>/<table_uuid>`. The
+/// pointer is created with the namespace marker guarded, so a namespace drop never hides it.
+pub(super) async fn create(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace)): Path<(String, String)>,
+    Json(request): Json<Value>,
+) -> Answer<Json<Value>> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let table = request["name"].as_str().unwrap_or_default().to_string();
+    let (namespace, table) = names(&namespace, &table)?;
+    if request["stage-create"].as_bool() == Some(true) {
+        return Err(IcebergError::bad("staged table creation is not supported"));
+    }
+    if !request["location"].is_null() {
+        return Err(IcebergError::bad(
+            "the catalog chooses every table location",
+        ));
+    }
+    warehouse
+        .allow(&table_path(namespace, table), Permission::WRITE)
+        .await?;
+    let current = marker(&warehouse, namespace).await?;
+    if warehouse
+        .read(&namespace_key(namespace), None)
+        .await?
+        .is_none()
+    {
+        return Err(no_namespace(namespace));
+    }
+    let exists = || {
+        IcebergError::conflict(
+            "AlreadyExistsException",
+            format!("{namespace}.{table} exists"),
+        )
+    };
+    if pointer(&warehouse, namespace, table).await?.is_some() {
+        return Err(exists());
+    }
+    let table_uuid = uuid::Uuid::new_v4().to_string();
+    let root = table_root(namespace, table, &table_uuid);
+    let task = QueryTask::CreateTable {
+        request: request.to_string(),
+        location: warehouse.location(root.trim_end_matches('/')),
+        table_uuid: table_uuid.clone(),
+    };
+    let (key, json) = built(&warehouse, run_catalog(&state, &auth, task).await?, &root)?;
+    let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
+        operation.create_only()
+    });
+    stored.await?;
+    let pointer = TablePointer {
+        table_uuid,
+        format_version: 2,
+        sequence_number: 0,
+        metadata_location: warehouse.location(&key),
+        updated_at_ms: unix_ms(),
+    };
+    let (guards, receipts) = marker_fence(&prefix, namespace, current);
+    let bytes = pointer.to_json().map_err(internal)?;
+    let key = pointer_key(namespace, table);
+    let stored = warehouse.store(&key, bytes, |operation| {
+        operation.create_only().with_fence(guards, receipts)
+    });
+    if let Err(error) = stored.await {
+        if error.status != StatusCode::CONFLICT {
+            return Err(error);
+        }
+        // The name was taken, the namespace dropped, or another create moved the marker first.
+        if warehouse
+            .read(&namespace_key(namespace), None)
+            .await?
+            .is_none()
+        {
+            return Err(no_namespace(namespace));
+        }
+        return match self::pointer(&warehouse, namespace, table).await? {
+            Some(_) => Err(exists()),
+            None => Err(IcebergError::conflict(
+                "CommitFailedException",
+                "another change in the namespace came first; retry the create",
+            )),
+        };
+    }
+    loaded(&pointer.metadata_location, &json)
+}
+
+pub(super) async fn load(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace, table)): TablePath,
+) -> Answer<Json<Value>> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let (namespace, table) = names(&namespace, &table)?;
+    warehouse
+        .allow(&table_path(namespace, table), Permission::READ)
+        .await?;
+    let Some((_, pointer)) = pointer(&warehouse, namespace, table).await? else {
+        return Err(no_table(namespace, table));
+    };
+    let json = metadata(&warehouse, &pointer).await?;
+    loaded(&pointer.metadata_location, &json)
+}
+
+pub(super) async fn exists(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace, table)): TablePath,
+) -> Answer<StatusCode> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let (namespace, table) = names(&namespace, &table)?;
+    warehouse
+        .allow(&table_path(namespace, table), Permission::READ)
+        .await?;
+    match pointer(&warehouse, namespace, table).await? {
+        Some(_) => Ok(StatusCode::NO_CONTENT),
+        None => Err(no_table(namespace, table)),
+    }
+}
+
+/// Applies a commit: the worker checks its requirements against the metadata the pointer named,
+/// the next metadata file is written create-only, and the pointer moves only from that version.
+pub(super) async fn commit(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace, table)): TablePath,
+    Json(request): Json<Value>,
+) -> Answer<Json<Value>> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let (namespace, table) = names(&namespace, &table)?;
+    warehouse
+        .allow(&table_path(namespace, table), Permission::WRITE)
+        .await?;
+    let Some((head, current)) = pointer(&warehouse, namespace, table).await? else {
+        return Err(no_table(namespace, table));
+    };
+    let task = QueryTask::CommitTable {
+        metadata: metadata(&warehouse, &current).await?,
+        metadata_location: current.metadata_location.clone(),
+        commit: request.to_string(),
+    };
+    let root = table_root(namespace, table, &current.table_uuid);
+    let (key, json) = built(&warehouse, run_catalog(&state, &auth, task).await?, &root)?;
+    let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
+        operation.create_only()
+    });
+    stored.await?;
+    let next = TablePointer {
+        sequence_number: current.sequence_number + 1,
+        metadata_location: warehouse.location(&key),
+        updated_at_ms: unix_ms(),
+        ..current.clone()
+    };
+    // The replaced metadata file is retired with the pointer move, for collection after grace.
+    let replaced = warehouse
+        .key_of(&current.metadata_location)
+        .unwrap_or_default();
+    let retired = (
+        TABLE_RETIREMENT_KEYSPACE.to_string(),
+        retirement_key(&prefix, replaced).into(),
+    );
+    let bytes = next.to_json().map_err(internal)?;
+    let key = pointer_key(namespace, table);
+    let stored = warehouse.store(&key, bytes, |operation| {
+        (operation.with_expected_head(Some(head))).with_fence(Vec::new(), vec![retired])
+    });
+    stored.await.map_err(|error| match error.status {
+        StatusCode::CONFLICT => IcebergError::conflict(
+            "CommitFailedException",
+            "the table changed during the commit; retry on fresh metadata",
+        ),
+        _ => error,
+    })?;
+    Ok(Json(json!({
+        "metadata-location": next.metadata_location,
+        "metadata": serde_json::from_str::<Value>(&json).map_err(internal)?,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DropParams {
+    #[serde(default)]
+    purge_requested: bool,
+}
+
+/// Drops a table by covering its pointer. Its files are retired, never deleted here, so a
+/// requested purge happens after the grace period and never takes a version a release pins.
+pub(super) async fn drop(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((prefix, namespace, table)): TablePath,
+    Query(params): Query<DropParams>,
+) -> Answer<StatusCode> {
+    let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
+    let (namespace, table) = names(&namespace, &table)?;
+    warehouse
+        .allow(&table_path(namespace, table), Permission::WRITE)
+        .await?;
+    let Some((head, current)) = pointer(&warehouse, namespace, table).await? else {
+        return Err(no_table(namespace, table));
+    };
+    let root = table_root(namespace, table, &current.table_uuid);
+    let retired = (
+        TABLE_RETIREMENT_KEYSPACE.to_string(),
+        retirement_key(&prefix, &root).into(),
+    );
+    let delete = DeleteObjectOperation::new(DeleteObjectInput {
+        bucket: prefix.clone(),
+        key: pointer_key(namespace, table),
+        version_id: None,
+        group_id: warehouse.info.group_id,
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        deleted_by: auth.user_id,
+    })
+    .with_head(head)
+    .with_table(warehouse.write())
+    .with_restrictions(auth.path_restrictions.clone())
+    .with_fence(Vec::new(), vec![retired]);
+    match drive(delete, state.get_ctx().as_ref()).await {
+        Ok(_) => {
+            tracing::debug!(purge = params.purge_requested, %root, "A table was dropped");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(error) if is_raced(&error) => Err(IcebergError::conflict(
+            "CommitFailedException",
+            "the table changed while it was dropped",
+        )),
+        Err(error) => Err(internal(error)),
+    }
+}

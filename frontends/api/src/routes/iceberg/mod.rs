@@ -6,6 +6,7 @@
 mod config;
 mod error;
 mod namespaces;
+mod tables;
 mod warehouse;
 
 use std::sync::Arc;
@@ -29,5 +30,15 @@ pub fn routes() -> Router<Arc<ServerState>> {
         .route(
             namespace,
             (get(namespaces::load).head(namespaces::exists)).delete(namespaces::drop),
+        )
+        .route(
+            &format!("{namespace}/tables"),
+            get(tables::list).post(tables::create),
+        )
+        .route(
+            &format!("{namespace}/tables/{{table}}"),
+            (get(tables::load).head(tables::exists))
+                .post(tables::commit)
+                .delete(tables::drop),
         )
 }

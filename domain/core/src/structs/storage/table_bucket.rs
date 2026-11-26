@@ -60,6 +60,14 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// The retirement row of an object of `bucket` a commit or drop replaced: a later collection
+/// removes it once its grace has passed and no release pins it.
+pub fn retirement_key(bucket: &str, key: &str) -> Vec<u8> {
+    let mut row = marker_prefix(bucket);
+    row.extend_from_slice(key.as_bytes());
+    row
+}
+
 pub fn namespace_key(namespace: &str) -> String {
     format!("{TABLES_PREFIX}{namespace}/{NAMESPACE_FILE}")
 }
