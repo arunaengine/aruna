@@ -299,6 +299,8 @@ pub const PURGE_FENCE_KEYSPACE: &str = "s3_purge_fences";
 /// Table bucket completion receipts by upload id, bucket and key, kept for a day so a retried
 /// create-only completion replays its version and ETag.
 pub const UPLOAD_RECEIPT_KEYSPACE: &str = "table_upload_receipts";
+/// Expiring query results by due time and query id, with the version each one published.
+pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
 /// Durable inventory and batch counters for resumable permanent-purge jobs.
 pub const PURGE_CHECKPOINT_KEYSPACE: &str = "s3_purge_checkpoints";
 /// Linked-storage files a purge releases once its versions are gone, and its pause marker,
@@ -813,6 +815,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     UPLOAD_PART_KEYSPACE,
     PURGE_FENCE_KEYSPACE,
     UPLOAD_RECEIPT_KEYSPACE,
+    RESULT_EXPIRY_KEYSPACE,
     PURGE_CHECKPOINT_KEYSPACE,
     PURGE_FILES_KEYSPACE,
     REPLICATION_JOB_KEYSPACE,

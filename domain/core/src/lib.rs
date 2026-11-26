@@ -33,6 +33,7 @@ pub mod operation;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod operation_check;
 pub mod placement;
+pub mod query;
 pub mod reducer;
 pub mod register;
 pub mod repository;
