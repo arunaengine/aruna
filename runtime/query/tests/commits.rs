@@ -7,11 +7,11 @@ mod support;
 
 use std::sync::Arc;
 
+use futures::TryStreamExt;
+use iceberg::TableRequirement;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{DataFile, Operation};
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
-use iceberg::TableRequirement;
-use futures::TryStreamExt;
 use object_store::memory::InMemory;
 use support::{apply_commit, commit_snapshot, data_file, deleted_table, manifest, scan_ids};
 

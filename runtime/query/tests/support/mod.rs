@@ -17,8 +17,8 @@ use iceberg::io::{FileIO, FileIOBuilder};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, ManifestFile,
     ManifestListWriter, ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema,
-    Snapshot, SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadataBuilder,
-    Type, UnboundPartitionSpec,
+    Snapshot, SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadataBuilder, Type,
+    UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -52,7 +52,11 @@ pub fn ident() -> TableIdent {
     TableIdent::from_strs(["ns", "events"]).unwrap()
 }
 
-pub fn table_at(file_io: &FileIO, metadata: iceberg::spec::TableMetadata, location: String) -> Table {
+pub fn table_at(
+    file_io: &FileIO,
+    metadata: iceberg::spec::TableMetadata,
+    location: String,
+) -> Table {
     let table = Table::builder()
         .metadata(metadata)
         .metadata_location(location);
