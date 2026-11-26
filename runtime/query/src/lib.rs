@@ -3,5 +3,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod encode;
+mod execute;
 pub mod frames;
 pub mod storage;

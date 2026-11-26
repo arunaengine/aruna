@@ -1,0 +1,330 @@
+//! Runs one query task with DataFusion inside a worker: only the admitted files are tables, only
+//! read-only statements plan, and every byte is read through the loopback S3 endpoint.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use aruna_core::query::{
+    ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
+    QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
+};
+use datafusion::common::DataFusionError;
+use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::options::{ArrowReadOptions, JsonReadOptions};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::parquet::arrow::ParquetRecordBatchStreamBuilder;
+use datafusion::parquet::arrow::async_reader::ParquetObjectReader;
+use datafusion::parquet::file::statistics::Statistics;
+use datafusion::prelude::{
+    CsvReadOptions, DataFrame, ParquetReadOptions, SQLOptions, SessionConfig, SessionContext,
+};
+use object_store::aws::AmazonS3Builder;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
+use crate::encode::{columns, encode_all, failed, inline, json_lines};
+use crate::frames::{WorkerLimits, WorkerReply, WorkerRequest};
+
+/// Key characters kept as they are in an object URL; the rest is percent-encoded.
+const KEY_SAFE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn refused(error: impl std::fmt::Display) -> QueryError {
+    QueryError::Refused(error.to_string())
+}
+
+/// Runs the task of `request` and answers it.
+pub async fn execute(request: &WorkerRequest) -> WorkerReply {
+    run(&Worker::new(request)?, &request.task).await
+}
+
+async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
+    match task {
+        QueryTask::Inspect { file, offset, rows } => worker.inspect(file, *offset, *rows).await,
+        QueryTask::Sql {
+            sql,
+            tables,
+            inline_max_bytes,
+            format,
+            target,
+        } => {
+            for table in tables {
+                worker.register(table).await?;
+            }
+            let frame = worker.plan(sql).await?;
+            match target {
+                Some(target) => worker.materialize(frame, target).await,
+                None => inline(frame, *format, *inline_max_bytes).await,
+            }
+        }
+    }
+}
+
+struct Worker<'a> {
+    context: SessionContext,
+    request: &'a WorkerRequest,
+    stores: std::sync::Mutex<HashMap<String, Arc<dyn ObjectStore>>>,
+}
+
+impl<'a> Worker<'a> {
+    fn new(request: &'a WorkerRequest) -> Result<Self, QueryError> {
+        let context = session(&request.limits).map_err(failed)?;
+        Ok(Self {
+            context,
+            request,
+            stores: Default::default(),
+        })
+    }
+
+    /// Binds `bucket` to `store` instead of the loopback endpoint.
+    #[cfg(test)]
+    fn bind(&self, bucket: &str, store: Arc<dyn ObjectStore>) {
+        let url = url::Url::parse(&format!("s3://{bucket}")).unwrap();
+        self.context.register_object_store(&url, store.clone());
+        self.stores
+            .lock()
+            .unwrap()
+            .insert(bucket.to_string(), store);
+    }
+
+    /// The loopback client of `bucket`, registered with DataFusion on first use.
+    fn store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>, QueryError> {
+        let mut stores = self.stores.lock().map_err(failed)?;
+        if let Some(store) = stores.get(bucket) {
+            return Ok(store.clone());
+        }
+        let credential = &self.request.credential;
+        let store = AmazonS3Builder::new()
+            .with_endpoint(&self.request.endpoint)
+            .with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .with_region("us-east-1")
+            .with_bucket_name(bucket)
+            .with_access_key_id(&credential.access_key)
+            .with_secret_access_key(&credential.secret)
+            .build()
+            .map_err(failed)?;
+        let store: Arc<dyn ObjectStore> = Arc::new(store);
+        let url = url::Url::parse(&format!("s3://{bucket}")).map_err(refused)?;
+        self.context.register_object_store(&url, store.clone());
+        stores.insert(bucket.to_string(), store.clone());
+        Ok(store)
+    }
+
+    async fn frame(&self, files: &[InputFile]) -> Result<DataFrame, QueryError> {
+        let first = files
+            .first()
+            .ok_or_else(|| refused("a table names no file"))?;
+        if (files.iter())
+            .any(|file| (file.format, file.compression) != (first.format, first.compression))
+        {
+            return Err(refused(
+                "the files of one table must share a format and compression",
+            ));
+        }
+        let mut urls = Vec::with_capacity(files.len());
+        for file in files {
+            self.store(&file.bucket)?;
+            urls.push(object_url(file));
+        }
+        let compression = match first.compression {
+            FileCompression::None => FileCompressionType::UNCOMPRESSED,
+            FileCompression::Gzip => FileCompressionType::GZIP,
+            FileCompression::Zstd => FileCompressionType::ZSTD,
+        };
+        let context = &self.context;
+        let frame = match first.format {
+            FileFormat::Parquet => {
+                let options = ParquetReadOptions::new().file_extension("");
+                context.read_parquet(urls, options).await
+            }
+            FileFormat::Csv | FileFormat::Tsv => {
+                let delimiter = if first.format == FileFormat::Tsv {
+                    b'\t'
+                } else {
+                    b','
+                };
+                let options = CsvReadOptions::new()
+                    .delimiter(delimiter)
+                    .file_extension("");
+                let options = options.file_compression_type(compression);
+                context.read_csv(urls, options).await
+            }
+            FileFormat::JsonLines => {
+                let options = JsonReadOptions::default().file_extension("");
+                let options = options.file_compression_type(compression);
+                context.read_json(urls, options).await
+            }
+            FileFormat::ArrowIpc => {
+                let options = ArrowReadOptions {
+                    file_extension: "",
+                    ..Default::default()
+                };
+                context.read_arrow(urls, options).await
+            }
+        };
+        frame.map_err(failed)
+    }
+
+    async fn register(&self, table: &InputTable) -> Result<(), QueryError> {
+        let frame = self.frame(&table.files).await?;
+        let provider = frame.into_view();
+        self.context
+            .register_table(table.alias.as_str(), provider)
+            .map_err(refused)?;
+        Ok(())
+    }
+
+    /// Plans one statement; DDL, DML, `SET`-like statements and URL tables are refused.
+    async fn plan(&self, sql: &str) -> Result<DataFrame, QueryError> {
+        let options = SQLOptions::new()
+            .with_allow_ddl(false)
+            .with_allow_dml(false)
+            .with_allow_statements(false);
+        self.context
+            .sql_with_options(sql, options)
+            .await
+            .map_err(refused)
+    }
+
+    async fn inspect(&self, file: &InputFile, offset: u64, rows: u64) -> WorkerReply {
+        let frame = self.frame(std::slice::from_ref(file)).await?;
+        let columns = columns(frame.schema().as_arrow());
+        self.context
+            .register_table("inspected", frame.into_view())
+            .map_err(failed)?;
+        let sample = format!("SELECT * FROM inspected LIMIT {rows} OFFSET {offset}");
+        let frame = self.context.sql(&sample).await.map_err(failed)?;
+        let batches = frame.collect().await.map_err(failed)?;
+        let mut sample = Vec::new();
+        for batch in &batches {
+            for line in json_lines(batch)? {
+                sample.push(serde_json::from_slice(&line).map_err(failed)?);
+            }
+        }
+        let (row_count, row_groups) = match file.format {
+            FileFormat::Parquet => self.parquet_stats(file).await?,
+            _ => (None, Vec::new()),
+        };
+        Ok(QueryOutput::Inspected(FileReport {
+            format: file.format,
+            compression: file.compression,
+            columns,
+            row_count,
+            row_groups,
+            rows: sample,
+        }))
+    }
+
+    async fn parquet_stats(
+        &self,
+        file: &InputFile,
+    ) -> Result<(Option<u64>, Vec<RowGroupInfo>), QueryError> {
+        let store = self.store(&file.bucket)?;
+        let reader = ParquetObjectReader::new(store, Path::from(file.key.as_str()));
+        let builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(failed)?;
+        let metadata = builder.metadata();
+        let rows = u64::try_from(metadata.file_metadata().num_rows()).ok();
+        let groups = (metadata.row_groups().iter())
+            .map(|group| RowGroupInfo {
+                rows: u64::try_from(group.num_rows()).unwrap_or_default(),
+                bytes: u64::try_from(group.total_byte_size()).unwrap_or_default(),
+                columns: (group.columns().iter())
+                    .map(|column| {
+                        let stats = column.statistics();
+                        ColumnStats {
+                            column: column.column_path().string(),
+                            null_count: stats.and_then(Statistics::null_count_opt),
+                            min: stats.and_then(|stats| bound_text(stats, true)),
+                            max: stats.and_then(|stats| bound_text(stats, false)),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok((rows, groups))
+    }
+
+    /// Writes every row to the target key in one create request; the node checks the key is new.
+    async fn materialize(&self, frame: DataFrame, target: &ResultTarget) -> WorkerReply {
+        let store = self.store(&target.bucket)?;
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let batches = frame.collect().await.map_err(failed)?;
+        let row_count = batches.iter().map(|batch| batch.num_rows() as u64).sum();
+        let bytes = encode_all(&schema, &batches, target.format)?;
+        let size = bytes.len() as u64;
+        let path = Path::from(target.key.as_str());
+        match store.put(&path, PutPayload::from(bytes)).await {
+            Ok(_) => {}
+            Err(error @ object_store::Error::Precondition { .. }) => {
+                return Err(QueryError::Taken(error.to_string()));
+            }
+            Err(error) => return Err(failed(error)),
+        }
+        Ok(QueryOutput::Stored {
+            bucket: target.bucket.clone(),
+            key: target.key.clone(),
+            row_count,
+            bytes: size,
+        })
+    }
+}
+
+fn session(limits: &WorkerLimits) -> Result<SessionContext, DataFusionError> {
+    let pool = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
+    let spill = DiskManagerBuilder::default()
+        .with_mode(DiskManagerMode::Directories(vec![PathBuf::from(
+            &limits.spill_dir,
+        )]))
+        .with_max_temp_directory_size(limits.spill_bytes);
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(pool)))
+        .with_disk_manager_builder(spill)
+        .build_arc()?;
+    Ok(SessionContext::new_with_config_rt(
+        SessionConfig::new(),
+        runtime,
+    ))
+}
+
+fn object_url(file: &InputFile) -> String {
+    let segments = file
+        .key
+        .split('/')
+        .map(|segment| utf8_percent_encode(segment, KEY_SAFE).to_string());
+    format!(
+        "s3://{}/{}",
+        file.bucket,
+        segments.collect::<Vec<_>>().join("/")
+    )
+}
+
+/// A Parquet bound as text; byte arrays show as UTF-8 when they are.
+fn bound_text(stats: &Statistics, min: bool) -> Option<String> {
+    fn pick<T: ToString>(min: bool, low: Option<&T>, high: Option<&T>) -> Option<String> {
+        if min { low } else { high }.map(ToString::to_string)
+    }
+    match stats {
+        Statistics::Boolean(s) => pick(min, s.min_opt(), s.max_opt()),
+        Statistics::Int32(s) => pick(min, s.min_opt(), s.max_opt()),
+        Statistics::Int64(s) => pick(min, s.min_opt(), s.max_opt()),
+        Statistics::Float(s) => pick(min, s.min_opt(), s.max_opt()),
+        Statistics::Double(s) => pick(min, s.min_opt(), s.max_opt()),
+        Statistics::Int96(_) => None,
+        Statistics::ByteArray(s) => if min { s.min_opt() } else { s.max_opt() }
+            .and_then(|value| value.as_utf8().ok().map(str::to_string)),
+        Statistics::FixedLenByteArray(s) => if min { s.min_opt() } else { s.max_opt() }
+            .and_then(|value| value.as_utf8().ok().map(str::to_string)),
+    }
+}
