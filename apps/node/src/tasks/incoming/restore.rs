@@ -448,6 +448,10 @@ impl TaskQueues {
                 .reschedule_timer(TaskKey::DrainVfsCloses, Duration::ZERO)
                 .await;
         }
+        // Query results due while the node was down expire once the sweep runs.
+        handler
+            .reschedule_timer(TaskKey::QueryResultExpiry, Duration::ZERO)
+            .await;
         if context.blob_handle.is_some() {
             let arm = ArmSweepOperation::new(TaskKey::SweepHiddenBlobs);
             if let Err(error) = drive(arm, &context).await {

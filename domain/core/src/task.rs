@@ -111,6 +111,8 @@ pub enum TaskKey {
     PruneWorkflowRuns,
     /// Matches automation events and advances active automation firings.
     TickAutomations,
+    /// Closes due query result intents and purges the exact version each one published.
+    QueryResultExpiry,
 }
 
 impl TaskKey {
