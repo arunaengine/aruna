@@ -296,7 +296,7 @@ impl<'a> Worker<'a> {
         // Small results go up in one request, large ones as a multipart upload; both are fenced.
         let mut upload = BufWriter::new(store, Path::from(target.key.as_str()));
         let (mut row_count, mut size) = (0u64, 0u64);
-        let written: Result<(), QueryError> = async {
+        let streamed: Result<(), QueryError> = async {
             while let Some(batch) = stream.next().await {
                 let batch = batch.map_err(failed)?;
                 row_count += batch.num_rows() as u64;
@@ -306,15 +306,16 @@ impl<'a> Worker<'a> {
             }
             let bytes = encoder.finish()?;
             size += bytes.len() as u64;
-            upload.write_all(&bytes).await.map_err(upload_error)?;
-            upload.shutdown().await.map_err(upload_error)
+            upload.write_all(&bytes).await.map_err(upload_error)
         }
         .await;
-        if let Err(error) = written {
+        if let Err(error) = streamed {
             // An unfinished multipart upload is aborted, so no part outlives the query.
             let _ = upload.abort().await;
             return Err(error);
         }
+        // A refused completion leaves its upload to the stale upload sweep.
+        upload.shutdown().await.map_err(upload_error)?;
         Ok(QueryOutput::Stored {
             bucket: target.bucket.clone(),
             key: target.key.clone(),
