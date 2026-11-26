@@ -213,6 +213,18 @@ pub struct InputFile {
 pub struct InputTable {
     pub alias: String,
     pub files: Vec<InputFile>,
+    /// An Iceberg table instead of files.
+    #[serde(default)]
+    pub iceberg: Option<IcebergInput>,
+}
+
+/// An Iceberg table of a table bucket: the metadata file its pointer named, at a snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcebergInput {
+    pub bucket: String,
+    pub metadata_location: String,
+    /// The current snapshot when absent.
+    pub snapshot_id: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,6 +259,18 @@ pub enum QueryTask {
         inline_max_bytes: u64,
         format: ResultFormat,
         target: Option<ResultTarget>,
+    },
+    /// The first Iceberg metadata of a new table at `location` from a REST create request.
+    CreateTable {
+        request: String,
+        location: String,
+        table_uuid: String,
+    },
+    /// An Iceberg REST commit checked against and applied to the current metadata.
+    CommitTable {
+        metadata: String,
+        metadata_location: String,
+        commit: String,
     },
 }
 
@@ -304,6 +328,11 @@ pub enum QueryOutput {
         row_count: u64,
         bytes: u64,
     },
+    /// Table metadata as JSON and the file it is to be written to.
+    Metadata {
+        location: String,
+        json: String,
+    },
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +348,9 @@ pub enum QueryError {
     /// The result key has history, or the result expired before it was written.
     #[error("the result was not written: {0}")]
     Taken(String),
+    /// A commit requirement no longer holds; the client retries on fresh metadata.
+    #[error("the commit conflicts with the current table: {0}")]
+    Conflict(String),
     /// Every worker slot of the class is taken.
     #[error("too many queries are running; retry later")]
     Busy,

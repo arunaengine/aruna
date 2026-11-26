@@ -71,6 +71,16 @@ async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
                 None => inline(frame, *format, *inline_max_bytes).await,
             }
         }
+        QueryTask::CreateTable {
+            request,
+            location,
+            table_uuid,
+        } => crate::catalog::create_table(request, location, table_uuid),
+        QueryTask::CommitTable {
+            metadata,
+            metadata_location,
+            commit,
+        } => crate::catalog::commit_table(metadata, metadata_location, commit),
     }
 }
 
@@ -204,8 +214,10 @@ impl<'a> Worker<'a> {
     }
 
     async fn register(&self, table: &InputTable) -> Result<(), QueryError> {
-        let frame = self.frame(&table.files).await?;
-        let provider = frame.into_view();
+        let provider = match &table.iceberg {
+            Some(input) => crate::catalog::provider(self.store(&input.bucket)?, input).await?,
+            None => self.frame(&table.files).await?.into_view(),
+        };
         self.context
             .register_table(table.alias.as_str(), provider)
             .map_err(refused)?;

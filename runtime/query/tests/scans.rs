@@ -148,3 +148,35 @@ async fn scans_apply_deletes() {
         .map(|batch| batch.map_err(|error| Error::new(ErrorKind::Unexpected, error.to_string())));
     assert_eq!(ids(batches).await, [3, 4, 6]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sql_reads_snapshots() {
+    // SQL over a table opened at its metadata file applies its deletes, and an earlier snapshot
+    // still reads the rows it had.
+    let store = Arc::new(InMemory::new());
+    let (catalog, _) = deleted_table(&store).await;
+    let table = catalog.table();
+    let current = table.metadata().current_snapshot().unwrap();
+    let appended = current.parent_snapshot_id();
+    assert!(appended.is_some());
+    let rows = |snapshot_id| {
+        let input = aruna_core::query::IcebergInput {
+            bucket: support::BUCKET.to_string(),
+            metadata_location: table.metadata_location().unwrap().to_string(),
+            snapshot_id,
+        };
+        let store: Arc<dyn object_store::ObjectStore> = store.clone();
+        async move {
+            let provider = aruna_query::catalog::provider(store, &input).await.unwrap();
+            let context = SessionContext::new();
+            context.register_table("events", provider).unwrap();
+            let frame = context.sql("SELECT id FROM events").await.unwrap();
+            ids(stream::iter(
+                frame.collect().await.unwrap().into_iter().map(Ok),
+            ))
+            .await
+        }
+    };
+    assert_eq!(rows(None).await, vec![1, 3, 4, 6]);
+    assert_eq!(rows(appended).await, vec![1, 2, 3, 4, 5, 6]);
+}

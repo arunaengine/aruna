@@ -98,6 +98,7 @@ fn ids_table() -> InputTable {
             FileFormat::Parquet,
             FileCompression::None,
         )],
+        iceberg: None,
     }
 }
 
@@ -165,6 +166,7 @@ async fn joins_compressed_csv() {
             FileFormat::Csv,
             FileCompression::Gzip,
         )],
+        iceberg: None,
     };
     let text = "SELECT ids.id, more.name FROM ids JOIN more ON ids.id = more.id ORDER BY ids.id";
 
@@ -249,6 +251,7 @@ async fn stores_whole_result() {
                 FileFormat::Parquet,
                 FileCompression::None,
             )],
+            iceberg: None,
         }],
         1 << 20,
         None,

@@ -465,6 +465,7 @@ pub(crate) async fn answer_sql(
         tables.push(InputTable {
             alias: alias.clone(),
             files,
+            iceberg: None,
         });
     }
     let mut grant = grant(auth, bearer, (&info, incarnation), &bucket, keys);
@@ -532,9 +533,9 @@ pub(crate) async fn answer_sql(
             bytes,
             expires_at_ms,
         })),
-        QueryOutput::Inspected(_) => Err(ServerError::InternalError(
-            "the worker answered another task".to_string().into(),
-        )),
+        QueryOutput::Inspected(_) | QueryOutput::Metadata { .. } => Err(
+            ServerError::InternalError("the worker answered another task".to_string().into()),
+        ),
     }
 }
 
@@ -805,6 +806,7 @@ fn query_error(error: QueryError) -> ServerError {
     match error {
         QueryError::Refused(reason) => ServerError::BadRequestReason(reason),
         QueryError::Taken(reason) => ServerError::PreconditionFailed(reason),
+        QueryError::Conflict(reason) => ServerError::Conflict(reason),
         QueryError::Failed(reason) => {
             ServerError::Refused(StatusCode::UNPROCESSABLE_ENTITY, "query_failed", reason)
         }
