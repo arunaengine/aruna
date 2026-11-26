@@ -25,6 +25,7 @@ pub mod purge_steps;
 pub mod read;
 mod refresh;
 pub mod release;
+pub mod unpinned;
 pub mod replica_shares;
 pub mod search_scan;
 pub mod sharding;
