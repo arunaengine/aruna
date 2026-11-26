@@ -1,0 +1,257 @@
+//! Tests the worker's DataFusion tasks over an in-memory bucket: refused statements, inspection,
+//! the inline byte cap and stored results.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::io::Write as _;
+
+use aruna_core::query::{QueryCredential, ResultFormat};
+use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use object_store::memory::InMemory;
+
+use super::*;
+
+fn request(spill: &tempfile::TempDir) -> WorkerRequest {
+    WorkerRequest {
+        endpoint: "http://127.0.0.1:9".to_string(),
+        credential: QueryCredential {
+            access_key: "AQRYTEST".to_string(),
+            secret: "secret".to_string(),
+        },
+        limits: WorkerLimits {
+            memory_bytes: 64 << 20,
+            resident_bytes: 1 << 30,
+            spill_bytes: 64 << 20,
+            spill_dir: spill.path().display().to_string(),
+        },
+        task: QueryTask::Inspect {
+            file: input("unused.csv", FileFormat::Csv, FileCompression::None),
+            offset: 0,
+            rows: 0,
+        },
+    }
+}
+
+fn input(key: &str, format: FileFormat, compression: FileCompression) -> InputFile {
+    InputFile {
+        bucket: "data".to_string(),
+        key: key.to_string(),
+        format,
+        compression,
+    }
+}
+
+fn batch(ids: Vec<i64>) -> RecordBatch {
+    let names: StringArray = ids.iter().map(|id| Some(format!("row {id}"))).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids)), Arc::new(names)];
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// A worker whose bucket `data` holds a Parquet file of ids 1 to 100 and a gzipped CSV.
+async fn worker(request: &WorkerRequest) -> Worker<'_> {
+    let store = Arc::new(InMemory::new());
+    let parquet = encode_all(
+        &batch(vec![0]).schema(),
+        &[batch((1..=100).collect())],
+        ResultFormat::Parquet,
+    );
+    store
+        .put(&Path::from("runs/ids.parquet"), parquet.unwrap().into())
+        .await
+        .unwrap();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(b"id,name\n7,seven\n8,eight\n").unwrap();
+    let csv = gzip.finish().unwrap();
+    store
+        .put(&Path::from("runs/more.csv.gz"), csv.into())
+        .await
+        .unwrap();
+    let worker = Worker::new(request).unwrap();
+    worker.bind("data", store);
+    worker
+}
+
+fn sql(text: &str, tables: Vec<InputTable>, cap: u64, target: Option<ResultTarget>) -> QueryTask {
+    QueryTask::Sql {
+        sql: text.to_string(),
+        tables,
+        inline_max_bytes: cap,
+        format: ResultFormat::Json,
+        target,
+    }
+}
+
+fn ids_table() -> InputTable {
+    InputTable {
+        alias: "ids".to_string(),
+        files: vec![input(
+            "runs/ids.parquet",
+            FileFormat::Parquet,
+            FileCompression::None,
+        )],
+    }
+}
+
+#[tokio::test]
+async fn refuses_writing_statements() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    for statement in [
+        "CREATE EXTERNAL TABLE t STORED AS CSV LOCATION 'file:///etc/passwd'",
+        "COPY (SELECT 1) TO 'file:///tmp/out.csv'",
+        "INSERT INTO ids VALUES (1, 'x')",
+        "SET datafusion.execution.batch_size = 1",
+        "SELECT * FROM 'file:///etc/passwd'",
+        "SELECT 1; SELECT 2",
+    ] {
+        let task = sql(statement, vec![ids_table()], 1 << 20, None);
+        let refused = run(&worker, &task).await;
+        assert!(
+            matches!(refused, Err(QueryError::Refused(_))),
+            "{statement}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inspects_parquet_file() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let task = QueryTask::Inspect {
+        file: input(
+            "runs/ids.parquet",
+            FileFormat::Parquet,
+            FileCompression::None,
+        ),
+        offset: 10,
+        rows: 2,
+    };
+
+    let Ok(QueryOutput::Inspected(report)) = run(&worker, &task).await else {
+        panic!("expected a report")
+    };
+
+    assert_eq!(report.row_count, Some(100));
+    assert_eq!(report.columns[0].name, "id");
+    let stats = &report.row_groups[0].columns[0];
+    assert_eq!(
+        (stats.min.as_deref(), stats.max.as_deref()),
+        (Some("1"), Some("100"))
+    );
+    assert_eq!(report.rows.len(), 2);
+    assert_eq!(report.rows[0]["id"], 11);
+}
+
+#[tokio::test]
+async fn joins_compressed_csv() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let more = InputTable {
+        alias: "more".to_string(),
+        files: vec![input(
+            "runs/more.csv.gz",
+            FileFormat::Csv,
+            FileCompression::Gzip,
+        )],
+    };
+    let text = "SELECT ids.id, more.name FROM ids JOIN more ON ids.id = more.id ORDER BY ids.id";
+
+    let answer = run(&worker, &sql(text, vec![ids_table(), more], 1 << 20, None)).await;
+
+    let Ok(QueryOutput::Rows {
+        data,
+        row_count,
+        truncated,
+        ..
+    }) = answer
+    else {
+        panic!("expected rows, got {answer:?}")
+    };
+    let rows: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!((row_count, truncated), (2, false));
+    assert_eq!(rows[1]["name"], "eight");
+}
+
+#[tokio::test]
+async fn inline_cap_truncates() {
+    // The answer never passes the cap, so the node decides the response before any header.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    // Arrow IPC spends a few hundred bytes on its schema and batch framing.
+    for (format, cap) in [(ResultFormat::Json, 600), (ResultFormat::ArrowIpc, 1500)] {
+        let worker = worker(&request).await;
+        let task = QueryTask::Sql {
+            sql: "SELECT * FROM ids ORDER BY id".to_string(),
+            tables: vec![ids_table()],
+            inline_max_bytes: cap,
+            format,
+            target: None,
+        };
+
+        let answer = run(&worker, &task).await;
+
+        let Ok(QueryOutput::Rows {
+            data,
+            row_count,
+            truncated,
+            ..
+        }) = answer
+        else {
+            panic!("expected rows, got {answer:?}")
+        };
+        assert!(
+            truncated && row_count > 0 && row_count < 100,
+            "{format:?} {row_count}"
+        );
+        assert!(data.len() as u64 <= cap, "{format:?} {}", data.len());
+    }
+}
+
+#[tokio::test]
+async fn stores_whole_result() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let target = ResultTarget {
+        bucket: "data".to_string(),
+        key: "_query_results/q.parquet".to_string(),
+        format: ResultFormat::Parquet,
+    };
+
+    let answer = run(
+        &worker,
+        &sql("SELECT * FROM ids", vec![ids_table()], 10, Some(target)),
+    )
+    .await;
+
+    let Ok(QueryOutput::Stored { row_count, .. }) = answer else {
+        panic!("expected a stored result, got {answer:?}")
+    };
+    assert_eq!(row_count, 100);
+    let check = sql(
+        "SELECT count(*) AS n FROM stored",
+        vec![InputTable {
+            alias: "stored".to_string(),
+            files: vec![input(
+                "_query_results/q.parquet",
+                FileFormat::Parquet,
+                FileCompression::None,
+            )],
+        }],
+        1 << 20,
+        None,
+    );
+    let Ok(QueryOutput::Rows { data, .. }) = run(&worker, &check).await else {
+        panic!("expected rows")
+    };
+    let rows: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(rows[0]["n"], 100);
+}

@@ -328,3 +328,7 @@ fn bound_text(stats: &Statistics, min: bool) -> Option<String> {
             .and_then(|value| value.as_utf8().ok().map(str::to_string)),
     }
 }
+
+#[cfg(test)]
+#[path = "execute_tests.rs"]
+mod tests;
