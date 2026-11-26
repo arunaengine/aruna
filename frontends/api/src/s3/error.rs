@@ -625,6 +625,14 @@ impl IntoS3Error for CompleteUploadError {
                 quota_exceeded_error(limit, usage)
             }
             CompleteUploadError::UsageRebuilding => usage_rebuilding_error(),
+            CompleteUploadError::ObjectExists => s3_error!(
+                PreconditionFailed,
+                "An object exists at this key; If-None-Match: * allows only a new key"
+            ),
+            CompleteUploadError::ReceiptMismatch => s3_error!(
+                PreconditionFailed,
+                "This upload was already completed with other parts"
+            ),
             CompleteUploadError::PolicyGate(ref error) => {
                 policy_gate_error(error, "CompleteMultipartUpload")
             }

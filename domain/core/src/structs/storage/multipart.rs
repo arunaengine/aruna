@@ -13,7 +13,7 @@ use crate::types::GroupId;
 use crate::user::id::UserId;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -171,6 +171,59 @@ impl MultipartPartKey {
 
     pub fn prefix(upload_id: Ulid) -> Result<Vec<u8>, ConversionError> {
         Ok(postcard::to_allocvec(&upload_id)?)
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+/// How long a completion receipt replays its upload; the upload sweep drops it afterwards.
+pub const RECEIPT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Names the completion receipt of one upload of one key.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UploadReceiptKey {
+    pub upload_id: Ulid,
+    pub bucket: String,
+    pub key: String,
+}
+
+impl UploadReceiptKey {
+    pub fn new(upload_id: Ulid, bucket: &str, key: &str) -> Self {
+        Self {
+            upload_id,
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+}
+
+/// What a create-only completion published, committed with its head. A retry naming the same
+/// parts replays this answer; one naming other parts is refused.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UploadReceipt {
+    /// BLAKE3 of the completed part numbers and their ETags.
+    pub parts_digest: [u8; 32],
+    pub version_id: Ulid,
+    pub location: BackendLocation,
+    pub checksum_type: MultipartChecksumType,
+    pub response_hashes: BTreeMap<String, Vec<u8>>,
+    pub part_count: u64,
+    pub expires_at_ms: u64,
+}
+
+impl UploadReceipt {
+    pub fn expired(&self, now_ms: u64) -> bool {
+        now_ms >= self.expires_at_ms
     }
 
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {

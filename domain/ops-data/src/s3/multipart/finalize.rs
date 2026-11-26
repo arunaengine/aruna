@@ -220,6 +220,9 @@ impl CompleteUploadOperation {
         self.released_bytes = head
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.key))
             .unwrap_or(0);
+        if self.create_only && self.was_live {
+            return Err(CompleteUploadError::ObjectExists);
+        }
         let existing = self.existing_pointer.clone();
         self.write_current_lookup(existing.as_ref())
     }
@@ -697,8 +700,17 @@ impl CompleteUploadOperation {
         }
     }
 
-    /// The finalize's result; the transaction commits with it.
-    fn finish_finalize(&mut self) -> Turn {
+    /// The finalize's result; the transaction commits with it and with its receipt.
+    pub(super) fn finish_finalize(&mut self) -> Turn {
+        let result = self.finalize_result()?;
+        if !self.receipt {
+            return Ok(self.observed(result));
+        }
+        let row = self.receipt_row(&result)?;
+        self.call(CompleteUploadState::WriteReceipt, IoCall::Write(vec![row]))
+    }
+
+    pub(super) fn finalize_result(&self) -> Result<CompleteUploadResult, CompleteUploadError> {
         let location = self.final_location.clone();
         let location = location.ok_or(CompleteUploadError::CompleteUploadFailed)?;
         let version_id = self.version_id;
@@ -707,22 +719,26 @@ impl CompleteUploadOperation {
             MultipartChecksumType::FullObject => location.hashes.clone(),
             MultipartChecksumType::Composite => self.composite_hashes.clone(),
         };
-        let output = CompleteUploadResult {
+        Ok(CompleteUploadResult {
             location,
             version_id,
             checksum_type: self.input.checksum_type,
             response_hashes,
             part_count: self.resolved_parts.len(),
-        };
+        })
+    }
+
+    /// The finalize's `output`, with the head observation of a key that has a pointer now.
+    pub(super) fn observed(&self, output: CompleteUploadResult) -> Next<CompleteUploadResult> {
         if self.head_pointer.is_some()
             && let Some(observe) =
                 crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
         {
-            return Ok(Next::Then {
+            return Next::Then {
                 output,
                 calls: vec![observe],
-            });
+            };
         }
-        Ok(Next::Done(output))
+        Next::Done(output)
     }
 }

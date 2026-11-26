@@ -32,6 +32,8 @@ pub struct CompletionRequest {
     checksum_type: MultipartChecksumType,
     checksum_type_explicit: bool,
     object_size: Option<u64>,
+    /// `If-None-Match: *`: a conditional request never joins an unconditional completion.
+    create_only: bool,
 }
 
 /// The checksum a CompleteMultipartUpload declares: its algorithm, type and whether the type
@@ -67,7 +69,13 @@ impl CompletionRequest {
             checksum_type: declared.checksum_type,
             checksum_type_explicit: declared.explicit,
             object_size,
+            create_only: false,
         }
+    }
+
+    pub fn with_create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
+        self
     }
 }
 

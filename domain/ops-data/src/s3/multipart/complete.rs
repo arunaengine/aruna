@@ -30,7 +30,7 @@ use aruna_core::keyspaces::{
     BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE, NODE_SUBJECT_KEYSPACE,
     OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PENDING_LOCATION_KEYSPACE,
     PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE,
-    UPLOAD_PART_KEYSPACE,
+    UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::managed_copy::{CopyRegistration, ManagedCopyError, register_entry};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -60,7 +60,7 @@ use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::multipart::{
     MAX_PART_SIZE, MultipartChecksumType, MultipartObjectKey, MultipartObjectPart,
     MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
-    MultipartUploadStatus, WorkingShare,
+    MultipartUploadStatus, RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey, WorkingShare,
 };
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication_queue::{
@@ -95,6 +95,8 @@ const CONFLICT_RETRIES: u8 = 8;
 #[derive(Debug, Eq, PartialEq)]
 pub enum CompleteUploadState {
     Init,
+    /// Reads the receipt of an earlier create-only completion of this upload.
+    ReadReceipt,
     /// Marks the upload completing in its own transaction.
     MarkUpload,
     /// Reads which key the rule recorded at the path of a same-name object.
@@ -167,6 +169,8 @@ pub enum CompleteUploadState {
     UpdateUsage,
     /// Closes the upload in the inventory of a distributed bucket before a registered commit.
     CloseInventory,
+    /// Records the receipt of a create-only completion with its publication.
+    WriteReceipt,
     /// The finalize failed; only the cleanup in `abort` remains.
     Error,
 }
@@ -243,6 +247,10 @@ pub enum CompleteUploadError {
     BucketKey(#[from] BucketKeyError),
     #[error("usage counters are being rebuilt; retry later")]
     UsageRebuilding,
+    #[error("an object exists at this key")]
+    ObjectExists,
+    #[error("the upload was completed with other parts")]
+    ReceiptMismatch,
 }
 
 impl From<UploadTargetError> for CompleteUploadError {
@@ -404,6 +412,10 @@ pub struct CompleteUploadOperation {
     version_origin: Option<VersionOrigin>,
     watch_present: bool,
     rolled_back: bool,
+    /// Refuses to replace a live object (`If-None-Match: *`).
+    create_only: bool,
+    /// Commits a receipt with the publication and replays it for a retry.
+    receipt: bool,
 }
 
 impl CompleteUploadOperation {
@@ -472,7 +484,23 @@ impl CompleteUploadOperation {
             version_origin: None,
             watch_present: false,
             rolled_back: false,
+            create_only: false,
+            receipt: false,
         }
+    }
+
+    /// Refuses the completion with `ObjectExists` while a live object holds the key.
+    pub fn create_only(mut self) -> Self {
+        self.create_only = true;
+        self
+    }
+
+    /// Creates only and commits a receipt with the publication, so a retry naming the same parts
+    /// replays the original version and ETag. Table buckets complete this way.
+    pub fn with_receipt(mut self) -> Self {
+        self.create_only = true;
+        self.receipt = true;
+        self
     }
 
     /// The origin the completed version records; an upload without a client by default.
@@ -643,6 +671,58 @@ impl CompleteUploadOperation {
             self.input.node_id,
             self.input.bucket.clone(),
             self.input.key.clone(),
+        ))
+    }
+
+    fn receipt_key(&self) -> Result<Key, CompleteUploadError> {
+        let input = &self.input;
+        let key = UploadReceiptKey::new(input.upload_id, &input.bucket, &input.key);
+        Ok(key.to_bytes()?.into())
+    }
+
+    fn read_receipt(&mut self) -> Turn {
+        let read = read_row(UPLOAD_RECEIPT_KEYSPACE, self.receipt_key()?);
+        self.call(CompleteUploadState::ReadReceipt, read)
+    }
+
+    /// The upload record is gone once a completion committed, so its receipt answers a retry.
+    fn receipt_read(&mut self, value: Option<Value>) -> Turn {
+        let receipt = value.map(|value| UploadReceipt::from_bytes(&value));
+        let receipt = receipt.transpose()?;
+        let Some(receipt) = receipt.filter(|receipt| !receipt.expired(self.input.now_ms)) else {
+            return self.mark_upload();
+        };
+        if receipt.parts_digest != parts_digest(&self.input.completed_parts) {
+            return Err(CompleteUploadError::ReceiptMismatch);
+        }
+        Ok(Next::Done(CompleteUploadResult {
+            location: receipt.location,
+            version_id: receipt.version_id,
+            checksum_type: receipt.checksum_type,
+            response_hashes: receipt.response_hashes.into_iter().collect(),
+            part_count: usize::try_from(receipt.part_count).unwrap_or(usize::MAX),
+        }))
+    }
+
+    /// The receipt row of `result`, committed in the finalize transaction.
+    pub(super) fn receipt_row(
+        &self,
+        result: &CompleteUploadResult,
+    ) -> Result<(String, Key, Value), CompleteUploadError> {
+        let receipt = UploadReceipt {
+            parts_digest: parts_digest(&self.input.completed_parts),
+            version_id: result.version_id,
+            location: result.location.clone(),
+            checksum_type: result.checksum_type,
+            response_hashes: result.response_hashes.clone().into_iter().collect(),
+            part_count: result.part_count as u64,
+            expires_at_ms: self.input.now_ms.saturating_add(RECEIPT_TTL_MS),
+        };
+        let value = receipt.to_bytes()?.into();
+        Ok((
+            UPLOAD_RECEIPT_KEYSPACE.to_string(),
+            self.receipt_key()?,
+            value,
         ))
     }
 
@@ -1027,6 +1107,8 @@ impl CompleteUploadOperation {
         child.plain_etag = self.plain_etag.clone();
         child.written_intent = self.written_intent.clone();
         child.version_origin = self.version_origin.clone();
+        child.create_only = self.create_only;
+        child.receipt = self.receipt;
         child
     }
 
@@ -1119,15 +1201,17 @@ impl Operation for CompleteUploadOperation {
     type Error = CompleteUploadError;
 
     fn first(&mut self) -> Turn {
-        match self.finalizing {
-            true => self.read_publication(),
-            false => self.mark_upload(),
+        match (self.finalizing, self.receipt) {
+            (true, _) => self.read_publication(),
+            (false, true) => self.read_receipt(),
+            (false, false) => self.mark_upload(),
         }
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
         match self.state {
             CompleteUploadState::Init => self.first(),
+            CompleteUploadState::ReadReceipt => self.receipt_read(result.value()?),
             CompleteUploadState::MarkUpload => self.upload_marked(result),
             CompleteUploadState::ReadPlainOwner => self.plain_owner(result.value()?),
             CompleteUploadState::StatPlain => self.plain_stat(result.event()?),
@@ -1232,6 +1316,10 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::EnforceQuota => self.handle_enforce_quota(result),
             CompleteUploadState::UpdateUsage => self.handle_usage_update(result),
             CompleteUploadState::CloseInventory => self.handle_inventory_closed(result),
+            CompleteUploadState::WriteReceipt => {
+                result.done()?;
+                Ok(self.observed(self.finalize_result()?))
+            }
             CompleteUploadState::Error => Err(CompleteUploadError::InvalidOperationState),
         }
     }
@@ -1250,6 +1338,8 @@ impl Operation for CompleteUploadOperation {
                 | CompleteUploadError::UploadTargetMismatch
                 | CompleteUploadError::UploadNotOpen
                 | CompleteUploadError::CompletionInProgress
+                | CompleteUploadError::ObjectExists
+                | CompleteUploadError::ReceiptMismatch
         )
     }
 
@@ -1336,6 +1426,19 @@ fn cleanup_key(work: &BlobCleanupWork, fresh: Ulid) -> Key {
         }
         _ => fresh.to_bytes().to_vec().into(),
     }
+}
+
+/// BLAKE3 over the part numbers and unquoted ETags a completion names, in request order.
+fn parts_digest(parts: &[CompleteMultipartPart]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(&part.part_number.to_be_bytes());
+        let etag = part.etag.as_deref().map(|etag| etag.trim_matches('"'));
+        let etag = etag.unwrap_or_default().as_bytes();
+        hasher.update(&(etag.len() as u64).to_be_bytes());
+        hasher.update(etag);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// The marked record and the checksum type the completion uses.

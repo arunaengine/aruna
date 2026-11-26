@@ -2024,3 +2024,179 @@ mod decisions {
         assert_eq!(turn.err(), Some(PolicyGateError::Drift.into()));
     }
 }
+
+/// A completion naming two parts, with one ETag quoted the way clients send it.
+fn receipt_input() -> CompleteUploadInput {
+    let mut input = finalize_input();
+    input.completed_parts = [(1, "\"aa\""), (2, "bb")]
+        .map(|(part_number, etag): (u16, &str)| CompleteMultipartPart {
+            part_number,
+            etag: Some(etag.to_string()),
+            expected_checksums: Vec::new(),
+        })
+        .to_vec();
+    input
+}
+
+fn stored_receipt(parts: &[CompleteMultipartPart], expires_at_ms: u64) -> Option<Value> {
+    let receipt = UploadReceipt {
+        parts_digest: parts_digest(parts),
+        version_id: Ulid::from_parts(9, 9),
+        location: hashed(composed_location(Ulid::from_parts(8, 8))),
+        checksum_type: MultipartChecksumType::FullObject,
+        response_hashes: [(HASH_MD5.to_string(), vec![1u8; 16])].into(),
+        part_count: 2,
+        expires_at_ms,
+    };
+    Some(receipt.to_bytes().unwrap().into())
+}
+
+#[test]
+fn receipt_replays_completion() {
+    // The record is gone after the first completion, so only the receipt can answer a retry.
+    let input = receipt_input();
+    let mut operation = CompleteUploadOperation::new(input.clone()).with_receipt();
+    assert_eq!(read_spaces(&operation.first()), [UPLOAD_RECEIPT_KEYSPACE]);
+    let mut unquoted = input.completed_parts.clone();
+    unquoted[0].etag = Some("aa".to_string());
+
+    let turn = operation.next(values(vec![stored_receipt(&unquoted, TEST_NOW_MS + 1)]));
+
+    let Ok(Next::Done(result)) = turn else {
+        panic!("expected the replayed result, got {turn:?}")
+    };
+    assert_eq!(result.version_id, Ulid::from_parts(9, 9));
+    assert_eq!(
+        result.location.hashes.get(HASH_BLAKE3),
+        Some(&vec![7u8; 32])
+    );
+    assert_eq!(result.response_hashes.get(HASH_MD5), Some(&vec![1u8; 16]));
+    assert_eq!(result.part_count, 2);
+    assert!(operation.abort().is_empty());
+}
+
+#[test]
+fn receipt_refuses_parts() {
+    let input = receipt_input();
+    let mut operation = CompleteUploadOperation::new(input.clone()).with_receipt();
+    operation.first().unwrap();
+    let other = &input.completed_parts[..1];
+
+    let turn = operation.next(values(vec![stored_receipt(other, TEST_NOW_MS + 1)]));
+
+    assert_eq!(turn.err(), Some(CompleteUploadError::ReceiptMismatch));
+    assert!(operation.abort().is_empty());
+}
+
+#[test]
+fn expired_receipt_ignored() {
+    // A receipt past its day replays nothing; the completion runs as if it were absent.
+    let input = receipt_input();
+    let mut operation = CompleteUploadOperation::new(input.clone()).with_receipt();
+    operation.first().unwrap();
+
+    let turn = operation.next(values(vec![stored_receipt(
+        &input.completed_parts,
+        TEST_NOW_MS,
+    )]));
+
+    assert!(starts_child(&turn));
+    assert_eq!(operation.state, CompleteUploadState::MarkUpload);
+}
+
+#[test]
+fn unconditional_skips_receipt() {
+    let mut operation = CompleteUploadOperation::new(receipt_input()).create_only();
+
+    assert!(starts_child(&operation.first()));
+}
+
+/// The finalize child of a create-only completion, at its liveness read.
+fn create_only_child(receipt: bool) -> CompleteUploadOperation {
+    let input = receipt_input();
+    let mut parent = CompleteUploadOperation::new(input.clone()).create_only();
+    if receipt {
+        parent = parent.with_receipt();
+    }
+    parent.upload_record = Some(open_upload_record(&input));
+    parent.composed_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    let mut child = parent.finalize_child();
+    child.state = CompleteUploadState::ReadLivenessVersion;
+    child
+}
+
+fn head_version(deleted: bool) -> Option<Value> {
+    let created_by = finalize_input().created_by;
+    let version = match deleted {
+        true => BlobVersion::deleted(SystemTime::UNIX_EPOCH, created_by),
+        false => BlobVersion::materialized(
+            [7u8; 32],
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            SystemTime::UNIX_EPOCH,
+            created_by,
+            None,
+        ),
+    };
+    Some(version.to_bytes().unwrap().into())
+}
+
+#[test]
+fn refuses_live_object() {
+    // `If-None-Match: *` holds only for a new key: the finalize read of the head refuses it.
+    for receipt in [false, true] {
+        let mut child = create_only_child(receipt);
+
+        let turn = child.next(values(vec![head_version(false)]));
+
+        assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
+        assert!(child.abort().is_empty());
+    }
+}
+
+#[test]
+fn replaces_delete_marker() {
+    // A delete marker is no live object, so a create-only completion may publish over it.
+    let mut child = create_only_child(false);
+
+    let turn = child.next(values(vec![head_version(true)]));
+
+    assert!(!child.was_live);
+    let [(space, _, _)] = written(&turn) else {
+        panic!("expected the head write, got {turn:?}")
+    };
+    assert_eq!(space, BLOB_HEAD_KEYSPACE);
+}
+
+#[test]
+fn finalize_commits_receipt() {
+    // The receipt is written in the finalize transaction, after every other row, so it exists
+    // exactly when the publication does.
+    let mut child = create_only_child(true);
+    let location = hashed(composed_location(Ulid::from_parts(8, 8)));
+    child.final_location = Some(location.clone());
+    child.version_id = Some(Ulid::from_parts(9, 9));
+    child.resolved_parts = vec![part_record(1, 5), part_record(2, 5)];
+
+    let turn = child.finish_finalize();
+
+    let [(space, key, value)] = written(&turn) else {
+        panic!("expected one receipt row, got {turn:?}")
+    };
+    assert_eq!(space, UPLOAD_RECEIPT_KEYSPACE);
+    assert_eq!(key, &child.receipt_key().unwrap());
+    let receipt = UploadReceipt::from_bytes(value).unwrap();
+    assert_eq!(
+        receipt.parts_digest,
+        parts_digest(&receipt_input().completed_parts)
+    );
+    assert_eq!(receipt.version_id, Ulid::from_parts(9, 9));
+    assert_eq!(receipt.expires_at_ms, TEST_NOW_MS + RECEIPT_TTL_MS);
+    let Ok(Next::Done(result)) = child.next(IoResult::Done) else {
+        panic!("expected the finalize result")
+    };
+    assert_eq!(
+        (result.version_id, result.location),
+        (receipt.version_id, location)
+    );
+}

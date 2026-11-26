@@ -616,12 +616,14 @@ pub(super) async fn complete_multipart_upload(
         checksum_type,
         explicit: checksum_request.checksum_type_declared,
     };
+    let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let request = CompletionRequest::new(
         &completed_parts,
         &checksum_request.expected,
         declared,
         object_size,
-    );
+    )
+    .with_create_only(create_only);
     let mut operation = CompleteUploadOperation::new(CompleteUploadInput {
         bucket: req.input.bucket.clone(),
         key: req.input.key.clone(),
@@ -648,6 +650,9 @@ pub(super) async fn complete_multipart_upload(
     ));
     if let Some(gate) = gate {
         operation = operation.with_gate(gate);
+    }
+    if create_only {
+        operation = operation.create_only();
     }
 
     // The completion outlives its request: a dropped connection must not
