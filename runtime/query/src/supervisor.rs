@@ -282,3 +282,7 @@ fn stderr_tail(mut errors: ChildStderr) -> String {
     }
     String::from_utf8_lossy(&tail).into_owned()
 }
+
+#[cfg(all(test, unix))]
+#[path = "supervisor_tests.rs"]
+mod tests;
