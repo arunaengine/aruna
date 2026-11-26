@@ -506,6 +506,7 @@ fn shutdown_sequence(
         https: None,
         smb: None,
         nfs: None,
+        query: None,
         monitoring: None,
         task_handle: aruna_scheduler::TaskHandle::new(),
         jobs_runtime: aruna_runner::jobs::runtime::JobsRuntime::new(),

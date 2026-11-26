@@ -45,6 +45,8 @@ pub(crate) struct ServerBindings {
     pub(crate) nfs_handle: Option<NfsServerHandle>,
     /// Native HTTPS: the front, redirect and reload tasks.
     pub(crate) https_handle: Option<HttpsHandle>,
+    /// The loopback listener of query workers, absent without the `query` feature.
+    pub(crate) query: Option<crate::startup::query::QueryListener>,
     pub(crate) realm_id: aruna_core::structs::identity::realm::RealmId,
     pub(crate) node_id: iroh::PublicKey,
     pub(crate) is_initial_boot: bool,
@@ -63,6 +65,7 @@ struct StartedListeners {
     smb: Option<SmbServerHandle>,
     nfs: Option<NfsServerHandle>,
     https: Option<HttpsHandle>,
+    query: Option<crate::startup::query::QueryListener>,
 }
 
 impl StartedListeners {
@@ -70,6 +73,9 @@ impl StartedListeners {
     /// handles await their connection children after the abort, so a partial
     /// bind releases every accepted connection, not just the accept loop.
     async fn abort_all(&mut self) {
+        if let Some(query) = self.query.take() {
+            query.stop().await;
+        }
         if let Some(mut handle) = self.https.take() {
             handle.abort();
             handle.wait_until_released().await;
@@ -346,6 +352,13 @@ impl StartedListeners {
                 }
             }
         }
+        #[cfg(feature = "query")]
+        let query_runner = {
+            let (runner, listener) =
+                crate::startup::query::bind(config, driver_ctx.clone(), metrics.clone()).await?;
+            started.query = Some(listener);
+            runner
+        };
         // One set of limits for every frontend, so another protocol or session never adds
         // to one user's allowance.
         let shared_limits = Arc::new(
@@ -429,6 +442,10 @@ impl StartedListeners {
         }
         if let Some(tunnel) = smb_tunnel {
             state = state.with_smb_tunnel(tunnel);
+        }
+        #[cfg(feature = "query")]
+        {
+            state = state.with_query_runner(query_runner);
         }
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
@@ -549,6 +566,7 @@ impl StartedListeners {
             smb_handle: started.smb.take(),
             nfs_handle: started.nfs.take(),
             https_handle: started.https.take(),
+            query: started.query.take(),
             realm_id: config.realm_id,
             node_id: config.node_id,
             is_initial_boot,

@@ -24,6 +24,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("applet-gateway") {
         std::process::exit(run_gateway());
     }
+    // A query worker runs one request from its control pipe, before any node state exists.
+    #[cfg(feature = "query")]
+    if std::env::args().nth(1).as_deref() == Some(aruna_query::worker::WORKER_COMMAND) {
+        std::process::exit(aruna_query::worker::run());
+    }
     if let Some(code) = aruna_compute::executor::dispatch_helper() {
         std::process::exit(code);
     }

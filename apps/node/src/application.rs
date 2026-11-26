@@ -325,6 +325,7 @@ async fn run_node_owned(
         smb_handle,
         nfs_handle,
         https_handle,
+        query,
         realm_id: _,
         node_id: _,
         is_initial_boot: _,
@@ -360,6 +361,7 @@ async fn run_node_owned(
         smb: listeners.smb,
         nfs: listeners.nfs,
         https: listeners.https,
+        query,
         monitoring: Some(resources.monitoring),
         task_handle: resources.task_handle,
         jobs_runtime: resources.jobs_runtime,
@@ -588,7 +590,7 @@ async fn release_unready(
         ops_handle,
         vfs: _,
     } = resources;
-    let (rest, s3, portal, session_s3, smb, nfs, https) = match bindings {
+    let (rest, s3, portal, session_s3, smb, nfs, https, query) = match bindings {
         Some(ServerBindings {
             rest_handle,
             s3_handle,
@@ -597,6 +599,7 @@ async fn release_unready(
             smb_handle,
             nfs_handle,
             https_handle,
+            query,
             ..
         }) => (
             Some(rest_handle),
@@ -606,8 +609,9 @@ async fn release_unready(
             smb_handle,
             nfs_handle,
             https_handle,
+            query,
         ),
-        None => (None, None, None, None, None, None, None),
+        None => (None, None, None, None, None, None, None, None),
     };
     NodeShutdown {
         shutdown,
@@ -619,6 +623,7 @@ async fn release_unready(
         smb,
         nfs,
         https,
+        query,
         monitoring: Some(monitoring),
         task_handle,
         jobs_runtime,
@@ -1315,6 +1320,7 @@ mod tests {
             smb: None,
             nfs: None,
             https: None,
+            query: None,
             monitoring: None,
             task_handle: aruna_scheduler::TaskHandle::new(),
             jobs_runtime: aruna_runner::jobs::runtime::JobsRuntime::new(),

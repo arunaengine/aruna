@@ -142,6 +142,7 @@ impl Acquired {
             smb: None,
             nfs: None,
             https: None,
+            query: None,
             monitoring: self.monitoring,
             task_handle: self.task_handle,
             jobs_runtime: self.jobs_runtime,

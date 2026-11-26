@@ -6,6 +6,7 @@ pub mod background;
 pub mod federation;
 pub mod https;
 pub mod listeners;
+pub mod query;
 pub mod realm;
 pub mod recovery;
 pub mod resources;

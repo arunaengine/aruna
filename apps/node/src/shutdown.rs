@@ -118,6 +118,8 @@ pub struct NodeShutdown {
     pub nfs: Option<aruna_nfs::NfsServerHandle>,
     /// Native HTTPS front, redirect and reload; handed-over connections drain with their service.
     pub https: Option<aruna_api::https::listener::HttpsHandle>,
+    /// The loopback S3 listener of query workers; it stops after workers, jobs and timers.
+    pub query: Option<crate::startup::query::QueryListener>,
     /// The monitoring refresher owner. Its sampler is cancelled and awaited
     /// before storage closes; the ops HTTP task above stays separate.
     pub monitoring: Option<Arc<MonitoringState>>,
@@ -349,6 +351,12 @@ impl NodeShutdown {
                 pending = self.shutdown.tracked_children(),
                 "Background children failed to drain before shutdown continued"
             );
+        }
+
+        // 6c. Query workers read and write through their loopback listener until requests, jobs
+        //     and timers have drained above, so it stops only now.
+        if let Some(query) = self.query {
+            phase("query", writer_budget(budget.remaining()), query.stop()).await;
         }
 
         // 7. Network last among the writers: its eviction path re-emits
@@ -632,6 +640,7 @@ mod tests {
             smb: None,
             nfs: None,
             https: None,
+            query: None,
             monitoring: None,
             task_handle: TaskHandle::new(),
             jobs_runtime: JobsRuntime::new(),
