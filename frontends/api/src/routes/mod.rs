@@ -528,6 +528,12 @@ pub(crate) mod tests {
         ),
         ("GET", "/data/groups/{group_id}/storage/routing"),
         ("GET", "/data/groups/{group_id}/storage/imports"),
+        ("GET", "/data/groups/{group_id}/table-buckets"),
+        ("GET", "/data/buckets/{bucket}/objects/inspect"),
+        (
+            "GET",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
+        ),
         ("GET", "/data/groups/{group_id}/storage/imports/{import_id}"),
         (
             "GET",
@@ -718,6 +724,12 @@ pub(crate) mod tests {
             "/data/groups/{group_id}/storage/backends/{backend_id}/enable",
         ),
         ("POST", "/data/groups/{group_id}/storage/imports"),
+        ("POST", "/data/groups/{group_id}/table-buckets"),
+        ("POST", "/data/buckets/{bucket}/sql"),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
+        ),
         (
             "POST",
             "/data/groups/{group_id}/storage/imports/{import_id}/run",

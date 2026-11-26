@@ -98,7 +98,7 @@ pub struct TableBucketPage {
   are limited to new table files, and deletes to release crates by version.
 - A table bucket cannot be distributed or vault locked."#,
     params(("group_id" = String, Path, description = "Group id (ULID)")),
-    request_body = CreateTableBucket,
+    request_body(content = CreateTableBucket, example = json!({ "name": "sensors" })),
     responses(
         (status = 201, description = "The table bucket", body = TableBucketView, example = json!({
             "name": "sensors",
@@ -165,7 +165,15 @@ pub async fn create_table_bucket(
 **Authentication**: realm bearer token with READ on the group's data path on this node."#,
     params(("group_id" = String, Path, description = "Group id (ULID)"), TablePageParams),
     responses(
-        (status = 200, description = "One page of table buckets", body = TableBucketPage),
+        (status = 200, description = "One page of table buckets", body = TableBucketPage, example = json!({
+            "buckets": [{
+                "name": "sensors",
+                "group_id": "01JD8ZQ4N8M0V3XJ9Q4N8M0V3X",
+                "created_at_ms": 1764115200000u64,
+                "created_by": "01JD8ZQ4N8M0V3XJ9Q4N8M0V3Y"
+            }],
+            "next_cursor": null
+        })),
         (status = 403, description = "No READ on the group's data path", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -230,7 +238,14 @@ when `release` is given.
         TableInspectParams
     ),
     responses(
-        (status = 200, description = "The table sample", body = TableInspectReport),
+        (status = 200, description = "The table sample", body = TableInspectReport, example = json!({
+            "metadata_location": "s3://sensors/_tables/lab/samples/0198a5b2-7c1e-7000-8000-000000000001/metadata/00001-5f0c.metadata.json",
+            "snapshot_id": 3051729675574597004i64,
+            "columns": [{ "name": "id", "data_type": "Int64", "nullable": false }],
+            "rows": [{ "id": 1 }, { "id": 2 }],
+            "row_count": 2,
+            "truncated": false
+        })),
         (status = 400, description = "The bucket is no table bucket", body = ErrorResponse),
         (status = 403, description = "No READ on the table", body = ErrorResponse),
         (status = 404, description = "No such table, snapshot or release", body = ErrorResponse),
@@ -300,8 +315,9 @@ pub struct TableReleaseResponse {
     path = "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
     tag = "data/tables",
     summary = "Release a table snapshot",
-    description = r#"Publishes a release crate that pins every current file of the table, its pointer
-included, so the current snapshot stays readable with `release=<label>` after it expires.
+    description = r#"Publishes a release crate that pins every current file of the table and its pointer.
+
+The current snapshot then stays readable with `release=<label>` after it expires.
 
 **Authentication**: realm bearer token with READ on the table and the permissions of an ordinary
 release publish.
@@ -314,9 +330,19 @@ release publish.
         ("namespace" = String, Path, description = "Namespace name"),
         ("table" = String, Path, description = "Table name")
     ),
-    request_body = TableReleaseRequest,
+    request_body(content = TableReleaseRequest, example = json!({
+        "label": "2026-11",
+        "upstream": [{ "name": "DOI", "value": "10.5281/zenodo.1", "url": "https://doi.org/10.5281/zenodo.1" }]
+    })),
     responses(
-        (status = 200, description = "The release", body = TableReleaseResponse),
+        (status = 200, description = "The release", body = TableReleaseResponse, example = json!({
+            "key": "_releases/lab/samples/2026-11.rocrate.json",
+            "version_id": "01JMPRT0123456789ABCDEFGHJ",
+            "files": 7,
+            "replayed": false,
+            "metadata_location": "s3://sensors/_tables/lab/samples/0198a5b2-7c1e-7000-8000-000000000001/metadata/00001-5f0c.metadata.json",
+            "snapshot_id": 3051729675574597004i64
+        })),
         (status = 400, description = "The label or bucket is not valid", body = ErrorResponse),
         (status = 403, description = "No permission to release", body = ErrorResponse),
         (status = 404, description = "No such table", body = ErrorResponse),

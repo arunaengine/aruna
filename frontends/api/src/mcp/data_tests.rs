@@ -264,13 +264,15 @@ fn put_errors_mapped() {
         PutObjectError::MissingHash("blake3".to_string()),
         PutObjectError::InvalidPreassignedVersion,
         PutObjectError::PutObjectFailed,
-        PutObjectError::HeadChanged,
-        PutObjectError::FenceTaken,
     ] {
         assert!(matches!(
             put_server_error(error),
             ServerError::InternalError(_)
         ));
+    }
+    // A write that lost its expected head or guard to a concurrent change is a conflict.
+    for error in [PutObjectError::HeadChanged, PutObjectError::FenceTaken] {
+        assert!(matches!(put_server_error(error), ServerError::Conflict(_)));
     }
 }
 
