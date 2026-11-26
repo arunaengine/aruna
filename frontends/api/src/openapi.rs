@@ -55,6 +55,7 @@ Native Git/LFS also accepts HTTP Basic with an Aruna bearer token as the passwor
         (name = "data/nfs", description = "NFS host enrollment, mount bindings and retained stage recovery"),
         (name = "data/vfs", description = "SMB WebSocket tunnel for native VFS mounts"),
         (name = "data/query", description = "Read-only SQL and tabular file inspection in query workers"),
+        (name = "data/tables", description = "Table buckets for Apache Iceberg tables"),
         (name = "compute/admin", description = "Realm-admin administration of compute links, quotas, pressure and drain"),
         (name = "data/connectors", description = "External source connector registration"),
         (name = "access/audit", description = "Retained administrative audit rows"),

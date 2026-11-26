@@ -30,5 +30,6 @@ pub mod routing;
 pub mod set_changes;
 pub mod source_edit;
 pub mod source_health;
+pub mod tables;
 pub mod text;
 pub mod vfs_tunnel;
