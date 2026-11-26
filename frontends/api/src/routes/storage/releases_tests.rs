@@ -182,6 +182,7 @@ async fn publish_needs_reads() {
             bearer: None,
             key: "db/release.json".to_string(),
             spec: release_spec(&request("https://doi.org/10.5281/zenodo.1")).unwrap(),
+            table: None,
         };
         let refused = drive(
             release_publish::PublishReleaseOperation::new(

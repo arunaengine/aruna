@@ -35,6 +35,7 @@ use utoipa_axum::routes;
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
+use crate::routes::iceberg::sql_input;
 use crate::server::state::ServerState;
 
 /// Encoded inline bytes a SQL answer holds unless the request asks for less.
@@ -258,6 +259,16 @@ pub enum TableSource {
         prefix: String,
         format: SourceFormat,
     },
+    /// An Iceberg table of a table bucket, as `<namespace>.<table>`.
+    Table {
+        table: String,
+        /// The snapshot to read; the current one, or the release's, when absent.
+        #[serde(default)]
+        snapshot_id: Option<i64>,
+        /// A release label of the table, read exactly as it was published.
+        #[serde(default)]
+        release: Option<String>,
+    },
 }
 
 #[derive(
@@ -457,6 +468,22 @@ pub(crate) async fn answer_sql(
     let mut tables = Vec::with_capacity(request.tables.len());
     let mut keys = Vec::new();
     for (alias, source) in &request.tables {
+        if let TableSource::Table {
+            table,
+            snapshot_id,
+            release,
+        } = source
+        {
+            let source = (table.as_str(), *snapshot_id, release.as_deref());
+            let (input, root) = sql_input(state, auth, &bucket, source).await?;
+            keys.push(root);
+            tables.push(InputTable {
+                alias: alias.clone(),
+                files: Vec::new(),
+                iceberg: Some(input),
+            });
+            continue;
+        }
         let files = resolve(state, &info, &bucket, source).await?;
         for file in &files {
             authorize_read(state, auth, &info, &bucket, &file.key).await?;
@@ -612,6 +639,11 @@ async fn resolve(
             return Ok(vec![input_file(bucket, key, version_id.clone())?]);
         }
         TableSource::Prefix { prefix, format } => (prefix, *format),
+        TableSource::Table { .. } => {
+            return Err(ServerError::BadRequestReason(
+                "an Iceberg table is read through its catalog".into(),
+            ));
+        }
     };
     let format = match format {
         SourceFormat::Parquet => FileFormat::Parquet,

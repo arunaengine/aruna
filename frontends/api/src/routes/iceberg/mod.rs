@@ -6,6 +6,7 @@
 mod config;
 mod error;
 mod namespaces;
+pub(crate) mod releases;
 mod tables;
 mod warehouse;
 
@@ -16,6 +17,7 @@ use axum::routing::get;
 
 use crate::server::state::ServerState;
 use error::{Answer, IcebergError, internal};
+pub(crate) use warehouse::sql_input;
 use warehouse::{Warehouse, namespace_name};
 
 /// The catalog routes, relative to `/iceberg/v1`.

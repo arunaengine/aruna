@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use std::collections::{HashMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -390,6 +391,8 @@ pub struct PublishInput {
     pub bearer: Option<String>,
     pub key: String,
     pub spec: ReleaseSpec,
+    /// The class of a table release, whose server-chosen crate key a table bucket admits.
+    pub table: Option<TableWrite>,
 }
 
 impl std::fmt::Debug for PublishInput {
@@ -400,6 +403,7 @@ impl std::fmt::Debug for PublishInput {
             .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
             .field("key", &self.key)
             .field("spec", &self.spec)
+            .field("table", &self.table)
             .finish()
     }
 }
@@ -689,6 +693,9 @@ impl PutCrateOperation {
         let guards = std::mem::take(&mut self.guards);
         if !guards.is_empty() {
             operation = operation.with_fence(guards, Vec::new());
+        }
+        if let Some(table) = input.table {
+            operation = operation.with_table(table);
         }
         self.step = PutStep::Put;
         Ok(Next::Call(IoCall::child(operation)))
@@ -1308,6 +1315,7 @@ mod tests {
             bearer: Some("do-not-print".to_string()),
             key: "db/release.json".to_string(),
             spec: ReleaseSpec::default(),
+            table: None,
         }
     }
 

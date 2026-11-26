@@ -1,10 +1,15 @@
-//! Creates and lists table buckets: node-local buckets whose objects follow the table layout and
-//! change only through the Iceberg catalog and the few S3 writes that layout allows.
+//! Creates and lists table buckets, node-local buckets whose objects change only through the
+//! Iceberg catalog, and inspects and releases their tables.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+use aruna_core::structs::identity::identifier::{Identifier, IdentifierTarget};
+use aruna_ops_data::transfer::release::publish::ReleaseSpec;
+use axum::Extension;
 
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::blob::{
@@ -24,12 +29,18 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use crate::auth::{RealmAuth, ensure_permission};
+use super::bucket::metadata::BucketIdentifierBody;
+use super::query::{InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, answer_sql};
+use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::routes::iceberg::{releases, sql_input};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
-    OpenApiRouter::new().routes(routes!(create_table_bucket, list_table_buckets))
+    OpenApiRouter::new()
+        .routes(routes!(create_table_bucket, list_table_buckets))
+        .routes(routes!(inspect_table))
+        .routes(routes!(release_table))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -177,6 +188,175 @@ pub async fn list_table_buckets(
     Ok(Json(TableBucketPage {
         buckets,
         next_cursor,
+    }))
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct TableInspectParams {
+    /// Sample rows to return, 50 by default.
+    pub rows: Option<u64>,
+    /// The snapshot to read; the current one, or the release's, when absent.
+    pub snapshot_id: Option<i64>,
+    /// A release label, read exactly as it was published.
+    pub release: Option<String>,
+}
+
+/// The schema and first rows of one table snapshot.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct TableInspectReport {
+    pub metadata_location: String,
+    pub snapshot_id: Option<i64>,
+    #[serde(flatten)]
+    pub sample: SqlRows,
+}
+
+#[utoipa::path(
+    get,
+    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
+    tag = "data/tables",
+    summary = "Inspect an Iceberg table",
+    description = r#"Reads the columns and first rows of a table snapshot in a query worker.
+
+**Authentication**: realm bearer token with READ on the table's path, and on the release crate
+when `release` is given.
+
+**Behavior**
+- The worker reads only the files of the table's own location through the loopback S3 listener.
+- `release` reads the snapshot the release pinned, also after the snapshot expired."#,
+    params(
+        ("bucket" = String, Path, description = "Table bucket name"),
+        ("namespace" = String, Path, description = "Namespace name"),
+        ("table" = String, Path, description = "Table name"),
+        TableInspectParams
+    ),
+    responses(
+        (status = 200, description = "The table sample", body = TableInspectReport),
+        (status = 400, description = "The bucket is no table bucket", body = ErrorResponse),
+        (status = 403, description = "No READ on the table", body = ErrorResponse),
+        (status = 404, description = "No such table, snapshot or release", body = ErrorResponse),
+        (status = 503, description = "No query worker is available on this node", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn inspect_table(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path((bucket, namespace, table)): Path<(String, String, String)>,
+    Query(params): Query<TableInspectParams>,
+) -> ServerResult<Json<TableInspectReport>> {
+    let name = format!("{namespace}.{table}");
+    let source = (name.as_str(), params.snapshot_id, params.release.as_deref());
+    let (input, _) = sql_input(&state, &auth, &bucket, source).await?;
+    let request = SqlRequest {
+        sql: format!("SELECT * FROM sampled LIMIT {}", params.rows.unwrap_or(50)),
+        tables: BTreeMap::from([(
+            "sampled".to_string(),
+            TableSource::Table {
+                table: name,
+                snapshot_id: params.snapshot_id,
+                release: params.release,
+            },
+        )]),
+        format: InlineFormat::Json,
+        inline_max_bytes: None,
+        strict_inline: false,
+        output: None,
+    };
+    match answer_sql(&state, &auth, bearer.as_ref(), &bucket, request).await? {
+        SqlAnswer::Rows(sample) => Ok(Json(TableInspectReport {
+            metadata_location: input.metadata_location,
+            snapshot_id: input.snapshot_id,
+            sample,
+        })),
+        _ => Err(ServerError::InternalError(
+            "the worker answered another task".to_string().into(),
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TableReleaseRequest {
+    /// The release label: letters, digits, `.`, `_` and `-`.
+    pub label: String,
+    /// Where the release came from, such as its DOI.
+    #[serde(default)]
+    pub upstream: Vec<BucketIdentifierBody>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TableReleaseResponse {
+    /// The server-chosen crate key, `_releases/<namespace>/<table>/<label>.rocrate.json`.
+    pub key: String,
+    pub version_id: String,
+    pub files: usize,
+    pub replayed: bool,
+    pub metadata_location: String,
+    pub snapshot_id: Option<i64>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
+    tag = "data/tables",
+    summary = "Release a table snapshot",
+    description = r#"Publishes a release crate that pins every current file of the table, its pointer
+included, so the current snapshot stays readable with `release=<label>` after it expires.
+
+**Authentication**: realm bearer token with READ on the table and the permissions of an ordinary
+release publish.
+
+**Behavior**
+- The crate key is chosen by the server; a table bucket takes no release at any other key.
+- Publishing an unchanged release again answers the existing version with `replayed`."#,
+    params(
+        ("bucket" = String, Path, description = "Table bucket name"),
+        ("namespace" = String, Path, description = "Namespace name"),
+        ("table" = String, Path, description = "Table name")
+    ),
+    request_body = TableReleaseRequest,
+    responses(
+        (status = 200, description = "The release", body = TableReleaseResponse),
+        (status = 400, description = "The label or bucket is not valid", body = ErrorResponse),
+        (status = 403, description = "No permission to release", body = ErrorResponse),
+        (status = 404, description = "No such table", body = ErrorResponse),
+        (status = 409, description = "The release key changed during the publish", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn release_table(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path((bucket, namespace, table)): Path<(String, String, String)>,
+    Json(request): Json<TableReleaseRequest>,
+) -> ServerResult<Json<TableReleaseResponse>> {
+    let upstream: Vec<Identifier> = (request.upstream.iter())
+        .map(|identifier| Identifier {
+            name: identifier.name.clone(),
+            value: identifier.value.clone(),
+            url: identifier.url.clone(),
+            target: IdentifierTarget::Key,
+        })
+        .collect();
+    aruna_core::structs::storage::bucket_metadata::validate_identifiers(&upstream)
+        .map_err(ServerError::BadRequestReason)?;
+    let spec = ReleaseSpec {
+        label: request.label,
+        prefix: String::new(),
+        upstream,
+        preparation: Vec::new(),
+    };
+    let bearer = bearer.as_ref().map(|bearer| bearer.as_str().to_string());
+    let target = (bucket.as_str(), namespace.as_str(), table.as_str());
+    let release = releases::publish(&state, &auth, bearer, target, spec).await?;
+    Ok(Json(TableReleaseResponse {
+        key: release.key,
+        version_id: release.version_id.to_string(),
+        files: release.files,
+        replayed: release.replayed,
+        metadata_location: release.metadata_location,
+        snapshot_id: release.snapshot_id,
     }))
 }
 

@@ -5,10 +5,14 @@
 
 use std::collections::HashMap;
 
+use aruna_core::query::IcebergInput;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
-use aruna_core::structs::storage::table_bucket::{TableBucket, TableClass, TableWrite, valid_name};
+use aruna_core::structs::storage::table_bucket::{
+    TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, pointer_key, table_root,
+    valid_name,
+};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
 use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
@@ -18,8 +22,9 @@ use bytes::Bytes;
 use futures_util::TryStreamExt;
 use ulid::Ulid;
 
-use super::{Answer, IcebergError, internal};
+use super::{Answer, IcebergError, internal, releases};
 use crate::auth::ensure_permission;
+use crate::error::ServerError;
 use crate::lookup::bucket_info;
 use crate::mcp::data::store_stream;
 use crate::server::state::ServerState;
@@ -164,6 +169,49 @@ impl<'a> Warehouse<'a> {
             }
         }
     }
+}
+
+/// The SQL input of table `name`, `<namespace>.<table>`, at a snapshot or the one `release`
+/// pinned, with the key prefix of the table incarnation the worker alone may read.
+pub(crate) async fn sql_input(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+    (name, snapshot_id, release): (&str, Option<i64>, Option<&str>),
+) -> Result<(IcebergInput, String), ServerError> {
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
+    let Some((namespace, table)) = name.split_once('.') else {
+        return Err(IcebergError::bad("an Iceberg table is named `<namespace>.<table>`").into());
+    };
+    let path = format!("{TABLES_PREFIX}{namespace}/{table}");
+    if !(valid_name(namespace) && valid_name(table)) {
+        return Err(IcebergError::bad("the table name is not valid").into());
+    }
+    warehouse.allow(&path, Permission::READ).await?;
+    let (pointer, snapshot_id) = match release {
+        Some(label) => {
+            let (pointer, released) =
+                releases::released(&warehouse, namespace, table, label).await?;
+            (pointer, snapshot_id.or(released))
+        }
+        None => {
+            let pointer = warehouse.read(&pointer_key(namespace, table), None).await?;
+            let Some((_, bytes)) = pointer else {
+                let missing = format!("no table {name}");
+                return Err(IcebergError::missing("NoSuchTableException", missing).into());
+            };
+            (
+                TablePointer::from_json(&bytes).map_err(internal)?,
+                snapshot_id,
+            )
+        }
+    };
+    let input = IcebergInput {
+        bucket: bucket.to_string(),
+        metadata_location: pointer.metadata_location,
+        snapshot_id,
+    };
+    Ok((input, table_root(namespace, table, &pointer.table_uuid)))
 }
 
 /// A single-level namespace of a request path or body.
