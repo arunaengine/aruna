@@ -291,6 +291,7 @@ pub async fn rename_keys(
     Json(request): Json<RenameRequest>,
 ) -> ServerResult<Json<RenameResponse>> {
     let (auth, group_id) = authorize(&state, auth, &bucket).await?;
+    crate::routes::iceberg::refuse_table(&state, &bucket).await?;
     let folders = (request.from, request.to);
     let input = rename_input(&state, group_id, &bucket, folders, Some(request.keys));
     let plan = drive(

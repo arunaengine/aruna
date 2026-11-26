@@ -356,6 +356,7 @@ pub async fn create_import(
         &request.bucket,
     );
     ensure_permission(&state, &auth, bucket_path, Permission::WRITE).await?;
+    crate::routes::iceberg::refuse_table(&state, &request.bucket).await?;
     let scheduled = request.schedule.is_some();
     let rule = drive(
         CreateImportOperation::new(CreateImportInput {

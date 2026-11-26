@@ -234,6 +234,7 @@ pub async fn add_sources(
     Json(request): Json<AddSourcesRequest>,
 ) -> ServerResult<Json<SourceEditResponse>> {
     let (auth, info) = authorize(&state, auth, &bucket).await?;
+    crate::routes::iceberg::refuse_table(&state, &bucket).await?;
     let group_id = info.group_id;
     let connector_id = ulid(&request.connector_id)?;
     let input = GetSourceInput {

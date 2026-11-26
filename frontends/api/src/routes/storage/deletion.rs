@@ -550,6 +550,7 @@ pub async fn submit_purge(
         return Err(ServerError::Forbidden);
     }
     refuse_released(&state, &info, &auth, &scope).await?;
+    crate::routes::iceberg::refuse_teardown(&state, &auth, &scope).await?;
     let spec = StoragePurgeSpec {
         scope,
         group_id: info.group_id,
