@@ -8,7 +8,10 @@ use std::io::Write as _;
 use aruna_core::query::{QueryCredential, ResultFormat};
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
+
+use crate::encode::encode_all;
 
 use super::*;
 
@@ -255,4 +258,35 @@ async fn stores_whole_result() {
     };
     let rows: serde_json::Value = serde_json::from_slice(&data).unwrap();
     assert_eq!(rows[0]["n"], 100);
+}
+
+#[tokio::test]
+async fn streams_large_result() {
+    // Past the upload buffer the result goes up as a multipart upload, never whole in memory.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let target = ResultTarget {
+        bucket: "data".to_string(),
+        key: "_query_results/large.csv".to_string(),
+        format: ResultFormat::Csv,
+    };
+    let text = "SELECT value, value * 2 AS twice FROM generate_series(1, 2000000)";
+
+    let answer = run(&worker, &sql(text, Vec::new(), 10, Some(target))).await;
+
+    let Ok(QueryOutput::Stored {
+        row_count, bytes, ..
+    }) = answer
+    else {
+        panic!("expected a stored result, got {answer:?}")
+    };
+    assert_eq!(row_count, 2_000_000);
+    assert!(bytes > 20 << 20, "{bytes}");
+    let store = worker.store("data").unwrap();
+    let meta = store
+        .head(&Path::from("_query_results/large.csv"))
+        .await
+        .unwrap();
+    assert_eq!(meta.size, bytes);
 }

@@ -641,6 +641,14 @@ impl IntoS3Error for CompleteUploadError {
                 PreconditionFailed,
                 "This upload was already completed with other parts"
             ),
+            CompleteUploadError::HeadChanged => s3_error!(
+                PreconditionFailed,
+                "The key's current version changed or the key is not new"
+            ),
+            CompleteUploadError::FenceTaken => s3_error!(
+                PreconditionFailed,
+                "The write's condition no longer holds; the result expired or was taken"
+            ),
             CompleteUploadError::PolicyGate(ref error) => {
                 policy_gate_error(error, "CompleteMultipartUpload")
             }

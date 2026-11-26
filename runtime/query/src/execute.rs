@@ -24,12 +24,15 @@ use datafusion::parquet::file::statistics::Statistics;
 use datafusion::prelude::{
     CsvReadOptions, DataFrame, ParquetReadOptions, SQLOptions, SessionConfig, SessionContext,
 };
+use futures::StreamExt;
+use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
+use object_store::buffered::BufWriter;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use tokio::io::AsyncWriteExt;
 
-use crate::encode::{columns, encode_all, failed, inline, json_lines};
+use crate::encode::{StreamEncoder, columns, failed, inline, json_lines};
 use crate::frames::{WorkerLimits, WorkerReply, WorkerRequest};
 use crate::pinned::PinnedStore;
 
@@ -288,17 +291,29 @@ impl<'a> Worker<'a> {
     async fn materialize(&self, frame: DataFrame, target: &ResultTarget) -> WorkerReply {
         let store = self.store(&target.bucket)?;
         let schema = Arc::new(frame.schema().as_arrow().clone());
-        let batches = frame.collect().await.map_err(failed)?;
-        let row_count = batches.iter().map(|batch| batch.num_rows() as u64).sum();
-        let bytes = encode_all(&schema, &batches, target.format)?;
-        let size = bytes.len() as u64;
-        let path = Path::from(target.key.as_str());
-        match store.put(&path, PutPayload::from(bytes)).await {
-            Ok(_) => {}
-            Err(error @ object_store::Error::Precondition { .. }) => {
-                return Err(QueryError::Taken(error.to_string()));
+        let mut stream = frame.execute_stream().await.map_err(failed)?;
+        let mut encoder = StreamEncoder::new(&schema, target.format)?;
+        // Small results go up in one request, large ones as a multipart upload; both are fenced.
+        let mut upload = BufWriter::new(store, Path::from(target.key.as_str()));
+        let (mut row_count, mut size) = (0u64, 0u64);
+        let written: Result<(), QueryError> = async {
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(failed)?;
+                row_count += batch.num_rows() as u64;
+                let bytes = encoder.write(&batch)?;
+                size += bytes.len() as u64;
+                upload.write_all(&bytes).await.map_err(upload_error)?;
             }
-            Err(error) => return Err(failed(error)),
+            let bytes = encoder.finish()?;
+            size += bytes.len() as u64;
+            upload.write_all(&bytes).await.map_err(upload_error)?;
+            upload.shutdown().await.map_err(upload_error)
+        }
+        .await;
+        if let Err(error) = written {
+            // An unfinished multipart upload is aborted, so no part outlives the query.
+            let _ = upload.abort().await;
+            return Err(error);
         }
         Ok(QueryOutput::Stored {
             bucket: target.bucket.clone(),
@@ -306,6 +321,17 @@ impl<'a> Worker<'a> {
             row_count,
             bytes: size,
         })
+    }
+}
+
+/// A refused result write is the key's history or a closed intent, not a failed query.
+fn upload_error(error: std::io::Error) -> QueryError {
+    let refused = (error.get_ref())
+        .and_then(|inner| inner.downcast_ref::<object_store::Error>())
+        .is_some_and(|inner| matches!(inner, object_store::Error::Precondition { .. }));
+    match refused {
+        true => QueryError::Taken(error.to_string()),
+        false => failed(error),
     }
 }
 

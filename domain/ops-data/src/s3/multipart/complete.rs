@@ -12,6 +12,7 @@ use crate::s3::object::put::abe::{abe_reads, keyed, located_rows, parse_abe};
 use crate::s3::purge_fence::{
     PurgeFenceError, check_fence_row, check_published, fence_key, publication_rows,
 };
+use crate::s3::row_fence::{FenceError, RowFence};
 use crate::s3::usage::{
     QuotaGate, QuotaGateError, RowChange, StoredDelta, UsageCounterUpdate, UsageUpdateError,
     schedule_snapshot_publish, upload_count,
@@ -171,6 +172,8 @@ pub enum CompleteUploadState {
     CloseInventory,
     /// Records the receipt of a create-only completion with its publication.
     WriteReceipt,
+    /// Reads the caller's fence rows, or writes their receipts, in the finalize transaction.
+    RowFence,
     /// The finalize failed; only the cleanup in `abort` remains.
     Error,
 }
@@ -251,6 +254,10 @@ pub enum CompleteUploadError {
     ObjectExists,
     #[error("the upload was completed with other parts")]
     ReceiptMismatch,
+    #[error("the key's head changed since it was expected")]
+    HeadChanged,
+    #[error("a fence row no longer reads as given")]
+    FenceTaken,
 }
 
 impl From<UploadTargetError> for CompleteUploadError {
@@ -416,6 +423,9 @@ pub struct CompleteUploadOperation {
     create_only: bool,
     /// Commits a receipt with the publication and replays it for a retry.
     receipt: bool,
+    /// The head the caller saw, `None` for no head; another head refuses the completion.
+    expected_head: Option<Option<Ulid>>,
+    row_fence: Option<RowFence>,
 }
 
 impl CompleteUploadOperation {
@@ -486,7 +496,26 @@ impl CompleteUploadOperation {
             rolled_back: false,
             create_only: false,
             receipt: false,
+            expected_head: None,
+            row_fence: None,
         }
+    }
+
+    /// Refuses the completion with `HeadChanged` unless the key's head is still `head`.
+    pub fn with_expected_head(mut self, head: Option<Ulid>) -> Self {
+        self.expected_head = Some(head);
+        self
+    }
+
+    /// Refuses the completion with `FenceTaken` unless its finalize transaction still reads each
+    /// guard as given; each receipt key then records the version id in that transaction.
+    pub fn with_fence(
+        mut self,
+        guards: Vec<(String, Key, Option<Value>)>,
+        receipts: Vec<(String, Key)>,
+    ) -> Self {
+        self.row_fence = Some(RowFence::new(guards, receipts));
+        self
     }
 
     /// Refuses the completion with `ObjectExists` while a live object holds the key.
@@ -1109,6 +1138,8 @@ impl CompleteUploadOperation {
         child.version_origin = self.version_origin.clone();
         child.create_only = self.create_only;
         child.receipt = self.receipt;
+        child.expected_head = self.expected_head;
+        child.row_fence = self.row_fence.clone();
         child
     }
 
@@ -1316,6 +1347,7 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::EnforceQuota => self.handle_enforce_quota(result),
             CompleteUploadState::UpdateUsage => self.handle_usage_update(result),
             CompleteUploadState::CloseInventory => self.handle_inventory_closed(result),
+            CompleteUploadState::RowFence => self.fence_answered(result),
             CompleteUploadState::WriteReceipt => {
                 result.done()?;
                 Ok(self.observed(self.finalize_result()?))
@@ -1340,6 +1372,8 @@ impl Operation for CompleteUploadOperation {
                 | CompleteUploadError::CompletionInProgress
                 | CompleteUploadError::ObjectExists
                 | CompleteUploadError::ReceiptMismatch
+                | CompleteUploadError::HeadChanged
+                | CompleteUploadError::FenceTaken
         )
     }
 

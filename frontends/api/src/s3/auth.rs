@@ -144,6 +144,18 @@ pub struct AuthProvider {
     pub(crate) query_access: bool,
 }
 
+/// The writes a query's result needs: one object, by a single request or by multipart.
+fn query_write(operation_name: &str) -> bool {
+    matches!(
+        operation_name,
+        "PutObject"
+            | "CreateMultipartUpload"
+            | "UploadPart"
+            | "CompleteMultipartUpload"
+            | "AbortMultipartUpload"
+    )
+}
+
 /// The answer to an unknown or refused access key, the same for every kind of key.
 fn unknown_key() -> s3s::S3Error {
     s3_error!(
@@ -1079,7 +1091,7 @@ impl AuthProvider {
                 (grant.reads(bucket, key)).map(|scope| (scope.group_id, scope.incarnation))
             }
             (Action::Write, Some(bucket)) => (grant.write.as_ref())
-                .filter(|_| operation_name == "PutObject")
+                .filter(|_| query_write(operation_name))
                 .filter(|scope| scope.bucket == bucket && Some(scope.key.as_str()) == key)
                 .map(|scope| (scope.group_id, scope.incarnation)),
             (_, None) => None,

@@ -25,6 +25,8 @@ use crate::s3::util::{
     parse_source_range, reject_sse, sse_header, stored_encrypted, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
+use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::HASH_MD5;
@@ -653,6 +655,21 @@ pub(super) async fn complete_multipart_upload(
     }
     if create_only {
         operation = operation.create_only();
+    }
+    // A query result goes only to a key without history, and only while its intent is open.
+    let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());
+    if let Some(scope) = result_scope {
+        operation = operation.with_expected_head(None);
+        if let Some(fence) = scope.intent {
+            let space = RESULT_EXPIRY_KEYSPACE.to_string();
+            let guard = (
+                space.clone(),
+                fence.intent_key.into(),
+                Some(fence.open.into()),
+            );
+            operation =
+                operation.with_fence(vec![guard], vec![(space, fence.published_key.into())]);
+        }
     }
 
     // The completion outlives its request: a dropped connection must not

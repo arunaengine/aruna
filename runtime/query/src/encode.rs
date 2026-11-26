@@ -3,7 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use aruna_core::query::{ColumnInfo, QueryError, QueryOutput, ResultFormat};
 use datafusion::arrow::array::RecordBatch;
@@ -42,46 +43,109 @@ pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError
 }
 
 /// Encodes whole batches in a stored result format.
+#[cfg(test)]
 pub(crate) fn encode_all(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
     format: ResultFormat,
 ) -> Result<Vec<u8>, QueryError> {
-    let mut buffer = Vec::new();
-    match format {
-        ResultFormat::Parquet => {
-            let mut writer =
-                datafusion::parquet::arrow::ArrowWriter::try_new(&mut buffer, schema.clone(), None)
-                    .map_err(failed)?;
-            for batch in batches {
-                writer.write(batch).map_err(failed)?;
-            }
-            writer.close().map_err(failed)?;
-        }
-        ResultFormat::Csv => {
-            let mut writer = datafusion::arrow::csv::Writer::new(&mut buffer);
-            for batch in batches {
-                writer.write(batch).map_err(failed)?;
-            }
-        }
-        ResultFormat::ArrowIpc => {
-            let mut writer =
-                datafusion::arrow::ipc::writer::FileWriter::try_new(&mut buffer, schema)
-                    .map_err(failed)?;
-            for batch in batches {
-                writer.write(batch).map_err(failed)?;
-            }
-            writer.finish().map_err(failed)?;
-        }
-        ResultFormat::Json => {
-            let lines = batches
-                .iter()
-                .map(json_lines)
-                .collect::<Result<Vec<_>, _>>()?;
-            buffer = json_array(lines.iter().flatten());
-        }
+    let mut encoder = StreamEncoder::new(schema, format)?;
+    let mut bytes = Vec::new();
+    for batch in batches {
+        bytes.extend(encoder.write(batch)?);
     }
-    Ok(buffer)
+    bytes.extend(encoder.finish()?);
+    Ok(bytes)
+}
+
+/// The bytes a format writer produced since they were last taken.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Shared {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut buffer = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        buffer.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum Sink {
+    Parquet(datafusion::parquet::arrow::ArrowWriter<Shared>),
+    Csv(datafusion::arrow::csv::Writer<Shared>),
+    Ipc(datafusion::arrow::ipc::writer::FileWriter<Shared>),
+    Json { rows: u64 },
+}
+
+/// Encodes a stored result one batch at a time, so only a batch and the format's own buffer
+/// are in memory while the bytes go out.
+pub(crate) struct StreamEncoder {
+    sink: Sink,
+    buffer: Shared,
+}
+
+impl StreamEncoder {
+    pub(crate) fn new(schema: &Arc<Schema>, format: ResultFormat) -> Result<Self, QueryError> {
+        let buffer = Shared::default();
+        let sink = match format {
+            ResultFormat::Parquet => Sink::Parquet(
+                datafusion::parquet::arrow::ArrowWriter::try_new(
+                    buffer.clone(),
+                    schema.clone(),
+                    None,
+                )
+                .map_err(failed)?,
+            ),
+            ResultFormat::Csv => Sink::Csv(datafusion::arrow::csv::Writer::new(buffer.clone())),
+            ResultFormat::ArrowIpc => Sink::Ipc(
+                datafusion::arrow::ipc::writer::FileWriter::try_new(buffer.clone(), schema)
+                    .map_err(failed)?,
+            ),
+            ResultFormat::Json => Sink::Json { rows: 0 },
+        };
+        Ok(Self { sink, buffer })
+    }
+
+    /// Encodes `batch` and answers the bytes ready to send.
+    pub(crate) fn write(&mut self, batch: &RecordBatch) -> Result<Vec<u8>, QueryError> {
+        match &mut self.sink {
+            Sink::Parquet(writer) => writer.write(batch).map_err(failed)?,
+            Sink::Csv(writer) => writer.write(batch).map_err(failed)?,
+            Sink::Ipc(writer) => writer.write(batch).map_err(failed)?,
+            Sink::Json { rows } => {
+                let mut bytes = Vec::new();
+                for line in json_lines(batch)? {
+                    bytes.push(if *rows == 0 { b'[' } else { b',' });
+                    bytes.extend_from_slice(&line);
+                    *rows += 1;
+                }
+                return Ok(bytes);
+            }
+        }
+        Ok(self.buffer.take())
+    }
+
+    /// Closes the format and answers its last bytes, such as a Parquet footer.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, QueryError> {
+        match self.sink {
+            Sink::Parquet(writer) => drop(writer.close().map_err(failed)?),
+            Sink::Csv(writer) => drop(writer),
+            Sink::Ipc(mut writer) => writer.finish().map_err(failed)?,
+            Sink::Json { rows: 0 } => return Ok(b"[]".to_vec()),
+            Sink::Json { .. } => return Ok(b"]".to_vec()),
+        }
+        Ok(self.buffer.take())
+    }
 }
 
 fn json_array<'b>(lines: impl Iterator<Item = &'b Vec<u8>>) -> Vec<u8> {
