@@ -5,6 +5,7 @@
 
 mod config;
 mod error;
+mod namespaces;
 mod warehouse;
 
 use std::sync::Arc;
@@ -14,9 +15,19 @@ use axum::routing::get;
 
 use crate::server::state::ServerState;
 use error::{Answer, IcebergError, internal};
-use warehouse::Warehouse;
+use warehouse::{Warehouse, namespace_name};
 
 /// The catalog routes, relative to `/iceberg/v1`.
 pub fn routes() -> Router<Arc<ServerState>> {
-    Router::new().route("/config", get(config::config))
+    let namespace = "/{prefix}/namespaces/{namespace}";
+    Router::new()
+        .route("/config", get(config::config))
+        .route(
+            "/{prefix}/namespaces",
+            get(namespaces::list).post(namespaces::create),
+        )
+        .route(
+            namespace,
+            (get(namespaces::load).head(namespaces::exists)).delete(namespaces::drop),
+        )
 }
