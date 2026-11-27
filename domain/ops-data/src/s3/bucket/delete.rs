@@ -1232,12 +1232,12 @@ mod test {
             (TABLE_BUCKET_KEYSPACE, namespace_marker("lake", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
-                retirement_key("lake", "_tables/ns/t/x"),
+                retirement_key("lake", "uuid", 1, [1; 16]),
             ),
             (TABLE_BUCKET_KEYSPACE, namespace_marker("lake2", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
-                retirement_key("lake2", "_tables/ns/t/x"),
+                retirement_key("lake2", "uuid", 1, [1; 16]),
             ),
         ];
         for (key_space, key) in rows.clone() {

@@ -9,8 +9,10 @@ use aruna_core::keyspaces::TABLE_RETIREMENT_KEYSPACE;
 use aruna_core::query::{QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TablePointer, namespace_key, pointer_key, retirement_key, table_root, valid_name,
+    RetiredKind, RetirementEntry, TABLES_PREFIX, TablePointer, namespace_key, pointer_key,
+    table_root, valid_name,
 };
+use aruna_core::types::Key;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -43,6 +45,33 @@ fn no_namespace(namespace: &str) -> IcebergError {
 }
 
 /// The checked namespace and table names of a request path.
+/// The ledger row of `entry`, under a fresh entry id.
+fn ledger_row(bucket: &str, entry: &RetirementEntry) -> Answer<(String, Key, Key)> {
+    let key = entry.key(bucket, Ulid::generate().to_bytes());
+    let value = entry.to_bytes().map_err(internal)?;
+    Ok((
+        TABLE_RETIREMENT_KEYSPACE.to_string(),
+        key.into(),
+        value.into(),
+    ))
+}
+
+/// The manifest lists of `before` that `after` no longer names, the snapshots a commit expired.
+fn removed_lists(before: &str, after: &str) -> Vec<String> {
+    let lists = |json: &str| -> std::collections::BTreeSet<String> {
+        let document: Value = serde_json::from_str(json).unwrap_or_default();
+        let snapshots = document["snapshots"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let lists = snapshots
+            .iter()
+            .filter_map(|snapshot| snapshot["manifest-list"].as_str());
+        lists.map(str::to_string).collect()
+    };
+    lists(before).difference(&lists(after)).cloned().collect()
+}
+
 pub(super) fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
     let namespace = namespace_name(std::slice::from_ref(namespace))?;
     match valid_name(table) {
@@ -285,8 +314,9 @@ pub(super) async fn apply(
     let Some((head, current)) = pointer(warehouse, namespace, table).await? else {
         return Err(no_table(namespace, table));
     };
+    let before = metadata(warehouse, &current).await?;
     let task = QueryTask::CommitTable {
-        metadata: metadata(warehouse, &current).await?,
+        metadata: before.clone(),
         metadata_location: current.metadata_location.clone(),
         commit: request.to_string(),
     };
@@ -303,18 +333,22 @@ pub(super) async fn apply(
         updated_at_ms: unix_ms(),
         ..current.clone()
     };
-    // The replaced metadata file is retired with the pointer move, for collection after grace.
-    let replaced = warehouse
-        .key_of(&current.metadata_location)
-        .unwrap_or_default();
-    let retired = (
-        TABLE_RETIREMENT_KEYSPACE.to_string(),
-        retirement_key(&warehouse.bucket, replaced).into(),
-    );
+    // The replaced metadata is retired with the pointer move, its grace running from now.
+    let entry = RetirementEntry {
+        kind: RetiredKind::ReplacedMetadata,
+        namespace: namespace.to_string(),
+        table: table.to_string(),
+        table_uuid: current.table_uuid.clone(),
+        metadata_location: current.metadata_location.clone(),
+        removed_manifest_lists: removed_lists(&before, &json),
+        purge_requested: false,
+        retired_at_ms: next.updated_at_ms,
+    };
+    let retired = ledger_row(&warehouse.bucket, &entry)?;
     let bytes = next.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
     let stored = warehouse.store(&key, bytes, |operation| {
-        (operation.with_expected_head(Some(head))).with_fence(Vec::new(), vec![retired])
+        (operation.with_expected_head(Some(head))).with_rows(vec![retired])
     });
     stored.await.map_err(|error| match error.status {
         StatusCode::CONFLICT => IcebergError::conflict(
@@ -350,10 +384,18 @@ pub(super) async fn drop(
         return Err(no_table(namespace, table));
     };
     let root = table_root(namespace, table, &current.table_uuid);
-    let retired = (
-        TABLE_RETIREMENT_KEYSPACE.to_string(),
-        retirement_key(&prefix, &root).into(),
-    );
+    // The whole incarnation is retired with the drop; a requested purge waits the same grace.
+    let entry = RetirementEntry {
+        kind: RetiredKind::DroppedTable,
+        namespace: namespace.to_string(),
+        table: table.to_string(),
+        table_uuid: current.table_uuid.clone(),
+        metadata_location: current.metadata_location.clone(),
+        removed_manifest_lists: Vec::new(),
+        purge_requested: params.purge_requested,
+        retired_at_ms: unix_ms(),
+    };
+    let retired = ledger_row(&prefix, &entry)?;
     let delete = DeleteObjectOperation::new(DeleteObjectInput {
         bucket: prefix.clone(),
         key: pointer_key(namespace, table),
@@ -366,7 +408,7 @@ pub(super) async fn drop(
     .with_head(head)
     .with_table(warehouse.write())
     .with_restrictions(auth.path_restrictions.clone())
-    .with_fence(Vec::new(), vec![retired]);
+    .with_rows(vec![retired]);
     match drive(delete, state.get_ctx().as_ref()).await {
         Ok(_) => {
             tracing::debug!(purge = params.purge_requested, %root, "A table was dropped");

@@ -11,7 +11,7 @@ use aruna_core::keyspaces::{
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableBucket, bucket_key, namespace_key, namespace_marker, retirement_key,
+    TABLES_PREFIX, TableBucket, bucket_key, marker_prefix, namespace_key, namespace_marker,
 };
 use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
@@ -311,7 +311,7 @@ impl Operation for HeadRowOperation {
     }
 }
 
-/// Every retirement row of `bucket` below the object key `prefix`, all pages of them.
+/// Every retirement row of `bucket`, all pages of them.
 #[derive(Debug, PartialEq)]
 pub struct RetirementsOperation {
     prefix: Key,
@@ -319,9 +319,9 @@ pub struct RetirementsOperation {
 }
 
 impl RetirementsOperation {
-    pub fn new(bucket: &str, prefix: &str) -> Self {
+    pub fn new(bucket: &str) -> Self {
         Self {
-            prefix: retirement_key(bucket, prefix).into(),
+            prefix: marker_prefix(bucket).into(),
             rows: Vec::new(),
         }
     }

@@ -60,12 +60,63 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-/// The retirement row of an object of `bucket` a commit or drop replaced: a later collection
-/// removes it once its grace has passed and no release pins it.
-pub fn retirement_key(bucket: &str, key: &str) -> Vec<u8> {
+/// The ledger row of one retirement in `bucket`: by table, then by the time it was retired, so
+/// its grace runs from the replacement or drop, never from the retired file's upload.
+pub fn retirement_key(
+    bucket: &str,
+    table_uuid: &str,
+    retired_at_ms: u64,
+    entry_id: [u8; 16],
+) -> Vec<u8> {
     let mut row = marker_prefix(bucket);
-    row.extend_from_slice(key.as_bytes());
+    row.extend_from_slice(table_uuid.as_bytes());
+    row.push(0);
+    row.extend_from_slice(&retired_at_ms.to_be_bytes());
+    row.extend_from_slice(&entry_id);
     row
+}
+
+/// What a retirement gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetiredKind {
+    /// A commit replaced the metadata file, and possibly expired snapshots.
+    ReplacedMetadata,
+    /// A drop gave up the whole table incarnation.
+    DroppedTable,
+}
+
+/// One retirement: a later collection keeps what it reaches for the grace window from
+/// `retired_at_ms`, then removes its unreferenced files and the entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetirementEntry {
+    pub kind: RetiredKind,
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: String,
+    pub metadata_location: String,
+    pub removed_manifest_lists: Vec<String>,
+    pub purge_requested: bool,
+    pub retired_at_ms: u64,
+}
+
+impl RetirementEntry {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    /// A stored row: the entry, followed by the id of the version it committed with.
+    pub fn from_row(bytes: &[u8]) -> Result<Self, ConversionError> {
+        let entry = bytes
+            .len()
+            .checked_sub(16)
+            .map(|end| &bytes[..end])
+            .unwrap_or(bytes);
+        Ok(postcard::from_bytes(entry)?)
+    }
+
+    pub fn key(&self, bucket: &str, entry_id: [u8; 16]) -> Vec<u8> {
+        retirement_key(bucket, &self.table_uuid, self.retired_at_ms, entry_id)
+    }
 }
 
 pub fn namespace_key(namespace: &str) -> String {
@@ -289,6 +340,35 @@ mod tests {
             incarnation: 3,
         };
         assert!(!table_allows(Some(&row), Some(&stale), &file));
+    }
+
+    #[test]
+    fn retirements_round_trip() {
+        let entry = RetirementEntry {
+            kind: RetiredKind::ReplacedMetadata,
+            namespace: "ns".to_string(),
+            table: "events".to_string(),
+            table_uuid: UUID.to_string(),
+            metadata_location: "s3://tables/m.json".to_string(),
+            removed_manifest_lists: Vec::new(),
+            purge_requested: false,
+            retired_at_ms: 7,
+        };
+        let row = [entry.to_bytes().unwrap(), vec![9; 16]].concat();
+        assert_eq!(RetirementEntry::from_row(&row).unwrap(), entry);
+        assert!(
+            entry
+                .key("tables", [1; 16])
+                .starts_with(&marker_prefix("tables"))
+        );
+        assert!(
+            entry.key("tables", [1; 16])
+                < RetirementEntry {
+                    retired_at_ms: 8,
+                    ..entry.clone()
+                }
+                .key("tables", [0; 16])
+        );
     }
 
     #[test]

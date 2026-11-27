@@ -12,8 +12,9 @@ use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::listing::ListVersionsItem;
 use aruna_core::structs::storage::release::MembershipQuery;
 use aruna_core::structs::storage::table_bucket::{
-    TableClass, TableWrite, marker_prefix, pointer_key,
+    RetiredKind, RetirementEntry, TableClass, TableWrite, pointer_key, table_root,
 };
+use aruna_core::types::Key;
 use aruna_ops_data::s3::bucket::table::{
     DropRetirementsOperation, HeadRowOperation, RetirementsOperation,
 };
@@ -24,7 +25,6 @@ use aruna_ops_data::transfer::unpinned::{
 };
 use aruna_runner::driver::drive;
 use serde_json::{Value, json};
-use ulid::Ulid;
 
 use super::tables::{apply, metadata, names, pointer, table_path};
 use super::{IcebergError, Warehouse, internal};
@@ -74,27 +74,22 @@ pub(crate) async fn collect(
     let context = state.get_ctx();
     let head = drive(head, context.as_ref()).await.map_err(internal)?;
     let mut protected = BTreeSet::new();
-    let mut roots = Vec::new();
     if let Some((_, live)) = pointer(&warehouse, namespace, table).await? {
         protected.extend(reached(&warehouse, &path, &live.metadata_location).await?);
     }
     let prefix = format!("{path}/");
-    let rows = RetirementsOperation::new(bucket, &prefix);
+    let rows = RetirementsOperation::new(bucket);
     let rows = drive(rows, context.as_ref()).await.map_err(internal)?;
-    let mut matured = Vec::new();
-    let skip = marker_prefix(bucket).len();
-    for (key, value) in rows {
-        let retired = String::from_utf8_lossy(&key[skip..]).into_owned();
-        let at = <[u8; 16]>::try_from(value.as_ref()).map(|id| Ulid::from_bytes(id).timestamp_ms());
-        if at.is_ok_and(|at| at + grace_ms <= now) {
-            matured.push(key);
-        } else if retired.ends_with(".metadata.json") {
-            let location = warehouse.location(&retired);
-            protected.extend(reached(&warehouse, &path, &location).await?);
-        } else {
-            roots.push(retired);
-        }
+    let ledger = ledger(rows, (namespace, table), (grace_ms, now));
+    for location in &ledger.metadata {
+        protected.extend(reached(&warehouse, &path, location).await?);
     }
+    let lists = ledger
+        .lists
+        .iter()
+        .filter_map(|list| warehouse.key_of(list));
+    protected.extend(lists.map(str::to_string));
+    let (roots, matured) = (ledger.roots, ledger.matured);
     let items = versions(&warehouse, &prefix).await?;
     let keep = Kept {
         pointer: &pointer_file,
@@ -239,6 +234,53 @@ async fn versions(
         }
         (key_marker, version_id_marker) = (page.next_key_marker, page.next_version_marker);
     }
+}
+
+/// What the retirement ledger keeps for one table, and its entries whose grace has passed.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Ledger {
+    /// Replaced metadata in grace: it and everything it reaches stay.
+    pub metadata: Vec<String>,
+    /// Manifest lists a commit in grace expired.
+    pub lists: Vec<String>,
+    /// Roots of incarnations dropped in grace, kept whole, also when a purge was requested.
+    pub roots: Vec<String>,
+    pub matured: Vec<Key>,
+}
+
+/// Sorts the ledger rows of `namespace.table`: an entry keeps its files for the grace from
+/// the time it was retired, whatever age the files have. A row it cannot read keeps nothing
+/// and never matures, so it is never removed unread.
+pub(crate) fn ledger(
+    rows: Vec<(Key, aruna_core::types::Value)>,
+    (namespace, table): (&str, &str),
+    (grace_ms, now): (u64, u64),
+) -> Ledger {
+    let mut ledger = Ledger::default();
+    for (key, value) in rows {
+        let Ok(entry) = RetirementEntry::from_row(&value) else {
+            continue;
+        };
+        if (entry.namespace.as_str(), entry.table.as_str()) != (namespace, table) {
+            continue;
+        }
+        if now.saturating_sub(entry.retired_at_ms) >= grace_ms {
+            ledger.matured.push(key);
+            continue;
+        }
+        match entry.kind {
+            RetiredKind::ReplacedMetadata => {
+                ledger.metadata.push(entry.metadata_location);
+                ledger.lists.extend(entry.removed_manifest_lists);
+            }
+            RetiredKind::DroppedTable => {
+                ledger
+                    .roots
+                    .push(table_root(namespace, table, &entry.table_uuid));
+            }
+        }
+    }
+    ledger
 }
 
 /// What a collection keeps whatever its age: the pointer head, the protected keys and every
