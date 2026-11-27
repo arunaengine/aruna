@@ -36,6 +36,9 @@ mod storage_check;
 mod storage_move;
 #[path = "operations/storage_purge.rs"]
 mod storage_purge;
+#[cfg(feature = "query")]
+#[path = "table_jobs.rs"]
+mod table_jobs;
 #[path = "operations/usage_deltas.rs"]
 mod usage_deltas;
 #[path = "vfs_mounts/mod.rs"]
