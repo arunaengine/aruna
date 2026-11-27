@@ -10,11 +10,12 @@ use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableReceipt};
 use tracing::{info, warn};
 
 use super::prepare::job_bucket;
-use super::settle::execution_result;
+use super::settle::{AnnounceTerminalOperation, SettleScope, execution_result};
 use crate::jobs::store::job_calls::{
     AdoptOutcome, RunSuccess, adopt_external_attempt, complete_cancelled,
 };
@@ -25,6 +26,7 @@ enum ReceiptStep {
     Receipt,
     Adopt,
     Complete,
+    Announce,
 }
 
 type ReceiptNext = Result<Next<bool>, IoError>;
@@ -36,15 +38,17 @@ type ReceiptNext = Result<Next<bool>, IoError>;
 pub struct SettleReceiptOperation {
     record: JobRecord,
     holder: NodeId,
+    serving: Option<(NodeId, RealmId)>,
     now_ms: u64,
     step: ReceiptStep,
 }
 
 impl SettleReceiptOperation {
-    pub fn new(record: JobRecord, holder: NodeId) -> Self {
+    pub fn new(record: JobRecord, holder: NodeId, serving: Option<(NodeId, RealmId)>) -> Self {
         Self {
             record,
             holder,
+            serving,
             now_ms: 0,
             step: ReceiptStep::Receipt,
         }
@@ -114,16 +118,69 @@ impl Operation for SettleReceiptOperation {
                     Ok(Next::Done(false))
                 }
             },
+            // The success is announced like any other, so its family and reservation settle.
             ReceiptStep::Complete => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => {
+                Ok(record) => {
                     info!(job_id = %job_id, "Settled a committed table job from its receipt");
-                    Ok(Next::Done(true))
+                    let scope = SettleScope {
+                        serving: self.serving,
+                        now_ms: self.now_ms,
+                    };
+                    let announce = AnnounceTerminalOperation::new(record, scope);
+                    self.call(ReceiptStep::Announce, IoCall::child(announce))
                 }
                 Err(error) => {
                     warn!(job_id = %job_id, %error, "Receipt settlement failed");
                     Ok(Next::Done(false))
                 }
             },
+            ReceiptStep::Announce => {
+                if let Err(error) = result.child::<(), IoError>()? {
+                    warn!(job_id = %job_id, %error, "A settled table job was not announced");
+                }
+                Ok(Next::Done(true))
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aruna_core::types::Value;
+
+    use super::super::fixtures::{child, claimed, control, node, realm, table_spec};
+    use super::*;
+
+    #[test]
+    fn settled_jobs_announced() {
+        // A job settled from its receipt is announced, so its family and reservation settle.
+        let mut record = claimed();
+        record.payload = JobPayload::Execution(table_spec());
+        let serving = Some((node(), realm()));
+        let mut settle = SettleReceiptOperation::new(record.clone(), node(), serving);
+        settle.stamp(7);
+        assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let found = IoResult::Values(vec![Some(Value::from(vec![1u8; 20]))]);
+        assert!(matches!(
+            settle.next(found),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let mut stored = control();
+        stored.output_record = Some([5; 32]);
+        let adopted = AdoptOutcome::Adopted(record.clone(), stored);
+        let adopted = child(Ok::<_, JobMutationError>(adopted));
+        assert!(matches!(
+            settle.next(adopted),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let scope = SettleScope { serving, now_ms: 7 };
+        let announce = AnnounceTerminalOperation::new(record.clone(), scope);
+        let completed = child(Ok::<_, JobMutationError>(record));
+        assert_eq!(
+            settle.next(completed),
+            Ok(Next::Call(IoCall::child(announce)))
+        );
+        let announced = child(Ok::<(), IoError>(()));
+        assert_eq!(settle.next(announced), Ok(Next::Done(true)));
     }
 }

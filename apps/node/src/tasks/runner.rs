@@ -685,7 +685,8 @@ pub async fn reconcile_lost_attempt(
         .map(|net| net.node_id())
         .unwrap_or_else(|| iroh::SecretKey::from_bytes(&[0u8; 32]).public());
     // A committed table job settles from its receipt before an executor or backend is needed.
-    match drive(SettleReceiptOperation::new(record.clone(), holder), context).await {
+    let settle = SettleReceiptOperation::new(record.clone(), holder, context.node_and_realm());
+    match drive(settle, context).await {
         Ok(true) => return,
         Ok(false) => {}
         Err(error) => warn!(job_id = %job_id, %error, "Receipt settlement failed"),
