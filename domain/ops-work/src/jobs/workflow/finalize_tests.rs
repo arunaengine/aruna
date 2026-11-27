@@ -162,7 +162,7 @@ fn clean_exit_completes() {
 #[test]
 fn late_cancel_restarts() {
     let mut finalize = finalize(FinalizeGoal::Walltime);
-    finalize.step = Step::Completed;
+    finalize.step = Step::Completed(Box::new(result(None)));
     let raced = ExecutionCompleteOutcome::CancelRequested(record());
     assert_eq!(
         finalize.next(child(Ok::<_, JobMutationError>(raced))),
@@ -641,10 +641,28 @@ fn table_ended(ending: RunEnding) -> Next<()> {
 fn receipt_settles_cancel() {
     let mut finalize = table_finalize(FinalizeGoal::Cancel);
     assert_eq!(finalize.first(), Ok(receipt_read()));
+    assert_eq!(finalize.next(receipt(true)), Ok(read_control()));
+    let mut stored = control();
+    stored.output_record = Some([5; 32]);
     let complete = RunEnding::Complete {
-        result: result(Some(0)),
+        result: digested(Some(0)),
     };
-    assert_eq!(finalize.next(receipt(true)), Ok(table_ended(complete)));
+    let control = child(Ok::<_, JobMutationError>(Some(stored)));
+    assert_eq!(finalize.next(control), Ok(table_ended(complete)));
+}
+
+// A cancel that committed after the table commit settles the job as succeeded, with its stored
+// result, before the backend is asked anything.
+#[test]
+fn committed_cancel_completes() {
+    let mut finalize = table_finalize(FinalizeGoal::Walltime);
+    finalize.step = Step::Completed(Box::new(digested(Some(0))));
+    let raced = ExecutionCompleteOutcome::CancelRequested(record());
+    let complete = RunEnding::Complete {
+        result: digested(Some(0)),
+    };
+    let next = finalize.next(child(Ok::<_, JobMutationError>(raced)));
+    assert_eq!(next, Ok(table_ended(complete)));
 }
 
 // Without a receipt the cancel stops the attempt and ends cancelled.

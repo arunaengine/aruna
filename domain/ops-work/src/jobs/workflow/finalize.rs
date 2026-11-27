@@ -129,8 +129,11 @@ enum Step {
     Store(Arc<JobRecord>),
     FailRecord(Box<JobError>),
     Progress(Box<JobResultPayload>),
-    Completed,
+    /// The success write of this result.
+    Completed(Box<JobResultPayload>),
     Receipt(ReceiptFor),
+    /// The attempt control of a job whose receipt settles it, for its output record.
+    ReceiptControl,
     TableRecord,
     Table,
     /// A child that ends the operation.
@@ -513,7 +516,6 @@ impl FinalizeOperation {
 
     /// Goes on from the receipt read for `purpose`.
     fn receipt_read(&mut self, purpose: ReceiptFor, found: bool) -> FinalNext {
-        use Task::Finish as End;
         match (purpose, found) {
             (ReceiptFor::Commit, true) => self.next_task(),
             (ReceiptFor::Commit, false) => {
@@ -521,10 +523,11 @@ impl FinalizeOperation {
                 self.call(Step::TableRecord, IoCall::child(read))
             }
             (ReceiptFor::CancelFirst, false) => self.stop_attempt(StopFor::Cancel),
+            // The receipt settles the job with the output record its run stored before the commit.
             (_, true) => {
-                self.exit_code = Some(0);
-                self.plan = VecDeque::from([End(Finish::AfterCancel)]);
-                self.next_task()
+                let epoch = self.scope.fence.attempt_epoch;
+                let read = read_attempt_control(self.scope.job_id, epoch);
+                self.call(Step::ReceiptControl, IoCall::child(read))
             }
             (ReceiptFor::Cancelled, false) => self.end_cancelled(),
             (ReceiptFor::Settle, false) => {
@@ -875,19 +878,23 @@ impl Operation for FinalizeOperation {
                     .flatten()
                     .map_or_else(|| JobProgress::new("phases"), |record| record.progress);
                 let success = RunSuccess {
-                    result: *payload,
+                    result: (*payload).clone(),
                     progress,
                     now_ms: self.now_ms,
                 };
                 let write = complete_execution(scope.job_id, scope.token, success);
-                self.call(Step::Completed, IoCall::child(write))
+                self.call(Step::Completed(payload), IoCall::child(write))
             }
-            Step::Completed => {
+            Step::Completed(payload) => {
                 match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
                     Ok(ExecutionCompleteOutcome::Completed(record)) => {
                         let settle = scope.settle(self.now_ms);
                         let announce = AnnounceTerminalOperation::new(record, settle);
                         self.call(Step::Last, IoCall::child(announce))
+                    }
+                    // A table job is committed by now, so a late cancel settles it as succeeded.
+                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
+                        self.end(RunEnding::Complete { result: *payload })
                     }
                     Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
                         *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
@@ -902,6 +909,22 @@ impl Operation for FinalizeOperation {
             Step::Receipt(purpose) => {
                 let values = result.values()?;
                 self.receipt_read(purpose, values.into_iter().flatten().next().is_some())
+            }
+            Step::ReceiptControl => {
+                let read = result.child::<Option<AttemptControl>, JobMutationError>()?;
+                let Some(digest) = read
+                    .ok()
+                    .flatten()
+                    .and_then(|control| control.output_record)
+                else {
+                    return self.park(JobError::retryable(
+                        "the committed run has no output record",
+                    ));
+                };
+                let mut result =
+                    execution_result(&scope.bucket, Some(0), Vec::new(), LogTails::default());
+                name_output_record(&mut result, digest);
+                self.end(RunEnding::Complete { result })
             }
             Step::TableRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
                 Ok(Some(record)) => self.commit_table(record),
