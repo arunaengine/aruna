@@ -11,87 +11,19 @@ use datafusion::prelude::SessionContext;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{
-    DataContentType, Literal, NameMapping, PartitionSpec, Struct, StructType, Type,
-};
+use std::collections::HashMap;
+
+use aruna_query::mapped::{MappedStorage, MappedStorageFactory};
+use aruna_query::wire::WireTask;
+use iceberg::io::{FileIOBuilder, Storage};
+use iceberg::spec::DataContentType;
 use iceberg::{Error, ErrorKind, Runtime};
 use iceberg_datafusion::IcebergStaticTableProvider;
+use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use support::{deleted_table, file_io, ids, scan_ids};
-
-/// A scan task on the wire: the fields Iceberg 0.11 does not serialize are carried in their own
-/// JSON forms, the partition values as a literal of the spec's partition type.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct WireTask {
-    task: FileScanTask,
-    partition: Option<serde_json::Value>,
-    partition_spec: Option<PartitionSpec>,
-    name_mapping: Option<NameMapping>,
-    unified_partition_type: Option<StructType>,
-}
-
-fn partition_type(task: &FileScanTask, spec: &PartitionSpec) -> Type {
-    Type::Struct(spec.partition_type(task.schema()).unwrap())
-}
-
-/// `task` with its four unserialized fields replaced.
-fn with_fields(
-    task: &FileScanTask,
-    partition: Option<Struct>,
-    spec: Option<Arc<PartitionSpec>>,
-    mapping: Option<Arc<NameMapping>>,
-    unified: Option<Arc<StructType>>,
-) -> FileScanTask {
-    let builder = FileScanTask::builder().with_file_size_in_bytes(task.file_size_in_bytes());
-    let builder = builder.with_start(task.start()).with_length(task.length());
-    let builder = builder.with_record_count(task.record_count());
-    let builder = builder.with_first_row_id(task.first_row_id());
-    let builder = builder.with_data_sequence_number(task.data_sequence_number());
-    let builder = builder.with_data_file_path(task.data_file_path().to_string());
-    let builder = builder.with_data_file_format(task.data_file_format());
-    let builder = builder.with_schema(task.schema_ref());
-    let builder = builder.with_project_field_ids(task.project_field_ids().to_vec());
-    let builder = builder.with_predicate(task.predicate().cloned());
-    let builder = builder.with_deletes(task.deletes().to_vec());
-    let builder = builder.with_partition(partition).with_partition_spec(spec);
-    let builder = builder
-        .with_name_mapping(mapping)
-        .with_unified_partition_type(unified);
-    let builder = builder.with_case_sensitive(task.case_sensitive());
-    let builder = builder.with_key_metadata(task.key_metadata().map(Box::from));
-    builder.build().unwrap()
-}
-
-impl WireTask {
-    fn from_task(task: &FileScanTask) -> Self {
-        let spec = task.partition_spec();
-        let partition = task.partition().zip(spec).map(|(values, spec)| {
-            let literal = Literal::Struct(values.clone());
-            literal.try_into_json(&partition_type(task, spec)).unwrap()
-        });
-        Self {
-            task: with_fields(task, None, None, None, None),
-            partition,
-            partition_spec: spec.map(|spec| spec.as_ref().clone()),
-            name_mapping: task.name_mapping().map(|mapping| mapping.as_ref().clone()),
-            unified_partition_type: task.unified_partition_type().map(|ty| ty.as_ref().clone()),
-        }
-    }
-
-    fn into_task(self) -> FileScanTask {
-        let spec = self.partition_spec.map(Arc::new);
-        let partition = self.partition.zip(spec.as_ref()).map(|(json, spec)| {
-            let literal = Literal::try_from_json(json, &partition_type(&self.task, spec));
-            match literal.unwrap() {
-                Some(Literal::Struct(values)) => values,
-                other => panic!("expected partition values, got {other:?}"),
-            }
-        });
-        let mapping = self.name_mapping.map(Arc::new);
-        let unified = self.unified_partition_type.map(Arc::new);
-        with_fields(&self.task, partition, spec, mapping, unified)
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scans_apply_deletes() {
@@ -117,14 +49,18 @@ async fn scans_apply_deletes() {
     // Planned tasks cross a process boundary as bytes; the reader there binds its own client.
     // Iceberg 0.11 refuses to serialize four task fields, so they travel beside the task.
     assert!(serde_json::to_vec(&tasks).is_err());
-    let wire: Vec<WireTask> = tasks.iter().map(WireTask::from_task).collect();
+    let wire: Vec<WireTask> = tasks
+        .iter()
+        .map(|task| WireTask::from_task(task).unwrap())
+        .collect();
     let planned = serde_json::to_vec(&wire).unwrap();
     let remote = store.clone();
     let executed = std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async move {
             let wire: Vec<WireTask> = serde_json::from_slice(&planned).unwrap();
-            let tasks: Vec<FileScanTask> = wire.into_iter().map(WireTask::into_task).collect();
+            let tasks = wire.into_iter().map(|task| task.into_task().unwrap());
+            let tasks: Vec<FileScanTask> = tasks.collect();
             let reader = ArrowReaderBuilder::new(file_io(&remote), Runtime::current()).build();
             let tasks = Box::pin(stream::iter(tasks.into_iter().map(Ok)));
             ids(reader.read(tasks).unwrap().stream()).await
@@ -179,4 +115,101 @@ async fn sql_reads_snapshots() {
     };
     assert_eq!(rows(None).await, vec![1, 3, 4, 6]);
     assert_eq!(rows(appended).await, vec![1, 2, 3, 4, 5, 6]);
+}
+
+/// Copies every location the tasks read to its own opaque path in `staged`, as a job stages its
+/// inputs, and returns the map from each original location to its staged path.
+async fn stage(
+    source: &InMemory,
+    staged: &dyn ObjectStore,
+    tasks: &[WireTask],
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for location in tasks.iter().flat_map(WireTask::locations) {
+        if map.contains_key(&location) {
+            continue;
+        }
+        let key = location
+            .strip_prefix(&format!("s3://{}/", support::BUCKET))
+            .unwrap();
+        let bytes = source
+            .get(&Path::from(key))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let path = format!("query/f{}", map.len());
+        staged
+            .put(&Path::from(path.as_str()), bytes.into())
+            .await
+            .unwrap();
+        map.insert(location, path);
+    }
+    map
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn staged_scans_match() {
+    // A planned scan with position and equality deletes reads the same rows from inputs staged
+    // in an object store and on a file system, its tasks still naming the original locations.
+    let source = Arc::new(InMemory::new());
+    let (catalog, _) = deleted_table(&source).await;
+    let tasks: Vec<FileScanTask> = (catalog.table().scan().build().unwrap().plan_files())
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let wire: Vec<WireTask> = tasks
+        .iter()
+        .map(|task| WireTask::from_task(task).unwrap())
+        .collect();
+    let folder = tempfile::tempdir().unwrap();
+    let local: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(folder.path()).unwrap());
+    let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for staged in [memory, local] {
+        let map = stage(&source, staged.as_ref(), &wire).await;
+        let storage = MappedStorage::new(map, staged);
+        let io = FileIOBuilder::new(Arc::new(MappedStorageFactory::new(storage))).build();
+        let tasks: Vec<FileScanTask> = wire
+            .iter()
+            .map(|task| task.clone().into_task().unwrap())
+            .collect();
+        let reader = ArrowReaderBuilder::new(io, Runtime::current()).build();
+        let tasks = Box::pin(stream::iter(tasks.into_iter().map(Ok)));
+        assert_eq!(
+            ids(reader.read(tasks).unwrap().stream()).await,
+            [1, 3, 4, 6]
+        );
+    }
+}
+
+#[tokio::test]
+async fn nested_keys_staged() {
+    // Keys `a` and `a/b` cannot both be files of one folder; staged under opaque names on a file
+    // system they never collide, and an unmapped location is refused.
+    let folder = tempfile::tempdir().unwrap();
+    let local: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(folder.path()).unwrap());
+    let originals = ["s3://tables/x/a", "s3://tables/x/a/b"];
+    let mut map = HashMap::new();
+    for (index, original) in originals.iter().enumerate() {
+        let path = format!("query/f{index}");
+        local
+            .put(
+                &Path::from(path.as_str()),
+                original.as_bytes().to_vec().into(),
+            )
+            .await
+            .unwrap();
+        map.insert(original.to_string(), path);
+    }
+    let storage = MappedStorage::new(map, local);
+    for original in originals {
+        assert_eq!(storage.read(original).await.unwrap(), original.as_bytes());
+    }
+    assert!(storage.read("s3://tables/x/c").await.is_err());
+    assert!(storage.write("s3://tables/x/a", "z".into()).await.is_err());
 }

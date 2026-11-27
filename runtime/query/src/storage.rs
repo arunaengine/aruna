@@ -65,7 +65,7 @@ impl BucketStorage {
     }
 }
 
-fn store_error(error: object_store::Error) -> Error {
+pub(crate) fn store_error(error: object_store::Error) -> Error {
     let kind = match &error {
         object_store::Error::NotFound { .. } => ErrorKind::DataInvalid,
         object_store::Error::AlreadyExists { .. } => ErrorKind::PreconditionFailed,
@@ -174,9 +174,9 @@ impl StorageFactory for BucketStorageFactory {
     }
 }
 
-struct ObjectRead {
-    store: Arc<dyn ObjectStore>,
-    path: Path,
+pub(crate) struct ObjectRead {
+    pub(crate) store: Arc<dyn ObjectStore>,
+    pub(crate) path: Path,
 }
 
 #[async_trait]
