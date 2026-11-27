@@ -32,6 +32,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState,
     BucketInfo, CopyOwner, CurrentVersionPointer, VersionKey, incarnation,
 };
+use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::delete_audit::{
     BlobAuditKind, BlobAuditRecord, delete_audit_key, trail_key,
@@ -44,7 +45,7 @@ use aruna_core::structs::storage::multipart::MultipartObjectKey;
 use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
-use aruna_core::structs::storage::table_bucket::TableWrite;
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
@@ -560,6 +561,12 @@ impl DeleteObjectOperation {
                     return Err(DeleteObjectError::PreconditionFailed);
                 }
             }
+        }
+        // A release delete takes only a version the release route tagged as a release crate.
+        let release =
+            (self.table.as_ref()).is_some_and(|table| table.class == TableClass::ReleaseDelete);
+        if release && !version.metadata.contains_key(RELEASE_TAG) {
+            return Err(PurgeFenceError::TableBucket.into());
         }
         let location_key = version.location_key();
         let summary = VersionSummary::from_blob_version(&self.version_key(version_id), &version);

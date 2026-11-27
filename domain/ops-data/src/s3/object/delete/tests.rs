@@ -2203,6 +2203,26 @@ fn table_deletes_classed() {
         class: TableClass::ReleaseDelete,
         incarnation: 6,
     });
+    let tagged = operation.input.clone();
     operation.first().unwrap();
     assert_eq!(space(&operation.next(registration())), S3_BUCKET_KEYSPACE);
+    // The version must carry the release tag the release route writes.
+    assert_eq!(space(&operation.next(read(None))), BLOB_VERSIONS_KEYSPACE);
+    let untagged = operation.next(read(Some(deleted_version_value(test_user_id()))));
+    assert_eq!(
+        untagged.err(),
+        Some(DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket))
+    );
+    let mut version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, test_user_id());
+    let tag = aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
+    version.metadata.insert(tag.to_string(), "v1".to_string());
+    let mut operation = DeleteObjectOperation::new(tagged).with_table(TableWrite {
+        class: TableClass::ReleaseDelete,
+        incarnation: 6,
+    });
+    operation.first().unwrap();
+    operation.next(registration()).unwrap();
+    operation.next(read(None)).unwrap();
+    let accepted = operation.next(read(Some(version.to_bytes().unwrap().into())));
+    assert!(accepted.is_ok(), "{accepted:?}");
 }
