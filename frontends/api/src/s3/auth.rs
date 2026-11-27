@@ -312,16 +312,8 @@ impl S3Access for AuthProvider {
         };
 
         let mut user_access = user_access;
-        let (path, auth_context) = self.authorization_path(cx, &mut user_access).await?;
-        // A query reads with its caller's authority only, never as Everyone of another group.
-        if let Some(grant) = query_grant.as_ref()
-            && auth_context.user_id != grant.auth.user_id
-        {
-            return Err(s3_error!(
-                AccessDenied,
-                "The query may not read this bucket"
-            ));
-        }
+        let (path, built) = self.authorization_path(cx, &mut user_access).await?;
+        let auth_context = query_context(built, query_grant.as_ref())?;
 
         // An offered directory is an observation of the owner's own files: it is
         // served read-only, so no write may claim to change it. A table bucket takes
@@ -1331,9 +1323,52 @@ impl AuthProvider {
     }
 }
 
+/// The context a request is authorized as: a query reads with its caller's own authority, the
+/// session and path restrictions it was admitted with, and never as Everyone of another group.
+fn query_context(built: AuthContext, grant: Option<&QueryGrant>) -> S3Result<AuthContext> {
+    match grant {
+        None => Ok(built),
+        Some(grant) if built.user_id == grant.auth.user_id => Ok(grant.auth.clone()),
+        Some(_) => Err(s3_error!(
+            AccessDenied,
+            "The query may not read this bucket"
+        )),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queries_keep_session() {
+        // A query is authorized with the session its caller was admitted with, so policies on
+        // the session kind hold for its reads; another user is refused.
+        let realm = aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]);
+        let user = UserId::local(ulid::Ulid::from_parts(1, 1), realm);
+        let mut admitted = AuthContext::new(user, realm);
+        admitted.session = Some(aruna_core::structs::identity::auth::SessionRef {
+            sid: "session".to_string(),
+            kind: aruna_core::structs::identity::auth::SessionKind::Assistant,
+            name: None,
+            via: None,
+        });
+        let grant = QueryGrant {
+            auth: admitted.clone(),
+            reads: Vec::new(),
+            write: None,
+            expires_at_ms: u64::MAX,
+            issued_at_ms: 0,
+            node_owned: false,
+        };
+        let built = AuthContext::new(user, realm);
+        assert_eq!(
+            query_context(built.clone(), Some(&grant)).ok(),
+            Some(admitted)
+        );
+        assert_eq!(query_context(built.clone(), None).ok(), Some(built));
+        let other = UserId::local(ulid::Ulid::from_parts(2, 2), realm);
+        assert!(query_context(AuthContext::new(other, realm), Some(&grant)).is_err());
+    }
 
     #[test]
     fn payloads_fit_operations() {
