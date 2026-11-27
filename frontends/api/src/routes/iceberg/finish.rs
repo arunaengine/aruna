@@ -391,6 +391,8 @@ async fn commit_once(
 }
 
 type Rows = Vec<(String, aruna_core::types::Key, Value)>;
+/// Rows the pointer move requires as read, each by keyspace and key.
+type Guards = [(String, aruna_core::types::Key, Option<Value>)];
 
 /// Moves the pointer from `head` in one transaction that guards on the job row as read and an
 /// absent receipt, and writes `rows` with it. `false` when a guard or the head moved.
@@ -399,7 +401,7 @@ async fn move_pointer(
     warehouse: &Warehouse<'_>,
     request: &TableFinish,
     (head, bytes): (ulid::Ulid, Vec<u8>),
-    (rows, files): (Rows, &[(String, aruna_core::types::Key, Option<Value>)]),
+    (rows, files): (Rows, &Guards),
 ) -> Result<bool, FinishError> {
     let job = &request.job;
     let key = TableReceipt::key(request.job_id);
