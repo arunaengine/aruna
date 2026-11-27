@@ -1,0 +1,116 @@
+//! The table commit a node-pinned ingest or compaction job finishes with, carried in a reserved
+//! tag of its spec, and the receipt its pointer commit writes once per job.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use serde::{Deserialize, Serialize};
+use ulid::Ulid;
+
+use crate::errors::ConversionError;
+use crate::structs::execution::job::identity::JobId;
+use crate::structs::execution::job::input::ExecutionSpec;
+use crate::structs::execution::job::local::job_record_key;
+use crate::types::Key;
+
+/// The reserved tag only the table job routes set; a submitted run carrying it is refused.
+pub const TABLE_JOB_TAG: &str = "aruna-engine.org/table-commit";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableJobKind {
+    Ingest,
+    Compact,
+}
+
+/// What admission captured about the target table; the finish rechecks every field of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableJob {
+    pub kind: TableJobKind,
+    pub bucket: String,
+    pub incarnation: u128,
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: String,
+    /// Compaction only: the snapshot it read.
+    pub base_snapshot_id: Option<i64>,
+    /// Compaction only: the data files its output replaces.
+    pub replaced: Vec<String>,
+    /// The workspace bucket and key prefix the job writes its files and commit spec below.
+    pub workspace: String,
+    pub prefix: String,
+}
+
+impl TableJob {
+    /// The table job `spec` carries, if any; `Err` for a tag that does not decode.
+    pub fn of(spec: &ExecutionSpec) -> Option<Result<Self, String>> {
+        let value = spec.tags.get(TABLE_JOB_TAG)?;
+        Some(serde_json::from_str(value).map_err(|error| error.to_string()))
+    }
+
+    /// The tag value of this job.
+    pub fn to_tag(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| error.to_string())
+    }
+}
+
+/// The receipt of one table job's commit, written inside the pointer transaction. A finish that
+/// finds it settles as succeeded and never commits again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableReceipt {
+    pub attempt: u64,
+    pub bucket: String,
+    pub incarnation: u128,
+    pub namespace: String,
+    pub table: String,
+    pub table_uuid: String,
+    pub metadata_location: String,
+    pub snapshot_id: i64,
+    pub output_summary: String,
+}
+
+impl TableReceipt {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    /// A stored row: the receipt and the pointer version id its transaction appended.
+    pub fn from_row(bytes: &[u8]) -> Result<(Self, Ulid), ConversionError> {
+        let split = bytes.len().checked_sub(16);
+        let split = split.ok_or_else(|| ConversionError::InvalidLength("receipt".into()))?;
+        let (receipt, version) = bytes.split_at(split);
+        let version: [u8; 16] = version
+            .try_into()
+            .map_err(|_| ConversionError::InvalidLength("receipt".into()))?;
+        Ok((postcard::from_bytes(receipt)?, Ulid::from_bytes(version)))
+    }
+
+    /// The receipt row key of `job_id`, the same across all its attempts.
+    pub fn key(job_id: JobId) -> Key {
+        job_record_key(job_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_row_roundtrips() {
+        // The stored row is the receipt followed by the pointer version its commit wrote.
+        let receipt = TableReceipt {
+            attempt: 2,
+            bucket: "tables".into(),
+            incarnation: 7,
+            namespace: "lab".into(),
+            table: "runs".into(),
+            table_uuid: "0198a5b2-7c1e-7000-8000-000000000001".into(),
+            metadata_location: "s3://tables/_tables/lab/runs/x/metadata/1.json".into(),
+            snapshot_id: 42,
+            output_summary: "2 files".into(),
+        };
+        let version = Ulid::from_parts(9, 9);
+        let row = [receipt.to_bytes().unwrap(), version.to_bytes().to_vec()].concat();
+        assert_eq!(TableReceipt::from_row(&row).unwrap(), (receipt, version));
+        assert!(TableReceipt::from_row(&[1, 2]).is_err());
+    }
+}

@@ -106,7 +106,7 @@ pub(crate) fn commit_table(
 }
 
 /// The metadata as JSON at `file`, once every file it names is inside `location`.
-fn encoded(
+pub(crate) fn encoded(
     metadata: &TableMetadata,
     file: String,
     location: &str,
@@ -199,7 +199,7 @@ pub async fn table_files(
 }
 
 /// The table at `input`'s metadata file, reading every file through `store`.
-async fn open_table(
+pub(crate) async fn open_table(
     store: Arc<dyn ObjectStore>,
     input: &IcebergInput,
 ) -> Result<Table, QueryError> {

@@ -560,11 +560,12 @@ pub(crate) async fn answer_sql(
             bytes,
             expires_at_ms,
         })),
-        QueryOutput::Inspected(_) | QueryOutput::Metadata { .. } | QueryOutput::Files { .. } => {
-            Err(ServerError::InternalError(
-                "the worker answered another task".to_string().into(),
-            ))
-        }
+        QueryOutput::Inspected(_)
+        | QueryOutput::Metadata { .. }
+        | QueryOutput::Files { .. }
+        | QueryOutput::Committed { .. } => Err(ServerError::InternalError(
+            "the worker answered another task".to_string().into(),
+        )),
     }
 }
 

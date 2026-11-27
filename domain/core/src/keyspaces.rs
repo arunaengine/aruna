@@ -305,6 +305,8 @@ pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
 pub const TABLE_BUCKET_KEYSPACE: &str = "table_buckets";
 /// Retired table metadata roots and dropped tables, by bucket, table uuid and retirement time.
 pub const TABLE_RETIREMENT_KEYSPACE: &str = "table_retirements";
+/// Table job commit receipts by job id, each with the pointer version its commit wrote.
+pub const JOB_COMMIT_KEYSPACE: &str = "table_job_commits";
 /// Durable inventory and batch counters for resumable permanent-purge jobs.
 pub const PURGE_CHECKPOINT_KEYSPACE: &str = "s3_purge_checkpoints";
 /// Linked-storage files a purge releases once its versions are gone, and its pause marker,
@@ -822,6 +824,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     RESULT_EXPIRY_KEYSPACE,
     TABLE_BUCKET_KEYSPACE,
     TABLE_RETIREMENT_KEYSPACE,
+    JOB_COMMIT_KEYSPACE,
     PURGE_CHECKPOINT_KEYSPACE,
     PURGE_FILES_KEYSPACE,
     REPLICATION_JOB_KEYSPACE,

@@ -41,6 +41,7 @@ pub mod routing;
 pub mod share;
 pub mod storage_purge;
 pub mod table_bucket;
+pub mod table_job;
 pub mod transition;
 pub mod usage;
 pub mod vfs;

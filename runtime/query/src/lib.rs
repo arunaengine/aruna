@@ -8,6 +8,7 @@ mod confine;
 pub mod data_file;
 mod encode;
 mod execute;
+pub mod finish;
 pub mod frames;
 pub mod job;
 pub mod mapped;

@@ -281,6 +281,14 @@ pub enum QueryTask {
         metadata_location: String,
         commit: String,
     },
+    /// The next snapshot of a table from data files already stored in it, with their sizes:
+    /// an append, or with a base snapshot a compaction that replaces `replaced`.
+    FinishCommit {
+        input: IcebergInput,
+        files: Vec<(String, u64)>,
+        base_snapshot_id: Option<i64>,
+        replaced: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +354,22 @@ pub enum QueryOutput {
     Files {
         files: Vec<String>,
     },
+    /// The next metadata of a finished commit and the manifest files it names, to be stored
+    /// create-only before the pointer moves.
+    Committed {
+        location: String,
+        json: String,
+        snapshot_id: i64,
+        manifests: Vec<ManifestBytes>,
+    },
+}
+
+/// One manifest or manifest list a worker built in memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestBytes {
+    pub location: String,
+    #[serde(with = "crate::query::base64_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Error, PartialEq, Eq, Serialize, Deserialize)]

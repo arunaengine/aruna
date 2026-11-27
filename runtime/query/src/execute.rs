@@ -85,6 +85,16 @@ async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
             metadata_location,
             commit,
         } => crate::catalog::commit_table(metadata, metadata_location, commit),
+        QueryTask::FinishCommit {
+            input,
+            files,
+            base_snapshot_id,
+            replaced,
+        } => {
+            let store = worker.store(&input.bucket)?;
+            let base = (*base_snapshot_id, replaced.as_slice());
+            crate::finish::finish_commit(store, input, files, base).await
+        }
     }
 }
 
