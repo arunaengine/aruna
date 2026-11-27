@@ -371,6 +371,7 @@ async fn strangers_are_refused(seed: &SeedNode) -> TestResult<()> {
             format!("{CATALOG}/namespaces/sensors/tables/readings"),
         ),
         (Method::GET, format!("{CATALOG}/namespaces")),
+        (Method::GET, format!("/iceberg/v1/config?warehouse={LAKE}")),
     ] {
         let body = (method == Method::POST).then(|| json!({ "updates": [] }));
         let (status, _) = call(seed, &token, (method, &path), body).await?;

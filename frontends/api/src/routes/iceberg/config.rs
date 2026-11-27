@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::storage::blob::bucket_permission_path;
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
@@ -44,6 +46,11 @@ pub(super) async fn config(
     let Some(bucket) = params.warehouse else {
         return Err(IcebergError::bad("the warehouse names the table bucket"));
     };
+    // READ on the bucket comes first, so the bucket's kind is hidden from strangers.
+    let info = crate::lookup::bucket_info(&state, &bucket).await?;
+    let (realm, node) = (state.get_realm_id(), state.get_node_id());
+    let path = bucket_permission_path(realm, info.group_id, node, &bucket);
+    crate::auth::ensure_permission(&state, &auth, path, Permission::READ).await?;
     Warehouse::open(&state, &auth, &bucket).await?;
     Ok(Json(json!({
         "defaults": {},
