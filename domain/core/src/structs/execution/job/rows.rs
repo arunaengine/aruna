@@ -12,7 +12,7 @@ use super::local::{
 use super::*;
 use crate::keyspaces::{
     ACTIVE_USER_KEYSPACE, ATTEMPT_CONTROL_KEYSPACE, DEDUP_INDEX_KEYSPACE, JOB_CLAIM_KEYSPACE,
-    JOB_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_STATE_KEYSPACE, KEY_WAIT_KEYSPACE,
+    JOB_COMMIT_KEYSPACE, JOB_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_STATE_KEYSPACE, KEY_WAIT_KEYSPACE,
     LAUNCH_RECORD_KEYSPACE, OUTPUT_RECORD_KEYSPACE, RUN_CRATE_KEYSPACE, SCHEDULE_INDEX_KEYSPACE,
     STAGING_STATE_KEYSPACE,
 };
@@ -157,6 +157,11 @@ pub fn prune_delete_entries(record: &JobRecord) -> JobDeletes {
         (JOB_KEYSPACE.to_string(), job_record_key(record.job_id)),
         (
             JOB_CLAIM_KEYSPACE.to_string(),
+            job_record_key(record.job_id),
+        ),
+        // Without its job row no table commit can happen again, so its receipt goes too.
+        (
+            JOB_COMMIT_KEYSPACE.to_string(),
             job_record_key(record.job_id),
         ),
         (RUN_CRATE_KEYSPACE.to_string(), run_crate_key(record.job_id)),

@@ -12,8 +12,8 @@ use aruna_core::compute::offer::{
 };
 use aruna_core::compute::{BackendError, ExecutorCapability, ExecutorKind};
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementSubject};
-use aruna_core::workflow::WorkflowHost;
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish};
+use aruna_core::workflow::WorkflowHost;
 use futures_util::future::BoxFuture;
 
 use crate::executor::ExecutorBackend;

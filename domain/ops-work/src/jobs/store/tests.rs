@@ -269,6 +269,16 @@ fn prune_covers_controls() {
 }
 
 #[test]
+fn prune_covers_receipt() {
+    // A pruned job takes its table commit receipt with it.
+    let record = queued_record(JobId::from_bytes([0x56; 16]));
+    let deletes = prune_delete_entries(&record);
+    let space = aruna_core::keyspaces::JOB_COMMIT_KEYSPACE.to_string();
+    let key = aruna_core::structs::storage::table_job::TableReceipt::key(record.job_id);
+    assert!(deletes.contains(&(space, key)));
+}
+
+#[test]
 fn prune_covers_dedup() {
     let mut record = rocrate_record(JobId::from_bytes([0x57; 16]));
     record.dedup_key = Some(b"import".to_vec());
