@@ -172,7 +172,8 @@ async fn copy_files(
     let allowed = ensure_permission(state, auth, prefix, Permission::READ).await;
     allowed.map_err(judged_server)?;
     let spec_key = format!("{}{COMMIT_SPEC}", job.prefix);
-    let spec = read_whole(state, auth, &info, (&job.workspace, &spec_key)).await?;
+    let version = stored_version(request, &spec_key)?;
+    let spec = read_whole(state, auth, &info, (&job.workspace, &spec_key), version).await?;
     let spec: CommitSpec = serde_json::from_slice(&spec).map_err(|e| refused(e.to_string()))?;
     let root = table_root(&job.namespace, &job.table, &job.table_uuid);
     let job_id = request.job_id.to_string().to_lowercase();
@@ -187,7 +188,8 @@ async fn copy_files(
         }
         let source = format!("{}{}", job.prefix, file.path);
         let target = format!("{root}data/{job_id}-{}-{name}", request.attempt);
-        let body = open(state, auth, &info, (&job.workspace, &source)).await?;
+        let version = stored_version(request, &source)?;
+        let body = open(state, auth, &info, (&job.workspace, &source), version).await?;
         let stored = store_replayed(
             state,
             auth,
@@ -203,6 +205,12 @@ async fn copy_files(
     Ok(copied)
 }
 
+/// The version of `key` the attempt stored; a file it did not store refuses the commit.
+fn stored_version(request: &TableFinish, key: &str) -> Result<ulid::Ulid, FinishError> {
+    let stored = request.outputs.get(key).copied();
+    stored.ok_or_else(|| refused(format!("{key} is no output of this run")))
+}
+
 type Body = aruna_core::stream::BackendStream<Result<Bytes, aruna_core::stream::StreamError>>;
 
 async fn open(
@@ -210,11 +218,12 @@ async fn open(
     auth: &AuthContext,
     info: &BucketInfo,
     (bucket, key): (&str, &str),
+    version: ulid::Ulid,
 ) -> Result<Body, FinishError> {
     let read = GetObjectOperation::new(GetObjectInput {
         bucket: bucket.to_string(),
         key: key.to_string(),
-        version_id: None,
+        version_id: Some(version),
         range: None,
         group_id: info.group_id,
         user_identity: auth.user_id,
@@ -250,8 +259,9 @@ async fn read_whole(
     auth: &AuthContext,
     info: &BucketInfo,
     object: (&str, &str),
+    version: ulid::Ulid,
 ) -> Result<Bytes, FinishError> {
-    let body = open(state, auth, info, object).await?;
+    let body = open(state, auth, info, object, version).await?;
     let chunks: Vec<Bytes> = body.try_collect().await.map_err(retry)?;
     Ok(chunks.concat().into())
 }

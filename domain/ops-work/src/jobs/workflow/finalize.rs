@@ -549,12 +549,21 @@ impl FinalizeOperation {
             Some(Ok(job)) => job,
             _ => return self.fail_or_park(JobError::permanent("the table job tag is malformed")),
         };
+        // The stored result names the exact versions this attempt wrote to its workspace.
+        let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
+            return self.park(JobError::retryable("the table job has no stored outputs"));
+        };
+        let outputs = (outputs.iter())
+            .filter(|output| output.bucket == job.workspace)
+            .map(|output| (output.key.clone(), output.version_id))
+            .collect();
         let finish = TableFinish {
             job_id: scope.job_id,
             token: scope.token,
             attempt: scope.fence.attempt_epoch,
             created_by: record.created_by,
             job,
+            outputs,
         };
         let call = compute_call(ComputeEffect::FinishTable(Box::new(finish)));
         self.call(Step::Table, call)

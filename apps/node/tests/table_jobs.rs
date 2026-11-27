@@ -188,6 +188,8 @@ struct Job {
     token: Ulid,
     table: TableJob,
     parts: Vec<(String, Vec<u8>)>,
+    /// The workspace version of every file the job stored.
+    outputs: std::collections::BTreeMap<String, Ulid>,
 }
 
 async fn job(
@@ -201,10 +203,15 @@ async fn job(
         Ulid::generate().to_string().to_lowercase()
     );
     let files = job_files(ids)?;
+    let mut outputs = std::collections::BTreeMap::new();
     for (name, bytes) in &files {
-        let put = lake.s3.put_object().bucket(WORKSPACE);
-        let put = put.key(format!("{prefix}{name}"));
-        put.body(ByteStream::from(bytes.clone())).send().await?;
+        let key = format!("{prefix}{name}");
+        let put = lake.s3.put_object().bucket(WORKSPACE).key(&key);
+        let stored = put.body(ByteStream::from(bytes.clone())).send().await?;
+        outputs.insert(
+            key,
+            Ulid::from_string(stored.version_id().ok_or("no version")?)?,
+        );
     }
     let table = TableJob {
         kind,
@@ -228,6 +235,7 @@ async fn job(
         token,
         table,
         parts: parts.collect(),
+        outputs,
     })
 }
 
@@ -303,6 +311,7 @@ async fn finish(seed: &SeedNode, job: &Job, token: Ulid) -> Result<(), FinishErr
         attempt: 1,
         created_by: seed.user_id,
         job: job.table.clone(),
+        outputs: job.outputs.clone(),
     };
     finish_job(&seed.api, request).await
 }
@@ -357,6 +366,7 @@ async fn table_job_gates() -> TestResult<()> {
         run_step("restricted_finish_refused", restricted_finish(&seed, &lake)).await?;
         let conflict = compaction_conflict(&seed, &lake, &replayed);
         run_step("compaction_conflict", conflict).await?;
+        run_step("stored_versions_read", stored_versions(&seed, &lake)).await?;
         run_step("routes_refuse", routes_refuse(&seed, &lake)).await?;
         Ok(())
     }
@@ -503,6 +513,29 @@ async fn compaction_conflict(seed: &SeedNode, lake: &Lake, source: &Job) -> Test
         "{refused:?}"
     );
     assert_eq!(rows(seed, lake).await?, 6);
+    Ok(())
+}
+
+/// The finish reads the versions the run stored: a newer commit spec in the workspace changes
+/// nothing, and a file the run did not store refuses the commit.
+async fn stored_versions(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let job = job(seed, lake, (TableJobKind::Ingest, &[11]), (None, vec![])).await?;
+    let spec = format!("{}commit-spec.json", job.table.prefix);
+    let other = br#"{"files":[{"path":"gone.parquet","records":1,"bytes":1}]}"#.to_vec();
+    let put = lake.s3.put_object().bucket(WORKSPACE).key(&spec);
+    put.body(ByteStream::from(other)).send().await?;
+    assert_eq!(finish(seed, &job, job.token).await, Ok(()));
+    assert_eq!(rows(seed, lake).await?, 7);
+    let mut missing = self::job(seed, lake, (TableJobKind::Ingest, &[12]), (None, vec![])).await?;
+    missing
+        .outputs
+        .retain(|key, _| key.ends_with("commit-spec.json"));
+    let refused = finish(seed, &missing, missing.token).await;
+    assert!(
+        matches!(refused, Err(FinishError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rows(seed, lake).await?, 7);
     Ok(())
 }
 

@@ -687,6 +687,24 @@ fn commit_answers_decide() {
     let commit = |answer: Result<(), FinishError>| {
         let mut finalize = table_finalize(FinalizeGoal::Walltime);
         finalize.plan = VecDeque::from([Task::Table]);
+        // The finish reads exactly the workspace versions the stored result names.
+        let stored = OutputObject {
+            node_id: node(),
+            bucket: BUCKET.to_string(),
+            key: "jobs/q/commit-spec.json".to_string(),
+            version_id: Ulid::from_parts(4, 4),
+            execution_id: control().execution_id,
+            container_path: "/query/out/commit-spec.json".to_string(),
+            size: 2,
+            digest: None,
+        };
+        let logs = LogTails::default();
+        finalize.result = Some(execution_result(
+            BUCKET,
+            Some(0),
+            vec![stored.clone()],
+            logs,
+        ));
         assert_eq!(finalize.next_task(), Ok(receipt_read()));
         assert_eq!(finalize.next(receipt(false)), Ok(read_job()));
         let finish = TableFinish {
@@ -695,6 +713,7 @@ fn commit_answers_decide() {
             attempt: table_scope().fence.attempt_epoch,
             created_by: record().created_by,
             job: table_job(),
+            outputs: [(stored.key, stored.version_id)].into(),
         };
         let call = compute_call(ComputeEffect::FinishTable(Box::new(finish)));
         assert_eq!(finalize.next(job_read(record())), Ok(Next::Call(call)));

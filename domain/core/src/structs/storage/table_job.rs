@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -65,6 +67,9 @@ pub struct TableFinish {
     pub attempt: u64,
     pub created_by: UserId,
     pub job: TableJob,
+    /// The exact version of every workspace key the attempt stored, its commit spec included;
+    /// the finish reads these and nothing newer.
+    pub outputs: BTreeMap<String, Ulid>,
 }
 
 /// Why a table commit did not happen.
