@@ -32,7 +32,7 @@ use crate::server::state::ServerState;
 /// One table bucket a request works in, with the caller and the registration it was admitted on.
 pub(crate) struct Warehouse<'a> {
     pub(super) state: &'a ServerState,
-    auth: &'a AuthContext,
+    pub(super) auth: &'a AuthContext,
     pub(super) bucket: String,
     pub(super) info: BucketInfo,
     pub(super) registration: TableBucket,

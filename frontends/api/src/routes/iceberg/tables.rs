@@ -43,7 +43,7 @@ fn no_namespace(namespace: &str) -> IcebergError {
 }
 
 /// The checked namespace and table names of a request path.
-fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
+pub(super) fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
     let namespace = namespace_name(std::slice::from_ref(namespace))?;
     match valid_name(table) {
         true => Ok((namespace, table)),
@@ -53,12 +53,12 @@ fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)
     }
 }
 
-fn table_path(namespace: &str, table: &str) -> String {
+pub(super) fn table_path(namespace: &str, table: &str) -> String {
     format!("{TABLES_PREFIX}{namespace}/{table}")
 }
 
 /// A table's pointer and its version, `None` when the table does not exist.
-async fn pointer(
+pub(super) async fn pointer(
     warehouse: &Warehouse<'_>,
     namespace: &str,
     table: &str,
@@ -71,7 +71,7 @@ async fn pointer(
 }
 
 /// The metadata JSON the pointer names, which must be one of its table's own files.
-async fn metadata(warehouse: &Warehouse<'_>, pointer: &TablePointer) -> Answer<String> {
+pub(super) async fn metadata(warehouse: &Warehouse<'_>, pointer: &TablePointer) -> Answer<String> {
     let key = warehouse.key_of(&pointer.metadata_location);
     let key = key.ok_or_else(|| internal("the pointer names a file of another bucket"))?;
     let Some((_, bytes)) = warehouse.read(key, None).await? else {
@@ -268,16 +268,31 @@ pub(super) async fn commit(
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;
-    let Some((head, current)) = pointer(&warehouse, namespace, table).await? else {
+    let (location, json) = apply(&warehouse, (namespace, table), &request).await?;
+    Ok(Json(json!({
+        "metadata-location": location,
+        "metadata": serde_json::from_str::<Value>(&json).map_err(internal)?,
+    })))
+}
+
+/// Applies a commit `request` to the table's current metadata and moves its pointer, retiring
+/// the replaced metadata file in the same transaction; answers the new metadata and its file.
+pub(super) async fn apply(
+    warehouse: &Warehouse<'_>,
+    (namespace, table): (&str, &str),
+    request: &Value,
+) -> Answer<(String, String)> {
+    let Some((head, current)) = pointer(warehouse, namespace, table).await? else {
         return Err(no_table(namespace, table));
     };
     let task = QueryTask::CommitTable {
-        metadata: metadata(&warehouse, &current).await?,
+        metadata: metadata(warehouse, &current).await?,
         metadata_location: current.metadata_location.clone(),
         commit: request.to_string(),
     };
     let root = table_root(namespace, table, &current.table_uuid);
-    let (key, json) = built(&warehouse, run_catalog(&state, &auth, task).await?, &root)?;
+    let output = run_catalog(warehouse.state, warehouse.auth, task).await?;
+    let (key, json) = built(warehouse, output, &root)?;
     let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
         operation.create_only()
     });
@@ -294,7 +309,7 @@ pub(super) async fn commit(
         .unwrap_or_default();
     let retired = (
         TABLE_RETIREMENT_KEYSPACE.to_string(),
-        retirement_key(&prefix, replaced).into(),
+        retirement_key(&warehouse.bucket, replaced).into(),
     );
     let bytes = next.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
@@ -308,10 +323,7 @@ pub(super) async fn commit(
         ),
         _ => error,
     })?;
-    Ok(Json(json!({
-        "metadata-location": next.metadata_location,
-        "metadata": serde_json::from_str::<Value>(&json).map_err(internal)?,
-    })))
+    Ok((next.metadata_location, json))
 }
 
 #[derive(Debug, Deserialize)]

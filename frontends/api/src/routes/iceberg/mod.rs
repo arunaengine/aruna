@@ -5,6 +5,7 @@
 
 mod config;
 mod error;
+pub(crate) mod gc;
 mod namespaces;
 pub(crate) mod releases;
 mod tables;
