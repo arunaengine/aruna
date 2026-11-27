@@ -464,37 +464,13 @@ pub(crate) async fn answer_sql(
     request: SqlRequest,
 ) -> ServerResult<SqlAnswer> {
     let (state, auth, bucket) = (state, auth, bucket.to_string());
-    let (info, incarnation) = readable_bucket(state, &bucket).await?;
-    let mut tables = Vec::with_capacity(request.tables.len());
-    let mut keys = Vec::new();
-    for (alias, source) in &request.tables {
-        if let TableSource::Table {
-            table,
-            snapshot_id,
-            release,
-        } = source
-        {
-            let source = (table.as_str(), *snapshot_id, release.as_deref());
-            let (input, root) = sql_input(state, auth, &bucket, source).await?;
-            keys.push(root);
-            tables.push(InputTable {
-                alias: alias.clone(),
-                files: Vec::new(),
-                iceberg: Some(input),
-            });
-            continue;
-        }
-        let files = resolve(state, &info, &bucket, source).await?;
-        for file in &files {
-            authorize_read(state, auth, &info, &bucket, &file.key).await?;
-            keys.push(file.key.clone());
-        }
-        tables.push(InputTable {
-            alias: alias.clone(),
-            files,
-            iceberg: None,
-        });
-    }
+    let admitted = admit_tables(state, auth, &bucket, &request.tables).await?;
+    let AdmittedTables {
+        info,
+        incarnation,
+        tables,
+        keys,
+    } = admitted;
     let mut grant = grant(auth, bearer, (&info, incarnation), &bucket, keys);
     let inline_max_bytes = request.inline_max_bytes.unwrap_or(INLINE_MAX_BYTES);
     let query_id = Ulid::generate();
@@ -570,6 +546,85 @@ pub(crate) async fn answer_sql(
     }
 }
 
+/// The tables of one bucket a statement may read, each file authorized for the caller, and the
+/// keys a worker grant must cover.
+pub(crate) struct AdmittedTables {
+    pub info: BucketInfo,
+    pub incarnation: u128,
+    pub tables: Vec<InputTable>,
+    pub keys: Vec<String>,
+}
+
+pub(crate) async fn admit_tables(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+    sources: &BTreeMap<String, TableSource>,
+) -> ServerResult<AdmittedTables> {
+    let (info, incarnation) = readable_bucket(state, bucket).await?;
+    let mut tables = Vec::with_capacity(sources.len());
+    let mut keys = Vec::new();
+    for (alias, source) in sources {
+        if let TableSource::Table {
+            table,
+            snapshot_id,
+            release,
+        } = source
+        {
+            let source = (table.as_str(), *snapshot_id, release.as_deref());
+            let (input, root) = sql_input(state, auth, bucket, source).await?;
+            keys.push(root);
+            tables.push(InputTable {
+                alias: alias.clone(),
+                files: Vec::new(),
+                iceberg: Some(input),
+            });
+            continue;
+        }
+        let files = resolve(state, &info, bucket, source).await?;
+        for file in &files {
+            authorize_read(state, auth, &info, bucket, &file.key).await?;
+            keys.push(file.key.clone());
+        }
+        tables.push(InputTable {
+            alias: alias.clone(),
+            files,
+            iceberg: None,
+        });
+    }
+    Ok(AdmittedTables {
+        info,
+        incarnation,
+        tables,
+        keys,
+    })
+}
+
+/// Plans a query job in a catalog slot, reading `keys` of each bucket with the caller's authority.
+pub(crate) async fn run_planning(
+    state: &ServerState,
+    (auth, bearer): (&AuthContext, Option<&ValidatedBearer>),
+    reads: Vec<(&BucketInfo, u128, &str, Vec<String>)>,
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
+    let runner = state.query_runner().ok_or_else(|| {
+        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
+    })?;
+    let mut scopes = Vec::new();
+    let mut planning: Option<QueryGrant> = None;
+    for (info, incarnation, bucket, keys) in reads {
+        let grant = grant(auth, bearer, (info, incarnation), bucket, keys);
+        scopes.extend(grant.reads.iter().cloned());
+        planning.get_or_insert(grant);
+    }
+    let mut grant = planning.ok_or_else(|| ServerError::BadRequestReason("no input".into()))?;
+    grant.reads = scopes;
+    runner
+        .run(WorkClass::Catalog, grant, task)
+        .await
+        .map_err(query_error)
+}
+
 /// Distinguishes an absent field from an explicit `null`.
 fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u64>>, D::Error> {
     Ok(Some(Option::deserialize(deserializer)?))
@@ -577,7 +632,10 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<u
 
 /// A bucket this node holds that is not vault locked.
 /// Answers the bucket with its incarnation, which every grant pins.
-async fn readable_bucket(state: &ServerState, bucket: &str) -> ServerResult<(BucketInfo, u128)> {
+pub(crate) async fn readable_bucket(
+    state: &ServerState,
+    bucket: &str,
+) -> ServerResult<(BucketInfo, u128)> {
     let info = bucket_info(state, bucket).await?;
     let context = state.get_ctx();
     let incarnation = drive(ReadIncarnationOperation::new(bucket), context.as_ref());
@@ -613,7 +671,7 @@ fn input_file(bucket: &str, key: &str, version_id: Option<String>) -> ServerResu
     })
 }
 
-async fn authorize_read(
+pub(crate) async fn authorize_read(
     state: &ServerState,
     auth: &AuthContext,
     info: &BucketInfo,
@@ -632,7 +690,7 @@ async fn authorize_read(
 
 /// The files of one table: a key as it is, or every object below a prefix, all listed before
 /// any is read; a prefix's objects take the named format and their own compression.
-async fn resolve(
+pub(crate) async fn resolve(
     state: &ServerState,
     info: &BucketInfo,
     bucket: &str,

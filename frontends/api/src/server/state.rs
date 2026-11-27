@@ -222,6 +222,8 @@ pub struct ServerState {
     signin_codes: Arc<crate::routes::applets::signin::SigninCodes>,
     /// Runs SQL and file inspection in query workers; absent without the `query` feature.
     query: Option<QueryWorkers>,
+    /// The digest-pinned node image `aruna query-job` runs from; query jobs need it.
+    query_image: Option<String>,
 }
 
 /// The node's query runner, shown by name only.
@@ -357,6 +359,7 @@ impl ServerState {
             archive_links: Arc::default(),
             signin_codes: Arc::default(),
             query: None,
+            query_image: None,
         };
         state
             .identity
@@ -488,6 +491,16 @@ impl ServerState {
     pub fn with_query_runner(mut self, runner: Arc<dyn aruna_core::query::QueryRunner>) -> Self {
         self.query = Some(QueryWorkers(runner));
         self
+    }
+
+    /// Sets the image query jobs run, when it names its digest; any other reference is refused.
+    pub fn with_query_image(mut self, image: Option<String>) -> Self {
+        self.query_image = image.filter(|image| pinned_image(image));
+        self
+    }
+
+    pub fn query_image(&self) -> Option<&str> {
+        self.query_image.as_deref()
     }
 
     pub fn query_runner(&self) -> Option<&Arc<dyn aruna_core::query::QueryRunner>> {
@@ -822,6 +835,13 @@ impl RestInterfaceRuntime {
             base_url,
         }
     }
+}
+
+/// Whether `image` names its content by a SHA-256 digest, so every job runs the same bytes.
+pub fn pinned_image(image: &str) -> bool {
+    image.split_once("@sha256:").is_some_and(|(name, digest)| {
+        !name.is_empty() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 #[cfg(test)]

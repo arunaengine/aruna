@@ -223,6 +223,12 @@ pub(crate) async fn admit_execution(
             "tag `{key}` is reserved for workflow tasks"
         )));
     }
+    let table_tag = aruna_core::structs::storage::table_job::TABLE_JOB_TAG;
+    if command.tags.contains_key(table_tag) {
+        return Err(JobRequestError::BadRequestMessage(format!(
+            "tag `{table_tag}` is reserved for table jobs"
+        )));
+    }
     let target = command.target.unwrap_or_default();
     let auth = match target {
         // A path-restricted token passes only with the exact group marker below and
@@ -340,30 +346,51 @@ pub(crate) async fn admit_execution(
             local_submit(state, &auth, spec, command.idempotency_key, workspace_mode).await?
         }
         ExecutionTarget::Realm => {
-            let result = submit_external_job(
-                &state.get_ctx(),
+            let workspace = (workspace_mode, workspace_bucket);
+            submit_realm(
+                state,
+                &auth,
+                bearer,
                 spec,
-                auth.user_id,
-                command.idempotency_key,
-                workspace_mode,
-                workspace_bucket,
-                state.rocrate_limits().artifact_retention_ms,
-                crate::metadata::forwarded_auth_token(bearer)
-                    .map_err(JobRequestError::from_server)?,
+                (command.idempotency_key, workspace),
             )
-            .await
-            .map_err(JobRequestError::from_submit)?;
-            AcceptedExecution {
-                job_id: result.job_id,
-                created: result.created,
-                submission_id: Some(hex32(&result.submission_id.0)),
-                canonical_job_id: result.job_id,
-                state: result.state.name().to_string(),
-            }
+            .await?
         }
     };
 
     Ok(accepted)
+}
+
+/// Submits a realm run of `spec`, whose admission the caller has already checked.
+pub(crate) async fn submit_realm(
+    state: &ServerState,
+    auth: &AuthContext,
+    bearer: Option<ValidatedBearer>,
+    spec: ExecutionSpec,
+    (idempotency_key, (workspace_mode, workspace_bucket)): (
+        Option<String>,
+        (WorkspaceMode, Option<String>),
+    ),
+) -> Result<AcceptedExecution, JobRequestError> {
+    let result = submit_external_job(
+        &state.get_ctx(),
+        spec,
+        auth.user_id,
+        idempotency_key,
+        workspace_mode,
+        workspace_bucket,
+        state.rocrate_limits().artifact_retention_ms,
+        crate::metadata::forwarded_auth_token(bearer).map_err(JobRequestError::from_server)?,
+    )
+    .await
+    .map_err(JobRequestError::from_submit)?;
+    Ok(AcceptedExecution {
+        job_id: result.job_id,
+        created: result.created,
+        submission_id: Some(hex32(&result.submission_id.0)),
+        canonical_job_id: result.job_id,
+        state: result.state.name().to_string(),
+    })
 }
 
 /// The owner of this device, for a run that must stay on this machine. A node
@@ -547,7 +574,7 @@ pub(crate) fn workspace_request(
 /// A bucket the run writes into: it must exist, belong to the execution group,
 /// and grant the caller WRITE. Both the workspace and every explicit output
 /// destination pass this gate.
-async fn validate_owned_bucket(
+pub(crate) async fn validate_owned_bucket(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,

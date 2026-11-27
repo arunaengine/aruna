@@ -446,6 +446,15 @@ impl StartedListeners {
         #[cfg(feature = "query")]
         {
             state = state.with_query_runner(query_runner);
+            // Query jobs run the node image by digest, so every attempt runs the same build.
+            let image = std::env::var(QUERY_IMAGE_VARIABLE).ok();
+            if image
+                .as_deref()
+                .is_some_and(|image| !aruna_api::server::state::pinned_image(image))
+            {
+                tracing::warn!("{QUERY_IMAGE_VARIABLE} names no image digest; query jobs stay off");
+            }
+            state = state.with_query_image(image);
         }
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
@@ -791,6 +800,10 @@ pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> Stri
         None => std::future::pending().await,
     }
 }
+
+/// The digest-pinned node image query jobs run `aruna query-job` from.
+#[cfg(feature = "query")]
+const QUERY_IMAGE_VARIABLE: &str = "ARUNA_QUERY_JOB_IMAGE";
 
 /// Commits finished table jobs through the API's catalog.
 pub(crate) struct CatalogFinisher(pub(crate) Arc<aruna_api::server::state::ServerState>);
