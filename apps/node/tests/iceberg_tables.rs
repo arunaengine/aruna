@@ -96,6 +96,11 @@ async fn table_bucket_scenario() -> TestResult<()> {
         )
         .await?;
         run_step("strangers_are_refused", strangers_are_refused(&seed)).await?;
+        run_step(
+            "policies_deny_catalog",
+            policies_deny_catalog(&seed, &tenant),
+        )
+        .await?;
         run_step("locking_is_refused", locking_is_refused(&seed, &tenant)).await?;
         run_step(
             "drops_empty_namespaces",
@@ -267,10 +272,22 @@ async fn s3_writes_confined(tenant: &Tenant, location: &str) -> TestResult<()> {
             .body(body)
             .send()
     };
-    // A new table file is written once; a second write of its key is refused.
-    put(format!("{root}/data/part-0.parquet")).await?;
-    let again = put(format!("{root}/data/part-0.parquet")).await;
-    let code = again
+    // A new table file is written once: a retry of the same bytes answers its version, and
+    // other bytes under the key are refused.
+    let key = format!("{root}/data/part-0.parquet");
+    let first = put(key.clone()).await?;
+    let again = put(key.clone()).await?;
+    assert_eq!(again.version_id(), first.version_id());
+    let body = ByteStream::from(b"PAR2".to_vec());
+    let other = tenant
+        .s3
+        .put_object()
+        .bucket(LAKE)
+        .key(key)
+        .body(body)
+        .send()
+        .await;
+    let code = other
         .err()
         .and_then(|error| error.code().map(str::to_string));
     assert_eq!(code.as_deref(), Some("PreconditionFailed"));
@@ -354,6 +371,35 @@ async fn strangers_are_refused(seed: &SeedNode) -> TestResult<()> {
         let (status, _) = call(seed, &token, (method, &path), body).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
+    Ok(())
+}
+
+async fn set_policies(seed: &SeedNode, tenant: &Tenant, policies: Value) -> TestResult<()> {
+    let path = format!("/api/v1/access/policies/group/{}", tenant.group_id);
+    let body = json!({ "policies": policies });
+    let (status, _) = call(seed, &tenant.token, (Method::PUT, &path), Some(body)).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+async fn policies_deny_catalog(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    // A group deny policy reaches the catalog like any REST route, for reads and commits.
+    let deny = json!([{ "name": "no-readings", "kind": "deny", "enabled": true,
+        "expression": "operation == 'rest' && path.endsWith('_tables/sensors/readings')" }]);
+    set_policies(seed, tenant, deny).await?;
+    let path = format!("{CATALOG}/namespaces/sensors/tables/readings");
+    let (status, error) = call(seed, &tenant.token, (Method::GET, &path), None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert_eq!(error["error"]["type"], "ForbiddenException");
+    let commit = json!({ "updates": [] });
+    let (status, _) = call(seed, &tenant.token, (Method::POST, &path), Some(commit)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let namespaces = format!("{CATALOG}/namespaces");
+    let (status, _) = call(seed, &tenant.token, (Method::GET, &namespaces), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    set_policies(seed, tenant, json!([])).await?;
+    let (status, _) = call(seed, &tenant.token, (Method::GET, &path), None).await?;
+    assert_eq!(status, StatusCode::OK);
     Ok(())
 }
 
@@ -446,6 +492,9 @@ async fn releases_pin_snapshots(seed: &SeedNode, tenant: &Tenant) -> TestResult<
         released["key"],
         "_releases/sensors/readings/v1.rocrate.json"
     );
+    // Only what the snapshot reaches is pinned: the pointer and its metadata file, not the
+    // replaced metadata files or the orphan table file written earlier.
+    assert_eq!(released["files"], 2, "{released}");
     let bad = json!({ "label": "../v2" });
     let (status, _) = call(seed, &tenant.token, (Method::POST, &releases), Some(bad)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -541,7 +590,8 @@ table.append(pa.Table.from_pylist([{"id": 3, "site": "c"}], schema=arrow))
 table = catalog.load_table("lab.samples")
 assert table.scan().to_arrow().num_rows == 3
 assert ("lab", "samples") in catalog.list_tables("lab")
-print(table.metadata.snapshots[0].snapshot_id)
+# Snapshots are listed in no fixed order; the first append is the one without a parent.
+print(next(s.snapshot_id for s in table.metadata.snapshots if s.parent_snapshot_id is None))
 "#;
 
 /// Runs a real PyIceberg client against the node; needs `uv` and the PyPI packages.
