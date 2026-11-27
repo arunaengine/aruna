@@ -45,4 +45,5 @@ windows-sys = { workspace = true, features = [
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 flate2 = { workspace = true }
+iroh = { workspace = true }
 parquet = { workspace = true }
