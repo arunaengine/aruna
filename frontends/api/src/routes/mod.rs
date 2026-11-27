@@ -732,6 +732,10 @@ pub(crate) mod tests {
         ),
         (
             "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/gc",
+        ),
+        (
+            "POST",
             "/data/groups/{group_id}/storage/imports/{import_id}/run",
         ),
         (

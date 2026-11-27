@@ -33,7 +33,7 @@ use super::bucket::metadata::BucketIdentifierBody;
 use super::query::{InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, answer_sql};
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::iceberg::{releases, sql_input};
+use crate::routes::iceberg::{gc, releases, sql_input};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -41,6 +41,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(create_table_bucket, list_table_buckets))
         .routes(routes!(inspect_table))
         .routes(routes!(release_table))
+        .routes(routes!(collect_table))
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -383,6 +384,86 @@ pub async fn release_table(
         replayed: release.replayed,
         metadata_location: release.metadata_location,
         snapshot_id: release.snapshot_id,
+    }))
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct TableGcRequest {
+    /// Hours a replaced or unreferenced file stays readable; 72 by default, at least 1.
+    pub grace_hours: Option<u64>,
+    /// Expires the snapshots committed more than this many hours ago, but the current one and
+    /// those a branch or tag names.
+    pub expire_after_hours: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct TableGcReport {
+    pub expired_snapshots: usize,
+    /// Versions permanently deleted, their bytes and quota freed.
+    pub purged: usize,
+    /// Versions a release pins, which stay.
+    pub pinned: usize,
+    /// Versions still reachable, inside the grace or kept as the pointer head.
+    pub retained: usize,
+}
+
+#[utoipa::path(
+    post,
+    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/gc",
+    tag = "data/tables",
+    summary = "Collect a table's unreferenced files",
+    description = r#"Expires old snapshots and permanently deletes the table's file versions nothing reaches any more.
+
+**Authentication**: realm bearer token with WRITE on the table's path on its owner node.
+
+**Behavior**
+- Kept are the pointer head (also a dropped table's), the live metadata file and everything its
+  snapshots reach, and what metadata replaced within the grace window reaches.
+- A version is deleted only once it is older than the grace window and no release pins it.
+- Every delete requires the pointer head to be as it was planned: a commit meanwhile ends the
+  collection with 409, and a later one plans again."#,
+    params(
+        ("bucket" = String, Path, description = "Table bucket name"),
+        ("namespace" = String, Path, description = "Namespace name"),
+        ("table" = String, Path, description = "Table name")
+    ),
+    request_body(content = TableGcRequest, example = json!({
+        "grace_hours": 72,
+        "expire_after_hours": 720
+    })),
+    responses(
+        (status = 200, description = "What the collection did", body = TableGcReport, example = json!({
+            "expired_snapshots": 3,
+            "purged": 41,
+            "pinned": 6,
+            "retained": 128
+        })),
+        (status = 400, description = "The bucket is no table bucket", body = ErrorResponse),
+        (status = 403, description = "No WRITE on the table", body = ErrorResponse),
+        (status = 409, description = "The table changed during the collection", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn collect_table(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((bucket, namespace, table)): Path<(String, String, String)>,
+    Json(request): Json<TableGcRequest>,
+) -> ServerResult<Json<TableGcReport>> {
+    let hour = 60 * 60 * 1000;
+    let grace = request
+        .grace_hours
+        .map_or(gc::DEFAULT_GRACE_MS, |hours| hours.saturating_mul(hour));
+    let now = unix_ms(SystemTime::now());
+    let expire =
+        (request.expire_after_hours).map(|hours| now.saturating_sub(hours.saturating_mul(hour)));
+    let target = (bucket.as_str(), namespace.as_str(), table.as_str());
+    let report = gc::collect((&state, &auth), target, (grace, expire)).await?;
+    Ok(Json(TableGcReport {
+        expired_snapshots: report.expired_snapshots,
+        purged: report.purged,
+        pinned: report.pinned,
+        retained: report.retained,
     }))
 }
 
