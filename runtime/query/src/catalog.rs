@@ -143,6 +143,66 @@ pub async fn provider(
     store: Arc<dyn ObjectStore>,
     input: &IcebergInput,
 ) -> Result<Arc<dyn TableProvider>, QueryError> {
+    let table = open_table(store, input).await?;
+    let provider = match input.snapshot_id {
+        Some(snapshot) => {
+            IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot).await
+        }
+        None => IcebergStaticTableProvider::try_new_from_table(table).await,
+    };
+    Ok(Arc::new(provider.map_err(invalid)?))
+}
+
+/// Every file `input` reaches: its metadata file and, for its snapshot or all of them, the
+/// manifest lists, manifests, statistics and the live data and delete files.
+pub async fn table_files(
+    store: Arc<dyn ObjectStore>,
+    input: &IcebergInput,
+    all_snapshots: bool,
+) -> Result<QueryOutput, QueryError> {
+    let table = open_table(store, input).await?;
+    let metadata = table.metadata();
+    let chosen = match input.snapshot_id {
+        Some(id) => metadata.snapshot_by_id(id).cloned(),
+        None => metadata.current_snapshot().cloned(),
+    };
+    let snapshots: Vec<_> = match all_snapshots {
+        true => metadata.snapshots().cloned().collect(),
+        false => chosen.into_iter().collect(),
+    };
+    let mut files = std::collections::BTreeSet::from([input.metadata_location.clone()]);
+    for snapshot in &snapshots {
+        files.insert(snapshot.manifest_list().to_string());
+        let list = table
+            .manifest_list_reader(snapshot)
+            .load()
+            .await
+            .map_err(broken)?;
+        for manifest in list.entries() {
+            files.insert(manifest.manifest_path.clone());
+            let read = table
+                .manifest_reader()
+                .read(manifest)
+                .await
+                .map_err(broken)?;
+            let live = read.entries().iter().filter(|entry| entry.is_alive());
+            files.extend(live.map(|entry| entry.file_path().to_string()));
+        }
+        let statistics = metadata.statistics_for_snapshot(snapshot.snapshot_id());
+        files.extend(statistics.map(|file| file.statistics_path.clone()));
+        let partitions = metadata.partition_statistics_for_snapshot(snapshot.snapshot_id());
+        files.extend(partitions.map(|file| file.statistics_path.clone()));
+    }
+    Ok(QueryOutput::Files {
+        files: files.into_iter().collect(),
+    })
+}
+
+/// The table at `input`'s metadata file, reading every file through `store`.
+async fn open_table(
+    store: Arc<dyn ObjectStore>,
+    input: &IcebergInput,
+) -> Result<Table, QueryError> {
     let storage = crate::storage::BucketStorage::new(input.bucket.clone(), store);
     let factory = crate::storage::BucketStorageFactory::new(storage);
     let file_io = FileIOBuilder::new(Arc::new(factory)).build();
@@ -151,7 +211,7 @@ pub async fn provider(
         .map_err(invalid)?;
     let bytes = file.read().await.map_err(broken)?;
     let metadata: TableMetadata = serde_json::from_slice(&bytes).map_err(broken)?;
-    let table = Table::builder()
+    Table::builder()
         .metadata(metadata)
         .metadata_location(input.metadata_location.clone())
         .identifier(TableIdent::from_strs(["sql", "table"]).map_err(broken)?)
@@ -159,14 +219,7 @@ pub async fn provider(
         .readonly(true)
         .runtime(Runtime::current())
         .build()
-        .map_err(broken)?;
-    let provider = match input.snapshot_id {
-        Some(snapshot) => {
-            IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot).await
-        }
-        None => IcebergStaticTableProvider::try_new_from_table(table).await,
-    };
-    Ok(Arc::new(provider.map_err(invalid)?))
+        .map_err(broken)
 }
 
 #[cfg(test)]

@@ -3,10 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeMap;
+
+use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, VersionedObjectArn};
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableClass, TablePointer, TableWrite, pointer_key, release_key,
+    TABLES_PREFIX, TableClass, TablePointer, TableWrite, pointer_key, release_key, table_root,
 };
 use aruna_ops_data::transfer::release::BucketScope;
 use aruna_ops_data::transfer::release::publish::{
@@ -18,6 +21,7 @@ use ulid::Ulid;
 
 use super::{IcebergError, Warehouse, internal};
 use crate::error::ServerError;
+use crate::routes::storage::query::run_reading;
 use crate::server::state::ServerState;
 
 /// A published table release: the crate version and the snapshot its pinned pointer names.
@@ -55,12 +59,31 @@ pub(crate) async fn publish(
     }
     let path = format!("{TABLES_PREFIX}{namespace}/{table}");
     warehouse.allow(&path, Permission::READ).await?;
-    if warehouse
-        .read(&pointer_key(namespace, table), None)
-        .await?
-        .is_none()
-    {
+    let pointer_file = pointer_key(namespace, table);
+    let Some((head, bytes)) = warehouse.read(&pointer_file, None).await? else {
         return Err(IcebergError::missing("NoSuchTableException", "no such table").into());
+    };
+    let current = TablePointer::from_json(&bytes).map_err(internal)?;
+    // The release pins the pointer at the version read and the files its snapshot reaches.
+    let mut exact = BTreeMap::from([(pointer_file, Some(head))]);
+    let root = table_root(namespace, table, &current.table_uuid);
+    let task = QueryTask::TableFiles {
+        input: IcebergInput {
+            bucket: bucket.to_string(),
+            metadata_location: current.metadata_location.clone(),
+            snapshot_id: None,
+        },
+        all_snapshots: false,
+    };
+    let scope = (&warehouse.info, warehouse.registration.incarnation);
+    let output = run_reading(state, auth, scope, (bucket, &root), task).await?;
+    let QueryOutput::Files { files } = output else {
+        return Err(internal("the worker answered another task").into());
+    };
+    for file in &files {
+        let key = warehouse.key_of(file).filter(|key| key.starts_with(&root));
+        let key = key.ok_or_else(|| internal("a reached file lies outside the table"))?;
+        exact.insert(key.to_string(), None);
     }
     let key = release_key(namespace, table, &spec.label);
     let label = spec.label.clone();
@@ -76,6 +99,7 @@ pub(crate) async fn publish(
             class: TableClass::TableRelease,
             incarnation: warehouse.registration.incarnation,
         }),
+        exact: Some(exact),
     };
     let scope = BucketScope {
         realm_id: state.get_realm_id(),

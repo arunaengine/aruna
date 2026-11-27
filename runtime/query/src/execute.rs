@@ -25,10 +25,10 @@ use datafusion::prelude::{
     CsvReadOptions, DataFrame, ParquetReadOptions, SQLOptions, SessionConfig, SessionContext,
 };
 use futures::StreamExt;
-use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use object_store::buffered::BufWriter;
 use object_store::path::Path;
+use object_store::ObjectStore;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
 
@@ -76,6 +76,10 @@ async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
             location,
             table_uuid,
         } => crate::catalog::create_table(request, location, table_uuid),
+        QueryTask::TableFiles {
+            input,
+            all_snapshots,
+        } => crate::catalog::table_files(worker.store(&input.bucket)?, input, *all_snapshots).await,
         QueryTask::CommitTable {
             metadata,
             metadata_location,

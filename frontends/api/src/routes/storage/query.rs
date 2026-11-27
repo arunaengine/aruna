@@ -560,9 +560,11 @@ pub(crate) async fn answer_sql(
             bytes,
             expires_at_ms,
         })),
-        QueryOutput::Inspected(_) | QueryOutput::Metadata { .. } => Err(
-            ServerError::InternalError("the worker answered another task".to_string().into()),
-        ),
+        QueryOutput::Inspected(_) | QueryOutput::Metadata { .. } | QueryOutput::Files { .. } => {
+            Err(ServerError::InternalError(
+                "the worker answered another task".to_string().into(),
+            ))
+        }
     }
 }
 
@@ -851,6 +853,22 @@ pub(crate) async fn run_catalog(
         expires_at_ms: now + INTERACTIVE_DEADLINE.as_millis() as u64,
         issued_at_ms: now,
     };
+    let output = runner.run(WorkClass::Catalog, grant, task).await;
+    output.map_err(query_error)
+}
+
+/// Runs a catalog task that reads the files below `root` of `bucket` in a catalog slot.
+pub(crate) async fn run_reading(
+    state: &ServerState,
+    auth: &AuthContext,
+    scope: (&BucketInfo, u128),
+    (bucket, root): (&str, &str),
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
+    let runner = state.query_runner().ok_or_else(|| {
+        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
+    })?;
+    let grant = grant(auth, None, scope, bucket, vec![root.to_string()]);
     let output = runner.run(WorkClass::Catalog, grant, task).await;
     output.map_err(query_error)
 }

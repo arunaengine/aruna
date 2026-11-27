@@ -266,6 +266,11 @@ pub enum QueryTask {
         location: String,
         table_uuid: String,
     },
+    /// Every file a table snapshot reaches, or all its snapshots reach, as `s3://` locations.
+    TableFiles {
+        input: IcebergInput,
+        all_snapshots: bool,
+    },
     /// An Iceberg REST commit checked against and applied to the current metadata.
     CommitTable {
         metadata: String,
@@ -332,6 +337,10 @@ pub enum QueryOutput {
     Metadata {
         location: String,
         json: String,
+    },
+    /// File locations, sorted.
+    Files {
+        files: Vec<String>,
     },
 }
 

@@ -160,6 +160,7 @@ pub async fn publish_release(
         key: request.key.clone(),
         spec,
         table: None,
+        exact: None,
     };
     let published = drive(
         release_publish::PublishReleaseOperation::new(
