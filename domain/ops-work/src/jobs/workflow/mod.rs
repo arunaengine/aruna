@@ -14,6 +14,7 @@ pub mod outputs;
 pub mod prepare;
 pub mod publish_run;
 pub mod purge;
+pub mod receipt;
 pub mod reconcile;
 pub mod recovery;
 pub mod run_crate;

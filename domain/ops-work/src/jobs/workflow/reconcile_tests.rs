@@ -569,3 +569,24 @@ fn lost_claim_ends() {
     let lost_write = child(Err::<JobRecord, _>(JobMutationError::TokenMismatch));
     assert_eq!(resume.next(lost_write), Ok(Next::Done(())));
 }
+
+// A table job's receipt is read before the backend is asked anything, and settles it.
+#[test]
+fn receipt_before_backend() {
+    let scope = super::super::fixtures::scope_of(super::super::fixtures::table_spec());
+    let mut settle = SettleAdoptedOperation::new(scope.clone(), Arc::new(record()));
+    settle.stamp(NOW);
+    let key = TableReceipt::key(job());
+    let read = IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]);
+    assert_eq!(settle.first(), Ok(Next::Call(read)));
+    let found = IoResult::Values(vec![Some(vec![1u8; 20].into())]);
+    let committed = FinalizeOperation::new(scope.clone(), FinalizeGoal::Committed);
+    assert_eq!(settle.next(found), Ok(Next::Call(IoCall::child(committed))));
+    let mut absent = SettleAdoptedOperation::new(scope.clone(), Arc::new(record()));
+    absent.first().unwrap();
+    let fence = scope.backend(ComputeRequest::Fence);
+    assert_eq!(
+        absent.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(fence))
+    );
+}

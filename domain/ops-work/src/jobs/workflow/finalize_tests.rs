@@ -7,7 +7,7 @@ use ulid::Ulid;
 
 use super::super::fixtures::{
     BUCKET, EPOCH, child, compute, control, is_child, job, node, record, scope, scope_of, spec,
-    status, stops, token,
+    status, stops, table_spec, token,
 };
 use super::*;
 
@@ -606,4 +606,91 @@ fn exit_message_bounded() {
     let message = exit_message(2, Some(&detail));
     assert!(message.starts_with("container exited with code 2: "));
     assert!(message.len() <= MAX_MESSAGE_BYTES);
+}
+
+fn table_job() -> TableJob {
+    TableJob::of(&table_spec()).unwrap().unwrap()
+}
+
+fn table_scope() -> Arc<AttemptScope> {
+    scope_of(table_spec())
+}
+
+fn table_finalize(goal: FinalizeGoal) -> FinalizeOperation {
+    let mut finalize = FinalizeOperation::new(table_scope(), goal);
+    finalize.stamp(NOW);
+    finalize
+}
+
+fn receipt_read() -> Next<()> {
+    let key = TableReceipt::key(job());
+    Next::Call(IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]))
+}
+
+fn receipt(found: bool) -> IoResult {
+    IoResult::Values(vec![found.then(|| vec![1u8; 20].into())])
+}
+
+fn table_ended(ending: RunEnding) -> Next<()> {
+    let end = EndRunOperation::new(job(), token(), ending, table_scope().settle(NOW));
+    Next::Call(IoCall::child(end))
+}
+
+// A cancel of a table job reads its receipt before the backend; a receipt means succeeded.
+#[test]
+fn receipt_settles_cancel() {
+    let mut finalize = table_finalize(FinalizeGoal::Cancel);
+    assert_eq!(finalize.first(), Ok(receipt_read()));
+    let complete = RunEnding::Complete {
+        result: result(Some(0)),
+    };
+    assert_eq!(finalize.next(receipt(true)), Ok(table_ended(complete)));
+}
+
+// Without a receipt the cancel stops the attempt and ends cancelled.
+#[test]
+fn uncommitted_cancel_ends() {
+    let mut finalize = table_finalize(FinalizeGoal::Cancel);
+    finalize.first().unwrap();
+    assert_eq!(finalize.next(receipt(false)), Ok(cancelling()));
+    assert_eq!(finalize.next(stored()), Ok(stop_backend()));
+    let gone = stop_answer(Ok(CancelEvidence::AlreadyGone));
+    assert_eq!(finalize.next(gone), Ok(read_control()));
+    assert_eq!(finalize.next(control_read()), Ok(receipt_read()));
+    let cancel = RunEnding::Cancel {
+        result: result(None),
+    };
+    assert_eq!(finalize.next(receipt(false)), Ok(table_ended(cancel)));
+}
+
+// The commit runs only without a receipt, and its answer decides how the run goes on.
+#[test]
+fn commit_answers_decide() {
+    let commit = |answer: Result<(), FinishError>| {
+        let mut finalize = table_finalize(FinalizeGoal::Walltime);
+        finalize.plan = VecDeque::from([Task::Table]);
+        assert_eq!(finalize.next_task(), Ok(receipt_read()));
+        assert_eq!(finalize.next(receipt(false)), Ok(read_job()));
+        let finish = TableFinish {
+            job_id: job(),
+            token: token(),
+            attempt: table_scope().fence.attempt_epoch,
+            created_by: record().created_by,
+            job: table_job(),
+        };
+        let call = compute_call(ComputeEffect::FinishTable(Box::new(finish)));
+        assert_eq!(finalize.next(job_read(record())), Ok(Next::Call(call)));
+        finalize.next(compute(ComputeAnswer::Finished(answer)))
+    };
+    assert_eq!(commit(Ok(())), Ok(Next::Done(())));
+    assert_eq!(commit(Err(FinishError::Cancelled)), Ok(cancelling()));
+    assert_eq!(commit(Err(FinishError::ClaimLost)), Ok(Next::Done(())));
+    let error = JobError::retryable("table commit not done: busy");
+    let park = ParkAttemptOperation::new(job(), token(), error, table_scope().settle(NOW));
+    let retried = commit(Err(FinishError::Retry("busy".into())));
+    assert_eq!(retried, Ok(Next::Call(IoCall::child(park))));
+    let mut done = table_finalize(FinalizeGoal::Walltime);
+    done.plan = VecDeque::from([Task::Table]);
+    done.next_task().unwrap();
+    assert_eq!(done.next(receipt(true)), Ok(Next::Done(())));
 }

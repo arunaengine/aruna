@@ -13,12 +13,14 @@ use aruna_core::compute::{
     AttemptPhase, AttemptRef, AttemptStatus, BackendError, FenceContext, ReconcileEvidence,
 };
 use aruna_core::id::NodeId;
+use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{
     AttemptControl, AttemptIntent, JobError, JobErrorKind, JobRecord,
 };
+use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableReceipt};
 use tracing::{info, warn};
 use ulid::Ulid;
 
@@ -207,6 +209,8 @@ pub enum AdoptedEnd {
 
 #[derive(Debug, PartialEq)]
 enum SettleStep {
+    /// The commit receipt of a table job, read before the backend is asked anything.
+    Receipt,
     Fence,
     Reconcile,
     /// The start fence, read before an attempt is submitted again under its name.
@@ -360,12 +364,21 @@ impl Operation for SettleAdoptedOperation {
     }
 
     fn first(&mut self) -> SettleNext {
+        if self.scope.spec.tags.contains_key(TABLE_JOB_TAG) {
+            let key = TableReceipt::key(self.scope.job_id);
+            let read = IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]);
+            return self.call(SettleStep::Receipt, read);
+        }
         Ok(Next::Call(self.scope.backend(ComputeRequest::Fence)))
     }
 
     fn next(&mut self, result: IoResult) -> SettleNext {
         let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, SettleStep::Last) {
+            SettleStep::Receipt => match result.values()?.into_iter().flatten().next() {
+                Some(_) => self.finalize(FinalizeGoal::Committed),
+                None => self.call(SettleStep::Fence, scope.backend(ComputeRequest::Fence)),
+            },
             SettleStep::StartFence => match fence_up(result) {
                 false => Ok(Next::Done(AdoptedEnd::Resume(AttemptPhase::Submitted))),
                 true => {

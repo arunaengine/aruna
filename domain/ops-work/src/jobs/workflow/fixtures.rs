@@ -170,6 +170,27 @@ pub(super) fn scope_of(spec: ExecutionSpec) -> Arc<AttemptScope> {
     })
 }
 
+/// The test spec as an ingest into table `lab.runs` of bucket `tables`.
+pub(super) fn table_spec() -> ExecutionSpec {
+    use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableJob, TableJobKind};
+    let job = TableJob {
+        kind: TableJobKind::Ingest,
+        bucket: "tables".to_string(),
+        incarnation: 1,
+        namespace: "lab".to_string(),
+        table: "runs".to_string(),
+        table_uuid: "0198a5b2-7c1e-7000-8000-000000000001".to_string(),
+        base_snapshot_id: None,
+        replaced: Vec::new(),
+        workspace: BUCKET.to_string(),
+        prefix: "jobs/q/".to_string(),
+    };
+    let mut spec = spec();
+    let tag = job.to_tag().expect("the test job encodes");
+    spec.tags.insert(TABLE_JOB_TAG.to_string(), tag);
+    spec
+}
+
 /// The reservation of the test job's receipted execution at `subject_generation`.
 pub(super) fn reservation(subject_generation: u64) -> JobReservationRecord {
     JobReservationRecord {
