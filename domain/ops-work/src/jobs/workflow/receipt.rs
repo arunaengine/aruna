@@ -9,7 +9,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
 use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableReceipt};
 use tracing::{info, warn};
 
@@ -29,8 +29,9 @@ enum ReceiptStep {
 
 type ReceiptNext = Result<Next<bool>, IoError>;
 
-/// Settles `record` as succeeded when its table commit receipt exists. Answers whether the job
-/// is settled here or held elsewhere, so recovery leaves it alone.
+/// Settles `record` as succeeded when its table commit receipt exists, naming the output record
+/// its run stored before the commit. Answers whether recovery may leave the job alone: settled
+/// here, or terminal or held elsewhere.
 #[derive(Debug, PartialEq)]
 pub struct SettleReceiptOperation {
     record: JobRecord,
@@ -86,13 +87,21 @@ impl Operation for SettleReceiptOperation {
                 self.call(ReceiptStep::Adopt, IoCall::child(adopt))
             }
             ReceiptStep::Adopt => match result.child::<AdoptOutcome, JobMutationError>()? {
-                Ok(AdoptOutcome::Adopted(record, _)) => {
-                    let Some(token) = record.claim.as_ref().map(|claim| claim.claim_token) else {
-                        return Ok(Next::Done(true));
+                Ok(AdoptOutcome::Adopted(record, control)) => {
+                    let token = record.claim.as_ref().map(|claim| claim.claim_token);
+                    // A commit follows the stored output record, so both exist here.
+                    let (Some(token), Some(digest)) = (token, control.output_record) else {
+                        warn!(job_id = %job_id, "A committed table job has no output record");
+                        return Ok(Next::Done(false));
                     };
                     let bucket = job_bucket(&record);
+                    let mut result =
+                        execution_result(&bucket, Some(0), Vec::new(), LogTails::default());
+                    if let JobResultPayload::Execution { output_digest, .. } = &mut result {
+                        *output_digest = Some(digest);
+                    }
                     let success = RunSuccess {
-                        result: execution_result(&bucket, Some(0), Vec::new(), LogTails::default()),
+                        result,
                         progress: record.progress.clone(),
                         now_ms: self.now_ms,
                     };
@@ -102,18 +111,19 @@ impl Operation for SettleReceiptOperation {
                 Ok(AdoptOutcome::Skipped) => Ok(Next::Done(true)),
                 Err(error) => {
                     warn!(job_id = %job_id, %error, "Receipt settlement could not adopt the job");
-                    Ok(Next::Done(true))
+                    Ok(Next::Done(false))
                 }
             },
-            ReceiptStep::Complete => {
-                match result.child::<JobRecord, JobMutationError>()? {
-                    Ok(_) => {
-                        info!(job_id = %job_id, "Settled a committed table job from its receipt")
-                    }
-                    Err(error) => warn!(job_id = %job_id, %error, "Receipt settlement failed"),
+            ReceiptStep::Complete => match result.child::<JobRecord, JobMutationError>()? {
+                Ok(_) => {
+                    info!(job_id = %job_id, "Settled a committed table job from its receipt");
+                    Ok(Next::Done(true))
                 }
-                Ok(Next::Done(true))
-            }
+                Err(error) => {
+                    warn!(job_id = %job_id, %error, "Receipt settlement failed");
+                    Ok(Next::Done(false))
+                }
+            },
         }
     }
 }
