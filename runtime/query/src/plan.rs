@@ -204,9 +204,9 @@ async fn scan_plan(
     for task in &tasks {
         let wire = WireTask::from_task(task)?;
         for location in wire.locations() {
-            if !files.contains_key(&location) {
-                let index = planner.location(&location)?;
-                files.insert(location, index);
+            if let std::collections::hash_map::Entry::Vacant(entry) = files.entry(location) {
+                let index = planner.location(entry.key())?;
+                entry.insert(index);
             }
         }
         data.insert(task.data_file_path().to_string());
