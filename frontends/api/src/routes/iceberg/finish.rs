@@ -12,7 +12,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_core::structs::storage::table_bucket::{
-    RetiredKind, RetirementEntry, TablePointer, pointer_key, table_root,
+    RetiredKind, RetirementEntry, TablePointer, pointer_key, table_root, valid_name,
 };
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableReceipt};
 use aruna_core::types::Value;
@@ -387,4 +387,46 @@ async fn move_pointer(
         Err(error) if error.status == StatusCode::CONFLICT => Ok(false),
         Err(error) => Err(judged(error)),
     }
+}
+
+/// A table a job may write: its bucket, incarnation and current pointer.
+pub(crate) struct JobTarget {
+    pub info: BucketInfo,
+    pub incarnation: u128,
+    pub pointer: TablePointer,
+    pub root: String,
+}
+
+/// Admits `namespace.table` of `bucket` as a job's target: WRITE on the table, and a bucket that
+/// is not vault locked.
+pub(crate) async fn job_target(
+    state: &ServerState,
+    auth: &AuthContext,
+    (bucket, namespace, table): (&str, &str, &str),
+) -> Result<JobTarget, ServerError> {
+    let warehouse = Warehouse::open(state, auth, bucket).await?;
+    if !(valid_name(namespace) && valid_name(table)) {
+        return Err(IcebergError::bad("the table name is not valid").into());
+    }
+    warehouse
+        .allow(&table_path(namespace, table), Permission::WRITE)
+        .await?;
+    let mode = drive(ReadModeOperation::new(bucket), state.get_ctx().as_ref()).await;
+    let mode = mode.map_err(|error| ServerError::InternalError(error.into()))?;
+    if matches!(mode, EncryptionMode::VaultLocked) {
+        return Err(ServerError::Refused(
+            StatusCode::FORBIDDEN,
+            "bucket_locked",
+            "table jobs do not write vault locked buckets".to_string(),
+        ));
+    }
+    let current = pointer(&warehouse, namespace, table).await?;
+    let missing = || IcebergError::missing("NoSuchTableException", "no such table");
+    let (_, pointer) = current.ok_or_else(missing)?;
+    Ok(JobTarget {
+        root: table_root(namespace, table, &pointer.table_uuid),
+        incarnation: warehouse.registration.incarnation,
+        info: warehouse.info,
+        pointer,
+    })
 }

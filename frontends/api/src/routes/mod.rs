@@ -730,6 +730,14 @@ pub(crate) mod tests {
         ("POST", "/data/sql/jobs"),
         (
             "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/ingest",
+        ),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/compact",
+        ),
+        (
+            "POST",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
         ),
         (
