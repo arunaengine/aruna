@@ -2045,8 +2045,16 @@ fn receipt_input() -> CompleteUploadInput {
 }
 
 fn stored_receipt(parts: &[CompleteMultipartPart], expires_at_ms: u64) -> Option<Value> {
+    let input = CompleteUploadInput {
+        completed_parts: parts.to_vec(),
+        ..receipt_input()
+    };
+    stored_for(&input, expires_at_ms)
+}
+
+fn stored_for(input: &CompleteUploadInput, expires_at_ms: u64) -> Option<Value> {
     let receipt = UploadReceipt {
-        parts_digest: parts_digest(parts),
+        parts_digest: request_digest(input),
         version_id: Ulid::from_parts(9, 9),
         location: hashed(composed_location(Ulid::from_parts(8, 8))),
         checksum_type: MultipartChecksumType::FullObject,
@@ -2092,6 +2100,31 @@ fn receipt_refuses_parts() {
 
     assert_eq!(turn.err(), Some(CompleteUploadError::ReceiptMismatch));
     assert!(operation.abort().is_empty());
+}
+
+#[test]
+fn receipt_refuses_checksums() {
+    // A retry that declares another size or checksum than the completion that wrote the receipt
+    // is another request, as for the in-memory join.
+    let input = receipt_input();
+    for other in [
+        CompleteUploadInput {
+            object_size: Some(9),
+            ..input.clone()
+        },
+        CompleteUploadInput {
+            expected_checksums: vec![ExpectedChecksum {
+                algorithm: ChecksumAlgorithm::Sha256,
+                digest: vec![3; 32],
+            }],
+            ..input.clone()
+        },
+    ] {
+        let mut operation = CompleteUploadOperation::new(other).with_receipt();
+        operation.first().unwrap();
+        let turn = operation.next(values(vec![stored_for(&input, TEST_NOW_MS + 1)]));
+        assert_eq!(turn.err(), Some(CompleteUploadError::ReceiptMismatch));
+    }
 }
 
 #[test]
@@ -2192,10 +2225,7 @@ fn finalize_commits_receipt() {
     assert_eq!(space, UPLOAD_RECEIPT_KEYSPACE);
     assert_eq!(key, &child.receipt_key().unwrap());
     let receipt = UploadReceipt::from_bytes(value).unwrap();
-    assert_eq!(
-        receipt.parts_digest,
-        parts_digest(&receipt_input().completed_parts)
-    );
+    assert_eq!(receipt.parts_digest, request_digest(&receipt_input()));
     assert_eq!(receipt.version_id, Ulid::from_parts(9, 9));
     assert_eq!(receipt.expires_at_ms, TEST_NOW_MS + RECEIPT_TTL_MS);
     let Ok(Next::Done(result)) = child.next(IoResult::Done) else {

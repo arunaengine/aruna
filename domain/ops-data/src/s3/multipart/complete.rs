@@ -731,7 +731,7 @@ impl CompleteUploadOperation {
         let Some(receipt) = receipt.filter(|receipt| !receipt.expired(self.input.now_ms)) else {
             return self.mark_upload();
         };
-        if receipt.parts_digest != parts_digest(&self.input.completed_parts) {
+        if receipt.parts_digest != request_digest(&self.input) {
             return Err(CompleteUploadError::ReceiptMismatch);
         }
         Ok(Next::Done(CompleteUploadResult {
@@ -749,7 +749,7 @@ impl CompleteUploadOperation {
         result: &CompleteUploadResult,
     ) -> Result<(String, Key, Value), CompleteUploadError> {
         let receipt = UploadReceipt {
-            parts_digest: parts_digest(&self.input.completed_parts),
+            parts_digest: request_digest(&self.input),
             version_id: result.version_id,
             location: result.location.clone(),
             checksum_type: result.checksum_type,
@@ -1474,15 +1474,33 @@ fn cleanup_key(work: &BlobCleanupWork, fresh: Ulid) -> Key {
 }
 
 /// BLAKE3 over the part numbers and unquoted ETags a completion names, in request order.
-fn parts_digest(parts: &[CompleteMultipartPart]) -> [u8; 32] {
+/// The digest of what a completion asks for, the same fields the in-memory join compares: its
+/// parts with unquoted ETags and part checksums, whole-object checksums, checksum kind and size.
+fn request_digest(input: &CompleteUploadInput) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    for part in parts {
-        hasher.update(&part.part_number.to_be_bytes());
+    let mut field = |bytes: &[u8]| {
+        hasher.update(&(bytes.len() as u64).to_be_bytes());
+        hasher.update(bytes);
+    };
+    let checksums = |field: &mut dyn FnMut(&[u8]), checksums: &[ExpectedChecksum]| {
+        field(&(checksums.len() as u64).to_be_bytes());
+        for checksum in checksums {
+            field(&postcard::to_allocvec(&checksum.algorithm).unwrap_or_default());
+            field(&checksum.digest);
+        }
+    };
+    field(&(input.completed_parts.len() as u64).to_be_bytes());
+    for part in &input.completed_parts {
+        field(&part.part_number.to_be_bytes());
         let etag = part.etag.as_deref().map(|etag| etag.trim_matches('"'));
-        let etag = etag.unwrap_or_default().as_bytes();
-        hasher.update(&(etag.len() as u64).to_be_bytes());
-        hasher.update(etag);
+        field(etag.unwrap_or_default().as_bytes());
+        checksums(&mut field, &part.expected_checksums);
     }
+    checksums(&mut field, &input.expected_checksums);
+    field(&postcard::to_allocvec(&input.checksum_algorithm).unwrap_or_default());
+    field(&postcard::to_allocvec(&input.checksum_type).unwrap_or_default());
+    field(&[u8::from(input.checksum_type_explicit)]);
+    field(&postcard::to_allocvec(&input.object_size).unwrap_or_default());
     *hasher.finalize().as_bytes()
 }
 
