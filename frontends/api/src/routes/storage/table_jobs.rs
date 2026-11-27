@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::input::{
 };
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
-use aruna_core::structs::storage::blob::group_permission_path;
+use aruna_core::structs::storage::blob::{group_permission_path, object_permission_path};
 use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableJob};
 use axum::Extension;
 use axum::Json;
@@ -137,9 +137,6 @@ pub(super) async fn submit(
     mut draft: Draft,
     planned: QueryOutput,
 ) -> ServerResult<QueryJobAccepted> {
-    let image = state.query_image().ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node has no query job image".into())
-    })?;
     let QueryOutput::Planned {
         spec,
         inputs,
@@ -154,25 +151,11 @@ pub(super) async fn submit(
     let (bucket, prefix) = draft.output.clone();
     let info = crate::lookup::bucket_info(state, &bucket).await?;
     let key = format!("{prefix}{SPEC_FILE}");
-    let size = spec.len() as u64;
-    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(spec))]);
-    let body = (BackendStream::new(body), Some(size));
-    let metadata = HashMap::new();
-    let stored = store_stream(
-        state,
-        auth,
-        &info,
-        (&bucket, &key),
-        body,
-        (metadata, true),
-        |op| op,
-    );
-    let version = stored.await?.version_id.to_string();
     let mut selections = vec![InputSelection {
         source: InputSource::S3 {
             bucket: bucket.clone(),
-            key,
-            version_id: Some(version),
+            key: key.clone(),
+            version_id: None,
         },
         source_node_id: None,
         dest_key: SPEC_FILE.to_string(),
@@ -208,7 +191,39 @@ pub(super) async fn submit(
             .map_err(|error| ServerError::InternalError(error.into()))?;
         tags.insert(TABLE_JOB_TAG.to_string(), tag);
     }
-    let spec = job_spec(&draft, image, selections, tags);
+    let mut job = job_spec(&draft, "", selections, tags);
+    // A restricted caller's scope and the spec file's own key are checked before it is stored.
+    if auth.path_restrictions.is_some() {
+        let extras = aruna_core::request_policy::PolicyRequestExtras::rest();
+        let scoped = crate::jobs::restricted_scope(state, auth, &job, None, extras).await;
+        scoped.map_err(job_error)?;
+    }
+    let (realm, node) = (state.get_realm_id(), state.get_node_id());
+    let spec_path = object_permission_path(realm, info.group_id, node, &bucket, &key);
+    ensure_permission(state, auth, spec_path, Permission::WRITE).await?;
+    let image = state.query_image().ok_or_else(|| {
+        ServerError::ServiceUnavailableReason("this node has no query job image".into())
+    })?;
+    job.image = image.to_string();
+    let size = spec.len() as u64;
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(spec))]);
+    let body = (BackendStream::new(body), Some(size));
+    let target = (bucket.as_str(), key.as_str());
+    let stored = store_stream(
+        state,
+        auth,
+        &info,
+        target,
+        body,
+        (HashMap::new(), true),
+        |op| op,
+    );
+    let version = stored.await?.version_id.to_string();
+    if let Some(InputSource::S3 { version_id, .. }) = job.inputs.first_mut().map(|i| &mut i.source)
+    {
+        *version_id = Some(version);
+    }
+    let spec = job;
     let workspace = (None, (WorkspaceMode::None, None));
     let accepted = submit_realm(state, auth, bearer, spec, workspace).await;
     let accepted = accepted.map_err(job_error)?;

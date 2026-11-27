@@ -16,7 +16,9 @@ use aruna_core::query::FileFormat;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord};
+use aruna_core::structs::identity::auth::{PathRestriction, Permission};
 use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
+use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::structs::storage::table_job::{
     FinishError, TABLE_JOB_TAG, TableFinish, TableJob, TableJobKind,
 };
@@ -34,7 +36,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use shared::{
     SeedNode, TestResult, create_bearer_token, create_group_http, create_s3_credentials, run_step,
-    s3_client, spawn_complete_seed,
+    s3_client, sign_scoped_token, spawn_complete_seed,
 };
 use ulid::Ulid;
 
@@ -542,5 +544,32 @@ async fn runs_off_refused(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
     let on = json!({ "features": {} });
     let (status, _) = call(seed, token, (Method::PUT, features), Some(on)).await?;
     assert_eq!(status, StatusCode::OK);
+    restricted_refused(seed, lake).await
+}
+
+/// A path-restricted caller who may write the spec file but not the outputs below it is refused
+/// before the spec is stored.
+async fn restricted_refused(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let root = group_permission_path(seed.realm_id, lake.group_id, seed.net.node_id());
+    let allowed = [
+        root.clone(),
+        format!("{root}/{WORKSPACE}/elsewhere/job-spec.json"),
+    ];
+    let restrictions = allowed.into_iter().map(|pattern| PathRestriction {
+        pattern,
+        permission: Permission::WRITE,
+    });
+    let token = sign_scoped_token(seed, seed.user_id, restrictions.collect())?;
+    let sql = json!({ "bucket": WORKSPACE, "sql": "SELECT 1", "tables": {},
+        "output_bucket": WORKSPACE, "output_prefix": "elsewhere/" });
+    let jobs = "/api/v1/data/sql/jobs";
+    let (status, refused) = call(seed, &token, (Method::POST, jobs), Some(sql)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let listed = lake
+        .s3
+        .list_objects_v2()
+        .bucket(WORKSPACE)
+        .prefix("elsewhere/");
+    assert_eq!(listed.send().await?.key_count(), Some(0));
     Ok(())
 }
