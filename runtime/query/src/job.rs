@@ -82,6 +82,10 @@ pub enum JobTask {
         sort_by: Vec<String>,
         lookup: Vec<String>,
         target_bytes: u64,
+        /// The target table's Iceberg schema as JSON; its columns, types and field ids are
+        /// what the files are written with.
+        #[serde(default)]
+        schema: Option<String>,
     },
     /// The rows a planned scan reads, deletes applied, rewritten into target-sized files.
     Compact {
@@ -156,15 +160,23 @@ pub async fn run_job(
             sort_by,
             lookup,
             target_bytes,
+            schema,
         } => {
             staged.register(source).await?;
             let frame = context.table(source.alias.as_str()).await.map_err(failed)?;
             let order = sort_by
                 .iter()
-                .map(|column| datafusion::prelude::col(column).sort(true, false));
+                .map(|column| datafusion::prelude::ident(column).sort(true, false));
             let frame = frame.sort(order.collect()).map_err(failed)?;
             let properties = lookup_properties(lookup);
-            let written = write_frame(frame, &output, ("part", *target_bytes), properties).await?;
+            let naming = ("part", *target_bytes);
+            let written = match schema {
+                Some(schema) => {
+                    let batches = table_batches(frame, schema).await?;
+                    write_batches(batches, &output, naming, properties).await?
+                }
+                None => write_frame(frame, &output, naming, properties).await?,
+            };
             let commit = CommitSpec {
                 files: written.clone(),
                 sort_by: sort_by.clone(),
@@ -338,6 +350,32 @@ pub fn lookup_properties(lookup: &[String]) -> WriterProperties {
         properties = properties.set_column_bloom_filter_enabled(path, true);
     }
     properties.build()
+}
+
+/// The frame's columns in the table's order and types, as batches of the table's Arrow schema,
+/// whose fields carry the Iceberg field ids a commit reads back.
+async fn table_batches(
+    frame: DataFrame,
+    schema: &str,
+) -> Result<(SchemaRef, Vec<RecordBatch>), QueryError> {
+    let refused = |error: String| QueryError::Refused(error);
+    let schema: iceberg::spec::Schema =
+        serde_json::from_str(schema).map_err(|error| refused(error.to_string()))?;
+    let arrow = iceberg::arrow::schema_to_arrow_schema(&schema).map_err(failed)?;
+    let arrow = Arc::new(arrow);
+    let columns = arrow.fields().iter().map(|field| {
+        let column = datafusion::prelude::ident(field.name());
+        datafusion::prelude::cast(column, field.data_type().clone()).alias(field.name())
+    });
+    let frame = frame.select(columns.collect::<Vec<_>>());
+    let frame = frame.map_err(|error| refused(error.to_string()))?;
+    let batches = frame.collect().await.map_err(failed)?;
+    let batches = batches.into_iter().map(|batch| {
+        RecordBatch::try_new(arrow.clone(), batch.columns().to_vec())
+            .map_err(|error| refused(error.to_string()))
+    });
+    let batches = batches.collect::<Result<_, _>>()?;
+    Ok((arrow, batches))
 }
 
 async fn write_frame(

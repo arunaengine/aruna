@@ -280,6 +280,7 @@ async fn ingest_sorts_lookups() {
         sort_by: vec!["id".to_string()],
         lookup: vec!["id".to_string()],
         target_bytes: 256 << 20,
+        schema: None,
     };
     let spec = JobSpec {
         protocol: JOB_PROTOCOL,
