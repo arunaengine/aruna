@@ -237,13 +237,18 @@ pub fn parse_workflow_secrets(
     }
 }
 
-/// The first tag of `tags` only the node sets: a plugin task tag or a workflow tag.
+/// The first tag of `tags` only the node sets: a plugin task, workflow or table job tag.
 pub fn node_tag(tags: &BTreeMap<String, String>) -> Option<&str> {
-    plugin_tag(tags).or_else(|| {
-        tags.keys()
-            .find(|key| key.starts_with(WORKFLOW_TAG_PREFIX))
-            .map(String::as_str)
-    })
+    plugin_tag(tags)
+        .or_else(|| {
+            tags.keys()
+                .find(|key| key.starts_with(WORKFLOW_TAG_PREFIX))
+                .map(String::as_str)
+        })
+        .or_else(|| {
+            let table = crate::structs::storage::table_job::TABLE_JOB_TAG;
+            tags.get_key_value(table).map(|(key, _)| key.as_str())
+        })
 }
 
 /// The first tag of `tags` only the plugin host may set.

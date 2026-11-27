@@ -220,13 +220,7 @@ pub(crate) async fn admit_execution(
     }
     if let Some(key) = aruna_core::structs::execution::job::input::node_tag(&command.tags) {
         return Err(JobRequestError::BadRequestMessage(format!(
-            "tag `{key}` is reserved for workflow tasks"
-        )));
-    }
-    let table_tag = aruna_core::structs::storage::table_job::TABLE_JOB_TAG;
-    if command.tags.contains_key(table_tag) {
-        return Err(JobRequestError::BadRequestMessage(format!(
-            "tag `{table_tag}` is reserved for table jobs"
+            "tag `{key}` is reserved for jobs the node starts"
         )));
     }
     let target = command.target.unwrap_or_default();

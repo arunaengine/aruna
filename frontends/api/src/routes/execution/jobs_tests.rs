@@ -1201,7 +1201,10 @@ async fn refuses_workflow_tags() {
 
     match result {
         Err(ServerError::BadRequestMessage(message)) => {
-            assert!(message.contains("reserved for workflow tasks"), "{message}");
+            assert!(
+                message.contains("reserved for jobs the node starts"),
+                "{message}"
+            );
         }
         other => panic!("expected a refusal, got {:?}", other.err()),
     }

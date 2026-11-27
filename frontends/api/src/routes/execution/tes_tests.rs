@@ -1464,6 +1464,18 @@ fn rejects_plugin_tag() {
 }
 
 #[test]
+fn rejects_table_tag() {
+    // Only the table job routes set the tag that makes the node commit a job into a table.
+    let mut task = sample_task(Ulid::from_bytes([5u8; 16]));
+    let tag = aruna_core::structs::storage::table_job::TABLE_JOB_TAG;
+    task.tags.insert(tag.to_string(), "{}".to_string());
+
+    let error = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap_err();
+    assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    assert_eq!(error.code.as_deref(), Some("reserved_tag"));
+}
+
+#[test]
 fn rejects_workflow_tag() {
     let mut task = sample_task(Ulid::from_bytes([5u8; 16]));
     task.tags.insert(
