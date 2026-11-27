@@ -95,6 +95,11 @@ async fn table_bucket_scenario() -> TestResult<()> {
             releases_pin_snapshots(&seed, &tenant),
         )
         .await?;
+        run_step(
+            "collection_keeps_young",
+            collection_keeps_young(&seed, &tenant),
+        )
+        .await?;
         run_step("strangers_are_refused", strangers_are_refused(&seed)).await?;
         run_step(
             "policies_deny_catalog",
@@ -371,6 +376,24 @@ async fn strangers_are_refused(seed: &SeedNode) -> TestResult<()> {
         let (status, _) = call(seed, &token, (method, &path), body).await?;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
+    Ok(())
+}
+
+async fn collection_keeps_young(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    // Every file is younger than the grace, so a collection keeps all of them, the live pointer
+    // and metadata included; a stranger may not collect.
+    let path = format!("/api/v1/data/buckets/{LAKE}/tables/sensors/readings/gc");
+    let body = json!({ "grace_hours": 1, "expire_after_hours": 0 });
+    let (status, report) = call(seed, &tenant.token, (Method::POST, &path), Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["purged"], 0);
+    assert!(
+        report["retained"].as_u64().is_some_and(|kept| kept >= 3),
+        "{report}"
+    );
+    let table = format!("{CATALOG}/namespaces/sensors/tables/readings");
+    let (status, _) = call(seed, &tenant.token, (Method::GET, &table), None).await?;
+    assert_eq!(status, StatusCode::OK);
     Ok(())
 }
 
@@ -656,6 +679,24 @@ async fn pyiceberg_interop() -> TestResult<()> {
         )
         .await?;
         assert_eq!(status, StatusCode::OK, "{released}");
+        // Expiring the first snapshot keeps the current one and the release readable.
+        let gc = "/api/v1/data/buckets/pylake/tables/lab/samples/gc";
+        let body = json!({ "grace_hours": 1, "expire_after_hours": 0 });
+        let (status, report) = call(&seed, &tenant.token, (Method::POST, gc), Some(body)).await?;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(report["expired_snapshots"], 1, "{report}");
+        let (status, answer) =
+            call(&seed, &tenant.token, (Method::POST, path), Some(sql(None))).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["rows"][0], json!({ "n": 3, "s": 6 }));
+        let (status, _) = call(
+            &seed,
+            &tenant.token,
+            (Method::POST, path),
+            Some(sql(Some(first))),
+        )
+        .await?;
+        assert_ne!(status, StatusCode::OK);
         let pinned = "/api/v1/data/buckets/pylake/tables/lab/samples/inspect?release=v1";
         let (status, inspected) = call(&seed, &tenant.token, (Method::GET, pinned), None).await?;
         assert_eq!(status, StatusCode::OK, "{inspected}");
