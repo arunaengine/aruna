@@ -1310,9 +1310,12 @@ pub(crate) async fn store_stream(
     if create_only {
         operation = operation.create_only();
     }
-    let result = drive(shape(operation), &state.get_ctx())
-        .await
-        .map_err(put_server_error)?;
+    let result = match drive(shape(operation), &state.get_ctx()).await {
+        Ok(result) => result,
+        // A create-only table write of the same bytes replays the version stored first.
+        Err(PutObjectError::SameObject(result)) => return Ok(*result),
+        Err(error) => return Err(put_server_error(error)),
+    };
     drive(
         CompletePutOperation::new(CompletePutInput {
             realm_id: state.get_realm_id(),

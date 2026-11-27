@@ -46,7 +46,7 @@ fn no_namespace(namespace: &str) -> IcebergError {
 
 /// The checked namespace and table names of a request path.
 /// The ledger row of `entry`, under a fresh entry id.
-fn ledger_row(bucket: &str, entry: &RetirementEntry) -> Answer<(String, Key, Key)> {
+pub(super) fn ledger_row(bucket: &str, entry: &RetirementEntry) -> Answer<(String, Key, Key)> {
     let key = entry.key(bucket, Ulid::generate().to_bytes());
     let value = entry.to_bytes().map_err(internal)?;
     Ok((
@@ -57,7 +57,7 @@ fn ledger_row(bucket: &str, entry: &RetirementEntry) -> Answer<(String, Key, Key
 }
 
 /// The manifest lists of `before` that `after` no longer names, the snapshots a commit expired.
-fn removed_lists(before: &str, after: &str) -> Vec<String> {
+pub(super) fn removed_lists(before: &str, after: &str) -> Vec<String> {
     let lists = |json: &str| -> std::collections::BTreeSet<String> {
         let document: Value = serde_json::from_str(json).unwrap_or_default();
         let snapshots = document["snapshots"]

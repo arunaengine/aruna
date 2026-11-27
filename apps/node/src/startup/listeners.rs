@@ -452,6 +452,10 @@ impl StartedListeners {
         // Table collection needs the query workers, which the API state holds.
         #[cfg(feature = "query")]
         spawn_table_sweep(state.clone(), shutdown);
+        // Table jobs commit through the catalog, which the API state holds.
+        if let Some(registry) = driver_ctx.compute_handle.as_ref() {
+            registry.set_finisher(Arc::new(CatalogFinisher(state.clone())));
+        }
 
         let cors =
             CorsConfig::new(config.cors_allowed_origins.clone()).with_desktop(config.desktop_cors);
@@ -785,6 +789,23 @@ pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> Stri
     match handle {
         Some(handle) => handle.exit("Session S3").await,
         None => std::future::pending().await,
+    }
+}
+
+/// Commits finished table jobs through the API's catalog.
+pub(crate) struct CatalogFinisher(pub(crate) Arc<aruna_api::server::state::ServerState>);
+
+impl aruna_compute::registry::TableFinisher for CatalogFinisher {
+    fn finish(
+        &self,
+        request: aruna_core::structs::storage::table_job::TableFinish,
+    ) -> futures_util::future::BoxFuture<
+        '_,
+        Result<(), aruna_core::structs::storage::table_job::FinishError>,
+    > {
+        Box::pin(aruna_api::routes::iceberg::finish::finish_job(
+            &self.0, request,
+        ))
     }
 }
 
