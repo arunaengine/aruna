@@ -17,6 +17,7 @@ use aruna_core::compute::identity::home_digest;
 use aruna_core::compute::session::EndReason;
 use aruna_core::compute::{BackendError, FenceContext, OutputChunks, TaskOutput};
 use aruna_core::stream::{BackendStream, StreamError};
+use aruna_core::structs::storage::table_job::FinishError;
 use futures_util::StreamExt;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -291,6 +292,10 @@ pub(super) async fn dispatch_compute(
             Some(backend) => attempt_call(registry, &backend, &fence, request).await,
             None => ComputeAnswer::NoBackend,
         },
+        ComputeEffect::FinishTable(request) => ComputeAnswer::Finished(match registry.finisher() {
+            Some(finisher) => finisher.finish(*request).await,
+            None => Err(FinishError::Retry("this node has no table finisher".into())),
+        }),
     }
 }
 

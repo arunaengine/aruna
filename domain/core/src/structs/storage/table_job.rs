@@ -11,6 +11,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::ExecutionSpec;
 use crate::structs::execution::job::local::job_record_key;
 use crate::types::Key;
+use crate::user::id::UserId;
 
 /// The reserved tag only the table job routes set; a submitted run carrying it is refused.
 pub const TABLE_JOB_TAG: &str = "aruna-engine.org/table-commit";
@@ -51,6 +52,33 @@ impl TableJob {
     pub fn to_tag(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|error| error.to_string())
     }
+}
+
+/// What a finished table job's commit acts with: the job, its claim and the attempt it ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableFinish {
+    pub job_id: JobId,
+    pub token: Ulid,
+    pub attempt: u64,
+    pub created_by: UserId,
+    pub job: TableJob,
+}
+
+/// Why a table commit did not happen.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FinishError {
+    /// The job's cancel committed first.
+    #[error("the job was cancelled before its commit")]
+    Cancelled,
+    /// Another attempt holds the job now.
+    #[error("the job's claim moved to another attempt")]
+    ClaimLost,
+    /// Worth another pass later: a busy worker, storage or a table that moved meanwhile.
+    #[error("the commit may succeed later: {0}")]
+    Retry(String),
+    /// The commit can never happen as admitted.
+    #[error("the commit was refused: {0}")]
+    Refused(String),
 }
 
 /// The receipt of one table job's commit, written inside the pointer transaction. A finish that
