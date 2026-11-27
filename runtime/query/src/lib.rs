@@ -13,6 +13,7 @@ pub mod frames;
 pub mod job;
 pub mod mapped;
 mod pinned;
+pub mod plan;
 pub mod storage;
 pub mod supervisor;
 pub mod wire;

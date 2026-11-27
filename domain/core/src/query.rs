@@ -281,6 +281,11 @@ pub enum QueryTask {
         metadata_location: String,
         commit: String,
     },
+    /// The spec of an `aruna query-job` and the inputs it stages, planned on this node.
+    PlanJob {
+        node_id: crate::id::NodeId,
+        plan: JobPlan,
+    },
     /// The next snapshot of a table from data files already stored in it, with their sizes:
     /// an append, or with a base snapshot a compaction that replaces `replaced`.
     FinishCommit {
@@ -354,6 +359,14 @@ pub enum QueryOutput {
     Files {
         files: Vec<String>,
     },
+    /// A planned job: its spec as JSON, the inputs it stages, and for a compaction the snapshot
+    /// it read and the data files it replaces.
+    Planned {
+        spec: String,
+        inputs: Vec<PlannedInput>,
+        base_snapshot_id: Option<i64>,
+        replaced: Vec<String>,
+    },
     /// The next metadata of a finished commit and the manifest files it names, to be stored
     /// create-only before the pointer moves.
     Committed {
@@ -362,6 +375,37 @@ pub enum QueryOutput {
         snapshot_id: i64,
         manifests: Vec<ManifestBytes>,
     },
+}
+
+/// What a query job is planned from: its tables as the node admitted them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobPlan {
+    Sql {
+        sql: String,
+        tables: Vec<InputTable>,
+    },
+    /// The rows of `source`, sorted and written in the current schema of `target`.
+    Ingest {
+        source: InputTable,
+        target: IcebergInput,
+        sort_by: Vec<String>,
+        lookup: Vec<String>,
+        target_bytes: u64,
+    },
+    /// The current snapshot of `table`, rewritten into target-sized files.
+    Compact {
+        table: IcebergInput,
+        target_bytes: u64,
+    },
+}
+
+/// One object a planned job stages at `/query/f<index>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedInput {
+    pub index: usize,
+    pub bucket: String,
+    pub key: String,
+    pub version_id: Option<String>,
 }
 
 /// One manifest or manifest list a worker built in memory.

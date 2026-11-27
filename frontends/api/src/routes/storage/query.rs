@@ -563,7 +563,8 @@ pub(crate) async fn answer_sql(
         QueryOutput::Inspected(_)
         | QueryOutput::Metadata { .. }
         | QueryOutput::Files { .. }
-        | QueryOutput::Committed { .. } => Err(ServerError::InternalError(
+        | QueryOutput::Committed { .. }
+        | QueryOutput::Planned { .. } => Err(ServerError::InternalError(
             "the worker answered another task".to_string().into(),
         )),
     }

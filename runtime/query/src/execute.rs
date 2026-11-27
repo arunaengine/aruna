@@ -85,6 +85,10 @@ async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
             metadata_location,
             commit,
         } => crate::catalog::commit_table(metadata, metadata_location, commit),
+        QueryTask::PlanJob { node_id, plan } => {
+            let stores = |bucket: &str| worker.store(bucket);
+            crate::plan::plan_job(&stores, *node_id, plan).await
+        }
         QueryTask::FinishCommit {
             input,
             files,
