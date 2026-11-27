@@ -8,9 +8,16 @@ use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, namespace_marker};
+use aruna_core::structs::storage::table_bucket::{
+    TABLES_PREFIX, TableBucket, bucket_key, namespace_key, namespace_marker,
+};
 use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
+
+use crate::s3::object::list::{
+    ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
+};
+use crate::s3::object::lookup::{FoundVersion, VersionLookup, VersionLookupError};
 
 /// Registrations one listing page reads; markers between them are skipped.
 const PAGE_ROWS: usize = 256;
@@ -21,6 +28,8 @@ pub enum ReadTableError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Conversion(#[from] ConversionError),
+    #[error("the table bucket could not be read: {0}")]
+    Unreadable(String),
 }
 
 impl From<aruna_core::calls::IoError> for ReadTableError {
@@ -174,6 +183,102 @@ impl Operation for ReadMarkerOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
         Ok(Next::Done(result.values()?.into_iter().next().flatten()))
+    }
+}
+
+/// Whether `bucket` is a table bucket with a live namespace. A whole-bucket purge asks it under
+/// its fence, which every catalog write reads, so no namespace can appear after the answer.
+#[derive(Debug, PartialEq)]
+pub struct LiveTablesOperation {
+    bucket: String,
+    group_id: GroupId,
+    step: LiveStep,
+    namespaces: Vec<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LiveStep {
+    Registration,
+    List,
+    Head,
+}
+
+impl LiveTablesOperation {
+    pub fn new(bucket: impl Into<String>, group_id: GroupId) -> Self {
+        Self {
+            bucket: bucket.into(),
+            group_id,
+            step: LiveStep::Registration,
+            namespaces: Vec::new(),
+        }
+    }
+
+    fn list(&mut self, continuation: Option<ListContinuationToken>) -> LiveTurn {
+        self.step = LiveStep::List;
+        let list = ListBucketOperation::new(ListBucketInput {
+            bucket: self.bucket.clone(),
+            group_id: self.group_id,
+            continuation_token: continuation,
+            max_keys: None,
+            prefix: Some(TABLES_PREFIX.to_string()),
+            delimiter: Some("/".to_string()),
+            start_after: None,
+        });
+        Ok(Next::Call(IoCall::child(list)))
+    }
+
+    fn head(&mut self) -> LiveTurn {
+        let Some(namespace) = self.namespaces.pop() else {
+            return Ok(Next::Done(false));
+        };
+        self.step = LiveStep::Head;
+        let key = namespace_key(&namespace);
+        let lookup = VersionLookup::new(self.bucket.clone(), key, None, false);
+        Ok(Next::Call(IoCall::child(lookup)))
+    }
+}
+
+type LiveTurn = Result<Next<bool>, ReadTableError>;
+
+impl Operation for LiveTablesOperation {
+    type Output = bool;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> LiveTurn {
+        let key = bucket_key(&self.bucket).into();
+        let space = TABLE_BUCKET_KEYSPACE.to_string();
+        Ok(Next::Call(IoCall::Read(vec![(space, key)])))
+    }
+
+    fn next(&mut self, result: IoResult) -> LiveTurn {
+        let failed = |error: &dyn std::fmt::Display| ReadTableError::Unreadable(error.to_string());
+        match self.step {
+            LiveStep::Registration => match result.values()?.into_iter().next().flatten() {
+                Some(_) => self.list(None),
+                None => Ok(Next::Done(false)),
+            },
+            LiveStep::List => {
+                let listed = result.child::<ListBucketResult, ListBucketError>()?;
+                let listed = listed.map_err(|error| failed(&error))?;
+                let names = listed.common_prefixes.iter();
+                let names = names.filter_map(|name| name.strip_prefix(TABLES_PREFIX));
+                let names = names.filter_map(|name| name.strip_suffix('/'));
+                self.namespaces.extend(names.map(str::to_string));
+                match listed.continuation_token {
+                    Some(token) => self.list(Some(token)),
+                    None => self.head(),
+                }
+            }
+            LiveStep::Head => match result.child::<FoundVersion, VersionLookupError>()? {
+                Ok(_) => Ok(Next::Done(true)),
+                Err(
+                    VersionLookupError::NoSuchKey
+                    | VersionLookupError::NoSuchVersion
+                    | VersionLookupError::DeleteMarker,
+                ) => self.head(),
+                Err(error) => Err(failed(&error)),
+            },
+        }
     }
 }
 

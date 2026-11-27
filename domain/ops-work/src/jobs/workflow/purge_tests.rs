@@ -470,6 +470,28 @@ fn invalid_fence_fails() {
     assert_eq!(error.kind, JobErrorKind::Permanent);
 }
 
+// A whole table bucket with a live namespace is checked under the fence and never purged.
+#[test]
+fn live_tables_refused() {
+    let scope = StoragePurgeScope::Bucket {
+        bucket: "data".to_string(),
+    };
+    let mut job = PurgeJobOperation::new(run_at(scope, PurgePhase::FinalList));
+    job.first().unwrap();
+    let checked = job.next(child(Ok::<_, PurgeFenceError>(())));
+    assert!(matches!(checked, Ok(Next::Call(IoCall::Child(_)))));
+    let live = job.next(child(Ok::<
+        _,
+        aruna_ops_data::s3::bucket::table::ReadTableError,
+    >(true)));
+    assert!(matches!(live, Ok(Next::Call(IoCall::Child(_)))));
+    let lifted = job.next(child(Ok::<_, PauseError>(())));
+    let Ok(Next::Done(JobRunOutcome::Failed(error))) = lifted else {
+        panic!("the job ends failed, got {lifted:?}");
+    };
+    assert_eq!(error.kind, JobErrorKind::Permanent);
+}
+
 // A cancel between turns ends the job and lifts the pause mark.
 #[test]
 fn cancel_lifts_pause() {

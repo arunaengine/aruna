@@ -43,6 +43,7 @@ use aruna_ops_data::blob::purge::{
     PlanFilesOperation, PurgeFilesError, StorageFile, StorageFilesOperation,
 };
 use aruna_ops_data::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
+use aruna_ops_data::s3::bucket::table::{LiveTablesOperation, ReadTableError};
 use aruna_ops_data::s3::fence_store::AcquireFenceOperation;
 use aruna_ops_data::s3::multipart::abort::{
     AbortUploadError, AbortUploadInput, AbortUploadOperation,
@@ -1076,6 +1077,8 @@ impl Operation for PurgeTurnOperation {
 #[derive(Debug, PartialEq)]
 enum JobStep {
     Fence,
+    /// A whole table bucket is purged only while no namespace is live, checked under the fence.
+    Tables,
     Stops,
     Turn,
     Reported(PurgeTurn),
@@ -1108,6 +1111,15 @@ impl PurgeJobOperation {
             run: Some(run),
             step: JobStep::Fence,
         }
+    }
+
+    fn check_tables(&mut self) -> Next<JobRunOutcome> {
+        let (StoragePurgeScope::Bucket { bucket }, Some(run)) = (&self.scope, &self.run) else {
+            return self.ask_stops();
+        };
+        self.step = JobStep::Tables;
+        let live = LiveTablesOperation::new(bucket.clone(), run.spec.group_id);
+        Next::Call(IoCall::child(live))
     }
 
     fn ask_stops(&mut self) -> Next<JobRunOutcome> {
@@ -1181,8 +1193,17 @@ impl Operation for PurgeJobOperation {
     fn next(&mut self, result: IoResult) -> JobNext {
         match std::mem::replace(&mut self.step, JobStep::Stops) {
             JobStep::Fence => match result.child::<(), PurgeFenceError>()? {
-                Ok(()) => Ok(self.ask_stops()),
+                Ok(()) => Ok(self.check_tables()),
                 Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
+            },
+            JobStep::Tables => match result.child::<bool, ReadTableError>()? {
+                Ok(false) => Ok(self.ask_stops()),
+                Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
+                    "the table bucket still holds a live namespace",
+                )))),
+                Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
+                    error.to_string(),
+                )))),
             },
             JobStep::Stops => match job_event(result)? {
                 JobEvent::Stops(stops) => self.stops_read(stops),
