@@ -5,15 +5,18 @@
 
 use std::sync::Arc;
 
-use aruna_core::keyspaces::TABLE_RETIREMENT_KEYSPACE;
-use aruna_core::query::{QueryOutput, QueryTask};
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, TABLE_RETIREMENT_KEYSPACE};
+use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::table_bucket::{
     RetiredKind, RetirementEntry, TABLES_PREFIX, TablePointer, namespace_key, pointer_key,
     table_root, valid_name,
 };
 use aruna_core::types::Key;
+use aruna_ops_data::s3::bucket::table::HeadRowOperation;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
+use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -25,7 +28,8 @@ use ulid::Ulid;
 use super::namespaces::{is_raced, marker, marker_fence};
 use super::{Answer, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
-use crate::routes::storage::query::run_catalog;
+use crate::error::ServerError;
+use crate::routes::storage::query::{run_catalog, run_reading};
 use crate::server::state::ServerState;
 
 type TablePath = Path<(String, String, String)>;
@@ -107,6 +111,86 @@ pub(super) async fn metadata(warehouse: &Warehouse<'_>, pointer: &TablePointer) 
         return Err(internal("the pointer names a missing metadata file"));
     };
     String::from_utf8(bytes.to_vec()).map_err(internal)
+}
+
+/// Guards on every file `next` reaches that `before` does not: each lies in the table at `root`
+/// and has a live head, which the pointer move then requires as read here.
+pub(super) async fn file_guards(
+    warehouse: &Warehouse<'_>,
+    root: &str,
+    (before, next): (&str, &str),
+) -> Answer<Vec<(String, Key, Option<Key>)>> {
+    let known = reachable(warehouse, root, before).await?;
+    let mut guards = Vec::new();
+    for key in reachable(warehouse, root, next).await? {
+        if known.contains(&key) {
+            continue;
+        }
+        // The row is read first: a delete after it moves the row and fails the pointer move.
+        let row = HeadRowOperation::new(&warehouse.bucket, &key).map_err(internal)?;
+        let row = drive(row, warehouse.state.get_ctx().as_ref()).await;
+        let row = row.map_err(internal)?;
+        let head = HeadObjectOperation::new(HeadObjectInput {
+            bucket: warehouse.bucket.clone(),
+            key: key.clone(),
+            version_id: None,
+        });
+        match drive(head, warehouse.state.get_ctx().as_ref()).await {
+            Ok(_) if row.is_some() => {}
+            Ok(_)
+            | Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => {
+                let message = format!("the commit names {key}, which is not stored");
+                return Err(IcebergError::bad(message));
+            }
+            Err(error) => return Err(internal(error)),
+        }
+        let head_key = BlobHeadKey::new(&warehouse.bucket, &key).to_bytes();
+        guards.push((
+            BLOB_HEAD_KEYSPACE.to_string(),
+            head_key.map_err(internal)?.into(),
+            row,
+        ));
+    }
+    Ok(guards)
+}
+
+/// Every file of the table the metadata at `location` reaches over all its snapshots, each
+/// refused unless it is a key below `root` of this bucket.
+async fn reachable(
+    warehouse: &Warehouse<'_>,
+    root: &str,
+    location: &str,
+) -> Answer<std::collections::BTreeSet<String>> {
+    let task = QueryTask::TableFiles {
+        input: IcebergInput {
+            bucket: warehouse.bucket.clone(),
+            metadata_location: location.to_string(),
+            snapshot_id: None,
+        },
+        all_snapshots: true,
+    };
+    let scope = (&warehouse.info, warehouse.registration.incarnation);
+    let reading = (warehouse.state, warehouse.auth, warehouse.system);
+    let output = run_reading(reading, scope, (&warehouse.bucket, root), task).await;
+    let unreadable = |error: ServerError| {
+        IcebergError::bad(format!(
+            "the commit names files that cannot be read: {error}"
+        ))
+    };
+    let QueryOutput::Files { files } = output.map_err(unreadable)? else {
+        return Err(internal("the worker answered another task"));
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    for file in files {
+        let key = warehouse.key_of(&file).filter(|key| key.starts_with(root));
+        let key = key.ok_or_else(|| IcebergError::bad(format!("{file} lies outside the table")))?;
+        keys.insert(key.to_string());
+    }
+    Ok(keys)
 }
 
 /// The metadata file the worker built, checked to lie in `root`'s metadata folder.
@@ -345,10 +429,15 @@ pub(super) async fn apply(
         retired_at_ms: next.updated_at_ms,
     };
     let retired = ledger_row(&warehouse.bucket, &entry)?;
+    let before = current.metadata_location.as_str();
+    let guards = file_guards(warehouse, &root, (before, &next.metadata_location)).await?;
     let bytes = next.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
     let stored = warehouse.store(&key, bytes, |operation| {
-        (operation.with_expected_head(Some(head))).with_rows(vec![retired])
+        let operation = operation.with_expected_head(Some(head));
+        operation
+            .with_fence(guards, Vec::new())
+            .with_rows(vec![retired])
     });
     stored.await.map_err(|error| match error.status {
         StatusCode::CONFLICT => IcebergError::conflict(

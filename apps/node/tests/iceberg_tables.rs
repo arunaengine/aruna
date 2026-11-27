@@ -90,6 +90,8 @@ async fn table_bucket_scenario() -> TestResult<()> {
         let location = tables_are_created(&seed, &tenant).await?;
         run_step("s3_writes_confined", s3_writes_confined(&tenant, &location)).await?;
         run_step("commits_move_pointer", commits_move_pointer(&seed, &tenant)).await?;
+        let missing = missing_files_refused(&seed, &tenant, &location);
+        run_step("missing_files_refused", missing).await?;
         run_step(
             "releases_pin_snapshots",
             releases_pin_snapshots(&seed, &tenant),
@@ -349,6 +351,26 @@ async fn commits_move_pointer(seed: &SeedNode, tenant: &Tenant) -> TestResult<()
     let moved = json!({ "updates": [{ "action": "set-location", "location": "s3://other/t" }] });
     let (status, _) = call(seed, &tenant.token, (Method::POST, &path), Some(moved)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// A commit whose snapshot names a file the table does not store is refused; the pointer stays.
+async fn missing_files_refused(seed: &SeedNode, tenant: &Tenant, location: &str) -> TestResult<()> {
+    let path = format!("{CATALOG}/namespaces/sensors/tables/readings");
+    let (_, before) = call(seed, &tenant.token, (Method::GET, &path), None).await?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let list = format!("{location}/metadata/snap-404-missing.avro");
+    let commit = json!({ "updates": [
+        { "action": "add-snapshot", "snapshot": { "snapshot-id": 404, "sequence-number": 1,
+            "timestamp-ms": now.as_millis() as u64, "manifest-list": list,
+            "summary": { "operation": "append" }, "schema-id": 0 } },
+        { "action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": 404 }
+    ]});
+    let (status, error) = call(seed, &tenant.token, (Method::POST, &path), Some(commit)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
+    let (_, after) = call(seed, &tenant.token, (Method::GET, &path), None).await?;
+    assert_eq!(after["metadata-location"], before["metadata-location"]);
     Ok(())
 }
 

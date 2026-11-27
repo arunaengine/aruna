@@ -26,7 +26,7 @@ use futures_util::TryStreamExt;
 use http::StatusCode;
 use serde::Deserialize;
 
-use super::tables::{ledger_row, metadata, pointer, removed_lists, table_path};
+use super::tables::{file_guards, ledger_row, metadata, pointer, removed_lists, table_path};
 use super::{IcebergError, Warehouse};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
@@ -356,6 +356,9 @@ async fn commit_once(
         output_summary: format!("{} files", files.len()),
     };
     let receipt = receipt.to_bytes().map_err(retry)?;
+    let before = current.metadata_location.as_str();
+    let files = file_guards(warehouse, &root, (before, &next.metadata_location)).await;
+    let files = files.map_err(judged)?;
     let bytes = next.to_json().map_err(retry)?;
     // A heartbeat that rewrote the job row only reruns the move, never the commit.
     for _ in 0..COMMIT_TRIES {
@@ -367,7 +370,14 @@ async fn commit_once(
                 receipt.clone().into(),
             ),
         ];
-        match move_pointer(state, warehouse, request, (head, bytes.clone()), rows).await? {
+        let moved = move_pointer(
+            state,
+            warehouse,
+            request,
+            (head, bytes.clone()),
+            (rows, &files),
+        );
+        match moved.await? {
             true => return Ok(true),
             false if receipt_held(state, request).await? => return Ok(true),
             false => {}
@@ -380,6 +390,8 @@ async fn commit_once(
     Ok(false)
 }
 
+type Rows = Vec<(String, aruna_core::types::Key, Value)>;
+
 /// Moves the pointer from `head` in one transaction that guards on the job row as read and an
 /// absent receipt, and writes `rows` with it. `false` when a guard or the head moved.
 async fn move_pointer(
@@ -387,7 +399,7 @@ async fn move_pointer(
     warehouse: &Warehouse<'_>,
     request: &TableFinish,
     (head, bytes): (ulid::Ulid, Vec<u8>),
-    rows: Vec<(String, aruna_core::types::Key, Value)>,
+    (rows, files): (Rows, &[(String, aruna_core::types::Key, Option<Value>)]),
 ) -> Result<bool, FinishError> {
     let job = &request.job;
     let key = TableReceipt::key(request.job_id);
@@ -405,10 +417,12 @@ async fn move_pointer(
         &JobRecord::from_bytes(job_row.as_ref()).map_err(retry)?,
         request,
     )?;
-    let guards = vec![
+    let mut guards = vec![
         (JOB_KEYSPACE.to_string(), key.clone(), Some(job_row)),
         (JOB_COMMIT_KEYSPACE.to_string(), key, None),
     ];
+    // Every file the commit adds must still be stored as it was checked.
+    guards.extend(files.iter().cloned());
     let pointer_file = pointer_key(&job.namespace, &job.table);
     let stored = warehouse.store(&pointer_file, bytes, |operation| {
         let operation = operation.with_expected_head(Some(head));
