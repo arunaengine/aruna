@@ -10,6 +10,7 @@ use crate::errors::ConversionError;
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::ExecutionSpec;
 use crate::structs::execution::job::local::job_record_key;
+use crate::structs::identity::auth::AuthContext;
 use crate::types::Key;
 use crate::user::id::UserId;
 
@@ -39,6 +40,8 @@ pub struct TableJob {
     /// The workspace bucket and key prefix the job writes its files and commit spec below.
     pub workspace: String,
     pub prefix: String,
+    /// The caller as admitted, restrictions and session included; the finish acts as it.
+    pub auth: AuthContext,
 }
 
 impl TableJob {

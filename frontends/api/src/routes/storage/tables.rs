@@ -570,6 +570,7 @@ async fn table_job(
         replaced: Vec::new(),
         workspace: workspace.clone(),
         prefix: prefix.clone(),
+        auth: auth.clone(),
     };
     let draft = Draft {
         group_id: target.info.group_id,

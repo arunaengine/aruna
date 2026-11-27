@@ -80,7 +80,11 @@ pub async fn finish_job(state: &ServerState, request: TableFinish) -> Result<(),
         return Ok(());
     }
     let job = &request.job;
-    let auth = AuthContext::new(request.created_by, state.get_realm_id());
+    // The finish acts as the caller was admitted: its restrictions and session hold here too.
+    let auth = job.auth.clone();
+    if auth.user_id != request.created_by || auth.realm_id != state.get_realm_id() {
+        return Err(refused("the job's admitted caller is not its creator"));
+    }
     match drive(
         AccountDeactivatedOperation::new(&auth.user_id),
         &state.get_ctx(),

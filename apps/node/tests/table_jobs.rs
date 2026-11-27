@@ -16,7 +16,7 @@ use aruna_core::query::FileFormat;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord};
-use aruna_core::structs::identity::auth::{PathRestriction, Permission};
+use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::structs::storage::table_job::{
@@ -217,6 +217,7 @@ async fn job(
         replaced,
         workspace: WORKSPACE.to_string(),
         prefix,
+        auth: AuthContext::new(seed.user_id, seed.realm_id),
     };
     let (id, token) = claimed(seed, lake, &table).await?;
     let parts = files
@@ -353,6 +354,7 @@ async fn table_job_gates() -> TestResult<()> {
         let jobs = (&first, &replayed);
         run_step("receipt_recovery", receipt_recovery(&seed, jobs)).await?;
         run_step("uuid_mismatch_refused", uuid_mismatch(&seed, &lake)).await?;
+        run_step("restricted_finish_refused", restricted_finish(&seed, &lake)).await?;
         let conflict = compaction_conflict(&seed, &lake, &replayed);
         run_step("compaction_conflict", conflict).await?;
         run_step("routes_refuse", routes_refuse(&seed, &lake)).await?;
@@ -457,6 +459,23 @@ async fn receipt_recovery(seed: &SeedNode, (first, second): (&Job, &Job)) -> Tes
 async fn uuid_mismatch(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
     let mut job = job(seed, lake, (TableJobKind::Ingest, &[9]), (None, vec![])).await?;
     job.table.table_uuid = "0198a5b2-7c1e-7000-8000-00000000dead".to_string();
+    let refused = finish(seed, &job, job.token).await;
+    assert!(
+        matches!(refused, Err(FinishError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rows(seed, lake).await?, 6);
+    Ok(())
+}
+
+/// A job admitted for a caller restricted to the workspace commits nothing into the table.
+async fn restricted_finish(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let mut job = job(seed, lake, (TableJobKind::Ingest, &[10]), (None, vec![])).await?;
+    let root = group_permission_path(seed.realm_id, lake.group_id, seed.net.node_id());
+    job.table.auth.path_restrictions = Some(vec![PathRestriction {
+        pattern: format!("{root}/{WORKSPACE}/**"),
+        permission: Permission::READ,
+    }]);
     let refused = finish(seed, &job, job.token).await;
     assert!(
         matches!(refused, Err(FinishError::Refused(_))),
