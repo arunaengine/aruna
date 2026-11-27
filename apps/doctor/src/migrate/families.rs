@@ -767,6 +767,7 @@ pub(super) mod tests {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             backend: None,
+            target_node_id: None,
         }
     }
 

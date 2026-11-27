@@ -154,6 +154,7 @@ fn settled_execution_wakes() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     let cancelled = CancelRequestOutcome::Cancelled(record_of(JobPayload::Execution(spec)));
     let next = flagging().next(requested(cancelled)).unwrap();

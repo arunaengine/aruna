@@ -412,6 +412,7 @@ pub fn payload() -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
+        target_node_id: None,
     }
 }
 

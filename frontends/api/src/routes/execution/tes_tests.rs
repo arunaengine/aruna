@@ -867,6 +867,7 @@ fn maps_states() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     let mut record = execution_record(JobId::from_bytes([1u8; 16]), user(2), spec());
     let cases = [
@@ -1066,6 +1067,7 @@ fn family_fixture() -> aruna_ops_work::jobs::lifecycle::report::FamilyReport {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     payload.name = Some("family task".to_string());
     let spec = LogicalJobSpec {
@@ -1495,6 +1497,7 @@ fn projects_full_command() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     let record = execution_record(JobId::from_bytes([3u8; 16]), user(2), spec.clone());
     let task = project_task(
@@ -2068,6 +2071,7 @@ fn projects_input_identity() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     let spec = ExecutionSpec {
         inputs: vec![InputSelection {

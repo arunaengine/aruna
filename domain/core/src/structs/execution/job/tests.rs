@@ -386,6 +386,7 @@ fn resolves_workspace_outputs() {
         output_prefixes: vec!["outputs/".to_string()],
         collision_policy: Default::default(),
         backend: None,
+        target_node_id: None,
     };
 
     spec.resolve_outputs("ws-job", node_id);
@@ -744,6 +745,7 @@ fn sample_spec() -> LogicalJobSpec {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             backend: None,
+            target_node_id: None,
         },
         request_digest: [1u8; 32],
         spec_digest: [0u8; 32],

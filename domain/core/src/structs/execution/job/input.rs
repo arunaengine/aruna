@@ -333,6 +333,8 @@ pub struct ExecutionSpec {
     pub collision_policy: CollisionPolicy,
     /// Node-local backend name the run is pinned to; target admission sets it.
     pub backend: Option<String>,
+    /// The node the run must execute on, set only by the server for table writes.
+    pub target_node_id: Option<crate::id::NodeId>,
 }
 
 /// Exact source details resolved at ingress and carried into the stored job

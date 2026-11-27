@@ -79,6 +79,7 @@ fn family_report_fixture() -> FamilyReport {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
     FamilyReport {
         job: JobStatusView {
@@ -870,6 +871,7 @@ async fn delete_job_rules() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
+        target_node_id: None,
     });
     record.state = JobState::Succeeded;
     record.finished_at_ms = Some(2000);

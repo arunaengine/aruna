@@ -404,6 +404,7 @@ fn plan_request(
         group_id: spec.group_id,
         executor_constraint: spec.payload.executor_constraint.clone(),
         backend: spec.payload.backend.clone(),
+        target_node_id: spec.payload.target_node_id,
         required_labels: job_request::required_labels(&spec.payload)?,
         staging: REALM_STAGING,
         network: network_access(spec),

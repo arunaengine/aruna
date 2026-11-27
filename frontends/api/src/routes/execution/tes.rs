@@ -1350,6 +1350,7 @@ fn map_execution_spec(
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
 
     // Ingress adds the per-user namespace to this raw idempotency key.

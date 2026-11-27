@@ -730,6 +730,7 @@ pub(crate) mod tests {
                 workspace_outputs: Vec::new(),
                 output_prefixes: Vec::new(),
                 collision_policy: Default::default(),
+                target_node_id: None,
             }),
             UserId::new(Ulid::from_bytes([2u8; 16]), RealmId([1u8; 32])),
             node_id(7),

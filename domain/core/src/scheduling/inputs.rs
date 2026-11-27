@@ -112,6 +112,8 @@ pub struct PlanRequest {
     /// A backend name the request is pinned to; names are node-local, so one name matches it
     /// on every node unless a node label pins the node too.
     pub backend: Option<String>,
+    /// The one node the request may run on; only the server pins it, for table writes.
+    pub target_node_id: Option<crate::id::NodeId>,
     pub required_labels: Vec<LabelMatch>,
     pub staging: StagingMode,
     pub network: NetworkAccess,

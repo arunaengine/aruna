@@ -295,6 +295,7 @@ pub fn build_spec(staged: &Staged, build_id: Ulid, settings: &BuildingSettings) 
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         backend: Some(settings.backend.clone()),
+        target_node_id: None,
     }
 }
 

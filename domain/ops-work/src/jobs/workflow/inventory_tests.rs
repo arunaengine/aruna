@@ -52,6 +52,7 @@ fn spec(prefixes: &[&str]) -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: prefixes.iter().map(|prefix| prefix.to_string()).collect(),
         collision_policy: Default::default(),
+        target_node_id: None,
     }
 }
 

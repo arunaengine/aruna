@@ -152,6 +152,7 @@ fn execution() -> ExecutionSpec {
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         backend: None,
+        target_node_id: None,
     }
 }
 
@@ -161,7 +162,8 @@ fn user() -> UserId {
 
 /// `value` as alpha.206 stored it: without the execution spec's empty backend name.
 fn without_name(value: &[u8]) -> Vec<u8> {
-    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 1)
+    // Alpha.206 stored neither the backend name nor the target node: two empty options.
+    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 2)
 }
 
 fn spec_row() -> Vec<u8> {

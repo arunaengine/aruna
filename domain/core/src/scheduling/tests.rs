@@ -623,6 +623,37 @@ fn screens_group_allowance() {
 }
 
 #[test]
+fn screens_target_node() {
+    // A table write pinned to its owner node runs only there, never on another eligible node,
+    // and the pin alone changes the plan digest.
+    let (owner, other) = (node(2), node(3));
+    let compute = config(Vec::new());
+    let scan = vec![candidate(owner, "docker"), candidate(other, "docker")];
+    let mut pinned = request(Vec::new());
+    pinned.target_node_id = Some(owner);
+    assert_eq!(
+        selected(&pinned, scan.clone(), &compute).target.node_id,
+        owner
+    );
+    pinned.target_node_id = Some(other);
+    assert_eq!(
+        selected(&pinned, scan.clone(), &compute).target.node_id,
+        other
+    );
+    let mut elsewhere = request(Vec::new());
+    elsewhere.target_node_id = Some(node(4));
+    let outcome = plan(&elsewhere, scan.clone(), &compute);
+    assert!(outcome.selected.is_none() && !outcome.retryable);
+    assert_eq!(verdict(&outcome, owner), RejectionVerdict::TargetNode);
+    let only = vec![candidate(owner, "docker")];
+    pinned.target_node_id = Some(owner);
+    assert_ne!(
+        selected(&pinned, only.clone(), &compute).plan_digest,
+        selected(&request(Vec::new()), only, &compute).plan_digest
+    );
+}
+
+#[test]
 fn screens_backend_name() {
     // A request that names a backend takes it over another of the same kind; a kind and a
     // name that disagree reject every candidate; an unknown name ends the plan, retryable

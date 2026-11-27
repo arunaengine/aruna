@@ -58,6 +58,7 @@ fn submission(serving: Option<(NodeId, RealmId)>) -> ExecutionSubmission {
             workspace_outputs: Vec::new(),
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
+            target_node_id: None,
         },
         created_by: UserId::new(Ulid::from_bytes([2u8; 16]), realm_id),
         owner_node_id: node_id(),
@@ -146,6 +147,7 @@ async fn caps_declared_outputs() {
             .collect(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
 
     let error = submit_shared(&context, spec.clone()).await.unwrap_err();
@@ -202,6 +204,7 @@ fn refuses_pathless_input() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
 
     let error = validate_execution(&mut spec, WorkspaceMode::None, None).unwrap_err();
@@ -282,6 +285,7 @@ fn refuses_shared_destination() {
         ],
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
     };
 
     let error = validate_execution(&mut spec, WorkspaceMode::Existing, Some("shared")).unwrap_err();
