@@ -185,3 +185,15 @@ fn purged_result_dropped() {
         }))
     );
 }
+
+#[test]
+fn kept_rows_passed() {
+    // A full page of kept rows does not end the pass: it reads on after them, so later due
+    // results are reached without a pass that starts over.
+    let (mut sweep, _) = purging();
+    sweep.outcome.more = true;
+    sweep.outcome.kept = EXPIRY_PAGE;
+    assert_eq!(sweep.next_intent(), Ok(Next::Call(sweep.pages.call())));
+    assert_eq!(sweep.step, Step::Page);
+    assert!(!sweep.outcome.more);
+}

@@ -224,6 +224,11 @@ impl ExpireResultsOperation {
 
     fn next_intent(&mut self) -> Turn {
         let Some(key) = self.due.pop_front() else {
+            // Kept rows stay behind the cursor, so the next page holds the later due rows.
+            if std::mem::take(&mut self.outcome.more) {
+                self.step = Step::Page;
+                return Ok(Next::Call(self.pages.call()));
+            }
             return Ok(Next::Done(std::mem::take(&mut self.outcome)));
         };
         self.step = Step::Close(key.clone());
