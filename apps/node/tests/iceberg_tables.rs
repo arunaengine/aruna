@@ -49,7 +49,7 @@ async fn tenant(seed: &SeedNode) -> TestResult<Tenant> {
 }
 
 /// Sends `body` to `path` below the node's base URL and returns the status and JSON answer.
-async fn call(
+pub(crate) async fn call(
     seed: &SeedNode,
     token: &str,
     (method, path): (Method, &str),

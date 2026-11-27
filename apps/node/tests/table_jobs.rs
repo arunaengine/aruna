@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::iceberg_tables::call;
 use crate::shared;
 
 use std::sync::Arc;
@@ -49,24 +50,6 @@ struct Lake {
     s3: S3Client,
     incarnation: u128,
     table_uuid: String,
-}
-
-async fn call(
-    seed: &SeedNode,
-    token: &str,
-    (method, path): (Method, &str),
-    body: Option<Value>,
-) -> TestResult<(StatusCode, Value)> {
-    let request = reqwest::Client::new()
-        .request(method, format!("{}{path}", seed.base_url))
-        .bearer_auth(token);
-    let request = match body {
-        Some(body) => request.json(&body),
-        None => request,
-    };
-    let response = request.send().await?;
-    let status = response.status();
-    Ok((status, response.json().await.unwrap_or(Value::Null)))
 }
 
 fn schema() -> Value {
