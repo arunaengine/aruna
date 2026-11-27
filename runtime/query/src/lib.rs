@@ -7,6 +7,7 @@ mod confine;
 mod encode;
 mod execute;
 pub mod frames;
+pub mod job;
 pub mod mapped;
 mod pinned;
 pub mod storage;
