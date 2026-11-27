@@ -31,8 +31,8 @@ use utoipa_axum::routes;
 
 use super::bucket::metadata::BucketIdentifierBody;
 use super::query::{
-    InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, admit_tables, answer_sql,
-    run_planning,
+    AdmittedTables, InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, admit_tables,
+    answer_admitted, readable_bucket, run_planning,
 };
 use super::table_jobs::{
     Draft, JobResources, QueryJobAccepted, TARGET_BYTES, executor_here, group_write, job_prefix,
@@ -43,6 +43,7 @@ use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::iceberg::finish::job_target;
 use crate::routes::iceberg::{gc, releases, sql_input};
 use crate::server::state::ServerState;
+use aruna_core::query::InputTable;
 use aruna_core::query::{IcebergInput, JobPlan, QueryTask};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
@@ -276,23 +277,29 @@ pub async fn inspect_table(
 ) -> ServerResult<Json<TableInspectReport>> {
     let name = format!("{namespace}.{table}");
     let source = (name.as_str(), params.snapshot_id, params.release.as_deref());
-    let (input, _) = sql_input(&state, &auth, &bucket, source).await?;
+    // The sample reads exactly the snapshot resolved here, which the report names.
+    let (input, root) = sql_input(&state, &auth, &bucket, source).await?;
+    let (info, incarnation) = readable_bucket(&state, &bucket).await?;
+    let admitted = AdmittedTables {
+        info,
+        incarnation,
+        tables: vec![InputTable {
+            alias: "sampled".to_string(),
+            files: Vec::new(),
+            iceberg: Some(input.clone()),
+        }],
+        keys: vec![root],
+    };
     let request = SqlRequest {
         sql: format!("SELECT * FROM sampled LIMIT {}", params.rows.unwrap_or(50)),
-        tables: BTreeMap::from([(
-            "sampled".to_string(),
-            TableSource::Table {
-                table: name,
-                snapshot_id: params.snapshot_id,
-                release: params.release,
-            },
-        )]),
+        tables: BTreeMap::new(),
         format: InlineFormat::Json,
         inline_max_bytes: None,
         strict_inline: false,
         output: None,
     };
-    match answer_sql(&state, &auth, bearer.as_ref(), &bucket, request).await? {
+    let answered = answer_admitted((&state, &auth, bearer.as_ref()), &bucket, admitted, request);
+    match answered.await? {
         SqlAnswer::Rows(sample) => Ok(Json(TableInspectReport {
             metadata_location: input.metadata_location,
             snapshot_id: input.snapshot_id,

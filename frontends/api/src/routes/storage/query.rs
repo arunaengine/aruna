@@ -463,8 +463,18 @@ pub(crate) async fn answer_sql(
     bucket: &str,
     request: SqlRequest,
 ) -> ServerResult<SqlAnswer> {
-    let (state, auth, bucket) = (state, auth, bucket.to_string());
-    let admitted = admit_tables(state, auth, &bucket, &request.tables).await?;
+    let admitted = admit_tables(state, auth, bucket, &request.tables).await?;
+    answer_admitted((state, auth, bearer), bucket, admitted, request).await
+}
+
+/// Runs `request` over tables admitted already; its own table map is not read again.
+pub(crate) async fn answer_admitted(
+    (state, auth, bearer): (&ServerState, &AuthContext, Option<&ValidatedBearer>),
+    bucket: &str,
+    admitted: AdmittedTables,
+    request: SqlRequest,
+) -> ServerResult<SqlAnswer> {
+    let bucket = bucket.to_string();
     let AdmittedTables {
         info,
         incarnation,
