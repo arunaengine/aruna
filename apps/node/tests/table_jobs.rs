@@ -517,5 +517,30 @@ async fn routes_refuse(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    runs_off_refused(seed, lake).await
+}
+
+/// With runs off for the group, the job routes refuse before anything is planned or stored.
+async fn runs_off_refused(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let token = &lake.token;
+    let features = "/api/v1/system/realm/features";
+    let off = json!({ "features": { "runs": { "mode": "scoped", "default": true,
+        "groups": { lake.group_id.to_string(): false } } } });
+    let (status, stored) = call(seed, token, (Method::PUT, features), Some(off)).await?;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let sql = json!({ "bucket": WORKSPACE, "sql": "SELECT 1", "tables": {},
+        "output_bucket": WORKSPACE });
+    let jobs = "/api/v1/data/sql/jobs";
+    let (status, refused) = call(seed, token, (Method::POST, jobs), Some(sql)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "feature_disabled");
+    let ingest = format!("{TABLE}/ingest");
+    let source = json!({ "key": "none.parquet" });
+    let body = json!({ "source_bucket": WORKSPACE, "source": source, "workspace": WORKSPACE });
+    let (status, refused) = call(seed, token, (Method::POST, &ingest), Some(body)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let on = json!({ "features": {} });
+    let (status, _) = call(seed, token, (Method::PUT, features), Some(on)).await?;
+    assert_eq!(status, StatusCode::OK);
     Ok(())
 }

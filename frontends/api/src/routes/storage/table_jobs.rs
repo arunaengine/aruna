@@ -35,6 +35,7 @@ use crate::jobs::{JobRequestError, submit_realm, validate_owned_bucket};
 use crate::mcp::data::store_stream;
 use crate::routes::iceberg::refuse_table;
 use crate::server::state::ServerState;
+use aruna_core::structs::identity::features::Feature;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(submit_sql_job))
@@ -278,13 +279,16 @@ pub(super) fn job_prefix() -> String {
     )
 }
 
+/// The caller may start a run in the group: WRITE on it, and runs are on for it, checked
+/// before anything is planned or stored.
 pub(super) async fn group_write(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,
 ) -> ServerResult<()> {
     let path = group_permission_path(state.get_realm_id(), group_id, state.get_node_id());
-    ensure_permission(state, auth, path, Permission::WRITE).await
+    ensure_permission(state, auth, path, Permission::WRITE).await?;
+    crate::features::require(state, Feature::Runs, Some(group_id)).await
 }
 
 #[utoipa::path(
