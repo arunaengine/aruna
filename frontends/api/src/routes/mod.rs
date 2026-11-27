@@ -101,6 +101,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::text::router())
         .merge(storage::query::router())
         .merge(storage::tables::router())
+        .merge(storage::table_jobs::router())
         .merge(storage::objects::router())
         .merge(storage::organize::router())
         .merge(storage::origin::router())
@@ -726,6 +727,7 @@ pub(crate) mod tests {
         ("POST", "/data/groups/{group_id}/storage/imports"),
         ("POST", "/data/groups/{group_id}/table-buckets"),
         ("POST", "/data/buckets/{bucket}/sql"),
+        ("POST", "/data/sql/jobs"),
         (
             "POST",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
