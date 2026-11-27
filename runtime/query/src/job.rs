@@ -11,7 +11,8 @@ use aruna_core::query::{FileFormat, QueryError};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
-use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::arrow::AsyncArrowWriter;
+use datafusion::parquet::arrow::async_writer::ParquetObjectWriter;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::schema::types::ColumnPath;
 use datafusion::prelude::{DataFrame, ParquetReadOptions, SQLOptions, SessionContext};
@@ -22,6 +23,7 @@ use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
 use iceberg::{Runtime, TableIdent};
 use iceberg_datafusion::IcebergStaticTableProvider;
+use object_store::buffered::BufWriter;
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use serde::{Deserialize, Serialize};
@@ -153,7 +155,8 @@ pub async fn run_job(
             let frame = context.sql_with_options(sql, options).await;
             let frame = frame.map_err(|error| QueryError::Refused(error.to_string()))?;
             let properties = WriterProperties::builder().build();
-            write_frame(frame, &output, ("result", u64::MAX), properties).await
+            let batches = frame_stream(frame).await?;
+            write_stream(batches, &output, ("result", u64::MAX), properties).await
         }
         JobTask::Ingest {
             source,
@@ -170,13 +173,11 @@ pub async fn run_job(
             let frame = frame.sort(order.collect()).map_err(failed)?;
             let properties = lookup_properties(lookup);
             let naming = ("part", *target_bytes);
-            let written = match schema {
-                Some(schema) => {
-                    let batches = table_batches(frame, schema).await?;
-                    write_batches(batches, &output, naming, properties).await?
-                }
-                None => write_frame(frame, &output, naming, properties).await?,
+            let batches = match schema {
+                Some(schema) => table_stream(frame, schema).await?,
+                None => frame_stream(frame).await?,
             };
+            let written = write_stream(batches, &output, naming, properties).await?;
             let commit = CommitSpec {
                 files: written.clone(),
                 sort_by: sort_by.clone(),
@@ -190,10 +191,13 @@ pub async fn run_job(
             files,
             target_bytes,
         } => {
-            let frame = compacted(&staged, tasks, files).await?;
+            let batches = compacted(&staged, tasks, files).await?;
             let properties = WriterProperties::builder().build();
-            let written =
-                write_batches(frame, &output, ("part", *target_bytes), properties).await?;
+            let naming = ("part", *target_bytes);
+            let written = write_stream(batches, &output, naming, properties).await?;
+            if written.is_empty() {
+                return Err(QueryError::Refused("the scan reads no rows".to_string()));
+            }
             let commit = CommitSpec {
                 files: written.clone(),
                 sort_by: Vec::new(),
@@ -315,12 +319,12 @@ fn staged_url() -> Result<url::Url, QueryError> {
     url::Url::parse("s3://staged-inputs/").map_err(failed)
 }
 
-/// The batches of a planned scan, its position and equality deletes applied.
+/// The batches of a planned scan as they are read, its position and equality deletes applied.
 async fn compacted(
     staged: &Staged<'_>,
     tasks: &[WireTask],
     files: &HashMap<String, usize>,
-) -> Result<(SchemaRef, Vec<RecordBatch>), QueryError> {
+) -> Result<Batches, QueryError> {
     let storage = staged.mapped(files)?;
     let io = FileIOBuilder::new(Arc::new(MappedStorageFactory::new(storage))).build();
     let tasks: Vec<_> = tasks
@@ -329,15 +333,8 @@ async fn compacted(
         .collect::<Result<_, _>>()?;
     let reader = ArrowReaderBuilder::new(io, Runtime::current()).build();
     let stream = reader.read(Box::pin(stream::iter(tasks.into_iter().map(Ok))));
-    let batches: Vec<RecordBatch> = stream
-        .map_err(failed)?
-        .stream()
-        .try_collect()
-        .await
-        .map_err(failed)?;
-    let schema = batches.first().map(RecordBatch::schema);
-    let schema = schema.ok_or_else(|| QueryError::Refused("the scan reads no rows".to_string()))?;
-    Ok((schema, batches))
+    let batches = stream.map_err(failed)?.stream().map_err(failed);
+    Ok((None, Box::pin(batches)))
 }
 
 /// Page statistics everywhere and Bloom filters on the exact-lookup columns.
@@ -352,12 +349,25 @@ pub fn lookup_properties(lookup: &[String]) -> WriterProperties {
     properties.build()
 }
 
+/// The batches of a written job, as they are computed, and their schema when it is known
+/// before the first batch.
+type Batches = (
+    Option<SchemaRef>,
+    std::pin::Pin<Box<dyn futures::Stream<Item = Result<RecordBatch, QueryError>> + Send>>,
+);
+
+/// Bytes a written file is uploaded in, so no file is held in memory whole.
+const UPLOAD_CHUNK: usize = 8 << 20;
+
+async fn frame_stream(frame: DataFrame) -> Result<Batches, QueryError> {
+    let schema = Arc::new(frame.schema().as_arrow().clone());
+    let stream = frame.execute_stream().await.map_err(failed)?;
+    Ok((Some(schema), Box::pin(stream.map_err(failed))))
+}
+
 /// The frame's columns in the table's order and types, as batches of the table's Arrow schema,
 /// whose fields carry the Iceberg field ids a commit reads back.
-async fn table_batches(
-    frame: DataFrame,
-    schema: &str,
-) -> Result<(SchemaRef, Vec<RecordBatch>), QueryError> {
+async fn table_stream(frame: DataFrame, schema: &str) -> Result<Batches, QueryError> {
     let refused = |error: String| QueryError::Refused(error);
     let schema: iceberg::spec::Schema =
         serde_json::from_str(schema).map_err(|error| refused(error.to_string()))?;
@@ -369,61 +379,80 @@ async fn table_batches(
     });
     let frame = frame.select(columns.collect::<Vec<_>>());
     let frame = frame.map_err(|error| refused(error.to_string()))?;
-    let batches = frame.collect().await.map_err(failed)?;
-    let batches = batches.into_iter().map(|batch| {
-        RecordBatch::try_new(arrow.clone(), batch.columns().to_vec())
-            .map_err(|error| refused(error.to_string()))
+    let stream = frame.execute_stream().await.map_err(failed)?;
+    let fitted = arrow.clone();
+    let batches = stream.map_err(failed).and_then(move |batch| {
+        let fitted = RecordBatch::try_new(fitted.clone(), batch.columns().to_vec());
+        std::future::ready(fitted.map_err(|error| refused(error.to_string())))
     });
-    let batches = batches.collect::<Result<_, _>>()?;
-    Ok((arrow, batches))
+    Ok((Some(arrow), Box::pin(batches)))
 }
 
-async fn write_frame(
-    frame: DataFrame,
+/// Writes the batches as they arrive as Parquet files of about `target` bytes each,
+/// `<prefix>-<n>.parquet`, each uploaded in parts while it is written.
+async fn write_stream(
+    batches: Batches,
     output: &Arc<dyn ObjectStore>,
     naming: (&str, u64),
     properties: WriterProperties,
 ) -> Result<Vec<WrittenFile>, QueryError> {
-    let schema = Arc::new(frame.schema().as_arrow().clone());
-    let batches = frame.collect().await.map_err(failed)?;
-    write_batches((schema, batches), output, naming, properties).await
+    write_parts(batches, output, naming, (properties, UPLOAD_CHUNK)).await
 }
 
-/// Writes the batches as Parquet files of about `target` bytes each, `<prefix>-<n>.parquet`.
-async fn write_batches(
-    (schema, batches): (SchemaRef, Vec<RecordBatch>),
+type OpenFile = (AsyncArrowWriter<ParquetObjectWriter>, String, u64);
+
+async fn write_parts(
+    (schema, mut batches): Batches,
     output: &Arc<dyn ObjectStore>,
     (prefix, target): (&str, u64),
-    properties: WriterProperties,
+    (properties, chunk): (WriterProperties, usize),
 ) -> Result<Vec<WrittenFile>, QueryError> {
     let mut written = Vec::new();
-    let mut batches = batches.into_iter().peekable();
-    while batches.peek().is_some() {
-        let properties = Some(properties.clone());
-        let mut writer =
-            ArrowWriter::try_new(Vec::new(), schema.clone(), properties).map_err(failed)?;
-        let mut records = 0;
-        for batch in batches.by_ref() {
-            records += batch.num_rows() as u64;
-            writer.write(&batch).map_err(failed)?;
-            if (writer.bytes_written() + writer.in_progress_size()) as u64 >= target {
-                break;
-            }
+    let mut open: Option<OpenFile> = None;
+    while let Some(batch) = batches.try_next().await? {
+        let full = {
+            let (writer, _, records) = match &mut open {
+                Some(open) => open,
+                None => {
+                    let path = format!("{prefix}-{}.parquet", written.len());
+                    let target = Path::from(path.as_str());
+                    let upload = BufWriter::with_capacity(output.clone(), target, chunk);
+                    let upload = ParquetObjectWriter::from_buf_writer(upload);
+                    let schema = schema.clone().unwrap_or_else(|| batch.schema());
+                    let properties = Some(properties.clone());
+                    let writer = AsyncArrowWriter::try_new(upload, schema, properties);
+                    open.insert((writer.map_err(failed)?, path, 0))
+                }
+            };
+            *records += batch.num_rows() as u64;
+            writer.write(&batch).await.map_err(failed)?;
+            (writer.bytes_written() + writer.in_progress_size()) as u64 >= target
+        };
+        if full && let Some(file) = open.take() {
+            written.push(closed(file, output).await?);
         }
-        let bytes = writer.into_inner().map_err(failed)?;
-        let path = format!("{prefix}-{}.parquet", written.len());
-        let size = bytes.len() as u64;
-        output
-            .put(&Path::from(path.as_str()), bytes.into())
-            .await
-            .map_err(failed)?;
-        written.push(WrittenFile {
-            path,
-            records,
-            bytes: size,
-        });
+    }
+    if let Some(file) = open.take() {
+        written.push(closed(file, output).await?);
     }
     Ok(written)
+}
+
+/// Finishes the upload of one file and answers what it holds.
+async fn closed(
+    (writer, path, records): OpenFile,
+    output: &Arc<dyn ObjectStore>,
+) -> Result<WrittenFile, QueryError> {
+    writer.close().await.map_err(failed)?;
+    let stored = output
+        .head(&Path::from(path.as_str()))
+        .await
+        .map_err(failed)?;
+    Ok(WrittenFile {
+        path,
+        records,
+        bytes: stored.size,
+    })
 }
 
 async fn put_json<T: Serialize>(
@@ -437,4 +466,48 @@ async fn put_json<T: Serialize>(
         .await
         .map_err(failed)
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use object_store::memory::InMemory;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn streams_rotating_files() {
+        // Batches are written as they come, in upload parts smaller than a file, and a file ends
+        // once it reaches the target size; every row lands in exactly one file.
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batches: Vec<Result<RecordBatch, QueryError>> = (0..40)
+            .map(|start| {
+                let ids: ArrayRef =
+                    Arc::new(Int64Array::from_iter_values(start * 500..(start + 1) * 500));
+                Ok(RecordBatch::try_new(schema.clone(), vec![ids]).unwrap())
+            })
+            .collect();
+        let stream: Batches = (Some(schema), Box::pin(stream::iter(batches)));
+        let output: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1_000))
+            .build();
+        let written = write_parts(stream, &output, ("part", 16 << 10), (properties, 4 << 10));
+        let written = written.await.unwrap();
+        assert!(written.len() > 1, "{written:?}");
+        assert_eq!(written.iter().map(|file| file.records).sum::<u64>(), 20_000);
+        for file in &written {
+            let bytes = output.get(&Path::from(file.path.as_str())).await.unwrap();
+            let bytes = bytes.bytes().await.unwrap();
+            assert_eq!(bytes.len() as u64, file.bytes);
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)
+                .unwrap()
+                .build()
+                .unwrap();
+            let rows: usize = reader.map(|batch| batch.unwrap().num_rows()).sum();
+            assert_eq!(rows as u64, file.records);
+        }
+    }
 }
