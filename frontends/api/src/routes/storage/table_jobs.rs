@@ -43,6 +43,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 /// The spec file a job reads, stored beside its output and mounted exactly.
 const SPEC_FILE: &str = "job-spec.json";
 const SPEC_PATH: &str = "/query/spec.json";
+/// Where the node image keeps the binary a job runs as `aruna query-job`.
+const NODE_BINARY: &str = "/run/aruna";
 const OUTPUT_DIR: &str = "/query/out/";
 pub(super) const TARGET_BYTES: u64 = 128 << 20;
 
@@ -205,17 +207,38 @@ pub(super) async fn submit(
             .map_err(|error| ServerError::InternalError(error.into()))?;
         tags.insert(TABLE_JOB_TAG.to_string(), tag);
     }
+    let spec = job_spec(&draft, image, selections, tags);
+    let workspace = (None, (WorkspaceMode::None, None));
+    let accepted = submit_realm(state, auth, bearer, spec, workspace).await;
+    let accepted = accepted.map_err(job_error)?;
+    Ok(QueryJobAccepted {
+        job_id: accepted.job_id.to_string(),
+        state: accepted.state,
+        output_bucket: bucket,
+        output_prefix: prefix,
+    })
+}
+
+/// The compute spec of a planned job: `inputs` mounted exactly, the node binary run on the spec
+/// file, and the output folder captured below the draft's output prefix.
+fn job_spec(
+    draft: &Draft,
+    image: &str,
+    inputs: Vec<InputSelection>,
+    tags: BTreeMap<String, String>,
+) -> ExecutionSpec {
+    let (bucket, prefix) = draft.output.clone();
     let env = BTreeMap::from([
         ("ARUNA_QUERY_INPUTS".to_string(), "/".to_string()),
         ("ARUNA_QUERY_OUTPUT".to_string(), OUTPUT_DIR.to_string()),
     ]);
-    let spec = ExecutionSpec {
+    ExecutionSpec {
         group_id: draft.group_id,
-        name: Some(draft.name),
+        name: Some(draft.name.clone()),
         description: None,
         tags,
         image: image.to_string(),
-        entrypoint: Some(vec!["aruna".to_string()]),
+        entrypoint: Some(vec![NODE_BINARY.to_string()]),
         command: vec!["query-job".to_string(), SPEC_PATH.to_string()],
         workdir: None,
         env,
@@ -229,14 +252,14 @@ pub(super) async fn submit(
         },
         executor_constraint: None,
         backend: None,
-        inputs: selections,
+        inputs,
         file_outputs: vec![OutputSelection {
             container_path: format!("{OUTPUT_DIR}*"),
             path_prefix: Some(OUTPUT_DIR.to_string()),
             destination_node_id: None,
             destination: OutputDestination::S3 {
-                bucket: bucket.clone(),
-                key: prefix.clone(),
+                bucket,
+                key: prefix,
             },
             name: None,
             description: None,
@@ -245,16 +268,7 @@ pub(super) async fn submit(
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::Reject,
         target_node_id: draft.target_node_id,
-    };
-    let workspace = (None, (WorkspaceMode::None, None));
-    let accepted = submit_realm(state, auth, bearer, spec, workspace).await;
-    let accepted = accepted.map_err(job_error)?;
-    Ok(QueryJobAccepted {
-        job_id: accepted.job_id.to_string(),
-        state: accepted.state,
-        output_bucket: bucket,
-        output_prefix: prefix,
-    })
+    }
 }
 
 pub(super) fn job_prefix() -> String {
@@ -348,4 +362,33 @@ pub async fn submit_sql_job(
     };
     let accepted = submit(&state, (&auth, bearer), draft, planned).await?;
     Ok((StatusCode::ACCEPTED, Json(accepted)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft() -> Draft {
+        Draft {
+            group_id: Ulid::from_parts(1, 1),
+            name: "SQL job".to_string(),
+            output: ("results".to_string(), "_query_results/a/".to_string()),
+            table: None,
+            target_node_id: None,
+            resources: JobResources::default(),
+        }
+    }
+
+    #[test]
+    fn runs_image_binary() {
+        // The job runs the binary the node image starts, by the path the image installs it at.
+        let dockerfile = include_str!("../../../../../Dockerfile");
+        let started = dockerfile
+            .lines()
+            .find_map(|line| line.strip_prefix("CMD [ \""));
+        let binary = started.and_then(|rest| rest.split('"').next()).unwrap();
+        let spec = job_spec(&draft(), "query@sha256:0", Vec::new(), BTreeMap::new());
+        assert_eq!(spec.entrypoint, Some(vec![binary.to_string()]));
+        assert_eq!(spec.command, ["query-job", SPEC_PATH]);
+    }
 }
