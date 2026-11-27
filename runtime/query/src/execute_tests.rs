@@ -293,3 +293,28 @@ async fn streams_large_result() {
         .unwrap();
     assert_eq!(meta.size, bytes);
 }
+
+#[tokio::test]
+async fn partial_reads_fail() {
+    // A table of two files of which one cannot be read fails the whole query with no rows, as a
+    // read refused by policy or by a missing object key does through the loopback listener.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let mut table = ids_table();
+    let refused = input(
+        "runs/refused.parquet",
+        FileFormat::Parquet,
+        FileCompression::None,
+    );
+    table.files.push(refused);
+    let answer = run(
+        &worker,
+        &sql("SELECT id FROM ids", vec![table], 1 << 20, None),
+    )
+    .await;
+    assert!(
+        matches!(answer, Err(QueryError::Failed(_) | QueryError::Refused(_))),
+        "{answer:?}"
+    );
+}

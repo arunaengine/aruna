@@ -28,7 +28,7 @@ use futures::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::buffered::BufWriter;
 use object_store::path::Path;
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
 
@@ -169,13 +169,18 @@ impl<'a> Worker<'a> {
         }
         let mut urls = Vec::with_capacity(files.len());
         for file in files {
-            let host = match file.version_id.as_ref() {
-                Some(version) => self.pin(&file.bucket, version)?.0,
-                None => {
-                    self.store(&file.bucket)?;
-                    file.bucket.clone()
-                }
+            let (host, store) = match file.version_id.as_ref() {
+                Some(version) => self.pin(&file.bucket, version)?,
+                None => (file.bucket.clone(), self.store(&file.bucket)?),
             };
+            // A URL naming no object lists as an empty folder, so a missing input would drop
+            // its rows silently; every input must be found before the query runs.
+            if let Err(error) = store.head(&Path::from(file.key.as_str())).await {
+                return Err(QueryError::Failed(format!(
+                    "`{}` could not be read: {error}",
+                    file.key
+                )));
+            }
             urls.push(object_url(&host, &file.key));
         }
         let compression = match first.compression {
