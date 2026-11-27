@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod catalog;
+pub mod command;
 mod confine;
 mod encode;
 mod execute;

@@ -666,3 +666,37 @@ async fn pyiceberg_interop() -> TestResult<()> {
     seed.shutdown().await;
     result
 }
+
+/// The node binary runs a query job from its spec, as a compute job's container does.
+#[test]
+fn query_job_runs() -> TestResult<()> {
+    let binary = env!("CARGO_BIN_EXE_aruna");
+    let version = std::process::Command::new(binary)
+        .args(["query-job", "--version"])
+        .output()?;
+    let version: Value = serde_json::from_slice(&version.stdout)?;
+    assert_eq!(version["protocol"], aruna_query::job::JOB_PROTOCOL);
+    let folder = tempfile::tempdir()?;
+    let (inputs, output) = (folder.path().join("query"), folder.path().join("out"));
+    std::fs::create_dir_all(&inputs)?;
+    std::fs::create_dir_all(&output)?;
+    let spec = json!({ "protocol": aruna_query::job::JOB_PROTOCOL, "inputs": [],
+        "task": { "Sql": { "sql": "SELECT 1 AS id", "tables": [] } } });
+    let spec_path = folder.path().join("spec.json");
+    std::fs::write(&spec_path, serde_json::to_vec(&spec)?)?;
+    let ran = std::process::Command::new(binary)
+        .arg("query-job")
+        .arg(&spec_path)
+        .env("ARUNA_QUERY_INPUTS", &inputs)
+        .env("ARUNA_QUERY_OUTPUT", &output)
+        .output()?;
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let written: Value = serde_json::from_slice(&ran.stdout)?;
+    assert_eq!(written[0]["records"], 1);
+    assert!(output.join("result-0.parquet").exists());
+    Ok(())
+}

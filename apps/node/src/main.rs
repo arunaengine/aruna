@@ -29,6 +29,12 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some(aruna_query::worker::WORKER_COMMAND) {
         std::process::exit(aruna_query::worker::run());
     }
+    // A query job runs inside a compute job's container, from its spec file alone.
+    #[cfg(feature = "query")]
+    if std::env::args().nth(1).as_deref() == Some(aruna_query::command::JOB_COMMAND) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(aruna_query::command::run(&args));
+    }
     if let Some(code) = aruna_compute::executor::dispatch_helper() {
         std::process::exit(code);
     }
