@@ -367,8 +367,10 @@ async fn table_job_gates() -> TestResult<()> {
         let replayed = replay_after_expiry(&seed, &lake).await?;
         let jobs = (&first, &replayed);
         run_step("receipt_recovery", receipt_recovery(&seed, jobs)).await?;
+        run_step("uuid_mismatch_refused", uuid_mismatch(&seed, &lake)).await?;
         let conflict = compaction_conflict(&seed, &lake, &replayed);
         run_step("compaction_conflict", conflict).await?;
+        run_step("routes_refuse", routes_refuse(&seed, &lake)).await?;
         Ok(())
     }
     .await;
@@ -466,6 +468,19 @@ async fn receipt_recovery(seed: &SeedNode, (first, second): (&Job, &Job)) -> Tes
     Ok(())
 }
 
+/// A table replaced since admission takes no commit of the job.
+async fn uuid_mismatch(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let mut job = job(seed, lake, (TableJobKind::Ingest, &[9]), (None, vec![])).await?;
+    job.table.table_uuid = "0198a5b2-7c1e-7000-8000-00000000dead".to_string();
+    let refused = finish(seed, &job, job.token).await;
+    assert!(
+        matches!(refused, Err(FinishError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(rows(seed, lake).await?, 6);
+    Ok(())
+}
+
 /// Two compactions of the same file: the first replaces it, the second finds it gone.
 async fn compaction_conflict(seed: &SeedNode, lake: &Lake, source: &Job) -> TestResult<()> {
     let path = format!("{CATALOG}/namespaces/lab/tables/runs");
@@ -484,5 +499,40 @@ async fn compaction_conflict(seed: &SeedNode, lake: &Lake, source: &Job) -> Test
         "{refused:?}"
     );
     assert_eq!(rows(seed, lake).await?, 6);
+    Ok(())
+}
+
+/// The job routes refuse a client's node pin, a node without executor or job image, a missing
+/// table and a submitted run that carries the table job tag.
+async fn routes_refuse(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
+    let token = &lake.token;
+    let ingest = format!("{TABLE}/ingest");
+    let source = json!({ "key": "none.parquet" });
+    let body = json!({ "source_bucket": WORKSPACE, "source": source, "workspace": WORKSPACE });
+    let mut pinned = body.clone();
+    pinned["target_node_id"] = json!(seed.net.node_id().to_string());
+    let (status, _) = call(seed, token, (Method::POST, &ingest), Some(pinned)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, refused) = call(seed, token, (Method::POST, &ingest), Some(body)).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let missing = "/api/v1/data/buckets/joblake/tables/lab/none/compact";
+    let body = json!({ "workspace": WORKSPACE });
+    let (status, _) = call(seed, token, (Method::POST, missing), Some(body)).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let sql = json!({ "bucket": WORKSPACE, "sql": "SELECT 1", "tables": {},
+        "output_bucket": WORKSPACE });
+    let jobs = "/api/v1/data/sql/jobs";
+    let (status, refused) = call(seed, token, (Method::POST, jobs), Some(sql)).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    let run = json!({ "group_id": lake.group_id.to_string(), "image": "busybox",
+        "tags": { TABLE_JOB_TAG: "{}" } });
+    let (status, _) = call(
+        seed,
+        token,
+        (Method::POST, "/api/v1/compute/jobs"),
+        Some(run),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }
