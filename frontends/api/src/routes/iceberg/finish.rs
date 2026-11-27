@@ -18,7 +18,7 @@ use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableRec
 use aruna_core::types::Value;
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
 use aruna_ops_data::s3::bucket::table::CommitRowsOperation;
-use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectOperation};
+use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
 use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
 use aruna_runner::driver::drive;
 use bytes::Bytes;
@@ -219,7 +219,25 @@ async fn open(
     });
     match drive(read, state.get_ctx().as_ref()).await {
         Ok(result) => Ok(result.blob),
-        Err(error) => Err(refused(format!("{bucket}/{key} is not readable: {error}"))),
+        Err(error) => Err(read_failure(error, (bucket, key))),
+    }
+}
+
+/// An object that is gone, denied or governed refuses the commit for good; any other failure,
+/// such as storage or every holder being unreachable, may clear on a later pass.
+fn read_failure(error: GetObjectError, (bucket, key): (&str, &str)) -> FinishError {
+    let message = format!("{bucket}/{key} is not readable: {error}");
+    match error {
+        GetObjectError::NoSuchKey
+        | GetObjectError::NoSuchVersion
+        | GetObjectError::DeleteMarker
+        | GetObjectError::InvalidRange
+        | GetObjectError::HolderAccessDenied
+        | GetObjectError::GovernedUnavailable
+        | GetObjectError::ReferenceChecksumMismatch
+        | GetObjectError::HistoricalReferenceUnavailable
+        | GetObjectError::ReferenceAdvanceExhausted => refused(message),
+        _ => retry(message),
     }
 }
 
@@ -429,4 +447,21 @@ pub(crate) async fn job_target(
         info: warehouse.info,
         pointer,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outages_are_retried() {
+        // A missing file refuses the commit; an outage of every holder only delays it.
+        let object = ("scratch", "_query_jobs/a/part-0.parquet");
+        let gone = read_failure(GetObjectError::NoSuchKey, object);
+        assert!(matches!(gone, FinishError::Refused(_)), "{gone:?}");
+        let outage = read_failure(GetObjectError::HoldersUnavailable, object);
+        assert!(matches!(outage, FinishError::Retry(_)), "{outage:?}");
+        let denied = read_failure(GetObjectError::HolderAccessDenied, object);
+        assert!(matches!(denied, FinishError::Refused(_)), "{denied:?}");
+    }
 }
