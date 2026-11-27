@@ -1521,7 +1521,7 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         PutObjectError::InvalidPreassignedVersion => {
             ServerError::InternalError("invalid object version".to_string().into())
         }
-        PutObjectError::ObjectExists => ServerError::Refused(
+        PutObjectError::ObjectExists | PutObjectError::SameObject(_) => ServerError::Refused(
             http::StatusCode::CONFLICT,
             "name_taken",
             "another file took this name during the upload; upload again".to_string(),

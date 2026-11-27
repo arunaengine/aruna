@@ -31,7 +31,7 @@ use aruna_ops_data::s3::object::delete::bulk::{
 use aruna_ops_data::s3::object::delete::{DeleteIfMatch, DeleteObjectOperation};
 use aruna_ops_data::s3::object::member::read::{MemberPayload, MemberRequest};
 use aruna_ops_data::s3::object::member::write::CopyPath;
-use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectOperation};
+use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectError, PutObjectOperation};
 use aruna_ops_data::transfer::copy::CopyObjectInput as CopyObjectData;
 use aruna_ops_data::transfer::copy::{CopyObjectOperation, CopyReferences};
 use aruna_ops_identity::auth::check_permissions::{
@@ -253,9 +253,11 @@ pub(super) async fn put_object(
         }
     }
 
-    let result = drive(operation, &adapter.state)
-        .await
-        .map_err(IntoS3Error::into_s3_error)?;
+    // A retried table file write of the bytes already live answers that version.
+    let result = match drive(operation, &adapter.state).await {
+        Err(PutObjectError::SameObject(result)) => *result,
+        result => result.map_err(IntoS3Error::into_s3_error)?,
+    };
     // The unframed stream already checked a forwarded trailing checksum.
     validate_trailing_checksum(
         trailer_algorithm.filter(|_| delegated_trailer.is_none()),

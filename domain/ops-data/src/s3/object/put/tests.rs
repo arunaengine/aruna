@@ -2069,6 +2069,44 @@ fn registered_commits_nothing() {
 }
 
 #[test]
+fn table_retry_replays() {
+    // A retried create-only table file write of the live head's bytes answers that head and
+    // writes nothing; other bytes under the key stay refused.
+    use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
+    let live = |hash: [u8; 32]| {
+        let version = BlobVersion::materialized(
+            hash,
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            std::time::SystemTime::UNIX_EPOCH,
+            UserId::default(),
+            None,
+        );
+        Some(version.to_bytes().unwrap().into())
+    };
+    let head = Ulid::from_bytes([4; 16]);
+    let child = |config: PutObjectConfig| {
+        let output = hashed(test_location(config.user_id));
+        let mut child = publishing(config, output).create_only();
+        child.table = Some(TableWrite {
+            class: TableClass::DataOrMetadata,
+            incarnation: 1,
+        });
+        let life = Ulid::from_parts(9, 9);
+        child.existing_pointer =
+            Some(CurrentVersionPointer::next_live_fresh(None, head, life).unwrap());
+        child
+    };
+    let Err(PutObjectError::SameObject(result)) = child(config()).liveness_read(live([7; 32]))
+    else {
+        panic!("expected the live head to answer the retry");
+    };
+    assert_eq!((result.version_id, result.replayed), (head, true));
+    let refused = child(config()).liveness_read(live([8; 32]));
+    assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
+}
+
+#[test]
 fn writer_reads_trail() {
     use aruna_core::structs::storage::delete_audit::{BlobAuditKind, BlobAuditRecord};
     let realm_id = RealmId::from_bytes([1u8; 32]);

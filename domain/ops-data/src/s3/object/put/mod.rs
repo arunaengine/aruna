@@ -229,6 +229,9 @@ pub enum PutObjectError {
     ObjectExists,
     #[error("object ETag did not match If-Match precondition")]
     PreconditionFailed,
+    /// A create-only table file write found its own bytes live; the head is the answer.
+    #[error("the object already holds these bytes")]
+    SameObject(Box<PutObjectResult>),
     #[error(transparent)]
     ConversionError(#[from] ConversionError),
     #[error(transparent)]
