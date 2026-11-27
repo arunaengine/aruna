@@ -17,8 +17,8 @@ use aruna_core::keyspaces::{
     IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
     MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
     RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE,
-    USAGE_STATS_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+    UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -37,17 +37,22 @@ use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyRecord};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::multipart::MultipartUpload;
+use aruna_core::structs::storage::table_bucket::marker_prefix;
 use aruna_core::structs::storage::usage::{UsageDelta, usage_bucket_key};
 use aruna_core::structs::sync_relationship::{
     SyncRelationship, sync_relationship_key, sync_relationship_prefix,
 };
 use aruna_core::task::{TaskEffect, TaskKey};
-use aruna_core::types::{GroupId, Key, Value};
+use aruna_core::types::{GroupId, Key, PageRows, Value};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 
 use aruna_core::structs::execution::notification::schedule_drain_effect;
 use aruna_core::structs::storage::mirror_repair::mirror_delete_entry;
+
+/// The key spaces whose rows of a table bucket sit under its marker prefix.
+const TABLE_ROW_SPACES: [&str; 2] = [TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE];
+const TABLE_PAGE: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeleteBucketState {
@@ -63,6 +68,8 @@ pub enum DeleteBucketState {
     ScanLinks,
     ReadStorages,
     WriteLinks,
+    /// Pages the namespace markers, then the retirement rows, that go with a table bucket.
+    ScanTableRows(usize),
     DeleteBucket,
     UpdateUsage,
     /// Queues the drop of the bucket's delete trail with the delete.
@@ -112,6 +119,8 @@ pub struct DeleteBucketOperation {
     bucket_id: Option<ulid::Ulid>,
     key_spaces: Vec<&'static str>,
     key_deletes: Vec<(String, Key)>,
+    /// Namespace markers and retirement rows, so a bucket created again starts without them.
+    table_deletes: Vec<(String, Key)>,
     /// Rules that link this bucket whole to a provider bucket; they go with it.
     links: Vec<BackendImport>,
     /// A set deletion deletes only the member bucket of this binding.
@@ -138,6 +147,7 @@ impl DeleteBucketOperation {
             bucket_id: None,
             key_spaces: Vec::new(),
             key_deletes: Vec::new(),
+            table_deletes: Vec::new(),
             links: Vec::new(),
             member: None,
             notices: None,
@@ -427,6 +437,34 @@ impl DeleteBucketOperation {
     }
 
     fn delete_bucket_records(&mut self) -> Turn {
+        self.scan_table_rows(0, None)
+    }
+
+    fn scan_table_rows(&mut self, space: usize, after: Option<Key>) -> Turn {
+        let Some(name) = TABLE_ROW_SPACES.get(space) else {
+            return self.write_bucket_deletes();
+        };
+        let state = DeleteBucketState::ScanTableRows(space);
+        self.page(
+            state,
+            name,
+            marker_prefix(&self.bucket),
+            (after, TABLE_PAGE),
+        )
+    }
+
+    fn table_rows_read(&mut self, space: usize, (rows, next): PageRows) -> Turn {
+        let name = TABLE_ROW_SPACES.get(space).copied();
+        let name = name.ok_or(DeleteBucketError::DeleteBucketFailed)?;
+        let rows = rows.into_iter().map(|(key, _)| (name.to_string(), key));
+        self.table_deletes.extend(rows);
+        match next {
+            Some(after) => self.scan_table_rows(space, Some(after)),
+            None => self.scan_table_rows(space + 1, None),
+        }
+    }
+
+    fn write_bucket_deletes(&mut self) -> Turn {
         let bucket = self.bucket.as_bytes().to_vec();
         let mut deletes = vec![
             (S3_BUCKET_KEYSPACE.to_string(), bucket.clone().into()),
@@ -462,6 +500,7 @@ impl DeleteBucketOperation {
         }
         deletes.append(&mut self.relationship_deletes);
         deletes.append(&mut self.key_deletes);
+        deletes.append(&mut self.table_deletes);
         self.call(DeleteBucketState::DeleteBucket, IoCall::Delete(deletes))
     }
 
@@ -616,6 +655,7 @@ impl Operation for DeleteBucketOperation {
                 result.done()?;
                 self.delete_bucket_records()
             }
+            DeleteBucketState::ScanTableRows(space) => self.table_rows_read(space, result.page()?),
             DeleteBucketState::DeleteBucket => {
                 result.done()?;
                 self.handle_bucket_deleted()
@@ -776,7 +816,10 @@ mod link_tests {
         let IoCall::Write(writes) = call(operation.next(read)) else {
             panic!("expected the link writes");
         };
-        let IoCall::Delete(deletes) = call(operation.next(IoResult::Done)) else {
+        // The markers and retirement rows of a table bucket are paged first; none here.
+        operation.next(IoResult::Done).unwrap();
+        operation.next(empty()).unwrap();
+        let IoCall::Delete(deletes) = call(operation.next(empty())) else {
             panic!("expected the deletes");
         };
         operation.next(IoResult::Done).unwrap();
@@ -1162,6 +1205,68 @@ mod test {
                 panic!("missing read result");
             };
             assert_eq!(value.is_some(), index == 2, "row {index} of {key_space}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removes_table_rows() {
+        // A table bucket's namespace markers and retirement rows go with it; another bucket whose
+        // name extends this one keeps its own.
+        use aruna_core::structs::storage::table_bucket::{namespace_marker, retirement_key};
+        let storage_handle = storage::memory::MemoryStorage::open();
+        let driver_ctx = DriverContext::storage_only(storage_handle.clone());
+        let info = BucketInfo {
+            group_id: Ulid::generate(),
+            created_at: SystemTime::now(),
+            created_by: Default::default(),
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        let create = CreateBucketOperation::new("lake".to_string(), info).as_table();
+        drive(create, &driver_ctx).await.unwrap();
+        let rows = [
+            (TABLE_BUCKET_KEYSPACE, namespace_marker("lake", "ns")),
+            (
+                TABLE_RETIREMENT_KEYSPACE,
+                retirement_key("lake", "_tables/ns/t/x"),
+            ),
+            (TABLE_BUCKET_KEYSPACE, namespace_marker("lake2", "ns")),
+            (
+                TABLE_RETIREMENT_KEYSPACE,
+                retirement_key("lake2", "_tables/ns/t/x"),
+            ),
+        ];
+        for (key_space, key) in rows.clone() {
+            storage_handle
+                .send_storage_effect(StorageEffect::Write {
+                    key_space: key_space.to_string(),
+                    key: key.into(),
+                    value: vec![1].into(),
+                    txn_id: None,
+                })
+                .await;
+        }
+
+        drive(DeleteBucketOperation::new("lake".to_string()), &driver_ctx)
+            .await
+            .unwrap();
+
+        for (index, (key_space, key)) in rows.into_iter().enumerate() {
+            let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
+                .send_storage_effect(StorageEffect::Read {
+                    key_space: key_space.to_string(),
+                    key: key.into(),
+                    txn_id: None,
+                })
+                .await
+            else {
+                panic!("missing read result");
+            };
+            assert_eq!(value.is_some(), index >= 2, "row {index} of {key_space}");
         }
     }
 
