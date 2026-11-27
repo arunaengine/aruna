@@ -554,6 +554,14 @@ async fn releases_pin_snapshots(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     )
     .await?;
     assert_ne!(current["metadata_location"], released["metadata_location"]);
+    // A release pins its own snapshot, so a second snapshot selector is refused.
+    let both = format!("{base}/inspect?release=v1&snapshot_id=1");
+    let (status, error) = call(seed, &tenant.token, (Method::GET, &both), None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error.to_string().contains("pins its own snapshot"),
+        "{error}"
+    );
     let missing = format!("{base}/inspect?release=v9");
     let (status, _) = call(seed, &tenant.token, (Method::GET, &missing), None).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);

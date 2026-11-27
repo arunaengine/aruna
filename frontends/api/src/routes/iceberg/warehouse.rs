@@ -207,12 +207,12 @@ pub(crate) async fn sql_input(
         return Err(IcebergError::bad("the table name is not valid").into());
     }
     warehouse.allow(&path, Permission::READ).await?;
+    if release.is_some() && snapshot_id.is_some() {
+        let message = "a release pins its own snapshot; name a release or a snapshot";
+        return Err(IcebergError::bad(message).into());
+    }
     let (pointer, snapshot_id) = match release {
-        Some(label) => {
-            let (pointer, released) =
-                releases::released(&warehouse, namespace, table, label).await?;
-            (pointer, snapshot_id.or(released))
-        }
+        Some(label) => releases::released(&warehouse, namespace, table, label).await?,
         None => {
             let pointer = warehouse.read(&pointer_key(namespace, table), None).await?;
             let Some((_, bytes)) = pointer else {
