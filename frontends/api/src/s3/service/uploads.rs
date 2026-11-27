@@ -528,6 +528,7 @@ pub(super) async fn complete_multipart_upload(
         .forward_upload(&req.extensions, bucket_info.as_ref(), &req.input.key)
         .await?
     {
+        super::writes::unforwarded_result(&req.extensions)?;
         let body = forward::parts::completion_body(req.input.multipart_upload.as_ref());
         let mut headers = forward::passed_headers(&req.headers, Some(body.len() as i64));
         headers.retain(|(name, _)| name != "content-type");

@@ -119,6 +119,34 @@ fn readings_outlast_catalogs() {
 }
 
 #[test]
+fn distributed_results_refused() {
+    // A distributed bucket may route the result key to another member, where its fences fail.
+    let realm = RealmId::from_bytes([1; 32]);
+    let mut info = BucketInfo {
+        group_id: Ulid(3),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: UserId::local(Ulid(5), realm),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: aruna_core::structs::storage::format::Compression::Off,
+        distribution: None,
+    };
+    assert!(undistributed(&info).is_ok());
+    info.distribution = Some(
+        aruna_core::structs::storage::distribution::DistributionBinding {
+            set_id: Ulid(1),
+            member_id: Ulid(2),
+            incarnation: 1,
+            revision: Default::default(),
+        },
+    );
+    let refused = undistributed(&info).unwrap_err();
+    assert_eq!(refused.status_code(), StatusCode::CONFLICT);
+}
+
+#[test]
 fn worker_errors_map() {
     let status = |error| query_error(error).status_code();
     assert_eq!(

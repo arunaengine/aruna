@@ -20,6 +20,7 @@ use crate::s3::util::{
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
 use aruna_core::query::QueryGrant;
+
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
@@ -121,6 +122,7 @@ pub(super) async fn put_object(
         .forward_target(&req.extensions, bucket_info.as_ref(), &req.input.key)
         .await?
     {
+        unforwarded_result(&req.extensions)?;
         let request = MemberRequest {
             method: aruna_core::member_read::MemberMethod::Put,
             operation: "PutObject",
@@ -843,4 +845,53 @@ pub(super) async fn delete_objects(
             outcomes,
         )
         .await)
+}
+
+/// A query result's empty-head and expiry fences hold only where it was admitted, so its write
+/// is never forwarded to another member.
+pub(super) fn unforwarded_result(extensions: &http::Extensions) -> S3Result<()> {
+    match (extensions.get::<QueryGrant>()).is_some_and(|grant| grant.write.is_some()) {
+        true => Err(s3_error!(
+            AccessDenied,
+            "A query result is written only on the node that admitted it"
+        )),
+        false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aruna_core::query::ResultScope;
+    use aruna_core::structs::identity::auth::AuthContext;
+
+    use super::*;
+
+    #[test]
+    fn results_stay_local() {
+        // A write under a query grant with a result scope is never forwarded; others may be.
+        let realm = aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]);
+        let user = aruna_core::user::id::UserId::local(ulid::Ulid::from_parts(1, 1), realm);
+        let mut grant = QueryGrant {
+            auth: AuthContext::new(user, realm),
+            reads: Vec::new(),
+            write: None,
+            expires_at_ms: u64::MAX,
+            issued_at_ms: 0,
+            node_owned: false,
+        };
+        let mut extensions = http::Extensions::new();
+        assert!(unforwarded_result(&extensions).is_ok());
+        extensions.insert(grant.clone());
+        assert!(unforwarded_result(&extensions).is_ok());
+        grant.write = Some(ResultScope {
+            group_id: ulid::Ulid::from_parts(2, 2),
+            bucket: "results".to_string(),
+            incarnation: 1,
+            key: "_query_results/q.parquet".to_string(),
+            query_id: ulid::Ulid::from_parts(3, 3),
+            intent: None,
+        });
+        extensions.insert(grant);
+        assert!(unforwarded_result(&extensions).is_err());
+    }
 }

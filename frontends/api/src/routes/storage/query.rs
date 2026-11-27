@@ -829,6 +829,19 @@ fn reading_grant(
     grant
 }
 
+/// A result's empty-head and expiry fences hold only on this node, so a distributed bucket,
+/// whose keys other members may coordinate, takes no result.
+fn undistributed(info: &BucketInfo) -> ServerResult<()> {
+    match info.distribution {
+        None => Ok(()),
+        Some(_) => Err(ServerError::Refused(
+            StatusCode::CONFLICT,
+            "distributed_bucket",
+            "query results are stored in buckets that are not distributed".to_string(),
+        )),
+    }
+}
+
 /// Checks the result target and opens its expiry intent before any worker runs.
 async fn result_scope(
     state: &ServerState,
@@ -837,6 +850,7 @@ async fn result_scope(
     query_id: Ulid,
 ) -> ServerResult<(ResultScope, ResultTarget, Option<u64>)> {
     let (info, incarnation) = readable_bucket(state, &output.bucket).await?;
+    undistributed(&info)?;
     // An offered directory or a synced folder is read-only to every writer.
     drive(
         BucketGuardOperation::new(output.bucket.as_str()),
