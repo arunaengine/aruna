@@ -743,14 +743,24 @@ impl PutObjectOperation {
         self
     }
 
+    /// Writes `rows` in the version transaction too, each value followed by the version id.
+    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+        let fence = self.row_fence.take();
+        let fence = fence.unwrap_or_else(|| RowFence::new(Vec::new(), Vec::new()));
+        self.row_fence = Some(fence.with_rows(rows));
+        self
+    }
+
     /// Refuses the write with `FenceTaken` unless the version transaction still reads each
     /// guard as given; each receipt key then records the version id in that transaction.
     pub fn with_fence(
-        self,
+        mut self,
         guards: Vec<(String, Key, Option<Value>)>,
         receipts: Vec<(String, Key)>,
     ) -> Self {
-        self.with_row_fence(RowFence::new(guards, receipts))
+        let rows = self.row_fence.take().map(RowFence::into_rows);
+        let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
+        self.with_row_fence(fence)
     }
 
     /// The full fence: its guards are read before the version rows, its rows written after.
