@@ -3,6 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// Every test crate compiles this module and uses only part of it.
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -222,10 +225,20 @@ pub async fn write_file(
     columns: Vec<(Field, ArrayRef)>,
     content: DataContentType,
 ) -> DataFile {
+    write_with(file_io, (name, None), columns, content).await
+}
+
+/// Writes a data or delete file with the given Parquet writer properties.
+pub async fn write_with(
+    file_io: &FileIO,
+    (name, properties): (&str, Option<parquet::file::properties::WriterProperties>),
+    columns: Vec<(Field, ArrayRef)>,
+    content: DataContentType,
+) -> DataFile {
     let (fields, arrays): (Vec<Field>, Vec<ArrayRef>) = columns.into_iter().unzip();
     let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays).unwrap();
     let mut buffer = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), None).unwrap();
+    let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), properties).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let path = format!("{LOCATION}/data/{name}.parquet");
@@ -338,6 +351,43 @@ pub async fn commit_snapshot(
         },
     ];
     apply_commit(table, &requirements, updates).await
+}
+
+/// The file access of a table whose files live in `store`.
+pub fn store_io(store: Arc<dyn ObjectStore>) -> FileIO {
+    let storage = BucketStorage::new(BUCKET, store);
+    FileIOBuilder::new(Arc::new(BucketStorageFactory::new(storage))).build()
+}
+
+/// A table of one appended data file of `ids` named after them, written with `properties`.
+pub async fn lookup_table(
+    file_io: &FileIO,
+    ids: Vec<i64>,
+    properties: Option<parquet::file::properties::WriterProperties>,
+) -> Table {
+    let catalog = CommitCatalog::new(new_table(file_io).await);
+    let names: StringArray = ids.iter().map(|id| Some(format!("row {id}"))).collect();
+    let columns = vec![
+        (
+            arrow_field("id", DataType::Int64, 1),
+            Arc::new(Int64Array::from(ids)) as ArrayRef,
+        ),
+        (
+            arrow_field("name", DataType::Utf8, 2),
+            Arc::new(names) as ArrayRef,
+        ),
+    ];
+    let file = write_with(
+        file_io,
+        ("lookup", properties),
+        columns,
+        DataContentType::Data,
+    );
+    let file = file.await;
+    let tx = Transaction::new(&catalog.table());
+    let tx = (tx.fast_append().add_data_files([file])).apply(tx);
+    tx.unwrap().commit(&catalog).await.unwrap();
+    catalog.table()
 }
 
 /// A table with two appended data files, one position delete and one equality delete:
