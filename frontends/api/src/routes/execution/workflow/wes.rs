@@ -369,6 +369,9 @@ pub async fn start_run(
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let form = run_form(request, &state).await?;
     let request = run_request(&state, workflow_request(form)?, None)?;
+    if let Some(output) = &request.output {
+        crate::routes::iceberg::refuse_table(&state, &output.bucket).await?;
+    }
     let node = (state.get_node_id(), state.get_realm_id());
     let start = StartRunOperation::new(&auth, node, request)
         .with_token(token)

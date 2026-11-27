@@ -288,7 +288,10 @@ pub(crate) async fn admit_execution(
     }
     let (file_outputs, workspace_outputs) =
         native_outputs(std::mem::take(&mut command.outputs), workspace_mode)?;
-    for bucket in output_buckets(workspace_bucket.as_deref(), &file_outputs) {
+    let written = output_buckets(workspace_bucket.as_deref(), &file_outputs);
+    let refused = crate::routes::iceberg::refuse_tables(state, written.iter().map(String::as_str));
+    refused.await.map_err(JobRequestError::from_server)?;
+    for bucket in written {
         validate_owned_bucket(state, &auth, group_id, &bucket, extras.clone()).await?;
     }
     // The mounted folder is written freely from the kernel, so the caller needs

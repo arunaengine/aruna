@@ -843,17 +843,6 @@ pub async fn submit_job(
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Json(request): Json<SubmitExecutionRequest>,
 ) -> ServerResult<(StatusCode, Json<SubmitJobResponse>)> {
-    let workspace = request
-        .workspace
-        .iter()
-        .filter_map(|space| space.bucket.as_ref());
-    let outputs = request
-        .outputs
-        .iter()
-        .filter_map(|output| output.bucket.as_ref());
-    for bucket in workspace.chain(outputs) {
-        crate::routes::iceberg::refuse_table(&state, bucket).await?;
-    }
     let response = admit_execution(
         state.as_ref(),
         auth,
