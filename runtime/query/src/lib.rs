@@ -5,6 +5,7 @@
 pub mod catalog;
 pub mod command;
 mod confine;
+pub mod data_file;
 mod encode;
 mod execute;
 pub mod frames;
