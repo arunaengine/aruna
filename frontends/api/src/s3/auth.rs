@@ -296,6 +296,16 @@ impl S3Access for AuthProvider {
             return Ok(());
         }
 
+        // A node-owned grant reads only the scopes and incarnation it was admitted with.
+        if let Some(grant) = query_grant.as_ref().filter(|grant| grant.node_owned) {
+            cx.extensions_mut().insert(user_access);
+            cx.extensions_mut().insert(grant.clone());
+            if let Some(key) = object_key {
+                cx.extensions_mut().insert(ObjectKey(Ok(Some(key))));
+            }
+            return Ok(());
+        }
+
         let required_permission = match &action {
             Action::Read => Permission::READ,
             Action::Write => Permission::WRITE,
@@ -1115,16 +1125,22 @@ impl AuthProvider {
             return Err(s3_error!(AccessDenied, "Credential has expired"));
         }
         let user_id = grant.auth.user_id;
-        self.check_status(&user_id).await?;
-        let cutoff = drive(
-            UserCutoffOperation::new(self.realm_id, &user_id),
-            &self.driver_ctx,
-        );
-        let cutoff = cutoff
-            .await
-            .map_err(|_| s3_error!(ServiceUnavailable, "Revocation state is unavailable"))?;
-        if cutoff.is_some_and(|cutoff| grant.issued_at_ms / 1000 < cutoff) {
-            return Err(s3_error!(AccessDenied, "Credential has been revoked"));
+        if grant.node_owned && !matches!(action, Action::Read) {
+            return Err(s3_error!(AccessDenied, "The node's collection only reads"));
+        }
+        // The node's own collection acts for no user, so no account state or cutoff applies.
+        if !grant.node_owned {
+            self.check_status(&user_id).await?;
+            let cutoff = drive(
+                UserCutoffOperation::new(self.realm_id, &user_id),
+                &self.driver_ctx,
+            );
+            let cutoff = cutoff
+                .await
+                .map_err(|_| s3_error!(ServiceUnavailable, "Revocation state is unavailable"))?;
+            if cutoff.is_some_and(|cutoff| grant.issued_at_ms / 1000 < cutoff) {
+                return Err(s3_error!(AccessDenied, "Credential has been revoked"));
+            }
         }
         let bucket = cx.s3_path().get_bucket_name();
         let key = cx.s3_path().get_object_key();

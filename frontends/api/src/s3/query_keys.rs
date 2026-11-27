@@ -83,6 +83,7 @@ mod tests {
             write: None,
             expires_at_ms: 1,
             issued_at_ms: 0,
+            node_owned: false,
         };
 
         let credential = keys.register(grant.clone());

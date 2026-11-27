@@ -76,7 +76,7 @@ pub(crate) async fn publish(
         all_snapshots: false,
     };
     let scope = (&warehouse.info, warehouse.registration.incarnation);
-    let output = run_reading(state, auth, scope, (bucket, &root), task).await?;
+    let output = run_reading((state, auth, false), scope, (bucket, &root), task).await?;
     let QueryOutput::Files { files } = output else {
         return Err(internal("the worker answered another task").into());
     };

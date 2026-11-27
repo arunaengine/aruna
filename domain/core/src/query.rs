@@ -119,6 +119,10 @@ pub struct QueryGrant {
     pub expires_at_ms: u64,
     /// When the caller's own credential was issued; a later user cutoff refuses the grant.
     pub issued_at_ms: u64,
+    /// Issued by the node for its own table collection: it reads its scopes without a user's
+    /// permissions and never writes. No route hands such a grant to a caller.
+    #[serde(default)]
+    pub node_owned: bool,
 }
 
 impl QueryGrant {
@@ -452,6 +456,7 @@ mod tests {
             write: None,
             expires_at_ms: 1,
             issued_at_ms: 0,
+            node_owned: false,
         };
         assert!(grant.reads("data", Some("runs/a.csv")).is_some());
         assert!(grant.reads("data", Some("other/a.csv")).is_none());

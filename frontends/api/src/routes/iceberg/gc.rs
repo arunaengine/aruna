@@ -12,11 +12,12 @@ use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::listing::ListVersionsItem;
 use aruna_core::structs::storage::release::MembershipQuery;
 use aruna_core::structs::storage::table_bucket::{
-    RetiredKind, RetirementEntry, TableClass, TableWrite, pointer_key, table_root,
+    RetiredKind, RetirementEntry, TABLES_PREFIX, TableClass, TableWrite, pointer_key, table_root,
 };
 use aruna_core::types::Key;
+use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::bucket::table::{
-    DropRetirementsOperation, HeadRowOperation, RetirementsOperation,
+    DropRetirementsOperation, HeadRowOperation, ListTablesOperation, RetirementsOperation,
 };
 use aruna_ops_data::s3::object::delete::DeleteObjectError;
 use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
@@ -58,6 +59,16 @@ pub(crate) async fn collect(
     (grace_ms, expire_before_ms): (u64, Option<u64>),
 ) -> Result<GcReport, ServerError> {
     let warehouse = Warehouse::open(state, auth, bucket).await?;
+    collect_in(&warehouse, (namespace, table), (grace_ms, expire_before_ms)).await
+}
+
+/// Collects `namespace.table` of the opened `warehouse`, also one dropped meanwhile.
+async fn collect_in(
+    warehouse: &Warehouse<'_>,
+    (namespace, table): (&str, &str),
+    (grace_ms, expire_before_ms): (u64, Option<u64>),
+) -> Result<GcReport, ServerError> {
+    let (state, auth, bucket) = (warehouse.state, warehouse.auth, warehouse.bucket.as_str());
     let namespace = namespace.to_string();
     let (namespace, table) = names(&namespace, table)?;
     let path = table_path(namespace, table);
@@ -66,7 +77,7 @@ pub(crate) async fn collect(
     let now = unix_ms();
     let mut report = GcReport::default();
     if let Some(before) = expire_before_ms {
-        report.expired_snapshots = expire(&warehouse, (namespace, table), before).await?;
+        report.expired_snapshots = expire(warehouse, (namespace, table), before).await?;
     }
     // The pointer head as planned: any commit after this moves it and aborts every delete.
     let pointer_file = pointer_key(namespace, table);
@@ -74,15 +85,15 @@ pub(crate) async fn collect(
     let context = state.get_ctx();
     let head = drive(head, context.as_ref()).await.map_err(internal)?;
     let mut protected = BTreeSet::new();
-    if let Some((_, live)) = pointer(&warehouse, namespace, table).await? {
-        protected.extend(reached(&warehouse, &path, &live.metadata_location).await?);
+    if let Some((_, live)) = pointer(warehouse, namespace, table).await? {
+        protected.extend(reached(warehouse, &path, &live.metadata_location).await?);
     }
     let prefix = format!("{path}/");
     let rows = RetirementsOperation::new(bucket);
     let rows = drive(rows, context.as_ref()).await.map_err(internal)?;
     let ledger = ledger(rows, (namespace, table), (grace_ms, now));
     for location in &ledger.metadata {
-        protected.extend(reached(&warehouse, &path, location).await?);
+        protected.extend(reached(warehouse, &path, location).await?);
     }
     let lists = ledger
         .lists
@@ -90,7 +101,7 @@ pub(crate) async fn collect(
         .filter_map(|list| warehouse.key_of(list));
     protected.extend(lists.map(str::to_string));
     let (roots, matured) = (ledger.roots, ledger.matured);
-    let items = versions(&warehouse, &prefix).await?;
+    let items = versions(warehouse, &prefix).await?;
     let keep = Kept {
         pointer: &pointer_file,
         protected: &protected,
@@ -135,6 +146,77 @@ pub(crate) async fn collect(
     let dropped = DropRetirementsOperation::new(matured);
     drive(dropped, context.as_ref()).await.map_err(internal)?;
     Ok(report)
+}
+
+/// How often a node collects every table of its table buckets.
+pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Collects every table of this node's table buckets as the node, with the default grace: the
+/// live ones, and dropped ones the ledger still names, also after their namespace went.
+pub async fn sweep(state: &ServerState) -> usize {
+    let auth = AuthContext::new(UserId::nil(state.get_realm_id()), state.get_realm_id());
+    let mut collected = 0;
+    let mut cursor = None;
+    loop {
+        let list = ListTablesOperation::new(None, cursor.as_deref());
+        let Ok((buckets, next)) = drive(list, state.get_ctx().as_ref()).await else {
+            tracing::warn!("The table buckets could not be listed for collection");
+            return collected;
+        };
+        for (bucket, _) in buckets {
+            collected += sweep_bucket(state, &auth, &bucket).await;
+        }
+        match next {
+            Some(next) => cursor = Some(next),
+            None => return collected,
+        }
+    }
+}
+
+async fn sweep_bucket(state: &ServerState, auth: &AuthContext, bucket: &str) -> usize {
+    let Ok(warehouse) = Warehouse::open_system(state, auth, bucket).await else {
+        return 0;
+    };
+    let tables = match swept_tables(&warehouse).await {
+        Ok(tables) => tables,
+        Err(error) => {
+            tracing::warn!(%bucket, error = %error.message, "A table bucket could not be swept");
+            return 0;
+        }
+    };
+    let mut collected = 0;
+    for (namespace, table) in tables {
+        let settings = (DEFAULT_GRACE_MS, None);
+        match collect_in(&warehouse, (&namespace, &table), settings).await {
+            Ok(_) => collected += 1,
+            Err(error) => {
+                tracing::debug!(%bucket, %namespace, %table, %error, "A table was not collected")
+            }
+        }
+    }
+    collected
+}
+
+/// Every table folder of the bucket and every table the ledger names.
+async fn swept_tables(
+    warehouse: &Warehouse<'_>,
+) -> Result<BTreeSet<(String, String)>, IcebergError> {
+    let mut tables = BTreeSet::new();
+    for namespace in warehouse.children(TABLES_PREFIX).await? {
+        let folder = format!("{TABLES_PREFIX}{namespace}/");
+        for table in warehouse.children(&folder).await? {
+            tables.insert((namespace.clone(), table));
+        }
+    }
+    let rows = RetirementsOperation::new(&warehouse.bucket);
+    let rows = drive(rows, warehouse.state.get_ctx().as_ref())
+        .await
+        .map_err(internal)?;
+    let entries = rows
+        .iter()
+        .filter_map(|(_, value)| RetirementEntry::from_row(value).ok());
+    tables.extend(entries.map(|entry| (entry.namespace, entry.table)));
+    Ok(tables)
 }
 
 /// Removes the snapshots committed before `before`, except the current one and those a ref
@@ -196,8 +278,7 @@ async fn reached(
     let bucket = warehouse.bucket.as_str();
     let root = format!("{path}/");
     let output = run_reading(
-        warehouse.state,
-        warehouse.auth,
+        (warehouse.state, warehouse.auth, warehouse.system),
         scope,
         (bucket, &root),
         task,

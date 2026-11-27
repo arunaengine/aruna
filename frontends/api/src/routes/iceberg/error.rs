@@ -15,7 +15,7 @@ use crate::error::ServerError;
 pub(crate) struct IcebergError {
     pub(super) status: StatusCode,
     kind: &'static str,
-    message: String,
+    pub(super) message: String,
 }
 
 impl IcebergError {

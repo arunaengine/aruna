@@ -109,6 +109,7 @@ async fn query_node_scenario() -> TestResult<()> {
         )
         .await?;
         run_step("late_upload_refused", late_upload_refused(&seed, &tenant)).await?;
+        run_step("node_grants_read", node_grants_read(&seed, &tenant)).await?;
         run_step("large_results_stream", large_results_stream(&seed, &tenant)).await?;
         run_step(
             "worker_death_tolerated",
@@ -301,6 +302,7 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
         }),
         expires_at_ms: u64::MAX,
         issued_at_ms: aruna_core::time::unix_timestamp_millis(),
+        node_owned: false,
     });
     let worker = s3_client(
         &seed.query()?.endpoint,
@@ -333,6 +335,71 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
     );
     let listed = outside.list_objects_v2().bucket(BUCKET).send().await;
     assert!(listed.is_err());
+    seed.query()?.keys.revoke(&credential.access_key);
+    Ok(())
+}
+
+async fn node_grants_read(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    // The node's own collection grant reads its scope for no user, and nothing else: no
+    // other key, no write, and not through the public listener.
+    let group_id = tenant.group_id.parse::<Ulid>()?;
+    let incarnation = drive(ReadIncarnationOperation::new(BUCKET), seed.context.as_ref()).await?;
+    let nobody = UserId::nil(seed.realm_id);
+    let credential = seed.query()?.keys.register(QueryGrant {
+        auth: AuthContext::new(nobody, seed.realm_id),
+        reads: vec![ReadScope {
+            group_id,
+            bucket: BUCKET.to_string(),
+            incarnation,
+            prefix: Some("runs/a.csv".to_string()),
+        }],
+        write: None,
+        expires_at_ms: u64::MAX,
+        issued_at_ms: aruna_core::time::unix_timestamp_millis(),
+        node_owned: true,
+    });
+    let keys = S3Credentials {
+        access_key_id: credential.access_key.clone(),
+        access_secret: credential.secret.clone(),
+    };
+    let worker = s3_client(&seed.query()?.endpoint, &keys);
+    let read = worker
+        .get_object()
+        .bucket(BUCKET)
+        .key("runs/a.csv")
+        .send()
+        .await?;
+    assert_eq!(
+        read.body.collect().await?.into_bytes().as_ref(),
+        SAMPLES.as_bytes()
+    );
+    let other = worker
+        .get_object()
+        .bucket(BUCKET)
+        .key("runs/b.jsonl")
+        .send()
+        .await;
+    assert!(other.is_err());
+    let body = ByteStream::from(b"x".to_vec());
+    let write = worker
+        .put_object()
+        .bucket(BUCKET)
+        .key("runs/a.csv")
+        .body(body)
+        .send()
+        .await;
+    assert!(write.is_err());
+    let public = (seed.s3.as_ref()).ok_or("the seed node runs no S3 server")?;
+    let outside = s3_client(public, &keys);
+    assert!(
+        outside
+            .get_object()
+            .bucket(BUCKET)
+            .key("runs/a.csv")
+            .send()
+            .await
+            .is_err()
+    );
     seed.query()?.keys.revoke(&credential.access_key);
     Ok(())
 }
@@ -388,6 +455,7 @@ async fn worker_death_tolerated(seed: &SeedNode, tenant: &Tenant) -> TestResult<
         write: None,
         expires_at_ms: u64::MAX,
         issued_at_ms: aruna_core::time::unix_timestamp_millis(),
+        node_owned: false,
     };
     let task = QueryTask::Inspect {
         file: InputFile {

@@ -480,6 +480,10 @@ async fn drops_empty_namespaces(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     )
     .await?;
     assert_eq!(listed["namespaces"], json!([]));
+    // The node's sweep still visits the dropped table from its ledger, the namespace gone;
+    // everything is younger than the grace, so the files stay for now.
+    let swept = aruna_api::routes::iceberg::gc::sweep(&seed.api).await;
+    assert!(swept >= 1, "{swept}");
     Ok(())
 }
 

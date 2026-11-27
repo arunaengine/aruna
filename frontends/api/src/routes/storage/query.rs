@@ -735,6 +735,7 @@ fn grant(
         write: None,
         expires_at_ms: deadline.min(bearer_end),
         issued_at_ms: now,
+        node_owned: false,
     }
 }
 
@@ -852,15 +853,16 @@ pub(crate) async fn run_catalog(
         write: None,
         expires_at_ms: now + INTERACTIVE_DEADLINE.as_millis() as u64,
         issued_at_ms: now,
+        node_owned: false,
     };
     let output = runner.run(WorkClass::Catalog, grant, task).await;
     output.map_err(query_error)
 }
 
-/// Runs a catalog task that reads the files below `root` of `bucket` in a catalog slot.
+/// Runs a catalog task that reads the files below `root` of `bucket` in a catalog slot; a
+/// node-owned run is the node's own collection, reading without a caller's permissions.
 pub(crate) async fn run_reading(
-    state: &ServerState,
-    auth: &AuthContext,
+    (state, auth, node_owned): (&ServerState, &AuthContext, bool),
     scope: (&BucketInfo, u128),
     (bucket, root): (&str, &str),
     task: QueryTask,
@@ -868,7 +870,8 @@ pub(crate) async fn run_reading(
     let runner = state.query_runner().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
-    let grant = grant(auth, None, scope, bucket, vec![root.to_string()]);
+    let mut grant = grant(auth, None, scope, bucket, vec![root.to_string()]);
+    grant.node_owned = node_owned;
     let output = runner.run(WorkClass::Catalog, grant, task).await;
     output.map_err(query_error)
 }

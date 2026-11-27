@@ -449,6 +449,9 @@ impl StartedListeners {
         }
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
+        // Table collection needs the query workers, which the API state holds.
+        #[cfg(feature = "query")]
+        spawn_table_sweep(state.clone(), shutdown);
 
         let cors =
             CorsConfig::new(config.cors_allowed_origins.clone()).with_desktop(config.desktop_cors);
@@ -785,6 +788,22 @@ pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> Stri
     }
 }
 
+/// Collects every table of this node's table buckets once an interval, until shutdown.
+#[cfg(feature = "query")]
+fn spawn_table_sweep(state: Arc<aruna_api::server::state::ServerState>, shutdown: &Shutdown) {
+    let stop = shutdown.token();
+    shutdown.spawn(async move {
+        let interval = aruna_api::routes::iceberg::gc::SWEEP_INTERVAL;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(interval) => {}
+            }
+            let collected = aruna_api::routes::iceberg::gc::sweep(&state).await;
+            tracing::debug!(collected, "Tables were collected");
+        }
+    });
+}
 #[cfg(test)]
 mod tests {
     use super::*;

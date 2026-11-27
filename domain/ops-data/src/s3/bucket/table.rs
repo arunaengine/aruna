@@ -73,10 +73,11 @@ impl Operation for ReadTableOperation {
     }
 }
 
-/// One page of a group's table buckets, by name, after a cursor; the next cursor if any is left.
+/// One page of a group's table buckets, or the node's when no group is named, by name, after a
+/// cursor; the next cursor if any is left.
 #[derive(Debug, PartialEq)]
 pub struct ListTablesOperation {
-    group_id: GroupId,
+    group_id: Option<GroupId>,
     after: Option<Key>,
     /// Whether the page is read and its buckets are being read.
     paged: bool,
@@ -89,7 +90,7 @@ pub type TablePage = (Vec<(String, TableBucket)>, Option<String>);
 
 impl ListTablesOperation {
     /// Lists after `cursor`, a cursor an earlier page returned; a malformed one starts over.
-    pub fn new(group_id: GroupId, cursor: Option<&str>) -> Self {
+    pub fn new(group_id: Option<GroupId>, cursor: Option<&str>) -> Self {
         Self {
             group_id,
             after: cursor.and_then(cursor_key).map(Key::from),
@@ -150,7 +151,7 @@ impl Operation for ListTablesOperation {
             let info = bucket
                 .map(|value| BucketInfo::from_bytes(&value))
                 .transpose()?;
-            if info.is_some_and(|info| info.group_id == self.group_id) {
+            if info.is_some_and(|info| self.group_id.is_none_or(|group| info.group_id == group)) {
                 owned.push((name, row));
             }
         }

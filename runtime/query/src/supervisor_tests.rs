@@ -65,6 +65,7 @@ fn grant() -> QueryGrant {
         write: None,
         expires_at_ms: u64::MAX,
         issued_at_ms: 0,
+        node_owned: false,
     }
 }
 

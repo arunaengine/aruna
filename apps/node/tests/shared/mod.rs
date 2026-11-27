@@ -183,6 +183,8 @@ pub(crate) struct SeedNode {
     pub(crate) s3: Option<S3Endpoint>,
     /// The file server stage folder of a seed from `spawn_vfs_seed`.
     pub(crate) vfs_stage: Option<PathBuf>,
+    /// The REST server state, for node work a test runs directly.
+    pub(crate) api: Arc<ServerState>,
     server_task: JoinHandle<()>,
     s3_task: Option<S3ServerHandle>,
     ops_task: JoinHandle<()>,
@@ -1103,6 +1105,7 @@ async fn spawn_seed_at(
         ops_task,
         _incoming: incoming,
         query,
+        api: state,
     })
 }
 
