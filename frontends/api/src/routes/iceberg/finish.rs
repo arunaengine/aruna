@@ -31,7 +31,7 @@ use super::{IcebergError, Warehouse};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
 use crate::lookup::bucket_info;
-use crate::mcp::data::store_stream;
+use crate::mcp::data::store_replayed;
 use crate::routes::storage::query::run_reading;
 use crate::server::state::ServerState;
 
@@ -184,7 +184,7 @@ async fn copy_files(
         let source = format!("{}{}", job.prefix, file.path);
         let target = format!("{root}data/{job_id}-{}-{name}", request.attempt);
         let body = open(state, auth, &info, (&job.workspace, &source)).await?;
-        let stored = store_stream(
+        let stored = store_replayed(
             state,
             auth,
             &warehouse.info,

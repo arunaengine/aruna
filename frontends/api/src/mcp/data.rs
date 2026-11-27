@@ -1242,20 +1242,56 @@ pub(crate) async fn store_text(
     })
 }
 
+/// The bytes of an object write and their length, when known.
+pub(crate) type PutBody = (
+    BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
+    Option<u64>,
+);
+
 /// Stores `body` as a new version of `key` with the caller's quota, routing and restrictions,
 /// then queues replication like every other write.
 pub(crate) async fn store_stream(
     state: &ServerState,
     auth: &AuthContext,
     bucket_info: &BucketInfo,
-    (bucket, key): (&str, &str),
-    (body, content_length): (
-        BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
-        Option<u64>,
-    ),
-    (metadata, create_only): (HashMap<String, String>, bool),
+    target: (&str, &str),
+    body: PutBody,
+    options: (HashMap<String, String>, bool),
     shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
 ) -> Result<PutObjectResult, crate::error::ServerError> {
+    let put = put_stream(state, auth, bucket_info, target, body, options, shape);
+    put.await?.map_err(put_server_error)
+}
+
+/// Like [`store_stream`], but a create-only table write that finds the same bytes answers the
+/// version stored first, so a retried copy of a file replays it.
+pub(crate) async fn store_replayed(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    target: (&str, &str),
+    body: PutBody,
+    options: (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+) -> Result<PutObjectResult, crate::error::ServerError> {
+    let put = put_stream(state, auth, bucket_info, target, body, options, shape);
+    match put.await? {
+        Ok(result) => Ok(result),
+        Err(PutObjectError::SameObject(result)) => Ok(*result),
+        Err(error) => Err(put_server_error(error)),
+    }
+}
+
+/// The object write of [`store_stream`]; a refused write comes back as its own error.
+async fn put_stream(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    (bucket, key): (&str, &str),
+    (body, content_length): PutBody,
+    (metadata, create_only): (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+) -> Result<Result<PutObjectResult, PutObjectError>, crate::error::ServerError> {
     use crate::error::ServerError;
     let internal =
         |error: &dyn std::fmt::Display| ServerError::InternalError(error.to_string().into());
@@ -1312,9 +1348,7 @@ pub(crate) async fn store_stream(
     }
     let result = match drive(shape(operation), &state.get_ctx()).await {
         Ok(result) => result,
-        // A create-only table write of the same bytes replays the version stored first.
-        Err(PutObjectError::SameObject(result)) => return Ok(*result),
-        Err(error) => return Err(put_server_error(error)),
+        Err(error) => return Ok(Err(error)),
     };
     drive(
         CompletePutOperation::new(CompletePutInput {
@@ -1331,7 +1365,7 @@ pub(crate) async fn store_stream(
     )
     .await
     .ok();
-    Ok(result)
+    Ok(Ok(result))
 }
 
 fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {
