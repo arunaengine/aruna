@@ -44,6 +44,8 @@ pub const INLINE_MAX_BYTES: u64 = 4 << 20;
 const DEFAULT_RESULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The deadline of interactive work; a result must outlive it so no upload races its expiry.
 const INTERACTIVE_DEADLINE: Duration = Duration::from_secs(30);
+/// Table reads and job plans run in maintenance slots, which allow this long.
+const READING_DEADLINE: Duration = Duration::from_secs(300);
 const RESULT_PREFIX: &str = "_query_results/";
 const SAMPLE_ROWS: u64 = 50;
 
@@ -610,7 +612,7 @@ pub(crate) async fn admit_tables(
     })
 }
 
-/// Plans a query job in a catalog slot, reading `keys` of each bucket with the caller's authority.
+/// Plans a query job in a maintenance slot, reading `keys` of each bucket as the caller.
 pub(crate) async fn run_planning(
     state: &ServerState,
     (auth, bearer): (&AuthContext, Option<&ValidatedBearer>),
@@ -623,14 +625,14 @@ pub(crate) async fn run_planning(
     let mut scopes = Vec::new();
     let mut planning: Option<QueryGrant> = None;
     for (info, incarnation, bucket, keys) in reads {
-        let grant = grant(auth, bearer, (info, incarnation), bucket, keys);
+        let grant = reading_grant(auth, bearer, (info, incarnation), bucket, keys);
         scopes.extend(grant.reads.iter().cloned());
         planning.get_or_insert(grant);
     }
     let mut grant = planning.ok_or_else(|| ServerError::BadRequestReason("no input".into()))?;
     grant.reads = scopes;
     runner
-        .run(WorkClass::Catalog, grant, task)
+        .run(WorkClass::Maintenance, grant, task)
         .await
         .map_err(query_error)
 }
@@ -809,6 +811,24 @@ fn grant(
     }
 }
 
+/// A grant for a table read or job plan, lasting as long as a maintenance slot may run, never
+/// past the caller's own token.
+fn reading_grant(
+    auth: &AuthContext,
+    bearer: Option<&ValidatedBearer>,
+    scope: (&BucketInfo, u128),
+    bucket: &str,
+    keys: Vec<String>,
+) -> QueryGrant {
+    let mut grant = grant(auth, bearer, scope, bucket, keys);
+    let bearer_end = bearer.map_or(u64::MAX, |bearer| {
+        bearer.expires_at_secs().saturating_mul(1000)
+    });
+    let deadline = grant.issued_at_ms + READING_DEADLINE.as_millis() as u64 * 2;
+    grant.expires_at_ms = deadline.min(bearer_end);
+    grant
+}
+
 /// Checks the result target and opens its expiry intent before any worker runs.
 async fn result_scope(
     state: &ServerState,
@@ -929,7 +949,7 @@ pub(crate) async fn run_catalog(
     output.map_err(query_error)
 }
 
-/// Runs a catalog task that reads the files below `root` of `bucket` in a catalog slot; a
+/// Runs a task that reads the files below `root` of `bucket` in a maintenance slot; a
 /// node-owned run is the node's own collection, reading without a caller's permissions.
 pub(crate) async fn run_reading(
     (state, auth, node_owned): (&ServerState, &AuthContext, bool),
@@ -940,9 +960,9 @@ pub(crate) async fn run_reading(
     let runner = state.query_runner().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
-    let mut grant = grant(auth, None, scope, bucket, vec![root.to_string()]);
+    let mut grant = reading_grant(auth, None, scope, bucket, vec![root.to_string()]);
     grant.node_owned = node_owned;
-    let output = runner.run(WorkClass::Catalog, grant, task).await;
+    let output = runner.run(WorkClass::Maintenance, grant, task).await;
     output.map_err(query_error)
 }
 

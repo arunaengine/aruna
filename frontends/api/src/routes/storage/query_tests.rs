@@ -96,6 +96,29 @@ fn grants_stay_narrow() {
 }
 
 #[test]
+fn readings_outlast_catalogs() {
+    // A table read or job plan may run as long as a maintenance slot, unlike a SQL request.
+    let realm = RealmId::from_bytes([1; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid(5), realm), realm);
+    let info = BucketInfo {
+        group_id: Ulid(3),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: aruna_core::structs::storage::format::Compression::Off,
+        distribution: None,
+    };
+    let keys = vec!["_tables/lab/runs/".to_string()];
+    let grant = reading_grant(&auth, None, (&info, 9), "tables", keys);
+    let lasting = READING_DEADLINE.as_millis() as u64;
+    assert!(grant.expires_at_ms >= grant.issued_at_ms + lasting);
+    assert!(grant.reads("tables", Some("_tables/lab/runs/x")).is_some());
+}
+
+#[test]
 fn worker_errors_map() {
     let status = |error| query_error(error).status_code();
     assert_eq!(
