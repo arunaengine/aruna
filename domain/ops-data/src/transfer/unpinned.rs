@@ -12,6 +12,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::release::MembershipQuery;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
 
@@ -59,6 +60,8 @@ pub struct PurgeVersionsInput {
     pub candidates: Vec<MembershipQuery>,
     /// Rows each delete transaction must still read as given, such as a pointer head.
     pub fences: Vec<(String, Key, Option<Value>)>,
+    /// The class the deletes take in a table bucket, which refuses unclassed ones.
+    pub table: Option<TableWrite>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -138,7 +141,7 @@ impl PurgeVersionsOperation {
             deleted_by: input.auth.user_id,
             restrictions: None,
             guards: fences,
-            table: None,
+            table: input.table,
         });
         self.step = Step::Deletes(free);
         Ok(Next::Call(IoCall::child(delete)))

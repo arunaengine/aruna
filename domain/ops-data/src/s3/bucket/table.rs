@@ -5,11 +5,13 @@
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
-use aruna_core::keyspaces::{S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE};
-use aruna_core::operation::Operation;
-use aruna_core::structs::storage::blob::BucketInfo;
+use aruna_core::keyspaces::{
+    BLOB_HEAD_KEYSPACE, S3_BUCKET_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableBucket, bucket_key, namespace_key, namespace_marker,
+    TABLES_PREFIX, TableBucket, bucket_key, namespace_key, namespace_marker, retirement_key,
 };
 use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
@@ -279,6 +281,108 @@ impl Operation for LiveTablesOperation {
                 Err(error) => Err(failed(&error)),
             },
         }
+    }
+}
+
+/// The head row of `key` as stored, which a fenced purge requires to stay as it was read.
+#[derive(Debug, PartialEq)]
+pub struct HeadRowOperation {
+    key: Key,
+}
+
+impl HeadRowOperation {
+    pub fn new(bucket: &str, key: &str) -> Result<Self, ReadTableError> {
+        let key = BlobHeadKey::new(bucket, key).to_bytes()?;
+        Ok(Self { key: key.into() })
+    }
+}
+
+impl Operation for HeadRowOperation {
+    type Output = Option<Value>;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
+        let space = BLOB_HEAD_KEYSPACE.to_string();
+        Ok(Next::Call(IoCall::Read(vec![(space, self.key.clone())])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
+        Ok(Next::Done(result.values()?.into_iter().next().flatten()))
+    }
+}
+
+/// Every retirement row of `bucket` below the object key `prefix`, all pages of them.
+#[derive(Debug, PartialEq)]
+pub struct RetirementsOperation {
+    prefix: Key,
+    rows: Vec<(Key, Value)>,
+}
+
+impl RetirementsOperation {
+    pub fn new(bucket: &str, prefix: &str) -> Self {
+        Self {
+            prefix: retirement_key(bucket, prefix).into(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn page(&self, after: Option<Key>) -> Next<Vec<(Key, Value)>> {
+        Next::Call(IoCall::Page {
+            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
+            prefix: self.prefix.clone(),
+            after,
+            limit: PAGE_ROWS,
+        })
+    }
+}
+
+impl Operation for RetirementsOperation {
+    type Output = Vec<(Key, Value)>;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
+        Ok(self.page(None))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
+        let (rows, next) = result.page()?;
+        self.rows.extend(rows);
+        match next {
+            Some(after) => Ok(self.page(Some(after))),
+            None => Ok(Next::Done(std::mem::take(&mut self.rows))),
+        }
+    }
+}
+
+/// Removes retirement rows whose objects a collection has purged.
+#[derive(Debug, PartialEq)]
+pub struct DropRetirementsOperation {
+    keys: Vec<Key>,
+}
+
+impl DropRetirementsOperation {
+    pub fn new(keys: Vec<Key>) -> Self {
+        Self { keys }
+    }
+}
+
+impl Operation for DropRetirementsOperation {
+    type Output = ();
+    type Error = ReadTableError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> Result<Next<()>, ReadTableError> {
+        let space = TABLE_RETIREMENT_KEYSPACE.to_string();
+        let rows = self.keys.iter().map(|key| (space.clone(), key.clone()));
+        Ok(Next::Call(IoCall::Delete(rows.collect())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, ReadTableError> {
+        result.done()?;
+        Ok(Next::Done(()))
     }
 }
 

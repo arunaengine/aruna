@@ -269,6 +269,7 @@ impl ExpireResultsOperation {
                 version_id,
             }],
             fences: Vec::new(),
+            table: None,
         });
         self.step = Step::Purge(key);
         Ok(Next::Call(IoCall::child(purge)))
