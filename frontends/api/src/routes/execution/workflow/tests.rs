@@ -309,13 +309,38 @@ async fn refuses_bad_imports() {
     foreign["upload"]["files"][0]["content"] = json!("not base64!");
     let (status, _) = node.create(foreign).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let bad_git = json!({"group_id": node.group_id.to_string(), "name": "git",
+        "git": {"url": "http://example.org/flows.git", "revision": "main"}});
+    let (status, _) = node.create(bad_git).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let git = json!({"group_id": node.group_id.to_string(), "name": "git",
         "git": {"url": "https://example.org/flows.git", "revision": "main"}});
-    let (status, refused) = node.create(git).await;
-    assert_eq!(
-        (status, refused["code"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("not_supported"))
-    );
+    let (status, _) = node.create(git).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let validate_git = json!({"language": "nextflow",
+        "git": {"url": "https://example.org/flows.git", "revision": "main"}});
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/workflows/validate",
+            Some(validate_git),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let conflict = json!({"language": "nextflow",
+        "git": {"url": "https://example.org/flows.git"},
+        "files": [{"path": "main.nf", "content": "workflow {}\n"}],
+        "entrypoint": "main.nf"});
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/workflows/validate",
+            Some(conflict),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Without a workflow runtime the node has the feature off.
     let offline = self::node(None).await;
