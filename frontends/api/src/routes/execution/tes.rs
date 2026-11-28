@@ -730,17 +730,6 @@ pub async fn create_task(
         Err(error) => return error.into_response(),
     };
     let workspace_mode = target_modes(target).1;
-    let written: Vec<String> = (spec.file_outputs.iter())
-        .filter_map(|output| match &output.destination {
-            OutputDestination::S3 { bucket, .. } => Some(bucket.clone()),
-            OutputDestination::RunArea { .. } => None,
-        })
-        .collect();
-    for bucket in &written {
-        if let Err(error) = crate::routes::iceberg::refuse_table(&state, bucket).await {
-            return TesError::from_server(error).into_response();
-        }
-    }
 
     if caller.auth.path_restrictions.is_some()
         && let Err(error) = crate::jobs::restricted_scope(
@@ -793,7 +782,7 @@ pub async fn create_task(
         Err(error) => return error.into_response(),
     };
     match submit_external_job(
-        &state.get_ctx(),
+        &state,
         spec,
         caller.auth.user_id,
         idempotency_key,

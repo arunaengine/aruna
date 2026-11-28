@@ -196,7 +196,7 @@ pub async fn start_build(
     let spec = build_spec(&staged, build_id, &settings);
     let token = crate::metadata::forwarded_auth_token(bearer)?;
     let accepted = submit_external_job(
-        &state.get_ctx(),
+        &state,
         spec,
         auth.user_id,
         Some(format!("applet-build-{build_id}")),

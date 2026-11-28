@@ -154,6 +154,8 @@ impl JobRequestError {
             }
             SubmitJobError::QuotaDenied(denied) => Self::ComputeQuotaDenied(denied),
             SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => Self::Forbidden,
+            SubmitJobError::RunsOff => Self::Forbidden,
+            error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
         }
     }
@@ -283,8 +285,6 @@ pub(crate) async fn admit_execution(
     let (file_outputs, workspace_outputs) =
         native_outputs(std::mem::take(&mut command.outputs), workspace_mode)?;
     let written = output_buckets(workspace_bucket.as_deref(), &file_outputs);
-    let refused = crate::routes::iceberg::refuse_tables(state, written.iter().map(String::as_str));
-    refused.await.map_err(JobRequestError::from_server)?;
     for bucket in written {
         validate_owned_bucket(state, &auth, group_id, &bucket, extras.clone()).await?;
     }
@@ -371,7 +371,7 @@ pub(crate) async fn submit_realm(
     ),
 ) -> Result<AcceptedExecution, JobRequestError> {
     let result = submit_external_job(
-        &state.get_ctx(),
+        state,
         spec,
         auth.user_id,
         idempotency_key,
@@ -472,7 +472,7 @@ pub(crate) async fn family_report(
 /// Normalizes, authorizes and admits one external execution request.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_external_job(
-    context: &DriverContext,
+    state: &ServerState,
     spec: ExecutionSpec,
     created_by: UserId,
     idempotency_key: Option<String>,
@@ -494,15 +494,17 @@ pub(crate) async fn submit_external_job(
         retention_ms,
         auth_token,
     };
-    let submit = SubmitExternalOperation::new(
-        submission,
-        ingress_node(
-            context.node_and_realm(),
-            context.fresh_heartbeats(),
-            unix_timestamp_millis(),
-        ),
+    let context = state.get_ctx();
+    let node = ingress_node(
+        context.node_and_realm(),
+        context.fresh_heartbeats(),
+        unix_timestamp_millis(),
     );
-    drive(submit, context).await.map_err(placement_failure)
+    let submit = SubmitExternalOperation::new(submission, node);
+    let submit = submit.with_disabled(state.disabled_features());
+    drive(submit, context.as_ref())
+        .await
+        .map_err(placement_failure)
 }
 
 /// The answer of the caller's live session on this node, for callers that have no coded

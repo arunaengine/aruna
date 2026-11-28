@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use crate::s3::imports::cron::is_running;
 use crate::s3::imports::validate_folder;
 use crate::s3::purge_fence::fence_key;
@@ -192,6 +193,7 @@ struct Found {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RenameState {
+    Guard,
     Bucket,
     Scan,
     Runs,
@@ -999,11 +1001,21 @@ impl Operation for RenameKeysOperation {
 
     fn first(&mut self) -> RenameTurn {
         self.items = self.validate()?;
-        self.read_bucket()
+        let guard = BucketGuardOperation::new(self.input.bucket.as_str());
+        self.call(RenameState::Guard, IoCall::child(guard))
     }
 
     fn next(&mut self, result: IoResult) -> RenameTurn {
         match self.state {
+            // A table bucket changes only through its catalog; offered ones keep their rules.
+            RenameState::Guard => match result.child::<(), BucketGuardError>()? {
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.read_bucket(),
+                Err(error @ BucketGuardError::TableBucket(_)) => {
+                    Err(RenameError::Conflict(error.to_string()))
+                }
+                Err(BucketGuardError::Storage(error)) => Err(RenameError::Storage(error)),
+                Err(BucketGuardError::Conversion(error)) => Err(RenameError::Conversion(error)),
+            },
             RenameState::Bucket => self.bucket_read(values::<5>(result)?),
             RenameState::Scan => {
                 let (rows, next) = result.page()?;

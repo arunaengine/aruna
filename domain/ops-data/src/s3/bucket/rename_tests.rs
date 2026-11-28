@@ -866,10 +866,38 @@ fn bucket_rows(bucket: Option<Value>, job: Option<Value>) -> IoResult {
     IoResult::Values(vec![bucket, None, None, None, job])
 }
 
+fn guarded(result: Result<(), BucketGuardError>) -> IoResult {
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+}
+
 fn started(input: RenameInput) -> RenameKeysOperation {
     let mut operation = RenameKeysOperation::new(input);
-    assert!(matches!(operation.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        operation.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let read = operation.next(guarded(Ok(())));
+    assert!(matches!(read, Ok(Next::Call(IoCall::Read(_)))));
     operation
+}
+
+#[test]
+fn table_buckets_refused() {
+    // A table bucket refuses the rename before any row is read; a guard outage is an error.
+    let mut operation = RenameKeysOperation::new(input("a/", "b/", Some(vec!["a/x"]), true));
+    operation.first().unwrap();
+    let refused = operation.next(guarded(Err(BucketGuardError::TableBucket("b".into()))));
+    assert!(
+        matches!(refused, Err(RenameError::Conflict(_))),
+        "{refused:?}"
+    );
+    let mut operation = RenameKeysOperation::new(input("a/", "b/", Some(vec!["a/x"]), true));
+    operation.first().unwrap();
+    let outage = guarded(Err(BucketGuardError::Storage(StorageError::ReadError(
+        "down".into(),
+    ))));
+    let failed = operation.next(outage);
+    assert!(matches!(failed, Err(RenameError::Storage(_))), "{failed:?}");
 }
 
 #[test]
