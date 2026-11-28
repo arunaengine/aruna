@@ -24,7 +24,7 @@ use super::wire::{
     CreateWorkflowRequest, SourceFileBody, ValidateRequest, ValidateResponse, WorkflowCreated,
     WorkflowPage, WorkflowPatchBody, WorkflowQuery, WorkflowSummary,
 };
-use super::{catalog_error, limit, source_input, ulid};
+use super::{catalog_error, git_input, limit, objects_input, source_input, ulid};
 use crate::auth::RealmAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
@@ -117,15 +117,15 @@ pub async fn list_workflows(
 **Behavior**
 - Sources: `uwe_yaml` (a composed text lowered with the group's catalog tools), `upload`
   (files as UTF-8 or base64), `wir` (a wir document), `objects` (bucket objects read under the
-  caller's READ) or `git`.
+  caller's READ) or `git` (public HTTPS repository fetched through the egress screen).
 - A preflight coordinator checks the files; the check, the input schema and the graph are
   stored with the version, and the images it names are pinned where a backend pins them.
 - Without `language` the coordinator detects it.
 
 **Errors**
 - 400 for paths that leave the workflow folder, a missing entry file, files it cannot read, or
-  a Git source, which this node cannot fetch yet.
-- 503 when no coordinator answers."#,
+  an invalid or egress-blocked Git source.
+- 503 when no coordinator answers or the Git remote is unreachable."#,
     request_body(content = CreateWorkflowRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG", "name": "Say hello", "visibility": "group",
         "upload": {"entrypoint": "hello.cwl", "files": [{"path": "hello.cwl",
@@ -317,11 +317,13 @@ pub async fn delete_workflow(
 
 **Behavior**
 - `uwe` lowers `uwe_yaml` with the catalog tools of `group_id` and answers the wir when it checks.
-- Any other language checks `files` from `entrypoint` and inspects them for the graph.
+- Any other language checks `files`, `git` (public HTTPS repository fetched through the egress
+  screen) or `objects` (bucket objects read under the caller's READ) and inspects them for the
+  graph.
 - A workflow the coordinator cannot read answers 200 with `ok: false` and the reason.
 
 **Errors**
-- 503 when no coordinator answers."#,
+- 503 when no coordinator answers or the Git remote is unreachable."#,
     request_body(content = ValidateRequest, example = json!({
         "language": "uwe", "group_id": "01JABCDEF0123456789ABCDEFG",
         "uwe_yaml": "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n"
@@ -357,8 +359,11 @@ pub async fn validate_workflow(
         uwe_yaml: request.uwe_yaml,
         files,
         entrypoint: request.entrypoint,
+        git: request.git.map(git_input),
+        objects: request.objects.map(objects_input).transpose()?,
     };
-    let report = drive(ValidateDraftOperation::new(&auth, draft), &state.get_ctx())
+    let validate = ValidateDraftOperation::new(&auth, draft).with_node(state.get_node_id());
+    let report = drive(validate, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
     Ok(Json(ValidateResponse {

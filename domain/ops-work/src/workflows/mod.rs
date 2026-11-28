@@ -58,6 +58,8 @@ pub enum CatalogError {
     Conflict(String),
     #[error("{0}")]
     Capacity(String),
+    #[error("{0}")]
+    Unavailable(String),
     #[error(transparent)]
     Coordinator(WorkflowError),
     #[error("storage failed: {0}")]

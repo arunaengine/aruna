@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::WORKFLOW_VERSION_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::workflow::{
@@ -17,7 +18,11 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::import::{WIR_ENTRY, catalog_tools, checked_files, lowering_report, support_report};
+use super::import::{
+    GitInput, ObjectFilesOperation, ObjectsInput, WIR_ENTRY, catalog_tools, check_git,
+    checked_files, git_fetch_answer, git_fetch_call, git_source_files, infer_entrypoint,
+    lowering_report, support_report,
+};
 use super::versions::{GetVersionOperation, VersionView};
 use super::{
     CatalogError, CheckReport, GraphView, GroupAccessOperation, ScanOperation, access_answer,
@@ -339,7 +344,7 @@ pub fn values_report(valid: bool, response: &Value) -> ValuesReport {
     }
 }
 
-/// An unsaved workflow: a composed text, or files with their entry.
+/// An unsaved workflow: a composed text, uploaded files, Git repository, or bucket objects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub language: StoredWorkflowLanguage,
@@ -348,6 +353,8 @@ pub struct Draft {
     pub uwe_yaml: Option<String>,
     pub files: Vec<SourceFile>,
     pub entrypoint: Option<String>,
+    pub git: Option<GitInput>,
+    pub objects: Option<ObjectsInput>,
 }
 
 /// The check of a draft, its graph, and the wir it lowers to when it checks.
@@ -363,6 +370,8 @@ enum DraftStage {
     Access,
     Tools,
     Lower,
+    Git(Option<String>),
+    Objects,
     Check(WorkflowSource, String),
     Inspect,
 }
@@ -371,6 +380,7 @@ enum DraftStage {
 #[derive(Debug, PartialEq)]
 pub struct ValidateDraftOperation {
     auth: AuthContext,
+    node_id: Option<NodeId>,
     draft: Draft,
     report: DraftReport,
     stage: DraftStage,
@@ -380,10 +390,16 @@ impl ValidateDraftOperation {
     pub fn new(auth: &AuthContext, draft: Draft) -> Self {
         Self {
             auth: auth.clone(),
+            node_id: None,
             draft,
             report: DraftReport::default(),
             stage: DraftStage::Access,
         }
+    }
+
+    pub fn with_node(mut self, node_id: NodeId) -> Self {
+        self.node_id = Some(node_id);
+        self
     }
 
     fn lower(&mut self, tools: &[ToolRecord]) -> Result<Next<DraftReport>, CatalogError> {
@@ -397,10 +413,12 @@ impl ValidateDraftOperation {
         })))
     }
 
-    fn check(&mut self) -> Result<Next<DraftReport>, CatalogError> {
-        let entrypoint = (self.draft.entrypoint.clone())
-            .ok_or_else(|| CatalogError::Invalid("name the entry file of the files".into()))?;
-        let files = checked_files(std::mem::take(&mut self.draft.files), &entrypoint)?;
+    fn check_files(
+        &mut self,
+        files: Vec<SourceFile>,
+        entrypoint: String,
+    ) -> Result<Next<DraftReport>, CatalogError> {
+        let files = checked_files(files, &entrypoint)?;
         let source = WorkflowSource { files };
         self.stage = DraftStage::Check(source.clone(), entrypoint.clone());
         Ok(Next::Call(preflight_call(PreflightKind::Check {
@@ -409,6 +427,13 @@ impl ValidateDraftOperation {
             entrypoint,
         })))
     }
+
+    fn check(&mut self) -> Result<Next<DraftReport>, CatalogError> {
+        let entrypoint = (self.draft.entrypoint.clone())
+            .ok_or_else(|| CatalogError::Invalid("name the entry file of the files".into()))?;
+        let files = std::mem::take(&mut self.draft.files);
+        self.check_files(files, entrypoint)
+    }
 }
 
 impl Operation for ValidateDraftOperation {
@@ -416,18 +441,69 @@ impl Operation for ValidateDraftOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<DraftReport>, CatalogError> {
-        let composed = self.draft.language == StoredWorkflowLanguage::Uwe;
-        match (composed, self.draft.group_id) {
-            (true, None) if self.draft.uwe_yaml.is_none() => Err(CatalogError::Invalid(
-                "a composed workflow needs its uwe_yaml text".into(),
-            )),
-            (true, None) => self.lower(&[]),
-            (true, Some(group_id)) => Ok(Next::Call(IoCall::child(GroupAccessOperation::new(
-                &self.auth,
-                [group_id],
-            )))),
-            (false, _) => self.check(),
+        let sources = usize::from(self.draft.uwe_yaml.is_some())
+            + usize::from(!self.draft.files.is_empty())
+            + usize::from(self.draft.git.is_some())
+            + usize::from(self.draft.objects.is_some());
+        if sources > 1 {
+            return Err(CatalogError::Invalid(
+                "provide at most one workflow source".into(),
+            ));
         }
+        let composed = self.draft.language == StoredWorkflowLanguage::Uwe;
+        if composed {
+            if self.draft.git.is_some()
+                || self.draft.objects.is_some()
+                || !self.draft.files.is_empty()
+            {
+                return Err(CatalogError::Invalid(
+                    "a composed workflow takes only uwe_yaml text".into(),
+                ));
+            }
+            return match self.draft.group_id {
+                None if self.draft.uwe_yaml.is_none() => Err(CatalogError::Invalid(
+                    "a composed workflow needs its uwe_yaml text".into(),
+                )),
+                None => self.lower(&[]),
+                Some(group_id) => Ok(Next::Call(IoCall::child(GroupAccessOperation::new(
+                    &self.auth,
+                    [group_id],
+                )))),
+            };
+        }
+        if self.draft.uwe_yaml.is_some() {
+            return Err(CatalogError::Invalid(
+                "uwe_yaml is only valid for language uwe".into(),
+            ));
+        }
+        if let Some(git) = self.draft.git.take() {
+            check_git(&git)?;
+            let explicit = git
+                .entrypoint
+                .clone()
+                .or_else(|| self.draft.entrypoint.clone());
+            self.stage = DraftStage::Git(explicit);
+            return Ok(Next::Call(git_fetch_call(&git)));
+        }
+        if let Some(mut objects) = self.draft.objects.take() {
+            let Some(node_id) = self.node_id else {
+                return Err(CatalogError::Invalid(
+                    "bucket validation requires a local node id".into(),
+                ));
+            };
+            if objects.node_id.is_some_and(|node| node != node_id) {
+                return Err(CatalogError::Invalid(
+                    "the bucket is read on the node that holds it; send the check there".into(),
+                ));
+            }
+            if objects.entrypoint.is_none() {
+                objects.entrypoint = self.draft.entrypoint.clone();
+            }
+            self.stage = DraftStage::Objects;
+            let read = ObjectFilesOperation::new(&self.auth, node_id, objects);
+            return Ok(Next::Call(IoCall::child(read)));
+        }
+        self.check()
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<DraftReport>, CatalogError> {
@@ -470,6 +546,17 @@ impl Operation for ValidateDraftOperation {
                     }),
                     wir: lowering.wir_json,
                 }))
+            }
+            DraftStage::Git(explicit) => {
+                let fetched = git_fetch_answer(result)?;
+                let (_, files) = git_source_files(fetched);
+                let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
+                self.check_files(files, entrypoint)
+            }
+            DraftStage::Objects => {
+                let (files, entrypoint) =
+                    result.child::<(Vec<SourceFile>, String), CatalogError>()??;
+                self.check_files(files, entrypoint)
             }
             DraftStage::Check(source, entrypoint) => {
                 match preflight_answer(result)? {
@@ -522,6 +609,9 @@ impl Operation for ValidateDraftOperation {
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        matches!(error, CatalogError::Forbidden | CatalogError::Invalid(_))
+        matches!(
+            error,
+            CatalogError::Forbidden | CatalogError::Invalid(_) | CatalogError::NotFound
+        )
     }
 }

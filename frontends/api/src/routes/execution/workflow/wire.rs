@@ -350,6 +350,12 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub files: Vec<SourceFileBody>,
     pub entrypoint: Option<String>,
+    /// Public HTTPS Git repository to fetch through the egress screen and check.
+    #[serde(default)]
+    pub git: Option<GitSourceBody>,
+    /// Bucket objects on this node to read under the caller's READ and check.
+    #[serde(default)]
+    pub objects: Option<ObjectsSourceBody>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
