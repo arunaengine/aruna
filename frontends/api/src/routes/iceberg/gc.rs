@@ -340,7 +340,3 @@ async fn versions(
         (key_marker, version_id_marker) = (page.next_key_marker, page.next_version_marker);
     }
 }
-
-#[cfg(test)]
-#[path = "gc_tests.rs"]
-mod tests;

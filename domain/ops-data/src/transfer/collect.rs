@@ -467,3 +467,7 @@ impl Operation for CollectTableOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "collect_tests.rs"]
+mod tests;

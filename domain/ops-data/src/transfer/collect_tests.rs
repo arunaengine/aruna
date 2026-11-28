@@ -6,9 +6,6 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime};
 
-use aruna_core::structs::storage::release::MembershipQuery;
-use aruna_core::structs::storage::table_bucket::{RetiredKind, RetirementEntry};
-use aruna_core::types::Key;
 use ulid::Ulid;
 
 use super::*;
@@ -153,4 +150,21 @@ fn drops_wait_grace() {
     );
     assert_eq!(ledger.matured.len(), 2);
     assert!(ledger.metadata.is_empty());
+}
+
+#[test]
+fn unreadable_rows_fail() {
+    // A ledger row that does not decode fails the page instead of being skipped, so a
+    // collection never removes an entry it could not read.
+    let mut page = RetirementsOperation::new(("lake", "ns", "t"), None);
+    page.first().unwrap();
+    let rows = vec![(
+        Key::from(b"lake\0ns\0t\0x".to_vec()),
+        Value::from(vec![0xFF; 3]),
+    )];
+    let turn = page.next(IoResult::Page { rows, next: None });
+    assert!(
+        matches!(turn, Err(ReadTableError::Conversion(_))),
+        "{turn:?}"
+    );
 }
