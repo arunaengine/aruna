@@ -16,6 +16,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, GROUP_KEYSPACE, S3_BUCKET_KEYSPACE,
     STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{StagedCall, outside_answer, read_row};
@@ -26,7 +27,7 @@ use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{GroupStorage, template_bucket, valid_bucket};
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
-use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key};
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, group_key};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
@@ -345,6 +346,14 @@ impl CreateBucketOperation {
                 bucket_key(&self.bucket).into(),
             );
             writes.push((row.0, row.1, table.to_bytes()?.into()));
+            // The group's listing pages this index, never another group's registrations.
+            let index = group_key(self.bucket_info.group_id, &self.bucket);
+            let index = (
+                TABLE_GROUP_KEYSPACE.to_string(),
+                index.into(),
+                Vec::new().into(),
+            );
+            writes.push(index);
         }
         Ok(Next::Call(IoCall::Write(writes)))
     }

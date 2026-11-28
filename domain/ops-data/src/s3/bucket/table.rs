@@ -6,16 +6,16 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
-    TABLE_BUCKET_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, JOB_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::job_record_key;
-use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
+use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::table_bucket::{
-    RetirementEntry, TABLES_PREFIX, TableBucket, bucket_key, bucket_prefix, namespace_key,
-    namespace_marker, retired_table, table_prefix,
+    RetirementEntry, TABLES_PREFIX, TableBucket, bucket_key, bucket_prefix, group_bucket,
+    namespace_key, namespace_marker, retired_table, table_prefix,
 };
 use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
@@ -36,6 +36,8 @@ pub enum ReadTableError {
     Conversion(#[from] ConversionError),
     #[error("the table bucket could not be read: {0}")]
     Unreadable(String),
+    #[error("the page cursor is not one an earlier page returned")]
+    BadCursor,
 }
 
 impl From<aruna_core::calls::IoError> for ReadTableError {
@@ -83,39 +85,36 @@ impl Operation for ReadTableOperation {
 pub struct ListTablesOperation {
     group_id: Option<GroupId>,
     after: Option<Key>,
-    /// Whether the page is read and its buckets are being read.
-    paged: bool,
-    rows: Vec<(String, TableBucket)>,
+    names: Vec<String>,
     next: Option<Key>,
+}
+
+fn unnamed() -> ConversionError {
+    ConversionError::FromStrError("a table bucket name is not UTF-8".into())
 }
 
 /// The table buckets of one page and the cursor of the next.
 pub type TablePage = (Vec<(String, TableBucket)>, Option<String>);
 
 impl ListTablesOperation {
-    /// Lists after `cursor`, a cursor an earlier page returned; a malformed one starts over.
-    pub fn new(group_id: Option<GroupId>, cursor: Option<&str>) -> Self {
-        Self {
-            group_id,
-            after: cursor.and_then(cursor_key).map(Key::from),
-            paged: false,
-            rows: Vec::new(),
-            next: None,
+    /// Lists after `cursor`, which an earlier page of the same listing returned.
+    pub fn new(group_id: Option<GroupId>, cursor: Option<&str>) -> Result<Self, ReadTableError> {
+        let after = cursor.map(hex::decode).transpose();
+        let after = after.map_err(|_| ReadTableError::BadCursor)?;
+        let inside = |key: &Vec<u8>| match group_id {
+            Some(group_id) => key.starts_with(&group_id.to_bytes()),
+            None => true,
+        };
+        if after.as_ref().is_some_and(|key| !inside(key)) {
+            return Err(ReadTableError::BadCursor);
         }
+        Ok(Self {
+            group_id,
+            after: after.map(Key::from),
+            names: Vec::new(),
+            next: None,
+        })
     }
-}
-
-/// A page cursor as hex text, since a marker key between registrations holds a zero byte.
-fn key_cursor(key: &[u8]) -> String {
-    key.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn cursor_key(cursor: &str) -> Option<Vec<u8>> {
-    let pairs = cursor.as_bytes().chunks(2);
-    let bytes = pairs.map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
-    bytes
-        .collect::<Option<Vec<u8>>>()
-        .filter(|_| cursor.len().is_multiple_of(2))
 }
 
 impl Operation for ListTablesOperation {
@@ -123,44 +122,58 @@ impl Operation for ListTablesOperation {
     type Error = ReadTableError;
 
     fn first(&mut self) -> Result<Next<TablePage>, ReadTableError> {
+        let (space, prefix) = match self.group_id {
+            Some(group_id) => (TABLE_GROUP_KEYSPACE, group_id.to_bytes().to_vec()),
+            None => (TABLE_BUCKET_KEYSPACE, Vec::new()),
+        };
         Ok(Next::Call(IoCall::Page {
-            space: TABLE_BUCKET_KEYSPACE.to_string(),
-            prefix: Key::from(Vec::new()),
+            space: space.to_string(),
+            prefix: Key::from(prefix),
             after: self.after.clone(),
             limit: PAGE_ROWS,
         }))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<TablePage>, ReadTableError> {
-        if !self.paged {
-            self.paged = true;
+        let Some(group_id) = self.group_id else {
+            let (rows, next) = result.page()?;
+            let mut page = Vec::with_capacity(rows.len());
+            for (key, value) in rows {
+                let name = std::str::from_utf8(&key).map_err(|_| unnamed())?;
+                page.push((name.to_string(), TableBucket::from_bytes(&value)?));
+            }
+            return Ok(Next::Done((page, next.map(hex::encode))));
+        };
+        if self.names.is_empty() && self.next.is_none() {
             let (rows, next) = result.page()?;
             self.next = next;
-            for (key, value) in rows.iter().filter(|(key, _)| !key.contains(&0)) {
-                let name = String::from_utf8_lossy(key).into_owned();
-                self.rows.push((name, TableBucket::from_bytes(value)?));
+            for (key, _) in rows {
+                let name = group_bucket(&key).ok_or_else(unnamed)?;
+                self.names.push(name.to_string());
             }
-            if self.rows.is_empty() {
-                let next = self.next.take().map(|key| key_cursor(&key));
-                return Ok(Next::Done((Vec::new(), next)));
+            if !self.names.is_empty() {
+                let reads = (self.names.iter())
+                    .map(|name| (TABLE_BUCKET_KEYSPACE.to_string(), bucket_key(name).into()));
+                return Ok(Next::Call(IoCall::Read(reads.collect())));
             }
-            let reads = (self.rows.iter())
-                .map(|(name, _)| (S3_BUCKET_KEYSPACE.to_string(), name.as_bytes().into()));
-            return Ok(Next::Call(IoCall::Read(reads.collect())));
+            let next = self.next.take();
+            return Ok(Next::Done((Vec::new(), next.map(hex::encode))));
         }
-        let buckets = result.values()?;
-        let rows = std::mem::take(&mut self.rows).into_iter().zip(buckets);
-        let mut owned = Vec::new();
-        for ((name, row), bucket) in rows {
-            let info = bucket
-                .map(|value| BucketInfo::from_bytes(&value))
-                .transpose()?;
-            if info.is_some_and(|info| self.group_id.is_none_or(|group| info.group_id == group)) {
-                owned.push((name, row));
+        let rows = std::mem::take(&mut self.names)
+            .into_iter()
+            .zip(result.values()?);
+        let mut page = Vec::new();
+        // An index row whose registration is gone names a bucket deleted meanwhile.
+        for (name, row) in rows {
+            if let Some(row) = row {
+                page.push((name, TableBucket::from_bytes(&row)?));
             }
         }
-        let next = self.next.take().map(|key| key_cursor(&key));
-        Ok(Next::Done((owned, next)))
+        let next = self
+            .next
+            .take()
+            .filter(|key| key.starts_with(group_id.to_bytes()));
+        Ok(Next::Done((page, next.map(hex::encode))))
     }
 }
 
@@ -499,10 +512,20 @@ mod tests {
     }
 
     #[test]
-    fn cursors_round_trip() {
-        let marker = aruna_core::structs::storage::table_bucket::namespace_marker("tables", "ns");
-        assert_eq!(cursor_key(&key_cursor(&marker)), Some(marker));
-        assert_eq!(cursor_key("abc"), None);
-        assert_eq!(cursor_key("zz"), None);
+    fn cursors_stay_inside() {
+        // A cursor that is no hex, or that points into another group's rows, is refused.
+        let group = ulid::Ulid(7);
+        let inside = hex::encode(aruna_core::structs::storage::table_bucket::group_key(
+            group, "a",
+        ));
+        assert!(ListTablesOperation::new(Some(group), Some(&inside)).is_ok());
+        let other = hex::encode(aruna_core::structs::storage::table_bucket::group_key(
+            ulid::Ulid(8),
+            "a",
+        ));
+        let refused = |cursor: &str| ListTablesOperation::new(Some(group), Some(cursor)).err();
+        assert_eq!(refused(&other), Some(ReadTableError::BadCursor));
+        assert_eq!(refused("zz"), Some(ReadTableError::BadCursor));
+        assert_eq!(refused("abc"), Some(ReadTableError::BadCursor));
     }
 }

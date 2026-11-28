@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::errors::ConversionError;
+use crate::types::GroupId;
 use crate::user::id::UserId;
 
 pub const TABLES_PREFIX: &str = "_tables/";
@@ -36,6 +37,18 @@ impl TableBucket {
 /// The registration key of `bucket`.
 pub fn bucket_key(bucket: &str) -> Vec<u8> {
     bucket.as_bytes().to_vec()
+}
+
+/// The group index row of a table bucket: the group's id, then the bucket name.
+pub fn group_key(group_id: GroupId, bucket: &str) -> Vec<u8> {
+    let mut key = group_id.to_bytes().to_vec();
+    key.extend_from_slice(bucket.as_bytes());
+    key
+}
+
+/// The bucket name of a group index row key.
+pub fn group_bucket(key: &[u8]) -> Option<&str> {
+    std::str::from_utf8(key.get(16..)?).ok()
 }
 
 /// The create marker of a namespace: a write-conflict fence between creating a table in it and
@@ -410,6 +423,8 @@ mod tests {
     fn markers_stay_apart() {
         assert!(namespace_marker("tables", "ns").starts_with(&bucket_prefix("tables")));
         assert!(!namespace_marker("tables2", "ns").starts_with(&bucket_prefix("tables")));
+        let row = group_key(ulid::Ulid(7), "tables");
+        assert_eq!(group_bucket(&row), Some("tables"));
         assert!(valid_name("sensor_2026") && !valid_name("Sensor") && !valid_name(""));
     }
 }

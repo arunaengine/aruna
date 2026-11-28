@@ -202,6 +202,7 @@ pub async fn list_table_buckets(
     let path = group_permission_path(state.get_realm_id(), group_id, state.get_node_id());
     ensure_permission(&state, &auth, path, Permission::READ).await?;
     let list = ListTablesOperation::new(Some(group_id), params.cursor.as_deref());
+    let list = list.map_err(|_| ServerError::BadRequestReason("the cursor is not valid".into()))?;
     let context = state.get_ctx();
     let listed = drive(list, context.as_ref()).await;
     let (rows, next_cursor) = listed.map_err(|error| ServerError::InternalError(error.into()))?;

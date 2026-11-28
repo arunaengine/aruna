@@ -177,8 +177,11 @@ pub async fn sweep(state: &ServerState) -> usize {
     let mut collected = 0;
     let mut cursor = None;
     loop {
-        let list = ListTablesOperation::new(None, cursor.as_deref());
-        let Ok((buckets, next)) = drive(list, state.get_ctx().as_ref()).await else {
+        let listed = match ListTablesOperation::new(None, cursor.as_deref()) {
+            Ok(list) => drive(list, state.get_ctx().as_ref()).await,
+            Err(error) => Err(error),
+        };
+        let Ok((buckets, next)) = listed else {
             tracing::warn!("The table buckets could not be listed for collection");
             return collected;
         };

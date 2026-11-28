@@ -305,6 +305,8 @@ pub const RECEIPT_EXPIRY_KEYSPACE: &str = "table_receipt_expiry";
 pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
 /// Table bucket registrations by bucket name.
 pub const TABLE_BUCKET_KEYSPACE: &str = "table_buckets";
+/// The table buckets of each group, by group id and bucket name.
+pub const TABLE_GROUP_KEYSPACE: &str = "table_bucket_groups";
 /// Namespace create markers by bucket and namespace.
 pub const TABLE_MARKER_KEYSPACE: &str = "table_namespace_markers";
 /// Retired table metadata roots and dropped tables, by bucket, namespace, table and retirement
@@ -829,6 +831,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     RECEIPT_EXPIRY_KEYSPACE,
     RESULT_EXPIRY_KEYSPACE,
     TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE,
     TABLE_MARKER_KEYSPACE,
     TABLE_RETIREMENT_KEYSPACE,
     JOB_COMMIT_KEYSPACE,

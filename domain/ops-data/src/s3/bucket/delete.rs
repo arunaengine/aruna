@@ -17,7 +17,7 @@ use aruna_core::keyspaces::{
     IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
     MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
     RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_MARKER_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE,
     TABLE_RETIREMENT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
@@ -37,7 +37,7 @@ use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyRecord};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::multipart::MultipartUpload;
-use aruna_core::structs::storage::table_bucket::bucket_prefix;
+use aruna_core::structs::storage::table_bucket::{bucket_prefix, group_key};
 use aruna_core::structs::storage::usage::{UsageDelta, usage_bucket_key};
 use aruna_core::structs::sync_relationship::{
     SyncRelationship, sync_relationship_key, sync_relationship_prefix,
@@ -491,6 +491,8 @@ impl DeleteBucketOperation {
         if let Some(group_id) = self.group_id {
             let key = crate::s3::bucket::key::rows::group_bucket_key(group_id, &self.bucket);
             deletes.push((GROUP_ENCRYPTED_KEYSPACE.to_string(), key));
+            let index = group_key(group_id, &self.bucket).into();
+            deletes.push((TABLE_GROUP_KEYSPACE.to_string(), index));
         }
         if let Some(bucket_id) = self.bucket_id {
             let id: Key = bucket_id.to_bytes().to_vec().into();
@@ -1228,14 +1230,16 @@ mod test {
             compression: Compression::Off,
             distribution: None,
         };
-        let create = CreateBucketOperation::new("lake".to_string(), info).as_table();
+        let create = CreateBucketOperation::new("lake".to_string(), info.clone()).as_table();
         drive(create, &driver_ctx).await.unwrap();
+        let index = aruna_core::structs::storage::table_bucket::group_key(info.group_id, "lake");
         let rows = [
             (TABLE_MARKER_KEYSPACE, namespace_marker("lake", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
                 retirement_key(("lake", "ns", "t"), 1, [1; 16]),
             ),
+            (TABLE_GROUP_KEYSPACE, index),
             (TABLE_MARKER_KEYSPACE, namespace_marker("lake2", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
@@ -1268,7 +1272,7 @@ mod test {
             else {
                 panic!("missing read result");
             };
-            assert_eq!(value.is_some(), index >= 2, "row {index} of {key_space}");
+            assert_eq!(value.is_some(), index >= 3, "row {index} of {key_space}");
         }
     }
 
