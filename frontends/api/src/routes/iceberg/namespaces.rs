@@ -54,12 +54,10 @@ pub(super) fn marker_fence(
     namespace: &str,
     marker: Option<Value>,
 ) -> (Vec<Guard>, Vec<(String, Key)>) {
-    let key: Key = namespace_marker(bucket, namespace).into();
     let space = TABLE_MARKER_KEYSPACE.to_string();
-    (
-        vec![(space.clone(), key.clone(), marker)],
-        vec![(space, key)],
-    )
+    let key: Key = namespace_marker(bucket, namespace).into();
+    let guard = (space.clone(), key.clone(), marker);
+    (vec![guard], vec![(space, key)])
 }
 
 /// The namespace marker, read before a guarded change.

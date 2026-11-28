@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod audit_retry;
+pub mod catalog;
 pub mod checked_rename;
 pub mod commit;
 pub mod compression;
