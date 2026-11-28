@@ -8,6 +8,7 @@ pub mod compute;
 pub mod copy_files;
 pub mod credential;
 pub mod finalize;
+pub mod finish_table;
 pub mod input_view;
 pub mod inputs;
 pub mod inventory;
