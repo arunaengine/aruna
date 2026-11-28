@@ -77,18 +77,20 @@ fn grants_stay_narrow() {
         compression: aruna_core::structs::storage::format::Compression::Off,
         distribution: None,
     };
-    let bearer = ValidatedBearer::new_for_test("token");
-
-    let grant = grant(
-        &auth,
-        Some(&bearer),
-        (&info, 9),
-        "data",
-        vec!["runs/a.csv".to_string()],
-    );
+    let token = TokenGrant {
+        token_hash: "hash".to_string(),
+        issuer: realm,
+        issued_at_secs: 0,
+        expires_at_secs: u64::MAX / 1000,
+        via: None,
+    };
+    let reach = vec![ReadReach::File("runs/a.csv".to_string())];
+    let grant = grant(&auth, token.clone(), (&info, 9), "data", reach);
 
     assert_eq!(grant.auth, auth);
+    assert_eq!(grant.owner, GrantOwner::Caller(token));
     assert!(grant.reads("data", Some("runs/a.csv")).is_some());
+    assert!(grant.reads("data", Some("runs/a.csv.bak")).is_none());
     assert!(grant.reads("data", Some("runs/b.csv")).is_none());
     assert!(grant.write.is_none());
     assert!(grant.reads.iter().all(|scope| scope.incarnation == 9));
@@ -111,10 +113,11 @@ fn readings_outlast_catalogs() {
         compression: aruna_core::structs::storage::format::Compression::Off,
         distribution: None,
     };
-    let keys = vec!["_tables/lab/runs/".to_string()];
-    let grant = reading_grant(&auth, None, (&info, 9), "tables", keys);
+    let keys = vec![ReadReach::Folder("_tables/lab/runs/".to_string())];
+    let before = unix_ms();
+    let grant = reading_grant(&auth, GrantOwner::Node, (&info, 9), "tables", keys);
     let lasting = READING_DEADLINE.as_millis() as u64;
-    assert!(grant.expires_at_ms >= grant.issued_at_ms + lasting);
+    assert!(grant.expires_at_ms >= before + lasting);
     assert!(grant.reads("tables", Some("_tables/lab/runs/x")).is_some());
 }
 

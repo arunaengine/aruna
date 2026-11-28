@@ -8,13 +8,15 @@ use crate::shared;
 use std::sync::Arc;
 
 use aruna_core::query::{
-    FileCompression, FileFormat, InputFile, IntentState, QueryCredentialRegistrar, QueryError,
-    QueryGrant, QueryRunner, QueryTask, ReadScope, ResultIntent, ResultScope, WorkClass,
+    FileCompression, FileFormat, GrantOwner, InputFile, IntentState, QueryCredentialRegistrar,
+    QueryError, QueryGrant, QueryRunner, QueryTask, ReadReach, ReadScope, ResultIntent,
+    ResultScope, WorkClass,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::transfer::result_expiry::{ExpireResultsOperation, OpenIntentOperation};
+use aruna_ops_identity::auth::error::token_grant;
 use aruna_query::supervisor::{QuerySupervisor, SupervisorConfig};
 use aruna_runner::driver::drive;
 use aws_sdk_s3::Client as S3Client;
@@ -302,8 +304,7 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
             intent: Some(intent.fence(intent_key)?),
         }),
         expires_at_ms: u64::MAX,
-        issued_at_ms: aruna_core::time::unix_timestamp_millis(),
-        node_owned: false,
+        owner: GrantOwner::Caller(token_grant(&tenant.token)?),
     });
     let worker = s3_client(
         &seed.query()?.endpoint,
@@ -352,12 +353,11 @@ async fn node_grants_read(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
             group_id,
             bucket: BUCKET.to_string(),
             incarnation,
-            prefix: Some("runs/a.csv".to_string()),
+            reach: ReadReach::File("runs/a.csv".to_string()),
         }],
         write: None,
         expires_at_ms: u64::MAX,
-        issued_at_ms: aruna_core::time::unix_timestamp_millis(),
-        node_owned: true,
+        owner: GrantOwner::Node,
     });
     let keys = S3Credentials {
         access_key_id: credential.access_key.clone(),
@@ -451,12 +451,11 @@ async fn worker_death_tolerated(seed: &SeedNode, tenant: &Tenant) -> TestResult<
             group_id,
             bucket: BUCKET.to_string(),
             incarnation,
-            prefix: Some("runs/a.csv".to_string()),
+            reach: ReadReach::File("runs/a.csv".to_string()),
         }],
         write: None,
         expires_at_ms: u64::MAX,
-        issued_at_ms: aruna_core::time::unix_timestamp_millis(),
-        node_owned: false,
+        owner: GrantOwner::Caller(token_grant(&tenant.token)?),
     };
     let task = QueryTask::Inspect {
         file: InputFile {

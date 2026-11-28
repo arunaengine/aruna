@@ -82,8 +82,7 @@ mod tests {
             reads: Vec::new(),
             write: None,
             expires_at_ms: 1,
-            issued_at_ms: 0,
-            node_owned: false,
+            owner: aruna_core::query::GrantOwner::Node,
         };
 
         let credential = keys.register(grant.clone());

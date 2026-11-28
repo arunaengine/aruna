@@ -8,11 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_core::query::{
-    ColumnInfo, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
-    QueryGrant, QueryOutput, QueryTask, ReadScope, ResultFormat, ResultIntent, ResultScope,
-    ResultTarget, RowGroupInfo, WorkClass,
+    ColumnInfo, FileCompression, FileFormat, FileReport, GrantOwner, InputFile, InputTable,
+    QueryError, QueryGrant, QueryOutput, QueryTask, ReadReach, ReadScope, ResultFormat,
+    ResultIntent, ResultScope, ResultTarget, RowGroupInfo, WorkClass,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
@@ -31,6 +32,8 @@ use ulid::Ulid;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+
+use aruna_ops_identity::auth::error::token_grant;
 
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -233,7 +236,8 @@ pub(crate) async fn inspect_file(
     let file = input_file(&bucket, &params.key, params.version_id.clone())?;
     authorize_read(state, auth, &info, &bucket, &params.key).await?;
     let scope = (&info, incarnation);
-    let grant = grant(auth, bearer, scope, &bucket, vec![params.key.clone()]);
+    let reach = vec![ReadReach::File(params.key.clone())];
+    let grant = grant(auth, caller_token(bearer)?, scope, &bucket, reach);
     let task = QueryTask::Inspect {
         file,
         offset: params.offset,
@@ -483,7 +487,13 @@ pub(crate) async fn answer_admitted(
         tables,
         keys,
     } = admitted;
-    let mut grant = grant(auth, bearer, (&info, incarnation), &bucket, keys);
+    let mut grant = grant(
+        auth,
+        caller_token(bearer)?,
+        (&info, incarnation),
+        &bucket,
+        keys,
+    );
     let inline_max_bytes = request.inline_max_bytes.unwrap_or(INLINE_MAX_BYTES);
     let query_id = Ulid::generate();
     let (target, expires_at_ms) = match &request.output {
@@ -559,12 +569,12 @@ pub(crate) async fn answer_admitted(
 }
 
 /// The tables of one bucket a statement may read, each file authorized for the caller, and the
-/// keys a worker grant must cover.
+/// files and table roots a worker grant must cover.
 pub(crate) struct AdmittedTables {
     pub info: BucketInfo,
     pub incarnation: u128,
     pub tables: Vec<InputTable>,
-    pub keys: Vec<String>,
+    pub keys: Vec<ReadReach>,
 }
 
 pub(crate) async fn admit_tables(
@@ -585,7 +595,7 @@ pub(crate) async fn admit_tables(
         {
             let source = (table.as_str(), *snapshot_id, release.as_deref());
             let (input, root) = sql_input(state, auth, bucket, source).await?;
-            keys.push(root);
+            keys.push(ReadReach::Folder(root));
             tables.push(InputTable {
                 alias: alias.clone(),
                 files: Vec::new(),
@@ -596,7 +606,7 @@ pub(crate) async fn admit_tables(
         let files = resolve(state, &info, bucket, source).await?;
         for file in &files {
             authorize_read(state, auth, &info, bucket, &file.key).await?;
-            keys.push(file.key.clone());
+            keys.push(ReadReach::File(file.key.clone()));
         }
         tables.push(InputTable {
             alias: alias.clone(),
@@ -616,26 +626,21 @@ pub(crate) async fn admit_tables(
 pub(crate) async fn run_planning(
     state: &ServerState,
     (auth, bearer): (&AuthContext, Option<&ValidatedBearer>),
-    reads: Vec<(&BucketInfo, u128, &str, Vec<String>)>,
+    reads: Vec<(&BucketInfo, u128, &str, Vec<ReadReach>)>,
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let context = state.get_ctx();
-    let runner = context.query_handle.as_ref().ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
-    })?;
+    let token = caller_token(bearer)?;
     let mut scopes = Vec::new();
     let mut planning: Option<QueryGrant> = None;
     for (info, incarnation, bucket, keys) in reads {
-        let grant = reading_grant(auth, bearer, (info, incarnation), bucket, keys);
+        let owner = GrantOwner::Caller(token.clone());
+        let grant = reading_grant(auth, owner, (info, incarnation), bucket, keys);
         scopes.extend(grant.reads.iter().cloned());
         planning.get_or_insert(grant);
     }
     let mut grant = planning.ok_or_else(|| ServerError::BadRequestReason("no input".into()))?;
     grant.reads = scopes;
-    runner
-        .run(WorkClass::Maintenance, grant, task)
-        .await
-        .map_err(query_error)
+    run_class(state, WorkClass::Maintenance, grant, task).await
 }
 
 /// Distinguishes an absent field from an explicit `null`.
@@ -782,52 +787,56 @@ fn unix_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// The caller's authority narrowed to `keys` of `bucket`, ending with the bearer token.
-fn grant(
-    auth: &AuthContext,
-    bearer: Option<&ValidatedBearer>,
-    (info, incarnation): (&BucketInfo, u128),
-    bucket: &str,
-    keys: Vec<String>,
-) -> QueryGrant {
-    let now = unix_ms();
-    let deadline = now + INTERACTIVE_DEADLINE.as_millis() as u64 * 2;
-    let bearer_end = bearer.map_or(u64::MAX, |bearer| {
-        bearer.expires_at_secs().saturating_mul(1000)
-    });
-    QueryGrant {
-        auth: auth.clone(),
-        reads: (keys.into_iter())
-            .map(|key| ReadScope {
-                group_id: info.group_id,
-                bucket: bucket.to_string(),
-                incarnation,
-                prefix: Some(key),
-            })
-            .collect(),
-        write: None,
-        expires_at_ms: deadline.min(bearer_end),
-        issued_at_ms: now,
-        node_owned: false,
+/// The token the caller's request validated; a worker request rechecks it each time.
+pub(crate) fn caller_token(bearer: Option<&ValidatedBearer>) -> ServerResult<TokenGrant> {
+    let bearer = bearer.ok_or(ServerError::Unauthorized)?;
+    token_grant(bearer.as_str()).map_err(|_| ServerError::Unauthorized)
+}
+
+/// The end of a grant `lasting` from now: never past a caller's own token.
+fn grant_end(owner: &GrantOwner, lasting: Duration) -> u64 {
+    let deadline = unix_ms() + lasting.as_millis() as u64 * 2;
+    match owner {
+        GrantOwner::Caller(token) => deadline.min(token.expires_at_secs.saturating_mul(1000)),
+        GrantOwner::Node => deadline,
     }
 }
 
-/// A grant for a table read or job plan, lasting as long as a maintenance slot may run, never
-/// past the caller's own token.
-fn reading_grant(
+/// The caller's authority narrowed to `reach` of `bucket`, ending with its token.
+fn grant(
     auth: &AuthContext,
-    bearer: Option<&ValidatedBearer>,
+    token: TokenGrant,
     scope: (&BucketInfo, u128),
     bucket: &str,
-    keys: Vec<String>,
+    reach: Vec<ReadReach>,
 ) -> QueryGrant {
-    let mut grant = grant(auth, bearer, scope, bucket, keys);
-    let bearer_end = bearer.map_or(u64::MAX, |bearer| {
-        bearer.expires_at_secs().saturating_mul(1000)
-    });
-    let deadline = grant.issued_at_ms + READING_DEADLINE.as_millis() as u64 * 2;
-    grant.expires_at_ms = deadline.min(bearer_end);
+    let owner = GrantOwner::Caller(token);
+    let mut grant = reading_grant(auth, owner, scope, bucket, reach);
+    grant.expires_at_ms = grant_end(&grant.owner, INTERACTIVE_DEADLINE);
     grant
+}
+
+/// A grant for a table read or job plan, lasting as long as a maintenance slot may run.
+pub(crate) fn reading_grant(
+    auth: &AuthContext,
+    owner: GrantOwner,
+    (info, incarnation): (&BucketInfo, u128),
+    bucket: &str,
+    reach: Vec<ReadReach>,
+) -> QueryGrant {
+    let reads = reach.into_iter().map(|reach| ReadScope {
+        group_id: info.group_id,
+        bucket: bucket.to_string(),
+        incarnation,
+        reach,
+    });
+    QueryGrant {
+        auth: auth.clone(),
+        reads: reads.collect(),
+        write: None,
+        expires_at_ms: grant_end(&owner, READING_DEADLINE),
+        owner,
+    }
 }
 
 /// A result's empty-head and expiry fences hold only on this node, so a distributed bucket,
@@ -933,58 +942,64 @@ async fn result_scope(
 }
 
 async fn run(state: &ServerState, grant: QueryGrant, task: QueryTask) -> ServerResult<QueryOutput> {
+    run_class(state, WorkClass::Interactive, grant, task).await
+}
+
+async fn run_class(
+    state: &ServerState,
+    class: WorkClass,
+    grant: QueryGrant,
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
     let context = state.get_ctx();
     let runner = context.query_handle.as_ref().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
-    runner
-        .run(WorkClass::Interactive, grant, task)
-        .await
-        .map_err(query_error)
+    runner.run(class, grant, task).await.map_err(query_error)
 }
 
 /// Runs a catalog task in a slot SQL never takes; the grant admits no read or write.
 pub(crate) async fn run_catalog(
     state: &ServerState,
-    auth: &AuthContext,
+    (auth, token): (&AuthContext, &TokenGrant),
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let context = state.get_ctx();
-    let runner = context.query_handle.as_ref().ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
-    })?;
-    let now = unix_ms();
+    let owner = GrantOwner::Caller(token.clone());
     let grant = QueryGrant {
         auth: auth.clone(),
         reads: Vec::new(),
         write: None,
-        expires_at_ms: now + INTERACTIVE_DEADLINE.as_millis() as u64,
-        issued_at_ms: now,
-        node_owned: false,
+        expires_at_ms: grant_end(&owner, INTERACTIVE_DEADLINE),
+        owner,
     };
-    let output = runner.run(WorkClass::Catalog, grant, task).await;
-    output.map_err(query_error)
+    run_class(state, WorkClass::Catalog, grant, task).await
 }
 
-/// Runs a task that reads the files below `root` of `bucket` in a maintenance slot; a
-/// node-owned run is the node's own collection, reading without a caller's permissions.
+/// Runs a task that reads the files below `root` of `bucket` in a maintenance slot, as the
+/// caller whose token `token` is.
 pub(crate) async fn run_reading(
-    (state, auth, node_owned): (&ServerState, &AuthContext, bool),
+    (state, auth, token): (&ServerState, &AuthContext, &TokenGrant),
     scope: (&BucketInfo, u128),
     (bucket, root): (&str, &str),
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let context = state.get_ctx();
-    let runner = context.query_handle.as_ref().ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
-    })?;
-    let mut grant = reading_grant(auth, None, scope, bucket, vec![root.to_string()]);
-    grant.node_owned = node_owned;
-    let output = runner.run(WorkClass::Maintenance, grant, task).await;
-    output.map_err(query_error)
+    let owner = GrantOwner::Caller(token.clone());
+    run_owned((state, auth, owner), scope, (bucket, root), task).await
 }
 
-fn query_error(error: QueryError) -> ServerError {
+/// Runs a table read as `owner`: a caller, or the node for its own collection.
+pub(crate) async fn run_owned(
+    (state, auth, owner): (&ServerState, &AuthContext, GrantOwner),
+    scope: (&BucketInfo, u128),
+    (bucket, root): (&str, &str),
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
+    let reach = vec![ReadReach::Folder(root.to_string())];
+    let grant = reading_grant(auth, owner, scope, bucket, reach);
+    run_class(state, WorkClass::Maintenance, grant, task).await
+}
+
+pub(crate) fn query_error(error: QueryError) -> ServerError {
     match error {
         QueryError::Refused(reason) => ServerError::BadRequestReason(reason),
         QueryError::Taken(reason) => ServerError::PreconditionFailed(reason),

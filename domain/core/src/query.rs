@@ -9,18 +9,52 @@ use ulid::Ulid;
 
 use crate::errors::ConversionError;
 use crate::structs::identity::auth::AuthContext;
+use crate::structs::storage::backend_import::TokenGrant;
 
 /// Access key prefix of the in-memory credentials query workers sign loopback requests with.
 pub const QUERY_KEY_PREFIX: &str = "AQRY";
 
-/// What a query credential may read: one bucket of one group, below an optional prefix.
+/// What a query credential may read: one bucket of one group, or the keys of it `reach` names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadScope {
     pub group_id: Ulid,
     pub bucket: String,
     /// The bucket's incarnation at admission; a bucket recreated under the name is another one.
     pub incarnation: u128,
-    pub prefix: Option<String>,
+    pub reach: ReadReach,
+}
+
+/// The keys of a bucket a read scope admits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReadReach {
+    /// Every key of the bucket.
+    Bucket,
+    /// Exactly one key, never a longer one that starts with it.
+    File(String),
+    /// Every key below a folder, such as a table root ending in `/`.
+    Folder(String),
+}
+
+impl ReadReach {
+    /// Whether a request for `key`, or for the bucket itself when `None`, is inside.
+    pub fn admits(&self, key: Option<&str>) -> bool {
+        match (self, key) {
+            (Self::Bucket, _) => true,
+            (Self::File(file), Some(key)) => key == file,
+            (Self::Folder(folder), Some(key)) => key.starts_with(folder.as_str()),
+            (Self::File(_) | Self::Folder(_), None) => false,
+        }
+    }
+}
+
+/// Whom a query grant acts for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantOwner {
+    /// The caller, through the token its request validated; every request rechecks it.
+    Caller(TokenGrant),
+    /// The node itself, for its own table collection: it reads its scopes without a user's
+    /// permissions and never writes. No route hands such a grant to a caller.
+    Node,
 }
 
 /// The single object a query may create: a fresh key, fenced by its expiry intent when it has one.
@@ -117,25 +151,18 @@ pub struct QueryGrant {
     pub write: Option<ResultScope>,
     /// Never later than the caller's own credential expiry.
     pub expires_at_ms: u64,
-    /// When the caller's own credential was issued; a later user cutoff refuses the grant.
-    pub issued_at_ms: u64,
-    /// Issued by the node for its own table collection: it reads its scopes without a user's
-    /// permissions and never writes. No route hands such a grant to a caller.
-    #[serde(default)]
-    pub node_owned: bool,
+    pub owner: GrantOwner,
 }
 
 impl QueryGrant {
     /// Whether the grant lets the worker read `key` of `bucket`.
     pub fn reads(&self, bucket: &str, key: Option<&str>) -> Option<&ReadScope> {
-        self.reads.iter().find(|scope| {
-            scope.bucket == bucket
-                && match (scope.prefix.as_deref(), key) {
-                    (None, _) => true,
-                    (Some(prefix), Some(key)) => key.starts_with(prefix),
-                    (Some(_), None) => false,
-                }
-        })
+        (self.reads.iter()).find(|scope| scope.bucket == bucket && scope.reach.admits(key))
+    }
+
+    /// Whether the node itself owns the grant.
+    pub fn node_owned(&self) -> bool {
+        self.owner == GrantOwner::Node
     }
 }
 
@@ -517,11 +544,11 @@ mod tests {
 
     #[test]
     fn grants_bound_reads() {
-        let scope = |prefix: Option<&str>| ReadScope {
+        let scope = |reach: ReadReach| ReadScope {
             group_id: Ulid(1),
             bucket: "data".to_string(),
             incarnation: 7,
-            prefix: prefix.map(str::to_string),
+            reach,
         };
         let grant = QueryGrant {
             auth: AuthContext::new(
@@ -530,16 +557,29 @@ mod tests {
                 )),
                 crate::structs::identity::realm::RealmId::from_bytes([1; 32]),
             ),
-            reads: vec![scope(Some("runs/"))],
+            reads: vec![scope(ReadReach::Folder("runs/".into()))],
             write: None,
             expires_at_ms: 1,
-            issued_at_ms: 0,
-            node_owned: false,
+            owner: GrantOwner::Node,
         };
         assert!(grant.reads("data", Some("runs/a.csv")).is_some());
         assert!(grant.reads("data", Some("other/a.csv")).is_none());
         assert!(grant.reads("data", None).is_none());
         assert!(grant.reads("else", Some("runs/a.csv")).is_none());
+    }
+
+    #[test]
+    fn files_match_exactly() {
+        // A file grant never admits a longer key that merely starts with the file's key.
+        let file = ReadReach::File("runs/a.csv".into());
+        assert!(file.admits(Some("runs/a.csv")));
+        assert!(!file.admits(Some("runs/a.csv.bak")));
+        assert!(!file.admits(Some("runs/a.csv/x")));
+        assert!(!file.admits(None));
+        let folder = ReadReach::Folder("_tables/lab/runs/x/".into());
+        assert!(folder.admits(Some("_tables/lab/runs/x/data/p.parquet")));
+        assert!(!folder.admits(Some("_tables/lab/runs/xy/data/p.parquet")));
+        assert!(ReadReach::Bucket.admits(None));
     }
 
     #[test]

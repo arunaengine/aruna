@@ -13,6 +13,7 @@ use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::ExecutionSpec;
 use crate::structs::execution::job::local::job_record_key;
 use crate::structs::identity::auth::AuthContext;
+use crate::structs::storage::backend_import::TokenGrant;
 use crate::types::Key;
 use crate::user::id::UserId;
 
@@ -44,6 +45,8 @@ pub struct TableJob {
     pub prefix: String,
     /// The caller as admitted, restrictions and session included; the finish acts as it.
     pub auth: AuthContext,
+    /// The token the admitting request validated; the finish reads only while it holds.
+    pub grant: TokenGrant,
 }
 
 impl TableJob {

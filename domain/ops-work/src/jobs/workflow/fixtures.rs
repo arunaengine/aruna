@@ -185,6 +185,13 @@ pub(super) fn table_spec() -> ExecutionSpec {
         workspace: BUCKET.to_string(),
         prefix: "jobs/q/".to_string(),
         auth: aruna_core::structs::identity::auth::AuthContext::new(record().created_by, realm()),
+        grant: aruna_core::structs::storage::backend_import::TokenGrant {
+            token_hash: "hash".to_string(),
+            issuer: realm(),
+            issued_at_secs: 0,
+            expires_at_secs: u64::MAX,
+            via: None,
+        },
     };
     let mut spec = spec();
     let tag = job.to_tag().expect("the test job encodes");

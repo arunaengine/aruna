@@ -64,8 +64,7 @@ fn grant() -> QueryGrant {
         reads: Vec::new(),
         write: None,
         expires_at_ms: u64::MAX,
-        issued_at_ms: 0,
-        node_owned: false,
+        owner: aruna_core::query::GrantOwner::Node,
     }
 }
 

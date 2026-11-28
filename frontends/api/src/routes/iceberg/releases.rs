@@ -15,6 +15,7 @@ use aruna_ops_data::transfer::release::BucketScope;
 use aruna_ops_data::transfer::release::publish::{
     PublishError, PublishInput, PublishReleaseOperation, ReleaseSpec,
 };
+use aruna_ops_identity::auth::error::token_grant;
 use aruna_runner::driver::{drive, node_routing};
 use serde_json::Value;
 use ulid::Ulid;
@@ -76,7 +77,9 @@ pub(crate) async fn publish(
         all_snapshots: false,
     };
     let scope = (&warehouse.info, warehouse.registration.incarnation);
-    let output = run_reading((state, auth, false), scope, (bucket, &root), task).await?;
+    let token = bearer.as_deref().ok_or(ServerError::Unauthorized)?;
+    let token = token_grant(token).map_err(|_| ServerError::Unauthorized)?;
+    let output = run_reading((state, auth, &token), scope, (bucket, &root), task).await?;
     let QueryOutput::Files { files } = output else {
         return Err(internal("the worker answered another task").into());
     };

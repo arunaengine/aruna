@@ -15,7 +15,7 @@ use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
 use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
-use aruna_core::query::QueryGrant;
+use aruna_core::query::{GrantOwner, QueryGrant};
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
@@ -297,7 +297,7 @@ impl S3Access for AuthProvider {
         }
 
         // A node-owned grant reads only the scopes and incarnation it was admitted with.
-        if let Some(grant) = query_grant.as_ref().filter(|grant| grant.node_owned) {
+        if let Some(grant) = query_grant.as_ref().filter(|grant| grant.node_owned()) {
             cx.extensions_mut().insert(user_access);
             cx.extensions_mut().insert(grant.clone());
             if let Some(key) = object_key {
@@ -1119,11 +1119,11 @@ impl AuthProvider {
             return Err(s3_error!(AccessDenied, "Credential has expired"));
         }
         let user_id = grant.auth.user_id;
-        if grant.node_owned && !matches!(action, Action::Read) {
+        if grant.node_owned() && !matches!(action, Action::Read) {
             return Err(s3_error!(AccessDenied, "The node's collection only reads"));
         }
         // The node's own collection acts for no user, so no account state or cutoff applies.
-        if !grant.node_owned {
+        if let GrantOwner::Caller(token) = &grant.owner {
             self.check_status(&user_id).await?;
             let cutoff = drive(
                 UserCutoffOperation::new(self.realm_id, &user_id),
@@ -1132,7 +1132,7 @@ impl AuthProvider {
             let cutoff = cutoff
                 .await
                 .map_err(|_| s3_error!(ServiceUnavailable, "Revocation state is unavailable"))?;
-            if cutoff.is_some_and(|cutoff| grant.issued_at_ms / 1000 < cutoff) {
+            if cutoff.is_some_and(|cutoff| token.issued_at_secs < cutoff) {
                 return Err(s3_error!(AccessDenied, "Credential has been revoked"));
             }
         }
@@ -1359,8 +1359,7 @@ mod tests {
             reads: Vec::new(),
             write: None,
             expires_at_ms: u64::MAX,
-            issued_at_ms: 0,
-            node_owned: false,
+            owner: GrantOwner::Node,
         };
         let built = AuthContext::new(user, realm);
         assert_eq!(

@@ -868,8 +868,7 @@ mod tests {
             reads: Vec::new(),
             write: None,
             expires_at_ms: u64::MAX,
-            issued_at_ms: 0,
-            node_owned: false,
+            owner: aruna_core::query::GrantOwner::Node,
         };
         let mut extensions = http::Extensions::new();
         assert!(unforwarded_result(&extensions).is_ok());

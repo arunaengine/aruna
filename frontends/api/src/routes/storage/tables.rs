@@ -32,7 +32,7 @@ use utoipa_axum::routes;
 use super::bucket::metadata::BucketIdentifierBody;
 use super::query::{
     AdmittedTables, InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, admit_tables,
-    answer_admitted, readable_bucket, run_planning,
+    answer_admitted, caller_token, readable_bucket, run_planning,
 };
 use super::table_jobs::{
     Draft, JobResources, QueryJobAccepted, TARGET_BYTES, executor_here, group_write, job_prefix,
@@ -44,7 +44,7 @@ use crate::routes::iceberg::finish::job_target;
 use crate::routes::iceberg::{gc, releases, sql_input};
 use crate::server::state::ServerState;
 use aruna_core::query::InputTable;
-use aruna_core::query::{IcebergInput, JobPlan, QueryTask};
+use aruna_core::query::{IcebergInput, JobPlan, QueryTask, ReadReach};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
 
@@ -288,7 +288,7 @@ pub async fn inspect_table(
             files: Vec::new(),
             iceberg: Some(input.clone()),
         }],
-        keys: vec![root],
+        keys: vec![ReadReach::Folder(root)],
     };
     let request = SqlRequest {
         sql: format!("SELECT * FROM sampled LIMIT {}", params.rows.unwrap_or(50)),
@@ -467,6 +467,7 @@ pub struct TableGcReport {
 pub async fn collect_table(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
     Json(request): Json<TableGcRequest>,
 ) -> ServerResult<Json<TableGcReport>> {
@@ -478,7 +479,8 @@ pub async fn collect_table(
     let expire =
         (request.expire_after_hours).map(|hours| now.saturating_sub(hours.saturating_mul(hour)));
     let target = (bucket.as_str(), namespace.as_str(), table.as_str());
-    let report = gc::collect((&state, &auth), target, (grace, expire)).await?;
+    let token = caller_token(bearer.as_ref())?;
+    let report = gc::collect((&state, &auth, &token), target, (grace, expire)).await?;
     Ok(Json(TableGcReport {
         expired_snapshots: report.expired_snapshots,
         purged: report.purged,
@@ -548,7 +550,7 @@ async fn table_job(
         &target.info,
         target.incarnation,
         bucket,
-        vec![target.root.clone()],
+        vec![ReadReach::Folder(target.root.clone())],
     )];
     reads.extend(extra.iter().map(|(info, incarnation, bucket, keys)| {
         (info, *incarnation, bucket.as_str(), keys.clone())
@@ -571,6 +573,7 @@ async fn table_job(
         workspace: workspace.clone(),
         prefix: prefix.clone(),
         auth: auth.clone(),
+        grant: caller_token(bearer.as_ref())?,
     };
     let draft = Draft {
         group_id: target.info.group_id,
@@ -588,7 +591,7 @@ type ReadKeys = (
     aruna_core::structs::storage::blob::BucketInfo,
     u128,
     String,
-    Vec<String>,
+    Vec<ReadReach>,
 );
 
 #[utoipa::path(

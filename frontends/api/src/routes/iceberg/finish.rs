@@ -19,7 +19,7 @@ use aruna_core::types::Value;
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
 use aruna_ops_data::s3::bucket::table::CommitRowsOperation;
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
-use aruna_ops_identity::auth::bearer_token::AccountDeactivatedOperation;
+use aruna_ops_identity::auth::bearer_token::{AccountDeactivatedOperation, GrantValidOperation};
 use aruna_runner::driver::drive;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -93,6 +93,17 @@ pub async fn finish_job(state: &ServerState, request: TableFinish) -> Result<(),
     {
         Ok(false) => {}
         Ok(true) => return Err(refused("the job's owner is deactivated")),
+        Err(error) => return Err(retry(error)),
+    }
+    // Every read the commit makes acts with the token that admitted the job.
+    let context = state.get_ctx();
+    let valid = drive(
+        GrantValidOperation::new(&job.grant, &auth.user_id),
+        &context,
+    );
+    match valid.await {
+        Ok(true) => {}
+        Ok(false) => return Err(refused("the token that admitted the job no longer holds")),
         Err(error) => return Err(retry(error)),
     }
     let warehouse = Warehouse::open(state, &auth, &job.bucket).await;
@@ -296,7 +307,7 @@ async fn commit_once(
     let scope = (&warehouse.info, warehouse.registration.incarnation);
     let auth = warehouse.auth;
     let output = run_reading(
-        (state, auth, false),
+        (state, auth, &job.grant),
         scope,
         (&warehouse.bucket, &root),
         task,
@@ -357,7 +368,8 @@ async fn commit_once(
     };
     let receipt = receipt.to_bytes().map_err(retry)?;
     let before = current.metadata_location.as_str();
-    let files = file_guards(warehouse, &root, (before, &next.metadata_location)).await;
+    let next_location = next.metadata_location.as_str();
+    let files = file_guards((warehouse, &job.grant), &root, (before, next_location)).await;
     let files = files.map_err(judged)?;
     let bytes = next.to_json().map_err(retry)?;
     // A heartbeat that rewrote the job row only reruns the move, never the commit.

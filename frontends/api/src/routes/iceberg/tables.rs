@@ -8,6 +8,7 @@ use std::sync::Arc;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, TABLE_RETIREMENT_KEYSPACE};
 use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::table_bucket::{
     RetiredKind, RetirementEntry, TABLES_PREFIX, TablePointer, namespace_key, pointer_key,
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use super::namespaces::{is_raced, marker, marker_fence};
-use super::{Answer, IcebergError, Warehouse, internal, namespace_name};
+use super::{Answer, CallerToken, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
 use crate::routes::storage::query::{run_catalog, run_reading};
@@ -116,13 +117,13 @@ pub(super) async fn metadata(warehouse: &Warehouse<'_>, pointer: &TablePointer) 
 /// Guards on every file `next` reaches that `before` does not: each lies in the table at `root`
 /// and has a live head, which the pointer move then requires as read here.
 pub(super) async fn file_guards(
-    warehouse: &Warehouse<'_>,
+    (warehouse, token): (&Warehouse<'_>, &TokenGrant),
     root: &str,
     (before, next): (&str, &str),
 ) -> Answer<Vec<(String, Key, Option<Key>)>> {
-    let known = reachable(warehouse, root, before).await?;
+    let known = reachable(warehouse, token, root, before).await?;
     let mut guards = Vec::new();
-    for key in reachable(warehouse, root, next).await? {
+    for key in reachable(warehouse, token, root, next).await? {
         if known.contains(&key) {
             continue;
         }
@@ -162,6 +163,7 @@ pub(super) async fn file_guards(
 /// refused unless it is a key below `root` of this bucket.
 async fn reachable(
     warehouse: &Warehouse<'_>,
+    token: &TokenGrant,
     root: &str,
     location: &str,
 ) -> Answer<std::collections::BTreeSet<String>> {
@@ -174,7 +176,7 @@ async fn reachable(
         all_snapshots: true,
     };
     let scope = (&warehouse.info, warehouse.registration.incarnation);
-    let reading = (warehouse.state, warehouse.auth, warehouse.system);
+    let reading = (warehouse.state, warehouse.auth, token);
     let output = run_reading(reading, scope, (&warehouse.bucket, root), task).await;
     let unreadable = |error: ServerError| {
         IcebergError::bad(format!(
@@ -253,6 +255,7 @@ pub(super) async fn list(
 pub(super) async fn create(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
+    CallerToken(token): CallerToken,
     Path((prefix, namespace)): Path<(String, String)>,
     Json(request): Json<Value>,
 ) -> Answer<Json<Value>> {
@@ -294,7 +297,8 @@ pub(super) async fn create(
         location: warehouse.location(root.trim_end_matches('/')),
         table_uuid: table_uuid.clone(),
     };
-    let (key, json) = built(&warehouse, run_catalog(&state, &auth, task).await?, &root)?;
+    let built_output = run_catalog(&state, (&auth, &token), task).await?;
+    let (key, json) = built(&warehouse, built_output, &root)?;
     let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
         operation.create_only()
     });
@@ -373,6 +377,7 @@ pub(super) async fn exists(
 pub(super) async fn commit(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
+    CallerToken(token): CallerToken,
     Path((prefix, namespace, table)): TablePath,
     Json(request): Json<Value>,
 ) -> Answer<Json<Value>> {
@@ -381,7 +386,7 @@ pub(super) async fn commit(
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;
-    let (location, json) = apply(&warehouse, (namespace, table), &request).await?;
+    let (location, json) = apply(&warehouse, &token, (namespace, table), &request).await?;
     Ok(Json(json!({
         "metadata-location": location,
         "metadata": serde_json::from_str::<Value>(&json).map_err(internal)?,
@@ -392,6 +397,7 @@ pub(super) async fn commit(
 /// the replaced metadata file in the same transaction; answers the new metadata and its file.
 pub(super) async fn apply(
     warehouse: &Warehouse<'_>,
+    token: &TokenGrant,
     (namespace, table): (&str, &str),
     request: &Value,
 ) -> Answer<(String, String)> {
@@ -405,7 +411,7 @@ pub(super) async fn apply(
         commit: request.to_string(),
     };
     let root = table_root(namespace, table, &current.table_uuid);
-    let output = run_catalog(warehouse.state, warehouse.auth, task).await?;
+    let output = run_catalog(warehouse.state, (warehouse.auth, token), task).await?;
     let (key, json) = built(warehouse, output, &root)?;
     let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
         operation.create_only()
@@ -430,7 +436,8 @@ pub(super) async fn apply(
     };
     let retired = ledger_row(&warehouse.bucket, &entry)?;
     let before = current.metadata_location.as_str();
-    let guards = file_guards(warehouse, &root, (before, &next.metadata_location)).await?;
+    let next_location = next.metadata_location.as_str();
+    let guards = file_guards((warehouse, token), &root, (before, next_location)).await?;
     let bytes = next.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
     let stored = warehouse.store(&key, bytes, |operation| {

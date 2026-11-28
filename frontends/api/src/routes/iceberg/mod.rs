@@ -15,19 +15,44 @@ mod warehouse;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Extension, FromRequestParts};
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::storage_purge::StoragePurgeScope;
 use aruna_core::structs::storage::table_bucket::{TABLES_PREFIX, namespace_key};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_runner::driver::drive;
 
+use crate::auth::ValidatedBearer;
 use crate::error::{ServerError, ServerResult};
+use crate::routes::storage::query::caller_token;
 use crate::server::state::ServerState;
 use error::{Answer, IcebergError, internal};
 pub(crate) use warehouse::sql_input;
 use warehouse::{Warehouse, namespace_name};
+
+/// The token a catalog request validated; worker reads it starts act with it.
+pub(crate) struct CallerToken(pub TokenGrant);
+
+impl FromRequestParts<Arc<ServerState>> for CallerToken {
+    type Rejection = Response;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<ServerState>,
+    ) -> Result<Self, Self::Rejection> {
+        let bearer = Extension::<Option<ValidatedBearer>>::from_request_parts(parts, state).await;
+        let bearer = bearer.map_err(IntoResponse::into_response)?.0;
+        let token = caller_token(bearer.as_ref());
+        token
+            .map(Self)
+            .map_err(|error| IcebergError::from(error).into_response())
+    }
+}
 
 /// Refuses a route that writes `bucket` outside the table layout when it is a table bucket:
 /// rename, placement successors, imports, sources and compute workspaces or outputs.

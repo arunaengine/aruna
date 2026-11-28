@@ -225,6 +225,7 @@ async fn job(
         workspace: WORKSPACE.to_string(),
         prefix,
         auth: AuthContext::new(seed.user_id, seed.realm_id),
+        grant: aruna_ops_identity::auth::error::token_grant(&lake.token)?,
     };
     let (id, token) = claimed(seed, lake, &table).await?;
     let parts = files
