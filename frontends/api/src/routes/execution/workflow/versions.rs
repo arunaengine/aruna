@@ -114,7 +114,7 @@ pub async fn list_versions(
 - The version is checked, inspected and stored like the first one.
 
 **Errors**
-- 503 when no coordinator answers."#,
+- 503 when no coordinator answers or the Git remote is unreachable."#,
     params(("workflow_id" = String, Path, description = "Workflow id, as a 26-character ULID")),
     request_body(content = CreateVersionRequest, example = json!({
         "uwe_yaml": "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n",
@@ -128,7 +128,7 @@ pub async fn list_versions(
         (status = 400, description = "An invalid source, or one of another language", body = ErrorResponse),
         (status = 403, description = "The caller sees the workflow but may not version it", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -229,7 +229,7 @@ pub async fn get_version(
                 "content": "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n",
                 "encoding": "utf8",
                 "executable": false,
-                "size_bytes": 59
+                "size_bytes": 58
             }]
         })),
         (status = 400, description = "Malformed workflow id or invalid file path", body = ErrorResponse),

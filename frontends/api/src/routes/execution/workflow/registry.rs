@@ -139,7 +139,7 @@ pub async fn list_workflows(
         (status = 400, description = "An invalid source or name", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group's workflows", body = ErrorResponse),
         (status = 404, description = "The bucket of an objects source does not exist", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -336,9 +336,9 @@ pub async fn delete_workflow(
                 "complete": true},
             "wir": {"wir_version": "1"}
         })),
-        (status = 400, description = "Missing text, files or entry file", body = ErrorResponse),
+        (status = 400, description = "Missing or conflicting workflow sources, invalid files or entry file, or an invalid or egress-blocked Git or objects source", body = ErrorResponse),
         (status = 403, description = "No READ on the group's workflows", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]

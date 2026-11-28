@@ -270,7 +270,7 @@ pub struct WorkflowTaskBody {
     pub max_rss_bytes: Option<u64>,
     /// What the task does and reads, as its cache key; another key means it does something else.
     pub cache_key: Option<String>,
-    /// The command and arguments the task ran, with any secret placeholders omitted.
+    /// Command and arguments the task ran, with secret placeholders replaced by `[REDACTED]`.
     pub command: Vec<String>,
     /// The container image reference the task ran.
     pub image: Option<String>,

@@ -100,7 +100,7 @@ format_1861	PlasMapper TextMap	format_2060 format_2330
 format_1910	newick	format_2330 format_2556
 format_1911	TreeCon format	format_2330 format_2556
 format_1912	Nexus format	format_2330 format_2556
-format_1915	Format	
+format_1915	Format
 format_1919	Sequence record format	format_2350
 format_1920	Sequence feature annotation format	format_2350
 format_1921	Alignment format	format_2350

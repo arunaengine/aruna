@@ -9,6 +9,8 @@ const FORMATS_TSV: &str = include_str!("edam_formats.tsv");
 
 /// Base IRI prefix for canonical EDAM term URIs.
 pub const EDAM_PREFIX: &str = "http://edamontology.org/";
+/// Maximum EDAM format terms returned per page.
+pub const MAX_EDAM_LIMIT: usize = 500;
 
 /// One non-deprecated EDAM format term.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +100,7 @@ pub fn search_formats(query: Option<&str>, cursor: Option<&str>, limit: usize) -
         .into_iter()
         .filter(|term| cursor.is_none_or(|after| term.id.as_str() > after))
         .peekable();
-    let cap = limit.clamp(1, 500);
+    let cap = limit.clamp(1, MAX_EDAM_LIMIT);
     let mut items = Vec::with_capacity(cap.min(total));
     let mut last = None;
     while items.len() < cap {

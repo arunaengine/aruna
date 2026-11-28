@@ -81,8 +81,8 @@ impl From<&EdamFormat> for EdamFormatBody {
                 "label": "FASTQ",
                 "parents": ["format_2182"]
             }],
-            "next_cursor": null,
-            "total": 1
+            "next_cursor": "format_1930",
+            "total": 633
         })),
         (status = 401, description = "Missing or invalid realm bearer token", body = ErrorResponse)
     ),

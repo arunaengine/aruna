@@ -279,11 +279,15 @@ mod edam_parity {
             if line.starts_with('#') {
                 continue;
             }
-            let mut cols = line.split('\t');
-            let (Some(id), Some(label)) = (cols.next(), cols.next()) else {
+            let mut columns = line.split('\t');
+            let (Some(id), Some(label)) = (columns.next(), columns.next()) else {
                 continue;
             };
-            let parents = cols.next().unwrap_or_default().split_whitespace().collect();
+            let parents = columns
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect();
             embedded.insert(id, (label, parents));
         }
         assert_eq!(release, edam.release());

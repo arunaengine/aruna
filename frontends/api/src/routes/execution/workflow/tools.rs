@@ -261,7 +261,7 @@ pub async fn delete_tool(
         (status = 400, description = "A malformed id, invalid files, or an invalid or egress-blocked Git source", body = ErrorResponse),
         (status = 403, description = "No READ, or for `save` no WRITE, on the group's workflows", body = ErrorResponse),
         (status = 404, description = "The workflow version is unknown or not visible", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
