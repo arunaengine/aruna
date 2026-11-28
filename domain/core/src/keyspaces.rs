@@ -299,6 +299,8 @@ pub const PURGE_FENCE_KEYSPACE: &str = "s3_purge_fences";
 /// Table bucket completion receipts by upload id, bucket and key, kept for a day so a retried
 /// create-only completion replays its version and ETag.
 pub const UPLOAD_RECEIPT_KEYSPACE: &str = "table_upload_receipts";
+/// Upload receipt row keys by big-endian expiry, so a cleanup pass reads only the due ones.
+pub const RECEIPT_EXPIRY_KEYSPACE: &str = "table_receipt_expiry";
 /// Expiring query results by due time and query id, with the version each one published.
 pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
 /// Table bucket registrations by bucket name, and namespace create markers below each.
@@ -821,6 +823,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     UPLOAD_PART_KEYSPACE,
     PURGE_FENCE_KEYSPACE,
     UPLOAD_RECEIPT_KEYSPACE,
+    RECEIPT_EXPIRY_KEYSPACE,
     RESULT_EXPIRY_KEYSPACE,
     TABLE_BUCKET_KEYSPACE,
     TABLE_RETIREMENT_KEYSPACE,

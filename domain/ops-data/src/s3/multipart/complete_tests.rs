@@ -2054,7 +2054,7 @@ fn stored_receipt(parts: &[CompleteMultipartPart], expires_at_ms: u64) -> Option
 
 fn stored_for(input: &CompleteUploadInput, expires_at_ms: u64) -> Option<Value> {
     let receipt = UploadReceipt {
-        parts_digest: request_digest(input),
+        parts_digest: request_digest(input).unwrap(),
         version_id: Ulid::from_parts(9, 9),
         location: hashed(composed_location(Ulid::from_parts(8, 8))),
         checksum_type: MultipartChecksumType::FullObject,
@@ -2156,6 +2156,7 @@ fn create_only_child(receipt: bool) -> CompleteUploadOperation {
     let mut parent = CompleteUploadOperation::new(input.clone()).create_only();
     if receipt {
         parent = parent.with_receipt();
+        parent.digest = Some(request_digest(&input).unwrap());
     }
     parent.upload_record = Some(open_upload_record(&input));
     parent.composed_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
@@ -2219,13 +2220,17 @@ fn finalize_commits_receipt() {
 
     let turn = child.finish_finalize();
 
-    let [(space, key, value)] = written(&turn) else {
-        panic!("expected one receipt row, got {turn:?}")
+    let [(space, key, value), (index, _, _)] = written(&turn) else {
+        panic!("expected the receipt and its index row, got {turn:?}")
     };
     assert_eq!(space, UPLOAD_RECEIPT_KEYSPACE);
+    assert_eq!(index, aruna_core::keyspaces::RECEIPT_EXPIRY_KEYSPACE);
     assert_eq!(key, &child.receipt_key().unwrap());
     let receipt = UploadReceipt::from_bytes(value).unwrap();
-    assert_eq!(receipt.parts_digest, request_digest(&receipt_input()));
+    assert_eq!(
+        receipt.parts_digest,
+        request_digest(&receipt_input()).unwrap()
+    );
     assert_eq!(receipt.version_id, Ulid::from_parts(9, 9));
     assert_eq!(receipt.expires_at_ms, TEST_NOW_MS + RECEIPT_TTL_MS);
     let Ok(Next::Done(result)) = child.next(IoResult::Done) else {
@@ -2235,6 +2240,38 @@ fn finalize_commits_receipt() {
         (result.version_id, result.location),
         (receipt.version_id, location)
     );
+}
+
+#[test]
+fn receipt_binds_request() {
+    // A COMPOSITE upload completed with the type omitted stores the digest of the request as
+    // sent, so a retry after a restart that again omits the type replays it.
+    let input = receipt_input();
+    assert!(!input.checksum_type_explicit);
+    let mut parent = CompleteUploadOperation::new(input.clone()).create_only();
+    parent = parent.with_receipt();
+    assert_eq!(read_spaces(&parent.first()), [UPLOAD_RECEIPT_KEYSPACE]);
+    // The marked record fills the upload's own type into the completion.
+    parent.input.checksum_type = MultipartChecksumType::Composite;
+    parent.upload_record = Some(open_upload_record(&input));
+    parent.composed_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    let mut child = parent.finalize_child();
+    child.final_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    child.version_id = Some(Ulid::from_parts(9, 9));
+    child.resolved_parts = vec![part_record(1, 5), part_record(2, 5)];
+    let turn = child.finish_finalize();
+    let [(_, _, stored), _] = written(&turn) else {
+        panic!("expected the receipt and its index row, got {turn:?}")
+    };
+
+    let mut retry = CompleteUploadOperation::new(input).with_receipt();
+    retry.first().unwrap();
+    let turn = retry.next(values(vec![Some(stored.clone())]));
+
+    let Ok(Next::Done(result)) = turn else {
+        panic!("expected the replayed result, got {turn:?}")
+    };
+    assert_eq!(result.version_id, Ulid::from_parts(9, 9));
 }
 
 /// The finalize child of a completion fenced like a query result, at its head lookup.

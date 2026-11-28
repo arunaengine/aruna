@@ -718,8 +718,8 @@ impl CompleteUploadOperation {
         if !self.receipt {
             return Ok(self.observed(result));
         }
-        let row = self.receipt_row(&result)?;
-        self.call(CompleteUploadState::WriteReceipt, IoCall::Write(vec![row]))
+        let rows = self.receipt_rows(&result)?;
+        self.call(CompleteUploadState::WriteReceipt, IoCall::Write(rows))
     }
 
     /// The caller's fence read as given, or its receipt rows written; else nothing publishes.

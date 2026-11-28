@@ -30,8 +30,8 @@ use aruna_core::keyspaces::{
     ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
     BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE, NODE_SUBJECT_KEYSPACE,
     OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PENDING_LOCATION_KEYSPACE,
-    PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE,
-    UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+    PURGE_FENCE_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::managed_copy::{CopyRegistration, ManagedCopyError, register_entry};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -63,6 +63,7 @@ use aruna_core::structs::storage::multipart::{
     MAX_PART_SIZE, MultipartChecksumType, MultipartObjectKey, MultipartObjectPart,
     MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus, RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey, WorkingShare,
+    receipt_expiry_key,
 };
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::replication_queue::{
@@ -330,6 +331,8 @@ pub struct CompleteUploadOperation {
     input: CompleteUploadInput,
     /// This instance is the finalize child.
     finalizing: bool,
+    /// The digest of the request as sent, before the upload record fills its defaults.
+    digest: Option<[u8; 32]>,
     upload_record: Option<MultipartUpload>,
     /// The mark may have committed, so a failure reopens the record.
     marked: bool,
@@ -440,6 +443,7 @@ impl CompleteUploadOperation {
             state: CompleteUploadState::Init,
             input,
             finalizing: false,
+            digest: None,
             upload_record: None,
             marked: false,
             upload_parts: Vec::new(),
@@ -727,6 +731,7 @@ impl CompleteUploadOperation {
     }
 
     fn read_receipt(&mut self) -> Turn {
+        self.digest = Some(request_digest(&self.input)?);
         let read = read_row(UPLOAD_RECEIPT_KEYSPACE, self.receipt_key()?);
         self.call(CompleteUploadState::ReadReceipt, read)
     }
@@ -738,7 +743,7 @@ impl CompleteUploadOperation {
         let Some(receipt) = receipt.filter(|receipt| !receipt.expired(self.input.now_ms)) else {
             return self.mark_upload();
         };
-        if receipt.parts_digest != request_digest(&self.input) {
+        if Some(receipt.parts_digest) != self.digest {
             return Err(CompleteUploadError::ReceiptMismatch);
         }
         Ok(Next::Done(CompleteUploadResult {
@@ -750,13 +755,17 @@ impl CompleteUploadOperation {
         }))
     }
 
-    /// The receipt row of `result`, committed in the finalize transaction.
-    pub(super) fn receipt_row(
+    /// The receipt row of `result` and its expiry index row, committed in the finalize
+    /// transaction.
+    pub(super) fn receipt_rows(
         &self,
         result: &CompleteUploadResult,
-    ) -> Result<(String, Key, Value), CompleteUploadError> {
+    ) -> Result<Vec<(String, Key, Value)>, CompleteUploadError> {
+        let digest = self
+            .digest
+            .ok_or(CompleteUploadError::CompleteUploadFailed)?;
         let receipt = UploadReceipt {
-            parts_digest: request_digest(&self.input),
+            parts_digest: digest,
             version_id: result.version_id,
             location: result.location.clone(),
             checksum_type: result.checksum_type,
@@ -765,11 +774,16 @@ impl CompleteUploadOperation {
             expires_at_ms: self.input.now_ms.saturating_add(RECEIPT_TTL_MS),
         };
         let value = receipt.to_bytes()?.into();
-        Ok((
-            UPLOAD_RECEIPT_KEYSPACE.to_string(),
-            self.receipt_key()?,
-            value,
-        ))
+        let key = self.receipt_key()?;
+        let due = receipt_expiry_key(receipt.expires_at_ms, &key);
+        Ok(vec![
+            (UPLOAD_RECEIPT_KEYSPACE.to_string(), key, value),
+            (
+                RECEIPT_EXPIRY_KEYSPACE.to_string(),
+                due.into(),
+                Vec::new().into(),
+            ),
+        ])
     }
 
     fn mark_upload(&mut self) -> Turn {
@@ -1132,6 +1146,7 @@ impl CompleteUploadOperation {
     fn finalize_child(&mut self) -> Self {
         let mut child = Self::new(self.input.clone());
         child.finalizing = true;
+        child.digest = self.digest;
         child.state = CompleteUploadState::CheckPurgeFinalize;
         child.upload_record = self.upload_record.clone();
         child.upload_parts = self.upload_parts.clone();
@@ -1483,32 +1498,37 @@ fn cleanup_key(work: &BlobCleanupWork, fresh: Ulid) -> Key {
 /// BLAKE3 over the part numbers and unquoted ETags a completion names, in request order.
 /// The digest of what a completion asks for, the same fields the in-memory join compares: its
 /// parts with unquoted ETags and part checksums, whole-object checksums, checksum kind and size.
-fn request_digest(input: &CompleteUploadInput) -> [u8; 32] {
+fn request_digest(input: &CompleteUploadInput) -> Result<[u8; 32], ConversionError> {
     let mut hasher = blake3::Hasher::new();
     let mut field = |bytes: &[u8]| {
         hasher.update(&(bytes.len() as u64).to_be_bytes());
         hasher.update(bytes);
-    };
-    let checksums = |field: &mut dyn FnMut(&[u8]), checksums: &[ExpectedChecksum]| {
-        field(&(checksums.len() as u64).to_be_bytes());
-        for checksum in checksums {
-            field(&postcard::to_allocvec(&checksum.algorithm).unwrap_or_default());
-            field(&checksum.digest);
-        }
     };
     field(&(input.completed_parts.len() as u64).to_be_bytes());
     for part in &input.completed_parts {
         field(&part.part_number.to_be_bytes());
         let etag = part.etag.as_deref().map(|etag| etag.trim_matches('"'));
         field(etag.unwrap_or_default().as_bytes());
-        checksums(&mut field, &part.expected_checksums);
+        checksum_fields(&mut field, &part.expected_checksums)?;
     }
-    checksums(&mut field, &input.expected_checksums);
-    field(&postcard::to_allocvec(&input.checksum_algorithm).unwrap_or_default());
-    field(&postcard::to_allocvec(&input.checksum_type).unwrap_or_default());
+    checksum_fields(&mut field, &input.expected_checksums)?;
+    field(&postcard::to_allocvec(&input.checksum_algorithm)?);
+    field(&postcard::to_allocvec(&input.checksum_type)?);
     field(&[u8::from(input.checksum_type_explicit)]);
-    field(&postcard::to_allocvec(&input.object_size).unwrap_or_default());
-    *hasher.finalize().as_bytes()
+    field(&postcard::to_allocvec(&input.object_size)?);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn checksum_fields(
+    field: &mut impl FnMut(&[u8]),
+    checksums: &[ExpectedChecksum],
+) -> Result<(), ConversionError> {
+    field(&(checksums.len() as u64).to_be_bytes());
+    for checksum in checksums {
+        field(&postcard::to_allocvec(&checksum.algorithm)?);
+        field(&checksum.digest);
+    }
+    Ok(())
 }
 
 /// The marked record and the checksum type the completion uses.

@@ -11,8 +11,8 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLEANUP_CURSOR_KEYSPACE, COPY_OWNER_KEYSPACE,
-    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE,
-    UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, outside_call, read_row};
@@ -26,7 +26,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::multipart::{
     COMPLETION_DEADLINE_MS, MultipartPart, MultipartPartKey, MultipartUpload,
-    MultipartUploadStatus, UploadReceipt,
+    MultipartUploadStatus, receipt_expiry_parts,
 };
 use aruna_core::types::{Key, Value};
 use tracing::{error, warn};
@@ -350,9 +350,11 @@ pub struct SweepUploadsOperation {
     /// The upload being aborted, with the status the scan saw.
     aborting: Option<(Ulid, MultipartUploadStatus)>,
     outcome: UploadSweepOutcome,
-    /// The completion receipts, paged once the stale uploads are handled.
+    /// The receipt expiry index, paged once the stale uploads are handled, due rows first.
     receipts: PrefixPages,
     receipt_pass: bool,
+    /// The index reached a receipt that is not due yet, so no later row is due either.
+    receipts_later: bool,
     /// Expired receipts the delete in flight removes.
     dropping: Option<usize>,
 }
@@ -366,35 +368,43 @@ impl SweepUploadsOperation {
             stale: VecDeque::new(),
             aborting: None,
             outcome: UploadSweepOutcome::default(),
-            receipts: PrefixPages::new(UPLOAD_RECEIPT_KEYSPACE, Vec::new(), CLEANUP_PAGE_SIZE),
+            receipts: PrefixPages::new(RECEIPT_EXPIRY_KEYSPACE, Vec::new(), CLEANUP_PAGE_SIZE),
             receipt_pass: false,
+            receipts_later: false,
             dropping: None,
         }
     }
 
     fn next_receipts(&mut self) -> Turn<UploadSweepOutcome> {
-        if self.receipts.done() {
+        if self.receipts.done() || self.receipts_later {
             return Ok(Next::Done(std::mem::take(&mut self.outcome)));
         }
         Ok(Next::Call(self.receipts.call()))
     }
 
-    /// Deletes the page's expired receipts; one that no longer decodes cannot replay either.
+    /// Deletes the page's due receipts with their index rows, up to the first that is not due.
     fn receipts_read(&mut self, rows: Vec<(Key, Value)>) -> Turn<UploadSweepOutcome> {
-        let expired: Vec<(String, Key)> = (rows.into_iter())
-            .filter(|(_, value)| match UploadReceipt::from_bytes(value) {
-                Ok(receipt) => receipt.expired(self.now_ms),
-                Err(error) => {
-                    warn!(error = %error, "Dropping an undecodable completion receipt");
-                    true
+        let mut expired = Vec::new();
+        for (key, _) in rows {
+            match receipt_expiry_parts(&key) {
+                Some((due, _)) if due > self.now_ms => {
+                    self.receipts_later = true;
+                    break;
                 }
-            })
-            .map(|(key, _)| (UPLOAD_RECEIPT_KEYSPACE.to_string(), key))
-            .collect();
+                Some((_, receipt)) => {
+                    let receipt = Key::from(receipt.to_vec());
+                    expired.push((UPLOAD_RECEIPT_KEYSPACE.to_string(), receipt));
+                }
+                None => warn!("Dropping a malformed receipt expiry row"),
+            }
+            expired.push((RECEIPT_EXPIRY_KEYSPACE.to_string(), key));
+        }
         if expired.is_empty() {
             return self.next_receipts();
         }
-        self.dropping = Some(expired.len());
+        let receipts = expired.iter();
+        let receipts = receipts.filter(|(space, _)| space == UPLOAD_RECEIPT_KEYSPACE);
+        self.dropping = Some(receipts.count());
         Ok(Next::Call(IoCall::Delete(expired)))
     }
 
@@ -1292,9 +1302,9 @@ mod tests {
     #[tokio::test]
     async fn sweep_drops_receipts() {
         use super::SweepUploadsOperation;
-        use aruna_core::keyspaces::UPLOAD_RECEIPT_KEYSPACE;
+        use aruna_core::keyspaces::{RECEIPT_EXPIRY_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE};
         use aruna_core::structs::storage::multipart::{
-            MultipartChecksumType, UploadReceipt, UploadReceiptKey,
+            MultipartChecksumType, UploadReceipt, UploadReceiptKey, receipt_expiry_key,
         };
         let (_dir, storage, context) = setup_context();
         let BlobCleanupWork::DeleteBlob { location } =
@@ -1311,19 +1321,30 @@ mod tests {
             part_count: 1,
             expires_at_ms,
         };
+        // Each receipt is indexed by its due time, as the finalize writes it.
         let writes = [
             (Ulid::from_parts(1, 1), 1_000),
             (Ulid::from_parts(1, 2), 3_000),
         ]
-        .map(|(upload_id, expires_at_ms)| {
+        .into_iter()
+        .flat_map(|(upload_id, expires_at_ms)| {
             let key = UploadReceiptKey::new(upload_id, "bucket", "object");
-            (
-                UPLOAD_RECEIPT_KEYSPACE.to_string(),
-                key.to_bytes().unwrap().into(),
-                receipt(expires_at_ms).to_bytes().unwrap().into(),
-            )
+            let key = key.to_bytes().unwrap();
+            let due = receipt_expiry_key(expires_at_ms, &key);
+            [
+                (
+                    UPLOAD_RECEIPT_KEYSPACE.to_string(),
+                    key.into(),
+                    receipt(expires_at_ms).to_bytes().unwrap().into(),
+                ),
+                (
+                    RECEIPT_EXPIRY_KEYSPACE.to_string(),
+                    due.into(),
+                    Vec::new().into(),
+                ),
+            ]
         })
-        .to_vec();
+        .collect();
         let event = storage
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes,

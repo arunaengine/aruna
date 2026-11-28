@@ -207,6 +207,20 @@ impl UploadReceiptKey {
     }
 }
 
+/// The expiry index row of a receipt row key: its big-endian due time first, so a sweep reads
+/// the due rows and stops at the first later one.
+pub fn receipt_expiry_key(expires_at_ms: u64, receipt_key: &[u8]) -> Vec<u8> {
+    let mut key = expires_at_ms.to_be_bytes().to_vec();
+    key.extend_from_slice(receipt_key);
+    key
+}
+
+/// The due time and receipt row key of an expiry index row key.
+pub fn receipt_expiry_parts(key: &[u8]) -> Option<(u64, &[u8])> {
+    let (due, receipt) = key.split_at_checked(8)?;
+    Some((u64::from_be_bytes(due.try_into().ok()?), receipt))
+}
+
 /// What a create-only completion published, committed with its head. A retry naming the same
 /// parts replays this answer; one naming other parts is refused.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
