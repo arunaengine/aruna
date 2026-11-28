@@ -7,14 +7,13 @@ use std::collections::BTreeMap;
 
 use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
-use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, VersionedObjectArn};
 use aruna_core::structs::storage::table_bucket::{
     TABLES_PREFIX, TableClass, TablePointer, TableWrite, pointer_key, release_key, table_root,
 };
-use aruna_ops_data::transfer::release::BucketScope;
 use aruna_ops_data::transfer::release::publish::{
     PublishError, PublishInput, PublishReleaseOperation, ReleaseSpec,
 };
+use aruna_ops_data::transfer::release::{BucketScope, pinned_version};
 use aruna_ops_identity::auth::error::token_grant;
 use aruna_runner::driver::{drive, node_routing};
 use serde_json::Value;
@@ -115,7 +114,11 @@ pub(crate) async fn publish(
     let published = drive(publish, context.as_ref())
         .await
         .map_err(|error| match error {
-            PublishError::Forbidden(_) => ServerError::Forbidden,
+            PublishError::Forbidden(reason) => ServerError::Refused(
+                http::StatusCode::FORBIDDEN,
+                "release_forbidden",
+                reason.to_string(),
+            ),
             PublishError::Conflict(reason) => ServerError::Conflict(reason),
             PublishError::Unavailable(reason) => ServerError::ServiceUnavailableReason(reason),
         })?;
@@ -143,15 +146,9 @@ pub(super) async fn released(
     let (_, bytes) = warehouse.read(&key, None).await?.ok_or_else(missing)?;
     let document: Value = serde_json::from_slice(&bytes).map_err(internal)?;
     let pointer = pointer_key(namespace, table);
-    let graph = document["@graph"].as_array().ok_or_else(missing)?;
-    let pinned = graph
-        .iter()
-        .find(|entity| entity["name"] == pointer.as_str());
-    let id = pinned
-        .and_then(|entity| entity["@id"].as_str())
-        .ok_or_else(missing)?;
-    let arn = id.strip_prefix(ARUNA_DATA_PREFIX).ok_or_else(missing)?;
-    let arn = VersionedObjectArn::parse(arn).map_err(internal)?;
+    // A crate that names no pointer is no table release; a malformed crate is the node's fault.
+    let arn = pinned_version(&document, &pointer).map_err(internal)?;
+    let arn = arn.ok_or_else(missing)?;
     let (_, bytes) = warehouse
         .read(&pointer, Some(arn.version))
         .await?
