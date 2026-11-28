@@ -14,9 +14,10 @@ use aruna_core::structs::storage::table_bucket::{
     valid_name,
 };
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
+use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
 use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
-use aruna_ops_data::s3::object::put::PutObjectOperation;
+use aruna_ops_data::s3::object::put::{PutObjectOperation, PutObjectResult};
 use aruna_runner::driver::drive;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -26,7 +27,7 @@ use super::{Answer, IcebergError, internal, releases};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
 use crate::lookup::bucket_info;
-use crate::mcp::data::store_stream;
+use crate::mcp::data::{finish_put, prepare_put, store_stream};
 use crate::server::state::ServerState;
 
 /// One table bucket a request works in, with the caller and the registration it was admitted on.
@@ -65,6 +66,50 @@ impl<'a> Warehouse<'a> {
         let (realm, node) = (self.state.get_realm_id(), self.state.get_node_id());
         let path = object_permission_path(realm, self.info.group_id, node, &self.bucket, path);
         Ok(ensure_permission(self.state, self.auth, path, permission).await?)
+    }
+
+    /// The catalog write of `bytes` to `key`, for an operation that runs it.
+    pub(super) async fn prepare(&self, key: &str, bytes: Vec<u8>) -> Answer<PutObjectOperation> {
+        let size = bytes.len() as u64;
+        let body = BackendStream::new(futures_util::stream::iter([Ok::<_, std::io::Error>(
+            Bytes::from(bytes),
+        )]));
+        let metadata = HashMap::from([(
+            aruna_core::structs::storage::blob::CONTENT_TYPE_KEY.to_string(),
+            "application/json".to_string(),
+        )]);
+        let target = (self.bucket.as_str(), key);
+        let put = prepare_put(
+            self.state,
+            self.auth,
+            &self.info,
+            target,
+            (body, Some(size)),
+            (metadata, false),
+        );
+        Ok(put.await?.with_table(self.write()))
+    }
+
+    /// Records the events and usage of a write an operation ran; best effort.
+    pub(super) async fn finish(&self, key: &str, stored: &PutObjectResult) {
+        let target = (self.bucket.as_str(), key);
+        finish_put(self.state, self.auth, &self.info, target, stored).await;
+    }
+
+    /// The catalog delete of `key` from version `head`, under the caller's restrictions.
+    pub(super) fn delete(&self, key: &str, head: Ulid) -> DeleteObjectOperation {
+        DeleteObjectOperation::new(DeleteObjectInput {
+            bucket: self.bucket.clone(),
+            key: key.to_string(),
+            version_id: None,
+            group_id: self.info.group_id,
+            realm_id: self.state.get_realm_id(),
+            node_id: self.state.get_node_id(),
+            deleted_by: self.auth.user_id,
+        })
+        .with_head(head)
+        .with_table(self.write())
+        .with_restrictions(self.auth.path_restrictions.clone())
     }
 
     pub(super) fn write(&self) -> TableWrite {

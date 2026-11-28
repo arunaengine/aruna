@@ -1287,11 +1287,30 @@ async fn put_stream(
     state: &ServerState,
     auth: &AuthContext,
     bucket_info: &BucketInfo,
+    target: (&str, &str),
+    body: PutBody,
+    options: (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+) -> Result<Result<PutObjectResult, PutObjectError>, crate::error::ServerError> {
+    let operation = prepare_put(state, auth, bucket_info, target, body, options).await?;
+    let result = match drive(shape(operation), &state.get_ctx()).await {
+        Ok(result) => result,
+        Err(error) => return Ok(Err(error)),
+    };
+    finish_put(state, auth, bucket_info, target, &result).await;
+    Ok(Ok(result))
+}
+
+/// The object write of `body` to `target`, with the realm's quota, routing and placement gate,
+/// for a caller that runs it itself.
+pub(crate) async fn prepare_put(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
     (bucket, key): (&str, &str),
     (body, content_length): PutBody,
     (metadata, create_only): (HashMap<String, String>, bool),
-    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
-) -> Result<Result<PutObjectResult, PutObjectError>, crate::error::ServerError> {
+) -> Result<PutObjectOperation, crate::error::ServerError> {
     use crate::error::ServerError;
     let internal =
         |error: &dyn std::fmt::Display| ServerError::InternalError(error.to_string().into());
@@ -1346,10 +1365,17 @@ async fn put_stream(
     if create_only {
         operation = operation.create_only();
     }
-    let result = match drive(shape(operation), &state.get_ctx()).await {
-        Ok(result) => result,
-        Err(error) => return Ok(Err(error)),
-    };
+    Ok(operation)
+}
+
+/// Records a finished write's events and usage, as every object write does; best effort.
+pub(crate) async fn finish_put(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    (bucket, key): (&str, &str),
+    result: &PutObjectResult,
+) {
     drive(
         CompletePutOperation::new(CompletePutInput {
             realm_id: state.get_realm_id(),
@@ -1365,7 +1391,6 @@ async fn put_stream(
     )
     .await
     .ok();
-    Ok(Ok(result))
 }
 
 fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {
@@ -1529,7 +1554,7 @@ fn map_head_error(error: HeadObjectError) -> CallToolResult {
     }
 }
 
-fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
+pub(crate) fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
     use crate::error::ServerError;
     use aruna_ops_data::s3::purge_fence::PurgeFenceError;
     match error {

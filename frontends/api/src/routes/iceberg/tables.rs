@@ -15,8 +15,8 @@ use aruna_core::structs::storage::table_bucket::{
     removed_lists, table_root, valid_name,
 };
 use aruna_core::types::Key;
+use aruna_ops_data::s3::bucket::catalog::{CatalogError, CreateTableOperation, DropTableOperation};
 use aruna_ops_data::s3::bucket::table::HeadRowOperation;
-use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -26,10 +26,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::namespaces::{is_raced, marker, marker_fence};
 use super::{Answer, CallerToken, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
+use crate::mcp::data::put_server_error;
 use crate::routes::storage::query::{run_catalog, run_reading};
 use crate::server::state::ServerState;
 
@@ -42,11 +42,31 @@ fn no_table(namespace: &str, table: &str) -> IcebergError {
     )
 }
 
-fn no_namespace(namespace: &str) -> IcebergError {
+pub(super) fn no_namespace(namespace: &str) -> IcebergError {
     IcebergError::missing(
         "NoSuchNamespaceException",
         format!("namespace {namespace} does not exist"),
     )
+}
+
+/// A refused catalog change as the Iceberg REST catalog answers it.
+pub(super) fn catalog_error(error: CatalogError) -> IcebergError {
+    match error {
+        CatalogError::NoNamespace(namespace) => no_namespace(&namespace),
+        CatalogError::Exists(name) => {
+            IcebergError::conflict("AlreadyExistsException", format!("{name} exists"))
+        }
+        CatalogError::NotEmpty { namespace, table } => IcebergError::conflict(
+            "NamespaceNotEmptyException",
+            format!("namespace {namespace} still holds table {table}"),
+        ),
+        CatalogError::Raced => IcebergError::conflict(
+            "CommitFailedException",
+            "another change in the namespace came first; retry",
+        ),
+        CatalogError::Put(error) => put_server_error(error).into(),
+        error => internal(error),
+    }
 }
 
 /// The checked namespace and table names of a request path.
@@ -257,7 +277,6 @@ pub(super) async fn create(
     warehouse
         .allow(&table_path(namespace, table), Permission::WRITE)
         .await?;
-    let current = marker(&warehouse, namespace).await?;
     if warehouse
         .read(&namespace_key(namespace), None)
         .await?
@@ -265,14 +284,9 @@ pub(super) async fn create(
     {
         return Err(no_namespace(namespace));
     }
-    let exists = || {
-        IcebergError::conflict(
-            "AlreadyExistsException",
-            format!("{namespace}.{table} exists"),
-        )
-    };
     if pointer(&warehouse, namespace, table).await?.is_some() {
-        return Err(exists());
+        let message = format!("{namespace}.{table} exists");
+        return Err(IcebergError::conflict("AlreadyExistsException", message));
     }
     let table_uuid = uuid::Uuid::new_v4().to_string();
     let root = table_root(namespace, table, &table_uuid);
@@ -294,32 +308,14 @@ pub(super) async fn create(
         metadata_location: warehouse.location(&key),
         updated_at_ms: unix_ms(),
     };
-    let (guards, receipts) = marker_fence(&prefix, namespace, current);
     let bytes = pointer.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
-    let stored = warehouse.store(&key, bytes, |operation| {
-        operation.create_only().with_fence(guards, receipts)
-    });
-    if let Err(error) = stored.await {
-        if error.status != StatusCode::CONFLICT {
-            return Err(error);
-        }
-        // The name was taken, the namespace dropped, or another create moved the marker first.
-        if warehouse
-            .read(&namespace_key(namespace), None)
-            .await?
-            .is_none()
-        {
-            return Err(no_namespace(namespace));
-        }
-        return match self::pointer(&warehouse, namespace, table).await? {
-            Some(_) => Err(exists()),
-            None => Err(IcebergError::conflict(
-                "CommitFailedException",
-                "another change in the namespace came first; retry the create",
-            )),
-        };
-    }
+    let put = warehouse.prepare(&key, bytes).await?;
+    let create = CreateTableOperation::new((&prefix, namespace, table), put);
+    let stored = drive(create, state.get_ctx().as_ref()).await;
+    warehouse
+        .finish(&key, &stored.map_err(catalog_error)?)
+        .await;
     loaded(&pointer.metadata_location, &json)
 }
 
@@ -473,29 +469,17 @@ pub(super) async fn drop(
         removed_manifest_lists: Vec::new(),
         retired_at_ms: unix_ms(),
     };
-    let retired = ledger_row(&prefix, &entry)?;
-    let delete = DeleteObjectOperation::new(DeleteObjectInput {
-        bucket: prefix.clone(),
-        key: pointer_key(namespace, table),
-        version_id: None,
-        group_id: warehouse.info.group_id,
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        deleted_by: auth.user_id,
-    })
-    .with_head(head)
-    .with_table(warehouse.write())
-    .with_restrictions(auth.path_restrictions.clone())
-    .with_rows(vec![retired]);
-    match drive(delete, state.get_ctx().as_ref()).await {
+    let delete = warehouse.delete(&pointer_key(namespace, table), head);
+    let dropped = DropTableOperation::new(&prefix, entry, delete);
+    match drive(dropped, state.get_ctx().as_ref()).await {
         Ok(_) => {
             tracing::debug!(purge = params.purge_requested, %root, "A table was dropped");
             Ok(StatusCode::NO_CONTENT)
         }
-        Err(error) if is_raced(&error) => Err(IcebergError::conflict(
+        Err(CatalogError::Raced) => Err(IcebergError::conflict(
             "CommitFailedException",
             "the table changed while it was dropped",
         )),
-        Err(error) => Err(internal(error)),
+        Err(error) => Err(catalog_error(error)),
     }
 }

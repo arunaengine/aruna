@@ -6,20 +6,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aruna_core::keyspaces::TABLE_MARKER_KEYSPACE;
 use aruna_core::structs::identity::auth::Permission;
-use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, namespace_key, namespace_marker, pointer_key, valid_name,
+use aruna_core::structs::storage::table_bucket::{TABLES_PREFIX, namespace_key, valid_name};
+use aruna_ops_data::s3::bucket::catalog::{
+    CatalogError, CreateTableOperation, DropNamespaceOperation,
 };
-use aruna_core::types::{Key, Value};
-use aruna_ops_data::s3::bucket::table::ReadMarkerOperation;
-use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
+use super::tables::{catalog_error, no_namespace};
 use super::{Answer, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
 use crate::server::state::ServerState;
@@ -38,36 +36,6 @@ struct NamespaceFile {
     properties: BTreeMap<String, String>,
 }
 
-fn no_namespace(namespace: &str) -> IcebergError {
-    IcebergError::missing(
-        "NoSuchNamespaceException",
-        format!("namespace {namespace} does not exist"),
-    )
-}
-
-/// A row a fenced write must still read as given.
-type Guard = (String, Key, Option<Value>);
-
-/// The guard that the namespace marker still reads `marker`, and the receipt that advances it.
-pub(super) fn marker_fence(
-    bucket: &str,
-    namespace: &str,
-    marker: Option<Value>,
-) -> (Vec<Guard>, Vec<(String, Key)>) {
-    let space = TABLE_MARKER_KEYSPACE.to_string();
-    let key: Key = namespace_marker(bucket, namespace).into();
-    let guard = (space.clone(), key.clone(), marker);
-    (vec![guard], vec![(space, key)])
-}
-
-/// The namespace marker, read before a guarded change.
-pub(super) async fn marker(warehouse: &Warehouse<'_>, namespace: &str) -> Answer<Option<Value>> {
-    let read = ReadMarkerOperation::new(&warehouse.bucket, namespace);
-    drive(read, warehouse.state.get_ctx().as_ref())
-        .await
-        .map_err(internal)
-}
-
 pub(super) async fn create(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
@@ -83,19 +51,19 @@ pub(super) async fn create(
         properties: request.properties.clone(),
     };
     let bytes = serde_json::to_vec(&file).map_err(internal)?;
-    let current = marker(&warehouse, namespace).await?;
-    let (guards, receipts) = marker_fence(&prefix, namespace, current);
     let key = namespace_key(namespace);
-    let stored = warehouse.store(&key, bytes, |operation| {
-        operation.create_only().with_fence(guards, receipts)
-    });
-    stored.await.map_err(|error| match error.status {
-        StatusCode::CONFLICT => IcebergError::conflict(
+    let put = warehouse.prepare(&key, bytes).await?;
+    let create = CreateTableOperation::namespace((&prefix, namespace), put);
+    let stored = drive(create, state.get_ctx().as_ref()).await;
+    let stored = stored.map_err(|error| match error {
+        // A namespace drop or create that moved the marker first: the name may be free now.
+        CatalogError::Raced => IcebergError::conflict(
             "AlreadyExistsException",
-            format!("namespace {namespace} exists"),
+            format!("namespace {namespace} changed meanwhile; retry"),
         ),
-        _ => error,
+        error => catalog_error(error),
     })?;
+    warehouse.finish(&key, &stored).await;
     Ok(Json(serde_json::json!({
         "namespace": [namespace],
         "properties": request.properties,
@@ -167,54 +135,18 @@ pub(super) async fn drop(
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::WRITE)
         .await?;
-    let current = marker(&warehouse, namespace).await?;
     let Some((head, _)) = warehouse.read(&namespace_key(namespace), None).await? else {
         return Err(no_namespace(namespace));
     };
-    for table in warehouse
-        .children(&format!("{TABLES_PREFIX}{namespace}/"))
-        .await?
-    {
-        if warehouse
-            .read(&pointer_key(namespace, &table), None)
-            .await?
-            .is_some()
-        {
-            return Err(IcebergError::conflict(
-                "NamespaceNotEmptyException",
-                format!("namespace {namespace} still holds table {table}"),
-            ));
-        }
-    }
-    let (guards, receipts) = marker_fence(&prefix, namespace, current);
-    let delete = DeleteObjectOperation::new(DeleteObjectInput {
-        bucket: prefix.clone(),
-        key: namespace_key(namespace),
-        version_id: None,
-        group_id: warehouse.info.group_id,
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        deleted_by: auth.user_id,
-    })
-    .with_head(head)
-    .with_table(warehouse.write())
-    .with_restrictions(auth.path_restrictions.clone())
-    .with_fence(guards, receipts);
-    match drive(delete, state.get_ctx().as_ref()).await {
+    let delete = warehouse.delete(&namespace_key(namespace), head);
+    let scope = (prefix.as_str(), warehouse.info.group_id);
+    let dropped = DropNamespaceOperation::new(scope, namespace, delete);
+    match drive(dropped, state.get_ctx().as_ref()).await {
         Ok(_) => Ok(StatusCode::NO_CONTENT),
-        Err(error) if is_raced(&error) => Err(IcebergError::conflict(
+        Err(CatalogError::Raced) => Err(IcebergError::conflict(
             "NamespaceNotEmptyException",
             format!("namespace {namespace} changed while it was dropped"),
         )),
-        Err(error) => Err(internal(error)),
+        Err(error) => Err(catalog_error(error)),
     }
-}
-
-/// A delete that lost its guard or head to a concurrent catalog change.
-pub(super) fn is_raced(error: &aruna_ops_data::s3::object::delete::DeleteObjectError) -> bool {
-    use aruna_ops_data::s3::object::delete::DeleteObjectError;
-    matches!(
-        error,
-        DeleteObjectError::FenceTaken | DeleteObjectError::VersionChanged
-    )
 }
