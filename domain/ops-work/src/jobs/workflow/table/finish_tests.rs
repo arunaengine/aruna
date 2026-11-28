@@ -156,3 +156,46 @@ fn lost_races_rebuild() {
     let lost = child(Err::<PutObjectResult, _>(CommitTableError::Conflict));
     assert!(matches!(finish.next(lost), Err(FinishError::Retry(_))));
 }
+
+#[test]
+fn moved_pointers_recorded() {
+    // A moved pointer is recorded like any write; a failed record still finishes the job.
+    let mut finish = admitted();
+    let job = finish.finish.job.clone();
+    finish.scope = Some(FinishScope {
+        ids: (realm(), node()),
+        auth: job.auth.clone(),
+        table: bucket_info(),
+        bucket: job.bucket.clone(),
+        incarnation: job.incarnation,
+    });
+    finish.step = Step::Commit;
+    let location = aruna_core::structs::storage::blob::BackendLocation {
+        backend: aruna_core::structs::storage::blob::BackendRef::node_default(),
+        storage_class: None,
+        root: "/tables".to_string(),
+        storage_bucket: job.bucket.clone(),
+        backend_path: pointer_key(&job.namespace, &job.table),
+        ulid: Ulid::from_bytes([8; 16]),
+        format: Default::default(),
+        created_by: job.auth.user_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 90,
+        hashes: Default::default(),
+    };
+    let stored = PutObjectResult {
+        location,
+        version_id: Ulid::from_bytes([8; 16]),
+        replayed: false,
+    };
+    let moved = finish.next(child(Ok::<_, CommitTableError>(stored)));
+    assert!(matches!(moved, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(finish.step, Step::Recorded);
+    let unrecorded = aruna_core::calls::IoError::Storage(
+        aruna_core::errors::StorageError::WriteError("down".into()),
+    );
+    let done = finish.next(child(Err::<(), _>(unrecorded)));
+    assert_eq!(done, Ok(Next::Done(())));
+}

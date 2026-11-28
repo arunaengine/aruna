@@ -151,7 +151,8 @@ pub struct PutPlan {
 }
 
 impl PutPlan {
-    /// The create-only catalog write of `body` to `key` of the table bucket.
+    /// The catalog write of `body` to `key` of the table bucket; files written once add
+    /// `create_only`, while the pointer is replaced in place.
     pub(super) fn put(
         &self,
         scope: &FinishScope,
@@ -183,8 +184,7 @@ impl PutPlan {
         .with_table(TableWrite {
             class: TableClass::CatalogControl,
             incarnation: scope.incarnation,
-        })
-        .create_only();
+        });
         if let Some(gate) = self.gate.clone() {
             put = put.with_gate(gate);
         }
@@ -218,7 +218,7 @@ impl StoreObjectOperation {
         (body, size): (Body, u64),
     ) -> Self {
         Self {
-            put: Some(plan.put(scope, key, body, size)),
+            put: Some(plan.put(scope, key, body, size).create_only()),
             scope: scope.clone(),
             key: key.to_string(),
             step: StoreStep::Put,
@@ -259,19 +259,9 @@ impl Operation for StoreObjectOperation {
                     }
                     Err(error) => return Err(retry(error)),
                 };
-                let (realm_id, node_id) = self.scope.ids;
-                let complete = CompletePutOperation::new(CompletePutInput {
-                    realm_id,
-                    node_id,
-                    auth: self.scope.auth.clone(),
-                    group_id: self.scope.table.group_id,
-                    bucket: self.scope.bucket.clone(),
-                    key: self.key.clone(),
-                    version_id: stored.version_id,
-                    size_bytes: stored.location.blob_size,
-                });
+                let complete = complete_call(&self.scope, &self.key, &stored);
                 self.step = StoreStep::Complete(stored);
-                Ok(Next::Call(IoCall::child(complete)))
+                Ok(Next::Call(complete))
             }
             StoreStep::Complete(stored) => {
                 let completed = result.child::<(), aruna_core::calls::IoError>()?;
@@ -282,6 +272,21 @@ impl Operation for StoreObjectOperation {
             }
         }
     }
+}
+
+/// Records a stored write of `key` like every write, with its events, usage and replication.
+pub(super) fn complete_call(scope: &FinishScope, key: &str, stored: &PutObjectResult) -> IoCall {
+    let (realm_id, node_id) = scope.ids;
+    IoCall::child(CompletePutOperation::new(CompletePutInput {
+        realm_id,
+        node_id,
+        auth: scope.auth.clone(),
+        group_id: scope.table.group_id,
+        bucket: scope.bucket.clone(),
+        key: key.to_string(),
+        version_id: stored.version_id,
+        size_bytes: stored.location.blob_size,
+    }))
 }
 
 /// The node's own worker read of the folder `root` of the table, which the finish has checked

@@ -40,8 +40,8 @@ use ulid::Ulid;
 use super::super::receipt::{ReceiptRows, ReceiptRowsOperation};
 use super::copy::{CopiedFiles, CopyFilesOperation};
 use super::store::{
-    FinishScope, StoreObjectOperation, authorize_error, collect, collected, read_failure, refused,
-    retry, table_read,
+    FinishScope, StoreObjectOperation, authorize_error, collect, collected, complete_call,
+    read_failure, refused, retry, table_read,
 };
 
 /// Pointer moves that lose to another writer are built again on its metadata this often.
@@ -65,6 +65,7 @@ enum Step {
     Stored,
     Guard,
     Commit,
+    Recorded,
 }
 
 /// What the worker built on the current metadata: the next metadata file and its manifests.
@@ -460,7 +461,12 @@ impl Operation for FinishTableOperation {
                 self.commit(job_row)
             }
             Step::Commit => match result.child::<PutObjectResult, CommitTableError>()? {
-                Ok(_) => Ok(Next::Done(())),
+                Ok(stored) => {
+                    let job = &self.finish.job;
+                    let pointer = pointer_key(&job.namespace, &job.table);
+                    let complete = complete_call(self.scope()?, &pointer, &stored);
+                    self.call(Step::Recorded, complete)
+                }
                 // A heartbeat or another writer came first: the receipt or a fresh build decides.
                 Err(CommitTableError::Conflict) if self.tries + 1 < COMMIT_TRIES => {
                     self.tries += 1;
@@ -471,6 +477,13 @@ impl Operation for FinishTableOperation {
                 Err(CommitTableError::Retry(reason)) => Err(retry(reason)),
                 Err(CommitTableError::Put(error)) => Err(retry(error)),
             },
+            // The pointer moved with the receipt; an unrecorded write only delays its events.
+            Step::Recorded => {
+                if let Err(error) = result.child::<(), aruna_core::calls::IoError>()? {
+                    tracing::warn!(job_id = %self.finish.job_id, %error, "A moved table pointer was not recorded");
+                }
+                Ok(Next::Done(()))
+            }
         }
     }
 }
