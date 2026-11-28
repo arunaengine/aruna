@@ -118,6 +118,7 @@ pub async fn create_automation(
         .map(|id| param_id(id, "workflow_id"))
         .transpose()?;
     let spec = body.spec.to_domain()?;
+    crate::routes::iceberg::refuse_tables(&state, spec.written_buckets()).await?;
     let input = NewAutomation {
         group_id,
         name: body.name,
@@ -193,6 +194,9 @@ pub async fn update_automation(
         .as_ref()
         .map(|item| item.to_domain())
         .transpose()?;
+    if let Some(spec) = spec.as_ref() {
+        crate::routes::iceberg::refuse_tables(&state, spec.written_buckets()).await?;
+    }
     let workflow_id = body
         .workflow_id
         .map(|optional| {
