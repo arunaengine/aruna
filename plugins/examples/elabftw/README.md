@@ -40,8 +40,8 @@ earlier build is left as it is.
 - **One Aruna node** holds the S3 credential, eLabFTW's bucket and the plugin's receiver. A
   credential works only on the node that issued it, and the plugin reads object information only
   on its receiver.
-- **An eLabFTW user for the sync**, such as `aruna-sync`: a normal team member, not an admin, with
-  a read-write API key.
+- **An eLabFTW user for the sync**, such as `aruna-sync`: a normal team member without admin rights,
+  with a read-write API key.
 - **A group service account** for eLabFTW's storage, never the plugin's own account.
 
 ## Setup

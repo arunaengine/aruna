@@ -169,7 +169,7 @@ If your institution delegates one subdomain such as `rdm.example.org`, this layo
 
 | Purpose | Container port | Host exposure | Protocol | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Native HTTPS (portal, REST, MCP, S3) | `8443` | Public (`443:8443`) | TCP | Recommended standalone setup. Clients must connect by hostname, not IP. |
+| Native HTTPS (portal, REST, MCP, S3) | `8443` | Public (`443:8443`) | TCP | Recommended standalone setup. Clients must connect by hostname; IP addresses are refused. |
 | HTTP-to-HTTPS redirect (optional) | `8080` | Public (`80:8080`) | TCP | Sends `308` to configured HTTPS origins. Do not rely on it for S3 clients. |
 | Peer-to-peer federation (Iroh QUIC) | `3001` | Public (`3001:3001/udp`) | **UDP** | Node-to-node and Aruna Desktop sync. Cannot pass through an HTTP reverse proxy. |
 | REST API, Swagger UI, Git, MCP | `3000` | Reverse proxy only | TCP | Do not publish directly when using native HTTPS. |
@@ -305,8 +305,8 @@ services:
   private key in `/srv/aruna/tls/privkey.pem`.
 - For a private or institutional CA that is not in public root stores, mount the CA certificate
   and set `HTTPS_CA_PATH=/tls/ca.pem`.
-- Mount the **directory** (`/srv/aruna/tls:/tls:ro`), not single files. Atomic renames during
-  renewal are then visible inside the container.
+- Mount the **directory** (`/srv/aruna/tls:/tls:ro`) instead of single files. Atomic renames
+  during renewal are then visible inside the container.
 
 **4. Reload on renewal.** Aruna checks for renewed certificates every hour and at once on
 `SIGHUP`. In your ACME or certbot deploy hook, write the files atomically into `/srv/aruna/tls/`
@@ -922,9 +922,9 @@ instead of `github.com`. If your portal, API, S3 and OIDC provider live under `e
 `APPLETS_DOMAIN=apps.example.net`, never `apps.example.org`.
 
 - **Reason.** Browsers scope parent-domain cookies (`Domain=...`) and `SameSite` checks by
-  registered domain, not by hostname. Applet script on a subdomain of the portal or identity
-  provider domain could set cookies for the parent domain, and its requests to sibling services
-  would count as same-site.
+  registered domain, which covers all of its hostnames. Applet script on a subdomain of the portal
+  or identity provider domain could set cookies for the parent domain, and its requests to sibling
+  services would count as same-site.
 - **Startup check.** The node refuses to start if `APPLETS_DOMAIN` shares its last two DNS labels
   with `APPLETS_PORTAL_ORIGIN`, `PORTAL_PUBLIC_URL`, `API_PUBLIC_URL`, `S3_PUBLIC_URL`, `S3_HOST`,
   or any configured OIDC issuer or discovery host.

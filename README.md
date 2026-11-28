@@ -112,7 +112,7 @@ that want to share data without handing it to a central service.
 - **Desktop app**: sync a local folder with a bucket and run jobs on your computer. See
   [Desktop app](#desktop-app).
 
-### Run it simply
+### Running a node
 
 - **One program per node**: one binary or one container, with live backups.
 - **Safe transfers**: files are checked when they are stored and copied.

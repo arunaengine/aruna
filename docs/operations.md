@@ -148,7 +148,7 @@ One HTTPS port serves three hosts:
 - **Failed renewal.** A new pair replaces the active one only when it passes every check.
   Otherwise the active pair stays and the node logs the reason.
 - **Atomic files.** Replace each file atomically: write it under a temporary name in the same folder
-  and rename it, as certbot does. Mount the folder, not single files, so renames are seen.
+  and rename it, as certbot does. Mount the folder instead of single files, so renames are seen.
 - **S3 buckets as hostnames.** Requests like `bucket.s3.example.org` need a wildcard certificate for
   `*.s3.example.org`. It covers bucket names with one label only. Buckets with dots in their names
   need path-style requests.

@@ -139,8 +139,8 @@ Neither history has a hard cap.
 - **Metadata events** are counted in windows of 1024 events or 16 MiB per document. Before a window
   fills, a holder writes a checkpoint event with the current graph state, and the next window
   starts there.
-- **Writers.** Each node writes a document through one CRDT actor, so vector clocks grow with the
-  number of writing nodes, not with edits.
+- **Writers.** Each node writes a document through one CRDT actor, so vector clocks grow only with
+  the number of writing nodes, however many edits there are.
 - **Git records** use the same idea. After 256 new records, a holder writes a Git checkpoint with
   the current refs and locks, plus the packs and records added since the previous checkpoint.
 
