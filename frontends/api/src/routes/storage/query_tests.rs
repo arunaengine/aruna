@@ -94,7 +94,10 @@ fn grants_stay_narrow() {
     assert!(grant.reads("data", Some("runs/b.csv")).is_none());
     assert!(grant.write.is_none());
     assert!(grant.reads.iter().all(|scope| scope.incarnation == 9));
-    assert!(grant.expires_at_ms <= unix_ms() + 2 * INTERACTIVE_DEADLINE.as_millis() as u64);
+    assert!(
+        grant.expires_at_ms
+            <= unix_timestamp_millis() + 2 * INTERACTIVE_DEADLINE.as_millis() as u64
+    );
 }
 
 #[test]
@@ -114,7 +117,7 @@ fn readings_outlast_catalogs() {
         distribution: None,
     };
     let keys = vec![ReadReach::Folder("_tables/lab/runs/".to_string())];
-    let before = unix_ms();
+    let before = unix_timestamp_millis();
     let grant = reading_grant(&auth, GrantOwner::Node, (&info, 9), "tables", keys);
     let lasting = READING_DEADLINE.as_millis() as u64;
     assert!(grant.expires_at_ms >= before + lasting);

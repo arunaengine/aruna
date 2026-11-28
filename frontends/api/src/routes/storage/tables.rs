@@ -31,12 +31,12 @@ use utoipa_axum::routes;
 
 use super::bucket::metadata::BucketIdentifierBody;
 use super::query::{
-    AdmittedTables, InlineFormat, SqlAnswer, SqlRequest, SqlRows, TableSource, admit_tables,
-    answer_admitted, caller_token, readable_bucket, run_planning,
+    AdmittedTables, InlineFormat, PlanReads, SqlAnswer, SqlRequest, SqlRows, TableSource,
+    admit_tables, answer_admitted, caller_token, readable_bucket, run_planning,
 };
 use super::table_jobs::{
-    Draft, JobResources, QueryJobAccepted, TARGET_BYTES, executor_here, group_write, job_prefix,
-    output_bucket, submit,
+    Draft, JobOutput, JobResources, QueryJobAccepted, TARGET_BYTES, executor_here, group_write,
+    job_prefix, output_bucket, submit,
 };
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -165,7 +165,8 @@ pub async fn create_table_bucket(
     let view = TableBucketView {
         name: request.name,
         group_id: group_id.to_string(),
-        created_at_ms: unix_ms(created.created_at),
+        created_at_ms: (created.created_at.duration_since(SystemTime::UNIX_EPOCH))
+            .map_or(0, |since| since.as_millis() as u64),
         created_by: created.created_by.to_string(),
     };
     Ok((StatusCode::CREATED, Json(view)))
@@ -477,7 +478,7 @@ pub async fn collect_table(
     let grace = request
         .grace_hours
         .map_or(DEFAULT_GRACE_MS, |hours| hours.saturating_mul(hour));
-    let now = unix_ms(SystemTime::now());
+    let now = aruna_clock::unix_timestamp_millis();
     let expire =
         (request.expire_after_hours).map(|hours| now.saturating_sub(hours.saturating_mul(hour)));
     let target = (bucket.as_str(), namespace.as_str(), table.as_str());
@@ -489,13 +490,6 @@ pub async fn collect_table(
         pinned: report.report.pinned,
         retained: report.report.retained,
     }))
-}
-
-fn unix_ms(time: SystemTime) -> u64 {
-    let since = time
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -536,7 +530,7 @@ async fn table_job(
     (auth, bearer): (&AuthContext, Option<ValidatedBearer>),
     (bucket, namespace, table): (&str, &str, &str),
     (kind, workspace, resources): (TableJobKind, String, JobResources),
-    plan: impl FnOnce(IcebergInput) -> ServerResult<(JobPlan, Vec<ReadKeys>)>,
+    plan: impl FnOnce(IcebergInput) -> ServerResult<(JobPlan, Vec<PlanReads>)>,
 ) -> ServerResult<QueryJobAccepted> {
     let target = job_target(state, auth, (bucket, namespace, table)).await?;
     group_write(state, auth, target.info.group_id).await?;
@@ -548,15 +542,13 @@ async fn table_job(
         snapshot_id: None,
     };
     let (plan, extra) = plan(input)?;
-    let mut reads = vec![(
-        &target.info,
-        target.incarnation,
-        bucket,
-        vec![ReadReach::Folder(target.root.clone())],
-    )];
-    reads.extend(extra.iter().map(|(info, incarnation, bucket, keys)| {
-        (info, *incarnation, bucket.as_str(), keys.clone())
-    }));
+    let mut reads = vec![PlanReads {
+        info: target.info.clone(),
+        incarnation: target.incarnation,
+        bucket: bucket.to_string(),
+        reach: vec![ReadReach::Folder(target.root.clone())],
+    }];
+    reads.extend(extra);
     let task = QueryTask::PlanJob {
         node_id: state.get_node_id(),
         plan,
@@ -580,21 +572,16 @@ async fn table_job(
     let draft = Draft {
         group_id: target.info.group_id,
         name: format!("{kind:?} into {namespace}.{table}").to_lowercase(),
-        output: (workspace, prefix),
+        output: JobOutput {
+            bucket: workspace,
+            prefix,
+        },
         table: Some(job),
         target_node_id: Some(state.get_node_id()),
         resources,
     };
     submit(state, (auth, bearer), draft, planned).await
 }
-
-/// The keys of one bucket a plan reads, with the bucket's identity.
-type ReadKeys = (
-    aruna_core::structs::storage::blob::BucketInfo,
-    u128,
-    String,
-    Vec<ReadReach>,
-);
 
 #[utoipa::path(
     post,
@@ -649,12 +636,12 @@ pub async fn ingest_table(
     let source_table = source.tables.into_iter().next();
     let source_table =
         source_table.ok_or_else(|| ServerError::BadRequestReason("no source".into()))?;
-    let keys = (
-        source.info,
-        source.incarnation,
-        request.source_bucket,
-        source.keys,
-    );
+    let keys = PlanReads {
+        info: source.info,
+        incarnation: source.incarnation,
+        bucket: request.source_bucket,
+        reach: source.keys,
+    };
     let (sort_by, lookup) = (request.sort_by, request.lookup);
     let target_bytes = request.target_bytes.unwrap_or(TARGET_BYTES);
     let plan = |target| {

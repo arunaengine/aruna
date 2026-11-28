@@ -344,19 +344,23 @@ pub(crate) async fn admit_execution(
             local_submit(state, &auth, spec, command.idempotency_key, workspace_mode).await?
         }
         ExecutionTarget::Realm => {
-            let workspace = (workspace_mode, workspace_bucket);
-            submit_realm(
-                state,
-                &auth,
-                bearer,
-                spec,
-                (command.idempotency_key, workspace),
-            )
-            .await?
+            let realm = RealmSubmit {
+                idempotency_key: command.idempotency_key,
+                workspace_mode,
+                workspace_bucket,
+            };
+            submit_realm(state, &auth, bearer, spec, realm).await?
         }
     };
 
     Ok(accepted)
+}
+
+/// How a realm run is submitted: its replay key and its workspace.
+pub(crate) struct RealmSubmit {
+    pub idempotency_key: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub workspace_bucket: Option<String>,
 }
 
 /// Submits a realm run of `spec`, whose admission the caller has already checked.
@@ -365,11 +369,13 @@ pub(crate) async fn submit_realm(
     auth: &AuthContext,
     bearer: Option<ValidatedBearer>,
     spec: ExecutionSpec,
-    (idempotency_key, (workspace_mode, workspace_bucket)): (
-        Option<String>,
-        (WorkspaceMode, Option<String>),
-    ),
+    realm: RealmSubmit,
 ) -> Result<AcceptedExecution, JobRequestError> {
+    let RealmSubmit {
+        idempotency_key,
+        workspace_mode,
+        workspace_bucket,
+    } = realm;
     let result = submit_external_job(
         state,
         spec,

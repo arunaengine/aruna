@@ -28,10 +28,10 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-use super::query::{TableSource, admit_tables, readable_bucket, run_planning};
+use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_planning};
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::jobs::{JobRequestError, submit_realm, validate_owned_bucket};
+use crate::jobs::{JobRequestError, RealmSubmit, submit_realm, validate_owned_bucket};
 use crate::mcp::data::store_stream;
 use crate::routes::iceberg::refuse_table;
 use crate::server::state::ServerState;
@@ -89,10 +89,17 @@ pub struct QueryJobAccepted {
 pub(super) struct Draft {
     pub(super) group_id: Ulid,
     pub(super) name: String,
-    pub(super) output: (String, String),
+    pub(super) output: JobOutput,
     pub(super) table: Option<TableJob>,
     pub(super) target_node_id: Option<NodeId>,
     pub(super) resources: JobResources,
+}
+
+/// Where a job writes: its output bucket and the key prefix below it.
+#[derive(Clone, Debug)]
+pub(super) struct JobOutput {
+    pub(super) bucket: String,
+    pub(super) prefix: String,
 }
 
 fn job_error(error: JobRequestError) -> ServerError {
@@ -148,7 +155,7 @@ pub(super) async fn submit(
             "the plan was not answered".into(),
         ));
     };
-    let (bucket, prefix) = draft.output.clone();
+    let JobOutput { bucket, prefix } = draft.output.clone();
     let info = crate::lookup::bucket_info(state, &bucket).await?;
     let key = format!("{prefix}{SPEC_FILE}");
     let mut selections = vec![InputSelection {
@@ -221,8 +228,12 @@ pub(super) async fn submit(
         *version_id = Some(version);
     }
     let spec = job;
-    let workspace = (None, (WorkspaceMode::None, None));
-    let accepted = submit_realm(state, auth, bearer, spec, workspace).await;
+    let realm = RealmSubmit {
+        idempotency_key: None,
+        workspace_mode: WorkspaceMode::None,
+        workspace_bucket: None,
+    };
+    let accepted = submit_realm(state, auth, bearer, spec, realm).await;
     let accepted = accepted.map_err(job_error)?;
     Ok(QueryJobAccepted {
         job_id: accepted.job_id.to_string(),
@@ -240,7 +251,7 @@ fn job_spec(
     inputs: Vec<InputSelection>,
     tags: BTreeMap<String, String>,
 ) -> ExecutionSpec {
-    let (bucket, prefix) = draft.output.clone();
+    let JobOutput { bucket, prefix } = draft.output.clone();
     let env = BTreeMap::from([
         ("ARUNA_QUERY_INPUTS".to_string(), "/".to_string()),
         ("ARUNA_QUERY_OUTPUT".to_string(), OUTPUT_DIR.to_string()),
@@ -353,12 +364,12 @@ pub async fn submit_sql_job(
         sql: request.sql,
         tables: admitted.tables,
     };
-    let reads = vec![(
-        &admitted.info,
-        admitted.incarnation,
-        request.bucket.as_str(),
-        admitted.keys,
-    )];
+    let reads = vec![PlanReads {
+        info: admitted.info,
+        incarnation: admitted.incarnation,
+        bucket: request.bucket.clone(),
+        reach: admitted.keys,
+    }];
     let task = QueryTask::PlanJob {
         node_id: state.get_node_id(),
         plan,
@@ -372,7 +383,10 @@ pub async fn submit_sql_job(
     let draft = Draft {
         group_id: output.group_id,
         name: "SQL job".to_string(),
-        output: (request.output_bucket, prefix),
+        output: JobOutput {
+            bucket: request.output_bucket,
+            prefix,
+        },
         table: None,
         target_node_id: None,
         resources: request.resources,
@@ -389,7 +403,10 @@ mod tests {
         Draft {
             group_id: Ulid::from_parts(1, 1),
             name: "SQL job".to_string(),
-            output: ("results".to_string(), "_query_results/a/".to_string()),
+            output: JobOutput {
+                bucket: "results".to_string(),
+                prefix: "_query_results/a/".to_string(),
+            },
             table: None,
             target_node_id: None,
             resources: JobResources::default(),

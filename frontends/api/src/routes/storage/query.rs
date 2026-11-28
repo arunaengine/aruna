@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::{
     ColumnInfo, FileCompression, FileFormat, FileReport, GrantOwner, InputFile, InputTable,
     QueryError, QueryGrant, QueryOutput, QueryTask, ReadReach, ReadScope, ResultFormat,
@@ -622,19 +623,28 @@ pub(crate) async fn admit_tables(
     })
 }
 
-/// Plans a query job in a maintenance slot, reading `keys` of each bucket as the caller.
+/// The files and folders of one bucket a job plan reads, with the bucket's identity.
+pub(crate) struct PlanReads {
+    pub info: BucketInfo,
+    pub incarnation: u128,
+    pub bucket: String,
+    pub reach: Vec<ReadReach>,
+}
+
+/// Plans a query job in a maintenance slot, reading what `reads` name as the caller.
 pub(crate) async fn run_planning(
     state: &ServerState,
     (auth, bearer): (&AuthContext, Option<&ValidatedBearer>),
-    reads: Vec<(&BucketInfo, u128, &str, Vec<ReadReach>)>,
+    reads: Vec<PlanReads>,
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
     let token = caller_token(bearer)?;
     let mut scopes = Vec::new();
     let mut planning: Option<QueryGrant> = None;
-    for (info, incarnation, bucket, keys) in reads {
+    for read in reads {
         let owner = GrantOwner::Caller(token.clone());
-        let grant = reading_grant(auth, owner, (info, incarnation), bucket, keys);
+        let scope = (&read.info, read.incarnation);
+        let grant = reading_grant(auth, owner, scope, &read.bucket, read.reach);
         scopes.extend(grant.reads.iter().cloned());
         planning.get_or_insert(grant);
     }
@@ -782,11 +792,6 @@ pub(crate) async fn resolve(
     Ok(files)
 }
 
-fn unix_ms() -> u64 {
-    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-        .map_or(0, |since| since.as_millis() as u64)
-}
-
 /// The token the caller's request validated; a worker request rechecks it each time.
 pub(crate) fn caller_token(bearer: Option<&ValidatedBearer>) -> ServerResult<TokenGrant> {
     let bearer = bearer.ok_or(ServerError::Unauthorized)?;
@@ -795,7 +800,7 @@ pub(crate) fn caller_token(bearer: Option<&ValidatedBearer>) -> ServerResult<Tok
 
 /// The end of a grant `lasting` from now: never past a caller's own token.
 fn grant_end(owner: &GrantOwner, lasting: Duration) -> u64 {
-    let deadline = unix_ms() + lasting.as_millis() as u64 * 2;
+    let deadline = unix_timestamp_millis() + lasting.as_millis() as u64 * 2;
     match owner {
         GrantOwner::Caller(token) => deadline.min(token.expires_at_secs.saturating_mul(1000)),
         GrantOwner::Node => deadline,
@@ -913,7 +918,7 @@ async fn result_scope(
     };
     let mut expires_at_ms = None;
     if let Some(ttl) = ttl {
-        let due = unix_ms() + ttl.as_millis() as u64;
+        let due = unix_timestamp_millis() + ttl.as_millis() as u64;
         let intent = ResultIntent {
             state: aruna_core::query::IntentState::Open,
             group_id: info.group_id,

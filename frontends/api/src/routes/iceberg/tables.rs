@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::{QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::backend_import::TokenGrant;
@@ -137,11 +138,6 @@ fn loaded(location: &str, json: &str) -> Answer<Json<Value>> {
     })))
 }
 
-fn unix_ms() -> u64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |since| since.as_millis() as u64)
-}
-
 pub(super) async fn list(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
@@ -223,7 +219,7 @@ pub(super) async fn create(
         format_version: 2,
         sequence_number: 0,
         metadata_location: warehouse.location(&key),
-        updated_at_ms: unix_ms(),
+        updated_at_ms: unix_timestamp_millis(),
     };
     let bytes = pointer.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
@@ -317,7 +313,7 @@ pub(super) async fn apply(
     let next = TablePointer {
         sequence_number: current.sequence_number + 1,
         metadata_location: warehouse.location(&key),
-        updated_at_ms: unix_ms(),
+        updated_at_ms: unix_timestamp_millis(),
         ..current.clone()
     };
     // The replaced metadata is retired with the pointer move, its grace running from now.
@@ -380,7 +376,7 @@ pub(super) async fn drop(
         table_uuid: current.table_uuid.clone(),
         metadata_location: current.metadata_location.clone(),
         removed_manifest_lists: Vec::new(),
-        retired_at_ms: unix_ms(),
+        retired_at_ms: unix_timestamp_millis(),
     };
     let delete = warehouse.delete(&pointer_key(namespace, table), head);
     let dropped = DropTableOperation::new(&prefix, entry, delete);
