@@ -119,10 +119,21 @@ pub(crate) fn diagnostic(severity: Severity, message: impl Into<String>) -> Diag
     }
 }
 
-/// One request to a preflight coordinator of this node.
-pub(crate) fn preflight_call(kind: PreflightKind) -> IoCall {
+/// One request to a preflight coordinator of this node, rejected before sending when too large.
+pub(crate) fn preflight_call(kind: PreflightKind) -> Result<IoCall, CatalogError> {
+    let frame = aruna_workflow_contract::HostToCoordinator::PreflightRequest {
+        request_id: u64::MAX,
+        kind: kind.clone(),
+    };
+    aruna_workflow_contract::encode_message(&frame).map_err(|error| match error {
+        aruna_workflow_contract::FrameError::TooLarge { size } => CatalogError::Invalid(format!(
+            "the workflow preflight request of {size} bytes exceeds the frame limit of {} bytes",
+            aruna_workflow_contract::MAX_FRAME_BYTES
+        )),
+        other => CatalogError::Invalid(format!("the workflow preflight request: {other}")),
+    })?;
     let effect = Effect::Workflow(Box::new(WorkflowEffect::Preflight(kind)));
-    IoCall::Effect(Box::new(effect))
+    Ok(IoCall::Effect(Box::new(effect)))
 }
 
 /// The answer to [`preflight_call`], with a coordinator failure kept apart from a refusal.

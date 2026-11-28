@@ -535,13 +535,13 @@ impl ExtractToolsOperation {
         source: WorkflowSource,
         entrypoint: String,
         language: Option<StoredWorkflowLanguage>,
-    ) -> Next<ExtractReport> {
+    ) -> Result<Next<ExtractReport>, CatalogError> {
         self.stage = ExtractStage::Extract(source.clone());
-        Next::Call(preflight_call(PreflightKind::ExtractTools {
+        Ok(Next::Call(preflight_call(PreflightKind::ExtractTools {
             source,
             language: language.and_then(StoredWorkflowLanguage::contract),
             entrypoint,
-        }))
+        })?))
     }
 
     /// The records of the definitions, each source address moved below `<id>/<version>/`.
@@ -609,7 +609,7 @@ impl Operation for ExtractToolsOperation {
                         language,
                     } => {
                         let files = checked_files(files, &entrypoint)?;
-                        Ok(self.extract(WorkflowSource { files }, entrypoint, Some(language)))
+                        self.extract(WorkflowSource { files }, entrypoint, Some(language))
                     }
                     ExtractSource::Git { git, language } => {
                         check_git(&git)?;
@@ -622,14 +622,14 @@ impl Operation for ExtractToolsOperation {
                 let view = result.child::<VersionView, CatalogError>()??;
                 let files: WorkflowFiles = view.files.ok_or(IoError::Unfinished)?;
                 let version = view.version;
-                Ok(self.extract(files.source(), version.entrypoint, Some(version.language)))
+                self.extract(files.source(), version.entrypoint, Some(version.language))
             }
             ExtractStage::Git(explicit, language) => {
                 let fetched = git_fetch_answer(result)?;
                 let (_, files) = git_source_files(fetched);
                 let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
                 let files = checked_files(files, &entrypoint)?;
-                Ok(self.extract(WorkflowSource { files }, entrypoint, language))
+                self.extract(WorkflowSource { files }, entrypoint, language)
             }
             ExtractStage::Extract(source) => {
                 let tools = match preflight_answer(result)? {
@@ -788,7 +788,7 @@ impl Operation for SuggestToolsOperation {
                     formats: query.formats,
                     conditions: query.conditions,
                     limit: query.limit,
-                })))
+                })?))
             }
             SuggestStage::Suggest(catalog) => {
                 let suggestions = match preflight_answer(result)?.map_err(super::refused)? {

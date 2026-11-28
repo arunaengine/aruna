@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use aruna_core::workflow::WorkflowError;
-use aruna_workflow_contract::{CoordinatorMode, PreflightKind, PreflightResult};
+use aruna_workflow_contract::{
+    ContractError, CoordinatorMode, HostToCoordinator, PreflightKind, PreflightResult,
+    encode_message,
+};
 use tokio::sync::Semaphore;
 
 use crate::channel::Connection;
@@ -56,6 +59,15 @@ impl PreflightPool {
 
     /// Answers one request. A warm coordinator that turns out to be gone is replaced once.
     pub async fn request(&self, kind: PreflightKind) -> Result<PreflightResult, WorkflowError> {
+        let probe = HostToCoordinator::PreflightRequest {
+            request_id: u64::MAX,
+            kind: kind.clone(),
+        };
+        if let Err(error) = encode_message(&probe) {
+            return Err(WorkflowError::Refused(ContractError::invalid(
+                error.to_string(),
+            )));
+        }
         let _permit = self
             .permits
             .acquire()
@@ -125,5 +137,50 @@ impl PreflightPool {
 
     fn idle(&self) -> std::sync::MutexGuard<'_, Vec<Worker>> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aruna_core::workflow::WorkflowError;
+    use aruna_workflow_contract::preflight::{SourceFile, WorkflowLanguage, WorkflowSource};
+    use aruna_workflow_contract::{ContractError, PreflightKind};
+    use async_trait::async_trait;
+
+    use super::PreflightPool;
+    use crate::transport::{Attempt, CoordinatorTransport};
+
+    struct NeverStarts;
+
+    #[async_trait]
+    impl CoordinatorTransport for NeverStarts {
+        async fn start(&self) -> Result<Attempt, WorkflowError> {
+            panic!("oversized request must not spawn a coordinator")
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_oversized_preflight() {
+        let pool = PreflightPool::new(Arc::new(NeverStarts), 1, Duration::from_secs(5), 1);
+        let huge = PreflightKind::Check {
+            source: WorkflowSource {
+                files: vec![SourceFile {
+                    path: "hello.cwl".into(),
+                    content: vec![b'a'; 7 * 1024 * 1024],
+                    executable: false,
+                }],
+            },
+            language: Some(WorkflowLanguage::Cwl),
+            entrypoint: "hello.cwl".into(),
+        };
+        let error = pool.request(huge).await.unwrap_err();
+        assert!(
+            matches!(error, WorkflowError::Refused(ContractError::Invalid { .. })),
+            "{error:?}"
+        );
+        assert_eq!(pool.started(), 0);
     }
 }

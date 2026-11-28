@@ -36,6 +36,7 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
 };
+use aruna_ops_data::s3::object::pages::listing_path;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_workflow_contract::preflight::{
@@ -383,31 +384,35 @@ impl PrepareVersionOperation {
         }
     }
 
-    fn check(&mut self, files: Vec<SourceFile>, entrypoint: String) -> Next<Prepared> {
+    fn check(
+        &mut self,
+        files: Vec<SourceFile>,
+        entrypoint: String,
+    ) -> Result<Next<Prepared>, CatalogError> {
         self.prepared.files = files.into_iter().map(StoredFile::from).collect();
         self.prepared.entrypoint = entrypoint;
         self.stage = PrepareStage::Check;
-        Next::Call(preflight_call(PreflightKind::Check {
+        Ok(Next::Call(preflight_call(PreflightKind::Check {
             source: self.source(),
             language: self
                 .prepared
                 .language
                 .and_then(StoredWorkflowLanguage::contract),
             entrypoint: self.prepared.entrypoint.clone(),
-        }))
+        })?))
     }
 
     fn inspect(
         &mut self,
         language: Option<StoredWorkflowLanguage>,
         entrypoint: &str,
-    ) -> Next<Prepared> {
+    ) -> Result<Next<Prepared>, CatalogError> {
         self.stage = PrepareStage::Inspect;
-        Next::Call(preflight_call(PreflightKind::Inspect {
+        Ok(Next::Call(preflight_call(PreflightKind::Inspect {
             source: self.source(),
             language: language.and_then(StoredWorkflowLanguage::contract),
             entrypoint: entrypoint.to_owned(),
-        }))
+        })?))
     }
 
     /// Asks this node's backend for the images, or finishes when there are none.
@@ -517,7 +522,7 @@ impl PrepareVersionOperation {
         if self.prepared.language == Some(StoredWorkflowLanguage::Uwe) {
             return Err(language_mismatch());
         }
-        Ok(self.check(files, entrypoint))
+        self.check(files, entrypoint)
     }
 }
 
@@ -551,7 +556,7 @@ impl Operation for PrepareVersionOperation {
                     uwe_yaml: self.prepared.uwe_yaml.clone().unwrap_or_default(),
                     catalog_tools,
                     tool_files,
-                })))
+                })?))
             }
             PrepareStage::Objects => {
                 let (files, entrypoint) =
@@ -584,7 +589,7 @@ impl Operation for PrepareVersionOperation {
                 self.prepared
                     .files
                     .push(text_file(WIR_ENTRY, to_text(&wir)?).into());
-                Ok(self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY))
+                self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY)
             }
             PrepareStage::Check => {
                 let (runnable, report_json, images) =
@@ -602,7 +607,7 @@ impl Operation for PrepareVersionOperation {
                 self.prepared.language = self.prepared.language.or(detected);
                 self.unpinned = images;
                 let entrypoint = self.prepared.entrypoint.clone();
-                Ok(self.inspect(self.prepared.language, &entrypoint))
+                self.inspect(self.prepared.language, &entrypoint)
             }
             PrepareStage::Inspect => {
                 match preflight_answer(result)? {
@@ -660,6 +665,7 @@ fn compute_answer(result: IoResult) -> Result<ComputeAnswer, CatalogError> {
 #[derive(Debug, PartialEq)]
 enum ObjectStage {
     Bucket,
+    ListAllowed,
     List,
     Allowed,
     Get,
@@ -675,6 +681,7 @@ pub struct ObjectFilesOperation {
     input: ObjectsInput,
     group_id: Option<GroupId>,
     keys: Vec<String>,
+    next_token: Option<ListContinuationToken>,
     files: Vec<SourceFile>,
     read_bytes: u64,
     stage: ObjectStage,
@@ -688,6 +695,7 @@ impl ObjectFilesOperation {
             input,
             group_id: None,
             keys: Vec::new(),
+            next_token: None,
             files: Vec::new(),
             read_bytes: 0,
             stage: ObjectStage::Bucket,
@@ -700,11 +708,13 @@ impl ObjectFilesOperation {
     ) -> Result<Next<ObjectFiles>, CatalogError> {
         self.stage = ObjectStage::List;
         let group_id = self.group_id.ok_or(IoError::Unfinished)?;
+        let room = (MAX_GIT_FILES + 1).saturating_sub(self.files.len());
+        let page_size = room.clamp(1, ListBucketOperation::DEFAULT_MAX_KEYS);
         let list = ListBucketOperation::new(ListBucketInput {
             bucket: self.input.bucket.clone(),
             group_id,
             continuation_token: token,
-            max_keys: Some(ListBucketOperation::DEFAULT_MAX_KEYS),
+            max_keys: Some(page_size),
             prefix: self.input.prefix.clone(),
             delimiter: None,
             start_after: None,
@@ -712,9 +722,17 @@ impl ObjectFilesOperation {
         Ok(Next::Call(IoCall::child(list)))
     }
 
-    /// Checks READ on the next key, or ends with the files read.
+    /// Checks READ on the next key, continues to the next page, or ends with the files read.
     fn next_key(&mut self) -> Result<Next<ObjectFiles>, CatalogError> {
         let Some(key) = self.keys.last() else {
+            if let Some(token) = self.next_token.take() {
+                return self.list(Some(token));
+            }
+            if self.files.is_empty() {
+                return Err(CatalogError::Invalid(
+                    "no object holds a workflow file".into(),
+                ));
+            }
             let entrypoint = infer_entrypoint(self.input.entrypoint.as_deref(), &self.files)?;
             return Ok(Next::Done((std::mem::take(&mut self.files), entrypoint)));
         };
@@ -768,25 +786,48 @@ impl Operation for ObjectFilesOperation {
                 };
                 self.group_id = Some(info.group_id);
                 if self.input.keys.is_empty() {
-                    return self.list(None);
+                    let ids = (self.auth.realm_id, info.group_id, self.node_id);
+                    let path = listing_path(ids, &self.input.bucket, self.input.prefix.as_deref());
+                    self.stage = ObjectStage::ListAllowed;
+                    let check = AuthorizeOperation::new(
+                        self.auth.realm_id,
+                        &self.auth,
+                        &path,
+                        &Permission::READ,
+                        PolicyRequestExtras::rest(),
+                    );
+                    return Ok(Next::Call(IoCall::child(check)));
+                }
+                if self.input.keys.len() > MAX_GIT_FILES {
+                    return Err(CatalogError::Invalid(format!(
+                        "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
+                    )));
                 }
                 self.keys = self.input.keys.iter().rev().cloned().collect();
                 self.next_key()
             }
+            ObjectStage::ListAllowed => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.list(None),
+                Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
+                    Err(CatalogError::Forbidden)
+                }
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
             ObjectStage::List => {
                 let listed = result.child::<ListBucketResult, ListBucketError>()?;
                 let listed = listed.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                self.keys
-                    .extend(listed.objects.into_iter().map(|object| object.head.key));
-                if let Some(token) = listed.continuation_token {
-                    return self.list(Some(token));
+                if self.files.len() + listed.objects.len() > MAX_GIT_FILES {
+                    return Err(CatalogError::Invalid(format!(
+                        "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
+                    )));
                 }
-                if self.keys.is_empty() {
-                    return Err(CatalogError::Invalid(
-                        "no object holds a workflow file".into(),
-                    ));
-                }
-                self.keys.reverse();
+                self.next_token = listed.continuation_token;
+                self.keys = listed
+                    .objects
+                    .into_iter()
+                    .map(|object| object.head.key)
+                    .rev()
+                    .collect();
                 self.next_key()
             }
             ObjectStage::Allowed => {

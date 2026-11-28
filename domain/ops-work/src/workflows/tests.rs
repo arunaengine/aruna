@@ -1461,3 +1461,224 @@ fn extracts_git_tools() {
     assert_eq!(report.tools.len(), 1);
     assert_eq!(report.tools[0].record.files[0].path, "reverse/1/main.nf");
 }
+
+#[test]
+fn object_files_checks() {
+    use super::import::{MAX_GIT_FILES, ObjectFilesOperation};
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
+    use aruna_ops_data::s3::object::list::{
+        ListBucketError, ListBucketResult, ListContinuationToken, ListedObject,
+    };
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use std::time::UNIX_EPOCH;
+
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    let node_id = aruna_ops_identity::testing::node(1);
+    let group_id = Ulid::from_parts(1, 9);
+    let info = BucketInfo {
+        group_id,
+        created_at: UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let listed_object = |index: usize| ListedObject {
+        head: BlobHeadKey {
+            bucket: "flows".into(),
+            key: format!("v1/file-{index}.nf"),
+        },
+        version_id: Ulid::from_parts(1, index as u128),
+        location: None,
+        source_metadata: None,
+        referenced: false,
+        kind: None,
+        source_path: None,
+        connector_id: None,
+        origin_node_id: None,
+        last_refresh: None,
+        version_created_at: None,
+        link: None,
+    };
+
+    // 1. Listing permission is enforced before any ListBucketOperation runs.
+    let mut denied = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: None,
+        },
+    );
+    assert!(matches!(denied.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let Next::Call(IoCall::Child(_)) = denied
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone()))))
+        .unwrap()
+    else {
+        panic!("expected listing AuthorizeOperation child");
+    };
+    assert_eq!(
+        denied.next(IoResult::Child(ChildOutcome::new(
+            Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
+        ))),
+        Err(CatalogError::Forbidden)
+    );
+
+    // 2. Listing processes page 1 keys before requesting page 2 (denied key stops immediately).
+    let mut single_page = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: Some("file-0.nf".into()),
+        },
+    );
+    assert!(matches!(
+        single_page.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone())))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(
+            Ok::<(), AuthorizeError>(())
+        ))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let page_one = ListBucketResult {
+        objects: vec![listed_object(0)],
+        common_prefixes: Vec::new(),
+        continuation_token: Some(ListContinuationToken {
+            last_key: b"k".to_vec(),
+            last_common_prefix: None,
+        }),
+    };
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(page_one)))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        single_page.next(IoResult::Child(ChildOutcome::new(
+            Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
+        ))),
+        Err(CatalogError::Forbidden)
+    );
+
+    // 3. Listing exceeding MAX_GIT_FILES fails immediately without scanning further pages.
+    let mut paged = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: Some("main.nf".into()),
+        },
+    );
+    assert!(matches!(paged.first(), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone())))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(
+            Ok::<(), AuthorizeError>(())
+        ))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let too_many: Vec<ListedObject> = (0..=MAX_GIT_FILES).map(listed_object).collect();
+    let over_cap = ListBucketResult {
+        objects: too_many,
+        common_prefixes: Vec::new(),
+        continuation_token: Some(ListContinuationToken {
+            last_key: b"k".to_vec(),
+            last_common_prefix: None,
+        }),
+    };
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(over_cap)))),
+        Err(CatalogError::Invalid(_))
+    ));
+
+    // 4. Explicit keys exceeding the file limit fail immediately after bucket lookup.
+    let mut many_keys = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: None,
+            keys: (0..=MAX_GIT_FILES).map(|i| format!("f{i}.nf")).collect(),
+            node_id: Some(node_id),
+            entrypoint: Some("f0.nf".into()),
+        },
+    );
+    assert!(matches!(
+        many_keys.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        many_keys.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info)))),
+        Err(CatalogError::Invalid(_))
+    ));
+}
+
+#[test]
+fn oversized_preflight_invalid() {
+    use aruna_core::operation::Operation;
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    // 7 MiB raw expands past the 8 MiB JSON/base64 preflight frame limit.
+    let huge = SourceFile {
+        path: "hello.cwl".into(),
+        content: vec![b'x'; 7 * 1024 * 1024],
+        executable: false,
+    };
+    let draft = Draft {
+        language: StoredWorkflowLanguage::Cwl,
+        group_id: None,
+        uwe_yaml: None,
+        files: vec![huge],
+        entrypoint: Some("hello.cwl".into()),
+        git: None,
+        objects: None,
+    };
+    let result = ValidateDraftOperation::new(&auth, draft).first();
+    assert!(
+        matches!(result, Err(CatalogError::Invalid(_))),
+        "{result:?}"
+    );
+}

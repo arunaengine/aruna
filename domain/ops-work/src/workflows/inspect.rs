@@ -189,7 +189,7 @@ impl Operation for InspectOperation {
                 }
                 let request = self.request(&view)?;
                 self.stage = InspectStage::Preflight(Box::new(view));
-                Ok(Next::Call(preflight_call(request)))
+                Ok(Next::Call(preflight_call(request)?))
             }
             InspectStage::Preflight(view) => {
                 let answer = preflight_answer(result)?.map_err(refused)?;
@@ -319,7 +319,7 @@ impl Operation for ValidateValuesOperation {
             language: language.and_then(StoredWorkflowLanguage::contract),
             entrypoint,
             values,
-        })))
+        })?))
     }
 
     fn expected_error(error: &CatalogError) -> bool {
@@ -410,7 +410,7 @@ impl ValidateDraftOperation {
             uwe_yaml,
             catalog_tools,
             tool_files,
-        })))
+        })?))
     }
 
     fn check_files(
@@ -425,7 +425,7 @@ impl ValidateDraftOperation {
             source,
             language: self.draft.language.contract(),
             entrypoint,
-        })))
+        })?))
     }
 
     fn check(&mut self) -> Result<Next<DraftReport>, CatalogError> {
@@ -583,7 +583,7 @@ impl Operation for ValidateDraftOperation {
                     source,
                     language: self.draft.language.contract(),
                     entrypoint,
-                })))
+                })?))
             }
             DraftStage::Inspect => {
                 match preflight_answer(result)? {

@@ -473,7 +473,7 @@ impl Operation for PrepareRunOperation {
                     uwe_yaml,
                     catalog_tools,
                     tool_files,
-                })))
+                })?))
             }
             PrepareStep::Lower(view) => match preflight_answer(result)? {
                 Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
