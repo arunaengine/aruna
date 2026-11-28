@@ -270,6 +270,12 @@ pub struct WorkflowTaskBody {
     pub max_rss_bytes: Option<u64>,
     /// What the task does and reads, as its cache key; another key means it does something else.
     pub cache_key: Option<String>,
+    /// The command and arguments the task ran, with any secret placeholders omitted.
+    pub command: Vec<String>,
+    /// The container image reference the task ran.
+    pub image: Option<String>,
+    /// The pinned image digest (for example `sha256:...`), when the image names one.
+    pub image_digest: Option<String>,
     pub inputs: Vec<TaskFileBody>,
     pub outputs: Vec<TaskFileBody>,
 }
@@ -511,6 +517,9 @@ impl From<&WorkflowTaskRecord> for WorkflowTaskBody {
             cpu_seconds: task.cpu_seconds,
             max_rss_bytes: task.max_rss_bytes,
             cache_key: task.cache_key.clone(),
+            command: task.command.clone(),
+            image: task.image.clone(),
+            image_digest: task.image_digest.clone(),
             inputs: task.inputs.iter().map(TaskFileBody::from).collect(),
             outputs: task.outputs.iter().map(TaskFileBody::from).collect(),
         }

@@ -2953,3 +2953,73 @@ async fn enforces_run_limits() {
     );
     assert_eq!(repeated.cache_scope, CacheScope::Run);
 }
+
+#[test]
+fn preserves_task_command() {
+    use aruna_workflow_contract::host::SecretPlaceholder;
+
+    let run = sample_run();
+    let mut request = start_task();
+    request.image = Some("quay.io/biocontainers/fastqc:0.12@sha256:0123456789abcdef".into());
+    request.spec_json = json!({
+        "arguments": ["fastqc", "--threads", "2", "secret=__ARUNA_SECRET_TOKEN__"]
+    });
+    request.secret_placeholders = vec![SecretPlaceholder {
+        name: "TOKEN".into(),
+        placeholder: "__ARUNA_SECRET_TOKEN__".into(),
+        env_name: None,
+    }];
+    let key = super::tasks::task_key_of(&request.task_key_seed);
+    let stored = super::tasks::task_record(&run, &request, &key, RunState::Queued);
+    assert_eq!(
+        stored.command,
+        vec!["fastqc", "--threads", "2", "secret=[REDACTED]"]
+    );
+    assert_eq!(
+        stored.image.as_deref(),
+        Some("quay.io/biocontainers/fastqc:0.12@sha256:0123456789abcdef")
+    );
+    assert_eq!(
+        stored.image_digest.as_deref(),
+        Some("sha256:0123456789abcdef")
+    );
+
+    let mut op = RunTaskOperation::new(run.clone(), ingress(), Box::new(request));
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        op.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let miss = Ok::<Option<super::cache::CacheHit>, CatalogError>(None);
+    let queued = op.next(child(miss)).unwrap();
+    assert_eq!(
+        queued,
+        Next::Call(super::change_call(
+            run.run_id,
+            vec![RunChange::Task(Box::new(stored.clone()))],
+        ))
+    );
+
+    // A later live TaskChanged event leaves command/image empty; merge keeps them.
+    let mut update = changed_task(&run, RunState::Running);
+    update.task_id = stored.task_id;
+    let mut merge = ChangeRunOperation::new(run.run_id, vec![RunChange::Task(Box::new(update))]);
+    assert!(matches!(merge.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let Next::Call(IoCall::Write(merged_writes)) = merge
+        .next(IoResult::Values(vec![
+            Some(run.to_bytes().unwrap().into()),
+            Some(stored.to_bytes().unwrap().into()),
+        ]))
+        .unwrap()
+    else {
+        panic!("expected write of merged task");
+    };
+    let merged = merged_writes
+        .iter()
+        .find(|(space, _, _)| space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
+        .map(|(_, _, val)| WorkflowTaskRecord::from_bytes(val).unwrap())
+        .expect("merged task row");
+    assert_eq!(merged.command, stored.command);
+    assert_eq!(merged.image, stored.image);
+    assert_eq!(merged.image_digest, stored.image_digest);
+}
