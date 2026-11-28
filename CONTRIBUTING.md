@@ -2,65 +2,87 @@
 <!-- Copyright (c) 2026 The Aruna Contributors -->
 <!-- SPDX-License-Identifier: MIT or Apache-2.0 -->
 
-# CONTRIBUTING
+# Contributing
 
-Thank you for your interest in contributing to the project. Issues, Bug reports or feature request can be made via GitHub issues. For detailed developer information please see the sections below.
+Thank you for your interest in Aruna. Please follow our [Code of Conduct](CODE_OF_CONDUCT.md).
 
-In any case please also acknowledge our [Code of Conduct](CODE_OF_CONDUCT.md)
+## Report issues and ideas
 
+Open a [GitHub issue](https://github.com/arunaengine/aruna/issues) for bug reports and feature
+requests.
 
-## Developer Contributions Guidance
+## Before you start
 
-Where new behavior belongs, and the request and startup paths end to end, are
-described in [REPO_STRUCTURE.md](REPO_STRUCTURE.md).
+- Create an issue or a draft PR first, so contributors can discuss the approach.
+- Automated contributors must have permission before they publish one.
+- Read [REPO_STRUCTURE.md](REPO_STRUCTURE.md). It shows where new behavior belongs and follows the
+  request and startup paths end to end.
+- Read the root [STYLE.md](STYLE.md). It owns all naming, folder, comment and fixture rules: the
+  folder threshold, the shared-prefix exception, term limits and hoisting. Apply it directly
+  instead of keeping a local copy.
 
-During local work, use focused checks for the changed behavior and run
-`just lint`, which runs the style checker self-tests and checker together with
-the same formatting and Clippy commands as CI. The lint recipe
-pins `nightly-2026-09-14`; install it with
-`rustup toolchain install nightly-2026-09-14 -c rustfmt -c clippy` if it is
-missing. Builds use stable `1.99.1` from `rust-toolchain.toml`. Do not run the
-general test suite per edit or commit; documentation-only changes need
-reference and formatting checks.
+### Where behavior lives
 
-After submitting a PR, run the full checks in parallel CI jobs against its final
-revision. The same commands are available locally: `just check` compiles every
-supported feature selection, and `just test` runs the nextest and doctest
-commands (it requires `cargo-nextest`).
+| Behavior | Location |
+| --- | --- |
+| Bucket, object, multipart and access operations | `domain/ops-data/src/s3/<family>/` |
+| Routes | `frontends/api/src/routes/{execution,access,storage}/` |
+| Records | `domain/core/src/structs/{placement,identity,storage,execution}/` |
+| Effect adapters | `runtime/runner/src/effect_adapters/` |
 
-Most crates with several `tests/` files consolidate them into one test binary,
-named `integration` in library crates and `regimes` (grouped under seven regime
-modules) in `apps/node`. Run them with nextest, which starts every test in its
-own process. For consolidated binaries, select one file by module prefix with
-`-E 'test(/^<file>::/)'`, and in `apps/node` add the regime prefix, for example
-`cargo nextest run -p aruna --test regimes -E 'test(/^storage_regime::s3_operations::/)'`.
-Crates that use Cargo's separate integration test targets (such as
-`elabftw-sync`) select a file by target name instead, for example
-`cargo nextest run -p elabftw-sync --test bodies`.
+See [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
 
-All required PR checks must pass before merge. A failed, partial, or earlier
-run is not a pass; rerun affected checks after corrections. Use the pinned
-Rust toolchain, independent CI workspaces and bounded aggregate concurrency.
+## Toolchains
 
-[CI](.github/workflows/ci.yml) is the upstream check reference. It also runs
-the S3 and Docker backend checks, dependency and shell checks, and deployment
-recipe checks. The local recipes are not the entire CI matrix.
+- Builds use stable `1.99.1` from `rust-toolchain.toml`.
+- Linting pins `nightly-2026-09-14`. Install it if it is missing:
 
-### Structure and naming
+  ```bash
+  rustup toolchain install nightly-2026-09-14 -c rustfmt -c clippy
+  ```
 
-Naming, folder, comment, and fixture rules are owned by root
-[STYLE.md](STYLE.md), not by this file; apply that policy directly instead of
-keeping a local copy. The root policy is the single owner of the folder
-threshold, the shared-prefix exception, term limits, and hoisting.
+## Local checks
 
-- **Behavior homes.** Bucket, object, multipart, and access operations belong
-  under `domain/ops-data/src/s3/<family>/`; routes under
-  `frontends/api/src/routes/{execution,access,storage}/`; records under
-  `domain/core/src/structs/{placement,identity,storage,execution}/`; effect adapters
-  under `runtime/runner/src/effect_adapters/`. See
-  [REPO_STRUCTURE.md](REPO_STRUCTURE.md) for the full map.
+| Command | What it does |
+| --- | --- |
+| `just lint` | Style checker self-tests and checker, plus the same formatting and Clippy commands as CI |
+| `just check` | Compiles every supported feature selection |
+| `just test` | Runs the nextest and doctest commands (needs `cargo-nextest`) |
 
-### Workflow
+- During local work, run focused checks for the behavior you changed, then `just lint`.
+- Do not run the general test suite per edit or commit.
+- Documentation-only changes need reference and formatting checks.
 
-Please create an issue or a draft PR first so contributors can discuss the
-approach. Automated contributors must have permission before publishing one.
+## Run selected tests
+
+Most crates with several `tests/` files consolidate them into one test binary:
+
+- `integration` in library crates,
+- `regimes` in `apps/node`, grouped under seven regime modules.
+
+Run them with nextest, which starts every test in its own process.
+
+- **One file of a consolidated binary.** Select it by module prefix with
+  `-E 'test(/^<file>::/)'`. In `apps/node`, add the regime prefix:
+
+  ```bash
+  cargo nextest run -p aruna --test regimes -E 'test(/^storage_regime::s3_operations::/)'
+  ```
+
+- **Separate integration test targets.** Crates such as `elabftw-sync` select a file by target name
+  instead:
+
+  ```bash
+  cargo nextest run -p elabftw-sync --test bodies
+  ```
+
+## Pull requests and CI
+
+- After you submit a PR, the full checks run in parallel CI jobs against its final revision.
+- All required PR checks must pass before merge.
+- A failed, partial or earlier run is not a pass. Rerun affected checks after corrections.
+- Use the pinned Rust toolchain, independent CI workspaces and bounded aggregate concurrency.
+
+[CI](.github/workflows/ci.yml) is the upstream check reference. It also runs the S3 and Docker
+backend checks, dependency and shell checks, and deployment recipe checks. The local recipes do not
+cover the entire CI matrix.
