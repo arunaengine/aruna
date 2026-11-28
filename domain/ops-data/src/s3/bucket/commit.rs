@@ -348,3 +348,7 @@ impl Operation for CommitTableOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "commit_tests.rs"]
+mod tests;
