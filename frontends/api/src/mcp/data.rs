@@ -1263,25 +1263,6 @@ pub(crate) async fn store_stream(
     put.await?.map_err(put_server_error)
 }
 
-/// Like [`store_stream`], but a create-only table write that finds the same bytes answers the
-/// version stored first, so a retried copy of a file replays it.
-pub(crate) async fn store_replayed(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket_info: &BucketInfo,
-    target: (&str, &str),
-    body: PutBody,
-    options: (HashMap<String, String>, bool),
-    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
-) -> Result<PutObjectResult, crate::error::ServerError> {
-    let put = put_stream(state, auth, bucket_info, target, body, options, shape);
-    match put.await? {
-        Ok(result) => Ok(result),
-        Err(PutObjectError::SameObject(result)) => Ok(*result),
-        Err(error) => Err(put_server_error(error)),
-    }
-}
-
 /// The object write of [`store_stream`]; a refused write comes back as its own error.
 async fn put_stream(
     state: &ServerState,

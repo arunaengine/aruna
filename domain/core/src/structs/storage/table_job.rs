@@ -1,5 +1,5 @@
-//! The table commit a node-pinned ingest or compaction job finishes with, carried in a reserved
-//! tag of its spec, and the receipt its pointer commit writes once per job.
+//! The table commit a node-pinned ingest or compaction job finishes with, carried in a field of
+//! its spec only the server sets, and the receipt its pointer commit writes once per job.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -11,15 +11,11 @@ use ulid::Ulid;
 use crate::calls::IoError;
 use crate::errors::ConversionError;
 use crate::structs::execution::job::identity::JobId;
-use crate::structs::execution::job::input::ExecutionSpec;
 use crate::structs::execution::job::local::job_record_key;
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::storage::backend_import::TokenGrant;
 use crate::types::Key;
 use crate::user::id::UserId;
-
-/// The reserved tag only the table job routes set; a submitted run carrying it is refused.
-pub const TABLE_JOB_TAG: &str = "aruna-engine.org/table-commit";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,19 +44,6 @@ pub struct TableJob {
     pub auth: AuthContext,
     /// The token the admitting request validated; the finish reads only while it holds.
     pub grant: TokenGrant,
-}
-
-impl TableJob {
-    /// The table job `spec` carries, if any; `Err` for a tag that does not decode.
-    pub fn of(spec: &ExecutionSpec) -> Option<Result<Self, String>> {
-        let value = spec.tags.get(TABLE_JOB_TAG)?;
-        Some(serde_json::from_str(value).map_err(|error| error.to_string()))
-    }
-
-    /// The tag value of this job.
-    pub fn to_tag(&self) -> Result<String, String> {
-        serde_json::to_string(self).map_err(|error| error.to_string())
-    }
 }
 
 /// What a finished table job's commit acts with: the job, its claim and the attempt it ran.

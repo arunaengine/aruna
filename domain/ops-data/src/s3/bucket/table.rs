@@ -6,12 +6,10 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
-    BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, JOB_KEYSPACE, TABLE_BUCKET_KEYSPACE,
-    TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+    BLOB_HEAD_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_GROUP_KEYSPACE, TABLE_MARKER_KEYSPACE,
+    TABLE_RETIREMENT_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
-use aruna_core::structs::execution::job::identity::JobId;
-use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::table_bucket::{
     RetirementEntry, TABLES_PREFIX, TableBucket, bucket_key, bucket_prefix, group_bucket,
@@ -326,38 +324,6 @@ impl Operation for HeadRowOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
         Ok(Next::Done(result.values()?.into_iter().next().flatten()))
-    }
-}
-
-/// The stored job row of `job_id` and its table commit receipt row, as they are, so a commit
-/// can guard on both.
-#[derive(Debug, PartialEq)]
-pub struct CommitRowsOperation {
-    job: Key,
-}
-
-impl CommitRowsOperation {
-    pub fn new(job_id: JobId) -> Self {
-        Self {
-            job: job_record_key(job_id),
-        }
-    }
-}
-
-impl Operation for CommitRowsOperation {
-    type Output = (Option<Value>, Option<Value>);
-    type Error = ReadTableError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
-        let rows = [JOB_KEYSPACE, JOB_COMMIT_KEYSPACE];
-        let rows = rows.map(|space| (space.to_string(), self.job.clone()));
-        Ok(Next::Call(IoCall::Read(rows.to_vec())))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
-        let mut values = result.values()?.into_iter();
-        let job = values.next().flatten();
-        Ok(Next::Done((job, values.next().flatten())))
     }
 }
 

@@ -40,7 +40,7 @@ use super::table_jobs::{
 };
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::iceberg::finish::job_target;
+use crate::routes::iceberg::job_target;
 use crate::routes::iceberg::{collect, releases, sql_input};
 use crate::server::state::ServerState;
 use aruna_core::query::InputTable;

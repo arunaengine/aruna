@@ -1466,15 +1466,17 @@ fn rejects_plugin_tag() {
 }
 
 #[test]
-fn rejects_table_tag() {
-    // Only the table job routes set the tag that makes the node commit a job into a table.
+fn tags_never_commit() {
+    // Only the table job routes set the field that makes the node commit a job into a table;
+    // a task tag of any name stays a visible tag.
     let mut task = sample_task(Ulid::from_bytes([5u8; 16]));
-    let tag = aruna_core::structs::storage::table_job::TABLE_JOB_TAG;
-    task.tags.insert(tag.to_string(), "{}".to_string());
+    task.tags.insert(
+        "aruna-engine.org/table-commit".to_string(),
+        "{}".to_string(),
+    );
 
-    let error = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap_err();
-    assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    assert_eq!(error.code.as_deref(), Some("reserved_tag"));
+    let (spec, _) = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap();
+    assert!(spec.table_job.is_none());
 }
 
 #[test]

@@ -6,7 +6,6 @@
 pub mod collect;
 mod config;
 mod error;
-pub mod finish;
 mod namespaces;
 pub(crate) mod releases;
 mod tables;
@@ -32,8 +31,8 @@ use crate::error::{ServerError, ServerResult};
 use crate::routes::storage::query::caller_token;
 use crate::server::state::ServerState;
 use error::{Answer, IcebergError, internal};
-pub(crate) use warehouse::sql_input;
 use warehouse::{Warehouse, namespace_name};
+pub(crate) use warehouse::{job_target, sql_input};
 
 /// The token a catalog request validated; worker reads it starts act with it.
 pub(crate) struct CallerToken(pub TokenGrant);
