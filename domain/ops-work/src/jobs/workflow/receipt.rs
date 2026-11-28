@@ -230,3 +230,7 @@ impl Operation for SettleReceiptOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "receipt_tests.rs"]
+mod tests;
