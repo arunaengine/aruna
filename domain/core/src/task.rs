@@ -113,6 +113,8 @@ pub enum TaskKey {
     TickAutomations,
     /// Closes due query result intents and purges the exact version each one published.
     QueryResultExpiry,
+    /// Collects the unreferenced file versions of one table bucket per run, as the node.
+    CollectTables,
 }
 
 impl TaskKey {

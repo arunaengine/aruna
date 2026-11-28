@@ -6,6 +6,8 @@
 use crate::shared;
 
 use aruna_core::user::id::UserId;
+use aruna_ops_data::transfer::table_sweep::SweepTablesOperation;
+use aruna_runner::driver::drive;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::ByteStream;
@@ -505,7 +507,17 @@ async fn drops_empty_namespaces(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     assert_eq!(listed["namespaces"], json!([]));
     // The node's sweep still visits the dropped table from its ledger, the namespace gone;
     // everything is younger than the grace, so the files stay for now.
-    let swept = aruna_api::routes::iceberg::gc::sweep(&seed.api).await;
+    let (mut cursor, mut swept) = (None, 0);
+    loop {
+        let ids = (seed.realm_id, seed.net.node_id());
+        let page = SweepTablesOperation::new(ids, cursor);
+        let outcome = drive(page, seed.context.as_ref()).await?;
+        swept += outcome.collected;
+        if !outcome.more {
+            break;
+        }
+        cursor = outcome.next;
+    }
     assert!(swept >= 1, "{swept}");
     Ok(())
 }

@@ -452,6 +452,12 @@ impl TaskQueues {
         handler
             .reschedule_timer(TaskKey::QueryResultExpiry, Duration::ZERO)
             .await;
+        // Table collection needs query workers; a node without them never arms it.
+        if context.query_handle.is_some() {
+            handler
+                .reschedule_timer(TaskKey::CollectTables, Duration::ZERO)
+                .await;
+        }
         if context.blob_handle.is_some() {
             let arm = ArmSweepOperation::new(TaskKey::SweepHiddenBlobs);
             if let Err(error) = drive(arm, &context).await {

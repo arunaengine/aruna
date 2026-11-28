@@ -445,9 +445,6 @@ impl StartedListeners {
         state = state.with_query_image(config.query_job_image.clone());
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
-        // Table collection needs the query workers, which the API state holds.
-        #[cfg(feature = "query")]
-        spawn_table_sweep(state.clone(), shutdown);
         // Table jobs commit through the catalog, which the API state holds.
         if let Some(registry) = driver_ctx.compute_handle.as_ref() {
             registry.set_finisher(Arc::new(CatalogFinisher(state.clone())));
@@ -803,23 +800,6 @@ impl aruna_compute::registry::TableFinisher for CatalogFinisher {
             &self.0, request,
         ))
     }
-}
-
-/// Collects every table of this node's table buckets once an interval, until shutdown.
-#[cfg(feature = "query")]
-fn spawn_table_sweep(state: Arc<aruna_api::server::state::ServerState>, shutdown: &Shutdown) {
-    let stop = shutdown.token();
-    shutdown.spawn(async move {
-        let interval = aruna_api::routes::iceberg::gc::SWEEP_INTERVAL;
-        loop {
-            tokio::select! {
-                () = stop.cancelled() => return,
-                () = tokio::time::sleep(interval) => {}
-            }
-            let collected = aruna_api::routes::iceberg::gc::sweep(&state).await;
-            tracing::debug!(collected, "Tables were collected");
-        }
-    });
 }
 
 #[cfg(test)]

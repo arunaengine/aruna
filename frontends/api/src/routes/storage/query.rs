@@ -984,16 +984,6 @@ pub(crate) async fn run_reading(
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
     let owner = GrantOwner::Caller(token.clone());
-    run_owned((state, auth, owner), scope, (bucket, root), task).await
-}
-
-/// Runs a table read as `owner`: a caller, or the node for its own collection.
-pub(crate) async fn run_owned(
-    (state, auth, owner): (&ServerState, &AuthContext, GrantOwner),
-    scope: (&BucketInfo, u128),
-    (bucket, root): (&str, &str),
-    task: QueryTask,
-) -> ServerResult<QueryOutput> {
     let reach = vec![ReadReach::Folder(root.to_string())];
     let grant = reading_grant(auth, owner, scope, bucket, reach);
     run_class(state, WorkClass::Maintenance, grant, task).await

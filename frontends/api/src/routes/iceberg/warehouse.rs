@@ -36,8 +36,6 @@ pub(crate) struct Warehouse<'a> {
     pub(super) bucket: String,
     pub(super) info: BucketInfo,
     pub(super) registration: TableBucket,
-    /// The node's own collection, which the caller's permissions do not limit.
-    pub(super) system: bool,
 }
 
 impl<'a> Warehouse<'a> {
@@ -59,28 +57,11 @@ impl<'a> Warehouse<'a> {
             bucket: bucket.to_string(),
             info,
             registration,
-            system: false,
-        })
-    }
-
-    /// The table bucket as the node's scheduled collection sees it, acting for nobody.
-    pub(super) async fn open_system(
-        state: &'a ServerState,
-        auth: &'a AuthContext,
-        bucket: &str,
-    ) -> Answer<Self> {
-        let warehouse = Self::open(state, auth, bucket).await?;
-        Ok(Self {
-            system: true,
-            ..warehouse
         })
     }
 
     /// Checks the caller's `permission` on `path` in the bucket, policies included.
     pub(super) async fn allow(&self, path: &str, permission: Permission) -> Answer<()> {
-        if self.system {
-            return Ok(());
-        }
         let (realm, node) = (self.state.get_realm_id(), self.state.get_node_id());
         let path = object_permission_path(realm, self.info.group_id, node, &self.bucket, path);
         Ok(ensure_permission(self.state, self.auth, path, permission).await?)

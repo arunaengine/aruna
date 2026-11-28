@@ -6,18 +6,14 @@
 use std::collections::BTreeSet;
 
 use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
-use aruna_core::query::{GrantOwner, IcebergInput, QueryOutput, QueryTask};
+use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::listing::ListVersionsItem;
-use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableClass, TableWrite, pointer_key,
-};
-use aruna_core::user::id::UserId;
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite, pointer_key};
 use aruna_ops_data::s3::bucket::table::{
-    DropRetirementsOperation, HeadRowOperation, LedgerTablesOperation, ListTablesOperation,
-    RetirementsOperation,
+    DropRetirementsOperation, HeadRowOperation, RetirementsOperation,
 };
 use aruna_ops_data::s3::object::delete::DeleteObjectError;
 use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
@@ -31,7 +27,7 @@ use serde_json::{Value, json};
 use super::tables::{apply, metadata, names, pointer, table_path};
 use super::{IcebergError, Warehouse, internal};
 use crate::error::ServerError;
-use crate::routes::storage::query::run_owned;
+use crate::routes::storage::query::run_reading;
 use crate::server::state::ServerState;
 
 /// The default reader and orphan grace: an append, a schema change or an expiry keeps the
@@ -61,18 +57,12 @@ pub(crate) async fn collect(
 ) -> Result<GcReport, ServerError> {
     let warehouse = Warehouse::open(state, auth, bucket).await?;
     let table = (namespace, table);
-    collect_in(
-        (&warehouse, Some(token)),
-        table,
-        (grace_ms, expire_before_ms),
-    )
-    .await
+    collect_in((&warehouse, token), table, (grace_ms, expire_before_ms)).await
 }
 
-/// Collects `namespace.table` of the opened `warehouse`, also one dropped meanwhile; worker reads
-/// act with the caller's token, or as the node without one.
+/// Collects `namespace.table` of the opened `warehouse`, also one dropped meanwhile.
 async fn collect_in(
-    (warehouse, token): (&Warehouse<'_>, Option<&TokenGrant>),
+    (warehouse, token): (&Warehouse<'_>, &TokenGrant),
     (namespace, table): (&str, &str),
     (grace_ms, expire_before_ms): (u64, Option<u64>),
 ) -> Result<GcReport, ServerError> {
@@ -84,8 +74,7 @@ async fn collect_in(
     let grace_ms = grace_ms.max(MIN_GRACE_MS);
     let now = unix_ms();
     let mut report = GcReport::default();
-    let owner = token.map_or(GrantOwner::Node, |token| GrantOwner::Caller(token.clone()));
-    if let (Some(before), Some(token)) = (expire_before_ms, token) {
+    if let Some(before) = expire_before_ms {
         let expired = expire(warehouse, token, (namespace, table), before);
         report.expired_snapshots = expired.await?;
     }
@@ -96,7 +85,7 @@ async fn collect_in(
     let head = drive(head, context.as_ref()).await.map_err(internal)?;
     let mut protected = BTreeSet::new();
     if let Some((_, live)) = pointer(warehouse, namespace, table).await? {
-        protected.extend(reached((warehouse, &owner), &path, &live.metadata_location).await?);
+        protected.extend(reached((warehouse, token), &path, &live.metadata_location).await?);
     }
     let prefix = format!("{path}/");
     let mut ledger = Ledger::default();
@@ -111,7 +100,7 @@ async fn collect_in(
         }
     }
     for location in &ledger.metadata {
-        protected.extend(reached((warehouse, &owner), &path, location).await?);
+        protected.extend(reached((warehouse, token), &path, location).await?);
     }
     let lists = ledger
         .lists
@@ -166,82 +155,6 @@ async fn collect_in(
     Ok(report)
 }
 
-/// How often a node collects every table of its table buckets.
-pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-
-/// Collects every table of this node's table buckets as the node, with the default grace: the
-/// live ones, and dropped ones the ledger still names, also after their namespace went.
-pub async fn sweep(state: &ServerState) -> usize {
-    let auth = AuthContext::new(UserId::nil(state.get_realm_id()), state.get_realm_id());
-    let mut collected = 0;
-    let mut cursor = None;
-    loop {
-        let listed = match ListTablesOperation::new(None, cursor.as_deref()) {
-            Ok(list) => drive(list, state.get_ctx().as_ref()).await,
-            Err(error) => Err(error),
-        };
-        let Ok((buckets, next)) = listed else {
-            tracing::warn!("The table buckets could not be listed for collection");
-            return collected;
-        };
-        for (bucket, _) in buckets {
-            collected += sweep_bucket(state, &auth, &bucket).await;
-        }
-        match next {
-            Some(next) => cursor = Some(next),
-            None => return collected,
-        }
-    }
-}
-
-async fn sweep_bucket(state: &ServerState, auth: &AuthContext, bucket: &str) -> usize {
-    let Ok(warehouse) = Warehouse::open_system(state, auth, bucket).await else {
-        return 0;
-    };
-    let tables = match swept_tables(&warehouse).await {
-        Ok(tables) => tables,
-        Err(error) => {
-            tracing::warn!(%bucket, error = %error.message, "A table bucket could not be swept");
-            return 0;
-        }
-    };
-    let mut collected = 0;
-    for (namespace, table) in tables {
-        let settings = (DEFAULT_GRACE_MS, None);
-        match collect_in((&warehouse, None), (&namespace, &table), settings).await {
-            Ok(_) => collected += 1,
-            Err(error) => {
-                tracing::debug!(%bucket, %namespace, %table, %error, "A table was not collected")
-            }
-        }
-    }
-    collected
-}
-
-/// Every table folder of the bucket and every table the ledger names.
-async fn swept_tables(
-    warehouse: &Warehouse<'_>,
-) -> Result<BTreeSet<(String, String)>, IcebergError> {
-    let mut tables = BTreeSet::new();
-    for namespace in warehouse.children(TABLES_PREFIX).await? {
-        let folder = format!("{TABLES_PREFIX}{namespace}/");
-        for table in warehouse.children(&folder).await? {
-            tables.insert((namespace.clone(), table));
-        }
-    }
-    let mut after = None;
-    loop {
-        let page = LedgerTablesOperation::new(&warehouse.bucket, after.take());
-        let context = warehouse.state.get_ctx();
-        let (names, next) = drive(page, context.as_ref()).await.map_err(internal)?;
-        tables.extend(names);
-        match next {
-            Some(key) => after = Some(key),
-            None => return Ok(tables),
-        }
-    }
-}
-
 /// Removes the snapshots committed before `before`, except the current one and those a ref
 /// names, through the fenced commit, which retires the replaced metadata file.
 async fn expire(
@@ -286,7 +199,7 @@ async fn expire(
 
 /// The keys every snapshot of the metadata at `location` reaches, the metadata file included.
 async fn reached(
-    (warehouse, owner): (&Warehouse<'_>, &GrantOwner),
+    (warehouse, token): (&Warehouse<'_>, &TokenGrant),
     path: &str,
     location: &str,
 ) -> Result<Vec<String>, ServerError> {
@@ -301,8 +214,8 @@ async fn reached(
     let scope = (&warehouse.info, warehouse.registration.incarnation);
     let bucket = warehouse.bucket.as_str();
     let root = format!("{path}/");
-    let output = run_owned(
-        (warehouse.state, warehouse.auth, owner.clone()),
+    let output = run_reading(
+        (warehouse.state, warehouse.auth, token),
         scope,
         (bucket, &root),
         task,

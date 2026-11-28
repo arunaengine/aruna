@@ -464,6 +464,7 @@ impl OperationsTaskHandler {
             | TaskKey::PruneWorkflowRuns
             | TaskKey::TickAutomations
             | TaskKey::QueryResultExpiry
+            | TaskKey::CollectTables
             | TaskKey::ReconcileSyncedFolders
             | TaskKey::DrainUploadOutbox
             | TaskKey::DrainDeviceIntake => Box::pin(self.run_trigger(key)),
