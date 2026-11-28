@@ -1,0 +1,393 @@
+//! Tests egress-screened HTTPS Git Smart HTTP fetch against a local TLS Git server.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aruna_core::egress::EgressPolicy;
+use aruna_core::outbound::{GitFetchError, GitFetchRequest};
+use rcgen::{CertificateParams, KeyPair, SanType};
+use rustls::pki_types::PrivateKeyDer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+use super::fetch_git;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "test@example.org")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "test@example.org")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .expect("git command runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+struct SampleRepo {
+    _dir: tempfile::TempDir,
+    bare: PathBuf,
+    main_commit: String,
+    feature_commit: String,
+}
+
+fn sample_repo() -> SampleRepo {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let bare = dir.path().join("repo.git");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    git(&work, &["init", "-b", "main"]);
+    std::fs::write(work.join("main.nf"), "workflow { println 'main' }\n").unwrap();
+    std::fs::write(work.join("sub/hello.cwl"), "cwlVersion: v1.2\n").unwrap();
+    let script = work.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", work.join("escape.link")).unwrap();
+    }
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "initial"]);
+    let main_commit = git(&work, &["rev-parse", "HEAD"]);
+    git(&work, &["tag", "-a", "v1.0", "-m", "release v1.0"]);
+
+    git(&work, &["checkout", "-b", "feature"]);
+    std::fs::write(work.join("main.nf"), "workflow { println 'feature' }\n").unwrap();
+    git(&work, &["add", "main.nf"]);
+    git(&work, &["commit", "-m", "feature change"]);
+    let feature_commit = git(&work, &["rev-parse", "HEAD"]);
+
+    git(
+        dir.path(),
+        &[
+            "clone",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    SampleRepo {
+        _dir: dir,
+        bare,
+        main_commit,
+        feature_commit,
+    }
+}
+
+enum RouteMode {
+    Repo(PathBuf),
+    Redirect(String, u16),
+}
+
+async fn start_tls_server(mode: RouteMode) -> (String, reqwest::Client) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .subject_alt_names
+        .push(SanType::IpAddress(std::net::IpAddr::V4(
+            std::net::Ipv4Addr::LOCALHOST,
+        )));
+    let cert = params.self_signed(&key).unwrap();
+    let cert_der = cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let server_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mode = Arc::new(mode);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let mode = mode.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(stream).await else {
+                    return;
+                };
+                let Some((method, target, body)) = read_http_request(&mut tls).await else {
+                    return;
+                };
+                let response = handle_request(&mode, &method, &target, &body);
+                let _ = tls.write_all(&response).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+    let root = reqwest::Certificate::from_der(cert_der.as_ref()).unwrap();
+    let client = reqwest::Client::builder()
+        .add_root_certificate(root)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    (format!("https://{addr}"), client)
+}
+
+async fn read_http_request<S: AsyncReadExt + Unpin>(
+    stream: &mut S,
+) -> Option<(String, String, Vec<u8>)> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(content_len);
+    Some((method, target, body))
+}
+
+fn http_reply(status: &str, content_type: &str, extra_headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+fn handle_request(mode: &RouteMode, method: &str, target: &str, body: &[u8]) -> Vec<u8> {
+    match mode {
+        RouteMode::Redirect(location, code) => {
+            let status = format!("{code} Redirect");
+            let header = format!("Location: {location}\r\n");
+            http_reply(&status, "text/plain", &header, b"")
+        }
+        RouteMode::Repo(bare) => {
+            if method == "GET" && target == "/short/info/refs?service=git-upload-pack" {
+                return http_reply(
+                    "301 Moved Permanently",
+                    "text/plain",
+                    "Location: /repo.git/info/refs?service=git-upload-pack\r\n",
+                    b"",
+                );
+            }
+            if method == "GET" && target == "/repo.git/info/refs?service=git-upload-pack" {
+                let out = Command::new("git")
+                    .args(["upload-pack", "--stateless-rpc", "--advertise-refs"])
+                    .arg(bare)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let mut payload = b"001e# service=git-upload-pack\n0000".to_vec();
+                payload.extend_from_slice(&out.stdout);
+                return http_reply(
+                    "200 OK",
+                    "application/x-git-upload-pack-advertisement",
+                    "",
+                    &payload,
+                );
+            }
+            if method == "POST" && target == "/repo.git/git-upload-pack" {
+                let mut child = Command::new("git")
+                    .args(["upload-pack", "--stateless-rpc"])
+                    .arg(bare)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                std::io::Write::write_all(&mut child.stdin.take().unwrap(), body).unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "upload-pack stderr: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return http_reply(
+                    "200 OK",
+                    "application/x-git-upload-pack-result",
+                    "",
+                    &out.stdout,
+                );
+            }
+            http_reply("404 Not Found", "text/plain", "", b"not found")
+        }
+    }
+}
+
+fn request(url: String) -> GitFetchRequest {
+    GitFetchRequest {
+        url,
+        revision: None,
+        path: None,
+        max_files: 64,
+        max_bytes: 1024 * 1024,
+        deadline: Duration::from_secs(15),
+    }
+}
+
+#[tokio::test]
+async fn fetches_repository_files() {
+    let repo = sample_repo();
+    let (base, client) = start_tls_server(RouteMode::Repo(repo.bare.clone())).await;
+    let policy = EgressPolicy::loopback();
+
+    // Default HEAD via canonical redirect `/short` -> `/repo.git`.
+    let head = fetch_git(&client, &policy, request(format!("{base}/short")))
+        .await
+        .unwrap();
+    assert_eq!(head.commit, repo.main_commit);
+    let paths: Vec<&str> = head.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, vec!["main.nf", "run.sh", "sub/hello.cwl"]);
+    #[cfg(unix)]
+    assert!(
+        head.files
+            .iter()
+            .find(|file| file.path == "run.sh")
+            .unwrap()
+            .executable
+    );
+
+    // Feature branch + subdirectory extraction.
+    let mut branch = request(format!("{base}/repo.git"));
+    branch.revision = Some("feature".into());
+    let fetched = fetch_git(&client, &policy, branch).await.unwrap();
+    assert_eq!(fetched.commit, repo.feature_commit);
+    let main_nf = fetched
+        .files
+        .iter()
+        .find(|file| file.path == "main.nf")
+        .unwrap();
+    assert_eq!(main_nf.content, b"workflow { println 'feature' }\n");
+
+    // Annotated tag peels to commit and subdir strips prefix.
+    let mut tag_sub = request(format!("{base}/repo.git"));
+    tag_sub.revision = Some("v1.0".into());
+    tag_sub.path = Some("sub".into());
+    let sub = fetch_git(&client, &policy, tag_sub).await.unwrap();
+    assert_eq!(sub.commit, repo.main_commit);
+    assert_eq!(sub.files.len(), 1);
+    assert_eq!(sub.files[0].path, "hello.cwl");
+
+    // A regular file path is rejected as not a directory.
+    let mut file_path = request(format!("{base}/repo.git"));
+    file_path.path = Some("main.nf".into());
+    assert!(matches!(
+        fetch_git(&client, &policy, file_path).await,
+        Err(GitFetchError::Invalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn enforces_egress_policy() {
+    let repo = sample_repo();
+    let (base, client) = start_tls_server(RouteMode::Repo(repo.bare.clone())).await;
+
+    // Strict production egress policy refuses loopback immediately.
+    let blocked = fetch_git(
+        &client,
+        &EgressPolicy::strict(),
+        request(format!("{base}/repo.git")),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(blocked, GitFetchError::Blocked(_)), "{blocked:?}");
+
+    // Plain HTTP and embedded credentials are refused before any request.
+    let http_error = fetch_git(
+        &client,
+        &EgressPolicy::loopback(),
+        request("http://127.0.0.1/repo.git".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(http_error, GitFetchError::Invalid(_)));
+
+    let credentials_error = fetch_git(
+        &client,
+        &EgressPolicy::loopback(),
+        request("https://user:pass@127.0.0.1/repo.git".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(credentials_error, GitFetchError::Invalid(_)));
+
+    // File count and byte caps reject oversized trees.
+    let mut tiny_files = request(format!("{base}/repo.git"));
+    tiny_files.max_files = 1;
+    assert!(matches!(
+        fetch_git(&client, &EgressPolicy::loopback(), tiny_files).await,
+        Err(GitFetchError::Invalid(_))
+    ));
+    let mut tiny_bytes = request(format!("{base}/repo.git"));
+    tiny_bytes.max_bytes = 5;
+    assert!(matches!(
+        fetch_git(&client, &EgressPolicy::loopback(), tiny_bytes).await,
+        Err(GitFetchError::Invalid(_))
+    ));
+
+    // Redirect downgrading to HTTP or targeting private IP is blocked.
+    let (downgrade_base, downgrade_client) =
+        start_tls_server(RouteMode::Redirect("http://127.0.0.1/repo.git".into(), 302)).await;
+    let error = fetch_git(
+        &downgrade_client,
+        &EgressPolicy::loopback(),
+        request(format!("{downgrade_base}/repo.git")),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, GitFetchError::Blocked(_)), "{error:?}");
+
+    let (ssrf_base, ssrf_client) = start_tls_server(RouteMode::Redirect(
+        "https://169.254.169.254/latest".into(),
+        302,
+    ))
+    .await;
+    let error = fetch_git(
+        &ssrf_client,
+        &EgressPolicy::loopback(),
+        request(format!("{ssrf_base}/repo.git")),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, GitFetchError::Blocked(_)), "{error:?}");
+}

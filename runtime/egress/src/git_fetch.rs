@@ -245,3 +245,7 @@ fn map_status(status: StatusCode) -> GitFetchError {
     GitFetchError::Unavailable(format!("Git server returned HTTP {}", status.as_u16()))
 }
 
+
+#[cfg(test)]
+#[path = "git_tests.rs"]
+mod tests;
