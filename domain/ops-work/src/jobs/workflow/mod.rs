@@ -5,6 +5,7 @@
 pub mod attempt;
 pub mod cleanup;
 pub mod compute;
+pub mod copy_files;
 pub mod credential;
 pub mod finalize;
 pub mod input_view;

@@ -34,6 +34,21 @@ pub(super) const EPOCH: u64 = 3;
 pub(super) const BUCKET: &str = "work";
 pub(super) const PINNED: &str = "alpine@sha256:1";
 
+/// A bucket of the test group with no routing, placement or distribution.
+pub(super) fn bucket_info() -> aruna_core::structs::storage::blob::BucketInfo {
+    aruna_core::structs::storage::blob::BucketInfo {
+        group_id: Ulid::from_bytes([3u8; 16]),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: aruna_core::structs::storage::format::Compression::Off,
+        distribution: None,
+    }
+}
+
 pub(super) fn job() -> JobId {
     JobId::from_bytes([1; 16])
 }

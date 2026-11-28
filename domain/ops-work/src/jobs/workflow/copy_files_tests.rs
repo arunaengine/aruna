@@ -1,0 +1,78 @@
+//! Tests the table job copy step by step: a source the attempt did not store or a file of an
+//! unexpected kind refuses the commit, and a read outage stays retryable.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::structs::storage::table_job::TableFinish;
+
+use super::super::fixtures::{bucket_info, child, claimed, job, node, realm, table_spec, token};
+use super::*;
+
+fn scope() -> FinishScope {
+    let job = table_spec().table_job.unwrap();
+    FinishScope {
+        ids: (realm(), node()),
+        auth: job.auth.clone(),
+        table: bucket_info(),
+        bucket: job.bucket.clone(),
+        incarnation: job.incarnation,
+    }
+}
+
+fn copy(outputs: BTreeMap<String, Ulid>) -> CopyFilesOperation {
+    let finish = TableFinish {
+        job_id: job(),
+        token: token(),
+        attempt: 1,
+        created_by: claimed().created_by,
+        job: table_spec().table_job.unwrap(),
+        outputs,
+    };
+    let mut copy = CopyFilesOperation::new(scope(), &finish, NodeRouting::default());
+    assert!(matches!(copy.first(), Ok(Next::Call(IoCall::Child(_)))));
+    copy.next(child(Ok::<_, GetBucketError>(bucket_info())))
+        .unwrap();
+    copy
+}
+
+#[test]
+fn outages_are_retried() {
+    // A missing file refuses the commit; an outage of every holder only delays it.
+    let object = ("scratch", "_query_jobs/a/part-0.parquet");
+    let gone = read_failure(GetObjectError::NoSuchKey, object);
+    assert!(matches!(gone, FinishError::Refused(_)), "{gone:?}");
+    let outage = read_failure(GetObjectError::HoldersUnavailable, object);
+    assert!(matches!(outage, FinishError::Retry(_)), "{outage:?}");
+    let denied = authorize_error(AuthorizeError::PermissionDenied);
+    assert!(matches!(denied, FinishError::Refused(_)), "{denied:?}");
+}
+
+#[test]
+fn unstored_specs_refused() {
+    // The commit spec is read only at the version the attempt stored, and only once allowed.
+    let mut unstored = copy(BTreeMap::new());
+    let allowed = child(Ok::<(), AuthorizeError>(()));
+    assert!(matches!(
+        unstored.next(allowed),
+        Err(FinishError::Refused(_))
+    ));
+    let mut denied = copy(BTreeMap::new());
+    let refused = child(Err::<(), _>(AuthorizeError::PermissionDenied));
+    assert!(matches!(denied.next(refused), Err(FinishError::Refused(_))));
+}
+
+#[test]
+fn odd_files_refused() {
+    // Only Parquet files of the job's spec enter the table.
+    let mut copy = copy(BTreeMap::new());
+    copy.pending = VecDeque::from([WrittenFile {
+        path: "out/notes.txt".to_string(),
+        bytes: 3,
+    }]);
+    copy.plan = Some(PutPlan {
+        quota: None,
+        routing: RoutingSnapshot::single(Ulid::nil()),
+        gate: None,
+    });
+    assert!(matches!(copy.next_file(), Err(FinishError::Refused(_))));
+}
