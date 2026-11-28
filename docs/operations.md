@@ -4,115 +4,168 @@
 
 # Operations guide
 
-This guide is for people who run Aruna nodes and for group admins who manage storage. Start with
-the [README](../README.md) for a quick local run, or the [production deployment guide](deployment.md)
-for an end-to-end server setup (release tags, DNS, firewall ports, Docker Compose, OIDC, backups and
-upgrades).
+This guide is for people who run Aruna nodes and for group admins who manage storage.
+
+- For a quick local run, start with the [README](../README.md).
+- For a server setup, follow the [production deployment guide](deployment.md): release tags, DNS,
+  firewall ports, Docker Compose, OIDC, backups and upgrades.
 
 ## Configuration
+
+### Settings and data
 
 - **Environment variables.** The node reads its settings from environment variables. It also loads
   a `.env` file from its working directory, which is `/run/.env` in the image. Values set in the
   process environment win over the file. [`.env.example`](../.env.example) lists every variable
   with its default.
-- **Ports.** `3000` serves REST and the Swagger UI, `1337` S3, `3001` UDP for connections between
-  nodes, `3002` health and metrics, and `3003` the portal. Optional embedded file shares listen on
-  `ARUNA_VFS_SMB_LISTEN_ADDR` (typically `445`) and `ARUNA_VFS_NFS_LISTEN_ADDR` (typically `2049`).
-  Inside a container, bind `0.0.0.0` for every port you publish. Port `3002` has no authentication,
-  so publish it on loopback only. With [native HTTPS](#native-https), one more port serves REST, S3
-  and the portal over TLS.
 - **Data folder.** Everything below `DATABASE_DIR` is node state: the database, metadata, document
   sync, Git repositories, the node identity and, by default, the stored files (`blobstore`). One
-  volume at `DATABASE_DIR` holds all of it unless you point `CONTENT_DIR` or `BLOB_BACKENDS_PATH`
+  volume at `DATABASE_DIR` holds all of it, unless you point `CONTENT_DIR` or `BLOB_BACKENDS_PATH`
   elsewhere.
 - **Keys.** The node creates its realm and node keys on the first start and keeps them in the data
   folder. There is nothing to generate. The tracked `.env` in this repository holds published demo
   keys, and a node refuses to start while they are set.
+
+### Ports
+
+| Port | Serves |
+| --- | --- |
+| `3000` | REST and the Swagger UI |
+| `1337` | S3 |
+| `3001` (UDP) | Connections between nodes |
+| `3002` | Health and metrics, **without authentication**: publish it on loopback only |
+| `3003` | The portal |
+| `ARUNA_VFS_SMB_LISTEN_ADDR` (typically `445`) | Optional SMB file shares |
+| `ARUNA_VFS_NFS_LISTEN_ADDR` (typically `2049`) | Optional NFS file shares |
+
+- Inside a container, bind `0.0.0.0` for every port you publish.
+- With [native HTTPS](#native-https), one more port serves REST, S3 and the portal over TLS.
+
+### Addresses and sign-in
+
 - **Public addresses.** Set `API_PUBLIC_URL`, `S3_PUBLIC_URL` and, with a portal,
   `PORTAL_PUBLIC_URL` to the addresses clients use. Set `TRUSTED_PROXIES` when a reverse proxy sets
   `x-forwarded-*` headers.
 - **Sign-in.** The portal needs at least one OIDC provider: `OIDC_PROVIDER_IDS`, then
   `OIDC_<ID>_ISSUER`, `OIDC_<ID>_AUDIENCE` and `OIDC_<ID>_DISCOVERY_URL` for each id.
-- **Portal.** The image contains the portal only when the built
+
+### Portal
+
+- **Embedded portal.** The image contains the portal only when the built
   [website](https://github.com/arunaengine/website) is staged in `.portal-embed` before the build.
-  A node can also download a portal release archive with `PORTAL_MODE=artifact` and
-  `PORTAL_ARTIFACT_URL`. An enabled portal needs `PORTAL_SOCKET_ADDRESS`, `API_PUBLIC_URL` and the
+- **Downloaded portal.** A node can also download a portal release archive with
+  `PORTAL_MODE=artifact` and `PORTAL_ARTIFACT_URL`.
+- **Required settings.** An enabled portal needs `PORTAL_SOCKET_ADDRESS`, `API_PUBLIC_URL` and the
   portal origin in `CORS_ALLOWED_ORIGINS`.
-- **Portal landing page.** `PORTAL_LANDING=disabled` opens the app at `/` instead of the landing
-  page. The default is `enabled`.
-- **Legal pages.** `PORTAL_LEGAL` lists the imprint, privacy and terms pages of the deployment as
-  one JSON list, in display order. Each entry has a `label` and exactly one of `url` (an `https://`
-  page) or `file` (a UTF-8 Markdown file on the node). The node reads each file at startup and
-  sends its text with every portal start, so keep files to a few KiB and restart the node after a
-  change. Without `PORTAL_LEGAL` the portal shows no legal links. Invalid JSON, an empty label, a
-  missing, unreadable or non-UTF-8 file, a plain `http` URL or an entry with both or neither source
-  stops the start with an error that names `PORTAL_LEGAL`. The node reads `PORTAL_LANDING` and
-  `PORTAL_LEGAL` only with `PORTAL_MODE=artifact` and ignores them otherwise.
+- **Landing page.** `PORTAL_LANDING=disabled` opens the app at `/` instead of the landing page. The
+  default is `enabled`.
 
-  Link to the legal pages your institution already publishes:
+The node reads `PORTAL_LANDING` and `PORTAL_LEGAL` only with `PORTAL_MODE=artifact` and ignores
+them otherwise.
 
-  ```
-  PORTAL_LEGAL='[{"label":"Imprint","url":"https://example.org/imprint"},
-    {"label":"Privacy","url":"https://example.org/privacy"}]'
-  ```
+### Legal pages
 
-  Or provide your own texts, shown inside the portal:
+`PORTAL_LEGAL` lists the imprint, privacy and terms pages of the deployment as one JSON list, in
+display order. Without it, the portal shows no legal links.
 
-  ```
-  PORTAL_LEGAL='[{"label":"Imprint","file":"/srv/aruna/legal/imprint.md"},
-    {"label":"Privacy","file":"/srv/aruna/legal/privacy.md"},
-    {"label":"Terms of service","file":"/srv/aruna/legal/terms.md"}]'
-  ```
+- Each entry has a `label` and exactly one of `url` (an `https://` page) or `file` (a UTF-8
+  Markdown file on the node).
+- The node reads each file at startup and sends its text with every portal start. Keep files to a
+  few KiB, and restart the node after a change.
+- These stop the start with an error that names `PORTAL_LEGAL`: invalid JSON, an empty label, a
+  missing, unreadable or non-UTF-8 file, a plain `http` URL, or an entry with both or neither
+  source.
 
-  Both kinds can also be mixed in one list.
+Link to the legal pages your institution already publishes:
+
+```
+PORTAL_LEGAL='[{"label":"Imprint","url":"https://example.org/imprint"},
+  {"label":"Privacy","url":"https://example.org/privacy"}]'
+```
+
+Or provide your own texts, shown inside the portal:
+
+```
+PORTAL_LEGAL='[{"label":"Imprint","file":"/srv/aruna/legal/imprint.md"},
+  {"label":"Privacy","file":"/srv/aruna/legal/privacy.md"},
+  {"label":"Terms of service","file":"/srv/aruna/legal/terms.md"}]'
+```
+
+Both kinds can be mixed in one list.
+
+### Optional features
+
 - **Compute.** `ARUNA_COMPUTE_EXECUTOR` is `none` by default. The `docker` executor needs the host's
   Docker socket and an S3 address that job containers can reach.
-- **Native mounts.** Embedded SMB 3.1.1 and NFSv4.1 stay off while `ARUNA_VFS_SMB_LISTEN_ADDR`,
-  `ARUNA_VFS_SMB_TUNNEL` and `ARUNA_VFS_NFS_LISTEN_ADDR` are unset or disabled. See
-  [Native filesystem mounts (SMB and NFS)](#native-filesystem-mounts-smb-and-nfs) and
-  [Production deployment guide](deployment.md#native-filesystem-mounts-smb-and-nfs).
-- **Applets.** Off while `APPLETS_DOMAIN` is unset. Give applets a dedicated registered domain
-  separate from the portal, API, S3 and OIDC hosts (the node refuses to start if they share a
-  registered domain), set `APPLETS_EDGE_KEY_SHA256` and `APPLETS_PORTAL_ORIGIN`, and keep the
-  gateway's `/_edge/*` routes off the public ingress. See
+- **Native mounts.** Embedded SMB 3.1.1 and NFSv4.1 stay off while `ARUNA_VFS_SMB_LISTEN_ADDR` and
+  `ARUNA_VFS_NFS_LISTEN_ADDR` are unset. See
+  [Native filesystem mounts (SMB and NFS)](#native-filesystem-mounts-smb-and-nfs) and the
+  [production deployment guide](deployment.md#native-filesystem-mounts-smb-and-nfs).
+- **Applets.** Off while `APPLETS_DOMAIN` is unset. See
   [Applet hosting](deployment.md#applet-hosting).
+  - Give applets a dedicated registered domain, separate from the portal, API, S3 and OIDC hosts.
+    The node refuses to start if they share a registered domain.
+  - Set `APPLETS_EDGE_KEY_SHA256` and `APPLETS_PORTAL_ORIGIN`.
+  - Keep the gateway's `/_edge/*` routes off the public ingress.
 
 ## Native HTTPS
 
 A node can serve HTTPS itself, so a Docker or Compose installation needs no separate proxy. Plain
 HTTP behind an existing ingress stays the default.
 
-- **Turn it on.** Set `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH` and `HTTPS_KEY_PATH`. The
-  certificate file holds the leaf first, then its intermediates. The key file holds one private
-  key. Without `HTTPS_SOCKET_ADDRESS`, every other HTTPS setting must stay unset.
-- **Hostnames.** One HTTPS port serves REST and MCP on the host of `API_PUBLIC_URL`, S3 on the host
-  of `S3_PUBLIC_URL` and its subdomains, and the portal on the host of `PORTAL_PUBLIC_URL`. These
-  URLs must be `https` origins with a domain name and no path, query or user; a port is allowed.
-  `S3_HOST` must name the same host as `S3_PUBLIC_URL`. With a portal, `CORS_ALLOWED_ORIGINS` must
-  allow the portal origin.
-- **Domain names only.** Clients must connect by name. A client that connects by IP address sends
-  no server name and is refused. Health checks keep using the private port `3002`.
-- **Certificate checks.** The node checks the pair at start and refuses to start on any problem:
-  the key must fit, the chain must be complete and valid now, and the certificate must cover every
-  hostname. Chains are trusted up to the public root certificates built into Aruna. For a private
+### Turn it on
+
+- Set `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH` and `HTTPS_KEY_PATH`.
+- The certificate file holds the leaf first, then its intermediates. The key file holds one private
+  key.
+- Without `HTTPS_SOCKET_ADDRESS`, every other HTTPS setting must stay unset.
+
+### Hostnames
+
+One HTTPS port serves three hosts:
+
+| Host of | Serves |
+| --- | --- |
+| `API_PUBLIC_URL` | REST and MCP |
+| `S3_PUBLIC_URL` | S3, also on its subdomains |
+| `PORTAL_PUBLIC_URL` | The portal |
+
+- These URLs must be `https` origins with a domain name and no path, query or user. A port is
+  allowed.
+- `S3_HOST` must name the same host as `S3_PUBLIC_URL`.
+- With a portal, `CORS_ALLOWED_ORIGINS` must allow the portal origin.
+- **Domain names only.** A client that connects by IP address sends no server name and is refused.
+  Health checks keep using the private port `3002`.
+
+### Certificates
+
+- **Checks at start.** The node refuses to start on any problem: the key must fit, the chain must be
+  complete and valid now, and the certificate must cover every hostname.
+- **Trust.** Chains are trusted up to the public root certificates built into Aruna. For a private
   CA or a self-signed certificate, list it in `HTTPS_CA_PATH`.
-- **Renewal.** The node checks the files once per hour and at once on `SIGHUP`, so send `SIGHUP`
-  from your renewal hook (for example certbot's `--deploy-hook`). A new pair replaces the
-  active one only when it passes every check; otherwise the active pair stays and the node logs
-  the reason. Replace each file atomically: write it under a temporary name in the same folder and
-  rename it, as certbot does. Mount the folder, not single files, so renames are seen.
+- **Renewal.** The node checks the files once per hour, and at once on `SIGHUP`. Send `SIGHUP` from
+  your renewal hook, for example certbot's `--deploy-hook`.
+- **Failed renewal.** A new pair replaces the active one only when it passes every check.
+  Otherwise the active pair stays and the node logs the reason.
+- **Atomic files.** Replace each file atomically: write it under a temporary name in the same folder
+  and rename it, as certbot does. Mount the folder, not single files, so renames are seen.
+- **S3 buckets as hostnames.** Requests like `bucket.s3.example.org` need a wildcard certificate for
+  `*.s3.example.org`. It covers bucket names with one label only. Buckets with dots in their names
+  need path-style requests.
+
+### Redirect, sign-in and other ports
+
 - **Redirect.** `REDIRECT_SOCKET_ADDRESS` adds a plain listener that answers `308` with the same
   path and query on the configured HTTPS origin. Unknown hosts get `400`. Configure S3 clients with
   the HTTPS endpoint; do not rely on the redirect.
-- **S3 buckets as hostnames.** Requests like `bucket.s3.example.org` need a wildcard certificate for
-  `*.s3.example.org`. It covers bucket names with one label only; buckets with dots in their names
-  need path-style requests.
 - **Sign-in.** Add the HTTPS portal origin to the redirect URIs and web origins of the OIDC client
   at your identity provider.
 - **Other ports.** `SOCKET_ADDRESS`, `S3_ADDRESS` and `PORTAL_SOCKET_ADDRESS` keep serving plain
-  HTTP. Do not publish them on the host; job containers still reach S3 on the container network.
+  HTTP. Do not publish them on the host. Job containers still reach S3 on the container network.
 
-The container can listen on unprivileged ports and Docker maps host ports `80` and `443` to them:
+### Example
+
+The container can listen on unprivileged ports while Docker maps host ports `80` and `443` to them:
 
 ```yaml
 services:
@@ -146,36 +199,34 @@ services:
 
 ## Settings to check
 
-- **The first start decides the realm.** Without `ONBOARDING_SECRET`, a node with an empty data
-  folder creates a new realm. With it, the node joins an existing realm. Changing the setting later
-  does not move the node. To start over, use a new, empty data folder.
-- **How changes are saved.** By default Aruna favors speed, and the last few changes can be lost on
-  power loss. Set `ARUNA_FJALL_PERSIST_MODE=sync_all` if that is not acceptable.
-- **Database cache.** `ARUNA_FJALL_CACHE_MIB` sets the block cache of the node database (default
-  256). Nodes with much memory and slow disks read less from disk with a larger cache.
-- **Free disk space.** Importing a large dataset briefly needs about twice its size.
-- **Notebook networks.** Notebook sessions run in their own network so they can only reach your
-  data. Make sure `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET` does not overlap with other networks on
-  the host.
-- **Git.** Log in to the Git repository of a dataset with an Aruna access token as the password.
-  Pull before you push, and store large files with Git LFS. See the
-  [native Git guide](../scripts/arc-native/README.md).
+| Setting | What to know |
+| --- | --- |
+| First start | Without `ONBOARDING_SECRET`, a node with an empty data folder creates a new realm. With it, the node joins an existing realm. Changing the setting later does not move the node. To start over, use a new, empty data folder. |
+| Durability | By default Aruna favors speed, and the last few changes can be lost on power loss. Set `ARUNA_FJALL_PERSIST_MODE=sync_all` if that is not acceptable. |
+| Database cache | `ARUNA_FJALL_CACHE_MIB` sets the block cache of the node database (default 256). Nodes with much memory and slow disks read less from disk with a larger cache. |
+| Free disk space | Importing a large dataset briefly needs about twice its size. |
+| Notebook networks | Notebook sessions run in their own network, so they can only reach your data. Make sure `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET` does not overlap with other networks on the host. |
+| Git | Log in to a dataset's Git repository with an Aruna access token as the password. Pull before you push, and store large files with Git LFS. See the [native Git guide](../scripts/arc-native/README.md). |
 
 ## Backups, restore and upgrades
 
 - **Live backup.** `aruna-doctor backup <data folder> <target file>` writes a consistent copy of the
-  running node's database. It works on Unix only and refuses to overwrite an existing file. The
-  stored files (`CONTENT_DIR` and other storage backends) are not part of it. Copy them separately.
-- **Full copy.** To back up everything at once, stop the node and copy the whole data folder. The
-  folder holds the node identity, which protects stored secrets such as access tokens. A node
-  restored without it cannot read these secrets.
+  running node's database.
+  - It works on Unix only and refuses to overwrite an existing file.
+  - The stored files (`CONTENT_DIR` and other storage backends) are not part of it. Copy them
+    separately.
+- **Full copy.** To back up everything at once, stop the node and copy the whole data folder.
+  - The folder holds the node identity, which protects stored secrets such as access tokens.
+  - A node restored without it cannot read these secrets.
 - **Restore.** `aruna-doctor restore <backup file> <new folder>` builds a new data folder from a
-  backup. The new folder must not exist yet. Start the node with `DATABASE_DIR` set to it. The
-  node then checks every bucket, and `GET /data/buckets/{bucket}/storage/check` lists versions
-  whose stored file is missing.
+  backup.
+  - The new folder must not exist yet. Start the node with `DATABASE_DIR` set to it.
+  - The node then checks every bucket. `GET /data/buckets/{bucket}/storage/check` lists versions
+    whose stored file is missing.
 - **Upgrade.** Stop the node, run `aruna-doctor migrate <data folder>` with the new version, then
-  start the new version. Running the migration twice does no harm. Keep the backup until the new
-  version has run well.
+  start the new version.
+  - Running the migration twice does no harm.
+  - Keep the backup until the new version has run well.
 
 ## Encrypted buckets
 
@@ -308,15 +359,9 @@ folder prefixes and job workspaces as standard SMB 3.1.1 or NFSv4.1 shares.
   key, user status, group grants and bucket state. Revoking an S3 key, removing a user's access, or
   locking a `vault_locked` encrypted bucket takes effect immediately, even for already-open mounts.
   Only local ordinary buckets hosted on this node are served.
-- **SMB 3.1.1 (direct and HTTPS tunnel).** On a LAN or VPN, users connect directly to
-  `//<node-host>/<bucket>` with a local S3 access key as username and its secret key as password.
-  For public internet access without opening TCP port 445, set `ARUNA_VFS_SMB_TUNNEL=enabled`:
-  `aruna-cli mount` opens an authenticated binary WebSocket to `GET /api/v1/data/vfs/smb/tunnel`
-  (preflight `HEAD /api/v1/data/vfs/smb/tunnel`) that feeds into the same embedded SMB 3.1.1 server,
-  per-peer connection limits and live revocation bridge. On Windows 10 and Windows 11,
-  `aruna-cli mount --driver cloud-files` can also expose a native Windows Cloud Files sync root
-  backed directly by S3. Job input views are served read-only at `//<node-host>/in-<job-id>`
-  (lowercase job ID).
+- **SMB 3.1.1.** Users connect to `//<node-host>/<bucket>` with a local S3 access key as username
+  and its secret key as password. Job input views are served read-only at
+  `//<node-host>/in-<job-id>` (lowercase job ID).
 - **NFSv4.1 host and mount lifecycle.** NFS clients authenticate by enrolled host certificate (mTLS)
   and client IP CIDR, never by trusting client UID/GID (`AUTH_SYS` IDs are ignored for identity):
   - Enroll a host with `POST /data/nfs/hosts`, list or inspect with `GET /data/nfs/hosts` and
