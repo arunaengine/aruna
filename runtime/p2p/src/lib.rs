@@ -1222,6 +1222,7 @@ fn effect_kind(effect: &Effect) -> &'static str {
         Effect::Delay(_) => "delay",
         Effect::Job(_) => "job",
         Effect::Vfs(_) => "vfs",
+        Effect::Query(_) => "query",
     }
 }
 pub(crate) fn unique_endpoint_addrs(

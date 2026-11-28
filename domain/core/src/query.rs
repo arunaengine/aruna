@@ -449,6 +449,16 @@ pub enum WorkClass {
     Maintenance,
 }
 
+/// One task for a fresh worker process of `class`, acting under `grant`; never persisted.
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueryEffect {
+    Run {
+        class: WorkClass,
+        grant: Box<QueryGrant>,
+        task: Box<QueryTask>,
+    },
+}
+
 /// Runs one task in a fresh worker process under `grant`.
 #[async_trait::async_trait]
 pub trait QueryRunner: Send + Sync {

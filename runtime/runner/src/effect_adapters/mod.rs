@@ -8,6 +8,7 @@ mod git;
 pub mod job;
 mod metadata;
 mod net;
+mod query;
 pub mod queue_lag;
 mod session;
 pub(crate) mod shard;
@@ -232,6 +233,9 @@ pub(crate) async fn dispatch_effect_until(
         Effect::Vfs(effect) => Event::Vfs(Box::new(
             Box::pin(vfs::dispatch_vfs(*effect, context)).await,
         )),
+        Effect::Query(effect) => Event::Query(Box::new(
+            Box::pin(query::dispatch_query(effect, context)).await,
+        )),
     };
 
     trace!(
@@ -275,6 +279,7 @@ pub(crate) fn effect_kind(effect: &Effect) -> &'static str {
         Effect::Workflow(_) => "workflow",
         Effect::Plugin(_) => "plugin",
         Effect::Vfs(_) => "vfs",
+        Effect::Query(_) => "query",
     }
 }
 

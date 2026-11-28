@@ -862,7 +862,8 @@ fn hang_limit(effect: &Effect, limits: HangLimits) -> Option<Duration> {
         | Effect::Job(_)
         | Effect::Git(_)
         | Effect::Workflow(_)
-        | Effect::Vfs(_) => None,
+        | Effect::Vfs(_)
+        | Effect::Query(_) => None,
     }
 }
 

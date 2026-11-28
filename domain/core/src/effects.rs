@@ -79,6 +79,8 @@ pub enum Effect {
     Workflow(Box<crate::workflow::WorkflowEffect>),
     /// One call to the file server adapter of this node; never persisted.
     Vfs(Box<VfsEffect>),
+    /// One task for a query worker of this node; never persisted.
+    Query(crate::query::QueryEffect),
 }
 
 impl Effect {
