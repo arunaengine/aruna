@@ -407,7 +407,7 @@ async fn strangers_are_refused(seed: &SeedNode) -> TestResult<()> {
 async fn collection_keeps_young(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
     // Every file is younger than the grace, so a collection keeps all of them, the live pointer
     // and metadata included; a stranger may not collect.
-    let path = format!("/api/v1/data/buckets/{LAKE}/tables/sensors/readings/gc");
+    let path = format!("/api/v1/data/buckets/{LAKE}/tables/sensors/readings/collect");
     let body = json!({ "grace_hours": 1, "expire_after_hours": 0 });
     let (status, report) = call(seed, &tenant.token, (Method::POST, &path), Some(body)).await?;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -727,9 +727,10 @@ async fn pyiceberg_interop() -> TestResult<()> {
         .await?;
         assert_eq!(status, StatusCode::OK, "{released}");
         // Expiring the first snapshot keeps the current one and the release readable.
-        let gc = "/api/v1/data/buckets/pylake/tables/lab/samples/gc";
+        let collect = "/api/v1/data/buckets/pylake/tables/lab/samples/collect";
         let body = json!({ "grace_hours": 1, "expire_after_hours": 0 });
-        let (status, report) = call(&seed, &tenant.token, (Method::POST, gc), Some(body)).await?;
+        let (status, report) =
+            call(&seed, &tenant.token, (Method::POST, collect), Some(body)).await?;
         assert_eq!(status, StatusCode::OK, "{report}");
         assert_eq!(report["expired_snapshots"], 1, "{report}");
         let (status, answer) =

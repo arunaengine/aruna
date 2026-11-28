@@ -742,7 +742,7 @@ pub(crate) mod tests {
         ),
         (
             "POST",
-            "/data/buckets/{bucket}/tables/{namespace}/{table}/gc",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
         ),
         (
             "POST",

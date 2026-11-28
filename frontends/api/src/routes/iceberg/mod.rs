@@ -3,10 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod collect;
 mod config;
 mod error;
 pub mod finish;
-pub mod gc;
 mod namespaces;
 pub(crate) mod releases;
 mod tables;

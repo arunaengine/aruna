@@ -41,12 +41,13 @@ use super::table_jobs::{
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::iceberg::finish::job_target;
-use crate::routes::iceberg::{gc, releases, sql_input};
+use crate::routes::iceberg::{collect, releases, sql_input};
 use crate::server::state::ServerState;
 use aruna_core::query::InputTable;
 use aruna_core::query::{IcebergInput, JobPlan, QueryTask, ReadReach};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
+use aruna_ops_data::transfer::collect::DEFAULT_GRACE_MS;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
@@ -409,7 +410,7 @@ pub async fn release_table(
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
-pub struct TableGcRequest {
+pub struct TableCollectRequest {
     /// Hours a replaced or unreferenced file stays readable; 72 by default, at least 1.
     pub grace_hours: Option<u64>,
     /// Expires the snapshots committed more than this many hours ago, but the current one and
@@ -418,7 +419,7 @@ pub struct TableGcRequest {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
-pub struct TableGcReport {
+pub struct TableCollectReport {
     pub expired_snapshots: usize,
     /// Versions permanently deleted, their bytes and quota freed.
     pub purged: usize,
@@ -430,7 +431,7 @@ pub struct TableGcReport {
 
 #[utoipa::path(
     post,
-    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/gc",
+    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
     tag = "data/tables",
     summary = "Collect a table's unreferenced files",
     description = r#"Expires old snapshots and permanently deletes the table's file versions nothing reaches any more.
@@ -448,12 +449,12 @@ pub struct TableGcReport {
         ("namespace" = String, Path, description = "Namespace name"),
         ("table" = String, Path, description = "Table name")
     ),
-    request_body(content = TableGcRequest, example = json!({
+    request_body(content = TableCollectRequest, example = json!({
         "grace_hours": 72,
         "expire_after_hours": 720
     })),
     responses(
-        (status = 200, description = "What the collection did", body = TableGcReport, example = json!({
+        (status = 200, description = "What the collection did", body = TableCollectReport, example = json!({
             "expired_snapshots": 3,
             "purged": 41,
             "pinned": 6,
@@ -470,23 +471,23 @@ pub async fn collect_table(
     RealmAuth(auth): RealmAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path((bucket, namespace, table)): Path<(String, String, String)>,
-    Json(request): Json<TableGcRequest>,
-) -> ServerResult<Json<TableGcReport>> {
+    Json(request): Json<TableCollectRequest>,
+) -> ServerResult<Json<TableCollectReport>> {
     let hour = 60 * 60 * 1000;
     let grace = request
         .grace_hours
-        .map_or(gc::DEFAULT_GRACE_MS, |hours| hours.saturating_mul(hour));
+        .map_or(DEFAULT_GRACE_MS, |hours| hours.saturating_mul(hour));
     let now = unix_ms(SystemTime::now());
     let expire =
         (request.expire_after_hours).map(|hours| now.saturating_sub(hours.saturating_mul(hour)));
     let target = (bucket.as_str(), namespace.as_str(), table.as_str());
     let token = caller_token(bearer.as_ref())?;
-    let report = gc::collect((&state, &auth, &token), target, (grace, expire)).await?;
-    Ok(Json(TableGcReport {
+    let report = collect::collect((&state, &auth, &token), target, (grace, expire)).await?;
+    Ok(Json(TableCollectReport {
         expired_snapshots: report.expired_snapshots,
-        purged: report.purged,
-        pinned: report.pinned,
-        retained: report.retained,
+        purged: report.report.purged,
+        pinned: report.report.pinned,
+        retained: report.report.retained,
     }))
 }
 

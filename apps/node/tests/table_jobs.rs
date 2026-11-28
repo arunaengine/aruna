@@ -429,7 +429,7 @@ async fn replay_after_expiry(seed: &SeedNode, lake: &Lake) -> TestResult<Job> {
     let later = self::job(seed, lake, (TableJobKind::Ingest, &[8]), (None, vec![])).await?;
     assert_eq!(finish(seed, &later, later.token).await, Ok(()));
     assert_eq!(rows(seed, lake).await?, 6);
-    let path = format!("{TABLE}/gc");
+    let path = format!("{TABLE}/collect");
     let expire = json!({ "expire_after_hours": 0 });
     let (status, report) = call(seed, &lake.token, (Method::POST, &path), Some(expire)).await?;
     assert_eq!(status, StatusCode::OK, "{report}");
