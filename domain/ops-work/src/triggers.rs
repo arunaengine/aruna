@@ -369,9 +369,11 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
         }),
         // The net adapter signs with the node's key, so no key enters this input.
         TaskKey::QueryResultExpiry => Some(match input.serving {
-            Some((node_id, realm_id)) => TimerOperation::QueryResultExpiry(
-                ExpireResultsOperation::new(input.now_ms, realm_id, node_id),
-            ),
+            Some((node_id, realm_id)) => {
+                let cursor = input.memory.cursor.clone();
+                let expire = ExpireResultsOperation::new(input.now_ms, (realm_id, node_id), cursor);
+                TimerOperation::QueryResultExpiry(expire)
+            }
             None => TimerOperation::Wait(WaitOperation::after(Some(EXPIRY_INTERVAL))),
         }),
         TaskKey::PublishRegistration => Some(match input.serving {
@@ -1091,15 +1093,25 @@ impl TimerRun for DrainPublishOperation {
 }
 
 impl TimerRun for ExpireResultsOperation {
+    /// A full page of due rows runs again at once after its cursor; else the next pass waits
+    /// and starts over.
     fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
-        match result {
-            Ok(outcome) if outcome.more => Ok(TimerPlan::from(Some(Duration::ZERO))),
-            Ok(_) => Ok(TimerPlan::from(Some(EXPIRY_INTERVAL))),
-            Err(error) => Err(TimerFailure {
-                retry_after: EXPIRY_INTERVAL,
-                reason: error.to_string(),
-            }),
-        }
+        let outcome = result.map_err(|error| TimerFailure {
+            retry_after: EXPIRY_INTERVAL,
+            reason: error.to_string(),
+        })?;
+        let after = match outcome.more {
+            true => Duration::ZERO,
+            false => EXPIRY_INTERVAL,
+        };
+        Ok(TimerPlan {
+            after: Some(after),
+            memory: TimerMemory {
+                cursor: outcome.next,
+                ..TimerMemory::default()
+            },
+            handoff: TimerHandoff::Nothing,
+        })
     }
 }
 

@@ -13,7 +13,7 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::query::{IntentState, ResultIntent};
-use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::rows::read_row;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -158,15 +158,17 @@ impl Operation for CloseIntentOperation {
     }
 }
 
-/// What one sweep pass did.
+/// What one sweep page did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExpiryOutcome {
     /// Intents whose result is gone, or never published, and whose rows were dropped.
     pub expired: usize,
     /// Closed intents whose version stays for now, pinned by a release or not yet deleted.
     pub kept: usize,
-    /// The pass stopped at its row limit with more due.
+    /// The page was full of due rows and more follow; the timer runs again at once.
     pub more: bool,
+    /// The key the next page starts after, past the rows this one kept.
+    pub next: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,13 +180,13 @@ enum Step {
     Drop,
 }
 
-/// Closes and purges every due result intent, oldest first.
+/// Closes and purges the due result intents of one page, oldest first, after `cursor`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExpireResultsOperation {
     now_ms: u64,
     realm_id: RealmId,
     node_id: NodeId,
-    pages: PrefixPages,
+    after: Option<Key>,
     due: VecDeque<Vec<u8>>,
     step: Step,
     outcome: ExpiryOutcome,
@@ -194,19 +196,23 @@ type Turn = Result<Next<ExpiryOutcome>, ResultExpiryError>;
 type PurgeOutcomes = Vec<(MembershipQuery, PurgeOutcome)>;
 
 impl ExpireResultsOperation {
-    pub fn new(now_ms: u64, realm_id: RealmId, node_id: NodeId) -> Self {
+    pub fn new(
+        now_ms: u64,
+        (realm_id, node_id): (RealmId, NodeId),
+        cursor: Option<Vec<u8>>,
+    ) -> Self {
         Self {
             now_ms,
             realm_id,
             node_id,
-            pages: PrefixPages::new(RESULT_EXPIRY_KEYSPACE, Vec::new(), EXPIRY_PAGE),
+            after: cursor.map(Key::from),
             due: VecDeque::new(),
             step: Step::Page,
             outcome: ExpiryOutcome::default(),
         }
     }
 
-    fn page_read(&mut self, rows: Vec<(Key, Value)>) -> Turn {
+    fn page_read(&mut self, (rows, next): (Vec<(Key, Value)>, Option<Key>)) -> Turn {
         let mut later = false;
         for (key, _) in rows {
             if !ResultIntent::is_intent(&key) {
@@ -214,21 +220,21 @@ impl ExpireResultsOperation {
             }
             match ResultIntent::due_at(&key) {
                 Some(due) if due <= self.now_ms => self.due.push_back(key.to_vec()),
-                _ => later = true,
+                _ => {
+                    later = true;
+                    break;
+                }
             }
         }
-        // Keys sort by due time, so the first later row ends the pass.
-        self.outcome.more = !later && !self.pages.done();
+        // Keys sort by due time, so the first later row ends the pass and the next pass starts
+        // over, meeting the rows it kept again.
+        self.outcome.next = next.filter(|_| !later).map(|key| key.to_vec());
+        self.outcome.more = self.outcome.next.is_some();
         self.next_intent()
     }
 
     fn next_intent(&mut self) -> Turn {
         let Some(key) = self.due.pop_front() else {
-            // Kept rows stay behind the cursor, so the next page holds the later due rows.
-            if std::mem::take(&mut self.outcome.more) {
-                self.step = Step::Page;
-                return Ok(Next::Call(self.pages.call()));
-            }
             return Ok(Next::Done(std::mem::take(&mut self.outcome)));
         };
         self.step = Step::Close(key.clone());
@@ -320,15 +326,17 @@ impl Operation for ExpireResultsOperation {
     type Error = ResultExpiryError;
 
     fn first(&mut self) -> Turn {
-        Ok(Next::Call(self.pages.call()))
+        Ok(Next::Call(IoCall::Page {
+            space: RESULT_EXPIRY_KEYSPACE.to_string(),
+            prefix: Key::from(Vec::new()),
+            after: self.after.clone(),
+            limit: EXPIRY_PAGE,
+        }))
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
         match std::mem::replace(&mut self.step, Step::Page) {
-            Step::Page => {
-                let rows = self.pages.take(result)?;
-                self.page_read(rows)
-            }
+            Step::Page => self.page_read(result.page()?),
             Step::Close(key) => {
                 let intent = result.child::<Option<ResultIntent>, ResultExpiryError>()??;
                 self.closed(key, intent)

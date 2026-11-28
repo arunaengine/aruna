@@ -243,7 +243,8 @@ async fn results_expire_exactly(seed: &SeedNode, tenant: &Tenant) -> TestResult<
         .body(later)
         .send()
         .await?;
-    let sweep = ExpireResultsOperation::new(expires_at_ms, seed.realm_id, seed.net.node_id());
+    let sweep =
+        ExpireResultsOperation::new(expires_at_ms, (seed.realm_id, seed.net.node_id()), None);
     let outcome = drive(sweep, seed.context.as_ref()).await?;
     assert_eq!(outcome.expired, 1);
     let current = tenant
@@ -286,7 +287,7 @@ async fn late_upload_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()>
     let open = OpenIntentOperation::new(1, intent.clone());
     let intent_key = open.key().to_vec();
     drive(open, seed.context.as_ref()).await?;
-    let sweep = ExpireResultsOperation::new(1, seed.realm_id, seed.net.node_id());
+    let sweep = ExpireResultsOperation::new(1, (seed.realm_id, seed.net.node_id()), None);
     drive(sweep, seed.context.as_ref()).await?;
     let incarnation = drive(ReadIncarnationOperation::new(BUCKET), seed.context.as_ref()).await?;
     let credential = seed.query()?.keys.register(QueryGrant {
