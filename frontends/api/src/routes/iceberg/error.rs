@@ -38,6 +38,12 @@ impl IcebergError {
     pub(super) fn conflict(kind: &'static str, message: impl Into<String>) -> Self {
         Self::new(StatusCode::CONFLICT, kind, message)
     }
+
+    /// A refusal the same request may not meet later, such as a busy worker pool.
+    pub(super) fn unavailable(message: impl Into<String>) -> Self {
+        let kind = "ServiceUnavailableException";
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, kind, message)
+    }
 }
 
 impl From<ServerError> for IcebergError {

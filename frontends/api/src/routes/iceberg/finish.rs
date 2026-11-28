@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use aruna_core::keyspaces::{JOB_COMMIT_KEYSPACE, JOB_KEYSPACE};
+use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -16,6 +16,7 @@ use aruna_core::structs::storage::table_bucket::{
 };
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableReceipt};
 use aruna_core::types::Value;
+use aruna_ops_data::s3::bucket::commit::{CommitTable, CommitTableError, CommitTableOperation};
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
 use aruna_ops_data::s3::bucket::table::CommitRowsOperation;
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
@@ -26,7 +27,7 @@ use futures_util::TryStreamExt;
 use http::StatusCode;
 use serde::Deserialize;
 
-use super::tables::{file_guards, ledger_row, metadata, pointer, table_path};
+use super::tables::{commit_error, metadata, pointer, table_path};
 use super::{IcebergError, Warehouse};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
@@ -344,7 +345,7 @@ async fn commit_once(
         updated_at_ms: aruna_clock::unix_timestamp_millis(),
         ..current.clone()
     };
-    let entry = RetirementEntry {
+    let retired = RetirementEntry {
         kind: RetiredKind::ReplacedMetadata,
         namespace: namespace.to_string(),
         table: table.to_string(),
@@ -353,7 +354,6 @@ async fn commit_once(
         removed_manifest_lists: removed_lists(&before, &json).map_err(retry)?,
         retired_at_ms: next.updated_at_ms,
     };
-    let retired = ledger_row(&warehouse.bucket, &entry).map_err(judged)?;
     let receipt = TableReceipt {
         attempt: request.attempt,
         bucket: warehouse.bucket.clone(),
@@ -366,32 +366,45 @@ async fn commit_once(
         output_summary: format!("{} files", files.len()),
     };
     let receipt = receipt.to_bytes().map_err(retry)?;
-    let before = current.metadata_location.as_str();
-    let next_location = next.metadata_location.as_str();
-    let files = file_guards((warehouse, &job.grant), &root, (before, next_location)).await;
-    let files = files.map_err(judged)?;
     let bytes = next.to_json().map_err(retry)?;
     // A heartbeat that rewrote the job row only reruns the move, never the commit.
     for _ in 0..COMMIT_TRIES {
-        let rows = vec![
-            retired.clone(),
-            (
-                JOB_COMMIT_KEYSPACE.to_string(),
-                TableReceipt::key(request.job_id),
-                receipt.clone().into(),
-            ),
-        ];
-        let moved = move_pointer(
-            state,
-            warehouse,
+        let context = state.get_ctx();
+        let rows = drive(CommitRowsOperation::new(request.job_id), context.as_ref());
+        let (job_row, held) = rows.await.map_err(retry)?;
+        let job_row: Value = job_row.ok_or(FinishError::ClaimLost)?;
+        if held.is_some() {
+            return Ok(true);
+        }
+        fenced(
+            &JobRecord::from_bytes(job_row.as_ref()).map_err(retry)?,
             request,
-            (head, bytes.clone()),
-            (rows, &files),
-        );
-        match moved.await? {
-            true => return Ok(true),
-            false if receipt_held(state, request).await? => return Ok(true),
-            false => {}
+        )?;
+        let key = TableReceipt::key(request.job_id);
+        let commit = CommitTable {
+            head,
+            before: current.metadata_location.clone(),
+            next_pointer: next.clone(),
+            retired: retired.clone(),
+            receipt: Some((key.clone(), receipt.clone().into())),
+            guards: vec![(JOB_KEYSPACE.to_string(), key, Some(job_row))],
+        };
+        let pointer_file = pointer_key(namespace, table);
+        let put = warehouse.prepare(&pointer_file, bytes.clone()).await;
+        let scope = (warehouse.scope(&job.grant), root.clone());
+        let operation = CommitTableOperation::new(scope, commit, put.map_err(judged)?);
+        match drive(operation, state.get_ctx().as_ref()).await {
+            Ok(stored) => {
+                warehouse.finish(&pointer_file, &stored).await;
+                return Ok(true);
+            }
+            Err(CommitTableError::Conflict) => {}
+            Err(CommitTableError::Invalid(reason)) => return Err(refused(reason)),
+            Err(CommitTableError::Retry(reason)) => return Err(retry(reason)),
+            Err(error) => return Err(judged(commit_error(error))),
+        }
+        if receipt_held(state, request).await? {
+            return Ok(true);
         }
         let moved = pointer(warehouse, namespace, table).await.map_err(judged)?;
         if moved.map(|(version, _)| version) != Some(head) {
@@ -399,53 +412,6 @@ async fn commit_once(
         }
     }
     Ok(false)
-}
-
-type Rows = Vec<(String, aruna_core::types::Key, Value)>;
-/// Rows the pointer move requires as read, each by keyspace and key.
-type Guards = [(String, aruna_core::types::Key, Option<Value>)];
-
-/// Moves the pointer from `head` in one transaction that guards on the job row as read and an
-/// absent receipt, and writes `rows` with it. `false` when a guard or the head moved.
-async fn move_pointer(
-    state: &ServerState,
-    warehouse: &Warehouse<'_>,
-    request: &TableFinish,
-    (head, bytes): (ulid::Ulid, Vec<u8>),
-    (rows, files): (Rows, &Guards),
-) -> Result<bool, FinishError> {
-    let job = &request.job;
-    let key = TableReceipt::key(request.job_id);
-    let read = drive(
-        CommitRowsOperation::new(request.job_id),
-        state.get_ctx().as_ref(),
-    )
-    .await;
-    let (job_row, held) = read.map_err(retry)?;
-    let job_row: Value = job_row.ok_or(FinishError::ClaimLost)?;
-    if held.is_some() {
-        return Ok(true);
-    }
-    fenced(
-        &JobRecord::from_bytes(job_row.as_ref()).map_err(retry)?,
-        request,
-    )?;
-    let mut guards = vec![
-        (JOB_KEYSPACE.to_string(), key.clone(), Some(job_row)),
-        (JOB_COMMIT_KEYSPACE.to_string(), key, None),
-    ];
-    // Every file the commit adds must still be stored as it was checked.
-    guards.extend(files.iter().cloned());
-    let pointer_file = pointer_key(&job.namespace, &job.table);
-    let stored = warehouse.store(&pointer_file, bytes, |operation| {
-        let operation = operation.with_expected_head(Some(head));
-        operation.with_fence(guards, Vec::new()).with_rows(rows)
-    });
-    match stored.await {
-        Ok(_) => Ok(true),
-        Err(error) if error.status == StatusCode::CONFLICT => Ok(false),
-        Err(error) => Err(judged(error)),
-    }
 }
 
 /// A table a job may write: its bucket, incarnation and current pointer.

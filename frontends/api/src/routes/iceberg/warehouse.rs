@@ -5,14 +5,16 @@
 
 use std::collections::HashMap;
 
-use aruna_core::query::IcebergInput;
+use aruna_core::query::{GrantOwner, IcebergInput};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::table_bucket::{
     TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, pointer_key, table_root,
     valid_name,
 };
+use aruna_ops_data::s3::bucket::commit::TableScope;
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
@@ -66,6 +68,17 @@ impl<'a> Warehouse<'a> {
         let (realm, node) = (self.state.get_realm_id(), self.state.get_node_id());
         let path = object_permission_path(realm, self.info.group_id, node, &self.bucket, path);
         Ok(ensure_permission(self.state, self.auth, path, permission).await?)
+    }
+
+    /// The bucket as a catalog operation works in it, its worker reads acting with `token`.
+    pub(super) fn scope(&self, token: &TokenGrant) -> TableScope {
+        TableScope {
+            bucket: self.bucket.clone(),
+            info: self.info.clone(),
+            incarnation: self.registration.incarnation,
+            auth: self.auth.clone(),
+            owner: GrantOwner::Caller(token.clone()),
+        }
     }
 
     /// The catalog write of `bytes` to `key`, for an operation that runs it.
