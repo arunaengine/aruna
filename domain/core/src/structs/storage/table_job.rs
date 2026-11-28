@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
+use crate::calls::IoError;
 use crate::errors::ConversionError;
 use crate::structs::execution::job::identity::JobId;
 use crate::structs::execution::job::input::ExecutionSpec;
@@ -90,6 +91,12 @@ pub enum FinishError {
     /// The commit can never happen as admitted.
     #[error("the commit was refused: {0}")]
     Refused(String),
+}
+
+impl From<IoError> for FinishError {
+    fn from(error: IoError) -> Self {
+        Self::Retry(error.to_string())
+    }
 }
 
 /// The receipt of one table job's commit, written inside the pointer transaction. A finish that

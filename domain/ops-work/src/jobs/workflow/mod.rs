@@ -23,6 +23,7 @@ pub mod settle;
 pub mod stop_record;
 mod storage_audit;
 pub mod supervise;
+pub mod table_store;
 pub mod task_report;
 pub mod vault_secrets;
 pub mod workspace;
