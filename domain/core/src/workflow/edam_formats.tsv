@@ -318,3 +318,318 @@ format_3160	NeXML	format_2332 format_2557
 format_3161	MAGE-ML	format_2058 format_2332
 format_3162	MAGE-TAB	format_2058 format_3475
 format_3163	GCDML	format_2332 format_3167
+format_3164	GTrack	format_2206 format_2330 format_2919
+format_3166	Biological pathway or network report format	format_2350
+format_3167	Experiment annotation format	format_2350
+format_3235	Cytoband format	format_2078 format_2330
+format_3239	CopasiML	format_2013 format_2332 format_3166
+format_3240	CellML	format_2013 format_2332
+format_3242	PSI MI TAB (MITAB)	format_2054 format_2330
+format_3243	PSI-PAR	format_3158
+format_3244	mzML	format_2332 format_3245
+format_3245	Mass spectrometry data format	format_2350
+format_3246	TraML	format_2332 format_3245
+format_3247	mzIdentML	format_2332 format_3245
+format_3248	mzQuantML	format_2332 format_3245
+format_3249	GelML	format_2332 format_3167
+format_3250	spML	format_2332 format_3167
+format_3252	OWL Functional Syntax	format_2197 format_2330
+format_3253	Manchester OWL Syntax	format_2197 format_2330
+format_3254	KRSS2 Syntax	format_2195 format_2330
+format_3255	Turtle	format_2330 format_2376
+format_3256	N-Triples	format_2330 format_2376
+format_3257	Notation3	format_2330 format_2376
+format_3261	RDF/XML	format_2332 format_2376
+format_3262	OWL/XML	format_2197 format_2332
+format_3281	A2M	format_2200 format_2554
+format_3284	SFF	format_2057 format_2333
+format_3285	MAP	format_3288
+format_3286	PED	format_3288
+format_3287	Individual genetic data format	format_2350
+format_3288	PED/MAP	format_2330 format_3287
+format_3309	CT	format_2076 format_2330
+format_3310	SS	format_2076 format_2330
+format_3311	RNAML	format_1921 format_2076 format_2332
+format_3312	GDE	format_2330 format_2551
+format_3313	BLC	format_2554
+format_3326	Data index format	format_2350
+format_3327	BAI	format_2333 format_3326
+format_3328	HMMER2	format_1370
+format_3329	HMMER3	format_1370
+format_3330	PO	format_2554
+format_3331	BLAST XML results format	format_1333 format_2332
+format_3462	CRAM	format_2333 format_2920
+format_3464	JSON	format_1915 format_3750
+format_3466	EPS	format_3696
+format_3467	GIF	format_2333
+format_3468	xls	format_2332 format_3507
+format_3475	TSV	format_3751
+format_3477	Cytoscape input file format	format_2058 format_2330
+format_3484	ebwt	format_2333 format_3326
+format_3485	RSF	format_3486
+format_3486	GCG format variant	format_2330 format_2551 format_2554
+format_3487	BSML	format_2332 format_2552
+format_3491	ebwtl	format_2333 format_3326
+format_3499	Ensembl variation file format	format_2330 format_2921
+format_3506	docx	format_2332 format_3507
+format_3507	Document format	format_2350
+format_3508	PDF	format_2333 format_3507
+format_3547	Image format	format_2350
+format_3548	DICOM format	format_2333 format_3547
+format_3549	nii	format_2333 format_3547
+format_3550	mhd	format_2330 format_3547
+format_3551	nrrd	format_2330 format_3547
+format_3554	R file format	format_2330
+format_3555	SPSS	format_2330
+format_3556	MHTML	format_2331
+format_3578	IDAT	format_2058 format_2333
+format_3579	JPG	format_2333 format_3547
+format_3580	rcc	format_2058 format_2330
+format_3581	arff	format_2330
+format_3582	afg	format_2330 format_2561
+format_3583	bedgraph	format_2330 format_2919
+format_3584	bedstrict	format_3003
+format_3585	bed6	format_3584
+format_3586	bed12	format_3584
+format_3587	chrominfo	format_2330 format_3003
+format_3588	customtrack	format_2330 format_2919
+format_3589	csfasta	format_2200 format_2554
+format_3590	HDF5	format_2333 format_3867
+format_3591	TIFF	format_2333 format_3547
+format_3592	BMP	format_2333 format_3547
+format_3593	im	format_2333 format_3547
+format_3594	pcd	format_2333 format_3547
+format_3595	pcx	format_2333 format_3547
+format_3596	ppm	format_2333 format_3547
+format_3597	psd	format_2333 format_3547
+format_3598	xbm	format_2333 format_3547
+format_3599	xpm	format_2333 format_3547
+format_3600	rgb	format_2333 format_3547
+format_3601	pbm	format_2333 format_3547
+format_3602	pgm	format_2333 format_3547
+format_3603	PNG	format_2333 format_3547
+format_3604	SVG	format_2332 format_3547
+format_3605	rast	format_2333 format_3547
+format_3606	Sequence quality report format (text)	format_2350
+format_3607	qual	format_2182 format_2330 format_3606
+format_3608	qualsolexa	format_1933 format_3607
+format_3609	qualillumina	format_1931 format_3607
+format_3610	qualsolid	format_3607
+format_3611	qual454	format_3607
+format_3612	ENCODE peak format	format_3585
+format_3613	ENCODE narrow peak format	format_3612
+format_3614	ENCODE broad peak format	format_3612
+format_3615	bgzip	format_2333 format_3547
+format_3616	tabix	format_2333 format_3326
+format_3617	Graph format	format_2350
+format_3618	xgmml	format_3617
+format_3619	sif	format_2013
+format_3620	xlsx	format_2333 format_3507
+format_3621	SQLite format	format_2333
+format_3622	Gemini SQLite format	format_2921 format_3621
+format_3624	snpeffdb	format_2333 format_3326
+format_3626	MAT	format_3033
+format_3650	NetCDF	format_2333 format_3245 format_3867
+format_3651	MGF	format_3245
+format_3652	dta	format_3245
+format_3653	pkl	format_3245
+format_3654	mzXML	format_3245
+format_3655	pepXML	format_2332 format_3245
+format_3657	GPML	format_2013 format_2332
+format_3665	K-mer countgraph	format_2333 format_3617
+format_3681	mzTab	format_2330 format_3245
+format_3682	imzML metadata file	format_2332 format_3245
+format_3683	qcML	format_2332 format_3167 format_3245
+format_3684	PRIDE XML	format_2332 format_3167 format_3245
+format_3685	SED-ML	format_2332 format_3167
+format_3686	COMBINE OMEX	format_2013 format_2333 format_3167
+format_3687	ISA-Tab	format_2330 format_3167
+format_3688	SBtab	format_2013 format_2330
+format_3689	BCML	format_2013 format_2332
+format_3690	BDML	format_2332
+format_3691	BEL	format_2330
+format_3692	SBGN-ML	format_2013 format_2332
+format_3693	AGP	format_2055 format_2330
+format_3696	PS	format_2330
+format_3698	SRA format	format_2333
+format_3699	VDB	format_2333
+format_3701	Sequin format	format_2206
+format_3702	MSF	format_3245
+format_3706	Biodiversity data format	format_2350
+format_3708	ABCD format	format_3706
+format_3709	GCT/Res format	format_2058 format_2330
+format_3710	WIFF format	format_2333 format_3245
+format_3711	X!Tandem XML	format_2332 format_3245
+format_3712	Thermo RAW	format_2333 format_3245
+format_3713	Mascot .dat file	format_2330 format_3245
+format_3714	MaxQuant APL peaklist format	format_2330 format_3245
+format_3725	SBOL	format_2332
+format_3726	PMML	format_2332
+format_3727	OME-TIFF	format_2333 format_3547
+format_3728	LocARNA PP	format_2330
+format_3729	dbGaP format	format_2330
+format_3746	BIOM format	format_2330 format_3706
+format_3747	protXML	format_2332 format_3245
+format_3748	Linked data format	format_2350
+format_3749	JSON-LD	format_2376 format_3464 format_3748
+format_3750	YAML	format_1915
+format_3751	DSV	format_2330
+format_3752	CSV	format_3751
+format_3758	SEQUEST .out file	format_2330 format_3245
+format_3764	idXML	format_2332 format_3245
+format_3765	KNIME datatable format	format_2032
+format_3770	UniProtKB XML	format_2332 format_2547 format_2552
+format_3771	UniProtKB RDF	format_2376 format_2547
+format_3772	BioJSON (BioXSD)	format_1919 format_1920 format_1921 format_2571 format_3464
+format_3773	BioYAML	format_1919 format_1920 format_1921 format_2571 format_3750
+format_3774	BioJSON (Jalview)	format_1920 format_1921 format_3464
+format_3775	GSuite	format_1920 format_2330
+format_3776	BTrack	format_1920 format_2333 format_2548 format_2919
+format_3777	MCPD	format_2330 format_3706
+format_3780	Annotated text format	format_2350
+format_3781	PubAnnotation format	format_3464 format_3780
+format_3782	BioC	format_2332 format_3780
+format_3783	PubTator format	format_2330 format_3780
+format_3784	Open Annotation format	format_2376 format_3749 format_3780
+format_3785	BioNLP Shared Task format	format_2330 format_3780
+format_3787	Query language	format_2350
+format_3788	SQL	format_2330
+format_3789	XQuery	format_2330
+format_3790	SPARQL	format_2330
+format_3804	xsd	format_2332
+format_3811	XMFA	format_2200 format_2554
+format_3812	GEN	format_2330 format_2919
+format_3813	SAMPLE file format	format_2330
+format_3814	SDF	format_2030 format_2330
+format_3815	Molfile	format_2030 format_2330
+format_3816	Mol2	format_2030 format_2330
+format_3817	latex	format_2330 format_3507
+format_3818	ELAND format	format_2330 format_2561
+format_3819	Relaxed PHYLIP Interleaved	format_2924
+format_3820	Relaxed PHYLIP Sequential	format_2924
+format_3821	VisML	format_2013 format_2332
+format_3822	GML	format_2013 format_2330
+format_3823	FASTG	format_2330 format_2561
+format_3824	NMR data format	format_2350
+format_3825	nmrML	format_2332 format_3824
+format_3826	proBAM	format_2057 format_2333 format_2920
+format_3827	proBED	format_2330 format_2919
+format_3828	Raw microarray data format	format_2350
+format_3829	GPR	format_2330 format_3828
+format_3830	ARB	format_1921 format_2333
+format_3832	consensusXML	format_2332 format_3245
+format_3833	featureXML	format_2332 format_3245
+format_3834	mzData	format_2332 format_3245
+format_3835	TIDE TXT	format_2332 format_3245
+format_3836	BLAST XML v2 results format	format_1333 format_2332
+format_3838	pptx	format_2332 format_3547
+format_3839	ibd	format_2333 format_3245
+format_3841	NLP format	format_2350
+format_3843	BEAST	format_2332 format_2552
+format_3844	Chado-XML	format_2332 format_2552
+format_3845	HSAML	format_2332 format_2555
+format_3846	InterProScan XML	format_2332 format_3097
+format_3847	KGML	format_2013 format_2332
+format_3848	PubMed XML	format_2332 format_2848
+format_3849	MSAML	format_1921 format_2333
+format_3850	OrthoXML	format_2031 format_2332 format_2552
+format_3851	PSDML	format_1920 format_2332
+format_3852	SeqXML	format_2332 format_2552
+format_3853	UniParc XML	format_1920 format_2332
+format_3854	UniRef XML	format_1920 format_2332
+format_3857	CWL	format_2032 format_3750
+format_3858	Waters RAW	format_2333 format_3245
+format_3859	JCAMP-DX	format_2330 format_3245
+format_3862	NLP annotation format	format_3841
+format_3863	NLP corpus format	format_3862
+format_3864	mirGFF3	format_1975 format_3865
+format_3865	RNA annotation format	format_2350
+format_3866	Trajectory format	format_2350
+format_3867	Trajectory format (binary)	format_3866
+format_3868	Trajectory format (text)	format_3866
+format_3873	HDF	format_2333 format_3867
+format_3874	PCAzip	format_2333 format_3867
+format_3875	XTC	format_2333 format_3867
+format_3876	TNG	format_2333 format_3867
+format_3877	XYZ	format_2033 format_2330 format_3868
+format_3878	mdcrd	format_2033 format_2330 format_3868
+format_3879	Topology format	format_2350
+format_3880	GROMACS top	format_2033 format_2330 format_3879
+format_3881	AMBER top	format_2033 format_2330 format_3879
+format_3882	PSF	format_2033 format_2330 format_3879
+format_3883	GROMACS itp	format_2033 format_2330 format_3879 format_3884
+format_3884	FF parameter format	format_2350
+format_3885	BinPos	format_2333 format_3867
+format_3886	RST	format_2033 format_2330 format_3868
+format_3887	CHARMM rtf	format_2033 format_2330 format_3879
+format_3888	AMBER frcmod	format_2330 format_3884
+format_3889	AMBER off	format_2330 format_3884
+format_3906	NMReDATA	format_2330 format_3824
+format_3909	BpForms	format_2035 format_2330 format_2571
+format_3910	trr	format_2033 format_2330 format_3868
+format_3911	msh	format_2333 format_2571
+format_3913	Loom	format_2058 format_3590
+format_3915	Zarr	format_2058 format_2333 format_3033
+format_3916	MTX	format_2058 format_2330 format_3033
+format_3951	BcForms	format_2030 format_2062 format_2330
+format_3956	N-Quads	format_2330 format_2376
+format_3969	Vega	format_3464 format_3547
+format_3970	Vega-lite	format_3464 format_3547
+format_3971	NeuroML	format_2013 format_2332
+format_3972	BNGL	format_2013 format_2330
+format_3973	Docker image	format_2333
+format_3975	GFA 1	format_2330 format_2561
+format_3976	GFA 2	format_2330 format_2561
+format_3977	ObjTables	format_3620
+format_3978	CONTIG	format_2330 format_2551
+format_3979	WEGO	format_2031 format_3475
+format_3980	RPKM	format_2058 format_3475
+format_3981	TAR format	format_2333
+format_3982	CHAIN	format_2330 format_2920
+format_3983	NET	format_1920 format_2330
+format_3984	QMAP	format_1920 format_2330
+format_3985	gxformat2	format_2032 format_2330
+format_3986	WMV	format_2333 format_3547
+format_3987	ZIP format	format_2333
+format_3988	LSM	format_2333 format_3547
+format_3989	GZIP format	format_2333
+format_3990	AVI	format_2333 format_3547
+format_3991	TrackDB	format_2333 format_2919
+format_3992	CIGAR format	format_2330 format_2920
+format_3993	Stereolithography format	format_2333 format_3547
+format_3994	U3D	format_2333 format_3547
+format_3995	Texture file format	format_2333 format_3547
+format_3996	Python script	format_2032 format_2330
+format_3997	MPEG-4	format_2333 format_3547
+format_3998	Perl script	format_2032 format_2330
+format_3999	R script	format_2032 format_2330
+format_4000	R markdown	format_2032 format_2330
+format_4002	pickle	format_2333
+format_4003	NumPy format	format_2333
+format_4004	SimTools repertoire file format	format_2333
+format_4005	Configuration file format	format_2330
+format_4006	Zstandard format	format_2333
+format_4007	MATLAB script	format_2032 format_2330
+format_4015	PEtab	format_3475
+format_4018	gVCF	format_3016
+format_4023	cml	format_2030 format_2332
+format_4024	cif	format_2030
+format_4025	BioSimulators format for the specifications of biosimulation tools	format_3464
+format_4026	BioSimulators standard for command-line interfaces for biosimulation tools	format_2330
+format_4035	PQR	format_1475 format_2330
+format_4036	PDBQT	format_1475 format_2330
+format_4039	MSP	format_2330 format_3245
+format_4041	maDMP	format_3464
+format_4048	Nextflow	format_2032 format_2330
+format_4049	Snakemake	format_2032 format_2330
+format_4050	SDRF	format_3167 format_3475
+format_4058	mzTab-M	format_2330 format_3245
+format_4059	mzTab-L	format_4058
+format_4066	ISA-Tab Investigation file	format_3687
+format_4067	ISA-Tab Study file	format_3475 format_3687
+format_4068	ISA-Tab Assay file	format_3475 format_3687
+format_4069	ISA-JSON	format_3167 format_3464
+format_4070	mwTab	format_2330 format_3167
+format_4071	MHD	format_3167 format_3464
+format_4072	MHD announcement	format_4071
+format_4073	MetaboLights MAF	format_2330 format_3167
