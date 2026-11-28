@@ -35,6 +35,7 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::managed_copy::{CopyRegistration, ManagedCopyError, register_entry};
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::query::ResultFence;
 use aruna_core::rows::read_row;
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum, HASH_MD5};
 use aruna_core::structs::checksum::{Hasher, combine_crcs};
@@ -525,6 +526,12 @@ impl CompleteUploadOperation {
         receipts: Vec<(String, Key)>,
     ) -> Self {
         self.row_fence = Some(RowFence::new(guards, receipts));
+        self
+    }
+
+    /// Publishes a query result only while its expiry intent stays open.
+    pub fn with_result_fence(mut self, fence: ResultFence) -> Self {
+        self.row_fence = Some(RowFence::for_result(fence));
         self
     }
 

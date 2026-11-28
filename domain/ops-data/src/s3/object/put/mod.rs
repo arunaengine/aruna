@@ -35,6 +35,7 @@ use aruna_core::managed_copy::{
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::query::ResultFence;
 use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::{ExpectedChecksum, HASH_MD5};
@@ -761,6 +762,11 @@ impl PutObjectOperation {
         let rows = self.row_fence.take().map(RowFence::into_rows);
         let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
         self.with_row_fence(fence)
+    }
+
+    /// Publishes a query result only while its expiry intent stays open.
+    pub fn with_result_fence(self, fence: ResultFence) -> Self {
+        self.with_row_fence(RowFence::for_result(fence))
     }
 
     /// The full fence: its guards are read before the version rows, its rows written after.

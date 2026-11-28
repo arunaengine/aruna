@@ -4,6 +4,8 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult};
 use aruna_core::errors::StorageError;
+use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
+use aruna_core::query::ResultFence;
 use aruna_core::structs::storage::blob::CurrentVersionPointer;
 use aruna_core::types::{Key, Value};
 use ulid::Ulid;
@@ -79,6 +81,18 @@ impl RowFence {
     }
 
     /// Rows the transaction writes after its own mutation, such as receipts and markers.
+    /// The fence of a query result's publication: its expiry intent must still read open, and
+    /// the published row records the version id.
+    pub fn for_result(fence: ResultFence) -> Self {
+        let space = RESULT_EXPIRY_KEYSPACE.to_string();
+        let guard = (
+            space.clone(),
+            fence.intent_key.into(),
+            Some(fence.open.into()),
+        );
+        Self::new(vec![guard], vec![(space, fence.published_key.into())])
+    }
+
     pub fn with_writes(mut self, writes: Vec<(String, Key, Value)>) -> Self {
         self.writes = writes;
         self

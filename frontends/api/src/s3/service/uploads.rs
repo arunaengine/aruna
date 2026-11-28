@@ -25,7 +25,6 @@ use crate::s3::util::{
     parse_source_range, reject_sse, sse_header, stored_encrypted, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
 use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
@@ -667,14 +666,7 @@ pub(super) async fn complete_multipart_upload(
     if let Some(scope) = result_scope {
         operation = operation.with_expected_head(None);
         if let Some(fence) = scope.intent {
-            let space = RESULT_EXPIRY_KEYSPACE.to_string();
-            let guard = (
-                space.clone(),
-                fence.intent_key.into(),
-                Some(fence.open.into()),
-            );
-            operation =
-                operation.with_fence(vec![guard], vec![(space, fence.published_key.into())]);
+            operation = operation.with_result_fence(fence);
         }
     }
 
