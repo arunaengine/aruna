@@ -450,48 +450,5 @@ impl Operation for DropRetirementsOperation {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ledger_names_tables() {
-        // Every ledger row key names its table; one that does not fails the page.
-        let key = aruna_core::structs::storage::table_bucket::retirement_key(
-            ("lake", "ns", "t"),
-            1,
-            [1; 16],
-        );
-        let mut page = LedgerTablesOperation::new("lake", None);
-        page.first().unwrap();
-        let rows = vec![(Key::from(key), Value::from(Vec::new()))];
-        let named = page.next(IoResult::Page { rows, next: None });
-        assert_eq!(
-            named,
-            Ok(Next::Done((vec![("ns".into(), "t".into())], None)))
-        );
-        let rows = vec![(Key::from(b"lake\0broken".to_vec()), Value::from(Vec::new()))];
-        let broken = page.next(IoResult::Page { rows, next: None });
-        assert!(
-            matches!(broken, Err(ReadTableError::Unreadable(_))),
-            "{broken:?}"
-        );
-    }
-
-    #[test]
-    fn cursors_stay_inside() {
-        // A cursor that is no hex, or that points into another group's rows, is refused.
-        let group = ulid::Ulid(7);
-        let inside = hex::encode(aruna_core::structs::storage::table_bucket::group_key(
-            group, "a",
-        ));
-        assert!(ListTablesOperation::new(Some(group), Some(&inside)).is_ok());
-        let other = hex::encode(aruna_core::structs::storage::table_bucket::group_key(
-            ulid::Ulid(8),
-            "a",
-        ));
-        let refused = |cursor: &str| ListTablesOperation::new(Some(group), Some(cursor)).err();
-        assert_eq!(refused(&other), Some(ReadTableError::BadCursor));
-        assert_eq!(refused("zz"), Some(ReadTableError::BadCursor));
-        assert_eq!(refused("abc"), Some(ReadTableError::BadCursor));
-    }
-}
+#[path = "table_tests.rs"]
+mod tests;
