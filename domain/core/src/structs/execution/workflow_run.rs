@@ -584,13 +584,13 @@ pub struct WorkflowTaskRecord {
     pub finished_at_ms: Option<u64>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
-    pub command: Vec<String>,
-    pub image: Option<String>,
-    pub image_digest: Option<String>,
     pub inputs: Vec<RunFile>,
     pub outputs: Vec<RunFile>,
     pub stdout_tail: Vec<u8>,
     pub stderr_tail: Vec<u8>,
+    pub command: Vec<String>,
+    pub image: Option<String>,
+    pub image_digest: Option<String>,
 }
 
 /// One row of a run's event stream, replayed after a sequence.

@@ -47,6 +47,7 @@ use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, PendingNeed, PendingRecord,
 };
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
+use aruna_core::structs::execution::workflow_run::WorkflowTaskRecord;
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -235,6 +236,9 @@ pub struct MigrateOutput {
     /// Persisted timers from before the admission, which gain no admission.
     pub timers_scanned: usize,
     pub timers_rewritten: usize,
+    /// Workflow tasks from before `command`, `image` and `image_digest`, which gain empty ones.
+    pub workflow_tasks_scanned: usize,
+    pub workflow_tasks_rewritten: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -349,6 +353,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let harvest_rows = db.keyspace(trailing::HARVEST.0, KeyspaceCreateOptions::default)?;
     let mirror_rows = db.keyspace(trailing::MIRROR.0, KeyspaceCreateOptions::default)?;
     let timer_rows = db.keyspace(trailing::TIMERS.0, KeyspaceCreateOptions::default)?;
+    let workflow_task_rows =
+        db.keyspace(trailing::WORKFLOW_TASKS.0, KeyspaceCreateOptions::default)?;
     let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
 
@@ -760,6 +766,12 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::TIMERS,
         &mut unknown_rows,
     )?;
+    let workflow_tasks = trailing::missing_fields::<WorkflowTaskRecord>(
+        &db,
+        &workflow_task_rows,
+        trailing::WORKFLOW_TASKS,
+        &mut unknown_rows,
+    )?;
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
@@ -849,6 +861,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         outbox_incarnations_rewritten: incarnations.rewritten,
         timers_scanned: timers.scanned,
         timers_rewritten: timers.rewritten,
+        workflow_tasks_scanned: workflow_tasks.scanned,
+        workflow_tasks_rewritten: workflow_tasks.rewritten,
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,

@@ -556,3 +556,150 @@ fn timer_gains_admission() {
     assert_eq!(again.timers_rewritten, 0);
     assert_eq!(read(&path, TASK_TIMER_KEYSPACE), stored);
 }
+
+/// A workflow task row as alpha.214 stored it, before `command`, `image` and `image_digest`.
+#[derive(Serialize)]
+struct Alpha214Task {
+    run_id: Ulid,
+    task_id: u64,
+    task_key: String,
+    step: String,
+    name: String,
+    state: aruna_core::structs::execution::workflow_run::RunState,
+    attempt: u32,
+    index: Option<u64>,
+    child_job_id: Option<JobId>,
+    node_id: Option<NodeId>,
+    mode: Option<String>,
+    cached: bool,
+    cache_key: Option<String>,
+    deterministic: Option<bool>,
+    staged_bytes: Option<u64>,
+    cpu_seconds: Option<f64>,
+    max_rss_bytes: Option<u64>,
+    started_at_ms: Option<u64>,
+    finished_at_ms: Option<u64>,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    inputs: Vec<aruna_core::structs::execution::workflow_run::RunFile>,
+    outputs: Vec<aruna_core::structs::execution::workflow_run::RunFile>,
+    stdout_tail: Vec<u8>,
+    stderr_tail: Vec<u8>,
+}
+
+#[test]
+fn tasks_gain_command() {
+    use aruna_core::structs::execution::workflow_run::{
+        RunFile, RunState, WorkflowTaskRecord, task_key,
+    };
+
+    let run_id = Ulid::from_parts(10, 1);
+    let node_id = iroh::SecretKey::from_bytes(&[4; 32]).public();
+    let empty_old = Alpha214Task {
+        run_id,
+        task_id: 1,
+        task_key: "key-1".into(),
+        step: "align".into(),
+        name: "run-1-1".into(),
+        state: RunState::Queued,
+        attempt: 1,
+        index: None,
+        child_job_id: None,
+        node_id: None,
+        mode: None,
+        cached: false,
+        cache_key: None,
+        deterministic: None,
+        staged_bytes: None,
+        cpu_seconds: None,
+        max_rss_bytes: None,
+        started_at_ms: None,
+        finished_at_ms: None,
+        exit_code: None,
+        error: None,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        stdout_tail: Vec::new(),
+        stderr_tail: Vec::new(),
+    };
+    let input_file = RunFile {
+        name: "reads.fq".into(),
+        bucket: Some("raw".into()),
+        key: Some("reads.fq".into()),
+        version_id: Some("v1".into()),
+        node_id: Some(node_id),
+        size: Some(42),
+        digest: Some("sha256:aa".into()),
+    };
+    let populated_old = Alpha214Task {
+        run_id,
+        task_id: 2,
+        task_key: "key-2".into(),
+        step: "qc".into(),
+        name: "run-2-1".into(),
+        state: RunState::Succeeded,
+        attempt: 1,
+        index: Some(0),
+        child_job_id: Some(JobId::from_bytes([1u8; 16])),
+        node_id: Some(node_id),
+        mode: Some("local".into()),
+        cached: true,
+        cache_key: Some("cache-2".into()),
+        deterministic: Some(true),
+        staged_bytes: Some(128),
+        cpu_seconds: Some(1.5),
+        max_rss_bytes: Some(4096),
+        started_at_ms: Some(100),
+        finished_at_ms: Some(250),
+        exit_code: Some(0),
+        error: None,
+        inputs: vec![input_file.clone()],
+        outputs: vec![input_file.clone()],
+        stdout_tail: b"ok\n".to_vec(),
+        stderr_tail: b"warn\n".to_vec(),
+    };
+
+    let key1 = task_key(run_id, 1);
+    let key2 = task_key(run_id, 2);
+    let raw1 = postcard::to_allocvec(&empty_old).expect("empty task encodes");
+    let raw2 = postcard::to_allocvec(&populated_old).expect("populated task encodes");
+    assert!(WorkflowTaskRecord::from_bytes(&raw1).is_err());
+    assert!(WorkflowTaskRecord::from_bytes(&raw2).is_err());
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let database = path.to_str().expect("path");
+    write(
+        &path,
+        WORKFLOW_TASK_KEYSPACE,
+        vec![(key1.as_ref(), raw1), (key2.as_ref(), raw2)],
+    );
+
+    let output = migrate_output(database).expect("migration runs");
+    assert_eq!(
+        (
+            output.workflow_tasks_scanned,
+            output.workflow_tasks_rewritten
+        ),
+        (2, 2)
+    );
+    let stored = read(&path, WORKFLOW_TASK_KEYSPACE);
+    let migrated1 = WorkflowTaskRecord::from_bytes(&stored[key1.as_ref()]).expect("task 1");
+    assert_eq!((migrated1.task_id, migrated1.step.as_str()), (1, "align"));
+    assert!(migrated1.inputs.is_empty());
+    assert!(migrated1.command.is_empty());
+    assert_eq!((migrated1.image, migrated1.image_digest), (None, None));
+
+    let migrated2 = WorkflowTaskRecord::from_bytes(&stored[key2.as_ref()]).expect("task 2");
+    assert_eq!(migrated2.inputs, vec![input_file.clone()]);
+    assert_eq!(migrated2.outputs, vec![input_file]);
+    assert_eq!(migrated2.stdout_tail, b"ok\n");
+    assert_eq!(migrated2.stderr_tail, b"warn\n");
+    assert_eq!(migrated2.exit_code, Some(0));
+    assert!(migrated2.command.is_empty());
+    assert_eq!((migrated2.image, migrated2.image_digest), (None, None));
+
+    let again = migrate_output(database).expect("migration repeats");
+    assert_eq!(again.workflow_tasks_rewritten, 0);
+    assert_eq!(read(&path, WORKFLOW_TASK_KEYSPACE), stored);
+}
