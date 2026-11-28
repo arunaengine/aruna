@@ -15,7 +15,7 @@ use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, EncryptedS3Secret};
 use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
-use aruna_core::query::{GrantOwner, QueryGrant};
+use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::structs::identity::auth::{AuthContext, Permission, SessionKind, SessionRef};
 use aruna_core::structs::identity::realm::RealmId;
@@ -38,14 +38,13 @@ use aruna_ops_data::s3::access::admit::{
     PathRequest, build_authorization_path, check_credential_usable,
 };
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
-use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_data::s3::session::S3SessionError;
 use aruna_ops_data::s3::session::get::GetS3Operation;
 use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
-use aruna_ops_identity::auth::bearer_token::{AccountDeactivatedOperation, UserCutoffOperation};
+use aruna_ops_data::transfer::admit_query::{AdmitQueryError, AdmitQueryOperation, QueryRequest};
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
@@ -1113,58 +1112,29 @@ impl AuthProvider {
             .query_access
             .then(|| self.query_keys.grant(access_key_id));
         let grant = grant.flatten().ok_or_else(unknown_key)?;
-        let now_ms = (SystemTime::now().duration_since(SystemTime::UNIX_EPOCH))
-            .map_or(0, |since| since.as_millis() as u64);
-        if now_ms >= grant.expires_at_ms {
-            return Err(s3_error!(AccessDenied, "Credential has expired"));
-        }
         let user_id = grant.auth.user_id;
-        if grant.node_owned() && !matches!(action, Action::Read) {
-            return Err(s3_error!(AccessDenied, "The node's collection only reads"));
-        }
-        // The node's own collection acts for no user, so no account state or cutoff applies.
-        if let GrantOwner::Caller(token) = &grant.owner {
-            self.check_status(&user_id).await?;
-            let cutoff = drive(
-                UserCutoffOperation::new(self.realm_id, &user_id),
-                &self.driver_ctx,
-            );
-            let cutoff = cutoff
-                .await
-                .map_err(|_| s3_error!(ServiceUnavailable, "Revocation state is unavailable"))?;
-            if cutoff.is_some_and(|cutoff| token.issued_at_secs < cutoff) {
-                return Err(s3_error!(AccessDenied, "Credential has been revoked"));
-            }
-        }
-        let bucket = cx.s3_path().get_bucket_name();
-        let key = cx.s3_path().get_object_key();
-        let scope = match (action, bucket) {
-            (Action::Read, Some(bucket)) => {
-                (grant.reads(bucket, key)).map(|scope| (scope.group_id, scope.incarnation))
-            }
-            (Action::Write, Some(bucket)) => (grant.write.as_ref())
-                .filter(|_| query_write(operation_name))
-                .filter(|scope| scope.bucket == bucket && Some(scope.key.as_str()) == key)
-                .map(|scope| (scope.group_id, scope.incarnation)),
-            (_, None) => None,
+        let request = QueryRequest {
+            bucket: cx.s3_path().get_bucket_name().map(str::to_string),
+            key: cx.s3_path().get_object_key().map(str::to_string),
+            write: !matches!(action, Action::Read),
+            uploads: query_write(operation_name),
         };
-        let (group_id, incarnation) =
-            scope.ok_or_else(|| s3_error!(AccessDenied, "The query may not reach this object"))?;
-        // A bucket dropped and created again under the name is not the bucket the query admitted.
-        let bucket = bucket.unwrap_or_default();
-        let current = drive(
-            ReadIncarnationOperation::new(bucket),
-            self.driver_ctx.as_ref(),
-        );
-        let current = current
+        let admit = AdmitQueryOperation::new(grant.clone(), request);
+        let (group_id, _) = drive(admit, &self.driver_ctx)
             .await
-            .map_err(|_| s3_error!(ServiceUnavailable, "The bucket state is unavailable"))?;
-        if current != incarnation {
-            return Err(s3_error!(
-                AccessDenied,
-                "The bucket was recreated after the query started"
-            ));
-        }
+            .map_err(|error| match error {
+                AdmitQueryError::Expired => s3_error!(AccessDenied, "Credential has expired"),
+                AdmitQueryError::Revoked => s3_error!(AccessDenied, "Credential has been revoked"),
+                AdmitQueryError::Deactivated => s3_error!(AccessDenied, "Account is deactivated"),
+                AdmitQueryError::Denied(reason) => s3_error!(AccessDenied, "{reason}"),
+                AdmitQueryError::Recreated => s3_error!(
+                    AccessDenied,
+                    "The bucket was recreated after the query started"
+                ),
+                AdmitQueryError::Unavailable { what, .. } => {
+                    s3_error!(ServiceUnavailable, "{what} is unavailable")
+                }
+            })?;
         let permit = self.rate_limits.try_acquire_local(LocalKey::Query(user_id));
         let permit = permit.ok_or_else(|| s3_error!(SlowDown, "Reduce your request rate"))?;
         let expiry = SystemTime::UNIX_EPOCH + Duration::from_millis(grant.expires_at_ms);
@@ -1179,18 +1149,6 @@ impl AuthProvider {
             revoked_at: None,
         };
         Ok((user_access, permit, grant))
-    }
-
-    /// Denies every key of an account this realm's replicated record marks deactivated.
-    async fn check_status(&self, user_id: &UserId) -> S3Result<()> {
-        match drive(AccountDeactivatedOperation::new(user_id), &self.driver_ctx).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(s3_error!(AccessDenied, "Account is deactivated")),
-            Err(_) => Err(s3_error!(
-                ServiceUnavailable,
-                "Account state is unavailable"
-            )),
-        }
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -1359,7 +1317,7 @@ mod tests {
             reads: Vec::new(),
             write: None,
             expires_at_ms: u64::MAX,
-            owner: GrantOwner::Node,
+            owner: aruna_core::query::GrantOwner::Node,
         };
         let built = AuthContext::new(user, realm);
         assert_eq!(

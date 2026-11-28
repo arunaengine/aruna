@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod abe_rekey;
+pub mod admit_query;
 pub mod archive;
 pub mod balance;
 pub mod bucket_jobs;
