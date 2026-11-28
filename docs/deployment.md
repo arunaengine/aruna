@@ -4,13 +4,14 @@
 
 # Production deployment guide
 
-This guide walks operators through preparing a host, choosing a release, configuring networking and
-identity providers, running a persistent Aruna v3 node with Docker Compose, configuring storage
-backends and setting up backups and upgrades.
+This guide sets up a persistent Aruna v3 node with Docker Compose. It covers the host, release
+tags, networking, sign-in, storage, backups and upgrades.
 
-For day-to-day storage rules, encrypted buckets, NFS import roots, the global registry and node
-trust, see the [operations guide](operations.md). For every environment variable and its default,
-see [`.env.example`](../.env.example).
+Related guides:
+
+- [Operations guide](operations.md): day-to-day storage rules, encrypted buckets, NFS imports, the
+  global registry and trust between nodes.
+- [`.env.example`](../.env.example): every environment variable with its default.
 
 ## Contents
 
@@ -31,94 +32,124 @@ see [`.env.example`](../.env.example).
 
 ## Releases and image tags
 
-Aruna v3 is currently in public alpha (`v3.0.0-alpha.*`). Pre-built Linux (`linux/amd64`) container
-images are published on the GitHub Container Registry:
+Aruna v3 is in public alpha (`v3.0.0-alpha.*`). Container images for `linux/amd64` are published
+on the GitHub Container Registry:
 
 ```text
 ghcr.io/arunaengine/aruna:<tag>
 ```
 
-Each published image uses a distroless Debian 13 runtime (no shell inside the container) and
-bundles:
+### What the image contains
 
-- `/run/aruna`: the node server binary (default entrypoint),
-- `/run/aruna-doctor`: offline and live maintenance CLI (backups, restores, migrations, admin
-  recovery and diagnostics),
-- `/run/iroh-doctor`: peer-to-peer QUIC and relay diagnostics,
-- `/run/portal`: the pre-built web portal single-page application when the release embeds a portal
-  (marked by a `v<version>-portal.<portal-tag>` tag in the release's `release-images.json`).
-  `PORTAL_DIR=/run/portal` is set in the image; setting `PORTAL_MODE=artifact` serves this embedded
-  copy without downloading. Headless releases omit `/run/portal` and require `PORTAL_ARTIFACT_URL`
-  and `PORTAL_ARTIFACT_SHA256` to serve the portal.
+The image uses a distroless Debian 13 runtime, so there is no shell inside the container.
+
+| Path | Contents |
+| --- | --- |
+| `/run/aruna` | The node server (default entrypoint) |
+| `/run/aruna-doctor` | Maintenance CLI: backups, restores, migrations, admin recovery and diagnostics |
+| `/run/iroh-doctor` | Peer-to-peer QUIC and relay diagnostics |
+| `/run/portal` | The web portal, only in releases that embed one |
+
+About the embedded portal:
+
+- A release with a portal has a `v<version>-portal.<portal-tag>` tag in its `release-images.json`.
+- The image sets `PORTAL_DIR=/run/portal`. `PORTAL_MODE=artifact` then serves this copy without a
+  download.
+- Headless releases have no `/run/portal`. They need `PORTAL_ARTIFACT_URL` and
+  `PORTAL_ARTIFACT_SHA256` to serve the portal.
 
 ### Which tag to deploy
 
-- **Persistent pre-production and production (recommended):** pin an explicit release tag, starting
-  at `v3.0.0-alpha.210` on GHCR (or the latest tagged release listed on the
-  [GitHub releases page](https://github.com/arunaengine/aruna/releases)). When serving the embedded
-  portal with `PORTAL_MODE=artifact` and no `PORTAL_ARTIFACT_URL`, select the portal-qualified tag
-  (`v<version>-portal.<portal-tag>`) or pinned digest `reference` from the release's
-  `release-images.json`:
+| Use | Tag |
+| --- | --- |
+| Persistent pre-production and production | A pinned release tag, from `v3.0.0-alpha.210` on, or the newest on the [releases page](https://github.com/arunaengine/aruna/releases) |
+| Embedded portal (`PORTAL_MODE=artifact` without `PORTAL_ARTIFACT_URL`) | The portal-qualified tag `v<version>-portal.<portal-tag>`, or the pinned digest `reference`, from the release's `release-images.json` |
+| Short-lived evaluation only | The floating `v3` tag, which follows the newest v3 release |
 
-  ```bash
-  curl -fsSL https://github.com/arunaengine/aruna/releases/download/v3.0.0-alpha.210/release-images.json \
-    | jq -er '.images[] | select(.name == "aruna" and any(.tags[]; contains("-portal."))) | (.tags[] | select(contains("-portal."))), .reference'
-  ```
+- **Pin for controlled upgrades.** A pinned tag stops a container recreation from pulling a newer
+  release before you have taken a backup and run `aruna-doctor migrate`.
+- **The `v3` tag may be headless.** It has no portal when the newest release was built without a
+  portal tag.
+- **Match your clients.** Use [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
+  and `aruna-cli` versions that match the release your realm runs.
 
-  Pinning prevents a container recreation from silently pulling a newer release before you have
-  taken a backup and run `aruna-doctor migrate`.
-- **Short-lived evaluation only:** the floating `v3` tag tracks the newest v3 release (and is
-  headless when that release was built without a portal tag). Do not use it for persistent
-  installations where you want controlled upgrades.
-- **Client version alignment:** match [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
-  and `aruna-cli` versions to the release your realm runs.
-- **Building from source:** run `docker build -t aruna:local .` from a tagged commit checkout if
-  you need a custom build (for example, to enable optional features or audit the build). Source
-  builds omit the web portal unless the built
-  [website](https://github.com/arunaengine/website) is staged in `.portal-embed` before building, or
-  you configure `PORTAL_MODE=artifact` with `PORTAL_ARTIFACT_URL` and `PORTAL_ARTIFACT_SHA256` to
-  fetch a signed release archive at startup. `bash scripts/build_images.sh --portal <portal tag> aruna`
-  builds the image with a portal release of the website whose SHA-256 it checks first.
+To find the portal-qualified tag and digest of a release, read its `release-images.json`:
+
+```bash
+curl -fsSL https://github.com/arunaengine/aruna/releases/download/v3.0.0-alpha.210/release-images.json \
+  | jq -er '.images[] | select(.name == "aruna" and any(.tags[]; contains("-portal."))) | (.tags[] | select(contains("-portal."))), .reference'
+```
+
+### Build the image yourself
+
+Build from a tagged commit when you need a custom build, for example to enable optional features
+or to audit the build:
+
+```bash
+docker build -t aruna:local .
+```
+
+A source build has no web portal unless you do one of these:
+
+- stage the built [website](https://github.com/arunaengine/website) in `.portal-embed` before the
+  build,
+- run `bash scripts/build_images.sh --portal <portal tag> aruna`, which downloads a portal release,
+  checks its SHA-256 and builds the image with it,
+- set `PORTAL_MODE=artifact` with `PORTAL_ARTIFACT_URL` and `PORTAL_ARTIFACT_SHA256`, so the node
+  fetches a signed release archive at startup.
 
 ## Host sizing and preparation
 
-A single Linux VM (such as Debian 13 or Ubuntu LTS) running Docker Engine and the Docker Compose
-plugin is the recommended baseline for a persistent single-node installation.
+The baseline for a persistent single node is one Linux VM (such as Debian 13 or Ubuntu LTS) with
+Docker Engine and the Docker Compose plugin.
 
-- **CPU and RAM:** 4 vCPUs and 8 GiB RAM are sufficient for small pilot nodes; 8 to 16 vCPUs and
-  16 to 32+ GiB RAM give comfortable headroom for concurrent S3 transfers, metadata indexing and
-  database caching (more if you also enable local container compute).
-- **Disk layout:** place persistent data on a dedicated filesystem (for example `/srv/aruna`).
-  Separate the database directory (`DATABASE_DIR`) from object storage (`CONTENT_DIR` or external
-  S3 backends) when possible so database backups stay small and fast. Leave free space on
-  `SPOOL_PATH` (default `DATABASE_DIR/spool`): importing a large RO-Crate dataset briefly requires
-  roughly twice the dataset's size.
-- **Time synchronization:** enable NTP (`systemd-timesyncd` or `chrony`) on every node. Aruna
-  rejects metadata events whose timestamp skews beyond `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
-- **Database durability and cache:**
-  - Set `ARUNA_FJALL_PERSIST_MODE=sync_all` for pre-production and production so committed writes
-    fsync data and metadata before returning. The default (`buffer`) favors throughput and can lose
-    the last few writes on sudden power loss.
-  - Tune `ARUNA_FJALL_CACHE_MIB` (default `256` MiB). On hosts with 16 to 32+ GiB RAM, setting
-    `2048` or `4096` reduces disk I/O for metadata and object lookups.
-- **Registry opt-out for private pilots:** by default, a realm with public `API_PUBLIC_URL` and
-  `PORTAL_PUBLIC_URL` registers its public metadata (realm ID, name, URLs and aggregate counts) in
-  `https://registry.aruna-engine.org`. If your pre-production node should stay unlisted, set
-  `FEDERATION_REGISTRY_URL=` (empty) **before the first start**.
+| Resource | Recommendation |
+| --- | --- |
+| CPU and RAM | 4 vCPUs and 8 GiB RAM for small pilot nodes. 8 to 16 vCPUs and 16 to 32+ GiB RAM for concurrent S3 transfers, metadata indexing and database caching. More with local container compute. |
+| Disk | Put persistent data on a dedicated filesystem, such as `/srv/aruna`. |
+| Time | Run NTP (`systemd-timesyncd` or `chrony`) on every node. |
+
+### Disk layout
+
+- Keep the database (`DATABASE_DIR`) apart from object storage (`CONTENT_DIR` or external S3
+  backends) when you can. Database backups then stay small and fast.
+- Leave free space on `SPOOL_PATH` (default `DATABASE_DIR/spool`). Importing a large RO-Crate
+  dataset briefly needs about twice the dataset's size.
+
+### Clock
+
+Aruna rejects metadata events whose timestamp is off by more than `MAX_CLOCK_SKEW_SECS` (default
+300 seconds).
+
+### Database durability and cache
+
+- **Durability.** Set `ARUNA_FJALL_PERSIST_MODE=sync_all` for pre-production and production. Each
+  committed write then syncs data and metadata to disk before it returns. The default (`buffer`)
+  favors throughput and can lose the last few writes on sudden power loss.
+- **Cache.** `ARUNA_FJALL_CACHE_MIB` defaults to `256` MiB. On hosts with 16 to 32+ GiB RAM,
+  `2048` or `4096` reduces disk reads for metadata and object lookups.
+
+### Registry opt-out for private pilots
+
+A realm with a public `API_PUBLIC_URL` and `PORTAL_PUBLIC_URL` registers its public metadata in
+`https://registry.aruna-engine.org`: realm ID, name, URLs and aggregate counts.
+
+To keep a pre-production node unlisted, set `FEDERATION_REGISTRY_URL=` (empty) **before the first
+start**.
 
 ## Public endpoints, DNS and firewall ports
 
-An Aruna node serves up to four network interfaces plus an internal operations listener.
+A node serves up to four network interfaces plus an internal operations listener.
 
 ### DNS hostnames
 
-Give each public HTTP service its own DNS hostname. Under [Native HTTPS](operations.md#native-https),
-distinct hostnames are required because one TLS listener routes requests by SNI and `Host` header,
-and S3 owns every subdomain beneath its host.
+Give each public HTTP service its own DNS hostname. [Native HTTPS](operations.md#native-https)
+requires distinct hostnames: one TLS listener routes requests by SNI and `Host` header, and S3 owns
+every subdomain below its host.
 
-If your institution delegates a single subdomain such as `rdm.example.org`, a clean layout is:
+If your institution delegates one subdomain such as `rdm.example.org`, this layout works:
 
-| Service | Example hostname | Required DNS record | TLS certificate SAN |
+| Service | Example hostname | DNS record | TLS certificate SAN |
 | :--- | :--- | :--- | :--- |
 | Web portal | `rdm.example.org` | `A` / `AAAA` to node | `rdm.example.org` |
 | REST, Git and MCP API | `api.rdm.example.org` | `A` / `AAAA` to node | `api.rdm.example.org` |
@@ -126,50 +157,54 @@ If your institution delegates a single subdomain such as `rdm.example.org`, a cl
 | S3 API (virtual-hosted, optional) | `*.s3.rdm.example.org` | Wildcard `A` / `AAAA` | `*.s3.rdm.example.org` |
 
 > [!NOTE]
-> Virtual-hosted S3 URLs (`https://<bucket>.s3.rdm.example.org/<key>`) need both a wildcard DNS
-> record and a wildcard TLS certificate for `*.s3.rdm.example.org`. A wildcard certificate covers
-> single-label bucket names only; buckets containing dots always use path-style requests
-> (`https://s3.rdm.example.org/<bucket>/<key>`). If you do not obtain a wildcard certificate,
-> configure S3 clients for path-style addressing.
+> Virtual-hosted S3 URLs (`https://<bucket>.s3.rdm.example.org/<key>`) need a wildcard DNS record
+> and a wildcard TLS certificate for `*.s3.rdm.example.org`.
+>
+> - A wildcard certificate covers single-label bucket names only.
+> - Buckets with dots in their names always use path-style requests
+>   (`https://s3.rdm.example.org/<bucket>/<key>`).
+> - Without a wildcard certificate, configure S3 clients for path-style addressing.
 
 ### Network port matrix
 
 | Purpose | Container port | Host exposure | Protocol | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Native HTTPS (Portal, REST, MCP, S3) | `8443` | Public (`443:8443`) | TCP | Recommended standalone setup; clients must connect by hostname, not IP. |
+| Native HTTPS (portal, REST, MCP, S3) | `8443` | Public (`443:8443`) | TCP | Recommended standalone setup. Clients must connect by hostname, not IP. |
 | HTTP-to-HTTPS redirect (optional) | `8080` | Public (`80:8080`) | TCP | Sends `308` to configured HTTPS origins. Do not rely on it for S3 clients. |
-| Peer-to-peer federation (Iroh QUIC) | `3001` | Public (`3001:3001/udp`) | **UDP** | Direct node-to-node and Aruna Desktop sync. Cannot pass through an HTTP reverse proxy. |
-| REST API, Swagger UI, Git, MCP | `3000` | Reverse proxy only | TCP | Do not publish directly if using Native HTTPS. |
-| S3 API | `1337` | Reverse proxy / compute only | TCP | Do not publish directly if using Native HTTPS. |
-| Web portal | `3003` | Reverse proxy only | TCP | Can stay `127.0.0.1:3003` under Native HTTPS. |
-| Embedded SMB 3.1.1 (optional) | `445` | LAN / VPN only (`445:445`) | TCP | Off unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. For public access without opening port 445, use `ARUNA_VFS_SMB_TUNNEL=enabled` over HTTPS (`443`). |
-| Embedded NFSv4.1 over TLS (optional) | `2049` | LAN / VPN / cluster (`2049:2049`) | TCP | Off unless `ARUNA_VFS_NFS_LISTEN_ADDR` is set. Requires TLS certificates and enrolled client hosts. |
-| Health probes and Prometheus metrics | `3002` | **Loopback only** (`127.0.0.1:3002`) | TCP | **Unauthenticated.** Never expose to the public network. |
+| Peer-to-peer federation (Iroh QUIC) | `3001` | Public (`3001:3001/udp`) | **UDP** | Node-to-node and Aruna Desktop sync. Cannot pass through an HTTP reverse proxy. |
+| REST API, Swagger UI, Git, MCP | `3000` | Reverse proxy only | TCP | Do not publish directly when using native HTTPS. |
+| S3 API | `1337` | Reverse proxy or compute only | TCP | Do not publish directly when using native HTTPS. |
+| Web portal | `3003` | Reverse proxy only | TCP | Can stay `127.0.0.1:3003` under native HTTPS. |
+| Embedded SMB 3.1.1 (optional) | `445` | LAN or VPN only (`445:445`) | TCP | Off unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. Restrict to trusted networks or VPN. |
+| Embedded NFSv4.1 over TLS (optional) | `2049` | LAN, VPN or cluster (`2049:2049`) | TCP | Off unless `ARUNA_VFS_NFS_LISTEN_ADDR` is set. Needs TLS certificates and enrolled client hosts. |
+| Health probes and Prometheus metrics | `3002` | **Loopback only** (`127.0.0.1:3002`) | TCP | **Unauthenticated.** Never expose it to the public network. |
 
 ### Peer-to-peer networking and outbound access
 
 Aruna uses [Iroh](https://www.iroh.computer/) over QUIC (`P2P_SOCKET_ADDRESS`, default port
 `3001/udp`) for node-to-node replication, federated transfers and Aruna Desktop device sync.
 
-- **Inbound UDP `3001`:** open `3001/udp` on the host and campus firewall so peer nodes and desktop
-  clients establish fast, direct encrypted QUIC connections.
-- **Relay fallback:** if a restrictive firewall or symmetric NAT blocks direct UDP, Iroh
-  automatically falls back to outbound HTTPS/QUIC relay connections (using the default n0 relays
-  plus any custom relays configured in `P2P_ADDITIONAL_RELAY_URLS`). Direct transfers are faster
-  and avoid relay bandwidth limits, so opening `3001/udp` is strongly recommended for server nodes.
-- **Outbound TCP `443`:** allow outbound HTTPS from the node to:
+- **Open inbound UDP `3001`** on the host and campus firewall. Peer nodes and desktop clients then
+  open fast, direct, encrypted QUIC connections.
+- **Relay fallback.** If a firewall or symmetric NAT blocks direct UDP, Iroh falls back to outbound
+  HTTPS or QUIC relay connections. It uses the default n0 relays plus any relays in
+  `P2P_ADDITIONAL_RELAY_URLS`. Direct transfers are faster and avoid relay bandwidth limits, so
+  open `3001/udp` on server nodes.
+- **Allow outbound TCP `443`** from the node to:
   - your OIDC identity provider (discovery document and JWKS endpoint),
-  - Iroh relay servers (if direct UDP cannot be established or during peer discovery),
-  - external S3 backends, Zenodo / InvenioRDM or the global realm registry (if enabled).
-- **Verify P2P connectivity** after startup with `/run/aruna-doctor iroh check` or
+  - Iroh relay servers (when direct UDP fails, and during peer discovery),
+  - external S3 backends, Zenodo or InvenioRDM, and the global realm registry (if enabled).
+- **Check P2P connectivity** after startup with `/run/aruna-doctor iroh check` or
   `/run/iroh-doctor`.
 
 ## Recommended deployment with Docker Compose
 
-Choose **Option A (Native HTTPS)** for a dedicated VM with no existing ingress controller: it
-minimizes moving parts, handles streaming S3 uploads cleanly and avoids reverse-proxy buffering
-pitfalls. Choose **Option B (Reverse proxy)** if your site already terminates TLS on a shared
-Nginx, Caddy, HAProxy or Kubernetes ingress.
+Pick one of two setups:
+
+| Setup | Choose it when |
+| --- | --- |
+| **Option A: native HTTPS** (recommended) | A dedicated VM has no ingress controller yet. It has the fewest moving parts, handles streaming S3 uploads cleanly and avoids reverse-proxy buffering problems. |
+| **Option B: reverse proxy** | Your site already ends TLS on a shared Nginx, Caddy, HAProxy or Kubernetes ingress. |
 
 ### Prepare host directories
 
@@ -180,9 +215,9 @@ sudo mkdir -p /srv/aruna/{config,data,blobs,backups,tls,legal}
 sudo chmod 700 /srv/aruna/config /srv/aruna/data /srv/aruna/backups
 ```
 
-### Option A: Docker Compose with Native HTTPS (recommended)
+### Option A: Docker Compose with native HTTPS (recommended)
 
-Create `/srv/aruna/config/aruna.env` (mode `0600`):
+**1. Create `/srv/aruna/config/aruna.env`** (mode `0600`):
 
 ```bash
 # Core storage paths inside the container
@@ -192,7 +227,7 @@ SPOOL_PATH=/data/spool
 ARUNA_FJALL_PERSIST_MODE=sync_all
 ARUNA_FJALL_CACHE_MIB=2048
 
-# Internal plain listeners (not published on the host in Native HTTPS mode)
+# Internal plain listeners (not published on the host in native HTTPS mode)
 SOCKET_ADDRESS=0.0.0.0:3000
 S3_ADDRESS=0.0.0.0:1337
 PORTAL_SOCKET_ADDRESS=127.0.0.1:3003
@@ -205,7 +240,7 @@ HTTPS_CERTIFICATE_PATH=/tls/fullchain.pem
 HTTPS_KEY_PATH=/tls/privkey.pem
 REDIRECT_SOCKET_ADDRESS=0.0.0.0:8080
 
-# Public endpoints (distinct DNS hostnames required for Native HTTPS)
+# Public endpoints (distinct DNS hostnames required for native HTTPS)
 API_PUBLIC_URL=https://api.rdm.example.org
 S3_PUBLIC_URL=https://s3.rdm.example.org
 S3_HOST=s3.rdm.example.org
@@ -236,7 +271,7 @@ LOG_FORMAT=json
 RUST_LOG=info
 ```
 
-Create `/srv/aruna/compose.yaml`:
+**2. Create `/srv/aruna/compose.yaml`:**
 
 ```yaml
 services:
@@ -264,75 +299,81 @@ services:
       # - /srv/aruna/legal:/etc/aruna/legal:ro
 ```
 
-Certificate notes for Native HTTPS:
+**3. Install the certificates:**
 
-- Place the leaf certificate first followed by intermediates in `/srv/aruna/tls/fullchain.pem`, and
-  the private key in `/srv/aruna/tls/privkey.pem`. For a private or institutional CA not in public
-  root stores, mount the CA certificate and set `HTTPS_CA_PATH=/tls/ca.pem`.
-- Mount the **directory** (`/srv/aruna/tls:/tls:ro`), not individual files, so atomic file renames
-  during renewal are visible inside the container.
-- Aruna checks for renewed certificates hourly and immediately on `SIGHUP`. In your ACME / certbot
-  deploy hook, write files atomically into `/srv/aruna/tls/` and run:
+- Put the leaf certificate, then its intermediates, in `/srv/aruna/tls/fullchain.pem`. Put the
+  private key in `/srv/aruna/tls/privkey.pem`.
+- For a private or institutional CA that is not in public root stores, mount the CA certificate
+  and set `HTTPS_CA_PATH=/tls/ca.pem`.
+- Mount the **directory** (`/srv/aruna/tls:/tls:ro`), not single files. Atomic renames during
+  renewal are then visible inside the container.
 
-  ```bash
-  docker kill --signal=HUP aruna
-  ```
+**4. Reload on renewal.** Aruna checks for renewed certificates every hour and at once on
+`SIGHUP`. In your ACME or certbot deploy hook, write the files atomically into `/srv/aruna/tls/`
+and run:
+
+```bash
+docker kill --signal=HUP aruna
+```
 
 ### Option B: Docker Compose behind an existing reverse proxy
 
-If Nginx, Caddy, Traefik or a site load balancer terminates TLS on ports 80 and 443:
+Use this when Nginx, Caddy, Traefik or a site load balancer ends TLS on ports 80 and 443.
 
-1. Leave `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH`, `HTTPS_CA_PATH` and
-   `REDIRECT_SOCKET_ADDRESS` **unset** in `aruna.env`.
-2. Set `PORTAL_SOCKET_ADDRESS=0.0.0.0:3003` and set `TRUSTED_PROXIES` to the reverse proxy's IP or
-   CIDR (for example `TRUSTED_PROXIES=127.0.0.1/32,172.18.0.0/16`) so Aruna honors
-   `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` for rate limiting and client URLs.
-3. Publish ports `3000`, `1337` and `3003` on loopback (or only on the shared proxy Docker network),
-   and keep `3001/udp` published directly on the host:
+**1. Leave native HTTPS off.** Keep `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH`,
+`HTTPS_KEY_PATH`, `HTTPS_CA_PATH` and `REDIRECT_SOCKET_ADDRESS` **unset** in `aruna.env`.
 
-   ```yaml
-   ports:
-     - "127.0.0.1:3000:3000"
-     - "127.0.0.1:1337:1337"
-     - "127.0.0.1:3003:3003"
-     - "127.0.0.1:3002:3002"
-     - "3001:3001/udp"
-   ```
+**2. Trust the proxy.** Set `PORTAL_SOCKET_ADDRESS=0.0.0.0:3003`. Set `TRUSTED_PROXIES` to the
+proxy's IP or CIDR, for example `TRUSTED_PROXIES=127.0.0.1/32,172.18.0.0/16`. Aruna then honors
+`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` for rate limiting and client URLs.
 
-4. Configure your reverse proxy carefully for S3 and large streaming transfers (example Nginx
-   directives for each virtual host):
+**3. Publish the ports.** Publish `3000`, `1337` and `3003` on loopback, or only on the shared proxy
+Docker network. Keep `3001/udp` published directly on the host:
 
-   ```nginx
-   # S3 virtual host (s3.rdm.example.org and optional *.s3.rdm.example.org)
-   server {
-       listen 443 ssl http2;
-       server_name s3.rdm.example.org *.s3.rdm.example.org;
+```yaml
+ports:
+  - "127.0.0.1:3000:3000"
+  - "127.0.0.1:1337:1337"
+  - "127.0.0.1:3003:3003"
+  - "127.0.0.1:3002:3002"
+  - "3001:3001/udp"
+```
 
-       client_max_body_size 0;
-       proxy_request_buffering off;
-       proxy_buffering off;
-       proxy_http_version 1.1;
-       proxy_read_timeout 1800s;
-       proxy_send_timeout 1800s;
+**4. Configure the proxy for S3 and large streaming transfers.** Example Nginx directives:
 
-       location / {
-           proxy_pass http://127.0.0.1:1337;
-           proxy_set_header Host $http_host;
-           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-           proxy_set_header X-Forwarded-Proto $scheme;
-           proxy_set_header X-Forwarded-Host $http_host;
-       }
-   }
-   ```
+```nginx
+# S3 virtual host (s3.rdm.example.org and optional *.s3.rdm.example.org)
+server {
+    listen 443 ssl http2;
+    server_name s3.rdm.example.org *.s3.rdm.example.org;
 
-   - **Preserve `Host` verbatim (`$http_host`):** S3 Signature V4 signs the `Host` header, and Aruna
-     uses `Host` together with `S3_HOST` to parse virtual-hosted bucket names.
-   - **Disable buffering and body-size caps on S3:** prevents Nginx from spooling multi-gigabyte
-     object uploads to temporary proxy disk or failing with `413 Request Entity Too Large`.
-   - **REST API (`api.rdm.example.org` -> `127.0.0.1:3000`) and Portal (`rdm.example.org` -> `127.0.0.1:3003`):**
-     set `proxy_http_version 1.1`, `Host`, `X-Forwarded-For`, `X-Forwarded-Proto` and
-     `X-Forwarded-Host`, and allow streaming responses (`proxy_buffering off;` on `/mcp` and
-     download/export routes).
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_http_version 1.1;
+    proxy_read_timeout 1800s;
+    proxy_send_timeout 1800s;
+
+    location / {
+        proxy_pass http://127.0.0.1:1337;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $http_host;
+    }
+}
+```
+
+What matters in the proxy:
+
+- **Keep `Host` exactly as sent (`$http_host`).** S3 Signature V4 signs the `Host` header. Aruna
+  uses `Host` together with `S3_HOST` to parse virtual-hosted bucket names.
+- **Turn off buffering and body-size caps for S3.** Otherwise Nginx spools multi-gigabyte uploads
+  to temporary disk, or fails with `413 Request Entity Too Large`.
+- **REST API and portal.** Forward `api.rdm.example.org` to `127.0.0.1:3000` and `rdm.example.org`
+  to `127.0.0.1:3003`. Set `proxy_http_version 1.1`, `Host`, `X-Forwarded-For`,
+  `X-Forwarded-Proto` and `X-Forwarded-Host`. Allow streaming responses with
+  `proxy_buffering off;` on `/mcp` and on download and export routes.
 
 ## Persistent directories and storage layout
 
@@ -711,15 +752,8 @@ An Aruna node can serve local buckets, folder prefixes and compute job workspace
 network folders over **SMB 3.1.1** and **NFSv4.1**. Both servers are built into the node binary and
 stay off until you configure their listen addresses.
 
-- **Use the SMB HTTPS tunnel (`ARUNA_VFS_SMB_TUNNEL=enabled`)** when researchers mount buckets over
-  the public internet without a VPN or open TCP port 445. `aruna-cli mount` opens an authenticated
-  WebSocket stream to `GET /api/v1/data/vfs/smb/tunnel` over HTTPS (port 443) and exposes a local
-  loopback SMB 3.1.1 endpoint on `127.0.0.1` for macOS, Linux and Windows 11 24H2+. On Windows 10
-  (and Windows 11 builds older than 24H2), `aruna-cli mount` automatically uses the native Windows
-  Cloud Files API (`--driver cloud-files`) over S3 with no admin privileges or port restrictions.
-- **Use direct SMB 3.1.1 (`ARUNA_VFS_SMB_LISTEN_ADDR`)** on trusted campus networks or VPNs where
-  workstations connect directly to port 445 without `aruna-cli`. Users authenticate with an Aruna
-  S3 access key and secret key issued on this node.
+- **Use SMB 3.1.1** for researchers mounting buckets on macOS, Windows and Linux workstations. Users
+  authenticate directly with an Aruna S3 access key and secret key issued on this node.
 - **Use NFSv4.1 over mTLS** for Linux servers, HPC login or compute nodes and Kubernetes worker
   pools. Each client machine is enrolled once with its client certificate and allowed CIDRs, then
   bound to specific buckets, folders or read-only job input views.
@@ -729,12 +763,8 @@ stay off until you configure their listen addresses.
 Add the settings you need to `/srv/aruna/config/aruna.env`:
 
 ```bash
-# Public-safe SMB 3.1.1 over authenticated HTTPS WebSocket (/api/v1/data/vfs/smb/tunnel)
-# Works standalone without opening port 445, or alongside ARUNA_VFS_SMB_LISTEN_ADDR
-ARUNA_VFS_SMB_TUNNEL=enabled
-
-# Optional direct SMB 3.1.1 listener (LAN / VPN only)
-# ARUNA_VFS_SMB_LISTEN_ADDR=0.0.0.0:445
+# Enable SMB 3.1.1 for desktop and workstation mounts
+ARUNA_VFS_SMB_LISTEN_ADDR=0.0.0.0:445
 
 # Enable NFSv4.1 over TLS (certificate and key are required on non-loopback addresses)
 ARUNA_VFS_NFS_LISTEN_ADDR=0.0.0.0:2049
@@ -768,12 +798,8 @@ you place it outside `/data`:
 Security and storage notes:
 
 - **Do not expose ports 445 or 2049 to the open internet.** Even though SMB 3.1.1 uses encryption
-  and signing and NFSv4.1 requires mTLS plus CIDR allowlists, keep direct ports 445 and 2049 behind
-  campus firewalls or a VPN. For internet-facing workstation mounts, enable
-  `ARUNA_VFS_SMB_TUNNEL=enabled` instead so traffic rides over HTTPS port 443 behind your existing
-  TLS and bearer-token authentication. If you terminate TLS in Nginx or Caddy in front of the REST
-  API, forward HTTP/1.1 WebSocket `Upgrade` and `Connection` headers on
-  `/api/v1/data/vfs/smb/tunnel` with an appropriate idle read timeout.
+  and signing and NFSv4.1 requires mTLS plus CIDR allowlists, keep both ports behind campus
+  firewalls or a VPN.
 - **TLS is enforced for NFS.** The node refuses to start NFS without `ARUNA_VFS_NFS_CERTIFICATE_PATH`
   and `ARUNA_VFS_NFS_KEY_PATH`. `ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT=enabled` is accepted only on
   loopback addresses (`127.0.0.1` or `::1`) for local development.
@@ -786,26 +812,7 @@ Security and storage notes:
 
 ### Connecting clients
 
-#### Public workstation mounts via `aruna-cli mount` (no VPN, no port 445)
-
-With `ARUNA_VFS_SMB_TUNNEL=enabled` on the node, signed-in users can mount a bucket locally on any
-desktop OS with no administrator privileges:
-
-```bash
-# macOS, Linux, Windows 11 24H2+: opens a loopback SMB 3.1.1 tunnel over HTTPS
-# Windows 10 and older Windows 11 builds: automatically uses Windows Cloud Files over S3
-aruna-cli mount my-bucket
-
-# Optional explicit mountpoint, read-only mode, or driver override:
-aruna-cli mount my-bucket ~/Aruna/my-bucket --read-only
-aruna-cli mount my-bucket Z: --driver smb                # Windows 11 24H2+
-aruna-cli mount my-bucket C:\Users\me\Aruna\my-bucket --driver cloud-files
-```
-
-When `--access-key` and `--secret-key` are omitted, `aruna-cli mount` mints an ephemeral credential
-or S3 session automatically and revokes it on Ctrl+C.
-
-#### Direct SMB 3.1.1 (LAN / VPN)
+#### SMB 3.1.1 (macOS, Windows and Linux)
 
 Create a local S3 access key in the portal (or REST API) on the target node, then mount a bucket
 with the access key as username and secret key as password:
