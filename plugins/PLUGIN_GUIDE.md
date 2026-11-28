@@ -4,27 +4,24 @@
 
 # Plugin guide
 
-An Aruna plugin is a WebAssembly component (`aruna:plugin@0.3.0`). It can:
+An Aruna plugin is a WebAssembly component (`aruna:plugin@0.3.0`) that can react to group events,
+run on a schedule, handle signed webhooks, or run on demand from a form.
 
-- react to events in a group,
-- run on a schedule,
-- handle signed webhooks,
-- run on demand from a form.
+Permissions follow three steps:
 
-How a plugin gets its rights:
+1. The manifest declares what the plugin requests; it grants nothing on its own.
+2. A realm admin publishes the compiled `.wasm` artifact.
+3. A group admin reviews the preview and installs the plugin into one group with explicit data
+   grants, settings, and vault secret bindings.
 
-1. The manifest only declares what the plugin asks for. It grants nothing by itself.
-2. A realm admin publishes the built `.wasm` artifact.
-3. A group admin previews it and installs it into one group, with explicit data grants, settings
-   and vault secret bindings.
-
-If this guide disagrees with the code, the code wins. Update the guide in the same change.
+If this guide ever disagrees with the implementation, the code wins; update the guide in the same
+change.
 
 ## Quick start
 
 ### 1. Create a project
 
-Pick Rust (default), Python or JavaScript:
+Scaffold a new plugin in Rust (default), Python, or JavaScript:
 
 ```sh
 aruna-cli plugin new dataset-announcer --language rust
@@ -32,7 +29,7 @@ aruna-cli plugin new dataset-announcer --language python
 aruna-cli plugin new dataset-announcer --language javascript
 ```
 
-`aruna-cli plugin build` needs these toolchains:
+`aruna-cli plugin build` requires the matching toolchain:
 
 | Language | Build tool |
 | --- | --- |
@@ -48,14 +45,14 @@ aruna-cli plugin build dataset-announcer
 
 `plugin build`:
 
-- compiles the component and embeds the checked manifest,
-- checks that the registered handlers match `on` in `plugin.toml` one to one,
+- compiles the component and embeds the validated manifest,
+- checks that registered handlers match `on` in `plugin.toml` one-to-one,
 - rejects disallowed imports,
-- writes one `.wasm` artifact with its `sha256:` digest.
+- writes a single `.wasm` artifact along with its `sha256:` digest.
 
 ### 3. Publish to the realm
 
-This needs realm admin rights:
+Requires realm admin rights:
 
 ```sh
 aruna-cli plugin publish dataset-announcer/dataset-announcer.wasm
@@ -64,8 +61,8 @@ aruna-cli plugin list --name dataset-announcer
 
 ### 4. Preview and install into a group
 
-This needs group admin rights. First preview the grants, secret bindings, external services,
-container tasks and warnings:
+Requires group admin rights. Start with `--preview` to review grants, secret bindings, external
+services, container tasks, and any warnings:
 
 ```sh
 aruna-cli plugin install dataset-announcer \
@@ -76,7 +73,7 @@ aruna-cli plugin install dataset-announcer \
   --preview
 ```
 
-Then activate it with the install id and digest that the preview shows:
+Then activate it with the install ID and digest shown by the preview:
 
 ```sh
 aruna-cli plugin install dataset-announcer \
@@ -88,17 +85,17 @@ aruna-cli plugin install dataset-announcer \
   --secret api=group:my-api-token
 ```
 
-About grants:
+How grants work:
 
 - Every install is scoped to one group.
-- Without `--grant read=...` or `--grant write=...`, the install gets access across the whole
-  group, within the plugin's declared `access` level.
-- `--grant write=` removes write access.
+- Omitting `--grant read=...` or `--grant write=...` grants access across the whole group, up to
+  the plugin's declared `access` level.
+- Passing `--grant write=` removes write access.
 
 ## Manifest (`plugin.toml`)
 
-You write a compact `plugin.toml`. `plugin build` expands and checks it into the embedded manifest
-(at most 64 KiB, at most 32 entries per section).
+Write a concise `plugin.toml`. `plugin build` expands and validates it into the embedded manifest
+(at most 64 KiB total and at most 32 entries per section).
 
 ```toml
 name = "map-reads"
@@ -138,7 +135,7 @@ reference = "GCF_[0-9]{9}\\.[0-9]+"
 | `on` | yes | Non-empty list of trigger names (no duplicates) |
 | `access` | no | `"read"` (default) or `"write"` |
 
-What each access level requests:
+Permissions requested by each declaration:
 
 | Declaration | Permissions |
 | --- | --- |
@@ -163,18 +160,18 @@ What each access level requests:
 
 ### Settings (`[settings]`) and manual forms (`[manual]`)
 
-Each entry is either a plain title string, which makes a required `string` field, or a table
-`{ title, type, default, choices }`.
+Each entry can be either a plain title string (creating a required `string` field) or an inline
+table `{ title, type, default, choices }`.
 
-- **`type` in `[settings]`:** `string` (default), `integer`, `boolean`, `url`, `choice` (needs
-  `choices`).
-- **Extra `type` values in `[manual]` forms:** `dataset` and `object`. The portal shows a picker,
-  and the host resolves the selection before it calls the handler.
-- **`url` settings** must be `https://` origins without credentials, query strings or fragments.
+- **`type` in `[settings]`:** `string` (default), `integer`, `boolean`, `url`, or `choice`
+  (requires `choices`).
+- **Additional `type` values in `[manual]` forms:** `dataset` and `object`. The portal shows a
+  picker, and the host resolves the selection before calling your handler.
+- **`url` settings** must be `https://` origins without credentials, query strings, or fragments.
 
 ### External services (`[services.<name>]`)
 
-Plugins cannot open raw sockets. All outbound HTTP traffic goes through named services:
+Plugins cannot open raw sockets. All outbound HTTP traffic goes through declared services:
 
 ```toml
 [services.elab]
@@ -183,13 +180,13 @@ methods = ["GET", "POST", "PATCH"]
 secret = { title = "eLabFTW API key", kind = "header" }
 ```
 
-- **`url`:** a fixed `https://host/prefix`, or `{url_setting}/prefix` that references a `url`
+- **`url`:** either a fixed `https://host/prefix` or `{url_setting}/prefix` referencing a `url`
   setting.
-- **`methods`:** an optional subset of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`. The default
-  is all six.
-- **`secret`:** an optional vault slot bound at install time. `"Title"` defaults to
-  `kind = "bearer"`; the table form is `{ title, kind = "bearer" | "basic" | "header" }`.
-- The host adds the credential to every call. Plugin code never sees the secret bytes.
+- **`methods`:** optional subset of `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, and `DELETE` (all six
+  are allowed by default).
+- **`secret`:** optional vault slot bound at install time. A plain `"Title"` defaults to
+  `kind = "bearer"`; the table form accepts `{ title, kind = "bearer" | "basic" | "header" }`.
+- The host injects the credential on every call, so plugin code never sees the secret bytes.
 
 ### Incoming webhooks (`[webhook]`)
 
@@ -199,29 +196,28 @@ secret = "Webhook signing key"
 delivery_id = "x-delivery-id"
 ```
 
-- **`secret`** defaults to `kind = "hmac"`. It also accepts `bearer` or `header`; `basic` is not
-  valid for verification.
-- The host verifies every request before it calls the plugin. Plugin code never reads the
-  verifying secret.
-- **`delivery_id`** is an optional lowercase header name. It removes duplicates of retried webhook
-  deliveries.
+- **`secret`** defaults to `kind = "hmac"` and also accepts `bearer` or `header` (`basic` is not
+  valid for webhook verification).
+- The host verifies every request before calling the plugin, so plugin code never reads the signing
+  secret.
+- **`delivery_id`** is an optional lowercase header name used to deduplicate retried deliveries.
 
 ### Readable secrets (`[secrets]`)
 
-Use `[services.<name>].secret` or `[webhook].secret` whenever you can.
+Prefer `[services.<name>].secret` or `[webhook].secret` whenever you can.
 
-Declare `[secrets.<name>]` only when the plugin code itself must read secret fields, with
+Declare `[secrets.<name>]` only when plugin code itself must read secret values with
 `aruna::secret("name")` or `aruna.secret("name")`:
 
 - Secret slots under `[secrets]` are marked readable and raise an explicit warning in the install
   preview.
-- Secrets are bound at install time from the vault as `group:<name>`, `realm:<name>` or
+- At install time, secrets bind to vault entries as `group:<name>`, `realm:<name>`, or
   `node:<name>`.
 
 ### Container tasks (`[tasks.<name>]`)
 
-Plugins can start isolated compute jobs from fixed, reviewable recipes. This needs
-`access = "write"`.
+Plugins can start isolated compute jobs from fixed, reviewable recipes (requires
+`access = "write"`).
 
 | Field | Default | Rules |
 | --- | --- | --- |
@@ -232,15 +228,15 @@ Plugins can start isolated compute jobs from fixed, reviewable recipes. This nee
 | `time` | `"1h"` | Positive duration in `m`, `h`, or `d` |
 | `network` | `"none"` | `"none"` or `"open"` (`"open"` raises an install preview warning) |
 | `parameters` | `{}` | Regex per `{param}` in `command`; defaults to `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` (blocks leading `-`) |
-| `report` | none | Optional absolute container file path read back into `job.report_json()`, never exported |
+| `report` | none | Optional absolute path inside the container read back into `job.report_json()`; never exported |
 
-Container tasks cannot receive secrets yet. A `secrets` entry inside a `[tasks.<name>]` block is
-rejected at build time.
+Container tasks cannot receive secrets yet. A `secrets` entry inside `[tasks.<name>]` is rejected
+at build time.
 
 ## Writing handlers
 
-Register one handler function per trigger listed in `on`. On success, return a JSON-serializable
-value, or nothing.
+Register one handler function for each trigger listed in `on`. A handler can return any
+JSON-serializable value, or return nothing.
 
 ### Rust
 
@@ -254,7 +250,7 @@ fn hello() -> Result<String> {
 aruna::plugin! { manual => hello }
 ```
 
-Main modules and functions of the `aruna` crate (`aruna-plugin`):
+Key modules and functions in the `aruna` crate (`aruna-plugin`):
 
 - `aruna::run()`, `aruna::settings()`, `aruna::secret(name)`, `aruna::log!(...)`
 - `aruna::datasets`, `aruna::objects`, `aruna::jobs`, `aruna::state`
@@ -272,7 +268,7 @@ def hello():
     return f"hello from {aruna.run.install}"
 ```
 
-Main SDK surface (`import aruna`):
+Key SDK entries (`import aruna`):
 
 - `aruna.run`, `aruna.settings`, `aruna.secret(name)`, `aruna.log`
 - `aruna.datasets`, `aruna.objects`, `aruna.jobs`, `aruna.state`
@@ -288,31 +284,32 @@ import aruna from "aruna";
 aruna.on("manual", () => `hello from ${aruna.run.install}`);
 ```
 
-`plugins/sdk/javascript/aruna.d.ts` has the full TypeScript declaration: `service`, `datasets`,
-`objects`, `jobs`, `state`, `settings`, `run`, `Fail`, `Retry`, `InvalidInput`.
+See `plugins/sdk/javascript/aruna.d.ts` for the full TypeScript declarations (`service`,
+`datasets`, `objects`, `jobs`, `state`, `settings`, `run`, `Fail`, `Retry`, and `InvalidInput`).
 
 ## Bulk data, container tasks and durable state
 
-Never stream large objects through WebAssembly memory. Ask the host to move the bytes, or process
-them in a container task:
+Avoid streaming large objects through WebAssembly memory. Let the host move bytes directly or
+process them in a container task:
 
-- **External transfers.** Use `service.download(..., to=...)` and
-  `service.upload(source, path=..., version=...)`. The node then moves bytes directly between Aruna
-  storage and the declared service.
-- **Object copies.** Copy objects with `aruna.objects`, without loading bytes into the guest.
+- **External transfers.** Call `service.download(..., to=...)` or
+  `service.upload(source, path=..., version=...)` so the node transfers bytes directly between
+  Aruna storage and the declared service.
+- **Object copies.** Copy objects through `aruna.objects` without loading file contents into guest
+  memory.
 - **Compute jobs.** Start a declared task with
   `aruna.task("name").start(parameters=..., inputs=..., files=..., outputs=...)`. Store correlation
-  state in `aruna.state[f"job/{job.id}"]`, and handle completion in a `job_finished` handler.
-- **Crash-safe state cleanup.** Save external updates and dataset changes first, then delete the
-  `aruna.state` entry last. A run that crashes or is retried can then still find its correlation
-  record.
+  state in `aruna.state[f"job/{job.id}"]` and handle completion in a `job_finished` handler.
+- **Crash-safe state cleanup.** Commit external updates and dataset edits before deleting the
+  `aruna.state` entry. If a run crashes or retries, it can still recover its correlation record.
 
 ## Sandbox and runtime limits
 
-Plugins run in a closed WASI 0.2 sandbox. There is no filesystem, no environment variables, no
-CLI arguments and no direct network socket.
+Plugins execute in a closed WASI 0.2 sandbox with no filesystem, environment variables, CLI
+arguments, or raw network sockets.
 
-Default ceilings per run. Node configuration may lower them; a plugin cannot raise them.
+These default ceilings apply per run. Node configuration may lower them; a plugin can never raise
+them.
 
 | Limit | Default ceiling |
 | --- | --- |
@@ -329,9 +326,9 @@ Default ceilings per run. Node configuration may lower them; a plugin cannot rai
 | Log line length | 1,024 bytes |
 | Artifact / manifest size | 64 MiB / 64 KiB |
 
-A run can time out or fail while a write is in flight, with an outcome that cannot be determined
-automatically. The run then needs attention: an operator checks the external state and settles it
-with `aruna-cli plugin resolve`.
+If a run times out or fails mid-write and its outcome cannot be determined automatically, it is
+flagged for operator attention. After checking the external state, settle it with
+`aruna-cli plugin resolve`.
 
 ## Operating installs
 
@@ -363,22 +360,22 @@ aruna-cli plugin drop <install-id> <job-id>
 ### Tests
 
 - **Python unit tests.** `aruna.testing.Fake(settings=..., manifest="plugin.toml")`
-  (`plugins/sdk/python/aruna/testing.py`) runs handlers directly in plain Python. It uses
-  in-memory datasets, objects, service replies, secrets, jobs and state.
-- **Rust and integration tests.** `runtime/wasm-host/tests/` holds end-to-end host tests against
+  (`plugins/sdk/python/aruna/testing.py`) runs handlers directly in plain Python against in-memory
+  datasets, objects, service responses, secrets, jobs, and state.
+- **Rust and integration tests.** `runtime/wasm-host/tests/` runs end-to-end host tests against
   compiled examples.
 
 ### Reference examples
 
-All examples live in `plugins/examples/`:
+All examples live under `plugins/examples/`:
 
 | Example | Shows |
 | --- | --- |
 | `announcer` | Rust and JavaScript webhook and event announcements |
-| `elabftw`, `elabftw-python` | Two-way sync with an external service: timers, manual conflict resolution and header-injected API keys |
-| `map-reads` | Manual form with a dataset picker, pinned container task, `job_finished` handler, report parsing and durable `aruna.state` cleanup |
+| `elabftw`, `elabftw-python` | Two-way sync with an external service: timers, manual conflict resolution, and header-injected API keys |
+| `map-reads` | Manual form with a dataset picker, pinned container task, `job_finished` handler, report parsing, and durable `aruna.state` cleanup |
 | `zenodo-deposit` | Bulk upload to an external repository with `service.upload` |
 
-Focused single-purpose patterns: `archive-uploads`, `fetch-reads`, `fill-defaults`,
-`fill-license`, `import-record`, `link-objects`, `link-uploads`, `nightly-report`, `object-report`,
-`orcid-names`, `release-datasets`, `set-keywords`, `sync-alerts`, `tag-updates`, `upload-counter`.
+Smaller single-purpose examples: `archive-uploads`, `fetch-reads`, `fill-defaults`, `fill-license`,
+`import-record`, `link-objects`, `link-uploads`, `nightly-report`, `object-report`, `orcid-names`,
+`release-datasets`, `set-keywords`, `sync-alerts`, `tag-updates`, and `upload-counter`.

@@ -4,45 +4,46 @@
 
 # eLabFTW sync example in Python
 
-`elabftw-python` links eLabFTW experiments with Aruna datasets and keeps title, tags and body in
-step both ways. eLabFTW stores its uploads in an Aruna bucket through Aruna's S3 API, and each
-upload shows up in the dataset as a `File` entity.
+`elabftw-python` links eLabFTW experiments with Aruna datasets and syncs title, tags, and body in
+both directions. eLabFTW stores its uploads in an Aruna bucket through Aruna's S3 API, and each
+upload appears in the dataset as a `File` entity.
 
-It is a short example to read. The Rust example `elabftw-sync` in `plugins/examples/elabftw` does
-the same work with field-by-field merges.
+This is a compact, easy-to-read reference example. For field-by-field merging and full daily
+reconciliation, see the Rust example `elabftw-sync` in `plugins/examples/elabftw`.
 
-It needs eLabFTW 6.0 or later. It polls every five minutes, because eLabFTW 6.0 has no webhooks.
+Requires eLabFTW 6.0 or later. Because eLabFTW 6.0 has no webhooks, the plugin polls every five
+minutes.
 
 ## What it syncs
 
-- An experiment with the tag `aruna` (setting `tag`) gets a dataset below `meta/elabftw/`.
-- A dataset made in Aruna gets no experiment. Links always start in eLabFTW.
-- The link is kept in the plugin state, in the dataset's `identifier.elabftw` and in the
-  experiment's extra fields "Aruna dataset" and "Aruna dataset id".
-- Do not edit `identifier.elabftw`. The plugin puts it back on its next visit.
+- Any experiment tagged `aruna` (setting `tag`) gets a dataset under `meta/elabftw/`.
+- Datasets created in Aruna do not create experiments; links always start in eLabFTW.
+- Each link is tracked in plugin state, in the dataset's `identifier.elabftw`, and in the
+  experiment's "Aruna dataset" and "Aruna dataset id" extra fields.
+- Leave `identifier.elabftw` alone; the plugin restores it on the next pass.
 
 ## Files
 
 | File | Content |
 | --- | --- |
-| `plugin.py` | The handlers, through the library, and the host calls through the WIT imports |
-| `sync.py` | One link: compare, copy, enrol, resolve, uploads, and the run's budget guard |
-| `walk.py` | The walk over datasets and tagged experiments, and the report |
-| `elab.py` | The eLabFTW API calls and the size of eLabFTW's answers |
-| `tests/` | A fake eLabFTW and a fake Aruna host, and the tests |
+| `plugin.py` | Plugin handlers and host calls via WIT imports |
+| `sync.py` | Single-link sync: comparison, copying, enrollment, resolution, uploads, and budget guard |
+| `walk.py` | Walk over datasets and tagged experiments, plus report generation |
+| `elab.py` | eLabFTW API calls and response size checks |
+| `tests/` | Fake eLabFTW and Aruna hosts plus unit tests |
 
 ## Requirements
 
-- **One Aruna node** holds the S3 credential, eLabFTW's bucket and the plugin's receiver.
-- **An eLabFTW user for the sync**, such as `aruna-sync`: a normal team member with a read-write
+- **One Aruna node** must host the S3 credential, eLabFTW's bucket, and the plugin's receiver.
+- **A dedicated eLabFTW sync user**, such as `aruna-sync`: a regular team member with a read-write
   API key.
-- **A group service account** for eLabFTW's storage, never the plugin's own account.
+- **A group service account** for eLabFTW's S3 storage (do not reuse the plugin's own account).
 
 ## Setup
 
-`<realm>`, `<group>`, `<node>`, `<bucket>` and `<prefix>` stand for your values.
+Replace `<realm>`, `<group>`, `<node>`, `<bucket>`, and `<prefix>` with your own values.
 
-1. **Create the group secret** with the sync user's API key, of kind `header`:
+1. **Create the group secret** holding the sync user's API key (kind `header`):
 
    ```json
    POST /api/v1/data/groups/<group>/secrets
@@ -50,7 +51,7 @@ It needs eLabFTW 6.0 or later. It polls every five minutes, because eLabFTW 6.0 
      "fields": { "value": "<api key>" } }
    ```
 
-2. **Build, publish and install the plugin:**
+2. **Build, publish, and install the plugin:**
 
    ```sh
    aruna-cli plugin build plugins/examples/elabftw-python
@@ -64,8 +65,8 @@ It needs eLabFTW 6.0 or later. It polls every five minutes, because eLabFTW 6.0 
      --secret elab=group:elab-key
    ```
 
-3. **Create the bucket and the storage account's credential** on the receiver node, confined to
-   eLabFTW's prefix. Without `--expires`, the key never expires.
+3. **Create the bucket and the storage account's S3 credential** on the receiver node, scoped to
+   eLabFTW's prefix. Omitting `--expires` creates a key that never expires.
 
    ```sh
    aruna-cli s3 credential create --group <group> --account <account id> \
@@ -74,115 +75,118 @@ It needs eLabFTW 6.0 or later. It polls every five minutes, because eLabFTW 6.0 
 
 4. **Point eLabFTW at the bucket.**
    - Set `ELAB_AWS_ACCESS_KEY` and `ELAB_AWS_SECRET_KEY` to the key pair.
-   - In Sysconfig, tab "Uploads", choose S3 storage with the receiver's endpoint, path-style
-     requests, the bucket `<bucket>` and the prefix `<prefix>`.
+   - In Sysconfig under the "Uploads" tab, enable S3 storage with the receiver's endpoint,
+     path-style requests, bucket `<bucket>`, and prefix `<prefix>`.
 
-5. **Mark the experiments to sync.** Tag each one, and give the sync user write access: list it in
-   `canwrite`, or set `canwrite_base` to Team or wider. Without write access, the plugin syncs only
-   from eLabFTW to Aruna and marks the link `no_write`.
+5. **Mark the experiments to sync.** Add the sync tag and grant the sync user write access (list
+   it in `canwrite`, or set `canwrite_base` to Team or wider). Without write access, the plugin
+   syncs one-way from eLabFTW to Aruna and marks the link `no_write`.
 
-About the bucket:
+Bucket notes:
 
-- Every run lists `<bucket>/<prefix>/` first. A missing bucket fails the run with a hint.
-- The bucket may be shared. But every group member with WRITE on the prefix can replace eLabFTW's
-  objects, so leave WRITE on the prefix to the storage account where you can.
+- Every run lists `<bucket>/<prefix>/` first; a missing bucket fails the run with a hint.
+- You can share the bucket with other uses, though any group member with `WRITE` on the prefix can
+  overwrite eLabFTW's objects. Restrict `WRITE` on the prefix to the storage account where
+  possible.
 
 ## How changes are synced
 
-- **Fingerprints.** The plugin keeps one fingerprint per link of the last synced record: title,
-  tags (without the sync tag), body and its format.
-- **One side changed.** Its whole record is copied to the other side.
-- **Both sides changed.** The link is marked `conflict`, and nothing is written until a manual run
-  picks a side. This also holds when the two sides changed different fields.
-- **Interrupted writes.** Before it changes anything, the plugin saves a pending marker on the link.
-  If a run stops in the middle of a write, the next visit links equal records and marks differing
-  records `conflict`. An undo made in the meantime is never overwritten.
-- **Bodies.** After a write to eLabFTW, the body as eLabFTW stored it goes back to the dataset as
-  `text` and, as plain text, `description`. eLabFTW's HTML cleaner may change the markup. Editing
-  only the `description` in Aruna is not synced.
-- **Dataset creates.** A dataset is created once per experiment (keyed `elabftw/<id>`). If its
-  first creation was cut short and the experiment changed meanwhile, the link is marked `conflict`.
-- **Uploads** become `File` entities with `@id` `elabftw/uploads/<id>`. Properties an Aruna user
-  added, such as a `license`, stay when an upload changes. Other file entities are left alone.
-- **Deletes** are not propagated. A link whose experiment, sync tag or dataset is gone is marked
-  `gone`. A dataset counts as gone only after a direct read finds it missing.
+- **Fingerprints.** The plugin stores one fingerprint per link covering title, tags (excluding the
+  sync tag), body, and body format.
+- **One side changed.** Its entire record is copied to the other side.
+- **Both sides changed.** The link is marked `conflict` and nothing is written until a manual run
+  picks a side, even when each side edited a different field.
+- **Interrupted writes.** Before making changes, the plugin records a pending marker on the link.
+  If a run stops mid-write, the next visit re-links equal records and marks differing ones
+  `conflict`, so a revert made in the meantime is never overwritten.
+- **Bodies.** After writing to eLabFTW, the plugin copies eLabFTW's stored body back to the
+  dataset as `text` (and plain text as `description`). eLabFTW's HTML sanitizer may alter the
+  markup. Editing only `description` in Aruna is not synced.
+- **Dataset creation.** Each experiment gets one dataset keyed by `elabftw/<id>`. If initial
+  creation is cut short and the experiment changes in the meantime, the link is marked `conflict`.
+- **Uploads** become `File` entities with `@id` `elabftw/uploads/<id>`. Properties added in Aruna
+  (such as `license`) stay when an upload changes, and unrelated file entities are left alone.
+- **Deletes** are never propagated. A link whose experiment, sync tag, or dataset disappears is
+  marked `gone`. A dataset counts as gone only after a direct read finds it missing.
 
 ## The walk
 
-Each timer run continues one walk from where the last run stopped:
+Each timer run resumes a single walk from where the previous run stopped:
 
 1. through the group's datasets,
-2. then through the tagged experiments,
-3. then the next cycle starts.
+2. through the tagged experiments,
+3. then back to the start for the next cycle.
 
-- A run stops starting new links after 40 seconds, or when its host budget runs low, and saves its
-  place.
-- An eLabFTW edit reaches Aruna when the walk reaches the link. Aruna edits go out at once through
-  the `dataset_updated` event.
-- A link that stops its run every time is marked `failed` and skipped until the next cycle, so it
-  never holds up the others.
+- A run stops picking up new links after 40 seconds or when its host budget runs low, saving its
+  position for the next run.
+- Edits made in eLabFTW reach Aruna when the walk visits that link; edits made in Aruna go out
+  immediately via the `dataset_updated` event.
+- A link that repeatedly interrupts its run is marked `failed` and skipped for the rest of the
+  cycle so it cannot hold up other links.
 
 ## Manual runs
 
-Start them with `aruna-cli plugin run <install id> --input '<json>'`. The input fills the
-`[manual]` form of plugin.toml. A field left out keeps its default (false, 0 or empty), which means
-not given.
+Start manual actions with `aruna-cli plugin run <install id> --input '<json>'`. The JSON fills the
+`[manual]` form in `plugin.toml`; omitted fields keep their defaults (`false`, `0`, or empty),
+which means unset.
 
 | Input | Effect |
 | --- | --- |
-| `{"report": true}` | Marked and unlinked entries, at most 48 KiB per page, with `next` while more follow |
-| `{"report": true, "next": "<next>"}` | The next page of the report; `next` is the text the last page returned |
+| `{"report": true}` | Marked and unlinked entries (at most 48 KiB per page), with `next` while more follow |
+| `{"report": true, "next": "<next>"}` | Next page of the report (`next` is the cursor returned by the previous page) |
 | `{"resolve": <experiment id>, "keep": "elabftw"}` | eLabFTW's record wins; `"aruna"` lets Aruna's win |
-| `{"experiment": <id>}` | Syncs one experiment now, or enrols it |
+| `{"experiment": <id>}` | Syncs one experiment now, or enrolls it |
 
 ### Marks
 
 | Mark | Meaning |
 | --- | --- |
 | `conflict` | Both sides changed, or an interrupted write left differing records |
-| `too_large` | The experiment or its writes do not fit the size limits |
-| `gone` | The experiment, sync tag or dataset is gone |
-| `no_write` | The sync user has no write access |
+| `too_large` | The experiment or its writes exceed size limits |
+| `gone` | The experiment, sync tag, or dataset is gone |
+| `no_write` | The sync user lacks write access |
 | `blocked` | A link field clashes with a user field of another type |
-| `failed` | Failed, with the reason |
+| `failed` | Sync failed, with the reason |
 | `unlinked` | In the report only: an entry without a link |
-| `unfinished` | In the report only: an enrolment that did not finish |
+| `unfinished` | In the report only: an enrollment that did not finish |
 
 ## Size limits
 
-The plugin host allows 1 MiB per request or answer, and 16 MiB and 1000 calls per run.
+The plugin runtime allows 1 MiB per request or response, and 16 MiB total and 1000 host calls per
+run.
 
-- **Bodies.** An eLabFTW answer holds the body twice (`body` and `body_html`), so bodies of a few
-  hundred KiB sync. A larger experiment is marked `too_large`. eLabFTW's own limit is far higher.
-- **Writes.** Before it writes a body to eLabFTW, the plugin estimates eLabFTW's answer. It does not
-  send a write whose answer would not fit.
-- **Growing bodies.** eLabFTW's HTML cleaner can grow a body several times, for example by
-  repeating formatting elements around each block, and Markdown is rendered into `body_html`.
-  - A body that grows past the host limit makes that experiment fail to sync, marked `too_large`,
-    until a person shortens it in eLabFTW.
-  - A manual run with `"keep": "elabftw"` then settles the link.
-- **Large changes.** A link whose writes do not fit one run, such as a very large tag change, is
-  marked `too_large`.
+- **Bodies.** Because eLabFTW returns the body twice (`body` and `body_html`), bodies up to a few
+  hundred KiB fit and sync; larger experiments are marked `too_large`, even though eLabFTW's own
+  limit is much higher.
+- **Pre-write checks.** Before sending a body to eLabFTW, the plugin estimates the response size
+  and skips writes whose response would not fit in 1 MiB.
+- **Growing bodies.** eLabFTW's HTML sanitizer can enlarge a body several times over (for example
+  by repeating formatting elements around each block), and Markdown is rendered into `body_html`.
+  - A body that grows past the 1 MiB host limit is marked `too_large` until someone shortens it in
+    eLabFTW.
+  - A manual run with `"keep": "elabftw"` then clears the mark.
+- **Large changes.** A link whose writes exceed one run's budget (such as a very large tag update)
+  is marked `too_large`.
 
 ## Accepted overwrite windows
 
-eLabFTW has no conditional update.
+Because eLabFTW has no conditional updates:
 
-- A person's edit that lands between the plugin's read and its write of the same experiment
-  (seconds) is overwritten.
-- Two plugin runs on one link at the same moment can end in a `conflict` mark that a manual run
-  settles.
+- A user edit made in the few seconds between the plugin's read and write of the same experiment
+  is overwritten.
+- Two plugin runs touching the same link at the same moment can result in a `conflict` mark, which
+  a manual run settles.
 
 ## Tests
 
-From this folder, with uv:
+Run the unit tests from this directory with `uv`:
 
 ```sh
 uv run --no-project --python 3.12 python -m unittest discover -s tests -t . -p 'test_*.py'
 ```
 
-`runtime/wasm-host/tests/elabftw_python.rs` builds the plugin and runs it in the plugin runtime. It
-is ignored by default. Run it with:
+`runtime/wasm-host/tests/elabftw_python.rs` builds the plugin and runs it in the WASM runtime. It
+is ignored by default; run it with:
 
 ```sh
 cargo test -p aruna-wasm-host --test integration -- --ignored elabftw_python::
