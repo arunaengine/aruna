@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use aruna_core::keyspaces::JOB_KEYSPACE;
-use aruna_core::query::{IcebergInput, QueryOutput, QueryTask};
+use aruna_core::query::{CommitFile, IcebergInput, QueryOutput, QueryTask};
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
@@ -174,7 +174,7 @@ async fn copy_files(
     auth: &AuthContext,
     warehouse: &Warehouse<'_>,
     request: &TableFinish,
-) -> Result<Vec<(String, u64)>, FinishError> {
+) -> Result<Vec<CommitFile>, FinishError> {
     let job = &request.job;
     let info = bucket_info(state, &job.workspace)
         .await
@@ -212,7 +212,10 @@ async fn copy_files(
             |operation| operation.with_table(warehouse.write()),
         );
         stored.await.map_err(judged_server)?;
-        copied.push((warehouse.location(&target), file.bytes));
+        copied.push(CommitFile {
+            location: warehouse.location(&target),
+            bytes: file.bytes,
+        });
     }
     Ok(copied)
 }
@@ -284,7 +287,7 @@ async fn commit_once(
     state: &ServerState,
     warehouse: &Warehouse<'_>,
     request: &TableFinish,
-    files: &[(String, u64)],
+    files: &[CommitFile],
 ) -> Result<bool, FinishError> {
     let job = &request.job;
     let (namespace, table) = (job.namespace.as_str(), job.table.as_str());

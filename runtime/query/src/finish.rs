@@ -7,9 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use aruna_core::query::{IcebergInput, ManifestBytes, QueryError, QueryOutput};
+use aruna_core::query::{CommitFile, IcebergInput, ManifestBytes, QueryError, QueryOutput};
 use datafusion::parquet::arrow::ParquetRecordBatchStreamBuilder;
 use datafusion::parquet::arrow::async_reader::ParquetObjectReader;
+use datafusion::parquet::errors::ParquetError;
 use iceberg::arrow::arrow_schema_to_schema;
 use iceberg::io::FileIO;
 use iceberg::spec::{
@@ -43,7 +44,7 @@ fn conflict(reason: &str) -> QueryError {
 pub async fn finish_commit(
     store: Arc<dyn ObjectStore>,
     input: &IcebergInput,
-    files: &[(String, u64)],
+    files: &[CommitFile],
     (base, replaced): (Option<i64>, &[String]),
 ) -> Result<QueryOutput, QueryError> {
     let table = open_table(store.clone(), input).await?;
@@ -56,8 +57,9 @@ pub async fn finish_commit(
     }
     let schema = metadata.current_schema().clone();
     let mut added = Vec::with_capacity(files.len());
-    for (location, size) in files {
-        added.push(data_file(&store, input, (location, *size), &schema).await?);
+    for file in files {
+        let found = data_file(&store, input, (&file.location, file.bytes), &schema);
+        added.push(found.await?);
     }
     let io = FileIO::new_with_memory();
     let snapshot_id = (Uuid::new_v4().as_u64_pair().0 & i64::MAX as u64) as i64;
@@ -128,7 +130,11 @@ async fn data_file(
     let key = key.ok_or_else(|| refused(format!("{location} is outside the table bucket")))?;
     let reader = ParquetObjectReader::new(store.clone(), Path::from(key)).with_file_size(size);
     let builder = ParquetRecordBatchStreamBuilder::new(reader).await;
-    let builder = builder.map_err(|error| refused(format!("{location}: {error}")))?;
+    // A footer the store could not serve may come next time; a footer that does not parse never.
+    let builder = builder.map_err(|error| match error {
+        ParquetError::External(_) => QueryError::Unavailable(format!("{location}: {error}")),
+        error => refused(format!("{location}: {error}")),
+    })?;
     let found = arrow_schema_to_schema(builder.schema().as_ref());
     let found = found.map_err(|error| refused(format!("{location} lacks field ids: {error}")))?;
     for field in found.as_struct().fields() {

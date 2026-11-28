@@ -317,10 +317,17 @@ pub enum QueryTask {
     /// an append, or with a base snapshot a compaction that replaces `replaced`.
     FinishCommit {
         input: IcebergInput,
-        files: Vec<(String, u64)>,
+        files: Vec<CommitFile>,
         base_snapshot_id: Option<i64>,
         replaced: Vec<String>,
     },
+}
+
+/// One data file a finished job stored in its table, by `s3://` location and size.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitFile {
+    pub location: String,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

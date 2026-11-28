@@ -10,7 +10,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int64Array};
 use arrow_schema::DataType;
 use aruna_core::query::{
-    FileFormat, IcebergInput, InputFile, InputTable, JobPlan, QueryError, QueryOutput,
+    CommitFile, FileFormat, IcebergInput, InputFile, InputTable, JobPlan, QueryError, QueryOutput,
 };
 use aruna_query::finish::finish_commit;
 use aruna_query::job::{JobSpec, run_job};
@@ -45,10 +45,11 @@ async fn commit(
     finish_commit(shared, &input(table), &sized(files), (base, replaced)).await
 }
 
-fn sized(files: &[&DataFile]) -> Vec<(String, u64)> {
-    let sized = files
-        .iter()
-        .map(|f| (f.file_path().to_string(), f.file_size_in_bytes()));
+fn sized(files: &[&DataFile]) -> Vec<CommitFile> {
+    let sized = files.iter().map(|file| CommitFile {
+        location: file.file_path().to_string(),
+        bytes: file.file_size_in_bytes(),
+    });
     sized.collect()
 }
 
@@ -200,7 +201,10 @@ async fn round_trip(stores: [(&str, Arc<InMemory>); 2], table: &Table, plan: Job
             .put(&Path::from(key), bytes.bytes().await.unwrap().into())
             .await
             .unwrap();
-        files.push((location, file.bytes));
+        files.push(CommitFile {
+            location,
+            bytes: file.bytes,
+        });
     }
     let shared: Arc<dyn ObjectStore> = table_store.clone();
     let base = (base_snapshot_id, replaced.as_slice());
