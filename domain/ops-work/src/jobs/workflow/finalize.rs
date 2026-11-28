@@ -686,11 +686,11 @@ impl Operation for FinalizeOperation {
         let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, Step::Last) {
             Step::Intent(attempt) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                let cancel_requested = record
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| record.cancel_requested);
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let cancel_requested = record.is_some_and(|record| record.cancel_requested);
                 self.intent_read(cancel_requested, *attempt)
             }
             Step::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
@@ -772,12 +772,11 @@ impl Operation for FinalizeOperation {
                 }
             },
             Step::ExportIntent(error) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                match record
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| record.cancel_requested)
-                {
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(read) => return self.park(unreadable(read)),
+                };
+                match record.is_some_and(|record| record.cancel_requested) {
                     true => {
                         info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
                         self.cancel_capture()
@@ -881,11 +880,12 @@ impl Operation for FinalizeOperation {
                 _ => self.park(*error),
             },
             Step::Progress(payload) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                let progress = record
-                    .ok()
-                    .flatten()
-                    .map_or_else(|| JobProgress::new("phases"), |record| record.progress);
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let progress =
+                    record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
                 let success = RunSuccess {
                     result: (*payload).clone(),
                     progress,

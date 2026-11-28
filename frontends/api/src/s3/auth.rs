@@ -1131,7 +1131,8 @@ impl AuthProvider {
                     AccessDenied,
                     "The bucket was recreated after the query started"
                 ),
-                AdmitQueryError::Unavailable { what, .. } => {
+                AdmitQueryError::Unavailable { what, reason } => {
+                    tracing::warn!(%reason, "{what} is unavailable to a query worker request");
                     s3_error!(ServiceUnavailable, "{what} is unavailable")
                 }
             })?;

@@ -346,7 +346,9 @@ impl<'a> Worker<'a> {
         .await;
         if let Err(error) = streamed {
             // An unfinished multipart upload is aborted, so no part outlives the query.
-            let _ = upload.abort().await;
+            if let Err(abort) = upload.abort().await {
+                tracing::warn!(error = %abort, "An unfinished query result upload stays for the sweep");
+            }
             return Err(error);
         }
         // A refused completion leaves its upload to the stale upload sweep.

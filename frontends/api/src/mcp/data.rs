@@ -1357,7 +1357,7 @@ pub(crate) async fn finish_put(
     (bucket, key): (&str, &str),
     result: &PutObjectResult,
 ) {
-    drive(
+    let completed = drive(
         CompletePutOperation::new(CompletePutInput {
             realm_id: state.get_realm_id(),
             node_id: state.get_node_id(),
@@ -1370,8 +1370,10 @@ pub(crate) async fn finish_put(
         }),
         &state.get_ctx(),
     )
-    .await
-    .ok();
+    .await;
+    if let Err(error) = completed {
+        tracing::warn!(%bucket, %key, %error, "A stored object's events and usage were not recorded");
+    }
 }
 
 fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {

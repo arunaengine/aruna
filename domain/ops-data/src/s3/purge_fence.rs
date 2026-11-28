@@ -34,6 +34,8 @@ pub enum PurgeFenceError {
     /// A table bucket takes no such write, or the bucket is not the one the write was admitted on.
     #[error("this table bucket takes no such write")]
     TableBucket,
+    #[error("the table bucket registration is unreadable: {0}")]
+    Registration(String),
 }
 
 impl From<IoError> for PurgeFenceError {
@@ -89,7 +91,8 @@ pub fn check_fences(
 ) -> Result<(), PurgeFenceError> {
     check_fence_row(purge, bucket, key)?;
     let registration = registration.map(TableBucket::from_bytes).transpose();
-    let registration = registration.map_err(|_| PurgeFenceError::Invalid)?;
+    let registration =
+        registration.map_err(|error| PurgeFenceError::Registration(error.to_string()))?;
     match table_allows(registration.as_ref(), table, key) {
         true => Ok(()),
         false => Err(PurgeFenceError::TableBucket),

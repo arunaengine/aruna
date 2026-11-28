@@ -95,9 +95,9 @@ fn retry(message: impl Into<String>) -> PurgeStop {
 /// A fence that cannot be acquired fails the job only when no retry can change that.
 fn fence_error(error: PurgeFenceError) -> JobError {
     match error {
-        PurgeFenceError::Invalid | PurgeFenceError::TableBucket => {
-            JobError::permanent(error.to_string())
-        }
+        PurgeFenceError::Invalid
+        | PurgeFenceError::TableBucket
+        | PurgeFenceError::Registration(_) => JobError::permanent(error.to_string()),
         PurgeFenceError::Suspended
         | PurgeFenceError::Busy
         | PurgeFenceError::Storage(_)

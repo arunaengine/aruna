@@ -89,8 +89,13 @@ mod cgroup {
         std::fs::create_dir(&path)?;
         let confinement = Confinement::Cgroup(path.clone());
         std::fs::write(path.join("memory.max"), limit.to_string())?;
-        // Swap would let the worker outgrow its limit without the kernel ending it.
-        let _ = std::fs::write(path.join("memory.swap.max"), "0");
+        // Swap would let the worker outgrow its limit without the kernel ending it. A kernel
+        // without swap accounting has no such file, and then no swap to give the worker either.
+        match std::fs::write(path.join("memory.swap.max"), "0") {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(%error, "A query worker's swap is not limited"),
+        }
         std::fs::write(path.join("cgroup.procs"), pid.to_string())?;
         Ok(confinement)
     }
