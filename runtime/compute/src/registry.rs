@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use aruna_core::compute::backend::{DeclaredCapabilities, WorkloadSuitability};
 use aruna_core::compute::identity::home_digest;
@@ -12,9 +12,7 @@ use aruna_core::compute::offer::{
 };
 use aruna_core::compute::{BackendError, ExecutorCapability, ExecutorKind};
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementSubject};
-use aruna_core::structs::storage::table_job::{FinishError, TableFinish};
 use aruna_core::workflow::WorkflowHost;
-use futures_util::future::BoxFuture;
 
 use crate::executor::ExecutorBackend;
 use crate::session::SessionRegistry;
@@ -83,12 +81,6 @@ pub struct ExecutorRegistry {
     /// The workflow coordinators of this node, which run on these backends or as a local binary.
     workflow: Option<Arc<dyn WorkflowHost>>,
     run_wakes: RunWakes,
-    finisher: OnceLock<Arc<dyn TableFinisher>>,
-}
-
-/// Commits finished table jobs for this node; the API sets it once its state exists.
-pub trait TableFinisher: Send + Sync {
-    fn finish(&self, request: TableFinish) -> BoxFuture<'_, Result<(), FinishError>>;
 }
 
 /// Wakes the event streams of workflow runs on this node when a run stored new events. A wake
@@ -111,7 +103,6 @@ impl ExecutorRegistry {
             sessions: Arc::new(SessionRegistry::new()),
             workflow: None,
             run_wakes: RunWakes::default(),
-            finisher: OnceLock::new(),
         }
     }
 
@@ -134,15 +125,6 @@ impl ExecutorRegistry {
     /// The workflow runtime of this node, when one is attached.
     pub fn workflow(&self) -> Option<&Arc<dyn WorkflowHost>> {
         self.workflow.as_ref()
-    }
-
-    /// Sets the table finisher once; a later call keeps the first.
-    pub fn set_finisher(&self, finisher: Arc<dyn TableFinisher>) {
-        let _ = self.finisher.set(finisher);
-    }
-
-    pub fn finisher(&self) -> Option<&Arc<dyn TableFinisher>> {
-        self.finisher.get()
     }
 
     /// Adds `backend` under `name` without a container-facing S3 endpoint.

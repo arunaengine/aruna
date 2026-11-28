@@ -5,7 +5,9 @@
 
 use aruna_core::structs::storage::table_job::TableFinish;
 
-use super::super::fixtures::{bucket_info, child, claimed, job, node, realm, table_spec, token};
+use super::super::super::fixtures::{
+    bucket_info, child, claimed, job, node, realm, table_spec, token,
+};
 use super::*;
 
 fn scope() -> FinishScope {

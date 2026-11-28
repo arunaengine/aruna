@@ -6,32 +6,33 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect, ComputeRequest};
+use aruna_core::compute::effect::{ComputeAnswer, ComputeRequest};
 use aruna_core::compute::session::EndReason;
 use aruna_core::compute::{
     AttemptPhase, AttemptStatus, BackendError, CancelEvidence, LogLimits, LogTails,
 };
 use aruna_core::events::Event;
 use aruna_core::jobs::JobEvent;
-use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::family::{MAX_MESSAGE_BYTES, tail_str};
 use aruna_core::structs::execution::job::input::{PLUGIN_REPORT_TAG, WORKFLOW_SECRETS_TAG, tagged};
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobErrorKind, JobProgress, JobRecord, JobResultPayload, OutputObject,
 };
-use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableJob, TableReceipt};
+use aruna_core::structs::storage::table_job::{FinishError, TableFinish};
 use tracing::{info, warn};
 
 use super::attempt::{AttemptScope, stops_call};
-use super::compute::{compute_answer, compute_call};
+use super::compute::compute_answer;
 use super::inventory::CollectOutputsOperation;
 use super::outputs::CaptureOutputsOperation;
 use super::prepare::job_bucket;
+use super::receipt::{receipt_call, receipt_found};
 use super::session::SessionReportOperation;
 use super::settle::{
     AnnounceTerminalOperation, EndRunOperation, ParkAttemptOperation, RunEnding, execution_result,
 };
+use super::table::finish::FinishTableOperation;
 use super::workspace::merge_outputs;
 use crate::jobs::output_record::StoreOutputsOperation;
 use crate::jobs::store::job_calls::{
@@ -170,6 +171,11 @@ pub struct FinalizeOperation {
     result: Option<JobResultPayload>,
     now_ms: u64,
     step: Step,
+}
+
+/// A job row that could not be read is a fault for a later pass, never an absent row.
+fn unreadable(error: JobMutationError) -> JobError {
+    JobError::retryable(format!("the job record is not readable: {error}"))
 }
 
 impl FinalizeOperation {
@@ -494,15 +500,11 @@ impl FinalizeOperation {
     }
 
     fn table_job(&self) -> bool {
-        self.scope
-            .spec
-            .tags
-            .contains_key(aruna_core::structs::storage::table_job::TABLE_JOB_TAG)
+        self.scope.spec.table_job.is_some()
     }
 
     fn read_receipt(&mut self, purpose: ReceiptFor) -> FinalNext {
-        let key = TableReceipt::key(self.scope.job_id);
-        let read = IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]);
+        let read = receipt_call(self.scope.job_id);
         self.call(Step::Receipt(purpose), read)
     }
 
@@ -542,12 +544,14 @@ impl FinalizeOperation {
         self.end(RunEnding::Cancel { result })
     }
 
-    /// Asks the node's table finisher to commit the job, as the attempt this run holds.
+    /// Commits the table job as the attempt this run holds, on this node.
     fn commit_table(&mut self, record: JobRecord) -> FinalNext {
         let scope = self.scope.clone();
-        let job = match TableJob::of(&scope.spec) {
-            Some(Ok(job)) => job,
-            _ => return self.fail_or_park(JobError::permanent("the table job tag is malformed")),
+        let Some(job) = scope.spec.table_job.clone() else {
+            return self.fail_or_park(JobError::permanent("the run is no table job"));
+        };
+        let Some(ids) = scope.wiring.serving.map(|(node, realm)| (realm, node)) else {
+            return self.park(JobError::retryable("the node serves no realm yet"));
         };
         // The stored result names the exact versions this attempt wrote to its workspace.
         let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
@@ -565,33 +569,29 @@ impl FinalizeOperation {
             job,
             outputs,
         };
-        let call = compute_call(ComputeEffect::FinishTable(Box::new(finish)));
-        self.call(Step::Table, call)
+        let routing = scope.wiring.routing.clone();
+        let commit = FinishTableOperation::new(finish, ids, routing);
+        self.call(Step::Table, IoCall::child(commit))
     }
 
-    fn table_committed(&mut self, answer: ComputeAnswer) -> FinalNext {
+    fn table_committed(&mut self, answer: Result<(), FinishError>) -> FinalNext {
         let job_id = self.scope.job_id;
         match answer {
-            ComputeAnswer::Finished(Ok(())) => self.next_task(),
-            ComputeAnswer::Finished(Err(FinishError::Cancelled)) => {
-                self.stop_attempt(StopFor::Cancel)
-            }
-            ComputeAnswer::Finished(Err(FinishError::ClaimLost)) => {
+            Ok(()) => self.next_task(),
+            Err(FinishError::Cancelled) => self.stop_attempt(StopFor::Cancel),
+            Err(FinishError::ClaimLost) => {
                 info!(job_id = %job_id, "Table commit superseded by another attempt");
                 Ok(Next::Done(()))
             }
-            ComputeAnswer::Finished(Err(FinishError::Refused(reason))) => {
+            Err(FinishError::Refused(reason)) => {
                 warn!(job_id = %job_id, %reason, "Table commit refused; failing");
                 let message = format!("table commit refused: {reason}");
                 self.fail_or_park(JobError::permanent(message))
             }
-            ComputeAnswer::Finished(Err(FinishError::Retry(reason))) => {
+            Err(FinishError::Retry(reason)) => {
                 let message = format!("table commit not done: {reason}");
                 self.park(JobError::retryable(message))
             }
-            _ => self.park(JobError::retryable(
-                "table commit not done: no compute plane",
-            )),
         }
     }
 
@@ -916,16 +916,15 @@ impl Operation for FinalizeOperation {
                 }
             }
             Step::Receipt(purpose) => {
-                let values = result.values()?;
-                self.receipt_read(purpose, values.into_iter().flatten().next().is_some())
+                let found = receipt_found(result)?;
+                self.receipt_read(purpose, found)
             }
             Step::ReceiptControl => {
-                let read = result.child::<Option<AttemptControl>, JobMutationError>()?;
-                let Some(digest) = read
-                    .ok()
-                    .flatten()
-                    .and_then(|control| control.output_record)
-                else {
+                let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
+                    Ok(read) => read,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let Some(digest) = read.and_then(|control| control.output_record) else {
                     return self.park(JobError::retryable(
                         "the committed run has no output record",
                     ));
@@ -940,7 +939,7 @@ impl Operation for FinalizeOperation {
                 _ => self.park(JobError::retryable("table job lookup failed")),
             },
             Step::Table => {
-                let answer = compute_answer(result)?;
+                let answer = result.child::<(), FinishError>()?;
                 self.table_committed(answer)
             }
             Step::Last => {

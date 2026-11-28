@@ -9,7 +9,6 @@ use crate::shared;
 use std::sync::Arc;
 
 use aruna::tasks::runner::reconcile_lost_attempt;
-use aruna_api::routes::iceberg::finish::finish_job;
 use aruna_clock::unix_timestamp_millis;
 use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::query::FileFormat;
@@ -19,14 +18,13 @@ use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
 use aruna_core::structs::placement::record::FIRST_GRANTABLE_HANDLE;
 use aruna_core::structs::storage::blob::group_permission_path;
-use aruna_core::structs::storage::table_job::{
-    FinishError, TABLE_JOB_TAG, TableFinish, TableJob, TableJobKind,
-};
+use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableJob, TableJobKind};
 use aruna_core::structured_id::{BucketId, PlacementHandle};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::testing::fresh_job_id;
 use aruna_ops_work::jobs::store::job_calls::{self, ClaimOutcome};
 use aruna_ops_work::jobs::store::{JobMutation, row_calls};
+use aruna_ops_work::jobs::workflow::table::finish::FinishTableOperation;
 use aruna_query::job::{JOB_PROTOCOL, JobSource, JobSpec, JobTable, JobTask, StagedInput};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_runner::jobs::runtime::JobsRuntime;
@@ -252,7 +250,7 @@ async fn claimed(seed: &SeedNode, lake: &Lake, table: &TableJob) -> TestResult<(
         group_id: lake.group_id,
         name: None,
         description: None,
-        tags: [(TABLE_JOB_TAG.to_string(), table.to_tag()?)].into(),
+        tags: Default::default(),
         image: "query@sha256:0".to_string(),
         entrypoint: None,
         command: Vec::new(),
@@ -267,7 +265,7 @@ async fn claimed(seed: &SeedNode, lake: &Lake, table: &TableJob) -> TestResult<(
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         target_node_id: Some(node_id),
-        table_job: None,
+        table_job: Some(table.clone()),
     };
     let now = unix_timestamp_millis();
     let payload = JobPayload::Execution(spec);
@@ -315,7 +313,10 @@ async fn finish(seed: &SeedNode, job: &Job, token: Ulid) -> Result<(), FinishErr
         job: job.table.clone(),
         outputs: job.outputs.clone(),
     };
-    finish_job(&seed.api, request).await
+    let ids = (seed.realm_id, seed.net.node_id());
+    let routing = aruna_runner::driver::node_routing(seed.context.as_ref());
+    let finish = FinishTableOperation::new(request, ids, routing);
+    drive(finish, seed.context.as_ref()).await
 }
 
 async fn rows(seed: &SeedNode, lake: &Lake) -> TestResult<u64> {
@@ -563,16 +564,6 @@ async fn routes_refuse(seed: &SeedNode, lake: &Lake) -> TestResult<()> {
     let jobs = "/api/v1/data/sql/jobs";
     let (status, refused) = call(seed, token, (Method::POST, jobs), Some(sql)).await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-    let run = json!({ "group_id": lake.group_id.to_string(), "image": "busybox",
-        "tags": { TABLE_JOB_TAG: "{}" } });
-    let (status, _) = call(
-        seed,
-        token,
-        (Method::POST, "/api/v1/compute/jobs"),
-        Some(run),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
     runs_off_refused(seed, lake).await
 }
 

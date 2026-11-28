@@ -23,7 +23,7 @@ use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError,
 use serde::Deserialize;
 use ulid::Ulid;
 
-use super::table_store::{
+use super::store::{
     FinishScope, PutPlan, StoreObjectOperation, authorize_error, collect, collected, read_failure,
     refused, retry,
 };
@@ -275,5 +275,5 @@ fn denial(result: IoResult) -> Result<AuthorizeError, FinishError> {
 }
 
 #[cfg(test)]
-#[path = "copy_files_tests.rs"]
+#[path = "copy_tests.rs"]
 mod tests;

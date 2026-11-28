@@ -15,7 +15,6 @@ use super::{
 };
 use crate::stream::{BackendStream, StreamError};
 use crate::structs::placement::policy::PlacementSubject;
-use crate::structs::storage::table_job::{FinishError, TableFinish};
 
 /// One call to the executor backends of this node.
 #[derive(Debug, PartialEq)]
@@ -53,8 +52,6 @@ pub enum ComputeEffect {
         fence: FenceContext,
         request: ComputeRequest,
     },
-    /// Commits a finished table job through this node's table finisher.
-    FinishTable(Box<TableFinish>),
 }
 
 /// What a call about a fenced attempt asks of the backend.
@@ -195,6 +192,4 @@ pub enum ComputeAnswer {
     Outputs(Result<Vec<String>, BackendError>),
     Output(Result<OutputBody, BackendError>),
     Ended(AttemptEnd),
-    /// How a table commit ended; `Retry` without a table finisher on this node.
-    Finished(Result<(), FinishError>),
 }

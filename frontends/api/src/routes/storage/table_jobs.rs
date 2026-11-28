@@ -16,7 +16,7 @@ use aruna_core::structs::execution::job::input::{
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{group_permission_path, object_permission_path};
-use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableJob};
+use aruna_core::structs::storage::table_job::TableJob;
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;
@@ -183,15 +183,12 @@ pub(super) async fn submit(
             description: None,
         });
     }
-    let mut tags = BTreeMap::new();
-    if let Some(mut job) = draft.table.take() {
+    let table_job = draft.table.take().map(|mut job| {
         (job.base_snapshot_id, job.replaced) = (base_snapshot_id, replaced);
-        let tag = job
-            .to_tag()
-            .map_err(|error| ServerError::InternalError(error.into()))?;
-        tags.insert(TABLE_JOB_TAG.to_string(), tag);
-    }
-    let mut job = job_spec(&draft, "", selections, tags);
+        job
+    });
+    let mut job = job_spec(&draft, "", selections, BTreeMap::new());
+    job.table_job = table_job;
     // A restricted caller's scope and the spec file's own key are checked before it is stored.
     if auth.path_restrictions.is_some() {
         let extras = aruna_core::request_policy::PolicyRequestExtras::rest();

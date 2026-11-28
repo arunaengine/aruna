@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
+use aruna_core::structs::storage::table_job::TableJob;
 use ulid::Ulid;
 
 use super::super::fixtures::{
@@ -609,7 +610,7 @@ fn exit_message_bounded() {
 }
 
 fn table_job() -> TableJob {
-    TableJob::of(&table_spec()).unwrap().unwrap()
+    table_spec().table_job.unwrap()
 }
 
 fn table_scope() -> Arc<AttemptScope> {
@@ -623,8 +624,7 @@ fn table_finalize(goal: FinalizeGoal) -> FinalizeOperation {
 }
 
 fn receipt_read() -> Next<()> {
-    let key = TableReceipt::key(job());
-    Next::Call(IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]))
+    Next::Call(super::super::receipt::receipt_call(job()))
 }
 
 fn receipt(found: bool) -> IoResult {
@@ -715,9 +715,12 @@ fn commit_answers_decide() {
             job: table_job(),
             outputs: [(stored.key, stored.version_id)].into(),
         };
-        let call = compute_call(ComputeEffect::FinishTable(Box::new(finish)));
+        let wiring = &table_scope().wiring;
+        let ids = wiring.serving.map(|(node, realm)| (realm, node)).unwrap();
+        let commit = FinishTableOperation::new(finish, ids, wiring.routing.clone());
+        let call = IoCall::child(commit);
         assert_eq!(finalize.next(job_read(record())), Ok(Next::Call(call)));
-        finalize.next(compute(ComputeAnswer::Finished(answer)))
+        finalize.next(child(answer))
     };
     assert_eq!(commit(Ok(())), Ok(Next::Done(())));
     assert_eq!(commit(Err(FinishError::Cancelled)), Ok(cancelling()));

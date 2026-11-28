@@ -37,9 +37,9 @@ use aruna_ops_identity::auth::bearer_token::{AccountDeactivatedOperation, UserCu
 use aruna_ops_identity::auth::error::{ArunaBearerError, AuthorizeError};
 use ulid::Ulid;
 
-use super::copy_files::{CopiedFiles, CopyFilesOperation};
-use super::receipt::{ReceiptRows, ReceiptRowsOperation};
-use super::table_store::{
+use super::super::receipt::{ReceiptRows, ReceiptRowsOperation};
+use super::copy::{CopiedFiles, CopyFilesOperation};
+use super::store::{
     FinishScope, StoreObjectOperation, authorize_error, collect, collected, read_failure, refused,
     retry, table_read,
 };
@@ -474,3 +474,7 @@ impl Operation for FinishTableOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "finish_tests.rs"]
+mod tests;

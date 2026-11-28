@@ -188,7 +188,7 @@ pub(super) fn scope_of(spec: ExecutionSpec) -> Arc<AttemptScope> {
 
 /// The test spec as an ingest into table `lab.runs` of bucket `tables`.
 pub(super) fn table_spec() -> ExecutionSpec {
-    use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableJob, TableJobKind};
+    use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
     let job = TableJob {
         kind: TableJobKind::Ingest,
         bucket: "tables".to_string(),
@@ -210,8 +210,7 @@ pub(super) fn table_spec() -> ExecutionSpec {
         },
     };
     let mut spec = spec();
-    let tag = job.to_tag().expect("the test job encodes");
-    spec.tags.insert(TABLE_JOB_TAG.to_string(), tag);
+    spec.table_job = Some(job);
     spec
 }
 

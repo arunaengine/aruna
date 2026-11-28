@@ -34,16 +34,16 @@ use ulid::Ulid;
 /// How long the worker reads of one commit may run: twice the longest maintenance slot.
 const READ_GRANT_MS: u64 = 2 * 300 * 1000;
 
-pub fn retry(error: impl std::fmt::Display) -> FinishError {
+pub(super) fn retry(error: impl std::fmt::Display) -> FinishError {
     FinishError::Retry(error.to_string())
 }
 
-pub fn refused(reason: impl Into<String>) -> FinishError {
+pub(super) fn refused(reason: impl Into<String>) -> FinishError {
     FinishError::Refused(reason.into())
 }
 
 /// A denial or a policy refusal is the caller's to fix; storage faults may clear.
-pub fn authorize_error(error: AuthorizeError) -> FinishError {
+pub(super) fn authorize_error(error: AuthorizeError) -> FinishError {
     match error {
         AuthorizeError::PermissionDenied | AuthorizeError::Policy(_) => refused(error.to_string()),
         AuthorizeError::Storage(_) | AuthorizeError::CheckFailed(_) => retry(error),
@@ -52,7 +52,7 @@ pub fn authorize_error(error: AuthorizeError) -> FinishError {
 
 /// An object that is gone, denied or governed refuses the commit for good; any other failure,
 /// such as storage or every holder being unreachable, may clear on a later pass.
-pub fn read_failure(error: GetObjectError, (bucket, key): (&str, &str)) -> FinishError {
+pub(super) fn read_failure(error: GetObjectError, (bucket, key): (&str, &str)) -> FinishError {
     let lasting = matches!(
         error,
         GetObjectError::NoSuchKey
@@ -83,7 +83,11 @@ pub struct FinishScope {
 }
 
 impl FinishScope {
-    pub fn authorize(&self, (group, bucket, key): (Ulid, &str, &str), write: bool) -> IoCall {
+    pub(super) fn authorize(
+        &self,
+        (group, bucket, key): (Ulid, &str, &str),
+        write: bool,
+    ) -> IoCall {
         let (realm, node) = self.ids;
         let path = object_permission_path(realm, group, node, bucket, key);
         let permission = match write {
@@ -101,7 +105,11 @@ impl FinishScope {
     }
 
     /// Reads the exact `version` of `key`, the job's restrictions applied.
-    pub fn read(&self, (group, bucket, key): (Ulid, &str, &str), version: Option<Ulid>) -> IoCall {
+    pub(super) fn read(
+        &self,
+        (group, bucket, key): (Ulid, &str, &str),
+        version: Option<Ulid>,
+    ) -> IoCall {
         let (realm_id, node_id) = self.ids;
         let get = GetObjectOperation::new(GetObjectInput {
             bucket: bucket.to_string(),
@@ -118,7 +126,7 @@ impl FinishScope {
 }
 
 /// Reads a stream to its end.
-pub fn collect(read: GetObjectResult) -> IoCall {
+pub(super) fn collect(read: GetObjectResult) -> IoCall {
     Effect::blob(BlobEffect::CollectStream {
         blob: read.blob,
         limit: None,
@@ -126,7 +134,7 @@ pub fn collect(read: GetObjectResult) -> IoCall {
     .into()
 }
 
-pub fn collected(result: IoResult) -> Result<Vec<u8>, FinishError> {
+pub(super) fn collected(result: IoResult) -> Result<Vec<u8>, FinishError> {
     match result.blob()? {
         BlobEvent::StreamCollected { bytes: Ok(bytes) } => Ok(bytes),
         BlobEvent::StreamCollected { bytes: Err(reason) } => Err(retry(reason)),
@@ -137,14 +145,20 @@ pub fn collected(result: IoResult) -> Result<Vec<u8>, FinishError> {
 /// The quota, routing and placement gate every write of one finish shares.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PutPlan {
-    pub quota: Option<u64>,
-    pub routing: RoutingSnapshot,
-    pub gate: Option<GateContext>,
+    pub(super) quota: Option<u64>,
+    pub(super) routing: RoutingSnapshot,
+    pub(super) gate: Option<GateContext>,
 }
 
 impl PutPlan {
     /// The create-only catalog write of `body` to `key` of the table bucket.
-    pub fn put(&self, scope: &FinishScope, key: &str, body: Body, size: u64) -> PutObjectOperation {
+    pub(super) fn put(
+        &self,
+        scope: &FinishScope,
+        key: &str,
+        body: Body,
+        size: u64,
+    ) -> PutObjectOperation {
         let (realm_id, node_id) = scope.ids;
         let mut put = PutObjectOperation::new(PutObjectConfig {
             user_id: scope.auth.user_id,
@@ -178,7 +192,7 @@ impl PutPlan {
     }
 }
 
-pub type Body = BackendStream<Result<Bytes, StreamError>>;
+pub(super) type Body = BackendStream<Result<Bytes, StreamError>>;
 
 #[derive(Debug, PartialEq)]
 enum StoreStep {
@@ -197,7 +211,12 @@ pub struct StoreObjectOperation {
 }
 
 impl StoreObjectOperation {
-    pub fn new(scope: &FinishScope, plan: &PutPlan, key: &str, (body, size): (Body, u64)) -> Self {
+    pub(super) fn new(
+        scope: &FinishScope,
+        plan: &PutPlan,
+        key: &str,
+        (body, size): (Body, u64),
+    ) -> Self {
         Self {
             put: Some(plan.put(scope, key, body, size)),
             scope: scope.clone(),
@@ -206,7 +225,7 @@ impl StoreObjectOperation {
         }
     }
 
-    pub fn bytes(scope: &FinishScope, plan: &PutPlan, key: &str, bytes: Vec<u8>) -> Self {
+    pub(super) fn bytes(scope: &FinishScope, plan: &PutPlan, key: &str, bytes: Vec<u8>) -> Self {
         let size = bytes.len() as u64;
         Self::new(
             scope,
@@ -267,7 +286,7 @@ impl Operation for StoreObjectOperation {
 
 /// The node's own worker read of the folder `root` of the table, which the finish has checked
 /// the caller may write.
-pub fn table_read(scope: &FinishScope, root: String, now_ms: u64) -> QueryGrant {
+pub(super) fn table_read(scope: &FinishScope, root: String, now_ms: u64) -> QueryGrant {
     QueryGrant {
         auth: scope.auth.clone(),
         reads: vec![ReadScope {
