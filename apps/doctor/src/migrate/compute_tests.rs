@@ -163,8 +163,8 @@ fn user() -> UserId {
 
 /// `value` as alpha.206 stored it: without the execution spec's empty backend name.
 fn without_name(value: &[u8]) -> Vec<u8> {
-    // Alpha.206 stored neither the backend name nor the target node: two empty options.
-    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 2)
+    // Alpha.206 stored no backend name, target node or table job: three empty options.
+    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 3)
 }
 
 fn spec_row() -> Vec<u8> {
