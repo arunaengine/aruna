@@ -203,6 +203,7 @@ fn session_spec() -> ExecutionSpec {
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
         target_node_id: None,
+        table_job: None,
     }
 }
 

@@ -284,6 +284,7 @@ fn job_spec(
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::Reject,
         target_node_id: draft.target_node_id,
+        table_job: None,
     }
 }
 

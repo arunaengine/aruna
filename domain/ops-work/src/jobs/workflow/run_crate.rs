@@ -1431,6 +1431,7 @@ mod pure_tests {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             target_node_id: None,
+            table_job: None,
         };
         let job_id = JobId::from_bytes([5; 16]);
         let mut record = JobRecord::new(

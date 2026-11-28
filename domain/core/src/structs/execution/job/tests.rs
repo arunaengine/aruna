@@ -387,6 +387,7 @@ fn resolves_workspace_outputs() {
         collision_policy: Default::default(),
         backend: None,
         target_node_id: None,
+        table_job: None,
     };
 
     spec.resolve_outputs("ws-job", node_id);
@@ -746,6 +747,7 @@ fn sample_spec() -> LogicalJobSpec {
             collision_policy: Default::default(),
             backend: None,
             target_node_id: None,
+            table_job: None,
         },
         request_digest: [1u8; 32],
         spec_digest: [0u8; 32],
@@ -965,15 +967,15 @@ fn canonical_encodings() {
         digests,
         [
             "2e3adfb3440145e2f0acf7dcac006c00cdbccb0fa8df37b935fc0ba4055993d2",
-            "fb4e3cb6bbf40aa4e834f315db5471d341ebfc432f680b0311da67918aabadb2",
+            "b12593fde01f590ee852367e894ace5de34dbaae0ea7aba66755556ee9df3d8b",
             "dbf2e891f86ecc501865cc534fc54319e31258b38e83a3b5787cabe98d466547",
-            "d36c4481a999c27288876fa63fe4fd669bb3ffd6aa52b633137f098cd553d886",
-            "465c3d40e4b72b902ee764d473366d865a764ff89884be5baea061feff73829a",
-            "67212680b9868df5ccd24bb7a490571cce4836cb135d4d4ef74a21a24fbd7172",
-            "5e7dad5460b875d7be4d03f782f3306905fbf86a48c5239df5ff788a46d371fa",
-            "2069bcd14cc0492cb078c85eaf4500cb7fa74a1be2c1aa25c7889441fc0e70b6",
-            "7be80b7df9e45e90b7673c64c6557a9f4f8c746213476ad1b411d13cb76a24e1",
-            "766f6cdd58b08146d225c286f296b31deb182167913ca070500e3d9a7cc50e4e",
+            "c0e67d61b26cb0e9c005d79a20e63f4da8f08388497bc7e4248bf49916d62654",
+            "060db57d071ce2b488647239115bed2a7fcec46cc243b8d08013c163ac749bb0",
+            "6465f326b702a46e89e643d6a58323184d5dca31ce09d85da3bd98a924914314",
+            "2a34b6a80a6dd55f3884c12aa7a22d2fbf2ecac6ff57fc14a0b170e4e21bbe9b",
+            "438a9944c7f58c8b6249b93150b027424389d3e1790cae25f1c33dc1426e1111",
+            "f8dcb9e3efc39129fc07eded71ac3fb623f1bb0149ba209dc325a0a629706bf9",
+            "b664afcbd2e26182847c168d6f1d17763d4161eccfa4fcb2d6533051176eed26",
             "4fc7a54b9e841491ec560e5aa7d9c7559b9bbdb966cb63dc7e97a0d93ad64894",
         ]
     );

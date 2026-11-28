@@ -340,6 +340,8 @@ pub struct ExecutionSpec {
     pub backend: Option<String>,
     /// The node the run must execute on, set only by the server for table writes.
     pub target_node_id: Option<crate::id::NodeId>,
+    /// The table commit the run finishes with, set only by the server's table job routes.
+    pub table_job: Option<crate::structs::storage::table_job::TableJob>,
 }
 
 /// Exact source details resolved at ingress and carried into the stored job

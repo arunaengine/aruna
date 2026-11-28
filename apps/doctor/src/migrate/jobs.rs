@@ -916,6 +916,7 @@ mod tests {
             collision_policy: Default::default(),
             backend: None,
             target_node_id: None,
+            table_job: None,
         }
     }
 

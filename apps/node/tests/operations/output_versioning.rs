@@ -185,6 +185,7 @@ fn execution_spec(group_id: GroupId) -> ExecutionSpec {
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         target_node_id: None,
+        table_job: None,
     }
 }
 

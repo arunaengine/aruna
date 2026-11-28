@@ -654,6 +654,7 @@ fn spec_record(realm_id: RealmId, family: JobFamilyId, group_id: Ulid) -> JobRec
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             target_node_id: None,
+            table_job: None,
         },
         request_digest: family.request_digest,
         spec_digest: [0u8; 32],

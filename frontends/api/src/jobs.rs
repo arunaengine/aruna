@@ -334,6 +334,7 @@ pub(crate) async fn admit_execution(
         output_prefixes,
         collision_policy: collision_policy(command.collision_policy),
         target_node_id: None,
+        table_job: None,
     };
     if auth.path_restrictions.is_some() {
         restricted_scope(state, &auth, &spec, workspace_bucket.as_deref(), extras).await?;

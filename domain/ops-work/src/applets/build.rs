@@ -296,6 +296,7 @@ pub fn build_spec(staged: &Staged, build_id: Ulid, settings: &BuildingSettings) 
         collision_policy: Default::default(),
         backend: Some(settings.backend.clone()),
         target_node_id: None,
+        table_job: None,
     }
 }
 

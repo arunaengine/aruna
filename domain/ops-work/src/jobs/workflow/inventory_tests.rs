@@ -53,6 +53,7 @@ fn spec(prefixes: &[&str]) -> ExecutionSpec {
         output_prefixes: prefixes.iter().map(|prefix| prefix.to_string()).collect(),
         collision_policy: Default::default(),
         target_node_id: None,
+        table_job: None,
     }
 }
 

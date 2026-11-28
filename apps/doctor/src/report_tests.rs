@@ -75,6 +75,7 @@ fn execution() -> JobPayload {
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
         target_node_id: None,
+        table_job: None,
     })
 }
 

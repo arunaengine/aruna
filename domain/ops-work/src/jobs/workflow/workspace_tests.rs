@@ -116,6 +116,7 @@ fn spec(output_prefixes: Vec<String>) -> ExecutionSpec {
         output_prefixes,
         collision_policy: Default::default(),
         target_node_id: None,
+        table_job: None,
     }
 }
 

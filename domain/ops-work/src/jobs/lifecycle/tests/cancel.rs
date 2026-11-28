@@ -403,6 +403,7 @@ async fn unrecorded_deletion_kept() {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             target_node_id: None,
+            table_job: None,
         };
         let payload = JobPayload::Execution(spec);
         let mut record = JobRecord::new(job_id, payload, user(), node, 1_000, 1_000, None);

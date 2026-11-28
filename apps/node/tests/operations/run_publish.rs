@@ -150,6 +150,7 @@ async fn finished_run(
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         target_node_id: None,
+        table_job: None,
     };
     let mut record = JobRecord::new(
         job_id,

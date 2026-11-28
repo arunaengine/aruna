@@ -267,6 +267,7 @@ async fn claimed(seed: &SeedNode, lake: &Lake, table: &TableJob) -> TestResult<(
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         target_node_id: Some(node_id),
+        table_job: None,
     };
     let now = unix_timestamp_millis();
     let payload = JobPayload::Execution(spec);
