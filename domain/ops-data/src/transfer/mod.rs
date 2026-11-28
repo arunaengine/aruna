@@ -11,6 +11,7 @@ pub mod bucket_jobs;
 pub mod bucket_storage;
 pub mod change;
 pub mod charged_ranges;
+pub mod collect;
 pub mod copy;
 pub mod create;
 pub mod discovery;

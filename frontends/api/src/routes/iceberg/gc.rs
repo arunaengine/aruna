@@ -11,11 +11,9 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::listing::ListVersionsItem;
-use aruna_core::structs::storage::release::MembershipQuery;
 use aruna_core::structs::storage::table_bucket::{
-    RetiredKind, RetirementEntry, TABLES_PREFIX, TableClass, TableWrite, pointer_key, table_root,
+    TABLES_PREFIX, TableClass, TableWrite, pointer_key,
 };
-use aruna_core::types::Key;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::bucket::table::{
     DropRetirementsOperation, HeadRowOperation, LedgerTablesOperation, ListTablesOperation,
@@ -23,6 +21,7 @@ use aruna_ops_data::s3::bucket::table::{
 };
 use aruna_ops_data::s3::object::delete::DeleteObjectError;
 use aruna_ops_data::s3::object::versions::{ListVersionsInput, ListVersionsOperation};
+use aruna_ops_data::transfer::collect::{Kept, Ledger, select};
 use aruna_ops_data::transfer::unpinned::{
     PurgeOutcome, PurgeVersionsInput, PurgeVersionsOperation,
 };
@@ -340,93 +339,6 @@ async fn versions(
         }
         (key_marker, version_id_marker) = (page.next_key_marker, page.next_version_marker);
     }
-}
-
-/// What the retirement ledger keeps for one table, and its entries whose grace has passed.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Ledger {
-    /// Replaced metadata in grace: it and everything it reaches stay.
-    pub metadata: Vec<String>,
-    /// Manifest lists a commit in grace expired.
-    pub lists: Vec<String>,
-    /// Roots of incarnations dropped in grace, kept whole.
-    pub roots: Vec<String>,
-    pub matured: Vec<Key>,
-}
-
-impl Ledger {
-    /// Sorts one page of a table's entries: an entry keeps its files for the grace from the time
-    /// it was retired, whatever age the files have.
-    pub(crate) fn add(&mut self, rows: Vec<(Key, RetirementEntry)>, (grace_ms, now): (u64, u64)) {
-        for (key, entry) in rows {
-            if now.saturating_sub(entry.retired_at_ms) >= grace_ms {
-                self.matured.push(key);
-                continue;
-            }
-            match entry.kind {
-                RetiredKind::ReplacedMetadata => {
-                    self.metadata.push(entry.metadata_location);
-                    self.lists.extend(entry.removed_manifest_lists);
-                }
-                RetiredKind::DroppedTable => {
-                    let root = table_root(&entry.namespace, &entry.table, &entry.table_uuid);
-                    self.roots.push(root);
-                }
-            }
-        }
-    }
-}
-
-/// What a collection keeps whatever its age: the pointer head, the protected keys and every
-/// key below a retired root still in grace.
-pub(crate) struct Kept<'a> {
-    pub pointer: &'a str,
-    pub protected: &'a BTreeSet<String>,
-    pub roots: &'a [String],
-}
-
-/// The versions to purge and how many stay: a version goes once it is older than the grace and
-/// nothing keeps it. The current pointer head stays, live or a delete marker, so a dropped
-/// table never comes back by promoting an older pointer.
-pub(crate) fn select(
-    items: Vec<ListVersionsItem>,
-    kept: &Kept<'_>,
-    (grace_ms, now): (u64, u64),
-) -> (Vec<MembershipQuery>, usize) {
-    let mut candidates = Vec::new();
-    let mut retained = 0;
-    for item in items {
-        let (key, version_id, latest, created) = match item {
-            ListVersionsItem::Version {
-                key,
-                version_id,
-                is_latest,
-                created_at,
-                ..
-            }
-            | ListVersionsItem::DeleteMarker {
-                key,
-                version_id,
-                is_latest,
-                created_at,
-            } => (key, version_id, is_latest, created_at),
-        };
-        let created = created
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let young = created.as_millis() as u64 + grace_ms > now;
-        let keeps = match key == kept.pointer {
-            true => latest,
-            false => kept.protected.contains(&key),
-        };
-        let rooted = kept.roots.iter().any(|root| key.starts_with(root.as_str()));
-        if keeps || rooted || young {
-            retained += 1;
-        } else {
-            candidates.push(MembershipQuery { key, version_id });
-        }
-    }
-    (candidates, retained)
 }
 
 #[cfg(test)]
