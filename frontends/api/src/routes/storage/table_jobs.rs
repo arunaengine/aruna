@@ -36,6 +36,7 @@ use crate::mcp::data::store_stream;
 use crate::routes::iceberg::refuse_table;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::features::Feature;
+use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(submit_sql_job))
@@ -222,10 +223,10 @@ pub(super) async fn submit(
         (HashMap::new(), true),
         |op| op,
     );
-    let version = stored.await?.version_id.to_string();
+    let stored_version = stored.await?.version_id;
     if let Some(InputSource::S3 { version_id, .. }) = job.inputs.first_mut().map(|i| &mut i.source)
     {
-        *version_id = Some(version);
+        *version_id = Some(stored_version.to_string());
     }
     let spec = job;
     let realm = RealmSubmit {
@@ -233,8 +234,18 @@ pub(super) async fn submit(
         workspace_mode: WorkspaceMode::None,
         workspace_bucket: None,
     };
-    let accepted = submit_realm(state, auth, bearer, spec, realm).await;
-    let accepted = accepted.map_err(job_error)?;
+    let accepted = match submit_realm(state, auth, bearer, spec, realm).await {
+        Ok(accepted) => accepted,
+        Err(error) => {
+            let error = job_error(error);
+            // A refusal for good leaves no spec behind, so a retry with the same prefix works.
+            if error.status_code().is_client_error() {
+                let spec_file = (bucket.as_str(), key.as_str());
+                remove_spec(state, auth, (&info, spec_file), stored_version).await;
+            }
+            return Err(error);
+        }
+    };
     Ok(QueryJobAccepted {
         job_id: accepted.job_id.to_string(),
         state: accepted.state,
@@ -293,6 +304,31 @@ fn job_spec(
         collision_policy: CollisionPolicy::Reject,
         target_node_id: draft.target_node_id,
         table_job: None,
+    }
+}
+
+/// Deletes exactly the stored spec version of a refused job; best effort.
+async fn remove_spec(
+    state: &ServerState,
+    auth: &AuthContext,
+    (info, (bucket, key)): (
+        &aruna_core::structs::storage::blob::BucketInfo,
+        (&str, &str),
+    ),
+    version_id: Ulid,
+) {
+    let delete = DeleteObjectOperation::new(DeleteObjectInput {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        version_id: Some(version_id),
+        group_id: info.group_id,
+        realm_id: state.get_realm_id(),
+        node_id: state.get_node_id(),
+        deleted_by: auth.user_id,
+    })
+    .with_restrictions(auth.path_restrictions.clone());
+    if let Err(error) = aruna_runner::driver::drive(delete, state.get_ctx().as_ref()).await {
+        tracing::warn!(%bucket, %key, %error, "A refused job's spec file stays");
     }
 }
 
