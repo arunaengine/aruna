@@ -23,7 +23,9 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::user::id::UserId;
-use aruna_core::user::validation::EMAIL_HASH_ATTRIBUTE;
+use aruna_core::user::validation::{
+    EMAIL_ATTRIBUTE, EMAIL_HASH_ATTRIBUTE, validate_attribute_value,
+};
 use byteview::ByteView;
 use std::collections::BTreeSet;
 use thiserror::Error;
@@ -42,6 +44,8 @@ pub struct ResolveOidcInput {
     pub user_id: UserId,
     /// Hash of the email the issuer marked verified; only such an identity hears of a match.
     pub email_hash: Option<String>,
+    /// Email address from OIDC claims, stored as the initial `email` attribute on creation.
+    pub email: Option<String>,
     /// The person chose a new account although an existing one may be theirs.
     pub create_new: bool,
 }
@@ -173,17 +177,21 @@ impl ResolveOidcOperation {
 
     fn create_user(&mut self) -> ResolveTurn {
         let subject_id = self.subject_key()?;
+        let mut attributes: std::collections::HashMap<String, String> = self
+            .input
+            .email_hash
+            .iter()
+            .map(|hash| (EMAIL_HASH_ATTRIBUTE.to_string(), hash.clone()))
+            .collect();
+        if let Some(email) = valid_email(self.input.email.as_deref()) {
+            attributes.insert(EMAIL_ATTRIBUTE.to_string(), email);
+        }
         let user = User {
             user_id: self.input.user_id,
             name: self.input.name.clone(),
             subject_ids: vec![subject_id.clone()],
             alias_user_ids: Default::default(),
-            attributes: self
-                .input
-                .email_hash
-                .iter()
-                .map(|hash| (EMAIL_HASH_ATTRIBUTE.to_string(), hash.clone()))
-                .collect(),
+            attributes,
         };
         let document_target = DocumentTarget::User {
             user_id: self.input.user_id,
@@ -341,6 +349,14 @@ fn may_match(user: &User, name: &str, email_hash: &str) -> bool {
             == Some(email_hash)
 }
 
+fn valid_email(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || validate_attribute_value(EMAIL_ATTRIBUTE, trimmed).is_err() {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
 fn seed_admin_events(
     state: &mut AdminDocumentState,
     input: &ResolveOidcInput,
@@ -348,14 +364,20 @@ fn seed_admin_events(
     ids: &mut IdMint,
     now_ms: u64,
 ) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
-    let mut events = Vec::with_capacity(3);
-    let email = input
+    let mut events = Vec::with_capacity(4);
+    let email_hash = input
         .email_hash
         .iter()
         .map(|hash| AdminDocumentOperation::UserAttributeSet {
             key: EMAIL_HASH_ATTRIBUTE.to_string(),
             value: hash.clone(),
         });
+    let email = valid_email(input.email.as_deref()).map(|address| {
+        AdminDocumentOperation::UserAttributeSet {
+            key: EMAIL_ATTRIBUTE.to_string(),
+            value: address,
+        }
+    });
     for operation in [
         AdminDocumentOperation::UserNameSet {
             name: input.name.clone(),
@@ -363,6 +385,7 @@ fn seed_admin_events(
         AdminDocumentOperation::SubjectIdAdded { subject_id },
     ]
     .into_iter()
+    .chain(email_hash)
     .chain(email)
     {
         let event = state.apply_operation(&input.actor, operation, ids.mint(now_ms))?;
@@ -467,6 +490,7 @@ mod tests {
             name: "alice".to_string(),
             user_id,
             email_hash: None,
+            email: None,
             create_new: false,
         });
         let expected_user = User {
@@ -588,6 +612,7 @@ mod tests {
             name: "carol".to_string(),
             user_id,
             email_hash: None,
+            email: None,
             create_new: false,
         });
         let document_target = DocumentTarget::User { user_id };
@@ -642,6 +667,7 @@ mod tests {
             name: "ignored".to_string(),
             user_id: UserId::local(Ulid::generate(), realm_id),
             email_hash: None,
+            email: None,
             create_new: false,
         });
 
@@ -682,6 +708,7 @@ mod tests {
             name: "Someone".to_string(),
             user_id: UserId::local(Ulid::generate(), realm_id),
             email_hash: Some("hash".to_string()),
+            email: None,
             create_new: false,
         });
         let turn = answer_subject(&mut operation, None);
@@ -728,6 +755,7 @@ mod tests {
             name: "Aruna Admin".to_string(),
             user_id: UserId::local(Ulid::generate(), realm_id),
             email_hash: Some("hash".to_string()),
+            email: None,
             create_new: false,
         });
 
@@ -738,5 +766,71 @@ mod tests {
             operation.next(IoResult::Values(vec![Some(value.into())])),
             Ok(Next::Done(existing_user))
         );
+    }
+
+    #[test]
+    fn stores_initial_email() {
+        let realm_id = aruna_core::structs::identity::realm::RealmId([4u8; 32]);
+        let actor = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[7u8; 32]).public(),
+            user_id: UserId::nil(realm_id),
+            realm_id,
+        };
+        let user_id = UserId::local(Ulid::generate(), realm_id);
+        let mut operation = ResolveOidcOperation::new(ResolveOidcInput {
+            actor: actor.clone(),
+            issuer: "https://issuer.example".to_string(),
+            subject_id: "subject-email".to_string(),
+            name: "Alice Example".to_string(),
+            user_id,
+            email_hash: Some("verified-hash".to_string()),
+            email: Some("  alice@example.org  ".to_string()),
+            create_new: true,
+        });
+        let writes = write_call(answer_subject(&mut operation, None));
+        let user_write = writes
+            .iter()
+            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+            .unwrap();
+        let stored_user = User::from_bytes(user_write.2.as_ref()).unwrap();
+        assert_eq!(
+            stored_user
+                .attributes
+                .get(super::EMAIL_ATTRIBUTE)
+                .map(String::as_str),
+            Some("alice@example.org")
+        );
+        assert_eq!(
+            stored_user
+                .attributes
+                .get(super::EMAIL_HASH_ATTRIBUTE)
+                .map(String::as_str),
+            Some("verified-hash")
+        );
+        let state_write = writes
+            .iter()
+            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
+            .unwrap();
+        let state: AdminDocumentState = postcard::from_bytes(state_write.2.as_ref()).unwrap();
+        assert_eq!(state.applied_event_ids.len(), 4);
+
+        // Control characters in email are ignored instead of failing registration.
+        let mut bad = ResolveOidcOperation::new(ResolveOidcInput {
+            actor,
+            issuer: "https://issuer.example".to_string(),
+            subject_id: "subject-bad-email".to_string(),
+            name: "Bob".to_string(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            email_hash: None,
+            email: Some("bob\n@example.org".to_string()),
+            create_new: true,
+        });
+        let writes = write_call(answer_subject(&mut bad, None));
+        let user_write = writes
+            .iter()
+            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+            .unwrap();
+        let stored_user = User::from_bytes(user_write.2.as_ref()).unwrap();
+        assert!(!stored_user.attributes.contains_key(super::EMAIL_ATTRIBUTE));
     }
 }

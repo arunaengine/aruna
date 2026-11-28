@@ -42,6 +42,7 @@ async fn register(node: &TestNode, oidc: &str, create_new: bool) -> (StatusCode,
         .json(&RegisterUserRequest {
             onboarding_secret: None,
             create_new,
+            access_token: None,
         })
         .send()
         .await

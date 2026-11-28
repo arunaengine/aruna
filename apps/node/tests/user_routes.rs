@@ -370,6 +370,7 @@ async fn register_via_oidc(
         .json(&RegisterUserRequest {
             onboarding_secret,
             create_new: false,
+            access_token: None,
         })
         .send()
         .await
@@ -967,6 +968,7 @@ async fn registration_consumes_secret() {
         .json(&RegisterUserRequest {
             onboarding_secret: Some(onboarding_secret),
             create_new: false,
+            access_token: None,
         })
         .send()
         .await
@@ -1003,6 +1005,7 @@ async fn refuses_local_registration() {
         .json(&RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
+            access_token: None,
         })
         .send()
         .await
@@ -1021,6 +1024,7 @@ async fn register_status(node: &TestNode, oidc_token: &str, onboarding_secret: &
         .json(&RegisterUserRequest {
             onboarding_secret: Some(onboarding_secret.to_string()),
             create_new: false,
+            access_token: None,
         })
         .send()
         .await
@@ -1546,6 +1550,7 @@ async fn registered_user_token() {
         .json(&RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
+            access_token: None,
         })
         .send()
         .await
@@ -1619,6 +1624,7 @@ async fn second_provider_registers() {
         .json(&RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
+            access_token: None,
         })
         .send()
         .await

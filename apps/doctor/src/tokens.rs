@@ -149,6 +149,7 @@ async fn create_direct_token(bootstrap_secret: String) -> Result<String, CliErro
             name: "local-admin".to_string(),
             user_id,
             email_hash: None,
+            email: None,
             create_new: false,
         }),
         &driver_ctx,
@@ -325,6 +326,7 @@ async fn exchange_oidc_token(
         .json(&RegisterUserRequest {
             onboarding_secret: None,
             create_new: false,
+            access_token: None,
         })
         .send()
         .await?
@@ -356,6 +358,7 @@ async fn exchange_bootstrap_token(
         .json(&RegisterUserRequest {
             onboarding_secret: Some(onboarding_secret),
             create_new: false,
+            access_token: None,
         })
         .send()
         .await?
