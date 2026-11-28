@@ -178,6 +178,7 @@ pub async fn save_bundle(
 ) -> ServerResult<Json<SaveBundleResponse>> {
     let group_id = param_id(&body.group_id, "group_id")?;
     let spec = body.automation.spec.to_domain()?;
+    crate::routes::iceberg::refuse_tables(&state, spec.written_buckets()).await?;
     let workflow_id = body
         .workflow
         .workflow_id
