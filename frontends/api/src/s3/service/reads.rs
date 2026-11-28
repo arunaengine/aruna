@@ -21,6 +21,7 @@ use crate::s3::error::IntoS3Error;
 use crate::s3::util::{
     checksum_response_hashes, location_sse, map_checksum_type, parse_version_id, reject_sse,
 };
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::COPY_CONTEXT_HEADER;
 use aruna_ops_data::s3::object::attributes::{GetAttributesInput, GetAttributesOperation};
@@ -138,7 +139,12 @@ pub(super) async fn get_object(
     if let Err(aruna_ops_data::s3::object::get::GetObjectError::Link(linked)) = &result {
         let bucket = response_bucket.as_str();
         return adapter
-            .follow_get(&user_access, bucket, linked, link_read)
+            .follow_get(
+                (&user_access, req.extensions.get::<AuthContext>()),
+                bucket,
+                linked,
+                link_read,
+            )
             .await;
     }
     let result = result.map_err(IntoS3Error::into_s3_error);
@@ -438,7 +444,10 @@ pub(super) async fn head_object(
 
     // A link answers from its recorded target only to a caller who may read the target.
     if let Some(binding) = result.source_binding.as_ref() {
-        adapter.check_link(&user_access, &bucket, binding).await?;
+        let admitted = req.extensions.get::<AuthContext>();
+        adapter
+            .check_link((&user_access, admitted), &bucket, binding)
+            .await?;
     }
     // A reference answers from its source observation without opening a source read.
     let remote_info = if result.location.is_none() && result.source_metadata.is_none() {

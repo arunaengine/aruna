@@ -389,6 +389,8 @@ impl S3Access for AuthProvider {
 
         cx.extensions_mut().insert(extras);
         cx.extensions_mut().insert(user_access);
+        // Link reads authorize their target as this caller was admitted, session included.
+        cx.extensions_mut().insert(auth_context);
         if let Some(grant) = query_grant {
             cx.extensions_mut().insert(grant);
         }

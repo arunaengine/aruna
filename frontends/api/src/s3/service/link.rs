@@ -41,15 +41,20 @@ pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
 }
 
 impl ArunaS3Service {
-    /// The caller a link is followed for. A run's own credential reads the links of its own
-    /// workspace as the run's creator was admitted, which no path restriction narrowed.
-    async fn link_caller(&self, access: &UserAccess, bucket: &str) -> LinkCaller {
-        let mut auth = AuthContext {
+    /// The caller a link is followed for, as the request was admitted when it is known. A run's
+    /// own credential reads the links of its own workspace as the run's creator.
+    async fn link_caller(
+        &self,
+        access: &UserAccess,
+        bucket: &str,
+        admitted: Option<&AuthContext>,
+    ) -> LinkCaller {
+        let mut auth = admitted.cloned().unwrap_or_else(|| AuthContext {
             user_id: access.user_identity,
             realm_id: self.realm_id,
             path_restrictions: access.path_restrictions.clone(),
             session: None,
-        };
+        });
         if let Some(job_id) = credential_job_id(&access.access_key)
             && let Ok(Some(record)) = crate::job_service::read_job_record(&self.state, job_id).await
             && record.created_by == access.user_identity
@@ -71,14 +76,14 @@ impl ArunaS3Service {
     /// Refuses a link the caller may not read the target of; other versions pass.
     pub(super) async fn check_link(
         &self,
-        access: &UserAccess,
+        (access, admitted): (&UserAccess, Option<&AuthContext>),
         bucket: &str,
         binding: &VersionSourceBinding,
     ) -> S3Result<()> {
         let Some(target) = LinkTarget::of(binding, self.realm_id) else {
             return Ok(());
         };
-        let caller = self.link_caller(access, bucket).await;
+        let caller = self.link_caller(access, bucket, admitted).await;
         drive(
             HeadTargetOperation::new(&caller, &target, self.link_node()),
             &self.state,
@@ -91,7 +96,7 @@ impl ArunaS3Service {
     /// against the recorded target, so a read after a relink fails instead of mixing targets.
     pub(super) async fn follow_get(
         &self,
-        access: &UserAccess,
+        (access, admitted): (&UserAccess, Option<&AuthContext>),
         bucket: &str,
         linked: &(VersionSourceBinding, SourceMetadata),
         (range, if_match): (Option<s3s::dto::Range>, Option<ETagCondition>),
@@ -99,7 +104,7 @@ impl ArunaS3Service {
         let (binding, recorded) = linked;
         let target = LinkTarget::of(binding, self.realm_id)
             .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
-        let caller = self.link_caller(access, bucket).await;
+        let caller = self.link_caller(access, bucket, admitted).await;
         let conditional = matches!(if_match, Some(ETagCondition::ETag(_)));
         let held = if_match.as_ref().is_none_or(|condition| {
             super::writes::delete_if_match(condition).matches(recorded.etag.as_deref())
@@ -185,7 +190,7 @@ impl ArunaS3Service {
                 })?,
             None => self.node_id,
         };
-        let caller = self.link_caller(access, &req.input.bucket).await;
+        let caller = self.link_caller(access, &req.input.bucket, None).await;
         let source = LinkSource {
             node_id,
             bucket,
@@ -219,7 +224,7 @@ impl ArunaS3Service {
         bucket: &str,
     ) -> LinkCaller {
         match reader {
-            Some(access) => self.link_caller(access, bucket).await,
+            Some(access) => self.link_caller(access, bucket, None).await,
             None => LinkCaller {
                 auth: AuthContext::anonymous(self.realm_id),
                 credential: (String::new(), ulid::Ulid::nil(), u64::MAX),
@@ -329,7 +334,7 @@ impl ArunaS3Service {
         mut input: ListVersionsInput,
         hidden: Option<VersionCursor>,
     ) -> S3Result<ListVersionsResult> {
-        let caller = self.link_caller(access, &input.bucket).await;
+        let caller = self.link_caller(access, &input.bucket, None).await;
         let max = input
             .max_keys
             .unwrap_or(ListVersionsOperation::DEFAULT_MAX_KEYS);
