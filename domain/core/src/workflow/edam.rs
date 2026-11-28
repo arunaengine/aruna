@@ -83,11 +83,7 @@ pub fn edam_formats() -> &'static [EdamFormat] {
 }
 
 /// Searches EDAM format terms by case-insensitive whitespace words and pages by exclusive `id`.
-pub fn search_formats(
-    query: Option<&str>,
-    cursor: Option<&str>,
-    limit: usize,
-) -> EdamFormatPage {
+pub fn search_formats(query: Option<&str>, cursor: Option<&str>, limit: usize) -> EdamFormatPage {
     let words: Vec<String> = query
         .unwrap_or_default()
         .split_whitespace()
