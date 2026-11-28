@@ -39,7 +39,7 @@ use aruna_ops_data::s3::access::admit::{
 };
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
-use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation, S3Write};
 use aruna_ops_data::s3::session::S3SessionError;
 use aruna_ops_data::s3::session::get::GetS3Operation;
 use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
@@ -148,14 +148,7 @@ pub struct AuthProvider {
 
 /// The writes a query's result needs: one object, by a single request or by multipart.
 fn query_write(operation_name: &str) -> bool {
-    matches!(
-        operation_name,
-        "PutObject"
-            | "CreateMultipartUpload"
-            | "UploadPart"
-            | "CompleteMultipartUpload"
-            | "AbortMultipartUpload"
-    )
+    S3Write::parse(operation_name).is_some_and(S3Write::uploads)
 }
 
 /// The answer to an unknown or refused access key, the same for every kind of key.
@@ -324,8 +317,8 @@ impl S3Access for AuthProvider {
                 S3Path::Object { key, .. } => Some(key.to_string()),
                 _ => None,
             };
-            let version = (cx.uri().query().unwrap_or_default().split('&'))
-                .any(|pair| pair.starts_with("versionId="));
+            let query = cx.uri().query().unwrap_or_default().as_bytes();
+            let version = url::form_urlencoded::parse(query).any(|(name, _)| name == "versionId");
             let guard = BucketGuardOperation::for_s3(
                 bucket.as_str(),
                 &operation_name,
@@ -408,9 +401,9 @@ impl AuthProvider {
     async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
         let row = drive(ReadTableOperation::new(bucket), self.driver_ctx.as_ref()).await;
         let row = row.map_err(|error| s3_error!(InternalError, "{error}"))?;
-        let class = match operation {
-            "DeleteObject" => TableClass::ReleaseDelete,
-            "DeleteBucket" => TableClass::Teardown,
+        let class = match S3Write::parse(operation) {
+            Some(S3Write::DeleteObject) => TableClass::ReleaseDelete,
+            Some(S3Write::DeleteBucket) => TableClass::Teardown,
             _ => TableClass::DataOrMetadata,
         };
         Ok(row.map(|row| TableWrite {

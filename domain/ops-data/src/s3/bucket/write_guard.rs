@@ -44,12 +44,45 @@ pub struct BucketGuardOperation {
     /// Whether the folder row is read, after the offered directory row.
     folder: bool,
     /// The S3 write a table bucket checks against [`table_write_allowed`]; others refuse there.
-    s3: Option<S3Write>,
+    s3: Option<S3Request>,
+}
+
+/// The S3 writes a table bucket or a query result weighs, by their S3 operation name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum S3Write {
+    PutObject,
+    CreateUpload,
+    UploadPart,
+    CompleteUpload,
+    AbortUpload,
+    DeleteObject,
+    DeleteBucket,
+}
+
+impl S3Write {
+    /// The write an S3 operation name is; `None` for any other operation.
+    pub fn parse(operation: &str) -> Option<Self> {
+        Some(match operation {
+            "PutObject" => Self::PutObject,
+            "CreateMultipartUpload" => Self::CreateUpload,
+            "UploadPart" => Self::UploadPart,
+            "CompleteMultipartUpload" => Self::CompleteUpload,
+            "AbortMultipartUpload" => Self::AbortUpload,
+            "DeleteObject" => Self::DeleteObject,
+            "DeleteBucket" => Self::DeleteBucket,
+            _ => return None,
+        })
+    }
+
+    /// Whether the write uploads one object, by a single request or by multipart.
+    pub fn uploads(self) -> bool {
+        !matches!(self, Self::DeleteObject | Self::DeleteBucket)
+    }
 }
 
 /// One S3 write request: its operation, object key and whether it names a version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct S3Write {
+struct S3Request {
     operation: String,
     key: Option<String>,
     version: bool,
@@ -59,15 +92,11 @@ struct S3Write {
 /// table files created once, a release crate deleted by exact version, or the empty bucket.
 pub fn table_write_allowed(operation: &str, key: Option<&str>, version: bool) -> bool {
     let kind = key.and_then(key_kind);
-    match operation {
-        "PutObject"
-        | "CreateMultipartUpload"
-        | "UploadPart"
-        | "CompleteMultipartUpload"
-        | "AbortMultipartUpload" => kind == Some(KeyKind::TableFile),
-        "DeleteObject" => version && kind == Some(KeyKind::Release),
-        "DeleteBucket" => key.is_none(),
-        _ => false,
+    match S3Write::parse(operation) {
+        Some(S3Write::DeleteObject) => version && kind == Some(KeyKind::Release),
+        Some(S3Write::DeleteBucket) => key.is_none(),
+        Some(_) => kind == Some(KeyKind::TableFile),
+        None => false,
     }
 }
 
@@ -89,7 +118,7 @@ impl BucketGuardOperation {
         key: Option<&str>,
         version: bool,
     ) -> Self {
-        let s3 = S3Write {
+        let s3 = S3Request {
             operation: operation.to_string(),
             key: key.map(str::to_string),
             version,
