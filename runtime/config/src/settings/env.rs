@@ -337,6 +337,22 @@ pub(super) fn assistant_proxy_env(env: &dyn SettingsEnv) -> Result<bool, SetupEr
     }
 }
 
+/// Query jobs run the node image by digest, so every attempt runs the same build.
+pub(super) fn query_image_env(env: &dyn SettingsEnv) -> Result<Option<String>, SetupError> {
+    const KEY: &str = "ARUNA_QUERY_JOB_IMAGE";
+    let Some(image) = optional_nonempty_env(env, KEY)? else {
+        return Ok(None);
+    };
+    match aruna_core::applet::settings::image_pinned(&image) {
+        true => Ok(Some(image)),
+        false => Err(invalid_config_value(
+            KEY,
+            image,
+            "expected an image@sha256:digest",
+        )),
+    }
+}
+
 /// A comma-separated list of feature keys; an unknown key fails the start.
 pub(super) fn disabled_features_env(
     env: &dyn SettingsEnv,

@@ -619,7 +619,8 @@ pub(crate) async fn run_planning(
     reads: Vec<(&BucketInfo, u128, &str, Vec<String>)>,
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let runner = state.query_runner().ok_or_else(|| {
+    let context = state.get_ctx();
+    let runner = context.query_handle.as_ref().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
     let mut scopes = Vec::new();
@@ -932,7 +933,8 @@ async fn result_scope(
 }
 
 async fn run(state: &ServerState, grant: QueryGrant, task: QueryTask) -> ServerResult<QueryOutput> {
-    let runner = state.query_runner().ok_or_else(|| {
+    let context = state.get_ctx();
+    let runner = context.query_handle.as_ref().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
     runner
@@ -947,7 +949,8 @@ pub(crate) async fn run_catalog(
     auth: &AuthContext,
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let runner = state.query_runner().ok_or_else(|| {
+    let context = state.get_ctx();
+    let runner = context.query_handle.as_ref().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
     let now = unix_ms();
@@ -971,7 +974,8 @@ pub(crate) async fn run_reading(
     (bucket, root): (&str, &str),
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let runner = state.query_runner().ok_or_else(|| {
+    let context = state.get_ctx();
+    let runner = context.query_handle.as_ref().ok_or_else(|| {
         ServerError::ServiceUnavailableReason("this node runs no query workers".into())
     })?;
     let mut grant = reading_grant(auth, None, scope, bucket, vec![root.to_string()]);

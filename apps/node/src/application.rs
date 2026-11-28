@@ -209,7 +209,7 @@ async fn run_node_owned(
     // binding, and background startup. Every failure and accepted cancellation
     // releases exactly this owner; only a completed handoff takes it apart.
     let mut on_drain = || signals.arm_escalation();
-    let resources = match startup::resources::acquire(&stop_token, &mut on_drain).await {
+    let mut resources = match startup::resources::acquire(&stop_token, &mut on_drain).await {
         Ok(Some(resources)) => resources,
         Ok(None) => return Ok(ProcessOutcome::StartupCancelled),
         Err(error) => return Err(error),
@@ -252,7 +252,7 @@ async fn run_node_owned(
     let bindings = match bind_servers(
         &resources.config,
         &resources.vfs,
-        resources.session_s3,
+        (resources.session_s3, resources.query.take()),
         resources.driver_ctx.clone(),
         resources.jobs_runtime.clone(),
         resources.metrics.clone(),
@@ -586,6 +586,7 @@ async fn release_unready(
         task_queues: _,
         usage_counters_rebuilt: _,
         session_s3: _,
+        query: _,
         monitoring,
         ops_handle,
         vfs: _,

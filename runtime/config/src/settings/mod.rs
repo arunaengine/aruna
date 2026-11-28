@@ -35,8 +35,8 @@ use env::{
     assistant_proxy_env, desktop_cors_env, disabled_features_env, event_recording_env,
     hang_limits_env, load_oidc_providers, load_sync_config, mcp_env, optional_nonempty_env,
     optional_public_url, parse_list_env, parse_node_labels, persist_policy_env, positive_u64_env,
-    rate_limits_env, registry_url_env, required_var, rocrate_limits_env, search_storage_env,
-    trusted_proxies_env,
+    query_image_env, rate_limits_env, registry_url_env, required_var, rocrate_limits_env,
+    search_storage_env, trusted_proxies_env,
 };
 use https::https_env;
 use portal::portal_config_env;
@@ -140,6 +140,8 @@ pub struct Settings {
     pub assistant_proxy: bool,
     /// Features `ARUNA_DISABLED_FEATURES` turns off on this node; nothing turns them on here.
     pub disabled_features: BTreeSet<Feature>,
+    /// `ARUNA_QUERY_JOB_IMAGE`: the node image query jobs run, pinned by its digest.
+    pub query_job_image: Option<String>,
     pub node_labels: BTreeMap<String, String>,
     pub node_location: Option<String>,
     pub node_weight: Option<u32>,
@@ -352,6 +354,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
     let portal = portal_config_env(env)?;
     let assistant_proxy = assistant_proxy_env(env)?;
     let disabled_features = disabled_features_env(env)?;
+    let query_job_image = query_image_env(env)?;
     let vfs = vfs_env(env, &storage_path)?;
     // The SPA is served from another origin than the API, so it cannot reach a
     // relative API path and needs the advertised one.
@@ -411,6 +414,7 @@ pub fn read_settings_from(env: &dyn SettingsEnv) -> Result<Settings, SetupError>
         portal,
         assistant_proxy,
         disabled_features,
+        query_job_image,
         node_labels,
         node_location,
         node_weight,

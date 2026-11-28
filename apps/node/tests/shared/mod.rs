@@ -1062,19 +1062,23 @@ async fn spawn_seed_at(
     announce_realm_presence(context.as_ref(), &realm_id, net.node_id()).await?;
 
     let capabilities = NodeCapabilities::management_node(realm_signing_key)?;
+    // The REST state and every later run reach the workers through the driver context.
     #[cfg(feature = "query")]
-    let (runner, query) = {
+    let (context, query) = {
         let (runner, query) = spawn_query_workers(context.clone(), realm_id, net.node_id()).await?;
-        (Some(runner), Some(query))
+        let context = DriverContext {
+            query_handle: Some(runner),
+            ..context.as_ref().clone()
+        };
+        (Arc::new(context), Some(query))
     };
     #[cfg(not(feature = "query"))]
-    let (runner, query) = (None, None);
+    let query = None;
     let (base_url, state, server_task) = spawn_rest_server(
         context.clone(),
         realm_id,
         net.node_id(),
         capabilities.clone(),
-        runner,
     )
     .await?;
     let metrics = state.metrics();
@@ -1238,7 +1242,6 @@ async fn spawn_joiner_mode(
         config.realm_id,
         config.node_id,
         config.node_capabilities.clone(),
-        None,
     )
     .await?;
     let (s3, s3_task) = spawn_optional_s3(
@@ -1371,9 +1374,8 @@ async fn spawn_rest_server(
     realm_id: RealmId,
     node_id: iroh::PublicKey,
     capabilities: NodeCapabilities,
-    query: Option<Arc<dyn aruna_core::query::QueryRunner>>,
 ) -> TestResult<(String, Arc<ServerState>, JoinHandle<()>)> {
-    let mut state = ServerState::new(
+    let state = ServerState::new(
         context,
         realm_id,
         node_id,
@@ -1383,9 +1385,6 @@ async fn spawn_rest_server(
         aruna_runner::jobs::runtime::JobsRuntime::new(),
     )
     .await;
-    if let Some(runner) = query {
-        state = state.with_query_runner(runner);
-    }
     let state = Arc::new(state);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;

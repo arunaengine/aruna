@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
 use crate::portal;
+use crate::startup::query::PendingQuery;
 use aruna_config::settings::VfsSettings;
 use aruna_config::{Config, PortalConfig, StartupMode};
 
@@ -236,7 +237,7 @@ async fn bind_session_s3(
 pub(crate) async fn bind(
     config: &Config,
     vfs: &VfsSettings,
-    session_s3: Option<std::net::SocketAddr>,
+    (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
     driver_ctx: Arc<DriverContext>,
     jobs_runtime: Arc<JobsRuntime>,
     metrics: Arc<NodeMetrics>,
@@ -246,7 +247,7 @@ pub(crate) async fn bind(
     match started
         .bind_all(
             (config, vfs),
-            session_s3,
+            (session_s3, query),
             driver_ctx,
             jobs_runtime,
             metrics,
@@ -268,7 +269,7 @@ impl StartedListeners {
     async fn bind_all(
         &mut self,
         (config, vfs): (&Config, &VfsSettings),
-        session_s3: Option<std::net::SocketAddr>,
+        (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
         driver_ctx: Arc<DriverContext>,
         jobs_runtime: Arc<JobsRuntime>,
         metrics: Arc<NodeMetrics>,
@@ -352,13 +353,11 @@ impl StartedListeners {
                 }
             }
         }
-        #[cfg(feature = "query")]
-        let query_runner = {
-            let (runner, listener) =
-                crate::startup::query::bind(config, driver_ctx.clone(), metrics.clone()).await?;
-            started.query = Some(listener);
-            runner
-        };
+        if let Some(pending) = query {
+            let served =
+                crate::startup::query::serve(pending, config, driver_ctx.clone(), metrics.clone());
+            started.query = Some(served.await?);
+        }
         // One set of limits for every frontend, so another protocol or session never adds
         // to one user's allowance.
         let shared_limits = Arc::new(
@@ -443,19 +442,7 @@ impl StartedListeners {
         if let Some(tunnel) = smb_tunnel {
             state = state.with_smb_tunnel(tunnel);
         }
-        #[cfg(feature = "query")]
-        {
-            state = state.with_query_runner(query_runner);
-            // Query jobs run the node image by digest, so every attempt runs the same build.
-            let image = std::env::var(QUERY_IMAGE_VARIABLE).ok();
-            if image
-                .as_deref()
-                .is_some_and(|image| !aruna_api::server::state::pinned_image(image))
-            {
-                tracing::warn!("{QUERY_IMAGE_VARIABLE} names no image digest; query jobs stay off");
-            }
-            state = state.with_query_image(image);
-        }
+        state = state.with_query_image(config.query_job_image.clone());
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
         // Table collection needs the query workers, which the API state holds.
@@ -801,10 +788,6 @@ pub(crate) async fn session_s3_exit(handle: Option<&mut S3ServerHandle>) -> Stri
     }
 }
 
-/// The digest-pinned node image query jobs run `aruna query-job` from.
-#[cfg(feature = "query")]
-const QUERY_IMAGE_VARIABLE: &str = "ARUNA_QUERY_JOB_IMAGE";
-
 /// Commits finished table jobs through the API's catalog.
 pub(crate) struct CatalogFinisher(pub(crate) Arc<aruna_api::server::state::ServerState>);
 
@@ -838,6 +821,7 @@ fn spawn_table_sweep(state: Arc<aruna_api::server::state::ServerState>, shutdown
         }
     });
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,7 +1008,7 @@ mod tests {
         let error = match bind(
             &config,
             &VfsSettings::default(),
-            None,
+            (None, None),
             driver_ctx,
             JobsRuntime::new_paused(),
             std::sync::Arc::new(NodeMetrics::new()),
@@ -1125,7 +1109,7 @@ mod tests {
         match bind(
             config,
             &VfsSettings::default(),
-            None,
+            (None, None),
             driver_ctx,
             aruna_runner::jobs::runtime::JobsRuntime::new_paused(),
             std::sync::Arc::new(aruna_core::metrics::NodeMetrics::new()),
