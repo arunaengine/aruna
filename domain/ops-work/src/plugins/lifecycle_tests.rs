@@ -615,6 +615,34 @@ mod operations {
         };
         assert_eq!(remove.next(failed), Err(step));
     }
+
+    #[test]
+    fn remove_clears_requester() {
+        let mut blocked = fixtures::install();
+        blocked.state = InstallState::Blocked;
+        blocked.requested_by = Some(blocked.granted_by);
+        blocked.requested_at_ms = Some(4_200);
+        let mut remove = RemoveInstall::new(fixtures::caller(), blocked.install_id);
+        remove.first().unwrap();
+        assert!(is_child(&remove.next(loaded(&blocked))));
+        let RemovePhase::Marked(marked) = &remove.phase else {
+            panic!("marking removing stores the cleared install before teardown");
+        };
+        assert_eq!(marked.state, InstallState::Removing);
+        assert_eq!((marked.requested_by, marked.requested_at_ms), (None, None));
+        assert!(is_child(&remove.next(write_done())));
+        assert!(is_child(
+            &remove.next(child_result(Ok::<(), AccountError>(())))
+        ));
+        assert!(is_child(
+            &remove.next(child_result(Ok::<(), RulesFailure>(())))
+        ));
+        let Ok(Next::Done(gone)) = remove.next(write_done()) else {
+            panic!("the delete ends the removal");
+        };
+        assert_eq!(gone.state, InstallState::Removing);
+        assert_eq!((gone.requested_by, gone.requested_at_ms), (None, None));
+    }
 }
 
 fn conflicted() -> RemoveConflicted {

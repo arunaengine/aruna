@@ -614,6 +614,8 @@ impl Operation for RemoveInstall {
                 }
                 let mut next = current.clone();
                 next.state = InstallState::Removing;
+                next.requested_by = None;
+                next.requested_at_ms = None;
                 next.revision += 1;
                 let write = self.caller.write(Some(current.revision), &next, None);
                 self.phase = RemovePhase::Marked(Box::new(next));

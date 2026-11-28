@@ -1943,6 +1943,114 @@ async fn enriches_from_userinfo() {
     assert_eq!(enriched.email.as_deref(), Some("ada@example.org"));
     assert_eq!(enriched.verified_email.as_deref(), Some("ada@example.org"));
 
+    // An ID token with only a verified email still queries userinfo for the real display name.
+    #[derive(Serialize)]
+    struct EmailOnlyClaims {
+        sub: String,
+        iss: String,
+        aud: String,
+        exp: u64,
+        email: String,
+        email_verified: bool,
+    }
+    let email_only_token = encode(
+        &jwt_header,
+        &EmailOnlyClaims {
+            sub: "subject-ui".to_string(),
+            iss: issuer.to_string(),
+            aud: "aruna-client".to_string(),
+            exp: chrono::Utc::now().timestamp().max(0) as u64 + 600,
+            email: "ada@example.org".to_string(),
+            email_verified: true,
+        },
+        &encoding_key,
+    )
+    .unwrap();
+    let email_base = validator
+        .validate(&provider, &email_only_token)
+        .await
+        .unwrap();
+    assert_eq!(email_base.display_name, None);
+    assert_eq!(email_base.email.as_deref(), Some("ada@example.org"));
+    assert_eq!(
+        email_base.verified_email.as_deref(),
+        Some("ada@example.org")
+    );
+    let email_enriched = validator
+        .enrich_from_userinfo(&provider, email_base, "good-access-token")
+        .await;
+    assert_eq!(email_enriched.display_name.as_deref(), Some("Ada Lovelace"));
+
+    // A transport error after a valid-looking JSON prefix must degrade to the original identity.
+    let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken_addr = broken_listener.local_addr().unwrap();
+    let broken_discovery = format!("http://{broken_addr}/.well-known/openid-configuration");
+    let broken_userinfo = format!("http://{broken_addr}/userinfo");
+    let broken_issuer = "https://broken-userinfo.example";
+    let broken_doc = serde_json::json!({
+        "issuer": broken_issuer,
+        "jwks_uri": jwks_uri,
+        "userinfo_endpoint": broken_userinfo,
+    })
+    .to_string();
+    let broken_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut socket, _)) = broken_listener.accept().await else {
+                break;
+            };
+            let doc = broken_doc.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 2048];
+                let n = socket.read(&mut req).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&req[..n]);
+                if head.starts_with("GET /.well-known/openid-configuration") {
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        doc.len(),
+                        doc
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                } else {
+                    // Send a complete JSON prefix with a larger Content-Length, then drop socket.
+                    let prefix = r#"{"sub":"subject-ui","name":"Truncated"}"#;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        prefix.len() + 64,
+                        prefix
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+        }
+    });
+    let broken_provider = OidcProviderConfig {
+        id: "broken".to_string(),
+        issuer: broken_issuer.to_string(),
+        audience: "aruna-client".to_string(),
+        discovery_url: broken_discovery,
+    };
+    let broken_base = crate::auth::OidcIdentity {
+        issuer: broken_issuer.to_string(),
+        subject_id: "subject-ui".to_string(),
+        display_name: None,
+        auth_time: None,
+        email: None,
+        verified_email: None,
+    };
+    let broken_result = validator
+        .enrich_from_userinfo(&broken_provider, broken_base, "good-access-token")
+        .await;
+    assert_eq!(
+        (
+            broken_result.display_name,
+            broken_result.email,
+            broken_result.verified_email
+        ),
+        (None, None, None)
+    );
+    broken_task.abort();
+
     // Subject mismatch, redirects, 500s, and oversized responses degrade cleanly.
     for case in ["mismatch", "redirect", "oversized", "error"] {
         *mode.write().await = case.to_string();

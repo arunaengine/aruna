@@ -403,12 +403,27 @@ impl OidcValidator {
             return identity;
         }
         let mut body = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
-            if body.len() + chunk.len() > USERINFO_MAX_BYTES {
-                tracing::debug!(issuer = %provider.issuer, "OIDC userinfo body exceeded cap");
-                return identity;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > USERINFO_MAX_BYTES {
+                        tracing::debug!(
+                            issuer = %provider.issuer,
+                            "OIDC userinfo body exceeded cap"
+                        );
+                        return identity;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::debug!(
+                        issuer = %provider.issuer,
+                        "OIDC userinfo body read failed"
+                    );
+                    return identity;
+                }
             }
-            body.extend_from_slice(&chunk);
         }
         let Ok(claims) = serde_json::from_slice::<UserinfoClaims>(&body) else {
             tracing::debug!(issuer = %provider.issuer, "OIDC userinfo JSON decode failed");
@@ -431,7 +446,6 @@ impl OidcValidator {
                 claims.preferred_username.as_deref(),
                 claims.given_name.as_deref(),
                 claims.family_name.as_deref(),
-                claims.email.as_deref(),
             );
         }
         identity
@@ -506,7 +520,6 @@ fn profile_display_name(
     preferred_username: Option<&str>,
     given_name: Option<&str>,
     family_name: Option<&str>,
-    email: Option<&str>,
 ) -> Option<String> {
     trimmed_non_empty(name)
         .or_else(|| trimmed_non_empty(preferred_username))
@@ -520,7 +533,6 @@ fn profile_display_name(
                 _ => None,
             },
         )
-        .or_else(|| trimmed_non_empty(email))
 }
 
 fn oidc_display_name(claims: &OidcClaims) -> Option<String> {
@@ -529,7 +541,6 @@ fn oidc_display_name(claims: &OidcClaims) -> Option<String> {
         claims.preferred_username.as_deref(),
         claims.given_name.as_deref(),
         claims.family_name.as_deref(),
-        claims.email.as_deref(),
     )
 }
 

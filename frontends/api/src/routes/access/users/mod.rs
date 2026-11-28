@@ -711,7 +711,8 @@ async fn register_user(
     let name = oidc_identity
         .display_name
         .clone()
-        .unwrap_or(user_id.to_string());
+        .or_else(|| oidc_identity.email.clone())
+        .unwrap_or_else(|| user_id.to_string());
 
     let user = match request.onboarding_secret {
         Some(onboarding_secret) => {
