@@ -298,6 +298,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         Fixture {
             _storage_dir: storage_dir,
@@ -608,6 +609,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         assert_eq!(

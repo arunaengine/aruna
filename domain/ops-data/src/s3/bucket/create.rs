@@ -842,6 +842,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket_info = BucketInfo {
@@ -879,6 +880,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket_info = BucketInfo {
@@ -925,6 +927,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         // A replicated recreation carries the same record, creation time included.
         let bucket_info = BucketInfo {
@@ -981,6 +984,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let binding = aruna_core::structs::storage::distribution::DistributionBinding {
             set_id: Ulid::generate(),

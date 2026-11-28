@@ -796,6 +796,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let import_id = Ulid::from_parts(2, 2);
         let mut writes = record_writes(&deleting()).unwrap();
@@ -860,6 +861,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let import_id = Ulid::from_parts(2, 2);
         let intent = |mover| WriteIntent {

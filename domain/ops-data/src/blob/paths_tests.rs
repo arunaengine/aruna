@@ -25,6 +25,7 @@ async fn resolves_empty_hash() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(ResolvePathsOperation::new([1u8; 32]), &context)
@@ -46,6 +47,7 @@ async fn resolves_existing_aliases() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let hash = [8u8; 32];

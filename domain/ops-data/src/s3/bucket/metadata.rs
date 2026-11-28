@@ -235,6 +235,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let realm_id = RealmId::from_bytes([1; 32]);
         let admin = UserId::local(Ulid::from_bytes([2; 16]), realm_id);

@@ -73,6 +73,7 @@ async fn setup_with(capabilities: NodeCapabilities) -> Fixture {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     serve(dir, context, capabilities).await
 }
@@ -176,6 +177,7 @@ async fn local_setup() -> (Fixture, tokio::sync::mpsc::UnboundedReceiver<TaskKey
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let capabilities = NodeCapabilities::user_node(realm_id()).unwrap();
     (serve(dir, context, capabilities).await, fired)

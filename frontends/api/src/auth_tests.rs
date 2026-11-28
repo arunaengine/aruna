@@ -87,6 +87,7 @@ async fn canonical_blob_path() {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         }),
         realm_id,
         node_id,
@@ -348,6 +349,7 @@ async fn valid_token_required() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
     let realm_signing_key = generate_signing_key();
@@ -1002,6 +1004,7 @@ pub async fn test_token_capabilities() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
 
@@ -1194,6 +1197,7 @@ pub async fn unknown_user_rejected() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
 
@@ -1301,6 +1305,7 @@ pub async fn test_token_validation() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
 
@@ -1607,6 +1612,7 @@ async fn untrusted_issuers_rejected() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
 
@@ -1664,6 +1670,7 @@ async fn delegated_token_accepted() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         blob_handle: None,
     });
 

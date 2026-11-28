@@ -614,6 +614,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let group_id = Ulid::generate();
 
@@ -681,6 +682,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let group_id = Ulid::generate();
         let connector = |user: &str| SourceConnectorInput {
@@ -882,6 +884,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let group_id = Ulid::generate();
 
@@ -982,6 +985,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let created = drive(
             SourceConnectorOperation::new(SourceConnectorInput {

@@ -999,6 +999,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let realm_signing_key: SigningKey = generate_signing_key();

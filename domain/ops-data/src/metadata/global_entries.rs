@@ -466,6 +466,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let realm = RealmId::from_bytes([1; 32]);
         let version_id = seed(&context, "shared", true).await;

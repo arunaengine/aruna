@@ -140,6 +140,7 @@ pub(crate) async fn installed_setup() -> InstalledHarness {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let handler = Arc::new(
         OperationsTaskHandler::new(context.clone(), JobsRuntime::new()).with_outbox_limits(1, 1, 2),

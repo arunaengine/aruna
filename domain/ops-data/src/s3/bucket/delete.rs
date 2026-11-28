@@ -998,6 +998,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket = "bucket-a".to_string();
@@ -1121,6 +1122,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let bucket = "bucket-a".to_string();
         let info = BucketInfo {
@@ -1298,6 +1300,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket = "bucket-a".to_string();
@@ -1351,6 +1354,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let bucket = "ws-temporary".to_string();
         drive(
@@ -1472,6 +1476,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket = "bucket-a".to_string();
@@ -1541,6 +1546,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket = "bucket-a".to_string();

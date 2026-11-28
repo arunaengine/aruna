@@ -65,6 +65,7 @@ async fn build_state(realm_id: RealmId, node_id: NodeId) -> (TempDir, Arc<Server
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let state = ServerState::new(
         ctx,
@@ -109,6 +110,7 @@ async fn build_network_state(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let state = ServerState::new(
         ctx,

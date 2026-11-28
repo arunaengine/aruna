@@ -834,6 +834,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let record = registry_record(Ulid::from_parts(8, 1), "docs/tombstoned");
         write_entries(
@@ -902,6 +903,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let record = registry_record(Ulid::from_parts(9, 1), "docs/deleted");
         let index_key = aruna_core::storage_entries::iri_reference_key(
@@ -999,6 +1001,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         }
     }
 
@@ -1050,6 +1053,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let result = process_prune_batch(&context).await.expect("queue drains");
@@ -1081,6 +1085,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let result = process_prune_batch(&context)
@@ -1137,6 +1142,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let result = process_prune_batch(&context)

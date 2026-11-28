@@ -848,6 +848,7 @@ async fn spawn_metadata_node(realm_id: RealmId) -> DistributedMetadataNode {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let incoming = initialize_incoming_fixture(context.clone());
     let state = Arc::new(

@@ -226,6 +226,7 @@ async fn build_node(owner: UserId) -> (TempDir, Arc<ServerState>, JobId, DuplexS
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let job_id = JobId::from_bytes([3u8; 16]);
     let mut record = JobRecord::new(

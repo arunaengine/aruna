@@ -333,6 +333,7 @@ async fn build_node(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     Ok(Node {
         _root: root,

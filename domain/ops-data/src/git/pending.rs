@@ -415,6 +415,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let merge = PendingMerge {
             user_id: aruna_core::user::id::UserId::new(Ulid::from(1), RealmId([1; 32])),

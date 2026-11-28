@@ -741,6 +741,7 @@ async fn tombstones_old_families() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let now_ms = aruna_clock::unix_timestamp_millis();
     let status =

@@ -1050,6 +1050,7 @@ pub async fn spawn_node(realm_id: RealmId, kind: RealmNodeKind) -> TestResult<Te
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
 
     let incoming = initialize_incoming_fixture(context.clone());
@@ -1597,6 +1598,7 @@ pub async fn spawn_node_with(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
 
     let shutdown = Shutdown::new();
@@ -1995,6 +1997,7 @@ pub async fn spawn_replica_with(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: Some(jobs_runtime.clone()),
+        query_handle: None,
     });
     let shutdown = Shutdown::new();
     let incoming = if holder {

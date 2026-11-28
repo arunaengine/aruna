@@ -221,6 +221,7 @@ async fn spawn_node(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let incoming = initialize_incoming_fixture(driver_ctx.clone());
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();

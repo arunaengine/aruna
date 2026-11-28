@@ -194,6 +194,7 @@ fn test_context() -> (tempfile::TempDir, DriverContext) {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     (directory, context)
 }
@@ -241,6 +242,7 @@ async fn net_context() -> (tempfile::TempDir, DriverContext) {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     )
 }
@@ -386,6 +388,7 @@ async fn drive_commit_safe() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(MarkerAbortOperation { fail: false }, &context).await;
@@ -412,6 +415,7 @@ async fn drive_error_cleanup() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(MarkerAbortOperation { fail: true }, &context).await;
@@ -1028,6 +1032,7 @@ async fn deadline_runs_abort() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = crate::driver::drive_until(
@@ -1070,6 +1075,7 @@ pub async fn test_driver() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let operation = TestOperation::new();
@@ -1115,6 +1121,7 @@ async fn driver_preserves_fifo() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     assert!(drive(EffectOrderOperation, &context).await.is_err());
@@ -1197,6 +1204,7 @@ async fn driver_dispatches_staging() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let observed = drive(StagingDispatchOperation, &context)
@@ -1248,6 +1256,7 @@ fn suboperation_depth_enforced() {
                     outbound_handle: None,
                     vfs_handle: None,
                     jobs_runtime: None,
+                    query_handle: None,
                 };
 
                 let event = drive(RecursiveSubOperation, &context)
@@ -1280,6 +1289,7 @@ async fn bulk_skips_foreground() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     }
     .bulk();
     let read = StorageEffect::Read {
@@ -1368,6 +1378,7 @@ fn bare_context() -> DriverContext {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     }
 }
 
@@ -2177,6 +2188,7 @@ async fn hang_limit_answers() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let limits = HangLimits {
         storage: Some(Duration::from_secs(1)),

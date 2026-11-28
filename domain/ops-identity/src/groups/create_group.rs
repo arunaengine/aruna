@@ -743,6 +743,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let realm_id = aruna_core::structs::identity::realm::RealmId([0u8; 32]);
@@ -824,6 +825,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let realm_id = aruna_core::structs::identity::realm::RealmId([0u8; 32]);

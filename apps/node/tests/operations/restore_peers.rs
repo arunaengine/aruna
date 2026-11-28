@@ -75,6 +75,7 @@ async fn make_node(realm_id: RealmId, seed: u8) -> RecoveryNode {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let incoming = aruna::inbound::initialize_incoming_fixture(context.clone());
     RecoveryNode {

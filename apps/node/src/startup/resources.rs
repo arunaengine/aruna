@@ -562,6 +562,7 @@ async fn fill(
         outbound_handle: Some(aruna_egress::OutboundHandle::new(http, policy)),
         vfs_handle,
         jobs_runtime: Some(acquired.jobs_runtime.clone()),
+        query_handle: None,
     });
     // The driver context and the monitoring refresher it feeds are owned before
     // the ops listener can fail to bind.

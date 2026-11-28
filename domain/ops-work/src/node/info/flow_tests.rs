@@ -181,6 +181,7 @@ fn test_ctx() -> DriverContext {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     }
 }
 

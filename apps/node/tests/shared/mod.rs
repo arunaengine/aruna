@@ -1312,6 +1312,7 @@ async fn initialize_context(
         outbound_handle: None,
         vfs_handle,
         jobs_runtime: None,
+        query_handle: None,
     });
     // As at startup, the file servers recover their durable state before any task runs.
     if context.vfs_handle.is_some() {

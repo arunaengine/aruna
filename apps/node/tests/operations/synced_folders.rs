@@ -912,6 +912,7 @@ async fn recovers_interrupted_bind() -> TestResult<()> {
         net_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        query_handle: None,
         graph_handle: None,
         task_handle: None,
         ..(*device.context).clone()

@@ -51,6 +51,7 @@ async fn user_node() -> (tempfile::TempDir, Arc<ServerState>, AuthContext) {
                 outbound_handle: None,
                 vfs_handle: None,
                 jobs_runtime: None,
+                query_handle: None,
             }),
             realm_id,
             node_id,

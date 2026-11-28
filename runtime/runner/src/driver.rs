@@ -108,6 +108,8 @@ pub struct DriverContext {
     pub vfs_handle: Option<aruna_vfs::VfsHandle>,
     /// Local job runtime for signalling cancel tokens; `None` without a job runtime.
     pub jobs_runtime: Option<std::sync::Arc<crate::jobs::runtime::JobsRuntime>>,
+    /// Starts query workers; `None` on nodes built without them.
+    pub query_handle: Option<std::sync::Arc<dyn aruna_core::query::QueryRunner>>,
 }
 
 impl DriverContext {
@@ -123,6 +125,7 @@ impl DriverContext {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         }
     }
 
@@ -330,6 +333,7 @@ impl std::fmt::Debug for DriverContext {
             .field("outbound_handle", &self.outbound_handle.is_some())
             .field("vfs_handle", &self.vfs_handle.is_some())
             .field("jobs_runtime", &self.jobs_runtime.is_some())
+            .field("query_handle", &self.query_handle.is_some())
             .finish_non_exhaustive()
     }
 }

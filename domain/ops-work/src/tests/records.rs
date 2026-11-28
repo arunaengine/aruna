@@ -457,6 +457,7 @@ pub async fn context(config: &RealmConfigDocument, publisher: NodeId) -> (TempDi
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     )
 }

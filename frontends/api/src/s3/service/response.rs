@@ -438,6 +438,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let node_id = NodeId::from_bytes(&[0u8; 32]).unwrap();
         let service = ArunaS3Service::new(context, RealmId([7u8; 32]), node_id).await;

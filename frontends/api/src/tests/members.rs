@@ -212,6 +212,7 @@ async fn start(realm_id: RealmId, seed: u8) -> Started {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     Started {

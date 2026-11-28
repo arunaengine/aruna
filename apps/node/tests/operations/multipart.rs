@@ -97,6 +97,7 @@ async fn setup_context() -> TestContext {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     }
 }
@@ -1953,6 +1954,7 @@ async fn setup_s3_context() -> (TestContext, HashMap<String, String>) {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     };
     (context, config)

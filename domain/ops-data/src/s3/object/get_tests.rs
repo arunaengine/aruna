@@ -526,6 +526,7 @@ pub async fn test_get_object() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let operation = GetObjectOperation::new(GetObjectInput {
         bucket,
@@ -627,6 +628,7 @@ async fn routed_missing_blob() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let read = drive(
@@ -798,6 +800,7 @@ pub async fn hash_mismatch_rejected() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let operation = GetObjectOperation::new(GetObjectInput {
         bucket,
@@ -865,6 +868,7 @@ async fn bound_connector_used() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let bucket = "s3test".to_string();
@@ -1050,6 +1054,7 @@ async fn drift_creates_successor() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let version_id = Ulid::generate();
@@ -2109,6 +2114,7 @@ async fn historical_drift_fails() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let version_id = Ulid::generate();

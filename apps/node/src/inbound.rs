@@ -849,6 +849,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let documents = vec![evicted(1), evicted(2)];
         let (failed, receivers) = aruna_storage::storage::handle::StorageHandle::new();
@@ -939,6 +940,7 @@ mod tests {
                 outbound_handle: None,
                 vfs_handle: None,
                 jobs_runtime: None,
+                query_handle: None,
             }),
             RoCrateLimits::default(),
             JobsRuntime::new(),
@@ -1003,6 +1005,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         (net, context)
     }
@@ -1148,6 +1151,7 @@ mod tests {
                     outbound_handle: None,
                     vfs_handle: None,
                     jobs_runtime: None,
+                    query_handle: None,
                 }),
                 RoCrateLimits::default(),
                 JobsRuntime::new(),

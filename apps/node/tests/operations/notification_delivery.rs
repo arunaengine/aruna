@@ -349,6 +349,7 @@ async fn dispatch_proxies_nonholder() -> Result<(), Box<dyn std::error::Error>> 
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let unavailable = list_for_user(
         no_net.as_ref(),
@@ -557,6 +558,7 @@ async fn build_node(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: Some(jobs_runtime.clone()),
+        query_handle: None,
     });
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
     initialize_net_holder(
