@@ -1,5 +1,5 @@
 //! Reads the table bucket registration of a bucket, which admits table writes and binds them to
-//! the bucket incarnation, and lists the table buckets of a group page by page.
+//! the bucket incarnation, lists the table buckets of a group and pages a table's ledger.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,14 +7,15 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, JOB_KEYSPACE, S3_BUCKET_KEYSPACE,
-    TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+    TABLE_BUCKET_KEYSPACE, TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::job_record_key;
 use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableBucket, bucket_key, marker_prefix, namespace_key, namespace_marker,
+    RetirementEntry, TABLES_PREFIX, TableBucket, bucket_key, bucket_prefix, namespace_key,
+    namespace_marker, retired_table, table_prefix,
 };
 use aruna_core::types::{GroupId, Key, Value};
 use thiserror::Error;
@@ -24,7 +25,7 @@ use crate::s3::object::list::{
 };
 use crate::s3::object::lookup::{FoundVersion, VersionLookup, VersionLookupError};
 
-/// Registrations one listing page reads; markers between them are skipped.
+/// Rows one listing or ledger page reads.
 const PAGE_ROWS: usize = 256;
 
 #[derive(Debug, Error, PartialEq)]
@@ -183,7 +184,7 @@ impl Operation for ReadMarkerOperation {
     type Error = ReadTableError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
-        let space = TABLE_BUCKET_KEYSPACE.to_string();
+        let space = TABLE_MARKER_KEYSPACE.to_string();
         Ok(Next::Call(IoCall::Read(vec![(space, self.key.clone())])))
     }
 
@@ -347,46 +348,93 @@ impl Operation for CommitRowsOperation {
     }
 }
 
-/// Every retirement row of `bucket`, all pages of them.
+/// One page of the ledger rows of `namespace.table` in `bucket`, decoded, after a cursor; the
+/// next cursor if any is left. A row that does not decode fails the read.
 #[derive(Debug, PartialEq)]
 pub struct RetirementsOperation {
     prefix: Key,
-    rows: Vec<(Key, Value)>,
+    after: Option<Key>,
 }
 
-impl RetirementsOperation {
-    pub fn new(bucket: &str) -> Self {
-        Self {
-            prefix: marker_prefix(bucket).into(),
-            rows: Vec::new(),
-        }
-    }
+/// Ledger rows of one page and the key the next page starts after.
+pub type LedgerPage = (Vec<(Key, RetirementEntry)>, Option<Key>);
 
-    fn page(&self, after: Option<Key>) -> Next<Vec<(Key, Value)>> {
-        Next::Call(IoCall::Page {
-            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
-            prefix: self.prefix.clone(),
+impl RetirementsOperation {
+    pub fn new((bucket, namespace, table): (&str, &str, &str), after: Option<Key>) -> Self {
+        Self {
+            prefix: table_prefix(bucket, namespace, table).into(),
             after,
-            limit: PAGE_ROWS,
-        })
+        }
     }
 }
 
 impl Operation for RetirementsOperation {
-    type Output = Vec<(Key, Value)>;
+    type Output = LedgerPage;
     type Error = ReadTableError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
-        Ok(self.page(None))
+        Ok(Next::Call(IoCall::Page {
+            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
+            prefix: self.prefix.clone(),
+            after: self.after.clone(),
+            limit: PAGE_ROWS,
+        }))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
         let (rows, next) = result.page()?;
-        self.rows.extend(rows);
-        match next {
-            Some(after) => Ok(self.page(Some(after))),
-            None => Ok(Next::Done(std::mem::take(&mut self.rows))),
+        let mut page = Vec::with_capacity(rows.len());
+        for (key, value) in rows {
+            page.push((key, RetirementEntry::from_row(&value)?));
         }
+        Ok(Next::Done((page, next)))
+    }
+}
+
+/// One page of the tables the ledger of `bucket` names, also dropped ones, after a cursor; the
+/// next cursor if any is left. A row key that names no table fails the read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedgerTablesOperation {
+    bucket: String,
+    after: Option<Key>,
+}
+
+/// The `(namespace, table)` names of one ledger page and the key the next page starts after.
+pub type LedgerTables = (Vec<(String, String)>, Option<Key>);
+
+impl LedgerTablesOperation {
+    pub fn new(bucket: &str, after: Option<Key>) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            after,
+        }
+    }
+}
+
+impl Operation for LedgerTablesOperation {
+    type Output = LedgerTables;
+    type Error = ReadTableError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
+        Ok(Next::Call(IoCall::Page {
+            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
+            prefix: bucket_prefix(&self.bucket).into(),
+            after: self.after.clone(),
+            limit: PAGE_ROWS,
+        }))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
+        let (rows, next) = result.page()?;
+        let mut tables = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            let named = retired_table(&self.bucket, &key);
+            let (namespace, table) = named.ok_or_else(|| {
+                ReadTableError::Unreadable("a ledger row key names no table".to_string())
+            })?;
+            tables.push((namespace.to_string(), table.to_string()));
+        }
+        Ok(Next::Done((tables, next)))
     }
 }
 
@@ -425,6 +473,30 @@ impl Operation for DropRetirementsOperation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_names_tables() {
+        // Every ledger row key names its table; one that does not fails the page.
+        let key = aruna_core::structs::storage::table_bucket::retirement_key(
+            ("lake", "ns", "t"),
+            1,
+            [1; 16],
+        );
+        let mut page = LedgerTablesOperation::new("lake", None);
+        page.first().unwrap();
+        let rows = vec![(Key::from(key), Value::from(Vec::new()))];
+        let named = page.next(IoResult::Page { rows, next: None });
+        assert_eq!(
+            named,
+            Ok(Next::Done((vec![("ns".into(), "t".into())], None)))
+        );
+        let rows = vec![(Key::from(b"lake\0broken".to_vec()), Value::from(Vec::new()))];
+        let broken = page.next(IoResult::Page { rows, next: None });
+        assert!(
+            matches!(broken, Err(ReadTableError::Unreadable(_))),
+            "{broken:?}"
+        );
+    }
 
     #[test]
     fn cursors_round_trip() {

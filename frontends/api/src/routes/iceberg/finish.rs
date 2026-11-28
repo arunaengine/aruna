@@ -12,7 +12,7 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_core::structs::storage::table_bucket::{
-    RetiredKind, RetirementEntry, TablePointer, pointer_key, table_root, valid_name,
+    RetiredKind, RetirementEntry, TablePointer, pointer_key, removed_lists, table_root, valid_name,
 };
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableReceipt};
 use aruna_core::types::Value;
@@ -26,7 +26,7 @@ use futures_util::TryStreamExt;
 use http::StatusCode;
 use serde::Deserialize;
 
-use super::tables::{file_guards, ledger_row, metadata, pointer, removed_lists, table_path};
+use super::tables::{file_guards, ledger_row, metadata, pointer, table_path};
 use super::{IcebergError, Warehouse};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
@@ -350,8 +350,7 @@ async fn commit_once(
         table: table.to_string(),
         table_uuid: current.table_uuid.clone(),
         metadata_location: current.metadata_location.clone(),
-        removed_manifest_lists: removed_lists(&before, &json),
-        purge_requested: false,
+        removed_manifest_lists: removed_lists(&before, &json).map_err(retry)?,
         retired_at_ms: next.updated_at_ms,
     };
     let retired = ledger_row(&warehouse.bucket, &entry).map_err(judged)?;

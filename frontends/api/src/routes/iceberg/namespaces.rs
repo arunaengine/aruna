@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+use aruna_core::keyspaces::TABLE_MARKER_KEYSPACE;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::storage::table_bucket::{
     TABLES_PREFIX, namespace_key, namespace_marker, pointer_key, valid_name,
@@ -55,7 +55,7 @@ pub(super) fn marker_fence(
     marker: Option<Value>,
 ) -> (Vec<Guard>, Vec<(String, Key)>) {
     let key: Key = namespace_marker(bucket, namespace).into();
-    let space = TABLE_BUCKET_KEYSPACE.to_string();
+    let space = TABLE_MARKER_KEYSPACE.to_string();
     (
         vec![(space.clone(), key.clone(), marker)],
         vec![(space, key)],

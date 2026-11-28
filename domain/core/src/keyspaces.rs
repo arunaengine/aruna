@@ -303,9 +303,12 @@ pub const UPLOAD_RECEIPT_KEYSPACE: &str = "table_upload_receipts";
 pub const RECEIPT_EXPIRY_KEYSPACE: &str = "table_receipt_expiry";
 /// Expiring query results by due time and query id, with the version each one published.
 pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
-/// Table bucket registrations by bucket name, and namespace create markers below each.
+/// Table bucket registrations by bucket name.
 pub const TABLE_BUCKET_KEYSPACE: &str = "table_buckets";
-/// Retired table metadata roots and dropped tables, by bucket, table uuid and retirement time.
+/// Namespace create markers by bucket and namespace.
+pub const TABLE_MARKER_KEYSPACE: &str = "table_namespace_markers";
+/// Retired table metadata roots and dropped tables, by bucket, namespace, table and retirement
+/// time.
 pub const TABLE_RETIREMENT_KEYSPACE: &str = "table_retirements";
 /// Table job commit receipts by job id, each with the pointer version its commit wrote.
 pub const JOB_COMMIT_KEYSPACE: &str = "table_job_commits";
@@ -826,6 +829,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     RECEIPT_EXPIRY_KEYSPACE,
     RESULT_EXPIRY_KEYSPACE,
     TABLE_BUCKET_KEYSPACE,
+    TABLE_MARKER_KEYSPACE,
     TABLE_RETIREMENT_KEYSPACE,
     JOB_COMMIT_KEYSPACE,
     PURGE_CHECKPOINT_KEYSPACE,

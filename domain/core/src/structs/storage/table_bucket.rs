@@ -39,15 +39,15 @@ pub fn bucket_key(bucket: &str) -> Vec<u8> {
 }
 
 /// The create marker of a namespace: a write-conflict fence between creating a table in it and
-/// deleting it. Bucket names hold no zero byte, so markers never collide with registrations.
+/// deleting it. Bucket names hold no zero byte, so one bucket's markers never meet another's.
 pub fn namespace_marker(bucket: &str, namespace: &str) -> Vec<u8> {
-    let mut key = marker_prefix(bucket);
+    let mut key = bucket_prefix(bucket);
     key.extend_from_slice(namespace.as_bytes());
     key
 }
 
-/// The prefix of every namespace marker of `bucket`.
-pub fn marker_prefix(bucket: &str) -> Vec<u8> {
+/// The prefix of every marker and retirement row of `bucket`.
+pub fn bucket_prefix(bucket: &str) -> Vec<u8> {
     let mut key = bucket.as_bytes().to_vec();
     key.push(0);
     key
@@ -60,20 +60,38 @@ pub fn valid_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
+/// The prefix of every retirement row of `namespace.table` in `bucket`.
+pub fn table_prefix(bucket: &str, namespace: &str, table: &str) -> Vec<u8> {
+    let mut row = bucket_prefix(bucket);
+    for name in [namespace, table] {
+        row.extend_from_slice(name.as_bytes());
+        row.push(0);
+    }
+    row
+}
+
 /// The ledger row of one retirement in `bucket`: by table, then by the time it was retired, so
 /// its grace runs from the replacement or drop, never from the retired file's upload.
 pub fn retirement_key(
-    bucket: &str,
-    table_uuid: &str,
+    (bucket, namespace, table): (&str, &str, &str),
     retired_at_ms: u64,
     entry_id: [u8; 16],
 ) -> Vec<u8> {
-    let mut row = marker_prefix(bucket);
-    row.extend_from_slice(table_uuid.as_bytes());
-    row.push(0);
+    let mut row = table_prefix(bucket, namespace, table);
     row.extend_from_slice(&retired_at_ms.to_be_bytes());
+    row.push(0);
     row.extend_from_slice(&entry_id);
     row
+}
+
+/// The namespace and table a retirement row key of `bucket` names.
+pub fn retired_table<'k>(bucket: &str, key: &'k [u8]) -> Option<(&'k str, &'k str)> {
+    let rest = key.strip_prefix(bucket_prefix(bucket).as_slice())?;
+    let mut parts = rest.splitn(3, |byte| *byte == 0);
+    let namespace = std::str::from_utf8(parts.next()?).ok()?;
+    let table = std::str::from_utf8(parts.next()?).ok()?;
+    parts.next()?;
+    Some((namespace, table))
 }
 
 /// What a retirement gave up.
@@ -95,7 +113,6 @@ pub struct RetirementEntry {
     pub table_uuid: String,
     pub metadata_location: String,
     pub removed_manifest_lists: Vec<String>,
-    pub purge_requested: bool,
     pub retired_at_ms: u64,
 }
 
@@ -106,17 +123,27 @@ impl RetirementEntry {
 
     /// A stored row: the entry, followed by the id of the version it committed with.
     pub fn from_row(bytes: &[u8]) -> Result<Self, ConversionError> {
-        let entry = bytes
-            .len()
-            .checked_sub(16)
-            .map(|end| &bytes[..end])
-            .unwrap_or(bytes);
-        Ok(postcard::from_bytes(entry)?)
+        let end = bytes.len().checked_sub(16);
+        let end = end.ok_or_else(|| ConversionError::InvalidLength("retirement".into()))?;
+        Ok(postcard::from_bytes(&bytes[..end])?)
     }
 
     pub fn key(&self, bucket: &str, entry_id: [u8; 16]) -> Vec<u8> {
-        retirement_key(bucket, &self.table_uuid, self.retired_at_ms, entry_id)
+        let table = (bucket, self.namespace.as_str(), self.table.as_str());
+        retirement_key(table, self.retired_at_ms, entry_id)
     }
+}
+
+/// The manifest lists of metadata `before` that `after` no longer names: the snapshots a commit
+/// expired. Metadata that does not parse fails, so no expiry goes unrecorded.
+pub fn removed_lists(before: &str, after: &str) -> Result<Vec<String>, ConversionError> {
+    let lists = |json: &str| -> Result<std::collections::BTreeSet<String>, ConversionError> {
+        let document: serde_json::Value = serde_json::from_str(json)?;
+        let snapshots = document["snapshots"].as_array().into_iter().flatten();
+        let lists = snapshots.filter_map(|snapshot| snapshot["manifest-list"].as_str());
+        Ok(lists.map(str::to_string).collect())
+    };
+    Ok(lists(before)?.difference(&lists(after)?).cloned().collect())
 }
 
 pub fn namespace_key(namespace: &str) -> String {
@@ -351,16 +378,16 @@ mod tests {
             table_uuid: UUID.to_string(),
             metadata_location: "s3://tables/m.json".to_string(),
             removed_manifest_lists: Vec::new(),
-            purge_requested: false,
             retired_at_ms: 7,
         };
         let row = [entry.to_bytes().unwrap(), vec![9; 16]].concat();
         assert_eq!(RetirementEntry::from_row(&row).unwrap(), entry);
-        assert!(
-            entry
-                .key("tables", [1; 16])
-                .starts_with(&marker_prefix("tables"))
-        );
+        // A row shorter than its version suffix is unreadable, never read as a bare entry.
+        assert!(RetirementEntry::from_row(&row[..10]).is_err());
+        let key = entry.key("tables", [1; 16]);
+        assert!(key.starts_with(&table_prefix("tables", "ns", "events")));
+        assert!(!key.starts_with(&table_prefix("tables", "ns", "event")));
+        assert_eq!(retired_table("tables", &key), Some(("ns", "events")));
         assert!(
             entry.key("tables", [1; 16])
                 < RetirementEntry {
@@ -372,9 +399,17 @@ mod tests {
     }
 
     #[test]
+    fn expired_lists_found() {
+        let before = r#"{"snapshots":[{"manifest-list":"a"},{"manifest-list":"b"}]}"#;
+        let after = r#"{"snapshots":[{"manifest-list":"b"}]}"#;
+        assert_eq!(removed_lists(before, after).unwrap(), ["a"]);
+        assert!(removed_lists("not json", after).is_err());
+    }
+
+    #[test]
     fn markers_stay_apart() {
-        assert!(namespace_marker("tables", "ns").starts_with(&marker_prefix("tables")));
-        assert_ne!(namespace_marker("tables", "ns"), bucket_key("tablesns"));
+        assert!(namespace_marker("tables", "ns").starts_with(&bucket_prefix("tables")));
+        assert!(!namespace_marker("tables2", "ns").starts_with(&bucket_prefix("tables")));
         assert!(valid_name("sensor_2026") && !valid_name("Sensor") && !valid_name(""));
     }
 }

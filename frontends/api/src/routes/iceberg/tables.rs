@@ -12,7 +12,7 @@ use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::table_bucket::{
     RetiredKind, RetirementEntry, TABLES_PREFIX, TablePointer, namespace_key, pointer_key,
-    table_root, valid_name,
+    removed_lists, table_root, valid_name,
 };
 use aruna_core::types::Key;
 use aruna_ops_data::s3::bucket::table::HeadRowOperation;
@@ -59,22 +59,6 @@ pub(super) fn ledger_row(bucket: &str, entry: &RetirementEntry) -> Answer<(Strin
         key.into(),
         value.into(),
     ))
-}
-
-/// The manifest lists of `before` that `after` no longer names, the snapshots a commit expired.
-pub(super) fn removed_lists(before: &str, after: &str) -> Vec<String> {
-    let lists = |json: &str| -> std::collections::BTreeSet<String> {
-        let document: Value = serde_json::from_str(json).unwrap_or_default();
-        let snapshots = document["snapshots"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let lists = snapshots
-            .iter()
-            .filter_map(|snapshot| snapshot["manifest-list"].as_str());
-        lists.map(str::to_string).collect()
-    };
-    lists(before).difference(&lists(after)).cloned().collect()
 }
 
 pub(super) fn names<'p>(namespace: &'p String, table: &'p str) -> Answer<(&'p str, &'p str)> {
@@ -430,8 +414,7 @@ pub(super) async fn apply(
         table: table.to_string(),
         table_uuid: current.table_uuid.clone(),
         metadata_location: current.metadata_location.clone(),
-        removed_manifest_lists: removed_lists(&before, &json),
-        purge_requested: false,
+        removed_manifest_lists: removed_lists(&before, &json).map_err(internal)?,
         retired_at_ms: next.updated_at_ms,
     };
     let retired = ledger_row(&warehouse.bucket, &entry)?;
@@ -488,7 +471,6 @@ pub(super) async fn drop(
         table_uuid: current.table_uuid.clone(),
         metadata_location: current.metadata_location.clone(),
         removed_manifest_lists: Vec::new(),
-        purge_requested: params.purge_requested,
         retired_at_ms: unix_ms(),
     };
     let retired = ledger_row(&prefix, &entry)?;

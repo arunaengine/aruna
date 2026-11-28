@@ -17,8 +17,8 @@ use aruna_core::keyspaces::{
     IMPORT_DISCOVERY_KEYSPACE, IMPORT_REMOVAL_KEYSPACE, KEY_COPY_KEYSPACE, LINKED_JOB_KEYSPACE,
     MIGRATION_AHEAD_KEYSPACE, NODE_VAULT_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
     RELATIONSHIP_OUT_KEYSPACE, RENAME_MOVE_KEYSPACE, RENAME_TOTAL_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
-    UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE, TABLE_MARKER_KEYSPACE,
+    TABLE_RETIREMENT_KEYSPACE, UPLOAD_INVENTORY_KEYSPACE, UPLOAD_KEYSPACE, USAGE_STATS_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -37,7 +37,7 @@ use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyRecord};
 use aruna_core::structs::storage::group_backend::{BUCKET_DELETING, BUCKET_STATE, GroupStorage};
 use aruna_core::structs::storage::multipart::MultipartUpload;
-use aruna_core::structs::storage::table_bucket::marker_prefix;
+use aruna_core::structs::storage::table_bucket::bucket_prefix;
 use aruna_core::structs::storage::usage::{UsageDelta, usage_bucket_key};
 use aruna_core::structs::sync_relationship::{
     SyncRelationship, sync_relationship_key, sync_relationship_prefix,
@@ -50,8 +50,8 @@ use thiserror::Error;
 use aruna_core::structs::execution::notification::schedule_drain_effect;
 use aruna_core::structs::storage::mirror_repair::mirror_delete_entry;
 
-/// The key spaces whose rows of a table bucket sit under its marker prefix.
-const TABLE_ROW_SPACES: [&str; 2] = [TABLE_BUCKET_KEYSPACE, TABLE_RETIREMENT_KEYSPACE];
+/// The key spaces whose rows of a table bucket sit under its bucket prefix.
+const TABLE_ROW_SPACES: [&str; 2] = [TABLE_MARKER_KEYSPACE, TABLE_RETIREMENT_KEYSPACE];
 const TABLE_PAGE: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -448,7 +448,7 @@ impl DeleteBucketOperation {
         self.page(
             state,
             name,
-            marker_prefix(&self.bucket),
+            bucket_prefix(&self.bucket),
             (after, TABLE_PAGE),
         )
     }
@@ -1231,15 +1231,15 @@ mod test {
         let create = CreateBucketOperation::new("lake".to_string(), info).as_table();
         drive(create, &driver_ctx).await.unwrap();
         let rows = [
-            (TABLE_BUCKET_KEYSPACE, namespace_marker("lake", "ns")),
+            (TABLE_MARKER_KEYSPACE, namespace_marker("lake", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
-                retirement_key("lake", "uuid", 1, [1; 16]),
+                retirement_key(("lake", "ns", "t"), 1, [1; 16]),
             ),
-            (TABLE_BUCKET_KEYSPACE, namespace_marker("lake2", "ns")),
+            (TABLE_MARKER_KEYSPACE, namespace_marker("lake2", "ns")),
             (
                 TABLE_RETIREMENT_KEYSPACE,
-                retirement_key("lake2", "uuid", 1, [1; 16]),
+                retirement_key(("lake2", "ns", "t"), 1, [1; 16]),
             ),
         ];
         for (key_space, key) in rows.clone() {
