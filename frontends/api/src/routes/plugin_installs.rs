@@ -221,6 +221,10 @@ pub struct InstallView {
     #[schema(value_type = Object)]
     pub settings: Value,
     pub granted_by: String,
+    /// The group admin who requested a pending update that awaits grant approval.
+    pub requested_by: Option<String>,
+    /// When that pending update was requested, in RFC 3339.
+    pub requested_at: Option<String>,
     pub revision: u64,
     pub active_since_ms: Option<u64>,
     /// The preparation step that failed last, until a retry finishes.
@@ -247,7 +251,7 @@ pub struct InstallListQuery {
     pub limit: Option<usize>,
 }
 
-const VIEW_EXAMPLE: &str = r#"{"id": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1", "plugin": "dataset-announcer", "version": "0.1.0", "digest": "sha256:0131fc5a684b331710fa6b96517c67a15aef0881f5ef481ad0230e23cfab64d1", "group": "01JBX7Y3S5M3Q8Y1V9K2T4R6P2", "account": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1@realm", "receiver": "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6", "status": "active", "blocked_reason": null, "paused": false, "settings": {"catalog_url": "https://catalog.example.org"}, "granted_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm", "revision": 2, "active_since_ms": 1762700000000, "failed": null, "webhook": null, "summary": {"id": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1", "plugin": "dataset-announcer", "title": "Announce new datasets", "version": "0.1.0", "digest": "sha256:0131fc5a684b331710fa6b96517c67a15aef0881f5ef481ad0230e23cfab64d1", "group": "01JBX7Y3S5M3Q8Y1V9K2T4R6P2", "permissions": [{"permission": "read", "required": true, "granted": ["/realm/g/01JBX7Y3S5M3Q8Y1V9K2T4R6P2/**"]}], "connections": [{"name": "catalog", "url": "{catalog_url}/api/records/", "methods": ["POST"], "required": true, "granted": true, "stored": false}], "triggers": ["dataset_created", "manual"], "secrets": [{"slot": "catalog_key", "kind": "bearer", "secret": "group:catalog-key", "value": false}], "warnings": []}}"#;
+const VIEW_EXAMPLE: &str = r#"{"id": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1", "plugin": "dataset-announcer", "version": "0.1.0", "digest": "sha256:0131fc5a684b331710fa6b96517c67a15aef0881f5ef481ad0230e23cfab64d1", "group": "01JBX7Y3S5M3Q8Y1V9K2T4R6P2", "account": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1@realm", "receiver": "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6", "status": "active", "blocked_reason": null, "paused": false, "settings": {"catalog_url": "https://catalog.example.org"}, "granted_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm", "requested_by": null, "requested_at": null, "revision": 2, "active_since_ms": 1762700000000, "failed": null, "webhook": null, "summary": {"id": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1", "plugin": "dataset-announcer", "title": "Announce new datasets", "version": "0.1.0", "digest": "sha256:0131fc5a684b331710fa6b96517c67a15aef0881f5ef481ad0230e23cfab64d1", "group": "01JBX7Y3S5M3Q8Y1V9K2T4R6P2", "permissions": [{"permission": "read", "required": true, "granted": ["/realm/g/01JBX7Y3S5M3Q8Y1V9K2T4R6P2/**"]}], "connections": [{"name": "catalog", "url": "{catalog_url}/api/records/", "methods": ["POST"], "required": true, "granted": true, "stored": false}], "triggers": ["dataset_created", "manual"], "secrets": [{"slot": "catalog_key", "kind": "bearer", "secret": "group:catalog-key", "value": false}], "warnings": []}}"#;
 
 pub(crate) fn view_example() -> Value {
     serde_json::from_str(VIEW_EXAMPLE).unwrap_or(Value::Null)
@@ -615,6 +619,13 @@ fn view_in(config: &RealmConfigDocument, install: PluginInstall) -> InstallView 
         paused: install.paused,
         settings: serde_json::from_str(&install.settings).unwrap_or(Value::Null),
         granted_by: install.granted_by.to_string(),
+        requested_by: install.requested_by.map(|user| user.to_string()),
+        requested_at: install.requested_at_ms.and_then(|ms| {
+            i64::try_from(ms)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+                .map(|time| time.to_rfc3339())
+        }),
         revision: install.revision,
         active_since_ms: install.active_since_ms,
         failed: install.failed,
@@ -752,6 +763,8 @@ mod tests {
             activated_by: Some(node_id),
             widened: None,
             secrets: Default::default(),
+            requested_by: None,
+            requested_at_ms: None,
         });
         let row = config.to_bytes(&actor).unwrap();
         write_doc(
@@ -798,5 +811,60 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn shows_update_requester() {
+        let realm_id = RealmId::from_bytes([1u8; 32]);
+        let node_id = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
+        let admin = UserId::new(Ulid::from_bytes([3u8; 16]), realm_id);
+        let requester = UserId::new(Ulid::from_bytes([5u8; 16]), realm_id);
+        let group_id = Ulid::from_bytes([4u8; 16]);
+        let install_id = Ulid::from_parts(7, 7);
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+        let install = PluginInstall {
+            install_id,
+            group_id,
+            plugin: "announcer".into(),
+            version: "0.2.0".into(),
+            digest: digest.clone(),
+            state: InstallState::Blocked,
+            paused: false,
+            settings: "{}".into(),
+            grants: Default::default(),
+            account: UserId::new(install_id, realm_id),
+            role_id: install_id,
+            receiver: node_id,
+            granted_by: admin,
+            request: digest,
+            revision: 2,
+            active_since_ms: Some(1),
+            failed: None,
+            prerequisites: Vec::new(),
+            activated_by: Some(node_id),
+            widened: None,
+            secrets: Default::default(),
+            requested_by: Some(requester),
+            requested_at_ms: Some(1_762_700_000_000),
+        };
+        let shown = view_in(&config, install.clone());
+        assert_eq!(
+            shown.requested_by.as_deref(),
+            Some(requester.to_string().as_str())
+        );
+        assert_eq!(
+            shown.requested_at.as_deref(),
+            Some("2025-11-09T14:53:20+00:00")
+        );
+        let cleared = view_in(
+            &config,
+            PluginInstall {
+                requested_by: None,
+                requested_at_ms: None,
+                ..install
+            },
+        );
+        assert_eq!((cleared.requested_by, cleared.requested_at), (None, None));
     }
 }

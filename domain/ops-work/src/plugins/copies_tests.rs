@@ -399,6 +399,8 @@ async fn keeps_pinned_copies() {
         activated_by: None,
         widened: None,
         secrets: Default::default(),
+        requested_by: None,
+        requested_at_ms: None,
     });
     assert_eq!(
         sweep_copies(&ctx, &pinned, after_grace(T0)).await.unwrap(),

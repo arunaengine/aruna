@@ -125,6 +125,8 @@ impl From<StoredInstall> for PluginInstall {
             activated_by: None,
             widened: None,
             secrets: BTreeMap::new(),
+            requested_by: None,
+            requested_at_ms: None,
         }
     }
 }
@@ -365,8 +367,8 @@ mod tests {
         );
         let current = postcard::to_allocvec(&record).unwrap();
         let encoded = postcard::to_allocvec(&install).unwrap();
-        // The empty `secrets` map is the install's last byte.
-        let old = super::super::tests::strip(&current, &encoded, 1);
+        // Empty `secrets` map and absent update requester fields are the last three bytes.
+        let old = super::super::tests::strip(&current, &encoded, 3);
         (record, old)
     }
 

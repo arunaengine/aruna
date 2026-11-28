@@ -64,6 +64,10 @@ async fn later_changes() {
         .await
         .unwrap();
     assert_eq!((updated.state, missing), (InstallState::Active, Vec::new()));
+    assert_eq!(
+        (updated.requested_by, updated.requested_at_ms),
+        (None, None)
+    );
     assert_eq!(updated.receiver, installed.receiver);
     assert_eq!(updated.grants["write"], vec![format!("{meta}/runs/**")]);
     let approved = set_grants(ctx, actor, &auth, id, &BTreeMap::new())
@@ -118,12 +122,18 @@ async fn keeps_pause() {
         (updated.state, updated.paused),
         (InstallState::Blocked, true)
     );
+    assert_eq!(updated.requested_by, Some(actor.user_id));
+    assert!(updated.requested_at_ms.is_some());
     let approved = set_grants(ctx, actor, &auth, id, &BTreeMap::new())
         .await
         .unwrap();
     assert_eq!(
         (approved.state, approved.paused),
         (InstallState::Paused, true)
+    );
+    assert_eq!(
+        (approved.requested_by, approved.requested_at_ms),
+        (None, None)
     );
     let resumed = resume_install(ctx, actor, &auth, id).await.unwrap();
     assert_eq!(

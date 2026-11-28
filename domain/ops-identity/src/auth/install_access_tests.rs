@@ -34,6 +34,8 @@ fn install() -> PluginInstall {
         activated_by: None,
         widened: None,
         secrets: Default::default(),
+        requested_by: None,
+        requested_at_ms: None,
     }
 }
 

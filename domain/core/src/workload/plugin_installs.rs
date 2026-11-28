@@ -126,6 +126,10 @@ pub struct PluginInstall {
     /// The secret each slot of the manifest uses, by slot name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretBinding>,
+    /// The group admin who requested an update that awaits grant approval.
+    pub requested_by: Option<UserId>,
+    /// When that pending update was requested, in Unix milliseconds.
+    pub requested_at_ms: Option<u64>,
 }
 
 /// Which vault a slot's secret lives in.
@@ -210,6 +214,7 @@ impl PluginInstall {
                 .is_ok_and(|value| value.is_object());
         let active = self.state != InstallState::Active || self.active_since_ms.is_some();
         let paused = self.state != InstallState::Paused || self.paused;
+        let requested = self.requested_by.is_some() == self.requested_at_ms.is_some();
         let size = serde_json::to_vec(self).is_ok_and(|json| json.len() <= MAX_RECORD);
         let slots = self.secrets.len() <= MAX_SLOTS && self.secrets.keys().all(|s| valid_slot(s));
         !self.install_id.is_nil()
@@ -222,6 +227,7 @@ impl PluginInstall {
             && settings
             && active
             && paused
+            && requested
             && size
             && slots
     }
@@ -276,6 +282,8 @@ pub(crate) mod tests {
                 "catalog_key".to_string(),
                 SecretBinding::parse("group:catalog-key").unwrap(),
             )]),
+            requested_by: None,
+            requested_at_ms: None,
         }
     }
 
@@ -288,7 +296,7 @@ pub(crate) mod tests {
             serde_json::from_str::<PluginInstall>(&json).unwrap(),
             record
         );
-        let cases: [fn(&mut PluginInstall); 10] = [
+        let cases: [fn(&mut PluginInstall); 12] = [
             |i| {
                 let binding = SecretBinding::parse("key").unwrap();
                 drop(i.secrets.insert("Key Slot".into(), binding))
@@ -307,6 +315,8 @@ pub(crate) mod tests {
                 )
             },
             |i| i.settings = format!("{{\"a\":\"{}\"}}", "x".repeat(MAX_SETTINGS)),
+            |i| i.requested_by = Some(i.granted_by),
+            |i| i.requested_at_ms = Some(42),
         ];
         for edit in cases {
             let mut invalid = install();
