@@ -676,3 +676,40 @@ async fn serves_version_files() {
     let (status, _) = node.call(&node.stranger, "GET", &files_url, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn serves_edam_formats() {
+    let node = node(None).await;
+    let (status, page) = node
+        .call(&node.owner, "GET", "/compute/edam/formats?limit=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 633);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, items[1]["id"].as_str().unwrap());
+
+    let (status, next) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("/compute/edam/formats?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["total"], 633);
+    assert!(next["items"][0]["id"].as_str().unwrap() > cursor.as_str());
+
+    let (status, searched) = node
+        .call(&node.owner, "GET", "/compute/edam/formats?q=fastq", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{searched}");
+    let found = searched["items"].as_array().unwrap();
+    assert!(found.iter().any(|item| {
+        item["id"] == "format_1930"
+            && item["uri"] == "http://edamontology.org/format_1930"
+            && item["label"] == "FASTQ"
+    }));
+}

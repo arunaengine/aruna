@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod edam;
 pub mod events;
 pub mod plan;
 pub mod registry;
@@ -36,6 +37,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     registry::router()
         .merge(versions::router())
         .merge(tools::router())
+        .merge(edam::router())
         .merge(plan::router())
         .merge(runs::router())
         .merge(tasks::router())

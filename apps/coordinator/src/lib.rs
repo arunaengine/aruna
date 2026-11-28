@@ -259,3 +259,39 @@ async fn joined_run(
         None => std::future::pending().await,
     }
 }
+
+#[cfg(test)]
+mod edam_parity {
+    use std::collections::BTreeMap;
+
+    const EMBEDDED: &str = include_str!("../../../domain/core/src/workflow/edam_formats.tsv");
+
+    #[test]
+    fn matches_coordinator_edam() {
+        let edam = tool_definition::edam::hierarchy();
+        let mut release = "";
+        let mut embedded: BTreeMap<&str, (&str, Vec<&str>)> = BTreeMap::new();
+        for line in EMBEDDED.lines() {
+            if let Some(comment) = line.strip_prefix("# EDAM ") {
+                release = comment.split(' ').next().unwrap_or_default();
+                continue;
+            }
+            if line.starts_with('#') {
+                continue;
+            }
+            let mut cols = line.split('\t');
+            let (Some(id), Some(label)) = (cols.next(), cols.next()) else {
+                continue;
+            };
+            let parents = cols.next().unwrap_or_default().split_whitespace().collect();
+            embedded.insert(id, (label, parents));
+        }
+        assert_eq!(release, edam.release());
+        let expected: BTreeMap<&str, (&str, Vec<&str>)> = edam
+            .terms()
+            .filter(|id| id.starts_with("format_"))
+            .map(|id| (id, (edam.label(id).unwrap(), edam.parents(id).to_vec())))
+            .collect();
+        assert_eq!(embedded, expected);
+    }
+}
