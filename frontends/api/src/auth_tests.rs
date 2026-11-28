@@ -1043,6 +1043,7 @@ pub async fn test_token_capabilities() {
             subject_id: "a-random-subject-id".to_string(),
             issuer: "issuer_id".to_string(),
             email_hash: None,
+            email: None,
             create_new: false,
         }),
         &driver_ctx,
@@ -1344,6 +1345,7 @@ pub async fn test_token_validation() {
             subject_id: "validation-user-subject_id".to_string(),
             issuer: "validation-user-issuer-id".to_string(),
             email_hash: None,
+            email: None,
             create_new: false,
         }),
         &driver_ctx,
@@ -1818,4 +1820,155 @@ async fn token_keeps_faults() {
         let status = send_json(route(), state.clone(), auth, post(body)).await;
         assert_eq!(status, expected, "body {body}");
     }
+}
+
+#[tokio::test]
+async fn enriches_from_userinfo() {
+    use crate::auth::allowed_userinfo_url;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let issuer = "https://userinfo.example";
+    let kid = "ui-key";
+    let signing_key = generate_signing_key();
+    let jwks = eddsa_jwk(kid, &signing_key);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let discovery_url = format!("http://{addr}/.well-known/openid-configuration");
+    let jwks_uri = format!("http://{addr}/jwks.json");
+    let userinfo_endpoint = format!("http://{addr}/userinfo");
+    let mode = Arc::new(RwLock::new("ok".to_string()));
+    let mode_for_route = mode.clone();
+    let jwks_for_route = jwks.clone();
+    let discovery_doc = serde_json::json!({
+        "issuer": issuer,
+        "jwks_uri": jwks_uri,
+        "userinfo_endpoint": userinfo_endpoint,
+    });
+    let router = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || {
+                let doc = discovery_doc.clone();
+                async move { Json(doc) }
+            }),
+        )
+        .route(
+            "/jwks.json",
+            get(move || {
+                let doc = jwks_for_route.clone();
+                async move { Json(doc) }
+            }),
+        )
+        .route(
+            "/userinfo",
+            get(move |headers: HeaderMap| {
+                let mode = mode_for_route.clone();
+                async move {
+                    let expected = "Bearer good-access-token";
+                    if headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        != Some(expected)
+                    {
+                        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                    }
+                    match mode.read().await.as_str() {
+                        "ok" => Json(serde_json::json!({
+                            "sub": "subject-ui",
+                            "given_name": "Ada",
+                            "family_name": "Lovelace",
+                            "email": "ada@example.org",
+                            "email_verified": true,
+                        }))
+                        .into_response(),
+                        "mismatch" => Json(serde_json::json!({
+                            "sub": "different-subject",
+                            "name": "Evil Spoofer",
+                            "email": "evil@example.org",
+                            "email_verified": true,
+                        }))
+                        .into_response(),
+                        "redirect" => (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, "http://127.0.0.1:9/steal")],
+                            "",
+                        )
+                            .into_response(),
+                        "oversized" => {
+                            let huge = "a".repeat(70 * 1024);
+                            Json(serde_json::json!({"sub": "subject-ui", "name": huge}))
+                                .into_response()
+                        }
+                        _ => (StatusCode::INTERNAL_SERVER_ERROR, "boom").into_response(),
+                    }
+                }
+            }),
+        );
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let provider = OidcProviderConfig {
+        id: "main".to_string(),
+        issuer: issuer.to_string(),
+        audience: "aruna-client".to_string(),
+        discovery_url,
+    };
+    let validator = OidcValidator::new().unwrap();
+    let claims = TestOidcClaims {
+        sub: "subject-ui".to_string(),
+        iss: issuer.to_string(),
+        aud: "aruna-client".to_string(),
+        exp: chrono::Utc::now().timestamp().max(0) as u64 + 600,
+        name: None,
+    };
+    let pkcs8 = signing_key.to_pkcs8_der().unwrap();
+    let encoding_key = EncodingKey::from_ed_der(pkcs8.as_bytes());
+    let mut jwt_header = Header::new(Algorithm::EdDSA);
+    jwt_header.kid = Some(kid.to_string());
+    let token = encode(&jwt_header, &claims, &encoding_key).unwrap();
+
+    // Minimal ID token enriched with display name, email, and verified_email.
+    let base = validator.validate(&provider, &token).await.unwrap();
+    assert_eq!(base.display_name, None);
+    assert_eq!(base.email, None);
+    assert_eq!(base.verified_email, None);
+
+    let enriched = validator
+        .enrich_from_userinfo(&provider, base.clone(), "good-access-token")
+        .await;
+    assert_eq!(enriched.display_name.as_deref(), Some("Ada Lovelace"));
+    assert_eq!(enriched.email.as_deref(), Some("ada@example.org"));
+    assert_eq!(enriched.verified_email.as_deref(), Some("ada@example.org"));
+
+    // Subject mismatch, redirects, 500s, and oversized responses degrade cleanly.
+    for case in ["mismatch", "redirect", "oversized", "error"] {
+        *mode.write().await = case.to_string();
+        let degraded = validator
+            .enrich_from_userinfo(&provider, base.clone(), "good-access-token")
+            .await;
+        assert_eq!(degraded.display_name, None, "case {case}");
+        assert_eq!(degraded.email, None, "case {case}");
+        assert_eq!(degraded.verified_email, None, "case {case}");
+    }
+
+    // Production HTTPS discovery refuses plain HTTP userinfo endpoints.
+    assert!(
+        allowed_userinfo_url(
+            "http://127.0.0.1:8080/userinfo",
+            "https://idp.example/.well-known/openid-configuration",
+        )
+        .is_none()
+    );
+    assert!(
+        allowed_userinfo_url(
+            "https://idp.example/userinfo",
+            "https://idp.example/.well-known/openid-configuration",
+        )
+        .is_some()
+    );
+
+    task.abort();
 }
