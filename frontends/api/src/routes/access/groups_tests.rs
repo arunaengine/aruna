@@ -528,6 +528,54 @@ async fn policy_drops_exemption() {
     new_group(&state, member, "mine").await.unwrap();
 }
 
+#[tokio::test]
+async fn zero_group_cap() {
+    use aruna_core::structs::identity::realm::UserCapOverride;
+
+    let (state, admin, _tempdir) = setup_admin_state().await;
+    let realm_id = state.get_realm_id();
+    let member = UserId::local(Ulid::generate(), realm_id);
+    let granted = UserId::local(Ulid::generate(), realm_id);
+
+    // Global cap of 0 blocks ordinary users while leaving realm admins exempt.
+    update_config(&state, |config| {
+        config.quota.groups_per_user = Some(0);
+    })
+    .await;
+    let refused = new_group(&state, member, "blocked").await.unwrap_err();
+    assert!(matches!(refused, ServerError::Conflict(_)), "{refused:?}");
+    new_group(&state, admin, "admin-group").await.unwrap();
+
+    // Per-user override Some(1) takes precedence over a global cap of 0.
+    update_config(&state, |config| {
+        config.quota.group_cap_overrides = vec![UserCapOverride {
+            user_id: granted,
+            max_groups: Some(1),
+        }];
+    })
+    .await;
+    new_group(&state, granted, "allowed-one").await.unwrap();
+    let second = new_group(&state, granted, "blocked-two").await.unwrap_err();
+    assert!(matches!(second, ServerError::Conflict(_)), "{second:?}");
+
+    // Per-user override Some(0) blocks that user even when the global cap allows groups.
+    update_config(&state, |config| {
+        config.quota.groups_per_user = Some(5);
+        config.quota.group_cap_overrides = vec![UserCapOverride {
+            user_id: member,
+            max_groups: Some(0),
+        }];
+    })
+    .await;
+    let overridden = new_group(&state, member, "still-blocked")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(overridden, ServerError::Conflict(_)),
+        "{overridden:?}"
+    );
+}
+
 /// Anonymous callers get 401, foreign-realm tokens 403: neither may
 /// enumerate the local group or usage directory.
 #[tokio::test]

@@ -862,4 +862,25 @@ mod test {
 
         net_handle.shutdown().await;
     }
+
+    #[test]
+    fn zero_cap_rejects() {
+        let realm_id = aruna_core::structs::identity::realm::RealmId([0u8; 32]);
+        let actor = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[1u8; 32]).public(),
+            user_id: UserId::local(Ulid::from_bytes([2u8; 16]), realm_id),
+            realm_id,
+        };
+        let mut create = GroupCreate::new(CreateGroupConfig {
+            actor,
+            display_name: "blocked".to_string(),
+            owner_cap: Some(0),
+        });
+        assert!(matches!(create.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let result = create.next(IoResult::Values(vec![None]));
+        assert!(matches!(
+            result,
+            Err(CreateGroupError::GroupLimitReached { limit: 0 })
+        ));
+    }
 }
