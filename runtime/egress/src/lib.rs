@@ -5,9 +5,12 @@
 mod backoff;
 pub mod connection;
 mod dns;
+mod git_fetch;
 pub mod mail;
 pub mod member_read;
+mod pack_unpack;
 pub mod range_listing;
+mod smart_http;
 pub mod transfers;
 
 use std::sync::Arc;
@@ -124,6 +127,9 @@ impl OutboundHandle {
                     result: Ok(dns::lookup(resolver, *query).await),
                 }
             }
+            OutboundEffect::GitFetch(request) => OutboundEvent::GitFetched {
+                result: git_fetch::fetch_git(&self.inner.http, &self.inner.policy, *request).await,
+            },
         }
     }
 

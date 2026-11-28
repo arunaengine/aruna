@@ -351,5 +351,10 @@ fn outbound_unavailable(effect: &OutboundEffect) -> OutboundEvent {
             )),
         },
         OutboundEffect::Dns(_) => OutboundEvent::DnsAnswered { result: Err(error) },
+        OutboundEffect::GitFetch(_) => OutboundEvent::GitFetched {
+            result: Err(aruna_core::outbound::GitFetchError::Unavailable(
+                "the outbound backend is unavailable".to_string(),
+            )),
+        },
     }
 }
