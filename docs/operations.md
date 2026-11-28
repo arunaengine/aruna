@@ -234,87 +234,132 @@ A group admin can turn on encryption for a bucket, in the portal or with
 `PUT /data/buckets/{bucket}/storage/encryption`. The node then stores new files of that bucket
 encrypted.
 
-- **Two modes.** `node_managed` is the simple choice: the node keeps the bucket key and opens it
-  after a restart, so everything works without unlocking. Use `vault_locked` when the node should
-  hold no key: a key holder must unlock the bucket in the portal, and the key stays only in the
-  node's memory until it is locked again, a time limit ends, or the node restarts.
+### Modes and key holders
+
+| Mode | Behavior |
+| --- | --- |
+| `node_managed` | The simple choice. The node keeps the bucket key and opens it after a restart, so everything works without unlocking. |
+| `vault_locked` | The node holds no key. A key holder must unlock the bucket in the portal. The key stays only in the node's memory until the bucket is locked again, a time limit ends, or the node restarts. |
+
 - **Key holders.** The bucket creator, the group admins and users granted explicitly hold a sealed
-  copy of the bucket key. Keep at least two holders, or one with a recovery key, so the data is not
-  lost with one person's key.
-- **While locked.** Uploads, listings and object info still work. People with a key grant for a
-  folder or file can read it in the portal while the bucket stays locked. Plain S3 tools, jobs,
-  copies to another bucket and moves to other storage need an unlock; S3 answers
-  `403 AccessDenied` with the header `x-aruna-bucket-locked: true`.
-- **Token credentials.** A key holder can create an S3 credential that reads chosen buckets while
-  they are locked: list them in `encrypted_buckets` of `POST /access/credentials`. Each bucket
-  must be unlocked at that moment. The answer contains a `session_token` once; the node does not
-  keep it. Set it as `aws_session_token` next to the access key and secret, for example in
-  `~/.aws/credentials`. The token only works in the signed request header, never in presigned
-  URLs. It stops working when the credential is revoked, when its creator stops being a key
-  holder, or after a key rotation. `GET /data/buckets/{bucket}/storage/encryption/tokens` lists
-  the token credentials of a bucket.
-- **S3 clients.** Encrypted buckets report `AES256` server-side encryption. `PutBucketEncryption`
-  with `AES256` turns on `node_managed` mode; turning encryption off is only possible through the
-  REST API. Other encryption headers, such as KMS or customer keys, are refused.
-- **What is not covered.** Turning on encryption does not remove plaintext that existed before:
-  backups, old disk blocks and copies on other systems stay as they were. Deleting a file is not
-  secure erasure. Job and notebook working directories are removed when the job or session ends,
-  but logs, reports and files written by your own code are kept as they are; only files written
-  to an encrypted bucket are encrypted.
-- **Content fingerprints.** For deduplication, the node keeps content hashes of encrypted
-  objects. These hashes are extra plaintext fingerprints: they can show that two files are equal.
-- **Copies and sync to other nodes.** A target bucket that encrypts stores every copy sealed to
-  its own key. When both buckets encrypt, the source node grants each encrypted file to the key of
-  the target bucket, so the target never needs the source key. While the source bucket is locked,
-  its copies wait and run after the next unlock; the sync status shows how many wait. The target
-  checks the content of such a copy when its own bucket is next unlocked. A target bucket without
-  encryption gets copies of an encrypted bucket only when the request sets `plaintext: true` and
-  the requester holds the key of the source bucket.
+  copy of the bucket key.
+- **Keep at least two holders**, or one with a recovery key, so the data is not lost with one
+  person's key.
+
+### While a bucket is locked
+
+- Uploads, listings and object info still work.
+- People with a key grant for a folder or file can read it in the portal while the bucket stays
+  locked.
+- Plain S3 tools, jobs, copies to another bucket and moves to other storage need an unlock. S3
+  answers `403 AccessDenied` with the header `x-aruna-bucket-locked: true`.
+
+### Token credentials
+
+A key holder can create an S3 credential that reads chosen buckets while they are locked.
+
+1. List the buckets in `encrypted_buckets` of `POST /access/credentials`. Each bucket must be
+   unlocked at that moment.
+2. The answer contains a `session_token` once. The node does not keep it.
+3. Set it as `aws_session_token` next to the access key and secret, for example in
+   `~/.aws/credentials`.
+
+Limits of token credentials:
+
+- The token works only in the signed request header, never in presigned URLs.
+- It stops working when the credential is revoked, when its creator stops being a key holder, or
+  after a key rotation.
+- `GET /data/buckets/{bucket}/storage/encryption/tokens` lists the token credentials of a bucket.
+
+### S3 clients
+
+- Encrypted buckets report `AES256` server-side encryption.
+- `PutBucketEncryption` with `AES256` turns on `node_managed` mode. Turning encryption off is
+  possible only through the REST API.
+- Other encryption headers, such as KMS or customer keys, are refused.
+
+### What encryption does not cover
+
+- **Earlier plaintext.** Turning on encryption does not remove plaintext that existed before:
+  backups, old disk blocks and copies on other systems stay as they were.
+- **Deletes.** Deleting a file is not secure erasure.
+- **Jobs and notebooks.** Working directories are removed when the job or session ends. Logs,
+  reports and files written by your own code are kept as they are. Only files written to an
+  encrypted bucket are encrypted.
+- **Content fingerprints.** For deduplication, the node keeps content hashes of encrypted objects.
+  These hashes are extra plaintext fingerprints: they can show that two files are equal.
+
+### Copies and sync to other nodes
+
+- A target bucket that encrypts stores every copy sealed to its own key.
+- When both buckets encrypt, the source node grants each encrypted file to the key of the target
+  bucket, so the target never needs the source key.
+- While the source bucket is locked, its copies wait and run after the next unlock. The sync status
+  shows how many wait.
+- The target checks the content of such a copy when its own bucket is next unlocked.
+- A target bucket without encryption gets copies of an encrypted bucket only when the request sets
+  `plaintext: true` and the requester holds the key of the source bucket.
 
 ## Your own storage
 
 A group can keep its files in its own S3 storage instead of Aruna's storage on the node. Add it in
-the group's Storage tab with the endpoint and keys; it needs no bucket. Then add rules:
+the group's Storage tab with the endpoint and keys. It needs no bucket. Then add rules:
 
-- **Default rule.** New uploads of all the group's buckets go into one bucket of your storage, in
-  Aruna's own layout. Aruna finds or creates the bucket when you save the rule and never reads it
-  back. A group has at most one default rule. "Use as default" on Aruna storage sends new uploads
-  to the node again; files already stored stay where they are until you move them.
-- **Linked buckets.** A bucket (or folder) in Aruna and a bucket (or folder) in your storage show
-  the same files both ways: a run imports files found there, and new uploads are stored there
-  under their own names. Aruna never deletes them.
+| Rule | What it does |
+| --- | --- |
+| **Default rule** | New uploads of all the group's buckets go into one bucket of your storage, in Aruna's own layout. Aruna finds or creates the bucket when you save the rule and never reads it back. A group has at most one default rule. |
+| **Linked buckets** | A bucket (or folder) in Aruna and a bucket (or folder) in your storage show the same files both ways. A run imports files found there, and new uploads are stored there under their own names. Aruna never deletes them. |
+
+- **Back to the node.** "Use as default" on Aruna storage sends new uploads to the node again.
+  Files already stored stay where they are until you move them.
 - **No overlaps.** Two linked rules may not share folders of one bucket, and no linked rule may use
   the default rule's bucket. Paths in your storage are at most 1024 bytes long.
-- **Move files.** Moving a bucket copies its stored files to where the rules send new uploads
-  now, then deletes the old copies. A new linked rule can move the folder's files at once.
-  Encrypted buckets cannot move yet.
-- **Broken files.** A check finds files whose stored copy is gone, for example after a storage
-  was removed, and lists them; a cleanup deletes them.
+- **Move files.** Moving a bucket copies its stored files to where the rules send new uploads now,
+  then deletes the old copies. A new linked rule can move the folder's files at once. Encrypted
+  buckets cannot move yet.
+- **Broken files.** A check finds files whose stored copy is gone, for example after a storage was
+  removed, and lists them. A cleanup deletes them.
 
-`PUT /data/groups/{group_id}/storage/routing` sets the default rule; linked rules live under
-`/data/groups/{group_id}/storage/imports`; `/data/buckets/{bucket}/storage/move` counts and moves
-stored files, and `/data/buckets/{bucket}/storage/check` finds and deletes broken files.
+API routes:
+
+| Route | Use |
+| --- | --- |
+| `PUT /data/groups/{group_id}/storage/routing` | Set the default rule |
+| `/data/groups/{group_id}/storage/imports` | Linked rules |
+| `/data/buckets/{bucket}/storage/move` | Count and move stored files |
+| `/data/buckets/{bucket}/storage/check` | Find and delete broken files |
 
 ## Referenced files
 
-An import keeps a file either as a **snapshot** (Aruna copies the bytes once) or as a
-**reference** (Aruna records where the file is and reads it from there). A reference version
-stores what the source reported when it was recorded: size, ETag, time and checksums.
+An import keeps a file in one of two ways:
 
-- **HEAD** of a reference to external storage answers from this record and does not ask the
+- a **snapshot**: Aruna copies the bytes once,
+- a **reference**: Aruna records where the file is and reads it from there.
+
+A reference version stores what the source reported when it was recorded: size, ETag, time and
+checksums.
+
+- **HEAD.** A HEAD of a reference to external storage answers from this record and does not ask the
   source. A reference to a file on another Aruna node asks that node, so a lost permission or an
   unreachable node fails the HEAD like a GET.
-- **Changed source.** A read of the current version that finds a changed file records a new
-  version for it and serves that one, at most 100 times per reference (then
-  `409 ReferenceAdvanceExhausted`; write the reference again). A file that no longer matches its
-  recorded checksums answers `412 PreconditionFailed`. A read of an older version
-  (`versionId`) whose file changed answers `404 NoSuchVersion`: its bytes were never kept.
-- **Failures are explicit.** A missing file answers `404 NoSuchKey`, a refusal `403 AccessDenied`,
-  and an unreachable, failing or changing source `503 ServiceUnavailable`, which a retry may
-  clear. With several sources, `404` means that every source lacks the file.
+- **Changed source.** A read of the current version that finds a changed file records a new version
+  for it and serves that one. This happens at most 100 times per reference, then the read answers
+  `409 ReferenceAdvanceExhausted`; write the reference again.
+- **Checksum mismatch.** A file that no longer matches its recorded checksums answers
+  `412 PreconditionFailed`.
+- **Older versions.** A read of an older version (`versionId`) whose file changed answers
+  `404 NoSuchVersion`: its bytes were never kept.
 - **Ranges** are read from the source with the same checks. A source whose bytes are checked by
   checksum is read whole first, then the range is cut from it.
 - **Snapshots** never read their source again, so a changed or lost source does not affect them.
+
+Failures are explicit:
+
+| Answer | Meaning |
+| --- | --- |
+| `404 NoSuchKey` | The file is missing. With several sources, every source lacks it. |
+| `403 AccessDenied` | The source refused the read. |
+| `503 ServiceUnavailable` | The source is unreachable, failing or changing. A retry may clear it. |
 
 ## Local and NFS folders
 
@@ -331,95 +376,130 @@ writable = false                # the default; true lets Aruna write new files h
 
 - **Containers.** When the node runs in a container, mount the folder into it first. `path` is the
   path inside the container.
-- **Groups.** Only the listed groups see the root. A group lists its roots with
-  `GET /data/groups/{group_id}/storage/import-roots`, which never shows paths, and adds a storage
-  of kind `fs` with `root` and an optional `folder` below it, like `raw/2026/`.
+- **Groups.** Only the listed groups see the root.
+  - A group lists its roots with `GET /data/groups/{group_id}/storage/import-roots`, which never
+    shows paths.
+  - It adds a storage of kind `fs` with `root` and an optional `folder` below it, like `raw/2026/`.
 - **Imports only.** An `fs` storage is the source of linked rules. It cannot be the default rule or
   a bucket routing target. A read-only root needs another, writable storage for new uploads.
 - **Safety.** Aruna never follows a symlink below the root and skips special files. A missing
   folder only logs a warning at start, so a late mount does not stop the node.
   `[egress] serve_group_backends = false` withdraws these storages too.
-- **NFS.** Use NFSv4 with a `hard` mount, never `soft`, and keep locking on (no `nolock`). The
-  server should export the share with `sync`. Aruna writes new files to a temporary name and links
-  or renames them into place, which needs hard links on the share. Reading a large share hashes
-  every new or changed file once, so schedule runs at quiet times.
+
+NFS requirements:
+
+- Use NFSv4 with a `hard` mount, never `soft`, and keep locking on (no `nolock`).
+- The server should export the share with `sync`.
+- Aruna writes new files under a temporary name and links or renames them into place, which needs
+  hard links on the share.
+- Reading a large share hashes every new or changed file once, so schedule runs at quiet times.
 
 ## Native filesystem mounts (SMB and NFS)
 
-While [Local and NFS folders](#local-and-nfs-folders) imports an external host directory into Aruna,
-native filesystem mounts work in the opposite direction: the node itself serves local Aruna buckets,
-folder prefixes and job workspaces as standard SMB 3.1.1 or NFSv4.1 shares.
+[Local and NFS folders](#local-and-nfs-folders) bring an outside folder into Aruna. Native mounts
+work the other way round: the node serves local Aruna buckets, folders and job workspaces as
+standard SMB 3.1.1 or NFSv4.1 shares.
 
-- **How edits become objects.** While a client holds a file open for writing, edits are written to a
-  local staging file under `ARUNA_VFS_STAGE_DIR` (default `<DATABASE_DIR>/vfs-stage`). When the last
-  writer closes the file, the node publishes the staged bytes into the bucket as a normal object
-  version. Staging usage is bounded by `ARUNA_VFS_NODE_STAGE_BYTES` (default 4 GiB) and
-  `ARUNA_VFS_GROUP_STAGE_BYTES` (default 1 GiB).
-- **Live permissions and instant revocation.** Every SMB and NFS operation checks the live S3 access
-  key, user status, group grants and bucket state. Revoking an S3 key, removing a user's access, or
-  locking a `vault_locked` encrypted bucket takes effect immediately, even for already-open mounts.
-  Only local ordinary buckets hosted on this node are served.
-- **SMB 3.1.1.** Users connect to `//<node-host>/<bucket>` with a local S3 access key as username
-  and its secret key as password. Job input views are served read-only at
-  `//<node-host>/in-<job-id>` (lowercase job ID).
-- **NFSv4.1 host and mount lifecycle.** NFS clients authenticate by enrolled host certificate (mTLS)
-  and client IP CIDR, never by trusting client UID/GID (`AUTH_SYS` IDs are ignored for identity):
-  - Enroll a host with `POST /data/nfs/hosts`, list or inspect with `GET /data/nfs/hosts` and
-    `GET /data/nfs/hosts/{host_id}`, rotate its certificate fingerprints with
-    `PUT /data/nfs/hosts/{host_id}`, and revoke it with `DELETE /data/nfs/hosts/{host_id}`.
-  - Bind a bucket, folder prefix or read-only job input view to a host with `POST /data/nfs/mounts`,
-    list or inspect bindings with `GET /data/nfs/mounts` and `GET /data/nfs/mounts/{mount_id}`, and
-    revoke a mount with `DELETE /data/nfs/mounts/{mount_id}`. Clients mount
-    `<node-host>:/m/<mount_id>` with `-o vers=4.1,xprtsec=mtls`.
-- **Quota retries and stage recovery.** If closing a modified file cannot publish immediately (for
-  example because a group quota is full or permissions changed while the file was open), the node
-  keeps the staged checkpoint safely instead of discarding the edits. Quota-blocked checkpoints are
-  retried automatically in the background; bucket admins can also inspect retained stages with
-  `GET /data/buckets/{bucket}/nfs/stages`, publish a retained stage manually with
-  `POST /data/buckets/{bucket}/nfs/stages/{stage_id}/publish`, or discard it with
-  `DELETE /data/buckets/{bucket}/nfs/stages/{stage_id}`.
-- **Retention and cleanup.** Retained stages expire after `ARUNA_VFS_STAGE_RETENTION_SECS` (default
-  7 days) and stale-handle tombstones expire after `ARUNA_VFS_TOMBSTONE_RETENTION_SECS` (default 24
-  hours). Keep `ARUNA_VFS_STAGE_DIR` on persistent local storage across restarts so crash recovery
-  can settle pending writes cleanly.
+### How edits become objects
+
+- While a client holds a file open for writing, edits go to a local staging file under
+  `ARUNA_VFS_STAGE_DIR` (default `<DATABASE_DIR>/vfs-stage`).
+- When the last writer closes the file, the node publishes the staged bytes into the bucket as a
+  normal object version.
+- `ARUNA_VFS_NODE_STAGE_BYTES` (default 4 GiB) and `ARUNA_VFS_GROUP_STAGE_BYTES` (default 1 GiB)
+  limit the staging space.
+
+### Live permissions
+
+- Every SMB and NFS operation checks the live S3 access key, user status, group grants and bucket
+  state.
+- Revoking an S3 key, removing a user's access or locking a `vault_locked` encrypted bucket takes
+  effect at once, also for mounts that are already open.
+- Only local ordinary buckets on this node are served.
+
+### SMB 3.1.1
+
+- Users connect to `//<node-host>/<bucket>` with a local S3 access key as username and its secret
+  key as password.
+- Job input views are served read-only at `//<node-host>/in-<job-id>` (lowercase job ID).
+
+### NFSv4.1 hosts and mounts
+
+NFS clients authenticate by enrolled host certificate (mTLS) and client IP CIDR. Client UID and GID
+are never trusted: `AUTH_SYS` IDs are ignored for identity.
+
+| Task | Route |
+| --- | --- |
+| Enroll a host | `POST /data/nfs/hosts` |
+| List or inspect hosts | `GET /data/nfs/hosts`, `GET /data/nfs/hosts/{host_id}` |
+| Rotate a host's certificate fingerprints | `PUT /data/nfs/hosts/{host_id}` |
+| Revoke a host | `DELETE /data/nfs/hosts/{host_id}` |
+| Bind a bucket, folder or read-only job input view to a host | `POST /data/nfs/mounts` |
+| List or inspect bindings | `GET /data/nfs/mounts`, `GET /data/nfs/mounts/{mount_id}` |
+| Revoke a mount | `DELETE /data/nfs/mounts/{mount_id}` |
+
+Clients mount `<node-host>:/m/<mount_id>` with `-o vers=4.1,xprtsec=mtls`.
+
+### Quota retries and stage recovery
+
+Sometimes a closed file cannot be published at once, for example because a group quota is full or
+permissions changed while the file was open. The node then keeps the staged checkpoint instead of
+dropping the edits.
+
+- Quota-blocked checkpoints are retried in the background.
+- Bucket admins can handle retained stages themselves:
+
+| Task | Route |
+| --- | --- |
+| List retained stages | `GET /data/buckets/{bucket}/nfs/stages` |
+| Publish a retained stage | `POST /data/buckets/{bucket}/nfs/stages/{stage_id}/publish` |
+| Discard a retained stage | `DELETE /data/buckets/{bucket}/nfs/stages/{stage_id}` |
+
+### Retention and cleanup
+
+- Retained stages expire after `ARUNA_VFS_STAGE_RETENTION_SECS` (default 7 days).
+- Stale-handle tombstones expire after `ARUNA_VFS_TOMBSTONE_RETENTION_SECS` (default 24 hours).
+- Keep `ARUNA_VFS_STAGE_DIR` on persistent local storage across restarts, so crash recovery can
+  settle pending writes.
 
 ## Realm registry
 
-By default, a realm lists itself in the global registry at `https://registry.aruna-engine.org`,
-so the portals of other realms can find it.
+By default, a realm lists itself in the global registry at `https://registry.aruna-engine.org`, so
+the portals of other realms can find it.
 
-- **What it sends.** A registration signed with the realm key, renewed every 6 hours. It holds
-  the realm's public facts (realm id, name, description, public API and portal URL) and three
-  counts: live datasets, groups and configured nodes. It holds no users, data or metadata.
-- **How it starts.** When the realm has no federation settings, one management node creates them
-  on start: the name from `REALM_DESCRIPTION`, the URLs from `API_PUBLIC_URL` and
-  `PORTAL_PUBLIC_URL`, the default registry and registration turned on. Existing settings are
-  never changed.
-- **Only public realms.** No settings are created when one of the two URLs is missing or points
-  to a loopback or private address. The local `just` recipes never register.
+- **What it sends.** A registration signed with the realm key, renewed every 6 hours.
+  - It holds the realm's public facts: realm id, name, description, public API and portal URL.
+  - It holds three counts: live datasets, groups and configured nodes.
+  - It holds no users, data or metadata.
+- **How it starts.** When the realm has no federation settings, one management node creates them on
+  start: the name from `REALM_DESCRIPTION`, the URLs from `API_PUBLIC_URL` and `PORTAL_PUBLIC_URL`,
+  the default registry and registration turned on. Existing settings are never changed.
+- **Only public realms.** No settings are created when one of the two URLs is missing or points to a
+  loopback or private address. The local `just` recipes never register.
 - **Opting out.** Before the first start, set `FEDERATION_REGISTRY_URL` to another registry, or to
-  an empty value to turn the default off. Once the settings exist, a realm admin changes them with
-  `PUT /api/v1/system/realm/federation`. Turning registration off sends up to three withdrawals;
-  removing the registry sends nothing more, and the entry expires after 72 hours.
+  an empty value to turn the default off.
+- **Changing it later.** Once the settings exist, a realm admin changes them with
+  `PUT /api/v1/system/realm/federation`. Turning registration off sends up to three withdrawals.
+  Removing the registry sends nothing more, and the entry expires after 72 hours.
 
 ## Trust between nodes
 
 Nodes of a realm read, copy and forward files for their users. The node that receives such a
-request from another node decides what it may do as follows.
+request from another node decides what it may do:
 
-- **Infrastructure nodes speak for users.** A server or management node configured in the realm
-  may say which user a copy, a read or a forwarded request is for, with that user's restrictions.
-  The receiving node checks this user's permissions and restrictions itself, so the request can
-  do no more than the user could. A taken-over infrastructure node can therefore act as any user
-  of its realm: protect node keys like realm administrator credentials.
-- **Devices speak only for their owner.** A user node can say a request is for a user only when
-  that user is the owner the realm configuration names. A device never sends copies to other
-  nodes and is never told where copies are stored.
-- **Bearer tokens speak for their user.** Any configured node of the realm, a user node too, may
-  pass on a user's valid bearer token, for example with a search or a graph query. The receiving
-  node validates the token itself and serves the token's user, whoever owns the sending node.
+| Sender | What it may do |
+| --- | --- |
+| **Infrastructure nodes** | A server or management node configured in the realm may say which user a copy, a read or a forwarded request is for, with that user's restrictions. The receiving node checks this user's permissions and restrictions itself, so the request can do no more than the user could. |
+| **Devices** | A user node can say a request is for a user only when that user is the owner the realm configuration names. A device never sends copies to other nodes and is never told where copies are stored. |
+| **Bearer tokens** | Any configured node of the realm, a user node too, may pass on a user's valid bearer token, for example with a search or a graph query. The receiving node validates the token itself and serves the token's user, whoever owns the sending node. |
+
+> [!WARNING]
+> A taken-over infrastructure node can act as any user of its realm. Protect node keys like realm
+> administrator credentials.
+
 - **Copies keep their source.** A node accepts an update of a reference only from the node that
   sent the reference, and only for the same source.
 - **Unknown nodes and other realms are refused.** A request from a node that is not configured in
-  the realm, or that names another realm to serve it, is refused before any data is read. A user
-  of another realm is served as that user, with the roles this realm granted.
+  the realm, or that names another realm to serve it, is refused before any data is read.
+- **Users of other realms.** A user of another realm is served as that user, with the roles this
+  realm granted.
