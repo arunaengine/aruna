@@ -12,15 +12,14 @@ use aruna_core::compute::quota::JobReservationRecord;
 use aruna_core::compute::{
     AttemptPhase, AttemptRef, AttemptStatus, BackendError, FenceContext, ReconcileEvidence,
 };
+use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
 use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{
     AttemptControl, AttemptIntent, JobError, JobErrorKind, JobRecord,
 };
-use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableReceipt};
 use tracing::{info, warn};
 use ulid::Ulid;
 
@@ -29,6 +28,7 @@ use super::attempt::{AttemptScope, RunWiring};
 use super::compute::{compute_answer, compute_call};
 use super::finalize::{FinalizeGoal, FinalizeOperation};
 use super::prepare::{PrepareAttemptOperation, PreparedTask, build_task_spec, job_bucket};
+use super::receipt::{ReceiptSettlement, SettleReceiptOperation, receipt_call, receipt_found};
 use super::settle::{
     EndRunOperation, ParkAttemptOperation, RunEnding, SubmitFailureOperation, execution_result,
 };
@@ -57,6 +57,7 @@ pub enum Adoption {
 
 #[derive(Debug, PartialEq)]
 enum AdoptStep {
+    Settle(Box<JobRecord>),
     Adopt,
     Facts(Box<(JobRecord, AttemptControl, AttemptIntent, Ulid)>),
     Released,
@@ -65,25 +66,28 @@ enum AdoptStep {
 
 type AdoptNext = Result<Next<Adoption>, IoError>;
 
-/// Takes over a lost attempt with a fresh claim token, but only if the old holder is really
-/// gone, and finds the executor its intent names.
+/// Recovers a lost attempt: a committed table job settles from its receipt first; otherwise,
+/// where `adopts`, the attempt is taken over with a fresh claim token, but only if the old
+/// holder is really gone, and the executor its intent names is found.
 #[derive(Debug, PartialEq)]
 pub struct AdoptAttemptOperation {
     job_id: JobId,
     holder: NodeId,
     wiring: RunWiring,
+    adopts: bool,
     now_ms: u64,
     step: AdoptStep,
 }
 
 impl AdoptAttemptOperation {
-    pub fn new(job_id: JobId, holder: NodeId, wiring: RunWiring) -> Self {
+    pub fn new(record: JobRecord, holder: NodeId, wiring: RunWiring, adopts: bool) -> Self {
         Self {
-            job_id,
+            job_id: record.job_id,
             holder,
             wiring,
+            adopts,
             now_ms: 0,
-            step: AdoptStep::Adopt,
+            step: AdoptStep::Settle(Box::new(record)),
         }
     }
 
@@ -153,23 +157,36 @@ impl Operation for AdoptAttemptOperation {
     }
 
     fn first(&mut self) -> AdoptNext {
-        let adopt = adopt_external_attempt(self.job_id, self.holder, self.now_ms);
-        Ok(Next::Call(IoCall::child(adopt)))
+        let AdoptStep::Settle(record) = &self.step else {
+            return Err(IoError::Unfinished);
+        };
+        let serving = self.wiring.serving;
+        let settle = SettleReceiptOperation::new((**record).clone(), self.holder, serving);
+        Ok(Next::Call(IoCall::child(settle)))
     }
 
     fn next(&mut self, result: IoResult) -> AdoptNext {
         let job_id = self.job_id;
         match std::mem::replace(&mut self.step, AdoptStep::Released) {
+            // Recovery goes on to the backend only once the receipt is known to be absent.
+            AdoptStep::Settle(_) => match result.child::<ReceiptSettlement, IoError>()?? {
+                ReceiptSettlement::Absent if self.adopts => {
+                    let adopt = adopt_external_attempt(job_id, self.holder, self.now_ms);
+                    self.call(AdoptStep::Adopt, IoCall::child(adopt))
+                }
+                ReceiptSettlement::Absent | ReceiptSettlement::Settled => {
+                    Ok(Next::Done(Adoption::Done))
+                }
+            },
             AdoptStep::Adopt => match result.child::<AdoptOutcome, JobMutationError>()? {
                 Ok(AdoptOutcome::Adopted(record, control)) => self.adopted(record, control),
                 Ok(AdoptOutcome::Skipped) => {
                     info!(job_id = %job_id, "Attempt is terminal or still held; not adopting");
                     Ok(Next::Done(Adoption::Done))
                 }
-                Err(error) => {
-                    warn!(job_id = %job_id, error = %error, "Adoption failed");
-                    Ok(Next::Done(Adoption::Done))
-                }
+                Err(error) => Err(IoError::Storage(StorageError::WriteError(format!(
+                    "adoption failed: {error}"
+                )))),
             },
             // A backend that moved to another home cannot observe the attempt either.
             AdoptStep::Facts(held) => match compute_answer(result)? {
@@ -364,10 +381,8 @@ impl Operation for SettleAdoptedOperation {
     }
 
     fn first(&mut self) -> SettleNext {
-        if self.scope.spec.tags.contains_key(TABLE_JOB_TAG) {
-            let key = TableReceipt::key(self.scope.job_id);
-            let read = IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]);
-            return self.call(SettleStep::Receipt, read);
+        if self.scope.spec.table_job.is_some() {
+            return self.call(SettleStep::Receipt, receipt_call(self.scope.job_id));
         }
         Ok(Next::Call(self.scope.backend(ComputeRequest::Fence)))
     }
@@ -375,9 +390,9 @@ impl Operation for SettleAdoptedOperation {
     fn next(&mut self, result: IoResult) -> SettleNext {
         let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, SettleStep::Last) {
-            SettleStep::Receipt => match result.values()?.into_iter().flatten().next() {
-                Some(_) => self.finalize(FinalizeGoal::Committed),
-                None => self.call(SettleStep::Fence, scope.backend(ComputeRequest::Fence)),
+            SettleStep::Receipt => match receipt_found(result)? {
+                true => self.finalize(FinalizeGoal::Committed),
+                false => self.call(SettleStep::Fence, scope.backend(ComputeRequest::Fence)),
             },
             SettleStep::StartFence => match fence_up(result) {
                 false => Ok(Next::Done(AdoptedEnd::Resume(AttemptPhase::Submitted))),

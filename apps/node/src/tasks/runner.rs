@@ -43,7 +43,6 @@ use aruna_ops_work::jobs::store::row_calls::read_job_record;
 use aruna_ops_work::jobs::submit::schedule_drain_effect;
 use aruna_ops_work::jobs::workflow::ExecutionRunOperation;
 use aruna_ops_work::jobs::workflow::attempt::{AttemptScope, RunWiring};
-use aruna_ops_work::jobs::workflow::receipt::SettleReceiptOperation;
 use aruna_ops_work::jobs::workflow::reconcile::{
     AdoptAttemptOperation, AdoptedEnd, Adoption, ResumeAttemptOperation, SettleAdoptedOperation,
 };
@@ -685,16 +684,9 @@ pub async fn reconcile_lost_attempt(
         .map(|net| net.node_id())
         .unwrap_or_else(|| iroh::SecretKey::from_bytes(&[0u8; 32]).public());
     // A committed table job settles from its receipt before an executor or backend is needed.
-    let settle = SettleReceiptOperation::new(record.clone(), holder, context.node_and_realm());
-    match drive(settle, context).await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => warn!(job_id = %job_id, %error, "Receipt settlement failed"),
-    }
-    if context.compute_handle.is_none() || !matches!(record.payload, JobPayload::Execution(_)) {
-        return;
-    }
-    let adopt = AdoptAttemptOperation::new(job_id, holder, run_wiring(context));
+    let adopts =
+        context.compute_handle.is_some() && matches!(record.payload, JobPayload::Execution(_));
+    let adopt = AdoptAttemptOperation::new(record, holder, run_wiring(context), adopts);
     let (scope, adopted) = match drive(adopt, context).await {
         Ok(Adoption::Adopted { scope, record }) => (scope, record),
         Ok(Adoption::Done) => return,

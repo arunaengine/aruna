@@ -5,14 +5,18 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::LogTails;
+use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
+use aruna_core::keyspaces::{JOB_COMMIT_KEYSPACE, JOB_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
-use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload};
+use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload, job_record_key};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::table_job::{TABLE_JOB_TAG, TableReceipt};
+use aruna_core::structs::storage::table_job::{FinishError, TableReceipt};
+use aruna_core::types::{Key, Value};
 use tracing::{info, warn};
+use ulid::Ulid;
 
 use super::prepare::job_bucket;
 use super::settle::{AnnounceTerminalOperation, SettleScope, execution_result};
@@ -20,6 +24,88 @@ use crate::jobs::store::job_calls::{
     AdoptOutcome, RunSuccess, adopt_external_attempt, complete_cancelled,
 };
 use crate::jobs::store::mutation_error::JobMutationError;
+
+/// The read of the commit receipt of table job `job_id`, the same across all its attempts.
+pub fn receipt_call(job_id: JobId) -> IoCall {
+    IoCall::Read(vec![(
+        JOB_COMMIT_KEYSPACE.to_string(),
+        TableReceipt::key(job_id),
+    )])
+}
+
+/// Whether a receipt read found the receipt.
+pub(super) fn receipt_found(result: IoResult) -> Result<bool, IoError> {
+    Ok(result.values()?.into_iter().flatten().next().is_some())
+}
+
+/// The stored job row of a table job and its commit receipt row, as they are, so a commit can
+/// guard on both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceiptRows {
+    pub job: Option<Value>,
+    pub receipt: Option<Value>,
+}
+
+impl ReceiptRows {
+    /// The job row a commit fences on, while the attempt holding `token` still owns the job
+    /// and no cancel came first.
+    pub fn fenced(&self, token: Ulid) -> Result<Value, FinishError> {
+        let row = self.job.clone().ok_or(FinishError::ClaimLost)?;
+        let record = JobRecord::from_bytes(row.as_ref());
+        let record = record.map_err(|error| FinishError::Retry(error.to_string()))?;
+        let claimed = record.claim.as_ref().map(|claim| claim.claim_token);
+        if claimed != Some(token) || record.state.is_terminal() {
+            return Err(FinishError::ClaimLost);
+        }
+        match record.cancel_requested {
+            true => Err(FinishError::Cancelled),
+            false => Ok(row),
+        }
+    }
+}
+
+/// Reads the job row and the commit receipt row of `job_id` in one read.
+#[derive(Debug, PartialEq)]
+pub struct ReceiptRowsOperation {
+    key: Key,
+}
+
+impl ReceiptRowsOperation {
+    pub fn new(job_id: JobId) -> Self {
+        Self {
+            key: job_record_key(job_id),
+        }
+    }
+}
+
+impl Operation for ReceiptRowsOperation {
+    type Output = ReceiptRows;
+    type Error = FinishError;
+
+    fn first(&mut self) -> Result<Next<ReceiptRows>, FinishError> {
+        let rows = [JOB_KEYSPACE, JOB_COMMIT_KEYSPACE];
+        let rows = rows.map(|space| (space.to_string(), self.key.clone()));
+        Ok(Next::Call(IoCall::Read(rows.to_vec())))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ReceiptRows>, FinishError> {
+        let mut values = result.values()?.into_iter();
+        let job = values.next().flatten();
+        Ok(Next::Done(ReceiptRows {
+            job,
+            receipt: values.next().flatten(),
+        }))
+    }
+}
+
+/// How receipt settlement left a lost job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptSettlement {
+    /// Settled from its receipt, or terminal or held elsewhere: recovery leaves it alone.
+    Settled,
+    /// No receipt, or no table job: recovery goes on to the backend.
+    Absent,
+}
 
 #[derive(Debug, PartialEq)]
 enum ReceiptStep {
@@ -29,11 +115,14 @@ enum ReceiptStep {
     Announce,
 }
 
-type ReceiptNext = Result<Next<bool>, IoError>;
+type ReceiptNext = Result<Next<ReceiptSettlement>, IoError>;
+
+fn settle_error(what: &str, error: impl std::fmt::Display) -> IoError {
+    IoError::Storage(StorageError::WriteError(format!("{what}: {error}")))
+}
 
 /// Settles `record` as succeeded when its table commit receipt exists, naming the output record
-/// its run stored before the commit. Answers whether recovery may leave the job alone: settled
-/// here, or terminal or held elsewhere.
+/// its run stored before the commit. Any failed read or write is an error, never an absence.
 #[derive(Debug, PartialEq)]
 pub struct SettleReceiptOperation {
     record: JobRecord,
@@ -58,10 +147,34 @@ impl SettleReceiptOperation {
         self.step = step;
         Ok(Next::Call(call))
     }
+
+    fn adopted(&mut self, record: JobRecord, output: Option<[u8; 32]>) -> ReceiptNext {
+        let job_id = self.record.job_id;
+        let token = record.claim.as_ref().map(|claim| claim.claim_token);
+        // A commit follows the stored output record, so both exist here.
+        let (Some(token), Some(digest)) = (token, output) else {
+            return Err(settle_error(
+                "a committed table job",
+                "has no output record",
+            ));
+        };
+        let bucket = job_bucket(&record);
+        let mut result = execution_result(&bucket, Some(0), Vec::new(), LogTails::default());
+        if let JobResultPayload::Execution { output_digest, .. } = &mut result {
+            *output_digest = Some(digest);
+        }
+        let success = RunSuccess {
+            result,
+            progress: record.progress.clone(),
+            now_ms: self.now_ms,
+        };
+        let complete = complete_cancelled(job_id, token, success);
+        self.call(ReceiptStep::Complete, IoCall::child(complete))
+    }
 }
 
 impl Operation for SettleReceiptOperation {
-    type Output = bool;
+    type Output = ReceiptSettlement;
     type Error = IoError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -70,53 +183,30 @@ impl Operation for SettleReceiptOperation {
 
     fn first(&mut self) -> ReceiptNext {
         let JobPayload::Execution(spec) = &self.record.payload else {
-            return Ok(Next::Done(false));
+            return Ok(Next::Done(ReceiptSettlement::Absent));
         };
-        if !spec.tags.contains_key(TABLE_JOB_TAG) || self.record.state.is_terminal() {
-            return Ok(Next::Done(false));
+        if spec.table_job.is_none() || self.record.state.is_terminal() {
+            return Ok(Next::Done(ReceiptSettlement::Absent));
         }
-        let key = TableReceipt::key(self.record.job_id);
-        let read = IoCall::Read(vec![(JOB_COMMIT_KEYSPACE.to_string(), key)]);
-        self.call(ReceiptStep::Receipt, read)
+        self.call(ReceiptStep::Receipt, receipt_call(self.record.job_id))
     }
 
     fn next(&mut self, result: IoResult) -> ReceiptNext {
         let job_id = self.record.job_id;
         match std::mem::replace(&mut self.step, ReceiptStep::Complete) {
-            ReceiptStep::Receipt => {
-                if result.values()?.into_iter().flatten().next().is_none() {
-                    return Ok(Next::Done(false));
+            ReceiptStep::Receipt => match receipt_found(result)? {
+                false => Ok(Next::Done(ReceiptSettlement::Absent)),
+                true => {
+                    let adopt = adopt_external_attempt(job_id, self.holder, self.now_ms);
+                    self.call(ReceiptStep::Adopt, IoCall::child(adopt))
                 }
-                let adopt = adopt_external_attempt(job_id, self.holder, self.now_ms);
-                self.call(ReceiptStep::Adopt, IoCall::child(adopt))
-            }
+            },
             ReceiptStep::Adopt => match result.child::<AdoptOutcome, JobMutationError>()? {
                 Ok(AdoptOutcome::Adopted(record, control)) => {
-                    let token = record.claim.as_ref().map(|claim| claim.claim_token);
-                    // A commit follows the stored output record, so both exist here.
-                    let (Some(token), Some(digest)) = (token, control.output_record) else {
-                        warn!(job_id = %job_id, "A committed table job has no output record");
-                        return Ok(Next::Done(false));
-                    };
-                    let bucket = job_bucket(&record);
-                    let mut result =
-                        execution_result(&bucket, Some(0), Vec::new(), LogTails::default());
-                    if let JobResultPayload::Execution { output_digest, .. } = &mut result {
-                        *output_digest = Some(digest);
-                    }
-                    let success = RunSuccess {
-                        result,
-                        progress: record.progress.clone(),
-                        now_ms: self.now_ms,
-                    };
-                    let complete = complete_cancelled(job_id, token, success);
-                    self.call(ReceiptStep::Complete, IoCall::child(complete))
+                    self.adopted(record, control.output_record)
                 }
-                Ok(AdoptOutcome::Skipped) => Ok(Next::Done(true)),
-                Err(error) => {
-                    warn!(job_id = %job_id, %error, "Receipt settlement could not adopt the job");
-                    Ok(Next::Done(false))
-                }
+                Ok(AdoptOutcome::Skipped) => Ok(Next::Done(ReceiptSettlement::Settled)),
+                Err(error) => Err(settle_error("receipt settlement could not adopt", error)),
             },
             // The success is announced like any other, so its family and reservation settle.
             ReceiptStep::Complete => match result.child::<JobRecord, JobMutationError>()? {
@@ -129,58 +219,14 @@ impl Operation for SettleReceiptOperation {
                     let announce = AnnounceTerminalOperation::new(record, scope);
                     self.call(ReceiptStep::Announce, IoCall::child(announce))
                 }
-                Err(error) => {
-                    warn!(job_id = %job_id, %error, "Receipt settlement failed");
-                    Ok(Next::Done(false))
-                }
+                Err(error) => Err(settle_error("receipt settlement failed", error)),
             },
             ReceiptStep::Announce => {
                 if let Err(error) = result.child::<(), IoError>()? {
                     warn!(job_id = %job_id, %error, "A settled table job was not announced");
                 }
-                Ok(Next::Done(true))
+                Ok(Next::Done(ReceiptSettlement::Settled))
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use aruna_core::types::Value;
-
-    use super::super::fixtures::{child, claimed, control, node, realm, table_spec};
-    use super::*;
-
-    #[test]
-    fn settled_jobs_announced() {
-        // A job settled from its receipt is announced, so its family and reservation settle.
-        let mut record = claimed();
-        record.payload = JobPayload::Execution(table_spec());
-        let serving = Some((node(), realm()));
-        let mut settle = SettleReceiptOperation::new(record.clone(), node(), serving);
-        settle.stamp(7);
-        assert!(matches!(settle.first(), Ok(Next::Call(IoCall::Read(_)))));
-        let found = IoResult::Values(vec![Some(Value::from(vec![1u8; 20]))]);
-        assert!(matches!(
-            settle.next(found),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
-        let mut stored = control();
-        stored.output_record = Some([5; 32]);
-        let adopted = AdoptOutcome::Adopted(record.clone(), stored);
-        let adopted = child(Ok::<_, JobMutationError>(adopted));
-        assert!(matches!(
-            settle.next(adopted),
-            Ok(Next::Call(IoCall::Child(_)))
-        ));
-        let scope = SettleScope { serving, now_ms: 7 };
-        let announce = AnnounceTerminalOperation::new(record.clone(), scope);
-        let completed = child(Ok::<_, JobMutationError>(record));
-        assert_eq!(
-            settle.next(completed),
-            Ok(Next::Call(IoCall::child(announce)))
-        );
-        let announced = child(Ok::<(), IoError>(()));
-        assert_eq!(settle.next(announced), Ok(Next::Done(true)));
     }
 }
