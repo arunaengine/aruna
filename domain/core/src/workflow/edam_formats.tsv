@@ -1,0 +1,320 @@
+# EDAM 1.25.20260626T1230Z from https://github.com/edamontology/edamontology/releases/download/1.25.20260626T1230Z/EDAM.owl
+# CC BY-SA 4.0, see LICENSE-EDAM. Columns: id, label, parents.
+format_1196	SMILES	format_2035 format_2330
+format_1197	InChI	format_2035 format_2330
+format_1198	mf	format_2035 format_2330
+format_1199	InChIKey	format_2035 format_2330
+format_1200	smarts	format_1196
+format_1206	unambiguous pure	format_2094 format_2096
+format_1207	nucleotide	format_2330 format_2571
+format_1208	protein	format_2330 format_2571
+format_1209	consensus	format_2095 format_2097
+format_1210	pure nucleotide	format_1207 format_2094
+format_1211	unambiguous pure nucleotide	format_1206 format_1207
+format_1212	dna	format_1207
+format_1213	rna	format_1207
+format_1214	unambiguous pure dna	format_1206 format_1212
+format_1215	pure dna	format_1210 format_1212
+format_1216	unambiguous pure rna sequence	format_1206 format_1213
+format_1217	pure rna	format_1210 format_1213
+format_1218	unambiguous pure protein	format_1206 format_1208
+format_1219	pure protein	format_1208 format_2094
+format_1248	EMBL feature location	format_2078 format_2330
+format_1295	quicktandem	format_2155 format_2330
+format_1296	Sanger inverted repeats	format_2155 format_2330
+format_1297	EMBOSS repeat	format_2155 format_2330
+format_1316	est2genome format	format_2031 format_2330
+format_1318	restrict format	format_2158 format_2330
+format_1319	restover format	format_2158 format_2330
+format_1320	REBASE restriction sites	format_2158 format_2330
+format_1332	FASTA search results format	format_2066 format_2330
+format_1333	BLAST results	format_2066 format_2330
+format_1334	mspcrunch	format_2066 format_2330
+format_1335	Smith-Waterman format	format_2066 format_2330
+format_1336	dhf	format_2066 format_2330
+format_1337	lhf	format_2066 format_2330
+format_1341	InterPro hits format	format_2066 format_2330
+format_1342	InterPro protein view report format	format_1341
+format_1343	InterPro match table format	format_1341
+format_1349	HMMER Dirichlet prior	format_2074 format_2330
+format_1350	MEME Dirichlet prior	format_2074 format_2330
+format_1351	HMMER emission and transition	format_2075 format_2330
+format_1356	prosite-pattern	format_2068 format_2330
+format_1357	EMBOSS sequence pattern	format_2068 format_2330
+format_1360	meme-motif	format_2068 format_2330
+format_1366	prosite-profile	format_2069 format_2330
+format_1367	JASPAR format	format_2069 format_2330
+format_1369	MEME background Markov model	format_2072 format_2330
+format_1370	HMMER format	format_2072 format_2330
+format_1391	HMMER-aln	format_2200 format_2330 format_2554
+format_1392	DIALIGN format	format_2330 format_2554
+format_1393	daf	format_2330 format_2554
+format_1419	Sequence-MEME profile alignment	format_2014 format_2330
+format_1421	HMMER profile alignment (sequences versus HMMs)	format_2014 format_2330
+format_1422	HMMER profile alignment (HMM versus sequences)	format_2014 format_2330
+format_1423	Phylip distance matrix	format_2067 format_2330
+format_1424	ClustalW dendrogram	format_2330 format_2556
+format_1425	Phylip tree raw	format_2330 format_2556
+format_1430	Phylip continuous quantitative characters	format_2037 format_2330
+format_1432	Phylip character frequencies format	format_2037 format_2330
+format_1433	Phylip discrete states format	format_2038 format_2330
+format_1434	Phylip cliques format	format_2039 format_2330
+format_1435	Phylip tree format	format_2330 format_2556
+format_1436	TreeBASE format	format_2330 format_2556
+format_1437	TreeFam format	format_2330 format_2556
+format_1445	Phylip tree distance format	format_2049 format_2330
+format_1454	dssp	format_2077 format_2330
+format_1455	hssp	format_2077 format_2330
+format_1457	Dot-bracket format	format_2076 format_2330
+format_1458	Vienna local RNA secondary structure format	format_1457 format_2330
+format_1475	PDB database entry format	format_2033
+format_1476	PDB	format_1475 format_2330
+format_1477	mmCIF	format_1475 format_2330
+format_1478	PDBML	format_1475 format_2332
+format_1504	aaindex	format_2017 format_2330
+format_1551	Pcons report format	format_2065 format_2330
+format_1552	ProQ report format	format_2065 format_2330
+format_1582	findkm	format_2027 format_2330
+format_1627	Primer3 primer	format_2061 format_2330
+format_1628	ABI	format_2057 format_2333
+format_1629	mira	format_2057 format_2330
+format_1630	CAF	format_2330 format_2561
+format_1631	EXP	format_2330 format_2561
+format_1632	SCF	format_2057 format_2333
+format_1633	PHD	format_2057 format_2330
+format_1637	dat	format_2058 format_2330
+format_1638	cel	format_2058 format_2330
+format_1639	affymetrix	format_2172 format_2330
+format_1641	affymetrix-exp	format_2056 format_2330
+format_1644	CHP	format_2058 format_2330
+format_1665	Taverna workflow format	format_2032 format_2332
+format_1705	HET group dictionary entry format	format_2030 format_2330
+format_1734	PubMed citation	format_2330 format_2848
+format_1735	Medline Display Format	format_2330 format_2848
+format_1736	CiteXplore-core	format_2330 format_2848
+format_1737	CiteXplore-all	format_2330 format_2848
+format_1739	pmc	format_2020 format_2330
+format_1740	iHOP format	format_2021 format_2331 format_2332
+format_1741	OSCAR format	format_2330 format_2332 format_3780
+format_1861	PlasMapper TextMap	format_2060 format_2330
+format_1910	newick	format_2330 format_2556
+format_1911	TreeCon format	format_2330 format_2556
+format_1912	Nexus format	format_2330 format_2556
+format_1915	Format	
+format_1919	Sequence record format	format_2350
+format_1920	Sequence feature annotation format	format_2350
+format_1921	Alignment format	format_2350
+format_1923	acedb	format_2330 format_2551
+format_1925	codata	format_2330 format_2551
+format_1926	dbid	format_2200
+format_1927	EMBL format	format_2181 format_2206
+format_1928	Staden experiment format	format_2330 format_2551
+format_1929	FASTA	format_2200 format_2554
+format_1930	FASTQ	format_2182
+format_1931	FASTQ-illumina	format_2182
+format_1932	FASTQ-sanger	format_2182
+format_1933	FASTQ-solexa	format_2182
+format_1934	fitch program	format_2330 format_2551
+format_1935	GCG	format_2330 format_3486
+format_1936	GenBank format	format_2205 format_2206
+format_1937	genpept	format_2205
+format_1938	GFF2-seq	format_1974 format_2551
+format_1939	GFF3-seq	format_1975 format_2551
+format_1940	giFASTA format	format_2200
+format_1941	hennig86	format_2330 format_2551
+format_1942	ig	format_2330 format_2551
+format_1943	igstrict	format_2330 format_2551
+format_1944	jackknifer	format_2330 format_2551
+format_1945	mase format	format_2330 format_2551
+format_1946	mega-seq	format_2330 format_2551
+format_1947	GCG MSF	format_3486
+format_1948	nbrf/pir	format_2330
+format_1949	nexus-seq	format_2330 format_2551 format_2554
+format_1950	pdbatom	format_1475 format_2330 format_2551
+format_1951	pdbatomnuc	format_1475 format_2330 format_2551
+format_1952	pdbseqresnuc	format_1475 format_2330 format_2551
+format_1953	pdbseqres	format_1475 format_2330 format_2551
+format_1954	Pearson format	format_2200
+format_1957	raw	format_2330 format_2571
+format_1958	refseqp	format_2330 format_2551
+format_1960	Staden format	format_2330 format_2551
+format_1961	Stockholm format	format_2330 format_2554
+format_1962	strider format	format_2330 format_2551
+format_1963	UniProtKB format	format_2187
+format_1964	plain text format (unformatted)	format_2330
+format_1966	ASN.1 sequence format	format_2330 format_2551
+format_1967	DAS format	format_2332 format_2552
+format_1968	dasdna	format_2332 format_2552
+format_1969	debug-seq	format_2330 format_2551
+format_1970	jackknifernon	format_2330 format_2551
+format_1972	NCBI format	format_2200
+format_1973	nexusnon	format_2330 format_2551 format_2554
+format_1974	GFF2	format_2305
+format_1975	GFF3	format_2305
+format_1978	DASGFF	format_2332 format_2553
+format_1979	debug-feat	format_1920 format_2330
+format_1982	ClustalW format	format_2330 format_2554
+format_1983	debug	format_2330 format_2554
+format_1984	FASTA-aln	format_2200 format_2554
+format_1985	markx0	format_2922
+format_1986	markx1	format_2922
+format_1987	markx10	format_2922
+format_1988	markx2	format_2922
+format_1989	markx3	format_2922
+format_1990	match	format_2330 format_2554
+format_1991	mega	format_2923
+format_1992	meganon	format_2923
+format_1996	pair	format_2554
+format_1997	PHYLIP format	format_2924
+format_1998	PHYLIP sequential	format_2924
+format_1999	scores format	format_2330 format_2554
+format_2000	selex	format_2330 format_2551 format_2554
+format_2001	EMBOSS simple format	format_2330 format_2554
+format_2002	srs format	format_2330 format_2554
+format_2003	srspair	format_2330 format_2920
+format_2004	T-Coffee format	format_2330 format_2554
+format_2005	TreeCon-seq	format_2330 format_2551 format_2554
+format_2006	Phylogenetic tree format	format_2350
+format_2013	Biological pathway or network format	format_2350
+format_2014	Sequence-profile alignment format	format_2350
+format_2017	Amino acid index format	format_3033
+format_2020	Article format	format_2350
+format_2021	Text mining report format	format_2350
+format_2027	Enzyme kinetics report format	format_2350
+format_2030	Chemical data format	format_2350
+format_2031	Gene annotation format	format_2350
+format_2032	Workflow format	format_2350
+format_2033	Tertiary structure format	format_2350
+format_2035	Chemical formula format	format_2350
+format_2036	Phylogenetic character data format	format_2350
+format_2037	Phylogenetic continuous quantitative character format	format_2036
+format_2038	Phylogenetic discrete states format	format_2036
+format_2039	Phylogenetic tree report (cliques) format	format_2036
+format_2040	Phylogenetic tree report (invariants) format	format_2036
+format_2049	Phylogenetic tree report (tree distances) format	format_2350
+format_2052	Protein family report format	format_2350
+format_2054	Protein interaction format	format_2350
+format_2055	Sequence assembly format	format_2350
+format_2056	Microarray experiment data format	format_3167
+format_2057	Sequence trace format	format_1919
+format_2058	Gene expression report format	format_2350
+format_2060	Map format	format_2350
+format_2061	Nucleic acid features (primers) format	format_2350
+format_2062	Protein report format	format_2350
+format_2064	3D-1D scoring matrix format	format_3033
+format_2065	Protein structure report (quality evaluation) format	format_2350
+format_2066	Database hits (sequence) format	format_2350
+format_2067	Sequence distance matrix format	format_2350
+format_2068	Sequence motif format	format_2350
+format_2069	Sequence profile format	format_2350
+format_2072	Hidden Markov model format	format_2069
+format_2074	Dirichlet distribution format	format_2350
+format_2075	HMM emission and transition counts format	format_2350
+format_2076	RNA secondary structure format	format_2350
+format_2077	Protein secondary structure format	format_2350
+format_2078	Sequence range format	format_2350
+format_2094	pure	format_2330 format_2571
+format_2095	unpure	format_2330 format_2571
+format_2096	unambiguous sequence	format_2330 format_2571
+format_2097	ambiguous	format_2330 format_2571
+format_2155	Sequence features (repeats) format	format_2350
+format_2158	Nucleic acid features (restriction sites) format	format_2350
+format_2170	Sequence cluster format	format_2350
+format_2171	Sequence cluster format (protein)	format_2170
+format_2172	Sequence cluster format (nucleic acid)	format_2170
+format_2181	EMBL-like (text)	format_2330 format_2543
+format_2182	FASTQ-like format (text)	format_2330 format_2545
+format_2183	EMBLXML	format_2204
+format_2184	cdsxml	format_2204
+format_2185	INSDSeq	format_2204
+format_2186	geneseq	format_2181
+format_2187	UniProt-like (text)	format_2330 format_2547
+format_2194	medline	format_2020 format_2330
+format_2195	Ontology format	format_2350
+format_2196	OBO format	format_2195
+format_2197	OWL format	format_2195 format_2376
+format_2200	FASTA-like (text)	format_2330 format_2546
+format_2204	EMBL format (XML)	format_2558
+format_2205	GenBank-like format (text)	format_2330 format_2559
+format_2206	Sequence feature table format (text)	format_2548
+format_2304	STRING entry format (XML)	format_2054 format_2332
+format_2305	GFF	format_2206 format_2330
+format_2306	GTF	format_2305
+format_2310	FASTA-HTML	format_2331 format_2546
+format_2311	EMBL-HTML	format_2331 format_2543
+format_2330	Textual format	format_1915
+format_2331	HTML	format_1915
+format_2332	XML	format_1915
+format_2333	Binary format	format_1915
+format_2350	Format (by type of data)	format_1915
+format_2352	BioXSD (XML)	format_1919 format_1920 format_2332 format_2555 format_2571
+format_2376	RDF format	format_1915 format_2195 format_3748
+format_2532	GenBank-HTML	format_2331 format_2559
+format_2543	EMBL-like format	format_1919
+format_2545	FASTQ-like format	format_2057
+format_2546	FASTA-like	format_1919
+format_2547	uniprotkb-like format	format_1919 format_2548
+format_2548	Sequence feature table format	format_1920
+format_2549	OBO	format_2196 format_2330
+format_2550	OBO-XML	format_2196 format_2332
+format_2551	Sequence record format (text)	format_1919
+format_2552	Sequence record format (XML)	format_1919
+format_2553	Sequence feature table format (XML)	format_2548
+format_2554	Alignment format (text)	format_1921
+format_2555	Alignment format (XML)	format_1921
+format_2556	Phylogenetic tree format (text)	format_2006
+format_2557	Phylogenetic tree format (XML)	format_2006
+format_2558	EMBL-like (XML)	format_2332 format_2543
+format_2559	GenBank-like format	format_1919
+format_2561	Sequence assembly format (text)	format_2055
+format_2566	completely unambiguous	format_2330 format_2571
+format_2567	completely unambiguous pure	format_2094 format_2566
+format_2568	completely unambiguous pure nucleotide	format_1207 format_2567
+format_2569	completely unambiguous pure dna	format_1212 format_2567
+format_2570	completely unambiguous pure rna sequence	format_1213 format_2567
+format_2571	Raw sequence format	format_2350
+format_2572	BAM	format_2057 format_2333 format_2920
+format_2573	SAM	format_2057 format_2330 format_2920
+format_2585	SBML	format_2013 format_2332
+format_2607	completely unambiguous pure protein	format_1208 format_2567
+format_2848	Bibliographic reference format	format_2350
+format_2919	Sequence annotation track format	format_1920
+format_2920	Alignment format (pair only)	format_1921
+format_2921	Sequence variation annotation format	format_2350
+format_2922	markx0 variant	format_2330 format_2554
+format_2923	mega variant	format_2330 format_2551 format_2554
+format_2924	Phylip format variant	format_2330 format_2551 format_2554
+format_3000	AB1	format_2057 format_2333
+format_3001	ACE	format_2055 format_2330
+format_3003	BED	format_2330 format_2919
+format_3004	bigBed	format_2333 format_2919
+format_3005	WIG	format_2330 format_2919
+format_3006	bigWig	format_2333 format_2919
+format_3007	PSL	format_2330 format_2919 format_2920
+format_3008	MAF	format_2330 format_2554 format_2919
+format_3009	2bit	format_2333 format_2571
+format_3010	.nib	format_2333 format_2571
+format_3011	genePred	format_2330 format_2919
+format_3012	pgSnp	format_2330 format_2919
+format_3013	axt	format_2330 format_2920
+format_3014	LAV	format_2330 format_2920
+format_3015	Pileup	format_2330 format_2920
+format_3016	VCF	format_2330 format_2921
+format_3017	SRF	format_2057 format_2333
+format_3018	ZTR	format_2057 format_2333
+format_3019	GVF	format_1975 format_2921
+format_3020	BCF	format_2333 format_2921
+format_3033	Matrix format	format_2350
+format_3097	Protein domain classification format	format_2350
+format_3098	Raw SCOP domain classification format	format_3097
+format_3099	Raw CATH domain classification format	format_3097
+format_3100	CATH domain report format	format_3097
+format_3155	SBRML	format_2332 format_3166
+format_3156	BioPAX	format_2013
+format_3157	EBI Application Result XML	format_2066 format_2332 format_2920
+format_3158	PSI MI XML (MIF)	format_2054 format_2332
+format_3159	phyloXML	format_2332 format_2557
+format_3160	NeXML	format_2332 format_2557
+format_3161	MAGE-ML	format_2058 format_2332
+format_3162	MAGE-TAB	format_2058 format_3475
+format_3163	GCDML	format_2332 format_3167
