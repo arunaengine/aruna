@@ -1495,7 +1495,6 @@ fn cleanup_key(work: &BlobCleanupWork, fresh: Ulid) -> Key {
     }
 }
 
-/// BLAKE3 over the part numbers and unquoted ETags a completion names, in request order.
 /// The digest of what a completion asks for, the same fields the in-memory join compares: its
 /// parts with unquoted ETags and part checksums, whole-object checksums, checksum kind and size.
 fn request_digest(input: &CompleteUploadInput) -> Result<[u8; 32], ConversionError> {

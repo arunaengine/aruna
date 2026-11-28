@@ -393,9 +393,6 @@ impl S3Access for AuthProvider {
     }
 }
 
-/// Listings a member holding only part of a bucket may still run, because their
-/// result is narrowed to that part. The location probe leads the listings every
-/// AWS client makes, so it is admitted with them.
 impl AuthProvider {
     /// The class an admitted write on a table bucket takes, bound to the bucket incarnation.
     async fn table_write(&self, bucket: &str, operation: &str) -> S3Result<Option<TableWrite>> {
@@ -413,6 +410,9 @@ impl AuthProvider {
     }
 }
 
+/// Listings a member holding only part of a bucket may still run, because their
+/// result is narrowed to that part. The location probe leads the listings every
+/// AWS client makes, so it is admitted with them.
 fn is_listing_operation(operation_name: &str) -> bool {
     matches!(
         operation_name,

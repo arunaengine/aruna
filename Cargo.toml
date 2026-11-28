@@ -96,10 +96,10 @@ aes = "0.9.4"
 aes-gcm = "0.11.1"
 aes-gcm-core = { package = "aes-gcm", version = "0.11.1", default-features = false, features = ["aes", "zeroize"] }
 ahash = "0.8.14"
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 # Arrow and Parquet 58, the versions DataFusion 54 and Iceberg 0.11 both build on.
 arrow-array = "58.4.2"
 arrow-schema = "58.4.2"
-apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 async-compression = { version = "0.4.54", default-features = false, features = [
     "tokio",
     "deflate",
@@ -147,8 +147,8 @@ croner = { version = "4.0.3", default-features = false, features = ["chrono"] }
 crossfire = "3.1.23"
 crypto_box = "0.9.1"
 csv = "1.4.0"
-# Builds libdbus from source, so Linux binaries need no libdbus development package.
 datafusion = "54.2.0"
+# Builds libdbus from source, so Linux binaries need no libdbus development package.
 dbus-secret-service-keyring-store = { version = "1.0.1", features = [
     "crypto-rust",
     "vendored",
@@ -174,9 +174,6 @@ hpke = { version = "0.15.2", default-features = false, features = [
     "x25519",
 ] }
 html5ever = "0.40.1"
-# Iceberg reads and writes through aruna-query's object_store adapter, not its OpenDAL one.
-iceberg = "0.11.0"
-iceberg-datafusion = "0.11.0"
 http = "1.5.0"
 http-body = "1.1.0"
 httparse = "1.10.1"
@@ -189,6 +186,9 @@ hyper-util = { version = "0.1.21", features = [
     "tokio",
     "service",
 ] }
+# Iceberg reads and writes through aruna-query's object_store adapter, not its OpenDAL one.
+iceberg = "0.11.0"
+iceberg-datafusion = "0.11.0"
 ipnet = "2.12.2"
 iroh = "1.5.0"
 # Pinned to the exact revision craqle uses so one irokle crate is resolved.
@@ -214,6 +214,8 @@ md4 = "0.11.0"
 md5 = "0.8.1"
 mime = "0.3.18"
 nix = { version = "0.32.0", features = ["time", "fs", "process", "signal"] }
+# The object_store DataFusion 54 builds on; the S3 client for Iceberg and DataFusion alike.
+object_store = { version = "0.13.2", features = ["aws"] }
 opendal = { version = "0.59.5", features = [
     "services-azblob",
     "services-azdls",
@@ -236,8 +238,6 @@ opentelemetry_sdk = { version = "0.33.1", default-features = false, features = [
     "trace",
     "rt-tokio",
 ] }
-# The object_store DataFusion 54 builds on; the S3 client for Iceberg and DataFusion alike.
-object_store = { version = "0.13.2", features = ["aws"] }
 oxrdf = "0.3.5"
 oxttl = "0.2.5"
 parking_lot = "0.13.0"
