@@ -603,3 +603,76 @@ async fn drives_real_coordinator() {
     assert_eq!(status, StatusCode::OK, "{found}");
     assert_eq!(found["suggestions"][0]["port"], "text", "{found}");
 }
+
+#[tokio::test]
+async fn serves_version_files() {
+    use base64::Engine;
+
+    let node = node(Some(Arc::new(Scripted))).await;
+    let binary = [0xffu8, 0x00, 0xfe, 0x01];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(binary);
+    let body = json!({
+        "group_id": node.group_id.to_string(),
+        "name": "multi",
+        "upload": {
+            "entrypoint": "hello.cwl",
+            "files": [
+                {"path": "data.bin", "content": encoded, "encoding": "base64"},
+                {"path": "hello.cwl", "content": CWL}
+            ]
+        }
+    });
+    let (status, created) = node.create(body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["workflow_id"].as_str().unwrap();
+    let files_url = format!("/compute/workflows/{id}/versions/1/files");
+
+    let (status, listed) = node.call(&node.owner, "GET", &files_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["entrypoint"], "hello.cwl");
+    let items = listed["files"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["path"], "data.bin");
+    assert_eq!(items[0]["encoding"], "base64");
+    assert_eq!(items[0]["content"], encoded);
+    assert_eq!(items[0]["size_bytes"], 4);
+    assert_eq!(items[1]["path"], "hello.cwl");
+    assert_eq!(items[1]["encoding"], "utf8");
+    assert_eq!(items[1]["content"], CWL);
+    assert_eq!(items[1]["size_bytes"], CWL.len() as u64);
+
+    let (status, single) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=hello.cwl"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["files"].as_array().unwrap().len(), 1);
+    assert_eq!(single["files"][0]["path"], "hello.cwl");
+
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=missing.cwl"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=../escape"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = node.call(&node.stranger, "GET", &files_url, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

@@ -754,6 +754,10 @@ pub(crate) mod tests {
         ("GET", "/compute/workflows/{workflow_id}/versions/{version}"),
         (
             "GET",
+            "/compute/workflows/{workflow_id}/versions/{version}/files",
+        ),
+        (
+            "GET",
             "/compute/workflows/{workflow_id}/versions/{version}/check",
         ),
         (
