@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::egress::EgressPolicy;
+use aruna_core::egress::{EgressError, EgressPolicy};
 use aruna_core::outbound::{GitFetchError, GitFetchRequest, GitFetchResult};
 use reqwest::{Method, StatusCode, Url};
 
@@ -29,13 +29,14 @@ pub(crate) async fn fetch_git(
         let (canonical, refs_body) = fetch_refs(http, policy, base_url).await?;
         let refs = parse_refs(&refs_body)?;
         let oid = resolve_oid(&refs, request.revision.as_deref())?;
-        let (want_body, sideband) = upload_body(&oid, &refs.caps);
+        let (want_body, sideband) = upload_body(&oid, &refs);
         let upload_body = fetch_pack(http, policy, canonical, want_body).await?;
-        let demuxed = demux_pack(&upload_body, sideband)?;
+        let demuxed = demux_pack(&upload_body, sideband, refs.object_format.as_deref())?;
         extract_pack(
             &demuxed.pack,
             &demuxed.shallows,
             &oid,
+            refs.object_format.as_deref(),
             subpath.as_deref(),
             request.max_files,
             request.max_bytes,
@@ -174,9 +175,7 @@ async fn send_screened(
         if let Some(payload) = &body {
             builder = builder.body(payload.clone());
         }
-        let mut response = builder.send().await.map_err(|error| {
-            GitFetchError::Unavailable(format!("Git request: {}", error.without_url()))
-        })?;
+        let mut response = builder.send().await.map_err(map_send_error)?;
         let status = response.status();
         if is_redirect(status) {
             if hops == MAX_REDIRECTS {
@@ -219,6 +218,30 @@ async fn send_screened(
         return Ok((url, collected));
     }
     Err(GitFetchError::Blocked("too many redirects".into()))
+}
+
+fn map_send_error(error: reqwest::Error) -> GitFetchError {
+    if let Some(denial) = egress_denial(&error) {
+        return GitFetchError::Blocked(denial.to_string());
+    }
+    GitFetchError::Unavailable(format!("Git request: {}", error.without_url()))
+}
+
+fn egress_denial<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a EgressError> {
+    let mut current = Some(error);
+    while let Some(source) = current {
+        if let Some(egress) = source.downcast_ref::<EgressError>() {
+            return match egress {
+                EgressError::BlockedAddress(_)
+                | EgressError::NoAllowedAddress(_)
+                | EgressError::MissingHost(_)
+                | EgressError::SchemeDowngrade(_) => Some(egress),
+                EgressError::ResolveFailed { .. } => None,
+            };
+        }
+        current = source.source();
+    }
+    None
 }
 
 fn is_redirect(status: StatusCode) -> bool {

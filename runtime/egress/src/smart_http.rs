@@ -9,12 +9,15 @@ use aruna_core::outbound::GitFetchError;
 
 /// Maximum bytes accepted for the demuxed packfile stream.
 pub(crate) const MAX_PACK_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum shallow boundary OIDs accepted from one `deepen 1` response.
+const MAX_SHALLOW_OIDS: usize = 16;
 
 #[derive(Debug, Default)]
 pub(crate) struct AdvertisedRefs {
     pub(crate) refs: BTreeMap<String, String>,
     pub(crate) head_symref: Option<String>,
-    pub(crate) caps: BTreeSet<String>,
+    pub(crate) capabilities: BTreeSet<String>,
+    pub(crate) object_format: Option<String>,
 }
 
 enum PktLine<'a> {
@@ -44,8 +47,20 @@ fn read_pkt_line(input: &[u8]) -> Result<Option<(PktLine<'_>, &[u8])>, GitFetchE
     Ok(Some((PktLine::Data(&input[4..length]), &input[length..])))
 }
 
-pub(crate) fn valid_oid(text: &str) -> bool {
+fn expected_oid_width(object_format: Option<&str>) -> usize {
+    match object_format {
+        Some("sha256") => 64,
+        _ => 40,
+    }
+}
+
+fn is_any_oid(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn valid_oid(text: &str, object_format: Option<&str>) -> bool {
+    text.len() == expected_oid_width(object_format)
+        && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(crate) fn parse_refs(body: &[u8]) -> Result<AdvertisedRefs, GitFetchError> {
@@ -63,17 +78,25 @@ pub(crate) fn parse_refs(body: &[u8]) -> Result<AdvertisedRefs, GitFetchError> {
         }
         first = false;
         let (head, tail) = match raw.iter().position(|byte| *byte == 0) {
-            Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
+            Some(nul_index) => (&raw[..nul_index], Some(&raw[nul_index + 1..])),
             None => (raw, None),
         };
-        if let Some(caps_raw) = tail {
-            let caps_text = String::from_utf8_lossy(caps_raw);
-            for cap in caps_text.trim().split_whitespace() {
-                if let Some(target) = cap.strip_prefix("symref=HEAD:") {
+        if let Some(capabilities_raw) = tail {
+            let capabilities_text = String::from_utf8_lossy(capabilities_raw);
+            for capability in capabilities_text.split_whitespace() {
+                if let Some(target) = capability.strip_prefix("symref=HEAD:") {
                     out.head_symref = Some(target.to_owned());
                 }
-                let name = cap.split('=').next().unwrap_or(cap);
-                out.caps.insert(name.to_owned());
+                if let Some(format) = capability.strip_prefix("object-format=") {
+                    if !matches!(format, "sha1" | "sha256") {
+                        return Err(GitFetchError::Invalid(format!(
+                            "unsupported Git object format `{format}`"
+                        )));
+                    }
+                    out.object_format = Some(format.to_owned());
+                }
+                let name = capability.split('=').next().unwrap_or(capability);
+                out.capabilities.insert(name.to_owned());
             }
         }
         let line_text = std::str::from_utf8(head)
@@ -82,7 +105,10 @@ pub(crate) fn parse_refs(body: &[u8]) -> Result<AdvertisedRefs, GitFetchError> {
         let Some((oid, refname)) = line_text.split_once(' ') else {
             continue;
         };
-        if valid_oid(oid) && !refname.is_empty() && refname != "capabilities^{}" {
+        if valid_oid(oid, out.object_format.as_deref())
+            && !refname.is_empty()
+            && refname != "capabilities^{}"
+        {
             out.refs
                 .insert(refname.to_owned(), oid.to_ascii_lowercase());
         }
@@ -99,7 +125,7 @@ pub(crate) fn resolve_oid(
     advertised: &AdvertisedRefs,
     revision: Option<&str>,
 ) -> Result<String, GitFetchError> {
-    let Some(rev) = revision else {
+    let Some(revision) = revision else {
         if let Some(oid) = advertised.refs.get("HEAD") {
             return Ok(oid.clone());
         }
@@ -117,64 +143,78 @@ pub(crate) fn resolve_oid(
             "Git repository has no default HEAD revision".into(),
         ));
     };
-    let peeled_tag = format!("refs/tags/{rev}^{{}}");
-    let tag_ref = format!("refs/tags/{rev}");
-    let head_ref = format!("refs/heads/{rev}");
-    let peeled_rev = format!("{rev}^{{}}");
+    if is_any_oid(revision) {
+        if !valid_oid(revision, advertised.object_format.as_deref()) {
+            return Err(GitFetchError::Invalid(format!(
+                "Git revision `{revision}` does not match repository object format"
+            )));
+        }
+        let lower = revision.to_ascii_lowercase();
+        let advertised_oid = advertised.refs.values().any(|oid| oid == &lower);
+        let direct_sha = advertised.capabilities.contains("allow-tip-sha1-in-want")
+            || advertised
+                .capabilities
+                .contains("allow-reachable-sha1-in-want");
+        if advertised_oid || direct_sha {
+            return Ok(lower);
+        }
+        return Err(GitFetchError::Invalid(format!(
+            "Git revision `{revision}` was not found"
+        )));
+    }
+    let peeled_tag = format!("refs/tags/{revision}^{{}}");
+    let tag_ref = format!("refs/tags/{revision}");
+    let head_ref = format!("refs/heads/{revision}");
+    let peeled_revision = format!("{revision}^{{}}");
     for candidate in [
         peeled_tag.as_str(),
         tag_ref.as_str(),
         head_ref.as_str(),
-        peeled_rev.as_str(),
-        rev,
+        peeled_revision.as_str(),
+        revision,
     ] {
         if let Some(oid) = advertised.refs.get(candidate) {
             return Ok(oid.clone());
         }
     }
-    if valid_oid(rev) {
-        let lower = rev.to_ascii_lowercase();
-        let advertised_oid = advertised.refs.values().any(|oid| oid == &lower);
-        let direct_sha = advertised.caps.contains("allow-tip-sha1-in-want")
-            || advertised.caps.contains("allow-reachable-sha1-in-want");
-        if advertised_oid || direct_sha {
-            return Ok(lower);
-        }
-    }
     Err(GitFetchError::Invalid(format!(
-        "Git revision `{rev}` was not found"
+        "Git revision `{revision}` was not found"
     )))
 }
 
 pub(crate) fn encode_pkt(payload: &str) -> Vec<u8> {
-    let len = payload.len() + 4;
-    let mut out = format!("{len:04x}").into_bytes();
+    let frame_length = payload.len() + 4;
+    let mut out = format!("{frame_length:04x}").into_bytes();
     out.extend_from_slice(payload.as_bytes());
     out
 }
 
-pub(crate) fn upload_body(oid: &str, server_caps: &BTreeSet<String>) -> (Vec<u8>, bool) {
-    let mut caps = Vec::new();
+pub(crate) fn upload_body(oid: &str, advertised: &AdvertisedRefs) -> (Vec<u8>, bool) {
+    let server_capabilities = &advertised.capabilities;
+    let mut capabilities = Vec::new();
     let mut sideband = false;
-    if server_caps.contains("side-band-64k") {
-        caps.push("side-band-64k");
+    if let Some(format) = advertised.object_format.as_deref() {
+        capabilities.push(format!("object-format={format}"));
+    }
+    if server_capabilities.contains("side-band-64k") {
+        capabilities.push("side-band-64k".to_owned());
         sideband = true;
-    } else if server_caps.contains("side-band") {
-        caps.push("side-band");
+    } else if server_capabilities.contains("side-band") {
+        capabilities.push("side-band".to_owned());
         sideband = true;
     }
-    if server_caps.contains("ofs-delta") {
-        caps.push("ofs-delta");
+    if server_capabilities.contains("ofs-delta") {
+        capabilities.push("ofs-delta".to_owned());
     }
-    if server_caps.contains("no-progress") {
-        caps.push("no-progress");
+    if server_capabilities.contains("no-progress") {
+        capabilities.push("no-progress".to_owned());
     }
-    let want = match caps.is_empty() {
+    let want = match capabilities.is_empty() {
         true => format!("want {oid}\n"),
-        false => format!("want {oid} {}\n", caps.join(" ")),
+        false => format!("want {oid} {}\n", capabilities.join(" ")),
     };
     let mut body = encode_pkt(&want);
-    if server_caps.contains("shallow") {
+    if server_capabilities.contains("shallow") {
         body.extend_from_slice(&encode_pkt("deepen 1\n"));
     }
     body.extend_from_slice(b"0000");
@@ -187,7 +227,11 @@ pub(crate) struct DemuxedPack {
     pub(crate) shallows: Vec<String>,
 }
 
-pub(crate) fn demux_pack(response: &[u8], sideband: bool) -> Result<DemuxedPack, GitFetchError> {
+pub(crate) fn demux_pack(
+    response: &[u8],
+    sideband: bool,
+    object_format: Option<&str>,
+) -> Result<DemuxedPack, GitFetchError> {
     let mut rest = response;
     let mut pack = Vec::new();
     let mut shallows = Vec::new();
@@ -212,7 +256,7 @@ pub(crate) fn demux_pack(response: &[u8], sideband: bool) -> Result<DemuxedPack,
             let oid = std::str::from_utf8(raw_oid)
                 .map_err(|_| GitFetchError::Invalid("non-UTF-8 shallow OID".into()))?
                 .trim_end_matches(['\r', '\n']);
-            if !valid_oid(oid) || shallows.len() >= 16 {
+            if !valid_oid(oid, object_format) || shallows.len() >= MAX_SHALLOW_OIDS {
                 return Err(GitFetchError::Invalid(
                     "invalid shallow OID in Git response".into(),
                 ));

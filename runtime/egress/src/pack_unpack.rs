@@ -9,13 +9,23 @@ use std::process::Stdio;
 use aruna_core::outbound::{GitFetchError, GitFetchResult, GitFetchedFile};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 
+use crate::smart_http::MAX_PACK_BYTES;
+
+/// Maximum concurrent offline Git packfile unpack operations per node.
+const MAX_CONCURRENT_UNPACKS: usize = 2;
+/// OS memory limit applied to each Git helper subprocess before exec.
+#[cfg(unix)]
+const GIT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes read from `git ls-tree` output.
 const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bytes kept from git stderr for error diagnostics.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Extra framing overhead per entry in `git cat-file --batch` stdout.
 const BATCH_HEADER_PAD: usize = 128;
+
+static UNPACK_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_UNPACKS);
 
 /// Validates and normalizes an optional relative path inside the repository tree.
 pub(crate) fn check_subpath(raw: Option<&str>) -> Result<Option<String>, GitFetchError> {
@@ -34,21 +44,65 @@ pub(crate) fn check_subpath(raw: Option<&str>) -> Result<Option<String>, GitFetc
     Ok(Some(trimmed.to_owned()))
 }
 
-fn git_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.env_clear();
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.env_clear();
     if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
+        command.env("PATH", path);
     }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "-c",
+            "pack.threads=1",
+            "-c",
+            "pack.windowMemory=64m",
+            "-c",
+            "core.packedGitLimit=128m",
+            "-c",
+            "core.deltaBaseCacheLimit=32m",
+            "-c",
+            "core.bigFileThreshold=32m",
+        ])
         .arg("--git-dir")
         .arg(dir)
         .kill_on_drop(true);
-    cmd
+    apply_memory_limit(&mut command);
+    command
 }
+
+#[cfg(unix)]
+fn apply_memory_limit(command: &mut Command) {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    #[cfg(target_os = "linux")]
+    let resource = Resource::As;
+    #[cfg(not(target_os = "linux"))]
+    let resource = Resource::Data;
+
+    // SAFETY: The closure only invokes `getrlimit` and `setrlimit`, which are async-signal-safe
+    // raw syscalls performing no heap allocation or locking after fork.
+    unsafe {
+        command.pre_exec(move || {
+            let current = getrlimit(resource);
+            let cap = current
+                .maximum
+                .map_or(GIT_MEMORY_BYTES, |hard| hard.min(GIT_MEMORY_BYTES));
+            let limit = Rlimit {
+                current: Some(cap),
+                maximum: Some(cap),
+            };
+            setrlimit(resource, limit)
+                .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_memory_limit(_command: &mut Command) {}
 
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
@@ -56,10 +110,10 @@ async fn read_capped<R: AsyncRead + Unpin>(
     fail_over: bool,
 ) -> Result<Vec<u8>, GitFetchError> {
     let mut out = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buffer = [0u8; 16 * 1024];
     loop {
         let read = reader
-            .read(&mut buf)
+            .read(&mut buffer)
             .await
             .map_err(|error| GitFetchError::Unavailable(format!("git output read: {error}")))?;
         if read == 0 {
@@ -72,10 +126,10 @@ async fn read_capped<R: AsyncRead + Unpin>(
                 )));
             }
             let keep = limit.saturating_sub(out.len());
-            out.extend_from_slice(&buf[..keep]);
+            out.extend_from_slice(&buffer[..keep]);
             continue;
         }
-        out.extend_from_slice(&buf[..read]);
+        out.extend_from_slice(&buffer[..read]);
     }
 }
 
@@ -85,15 +139,16 @@ async fn run_git(
     stdin_data: Option<&[u8]>,
     max_stdout: usize,
 ) -> Result<Vec<u8>, GitFetchError> {
-    let mut cmd = git_cmd(dir);
-    cmd.args(args)
+    let mut command = git_command(dir);
+    command
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(match stdin_data {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),
         });
-    let mut child = cmd
+    let mut child = command
         .spawn()
         .map_err(|error| GitFetchError::Unavailable(format!("git binary unavailable: {error}")))?;
     let stdin = child.stdin.take();
@@ -106,25 +161,25 @@ async fn run_git(
         .take()
         .ok_or_else(|| GitFetchError::Unavailable("missing git stderr".into()))?;
     // Write stdin and drain stdout/stderr concurrently to avoid pipe deadlocks.
-    let write_fut = async move {
+    let write_stdin = async move {
         if let (Some(mut writer), Some(bytes)) = (stdin, stdin_data) {
             let _ = writer.write_all(bytes).await;
             let _ = writer.shutdown().await;
         }
     };
-    let ((), out_res, err_res) = tokio::join!(
-        write_fut,
+    let ((), stdout_result, stderr_result) = tokio::join!(
+        write_stdin,
         read_capped(stdout, max_stdout, true),
         read_capped(stderr, MAX_STDERR_BYTES, false),
     );
-    match out_res {
+    match stdout_result {
         Ok(out) => {
             let status = child.wait().await.map_err(|error| {
                 GitFetchError::Unavailable(format!("git process failed: {error}"))
             })?;
             if !status.success() {
-                let err_bytes = err_res.unwrap_or_default();
-                let stderr = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+                let stderr_bytes = stderr_result.unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
                 return Err(GitFetchError::Invalid(format!("git failed: {stderr}")));
             }
             Ok(out)
@@ -149,16 +204,27 @@ pub(crate) async fn extract_pack(
     pack: &[u8],
     shallows: &[String],
     oid: &str,
+    object_format: Option<&str>,
     subpath: Option<&str>,
     max_files: usize,
     max_bytes: u64,
 ) -> Result<GitFetchResult, GitFetchError> {
+    if pack.len() > MAX_PACK_BYTES {
+        return Err(GitFetchError::Invalid(format!(
+            "Git packfile exceeds limit of {MAX_PACK_BYTES} bytes"
+        )));
+    }
+    let _permit = UNPACK_PERMITS
+        .acquire()
+        .await
+        .map_err(|_| GitFetchError::Unavailable("Git unpack queue closed".into()))?;
     let temp = tempfile::tempdir()
         .map_err(|error| GitFetchError::Unavailable(format!("tempdir failed: {error}")))?;
     let dir = temp.path();
-    let init_args: &[&str] = match oid.len() {
-        64 => &["init", "--bare", "--quiet", "--object-format=sha256"],
-        _ => &["init", "--bare", "--quiet"],
+    let sha256 = object_format == Some("sha256") || oid.len() == 64;
+    let init_args: &[&str] = match sha256 {
+        true => &["init", "--bare", "--quiet", "--object-format=sha256"],
+        false => &["init", "--bare", "--quiet"],
     };
     run_git(dir, init_args, None, 4096).await?;
     if !shallows.is_empty() {
@@ -168,9 +234,10 @@ pub(crate) async fn extract_pack(
             .await
             .map_err(|error| GitFetchError::Unavailable(format!("shallow file failed: {error}")))?;
     }
+    let max_input = format!("--max-input-size={MAX_PACK_BYTES}");
     run_git(
         dir,
-        &["index-pack", "--stdin", "--strict"],
+        &["index-pack", "--stdin", "--strict", &max_input],
         Some(pack),
         4096,
     )
@@ -179,7 +246,7 @@ pub(crate) async fn extract_pack(
     let commit_raw = run_git(dir, &["rev-parse", "--verify", &commit_spec], None, 256).await?;
     let commit = String::from_utf8_lossy(&commit_raw).trim().to_owned();
     let tree_spec = match subpath {
-        Some(sub) => format!("{commit}:{sub}"),
+        Some(subpath) => format!("{commit}:{subpath}"),
         None => format!("{commit}^{{tree}}"),
     };
     let tree_raw = run_git(dir, &["rev-parse", "--verify", &tree_spec], None, 256)
@@ -290,14 +357,14 @@ async fn read_blobs(
     let mut total_bytes: u64 = 0;
     let mut files = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(nl) = cursor.iter().position(|byte| *byte == b'\n') else {
+        let Some(newline) = cursor.iter().position(|byte| *byte == b'\n') else {
             return Err(GitFetchError::Invalid(
                 "truncated git cat-file header".into(),
             ));
         };
-        let header = std::str::from_utf8(&cursor[..nl])
+        let header = std::str::from_utf8(&cursor[..newline])
             .map_err(|_| GitFetchError::Invalid("non-UTF-8 git cat-file header".into()))?;
-        cursor = &cursor[nl + 1..];
+        cursor = &cursor[newline + 1..];
         let parts: Vec<&str> = header.split_whitespace().collect();
         if parts.len() != 3 || parts[1] != "blob" {
             return Err(GitFetchError::Invalid(

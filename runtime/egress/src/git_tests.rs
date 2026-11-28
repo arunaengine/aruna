@@ -391,3 +391,144 @@ async fn enforces_egress_policy() {
     .unwrap_err();
     assert!(matches!(error, GitFetchError::Blocked(_)), "{error:?}");
 }
+
+struct StubResolver {
+    denial: bool,
+}
+
+impl reqwest::dns::Resolve for StubResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let denial = self.denial;
+        Box::pin(async move {
+            let error: Box<dyn std::error::Error + Send + Sync> = match denial {
+                true => Box::new(aruna_core::egress::EgressError::NoAllowedAddress(host)),
+                false => Box::new(aruna_core::egress::EgressError::ResolveFailed {
+                    host,
+                    reason: "temporary dns failure".into(),
+                }),
+            };
+            Err(error)
+        })
+    }
+}
+
+#[tokio::test]
+async fn pins_sha256_denials() {
+    // 1. A branch literally named after `main_commit` must not hijack a full commit pin.
+    let repo = sample_repo();
+    git(
+        &repo.bare,
+        &[
+            "update-ref",
+            &format!("refs/heads/{}", repo.main_commit),
+            &repo.feature_commit,
+        ],
+    );
+    let decoy_oid = "a".repeat(40);
+    git(
+        &repo.bare,
+        &[
+            "update-ref",
+            &format!("refs/heads/{decoy_oid}"),
+            &repo.feature_commit,
+        ],
+    );
+    let (base, client) = start_tls_server(RouteMode::Repo(repo.bare.clone())).await;
+    let policy = EgressPolicy::loopback();
+
+    let mut pinned = request(format!("{base}/repo.git"));
+    pinned.revision = Some(repo.main_commit.clone());
+    let fetched = fetch_git(&client, &policy, pinned).await.unwrap();
+    assert_eq!(fetched.commit, repo.main_commit);
+    let main_nf = fetched
+        .files
+        .iter()
+        .find(|file| file.path == "main.nf")
+        .unwrap();
+    assert_eq!(main_nf.content, b"workflow { println 'main' }\n");
+
+    // Explicit `refs/heads/<oid>` still resolves the named branch.
+    let mut explicit_ref = request(format!("{base}/repo.git"));
+    explicit_ref.revision = Some(format!("refs/heads/{}", repo.main_commit));
+    let from_ref = fetch_git(&client, &policy, explicit_ref).await.unwrap();
+    assert_eq!(from_ref.commit, repo.feature_commit);
+
+    // An unknown 40-hex commit pin is rejected instead of falling back to the matching branch.
+    let mut unknown_pin = request(format!("{base}/repo.git"));
+    unknown_pin.revision = Some(decoy_oid);
+    assert!(matches!(
+        fetch_git(&client, &policy, unknown_pin).await,
+        Err(GitFetchError::Invalid(_))
+    ));
+
+    // 2. SHA-256 repository negotiates `object-format=sha256` and rejects SHA-1-width pins.
+    let sha256_dir = tempfile::tempdir().unwrap();
+    let work = sha256_dir.path().join("work");
+    let bare = sha256_dir.path().join("repo.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["init", "--object-format=sha256", "-b", "main"]);
+    std::fs::write(work.join("main.nf"), "workflow { println 'sha256' }\n").unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-m", "sha256 initial"]);
+    let sha256_commit = git(&work, &["rev-parse", "HEAD"]);
+    assert_eq!(sha256_commit.len(), 64);
+    git(
+        sha256_dir.path(),
+        &[
+            "clone",
+            "--bare",
+            work.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let (sha256_base, sha256_client) = start_tls_server(RouteMode::Repo(bare)).await;
+    let mut sha256_req = request(format!("{sha256_base}/repo.git"));
+    sha256_req.revision = Some(sha256_commit.clone());
+    let sha256_fetched = fetch_git(&sha256_client, &policy, sha256_req)
+        .await
+        .unwrap();
+    assert_eq!(sha256_fetched.commit, sha256_commit);
+    assert_eq!(sha256_fetched.files.len(), 1);
+    assert_eq!(sha256_fetched.files[0].path, "main.nf");
+
+    let mut wrong_width = request(format!("{sha256_base}/repo.git"));
+    wrong_width.revision = Some("b".repeat(40));
+    assert!(matches!(
+        fetch_git(&sha256_client, &policy, wrong_width).await,
+        Err(GitFetchError::Invalid(_))
+    ));
+
+    // 3. DNS policy denial maps to Blocked (400), while lookup errors stay Unavailable (503).
+    let blocked_client = reqwest::Client::builder()
+        .dns_resolver(Arc::new(StubResolver { denial: true }))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let blocked = fetch_git(
+        &blocked_client,
+        &EgressPolicy::strict(),
+        request("https://blocked.example.test/repo.git".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(blocked, GitFetchError::Blocked(_)), "{blocked:?}");
+
+    let failed_client = reqwest::Client::builder()
+        .dns_resolver(Arc::new(StubResolver { denial: false }))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let failed = fetch_git(
+        &failed_client,
+        &EgressPolicy::strict(),
+        request("https://broken.example.test/repo.git".into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(failed, GitFetchError::Unavailable(_)),
+        "{failed:?}"
+    );
+}
