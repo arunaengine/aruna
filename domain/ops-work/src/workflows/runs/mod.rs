@@ -418,14 +418,31 @@ fn keep_known(task: &mut WorkflowTaskRecord, old: &WorkflowTaskRecord) {
     task.cache_key = task.cache_key.take().or_else(|| old.cache_key.clone());
     task.deterministic = task.deterministic.or(old.deterministic);
     task.error = task.error.take().or_else(|| old.error.clone());
-    if task.command.is_empty() {
-        task.command.clone_from(&old.command);
+    if task.attempt == old.attempt {
+        if task.command.is_empty() {
+            task.command.clone_from(&old.command);
+        }
+        match task.image.as_deref() {
+            Some(image) => {
+                task.image_digest = task
+                    .image_digest
+                    .take()
+                    .or_else(|| tasks::image_digest(image));
+            }
+            None => {
+                task.image.clone_from(&old.image);
+                task.image_digest = task
+                    .image_digest
+                    .take()
+                    .or_else(|| old.image_digest.clone());
+            }
+        }
+    } else if let Some(image) = task.image.as_deref() {
+        task.image_digest = task
+            .image_digest
+            .take()
+            .or_else(|| tasks::image_digest(image));
     }
-    task.image = task.image.take().or_else(|| old.image.clone());
-    task.image_digest = task
-        .image_digest
-        .take()
-        .or_else(|| old.image_digest.clone());
     let lists = [
         (&mut task.inputs, &old.inputs),
         (&mut task.outputs, &old.outputs),

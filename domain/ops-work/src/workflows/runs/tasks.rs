@@ -500,12 +500,12 @@ fn task_image(request: &StartTask) -> Option<String> {
 pub(crate) fn image_digest(image: &str) -> Option<String> {
     let (_, digest) = image.rsplit_once('@')?;
     let (algorithm, hex) = digest.split_once(':')?;
-    let valid_algo = !algorithm.is_empty()
+    let valid_algorithm = !algorithm.is_empty()
         && algorithm
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"+._-".contains(&byte));
     let valid_hex = !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
-    (valid_algo && valid_hex).then(|| digest.to_owned())
+    (valid_algorithm && valid_hex).then(|| digest.to_owned())
 }
 
 /// What the run records for a task at each turn of its attempt.
