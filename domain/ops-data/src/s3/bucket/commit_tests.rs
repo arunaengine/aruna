@@ -14,7 +14,7 @@ use crate::s3::object::put::{PutObjectConfig, PutObjectInput};
 
 const ROOT: &str = "_tables/lab/runs/0198a5b2-7c1e-7000-8000-000000000001/";
 
-fn scope() -> TableScope {
+pub(crate) fn scope() -> TableScope {
     let realm = RealmId::from_bytes([1; 32]);
     let auth = AuthContext::new(UserId::local(Ulid(5), realm), realm);
     TableScope {

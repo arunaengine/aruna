@@ -825,6 +825,61 @@ mod mapped_tests {
                 if writes[0].0 == S3_BUCKET_KEYSPACE
         ));
     }
+
+    #[test]
+    fn tables_register_together() {
+        // A table bucket writes its registration, bound to the new incarnation, and its group
+        // index with the bucket row.
+        let create = CreateBucketOperation::new("x".to_string(), info()).as_table();
+        let (mut operation, _) = Stepper::new(create);
+        let txn_id = TxnId::default();
+        operation.step(Event::Storage(StorageEvent::TransactionStarted { txn_id }));
+        let effects = operation.step(batch(vec![None, None]));
+        let [Effect::Storage(StorageEffect::BatchWrite { writes, .. })] = effects.as_slice() else {
+            panic!("one write: {effects:?}")
+        };
+        let spaces: Vec<&str> = writes.iter().map(|write| write.0.as_str()).collect();
+        let expected = [
+            S3_BUCKET_KEYSPACE,
+            BUCKET_CREATION_KEYSPACE,
+            TABLE_BUCKET_KEYSPACE,
+            TABLE_GROUP_KEYSPACE,
+        ];
+        assert_eq!(spaces, expected);
+        let creation: [u8; 16] = writes[1].2.as_ref().try_into().unwrap();
+        let table = TableBucket::from_bytes(&writes[2].2).unwrap();
+        assert_eq!(table.incarnation, u128::from_be_bytes(creation));
+        assert_eq!(writes[3].1.as_ref(), group_key(GROUP, "x").as_slice());
+    }
+
+    #[test]
+    fn distributed_tables_refused() {
+        // A table bucket is never distributed, so such a create fails before it writes.
+        let mut distributed = info();
+        distributed.distribution = Some(
+            aruna_core::structs::storage::distribution::DistributionBinding {
+                set_id: Ulid::from_bytes([5; 16]),
+                member_id: Ulid::from_bytes([6; 16]),
+                incarnation: 0,
+                revision: Default::default(),
+            },
+        );
+        let create = CreateBucketOperation::new("x".to_string(), distributed).as_table();
+        let (mut operation, _) = Stepper::new(create);
+        let txn_id = TxnId::default();
+        operation.step(Event::Storage(StorageEvent::TransactionStarted { txn_id }));
+        let effects = operation.step(batch(vec![None, None]));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Storage(StorageEffect::BatchWrite { .. }))),
+            "{effects:?}"
+        );
+        assert!(matches!(
+            operation.finish(),
+            Err(CreateBucketError::TableDistributed)
+        ));
+    }
 }
 
 #[cfg(test)]

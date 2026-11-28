@@ -168,3 +168,105 @@ fn unreadable_rows_fail() {
         "{turn:?}"
     );
 }
+
+fn answer<T, E>(result: Result<T, E>) -> IoResult
+where
+    T: std::fmt::Debug + PartialEq + Send + 'static,
+    E: std::fmt::Debug + PartialEq + Send + 'static,
+{
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+}
+
+fn collection() -> CollectTableOperation {
+    let node = iroh::SecretKey::from_bytes(&[2; 32]).public();
+    let collect = CollectTable {
+        namespace: "ns".into(),
+        table: "t".into(),
+        grace_ms: 0,
+        ids: (RealmId::from_bytes([1; 32]), node),
+    };
+    let scope = crate::s3::bucket::commit::tests::scope();
+    let mut operation = CollectTableOperation::new(scope, collect);
+    operation.stamp(10 * HOUR);
+    operation
+}
+
+/// Steps a collection of a dropped table past its gone pointer and empty ledger.
+fn listing(operation: &mut CollectTableOperation) {
+    let child = |turn: &Turn| matches!(turn, Ok(Next::Call(IoCall::Child(_))));
+    assert!(child(&operation.first()));
+    let head = operation.next(answer::<Option<Value>, ReadTableError>(Ok(None)));
+    assert!(child(&head));
+    let gone = answer::<GetObjectResult, _>(Err(GetObjectError::NoSuchKey));
+    assert!(child(&operation.next(gone)));
+    let ledger = answer::<LedgerPage, ReadTableError>(Ok((Vec::new(), None)));
+    assert!(child(&operation.next(ledger)));
+}
+
+fn listed(items: Vec<ListVersionsItem>) -> IoResult {
+    answer::<_, ListVersionsError>(Ok(ListVersionsResult {
+        items,
+        common_prefixes: Vec::new(),
+        is_truncated: false,
+        next_key_marker: None,
+        next_version_marker: None,
+    }))
+}
+
+fn purged(outcome: PurgeOutcome) -> IoResult {
+    let query = MembershipQuery {
+        key: "_tables/ns/t/data/a.parquet".into(),
+        version_id: Ulid::from_bytes([1; 16]),
+    };
+    answer::<_, PurgeVersionsError>(Ok(vec![(query, outcome)]))
+}
+
+fn files() -> Vec<ListVersionsItem> {
+    let now = 10 * HOUR;
+    vec![
+        version("_tables/ns/t/data/a.parquet", 1, true, 5 * HOUR, now),
+        version("_tables/ns/t/data/b.parquet", 2, true, 0, now),
+    ]
+}
+
+#[test]
+fn dropped_tables_purged() {
+    // A dropped table loses its old files, keeps its young ones and then drops matured rows.
+    let mut operation = collection();
+    listing(&mut operation);
+    let purge = operation.next(listed(files()));
+    assert!(matches!(purge, Ok(Next::Call(IoCall::Child(_)))));
+    let drop = operation.next(purged(PurgeOutcome::Purged));
+    assert!(matches!(drop, Ok(Next::Call(IoCall::Child(_)))));
+    let report = CollectReport {
+        purged: 1,
+        pinned: 0,
+        retained: 1,
+    };
+    let done = operation.next(answer::<(), ReadTableError>(Ok(())));
+    assert_eq!(done, Ok(Next::Done(report)));
+}
+
+#[test]
+fn raced_purges_fail() {
+    // A commit that moved the pointer head after the plan fails the pass, so it runs again.
+    let mut operation = collection();
+    listing(&mut operation);
+    operation.next(listed(files())).unwrap();
+    let raced = purged(PurgeOutcome::Failed(DeleteObjectError::FenceTaken));
+    assert_eq!(operation.next(raced), Err(CollectError::Raced));
+}
+
+#[test]
+fn pointer_outages_retry() {
+    // A failed pointer read is retryable and never taken for a dropped table.
+    let mut operation = collection();
+    operation.first().unwrap();
+    operation
+        .next(answer::<Option<Value>, ReadTableError>(Ok(None)))
+        .unwrap();
+    let down =
+        GetObjectError::StorageError(aruna_core::errors::StorageError::ReadError("down".into()));
+    let failed = operation.next(answer::<GetObjectResult, _>(Err(down)));
+    assert!(matches!(failed, Err(CollectError::Retry(_))), "{failed:?}");
+}

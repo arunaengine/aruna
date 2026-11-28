@@ -1786,4 +1786,52 @@ mod tests {
         assert_eq!(outcome.dropped, CLEANUP_PAGE_SIZE + 5);
         assert_eq!(remaining_rows(&storage).await, 0);
     }
+
+    #[test]
+    fn due_receipts_dropped() {
+        // Due receipts and malformed index rows go; the first row not yet due ends the pass.
+        use super::{SweepUploadsOperation, UploadSweepOutcome};
+        use aruna_core::calls::{IoCall, IoResult, Next};
+        use aruna_core::keyspaces::{
+            RECEIPT_EXPIRY_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+        };
+        use aruna_core::operation::Operation;
+        use aruna_core::structs::storage::multipart::receipt_expiry_key;
+        use aruna_core::types::{Key, Value};
+        let mut sweep = SweepUploadsOperation::new(100);
+        let Ok(Next::Call(IoCall::Page { space, .. })) = sweep.first() else {
+            panic!("an upload page")
+        };
+        assert_eq!(space, UPLOAD_KEYSPACE);
+        let empty = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        let Ok(Next::Call(IoCall::Page { space, .. })) = sweep.next(empty) else {
+            panic!("a receipt page")
+        };
+        assert_eq!(space, RECEIPT_EXPIRY_KEYSPACE);
+        let due = receipt_expiry_key(50, b"r1");
+        let rows = [due.clone(), vec![1], receipt_expiry_key(150, b"r2")];
+        let rows = rows.map(|key| (Key::from(key), Value::from(Vec::new())));
+        let expected = vec![
+            (
+                UPLOAD_RECEIPT_KEYSPACE.to_string(),
+                Key::from(b"r1".to_vec()),
+            ),
+            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(due)),
+            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(vec![1])),
+        ];
+        let page = IoResult::Page {
+            rows: rows.to_vec(),
+            next: Some(Key::from(vec![9])),
+        };
+        let deleted = sweep.next(page);
+        assert!(matches!(&deleted, Ok(Next::Call(IoCall::Delete(rows))) if *rows == expected));
+        let outcome = UploadSweepOutcome {
+            receipts: 1,
+            ..Default::default()
+        };
+        assert!(matches!(sweep.next(IoResult::Done), Ok(Next::Done(done)) if done == outcome));
+    }
 }

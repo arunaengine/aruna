@@ -316,4 +316,19 @@ mod tests {
         let current = put(admin).expecting(metadata.clone());
         drive(current, &context).await.unwrap();
     }
+
+    #[test]
+    fn incarnations_read() {
+        // The creation row names the incarnation; an absent or older row reads as 0.
+        let mut read = ReadIncarnationOperation::new("lake");
+        let key = Key::from(b"lake".to_vec());
+        let call = IoCall::Read(vec![(BUCKET_CREATION_KEYSPACE.to_string(), key)]);
+        assert_eq!(read.first(), Ok(Next::Call(call)));
+        let row = Some(Value::from(7u128.to_be_bytes().to_vec()));
+        assert_eq!(read.next(IoResult::Values(vec![row])), Ok(Next::Done(7)));
+        let short = Some(Value::from(vec![1, 2]));
+        assert_eq!(read.next(IoResult::Values(vec![short])), Ok(Next::Done(0)));
+        assert_eq!(read.next(IoResult::Values(vec![None])), Ok(Next::Done(0)));
+        assert!(read.next(IoResult::Done).is_err());
+    }
 }
