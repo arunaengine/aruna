@@ -3,6 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::backoff::conflict_backoff;
+use aruna_core::effects::Effect;
+use aruna_core::errors::StorageError;
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::types::{Key, Value};
 
@@ -183,4 +187,24 @@ fn settle_keeps_report() {
     let summary = row.summary.unwrap();
     assert_eq!(summary.report.as_deref(), Some("mapped"));
     assert_eq!(row.state, WorkState::Settled);
+}
+
+// A change whose transaction lost a conflict runs again from its read after a backoff.
+#[test]
+fn conflict_reruns_change() {
+    let IoCall::Child(mut child) = change_call(ids(), TaskChange::DropUnsent, 9) else {
+        panic!("the change runs as a child");
+    };
+    assert_eq!(child.start().len(), 1, "the change begins its transaction");
+    let error = StorageError::TransactionConflict;
+    let effects = child.step(Event::Storage(StorageEvent::Error { error }));
+    let wait = Effect::Delay(conflict_backoff(0, &ids().1.to_bytes()[8..]));
+    assert!(effects.contains(&wait), "{effects:?}");
+    assert!(!child.is_complete());
+    assert_eq!(
+        child.step(Event::Delayed).len(),
+        1,
+        "the rerun begins again"
+    );
+    assert!(!child.is_complete());
 }

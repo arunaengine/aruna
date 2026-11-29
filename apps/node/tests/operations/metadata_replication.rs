@@ -48,13 +48,12 @@ use aruna_ops_data::metadata::update_document::{
 };
 use aruna_ops_data::metadata::update_entry::UpdateEntryOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
+use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
 use aruna_ops_identity::realm::announce_presence::{
     AnnouncePresenceConfig, AnnouncePresenceOperation,
 };
 use aruna_ops_identity::realm::get_nodes::GetNodesOperation;
-use aruna_ops_identity::realm::mutate_placement::{
-    MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
-};
+use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPlacementMutation};
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
 use aruna_runner::driver::drive;
 use aruna_runner::testing::send_metadata_effect;
@@ -247,21 +246,25 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
 
     let obsolete = initial_holders[0];
     let updated_config = drive(
-        MutatePlacementOperation::new(MutatePlacementConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::nil(realm_id),
-                realm_id,
+        PlacementMutationOperation::new(
+            MutatePlacementConfig {
+                actor: Actor {
+                    node_id: nodes[0].net.node_id(),
+                    user_id: UserId::nil(realm_id),
+                    realm_id,
+                },
+                mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
+                    node_id: obsolete,
+                    location: String::new(),
+                    weight: 100,
+                    full: false,
+                    draining: true,
+                    labels: Default::default(),
+                }),
             },
-            mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
-                node_id: obsolete,
-                location: String::new(),
-                weight: 100,
-                full: false,
-                draining: true,
-                labels: Default::default(),
-            }),
-        }),
+            None,
+            None,
+        ),
         nodes[0].context.as_ref(),
     )
     .await?;
@@ -504,21 +507,25 @@ async fn drain_origin(
 ) -> Result<aruna_core::id::NodeId, Box<dyn std::error::Error>> {
     let obsolete = nodes[0].net.node_id();
     let updated_config = drive(
-        MutatePlacementOperation::new(MutatePlacementConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::nil(realm_id),
-                realm_id,
+        PlacementMutationOperation::new(
+            MutatePlacementConfig {
+                actor: Actor {
+                    node_id: nodes[0].net.node_id(),
+                    user_id: UserId::nil(realm_id),
+                    realm_id,
+                },
+                mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
+                    node_id: obsolete,
+                    location: String::new(),
+                    weight: 100,
+                    full: false,
+                    draining: true,
+                    labels: Default::default(),
+                }),
             },
-            mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
-                node_id: obsolete,
-                location: String::new(),
-                weight: 100,
-                full: false,
-                draining: true,
-                labels: Default::default(),
-            }),
-        }),
+            None,
+            None,
+        ),
         nodes[0].context.as_ref(),
     )
     .await?;

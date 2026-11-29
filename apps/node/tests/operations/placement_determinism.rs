@@ -26,15 +26,14 @@ use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_local_document,
 };
 use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::realm::mutate_placement::{
-    MutatePlacementConfig, MutatePlacementOperation, RealmPlacementMutation,
-};
+use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
+use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPlacementMutation};
 use aruna_ops_identity::sync::replicate_documents::{
     ReplicateDocumentsConfig, ReplicateDocumentsOperation,
 };
 use aruna_ops_work::node::info::flows::SeedInfoOperation;
-use aruna_runner::driver::drive;
 use aruna_runner::driver::node_facts;
+use aruna_runner::driver::{drive, drive_retry};
 use aruna_test_harness::documents::sync_topics;
 use ulid::Ulid;
 
@@ -85,13 +84,17 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
         .placement_entry(obsolete)
         .expect("selected holder should have a placement entry");
     drive(
-        MutatePlacementOperation::new(MutatePlacementConfig {
-            actor: actor.clone(),
-            mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
-                draining: true,
-                ..old_entry.clone()
-            }),
-        }),
+        PlacementMutationOperation::new(
+            MutatePlacementConfig {
+                actor: actor.clone(),
+                mutation: RealmPlacementMutation::UpsertNode(NodePlacementEntry {
+                    draining: true,
+                    ..old_entry.clone()
+                }),
+            },
+            None,
+            None,
+        ),
         nodes[0].context.as_ref(),
     )
     .await?;
@@ -106,10 +109,14 @@ async fn policy_converges_inventory() -> Result<(), Box<dyn std::error::Error>> 
         .clone();
     expanded_strategy.replica_count = Some(3);
     drive(
-        MutatePlacementOperation::new(MutatePlacementConfig {
-            actor,
-            mutation: RealmPlacementMutation::UpsertStrategy(expanded_strategy.clone()),
-        }),
+        PlacementMutationOperation::new(
+            MutatePlacementConfig {
+                actor,
+                mutation: RealmPlacementMutation::UpsertStrategy(expanded_strategy.clone()),
+            },
+            None,
+            None,
+        ),
         nodes[0].context.as_ref(),
     )
     .await?;
@@ -231,28 +238,28 @@ async fn create_metadata_document(
     group_id: Ulid,
     document_id: Ulid,
 ) -> Result<MetadataRegistryRecord, Box<dyn std::error::Error>> {
-    Ok(drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: node.net.node_id(),
-                user_id: aruna_core::user::id::UserId::local(Ulid::from_bytes([74; 16]), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: "datasets/issue-261".to_string(),
-            public: false,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Issue 261 placement".to_string(),
-                description: "Integration placement fixture".to_string(),
-                date_published: "2026-07-10".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
-        node.context.as_ref(),
-    )
-    .await?
-    .record)
+    let config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: node.net.node_id(),
+            user_id: aruna_core::user::id::UserId::local(Ulid::from_bytes([74; 16]), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: "datasets/issue-261".to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Issue 261 placement".to_string(),
+            description: "Integration placement fixture".to_string(),
+            date_published: "2026-07-10".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let create = || CreateDocumentOperation::new(config.clone());
+    let seed = document_id.to_bytes();
+    Ok(drive_retry(create, node.context.as_ref(), &seed)
+        .await?
+        .record)
 }
 
 async fn wait_holder_document(

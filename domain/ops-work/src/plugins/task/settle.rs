@@ -27,7 +27,7 @@ use tracing::warn;
 use ulid::Ulid;
 
 use super::super::rows::{StoreError, decode, read_call, unexpected, values};
-use super::change::{ChangeTask, Changed, SendOutcome, TaskChange};
+use super::change::{Changed, SendOutcome, TaskChange, change_call};
 use crate::jobs::lifecycle::LifecycleError;
 use crate::jobs::lifecycle::closure::{ASK_DEADLINE, AskClosureOperation};
 use crate::jobs::lifecycle::family_reads::{FamilyProjectionOperation, FamilyView};
@@ -382,11 +382,7 @@ impl SettleTask {
     fn change(&mut self, change: TaskChange) -> SettleNext {
         let ids = (self.install_id, self.row.work_id);
         self.phase = SettlePhase::Change;
-        Ok(Next::Call(IoCall::child(ChangeTask::new(
-            ids,
-            change,
-            self.now_ms,
-        ))))
+        Ok(Next::Call(change_call(ids, change, self.now_ms)))
     }
 }
 
