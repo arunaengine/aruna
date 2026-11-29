@@ -246,7 +246,11 @@ impl SubmitExternalOperation {
             return Err(SubmitJobError::RunsOff);
         }
         let submission = &self.submission;
-        let written = written_buckets(&submission.spec, submission.workspace_bucket.as_deref());
+        let written = written_buckets(
+            &submission.spec,
+            submission.workspace_bucket.as_deref(),
+            None,
+        );
         self.guard(config, written)
     }
 

@@ -375,14 +375,19 @@ pub(super) fn forwarded_request_fits(request: &SubmissionRequest, ingress: NodeI
 }
 
 /// The workspace and every bucket an S3 output lands in, each once: the buckets a run writes.
+/// With `here`, outputs pinned to another node are left to that node.
 pub(crate) fn written_buckets(
     spec: &ExecutionSpec,
     workspace: Option<&str>,
+    here: Option<NodeId>,
 ) -> std::collections::VecDeque<String> {
     let mut buckets: std::collections::VecDeque<String> =
         workspace.map(str::to_string).into_iter().collect();
     for output in &spec.file_outputs {
+        let elsewhere =
+            here.is_some_and(|here| output.destination_node_id.is_some_and(|node| node != here));
         if let OutputDestination::S3 { bucket, .. } = &output.destination
+            && !elsewhere
             && !buckets.contains(bucket)
         {
             buckets.push_back(bucket.clone());

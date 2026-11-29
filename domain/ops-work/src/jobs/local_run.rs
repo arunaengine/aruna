@@ -292,7 +292,7 @@ impl Operation for LocalRunOperation {
                     return Err(LocalExecutionError::Paused);
                 }
                 local_staging(&self.config.spec, self.config.workspace_mode)?;
-                self.guard(written_buckets(&self.config.spec, None))
+                self.guard(written_buckets(&self.config.spec, None, None))
             }
             RunStep::Guard(_) => {
                 let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
