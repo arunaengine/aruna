@@ -115,9 +115,9 @@ pub struct Ledger {
 impl Ledger {
     /// Sorts one page of a table's entries: an entry keeps its files for the grace from the time
     /// it was retired, whatever age the files have.
-    pub fn add(&mut self, rows: Vec<(Key, RetirementEntry)>, (grace_ms, now): (u64, u64)) {
+    pub fn add(&mut self, rows: Vec<(Key, RetirementEntry)>, grace: Grace) {
         for (key, entry) in rows {
-            if now.saturating_sub(entry.retired_at_ms) >= grace_ms {
+            if grace.now_ms.saturating_sub(entry.retired_at_ms) >= grace.grace_ms {
                 self.matured.push(key);
                 continue;
             }
@@ -135,6 +135,20 @@ impl Ledger {
     }
 }
 
+/// How long a collection keeps what it could take, and the time it judges at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grace {
+    pub grace_ms: u64,
+    pub now_ms: u64,
+}
+
+/// The versions one page gives up and how many of its versions stay.
+#[derive(Debug, PartialEq)]
+pub struct Selection {
+    pub candidates: Vec<MembershipQuery>,
+    pub retained: usize,
+}
+
 /// What a collection keeps whatever its age: the pointer head, the protected keys and every
 /// key below a retired root still in grace.
 pub struct Kept<'a> {
@@ -146,11 +160,7 @@ pub struct Kept<'a> {
 /// The versions to purge and how many stay: a version goes once it is older than the grace and
 /// nothing keeps it. The current pointer head stays, live or a delete marker, so a dropped
 /// table never comes back by promoting an older pointer.
-pub fn select(
-    items: Vec<ListVersionsItem>,
-    kept: &Kept<'_>,
-    (grace_ms, now): (u64, u64),
-) -> (Vec<MembershipQuery>, usize) {
+pub fn select(items: Vec<ListVersionsItem>, kept: &Kept<'_>, grace: Grace) -> Selection {
     let mut candidates = Vec::new();
     let mut retained = 0;
     for item in items {
@@ -172,7 +182,9 @@ pub fn select(
         let created = created
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let young = created.as_millis() as u64 + grace_ms > now;
+        // A grace of any length never wraps past the current time.
+        let created_ms = u64::try_from(created.as_millis()).unwrap_or(u64::MAX);
+        let young = created_ms.saturating_add(grace.grace_ms) > grace.now_ms;
         let keeps = match key == kept.pointer {
             true => latest,
             false => kept.protected.contains(&key),
@@ -184,7 +196,10 @@ pub fn select(
             candidates.push(MembershipQuery { key, version_id });
         }
     }
-    (candidates, retained)
+    Selection {
+        candidates,
+        retained,
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -241,8 +256,11 @@ impl CollectTableOperation {
         pointer_key(&self.collect.namespace, &self.collect.table)
     }
 
-    fn grace(&self) -> (u64, u64) {
-        (self.collect.grace_ms.max(MIN_GRACE_MS), self.now_ms)
+    fn grace(&self) -> Grace {
+        Grace {
+            grace_ms: self.collect.grace_ms.max(MIN_GRACE_MS),
+            now_ms: self.now_ms,
+        }
     }
 
     fn call(&mut self, step: Step, call: IoCall) -> Turn {
@@ -308,7 +326,10 @@ impl CollectTableOperation {
             protected: &self.protected,
             roots: &roots,
         };
-        let (candidates, retained) = select(page.items, &kept, self.grace());
+        let Selection {
+            candidates,
+            retained,
+        } = select(page.items, &kept, self.grace());
         self.ledger.roots = roots;
         self.report.retained += retained;
         if candidates.is_empty() {

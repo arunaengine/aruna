@@ -62,7 +62,17 @@ fn takes_old_orphans() {
         version(&fresh, 3, true, HOUR, now),
         version(&dropped, 4, true, 100 * HOUR, now),
     ];
-    let (candidates, retained) = select(items, &kept, (72 * HOUR, now));
+    let Selection {
+        candidates,
+        retained,
+    } = select(
+        items,
+        &kept,
+        Grace {
+            grace_ms: 72 * HOUR,
+            now_ms: now,
+        },
+    );
     assert_eq!(keys(&candidates), [orphan.as_str()]);
     assert_eq!(retained, 3);
 }
@@ -83,7 +93,17 @@ fn keeps_pointer_head() {
         version(POINTER, 8, false, 300 * HOUR, now),
         version(POINTER, 7, false, HOUR, now),
     ];
-    let (candidates, retained) = select(items, &kept, (72 * HOUR, now));
+    let Selection {
+        candidates,
+        retained,
+    } = select(
+        items,
+        &kept,
+        Grace {
+            grace_ms: 72 * HOUR,
+            now_ms: now,
+        },
+    );
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].version_id, Ulid::from_bytes([8; 16]));
     assert_eq!(retained, 2);
@@ -110,7 +130,10 @@ fn grace_from_retirement() {
     let mut ledger = Ledger::default();
     ledger.add(
         vec![entry(RetiredKind::ReplacedMetadata, "t", now - HOUR)],
-        (72 * HOUR, now),
+        Grace {
+            grace_ms: 72 * HOUR,
+            now_ms: now,
+        },
     );
     let old = format!("s3://lake/{ROOT}metadata/00000-old.metadata.json");
     assert_eq!(ledger.metadata, [old]);
@@ -123,10 +146,16 @@ fn grace_from_retirement() {
         protected: &protected,
         roots: &[],
     };
-    let (candidates, retained) = select(
+    let Selection {
+        candidates,
+        retained,
+    } = select(
         vec![version(&key, 1, true, 500 * HOUR, now)],
         &kept,
-        (72 * HOUR, now),
+        Grace {
+            grace_ms: 72 * HOUR,
+            now_ms: now,
+        },
     );
     assert!(candidates.is_empty());
     assert_eq!(retained, 1);
@@ -143,7 +172,13 @@ fn drops_wait_grace() {
         entry(RetiredKind::ReplacedMetadata, "t", now - 100 * HOUR),
     ];
     let mut ledger = Ledger::default();
-    ledger.add(rows, (72 * HOUR, now));
+    ledger.add(
+        rows,
+        Grace {
+            grace_ms: 72 * HOUR,
+            now_ms: now,
+        },
+    );
     assert_eq!(
         ledger.roots,
         ["_tables/ns/t/0198a5b2-7c1e-7000-8000-000000000002/"]
@@ -269,4 +304,30 @@ fn pointer_outages_retry() {
         GetObjectError::StorageError(aruna_core::errors::StorageError::ReadError("down".into()));
     let failed = operation.next(answer::<GetObjectResult, _>(Err(down)));
     assert!(matches!(failed, Err(CollectError::Retry(_))), "{failed:?}");
+}
+
+#[test]
+fn endless_grace_keeps() {
+    // A grace as long as time keeps every file instead of wrapping to a past deadline.
+    let now = 10 * HOUR;
+    let protected = BTreeSet::new();
+    let kept = Kept {
+        pointer: POINTER,
+        protected: &protected,
+        roots: &[],
+    };
+    let items = vec![version(
+        "_tables/ns/t/data/a.parquet",
+        1,
+        false,
+        5 * HOUR,
+        now,
+    )];
+    let grace = Grace {
+        grace_ms: u64::MAX,
+        now_ms: now,
+    };
+    let selection = select(items, &kept, grace);
+    assert!(selection.candidates.is_empty());
+    assert_eq!(selection.retained, 1);
 }
