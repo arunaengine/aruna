@@ -758,7 +758,8 @@ pub async fn create_task(
             aruna_ops_work::jobs::local_run::LocalRunOperation::new(
                 config,
                 context.node_and_realm(),
-            ),
+            )
+            .with_disabled(state.disabled_features()),
             context.as_ref(),
         )
         .await

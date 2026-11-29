@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::ResourceEnvelope;
@@ -17,6 +17,7 @@ use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputMode, InputSource, JobPayload, OutputDestination, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, LocalAdmission, WorkspaceMode};
+use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
@@ -122,6 +123,8 @@ pub struct LocalRunOperation {
     /// The chosen backend's concurrency ceiling, which bounds this owner's active runs.
     active_cap: Option<u32>,
     admission: Option<LocalAdmission>,
+    /// The features this device's operator turned off.
+    disabled: BTreeSet<Feature>,
     now_ms: u64,
     step: RunStep,
 }
@@ -133,9 +136,16 @@ impl LocalRunOperation {
             serving,
             active_cap: None,
             admission: None,
+            disabled: BTreeSet::new(),
             now_ms: 0,
             step: RunStep::Config,
         }
+    }
+
+    /// Refuses the run where this device's operator or the realm turned runs off.
+    pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Chooses the backend; with none, the first backend's reason refuses the run.
@@ -163,6 +173,10 @@ impl LocalRunOperation {
             .ok_or(LocalExecutionError::NotADevice)?;
         if owner != self.config.owner {
             return Err(LocalExecutionError::NotOwner);
+        }
+        let group = self.config.spec.group_id;
+        if !resolve(realm, &self.disabled, Feature::Runs, Some(&group)).on {
+            return Err(SubmitJobError::RunsOff.into());
         }
         self.step = RunStep::Drain;
         Ok(Next::Call(IoCall::child(DrainStateOperation::new())))
@@ -674,6 +688,19 @@ mod tests {
         let mut refused = local_run(run_config(node(1), owner(2)));
         let walltime = LocalExecutionError::Refused(RejectionVerdict::WalltimeLimit);
         assert_eq!(offered(&mut refused, vec![short]), Err(walltime));
+    }
+
+    #[test]
+    fn runs_off_refused() {
+        // A device whose operator turned runs off refuses its owner's run once it read the realm.
+        let (local, caller) = (node(1), owner(2));
+        let device = realm_config(local, RealmNodeKind::User { owner: caller });
+        let disabled = BTreeSet::from([Feature::Runs]);
+        let mut run = local_run(run_config(local, caller)).with_disabled(disabled);
+        run.first().unwrap();
+        let config = outcome::<RealmConfigDocument, GetConfigError>(Ok(device));
+        let refused = LocalExecutionError::Submit(SubmitJobError::RunsOff);
+        assert_eq!(run.next(config), Err(refused));
     }
 
     #[test]

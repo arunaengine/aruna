@@ -430,7 +430,8 @@ async fn local_submit(
         retention_ms: state.rocrate_limits().artifact_retention_ms,
     };
     let result = drive(
-        LocalRunOperation::new(config, context.node_and_realm()),
+        LocalRunOperation::new(config, context.node_and_realm())
+            .with_disabled(state.disabled_features()),
         context.as_ref(),
     )
     .await

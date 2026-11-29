@@ -1047,7 +1047,8 @@ impl RunTaskOperation {
                     retention_ms: RETENTION_MS,
                 },
                 None,
-            );
+            )
+            .with_disabled(self.disabled.clone());
             self.step = TaskStep::Submit;
             return Ok(Next::Call(IoCall::child(local)));
         }
