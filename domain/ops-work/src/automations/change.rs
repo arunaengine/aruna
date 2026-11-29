@@ -776,7 +776,3 @@ impl Operation for WriteAutoOperation {
         !matches!(error, AutomationError::Storage(_))
     }
 }
-
-pub type NewAuto = NewAutomation;
-pub type CreateAutoOperation = CreateAutomationOperation;
-pub type AutoChange = AutomationChange;

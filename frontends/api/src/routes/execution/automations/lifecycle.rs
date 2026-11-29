@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use aruna_core::automation::graph::build_graph;
 use aruna_core::automation::record::PauseReason;
-use aruna_ops_work::automations::change::AutoChange;
+use aruna_ops_work::automations::change::AutomationChange;
 use aruna_ops_work::automations::check::CheckAutoOperation;
 use aruna_ops_work::automations::diff::DiffAutoOperation;
-use aruna_ops_work::automations::lifecycle::ChangeAutoOperation;
-use aruna_ops_work::automations::{AutoAccessOperation, Need};
+use aruna_ops_work::automations::lifecycle::ChangeAutomationOperation;
+use aruna_ops_work::automations::{AutomationAccessOperation, Need};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -41,11 +41,12 @@ async fn apply_change(
     auth: &aruna_core::structs::identity::auth::AuthContext,
     id: &str,
     expected: Option<u64>,
-    change: AutoChange,
+    change: AutomationChange,
 ) -> ServerResult<Json<AutomationBody>> {
     let id = path_id(id)?;
-    let operation = ChangeAutoOperation::new(auth, (id, expected), change, state.get_node_id())
-        .with_disabled_features(state.disabled_features());
+    let operation =
+        ChangeAutomationOperation::new(auth, (id, expected), change, state.get_node_id())
+            .with_disabled_features(state.disabled_features());
     let updated = drive(operation, &state.get_ctx())
         .await
         .map_err(auto_error)?;
@@ -81,7 +82,7 @@ pub async fn request_approval(
         &auth,
         &id,
         body.expected_revision,
-        AutoChange::RequestApproval,
+        AutomationChange::RequestApproval,
     )
     .await
 }
@@ -115,7 +116,7 @@ pub async fn approve_automation(
         &auth,
         &id,
         body.expected_revision,
-        AutoChange::Approve,
+        AutomationChange::Approve,
     )
     .await
 }
@@ -148,7 +149,7 @@ pub async fn reject_automation(
         &auth,
         &id,
         body.expected_revision,
-        AutoChange::Reject,
+        AutomationChange::Reject,
     )
     .await
 }
@@ -182,7 +183,7 @@ pub async fn pause_automation(
         &auth,
         &id,
         body.expected_revision,
-        AutoChange::Pause(PauseReason::Owner),
+        AutomationChange::Pause(PauseReason::Owner),
     )
     .await
 }
@@ -216,7 +217,7 @@ pub async fn resume_automation(
         &auth,
         &id,
         body.expected_revision,
-        AutoChange::Resume,
+        AutomationChange::Resume,
     )
     .await
 }
@@ -300,7 +301,7 @@ pub async fn graph_automation(
     Path(id): Path<String>,
 ) -> ServerResult<Json<WorkflowGraphBody>> {
     let id = path_id(&id)?;
-    let op = AutoAccessOperation::new(&auth, id, state.get_node_id(), Need::Read);
+    let op = AutomationAccessOperation::new(&auth, id, state.get_node_id(), Need::Read);
     let auto = drive(op, &state.get_ctx()).await.map_err(auto_error)?;
     let spec = auto.pending.as_ref().map(|p| &p.spec).unwrap_or(&auto.spec);
     Ok(Json(graph_body(&build_graph(spec))))

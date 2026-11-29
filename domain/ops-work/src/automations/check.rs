@@ -590,5 +590,3 @@ impl Operation for CheckAutoOperation {
         !matches!(error, AutomationError::Storage(_))
     }
 }
-
-pub type AutoCheckReport = AutomationCheckReport;

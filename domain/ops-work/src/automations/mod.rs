@@ -442,6 +442,3 @@ impl Operation for AutomationAccessOperation {
         )
     }
 }
-
-pub type AutoError = AutomationError;
-pub type AutoAccessOperation = AutomationAccessOperation;

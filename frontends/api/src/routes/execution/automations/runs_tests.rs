@@ -8,7 +8,7 @@ use aruna_core::applet::record::{Access, Applet, Embedding, Folder, Grants, Life
 use aruna_core::automation::firing::TriggerPayload;
 use aruna_core::automation::keys::kept_key;
 use aruna_core::automation::record::KeptEvent;
-use aruna_core::keyspaces::{AUTOMATIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+use aruna_core::keyspaces::{APPLETS_KEYSPACE, AUTOMATIONS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::plugin_runs::SourceEvent;
 use aruna_core::structs::execution::workflow_run::{
     AutomationOrigin, CacheScope, RunOutput, RunState, WorkflowRunRecord, run_key,
@@ -249,6 +249,7 @@ async fn runs_and_visitors() {
             firing_id: Ulid::from_string(&fid).unwrap(),
             stage: "run".into(),
             applet_id: Some(applet_id),
+            visitor: Some("vis-1".into()),
             outside_input: false,
             depth: 0,
         }),
@@ -261,6 +262,13 @@ async fn runs_and_visitors() {
         rec.to_bytes().unwrap().into(),
     )
     .await;
+    write_doc(
+        &h.state.get_ctx(),
+        APPLETS_KEYSPACE,
+        rec.visitor_index_key().unwrap(),
+        Vec::new().into(),
+    )
+    .await;
     let vis_a = Visit {
         pseudonym: "vis-1".into(),
         guest: true,
@@ -270,20 +278,21 @@ async fn runs_and_visitors() {
         guest: true,
     };
     let seen = drive(
-        VisitorRunsOperation::new(&applet, vis_a, 10),
+        VisitorRunsOperation::new(&applet, vis_a, None, 10),
         &h.state.get_ctx(),
     )
     .await
     .unwrap();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].run_id, vis_run);
+    assert_eq!(seen.runs.len(), 1);
+    assert_eq!(seen.runs[0].run_id, vis_run);
+    assert_eq!(seen.next_cursor, None);
     let other = drive(
-        VisitorRunsOperation::new(&applet, vis_b, 10),
+        VisitorRunsOperation::new(&applet, vis_b, None, 10),
         &h.state.get_ctx(),
     )
     .await
     .unwrap();
-    assert!(other.is_empty());
+    assert!(other.runs.is_empty());
 }
 
 #[tokio::test]

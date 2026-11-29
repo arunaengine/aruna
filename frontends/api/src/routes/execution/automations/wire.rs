@@ -5,7 +5,7 @@
 use aruna_core::automation::diff::{ApprovalDiff, LinkedApplet};
 use aruna_core::automation::graph::{AutoGraph, AutoNodeKind};
 use aruna_core::automation::record::{Automation, Lifecycle, PauseReason, PendingChange};
-use aruna_ops_work::automations::check::{AutoCheckReport, CopyPreview};
+use aruna_ops_work::automations::check::{AutomationCheckReport, CopyPreview};
 use aruna_ops_work::automations::diff::AutoDiffResult;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -415,7 +415,7 @@ pub struct CheckBody {
 }
 
 impl CheckBody {
-    pub fn from_report(rep: AutoCheckReport) -> Self {
+    pub fn from_report(rep: AutomationCheckReport) -> Self {
         Self {
             ok: rep.ok,
             diagnostics: rep.diagnostics,

@@ -196,5 +196,3 @@ impl Operation for ChangeAutomationOperation {
         !matches!(error, AutomationError::Storage(_))
     }
 }
-
-pub type ChangeAutoOperation = ChangeAutomationOperation;

@@ -7,10 +7,10 @@ pub mod lifecycle;
 pub mod records;
 #[cfg(test)]
 mod route_tests;
-#[cfg(test)]
-mod runs_tests;
 pub mod run_wire;
 pub mod runs;
+#[cfg(test)]
+mod runs_tests;
 pub mod save;
 pub mod spec_wire;
 pub mod stage_wire;
@@ -18,7 +18,7 @@ pub mod wire;
 
 use std::sync::Arc;
 
-use aruna_ops_work::automations::AutoError;
+use aruna_ops_work::automations::AutomationError;
 use ulid::Ulid;
 use utoipa_axum::router::OpenApiRouter;
 
@@ -49,14 +49,16 @@ pub(crate) fn param_id(text: &str, name: &str) -> ServerResult<Ulid> {
         .map_err(|_| ServerError::BadRequestReason(format!("{name} is not a ULID")))
 }
 
-pub(crate) fn auto_error(error: AutoError) -> ServerError {
+pub(crate) fn auto_error(error: AutomationError) -> ServerError {
     match error {
-        AutoError::NotFound => ServerError::NotFound,
-        AutoError::Forbidden => ServerError::Forbidden,
-        AutoError::FeatureOff(feature, state) => ServerError::FeatureOff(feature, state),
-        AutoError::Invalid(msg) => ServerError::BadRequestReason(msg),
-        AutoError::Conflict(msg) | AutoError::Capacity(msg) => ServerError::Conflict(msg),
-        AutoError::Limited {
+        AutomationError::NotFound => ServerError::NotFound,
+        AutomationError::Forbidden => ServerError::Forbidden,
+        AutomationError::FeatureOff(feature, state) => ServerError::FeatureOff(feature, state),
+        AutomationError::Invalid(msg) => ServerError::BadRequestReason(msg),
+        AutomationError::Conflict(msg) | AutomationError::Capacity(msg) => {
+            ServerError::Conflict(msg)
+        }
+        AutomationError::Limited {
             reason,
             retry_after,
         } => ServerError::Limited {
@@ -64,7 +66,7 @@ pub(crate) fn auto_error(error: AutoError) -> ServerError {
             message: reason,
             retry_after,
         },
-        AutoError::Unavailable(msg) => ServerError::ServiceUnavailableReason(msg),
-        AutoError::Storage(msg) => ServerError::InternalError(msg.into()),
+        AutomationError::Unavailable(msg) => ServerError::ServiceUnavailableReason(msg),
+        AutomationError::Storage(msg) => ServerError::InternalError(msg.into()),
     }
 }
