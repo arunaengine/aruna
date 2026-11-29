@@ -440,56 +440,6 @@ impl Operation for PublishStageOperation {
     }
 }
 
-/// One bounded slice of a sealed checkpoint file returned by [`ReadCheckpointOperation`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CheckpointChunk {
-    pub data: Vec<u8>,
-    pub eof: bool,
-}
-
-/// Reads one bounded byte slice from a sealed live or retained checkpoint file through the file
-/// server adapter so frontends can stream bodies without issuing raw VFS effects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadCheckpointOperation {
-    stage_id: Ulid,
-    generation: u64,
-    offset: u64,
-    length: u32,
-}
-
-impl ReadCheckpointOperation {
-    pub fn new(stage_id: Ulid, generation: u64, offset: u64, length: u32) -> Self {
-        Self {
-            stage_id,
-            generation,
-            offset,
-            length,
-        }
-    }
-}
-
-impl Operation for ReadCheckpointOperation {
-    type Output = CheckpointChunk;
-    type Error = VfsError;
-
-    fn first(&mut self) -> Result<Next<CheckpointChunk>, VfsError> {
-        Ok(Next::Call(vfs_call(VfsEffect::ReadCheckpoint {
-            stage_id: self.stage_id,
-            generation: self.generation,
-            offset: self.offset,
-            length: self.length,
-        })))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<CheckpointChunk>, VfsError> {
-        match vfs_event(result)? {
-            VfsEvent::CheckpointData { data, eof } => Ok(Next::Done(CheckpointChunk { data, eof })),
-            other => Err(super::unexpected(&other)),
-        }
-    }
-}
-
-
 /// Reads one retained stage record for the current bucket incarnation as a bucket admin.
 #[derive(Debug, PartialEq)]
 pub struct GetStageOperation {

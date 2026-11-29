@@ -7,6 +7,7 @@ use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{
     DetachReason, NfsStageRecord, StageBase, StageDisposition, StageOwner, StageScope,
 };
@@ -105,3 +106,74 @@ fn stage_admin_fenced() {
     );
 }
 
+#[test]
+fn publish_stage_completes() {
+    let mut op = PublishStageOperation::new(PublishStageInput {
+        admin: admin(),
+        stage_id: id(12),
+        generation: 2,
+        expected_head: None,
+        expected_life: None,
+        destination: Some("recovered/a".to_string()),
+        routing: NodeRouting::default(),
+    });
+    assert!(matches!(
+        admitted(&mut op, &[user()]),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    // Reads retained stage, authorizes target Put, prepares Put config, opens checkpoint.
+    assert!(matches!(
+        op.next(IoResult::Values(vec![row(&retained(2))])),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        op.next(granted()),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let prepared = PreparedPut {
+        user_id: user(),
+        group_id: id(3),
+        realm_id: context().realm_id,
+        node_id: context().node_id,
+        bucket: "bucket".to_string(),
+        key: "recovered/a".to_string(),
+        content_length: 5,
+        exists: false,
+        preassigned_version_id: Some(id(12)),
+        quota_ceiling: None,
+        routing: NodeRouting::default().snapshot(id(3)),
+    };
+    let prep_res = IoResult::Child(ChildOutcome::new(Ok::<_, PreparePutError>(prepared)));
+    let Ok(Next::Call(IoCall::Effect(effect))) = op.next(prep_res) else {
+        panic!("expected OpenCheckpoint effect");
+    };
+    assert!(matches!(
+        *effect,
+        Effect::Vfs(ref vfs) if matches!(
+            **vfs,
+            VfsEffect::OpenCheckpoint { stage_id, generation: 2, expected_size: 5 } if stage_id == id(12)
+        )
+    ));
+    let stream_res = IoResult::Event(Box::new(Event::Vfs(Box::new(VfsEvent::CheckpointStream(
+        BackendStream::empty(),
+    )))));
+    assert!(matches!(
+        op.next(stream_res),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let put_res = IoResult::Child(ChildOutcome::new(Ok::<_, PutObjectError>(
+        PutObjectResult {
+            version_id: id(12),
+            ..stored()
+        },
+    )));
+    let Ok(Next::Then { output, calls }) = op.next(put_res) else {
+        panic!("expected post-put sync, checkpoint removal and completion");
+    };
+    assert_eq!(output.version_id, id(12));
+    assert_eq!(output.key, "recovered/a");
+    assert_eq!(calls.len(), 3);
+    assert!(matches!(calls[0], IoCall::Sync));
+    assert!(matches!(calls[1], IoCall::Effect(_)));
+    assert!(matches!(calls[2], IoCall::Child(_)));
+}

@@ -46,8 +46,8 @@ pub use publish::{QuotaStageOperation, VfsCloseOperation, VfsPublishOperation};
 pub use recovery::{ColdStartOperation, SweepTombstonesOperation, VfsReceiptOperation};
 pub use retry::{RetryStageOperation, RetryStageOutcome, SweepVfsOperation};
 pub use stages::{
-    CheckpointChunk, DeleteStageOperation, GetStageOperation, ListStagesOperation, LiveStageOperation,
-    PublishStageInput, PublishStageOperation, PublishedStage, ReadCheckpointOperation, StageAdmin,
+    DeleteStageOperation, GetStageOperation, ListStagesOperation, LiveStageOperation,
+    PublishStageInput, PublishStageOperation, PublishedStage, StageAdmin,
 };
 
 use aruna_core::calls::{IoCall, IoError, IoResult};
