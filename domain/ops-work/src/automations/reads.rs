@@ -12,7 +12,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::types::{GroupId, Key};
 use ulid::Ulid;
 
-use super::{AutoError, allowed, auto_answer, group_autos_page, group_read, read_auto};
+use super::{AutomationError, allowed, auto_answer, group_autos_page, group_read, read_auto};
 
 /// Loads one automation record without caller auth checks (for internal runner and matcher).
 #[derive(Debug, PartialEq)]
@@ -28,13 +28,13 @@ impl LoadAutoOperation {
 
 impl Operation for LoadAutoOperation {
     type Output = Option<Automation>;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Self::Output>, AutoError> {
+    fn first(&mut self) -> Result<Next<Self::Output>, AutomationError> {
         Ok(Next::Call(read_auto(self.id)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AutomationError> {
         Ok(Next::Done(auto_answer(result)?))
     }
 }
@@ -105,9 +105,9 @@ impl ListAutosOperation {
 
 impl Operation for ListAutosOperation {
     type Output = AutoPage;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<AutoPage>, AutoError> {
+    fn first(&mut self) -> Result<Next<AutoPage>, AutomationError> {
         self.step = ListStep::Access;
         Ok(Next::Call(group_read(
             &self.auth,
@@ -116,11 +116,11 @@ impl Operation for ListAutosOperation {
         )))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<AutoPage>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<AutoPage>, AutomationError> {
         match std::mem::replace(&mut self.step, ListStep::Index) {
             ListStep::Access => {
                 if !allowed(result)? {
-                    return Err(AutoError::NotFound);
+                    return Err(AutomationError::NotFound);
                 }
                 let start_after = self.after.map(|id| group_auto_key(self.group_id, id));
                 self.step = ListStep::Index;
@@ -169,8 +169,8 @@ impl Operation for ListAutosOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        matches!(error, AutoError::NotFound)
+    fn expected_error(error: &AutomationError) -> bool {
+        matches!(error, AutomationError::NotFound)
     }
 }
 

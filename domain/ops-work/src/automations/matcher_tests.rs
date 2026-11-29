@@ -136,6 +136,7 @@ async fn matcher_and_replay() {
         firing_id: Ulid::from_bytes([91; 16]),
         stage: "run".into(),
         applet_id: None,
+        visitor: None,
         outside_input: false,
         depth: 0,
     };
@@ -165,6 +166,7 @@ async fn matcher_and_replay() {
         firing_id: Ulid::from_bytes([93; 16]),
         stage: "run".into(),
         applet_id: None,
+        visitor: None,
         outside_input: false,
         depth: 1,
     };
@@ -291,16 +293,16 @@ async fn out_of_order() {
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].firing_id, first[0].firing_id);
 
-    // Retry of an already-replayed event succeeds even after the automation is paused (#12).
-    use super::change::AutoChange;
-    use super::lifecycle::ChangeAutoOperation;
+    // Retry of an already-replayed event succeeds even after the automation is paused.
+    use super::change::AutomationChange;
+    use super::lifecycle::ChangeAutomationOperation;
     use aruna_core::automation::record::PauseReason;
 
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, None),
-            AutoChange::Pause(PauseReason::Owner),
+            AutomationChange::Pause(PauseReason::Owner),
             env.node,
         ),
         &env.ctx,
@@ -316,10 +318,10 @@ async fn out_of_order() {
     assert_eq!(paused_retry.len(), 1);
     assert_eq!(paused_retry[0].firing_id, first[0].firing_id);
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, None),
-            AutoChange::Resume,
+            AutomationChange::Resume,
             env.node,
         ),
         &env.ctx,
@@ -327,16 +329,16 @@ async fn out_of_order() {
     .await
     .unwrap();
 
-    // Journal admission rejects events whose trigger was removed in a newer revision (#8).
+    // Journal admission rejects events whose trigger was removed in a newer revision.
     let mut edited_spec = auto.spec.clone();
     edited_spec
         .triggers
         .retain(|t| !matches!(t, Trigger::DataUploaded { .. }));
     let edited = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, None),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(edited_spec),
@@ -374,10 +376,10 @@ async fn out_of_order() {
     let mut lowered_spec = edited.spec.clone();
     lowered_spec.scope.limits.max_chain_depth = Some(1);
     let lowered = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, Some(edited.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(lowered_spec),
@@ -402,6 +404,7 @@ async fn out_of_order() {
                 status: aruna_core::automation::record::RunStatus::Succeeded,
                 outputs: Vec::new(),
                 applet_id: Some(applet_id),
+                visitor: None,
                 outside_input: false,
                 depth: 1,
             },
@@ -416,10 +419,10 @@ async fn out_of_order() {
     let mut restored_spec = lowered.spec.clone();
     restored_spec.scope.limits.max_chain_depth = Some(3);
     let staged_up = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, Some(lowered.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(restored_spec),
@@ -432,10 +435,10 @@ async fn out_of_order() {
     .await
     .unwrap();
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, Some(staged_up.revision)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             env.node,
         ),
         &env.ctx,
@@ -449,6 +452,7 @@ async fn out_of_order() {
     direct_run.applet = Some(AppletOrigin {
         applet_id,
         outside_input: true,
+        visitor: None,
     });
     env.write_row(
         WORKFLOW_RUN_KEYSPACE,

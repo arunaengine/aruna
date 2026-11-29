@@ -10,7 +10,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::types::{Key, Value};
 use ulid::Ulid;
 
-use super::{AutoError, pinned_retry_after};
+use super::{AutomationError, pinned_retry_after};
 
 /// Atomically checks and increments one or more usage counter rows in `AUTOMATIONS_KEYSPACE`.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +66,7 @@ impl CountUsageOperation {
 
 impl Operation for CountUsageOperation {
     type Output = ();
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -76,7 +76,7 @@ impl Operation for CountUsageOperation {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<()>, AutoError> {
+    fn first(&mut self) -> Result<Next<()>, AutomationError> {
         self.window_ms = self.now_ms;
         self.rows = self
             .checks
@@ -94,7 +94,7 @@ impl Operation for CountUsageOperation {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, AutomationError> {
         if self.rows.is_empty() {
             result.done()?;
             return Ok(Next::Done(()));
@@ -117,7 +117,7 @@ impl Operation for CountUsageOperation {
             ));
         }
         if let Some(wait) = retry_after {
-            return Err(AutoError::limited(
+            return Err(AutomationError::limited(
                 "automation rate or byte cap reached",
                 wait,
             ));
@@ -125,8 +125,8 @@ impl Operation for CountUsageOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        matches!(error, AutoError::Limited { .. })
+    fn expected_error(error: &AutomationError) -> bool {
+        matches!(error, AutomationError::Limited { .. })
     }
 }
 
@@ -155,7 +155,7 @@ mod tests {
         )]));
         assert!(matches!(
             bytes_err,
-            Err(AutoError::Limited { retry_after: 1, .. })
+            Err(AutomationError::Limited { retry_after: 1, .. })
         ));
 
         let mut firing_op = CountUsageOperation::firing(auto_id, &limits);
@@ -168,7 +168,7 @@ mod tests {
         ]));
         assert!(matches!(
             firing_err,
-            Err(AutoError::Limited { retry_after: 1, .. })
+            Err(AutomationError::Limited { retry_after: 1, .. })
         ));
 
         // Exceeding both caps reports the longer daily expiry; hourly-only reports 1,800s.
@@ -182,7 +182,7 @@ mod tests {
         ]));
         assert!(matches!(
             both_err,
-            Err(AutoError::Limited {
+            Err(AutomationError::Limited {
                 retry_after: 48_600,
                 ..
             })
@@ -197,7 +197,7 @@ mod tests {
         ]));
         assert!(matches!(
             hour_err,
-            Err(AutoError::Limited {
+            Err(AutomationError::Limited {
                 retry_after: 1_800,
                 ..
             })

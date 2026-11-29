@@ -19,7 +19,7 @@ use aruna_core::workflow::WorkflowError;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::{AutoError, automation_auth_for};
+use super::{AutomationError, automation_auth_for};
 use crate::applets::AppletError;
 use crate::applets::backends::{SandboxOperation, Sandboxing, public_ready};
 use crate::applets::reads::LoadAppletOperation;
@@ -171,7 +171,10 @@ fn render_str(raw: &str, vars: &BTreeMap<String, Value>) -> String {
     out
 }
 
-fn render_json_template(raw: &str, vars: &BTreeMap<String, Value>) -> Result<String, AutoError> {
+fn render_json_template(
+    raw: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Result<String, AutomationError> {
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -192,7 +195,7 @@ fn render_json_template(raw: &str, vars: &BTreeMap<String, Value>) -> Result<Str
                 i += 1;
             }
             let decoded: String = serde_json::from_str(&raw[start..i]).map_err(|err| {
-                AutoError::Invalid(format!("invalid template JSON string: {err}"))
+                AutomationError::Invalid(format!("invalid template JSON string: {err}"))
             })?;
             let is_key = raw[i..].trim_start().starts_with(':');
             if !is_key
@@ -204,12 +207,12 @@ fn render_json_template(raw: &str, vars: &BTreeMap<String, Value>) -> Result<Str
                 && let Some(typed) = vars.get(inner)
             {
                 let encoded = serde_json::to_string(typed)
-                    .map_err(|err| AutoError::Invalid(err.to_string()))?;
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
                 out.push_str(&encoded);
             } else {
                 let substituted = render_str(&decoded, vars);
                 let encoded = serde_json::to_string(&substituted)
-                    .map_err(|err| AutoError::Invalid(err.to_string()))?;
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
                 out.push_str(&encoded);
             }
             continue;
@@ -224,7 +227,7 @@ fn render_json_template(raw: &str, vars: &BTreeMap<String, Value>) -> Result<Str
                 && let Some(typed) = vars.get(name)
             {
                 let encoded = serde_json::to_string(typed)
-                    .map_err(|err| AutoError::Invalid(err.to_string()))?;
+                    .map_err(|err| AutomationError::Invalid(err.to_string()))?;
                 out.push_str(&encoded);
                 i += 2 + rel_end + 2;
                 continue;
@@ -233,7 +236,7 @@ fn render_json_template(raw: &str, vars: &BTreeMap<String, Value>) -> Result<Str
         let ch = raw[i..]
             .chars()
             .next()
-            .ok_or_else(|| AutoError::Invalid("invalid UTF-8 in template JSON".into()))?;
+            .ok_or_else(|| AutomationError::Invalid("invalid UTF-8 in template JSON".into()))?;
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -250,14 +253,14 @@ pub(crate) fn render_text(raw: &str, firing: &Firing) -> String {
 pub(crate) fn render_json_with(
     raw: &str,
     vars: &BTreeMap<String, Value>,
-) -> Result<Value, AutoError> {
+) -> Result<Value, AutomationError> {
     let rendered = render_json_template(raw, vars)?;
     serde_json::from_str(&rendered)
-        .map_err(|err| AutoError::Invalid(format!("invalid template JSON: {err}")))
+        .map_err(|err| AutomationError::Invalid(format!("invalid template JSON: {err}")))
 }
 
 /// Substitutes `{{...}}` placeholders from `firing` in JSON templates, then parses.
-pub(crate) fn render_json(raw: &str, firing: &Firing) -> Result<Value, AutoError> {
+pub(crate) fn render_json(raw: &str, firing: &Firing) -> Result<Value, AutomationError> {
     let vars = template_values(firing);
     render_json_with(raw, &vars)
 }
@@ -285,7 +288,7 @@ pub(crate) fn parse_inputs(
     raw: Option<&str>,
     firing: &Firing,
     local: NodeId,
-) -> Result<(Vec<PinnedInput>, Option<String>), AutoError> {
+) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
     let vars = template_values(firing);
     let files = match &firing.trigger {
         TriggerPayload::AppletSubmission { files, .. } => files.as_slice(),
@@ -299,7 +302,7 @@ pub(crate) fn parse_inputs_with(
     vars: &BTreeMap<String, Value>,
     files: &[SubmissionFile],
     local: NodeId,
-) -> Result<(Vec<PinnedInput>, Option<String>), AutoError> {
+) -> Result<(Vec<PinnedInput>, Option<String>), AutomationError> {
     let mut pins = Vec::new();
     let mut grouped: BTreeMap<String, (bool, Vec<Value>)> = BTreeMap::new();
     for file in files {
@@ -320,7 +323,7 @@ pub(crate) fn parse_inputs_with(
     if let Some(text) = raw {
         let rendered = render_json_with(text, vars)?;
         let Value::Object(map) = &rendered else {
-            return Err(AutoError::Invalid(
+            return Err(AutomationError::Invalid(
                 "run inputs_json must be a JSON object".into(),
             ));
         };
@@ -329,7 +332,7 @@ pub(crate) fn parse_inputs_with(
                 Value::Array(list) => (true, list.iter().collect()),
                 Value::Object(_) => (false, vec![val]),
                 _ => {
-                    return Err(AutoError::Invalid(format!(
+                    return Err(AutomationError::Invalid(format!(
                         "input `{name}` must be an object or array of objects"
                     )));
                 }
@@ -340,7 +343,7 @@ pub(crate) fn parse_inputs_with(
             entry.0 |= is_array;
             for item in items {
                 let Some(obj) = item.as_object() else {
-                    return Err(AutoError::Invalid(format!(
+                    return Err(AutomationError::Invalid(format!(
                         "input `{name}` entry must be an object"
                     )));
                 };
@@ -348,29 +351,37 @@ pub(crate) fn parse_inputs_with(
                     .get("bucket")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AutoError::Invalid(format!("input `{name}` missing bucket")))?;
+                    .ok_or_else(|| {
+                        AutomationError::Invalid(format!("input `{name}` missing bucket"))
+                    })?;
                 let key = obj
                     .get("key")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| AutoError::Invalid(format!("input `{name}` missing key")))?;
+                    .ok_or_else(|| {
+                        AutomationError::Invalid(format!("input `{name}` missing key"))
+                    })?;
                 let ver = obj
                     .get("version_id")
                     .and_then(Value::as_str)
                     .and_then(|s| Ulid::from_string(s).ok())
                     .ok_or_else(|| {
-                        AutoError::Invalid(format!("input `{name}` missing valid ULID version_id"))
+                        AutomationError::Invalid(format!(
+                            "input `{name}` missing valid ULID version_id"
+                        ))
                     })?;
                 let source_node_id = match obj.get("source_node_id") {
                     None | Some(Value::Null) => Some(local),
                     Some(Value::String(node)) => {
                         let parsed = node.parse::<NodeId>().map_err(|_| {
-                            AutoError::Invalid(format!("input `{name}` has invalid source_node_id"))
+                            AutomationError::Invalid(format!(
+                                "input `{name}` has invalid source_node_id"
+                            ))
                         })?;
                         Some(parsed)
                     }
                     Some(_) => {
-                        return Err(AutoError::Invalid(format!(
+                        return Err(AutomationError::Invalid(format!(
                             "input `{name}` source_node_id must be a string"
                         )));
                     }
@@ -402,7 +413,7 @@ pub(crate) fn parse_inputs_with(
         })
         .collect();
     let encoded = serde_json::to_string(&Value::Object(map))
-        .map_err(|err| AutoError::Invalid(err.to_string()))?;
+        .map_err(|err| AutomationError::Invalid(err.to_string()))?;
     Ok((pins, Some(encoded)))
 }
 
@@ -443,7 +454,7 @@ impl StartStageRun {
         firing: Firing,
         stage_idx: usize,
         local: (NodeId, RealmId),
-    ) -> Result<Self, AutoError> {
+    ) -> Result<Self, AutomationError> {
         let (
             workflow_id,
             version,
@@ -476,12 +487,12 @@ impl StartStageRun {
                 secrets.clone(),
                 *provenance_crate,
             ),
-            Some(_) => return Err(AutoError::Invalid("stage is not a run stage".into())),
-            None => return Err(AutoError::Invalid("missing run stage".into())),
+            Some(_) => return Err(AutomationError::Invalid("stage is not a run stage".into())),
+            None => return Err(AutomationError::Invalid("missing run stage".into())),
         };
         let values = render_json(&values_json, &firing)?;
         if !values.is_object() {
-            return Err(AutoError::Invalid(
+            return Err(AutomationError::Invalid(
                 "run values_json must render to a JSON object".into(),
             ));
         }
@@ -522,16 +533,16 @@ impl StartStageRun {
         }
     }
 
-    pub(crate) fn validation_values(&self) -> Result<Value, AutoError> {
+    pub(crate) fn validation_values(&self) -> Result<Value, AutomationError> {
         merge_run_inputs(
             self.local.0,
             &self.values.to_string(),
             self.inputs_json.as_deref(),
         )
-        .map_err(|err| AutoError::Invalid(err.to_string()))
+        .map_err(|err| AutomationError::Invalid(err.to_string()))
     }
 
-    fn validate_call(&mut self) -> Result<Next<Ulid>, AutoError> {
+    fn validate_call(&mut self) -> Result<Next<Ulid>, AutomationError> {
         let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
         let values = self.validation_values()?;
         self.step = RunStep::Validate;
@@ -539,7 +550,7 @@ impl StartStageRun {
         Ok(Next::Call(IoCall::child(check)))
     }
 
-    fn start_call(&mut self) -> Result<Next<Ulid>, AutoError> {
+    fn start_call(&mut self) -> Result<Next<Ulid>, AutomationError> {
         let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
         let stage_name = self.firing.spec.stages[self.stage_idx].name.clone();
         let mut output = self.output.clone();
@@ -549,7 +560,7 @@ impl StartStageRun {
             } = &self.firing.trigger
         {
             let Some(applet) = &self.applet else {
-                return Err(AutoError::Conflict(
+                return Err(AutomationError::Conflict(
                     "applet no longer exists for default submission output".into(),
                 ));
             };
@@ -587,11 +598,17 @@ impl StartStageRun {
             placement_site: self.placement_site.clone(),
             secrets: self.secrets.clone(),
         };
+        let visitor = match &self.firing.trigger {
+            TriggerPayload::AppletSubmission { pseudonym, .. } => Some(pseudonym.clone()),
+            TriggerPayload::RunFinished { visitor, .. } => visitor.clone(),
+            _ => None,
+        };
         let origin = AutomationOrigin {
             automation_id: self.auto.automation_id,
             firing_id: self.firing.firing_id,
             stage: stage_name,
             applet_id: self.applet_id(),
+            visitor,
             outside_input: self.outside_input,
             depth: self.firing.trigger.chain_depth(),
         };
@@ -610,12 +627,12 @@ impl StartStageRun {
 
 impl Operation for StartStageRun {
     type Output = Ulid;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Ulid>, AutoError> {
+    fn first(&mut self) -> Result<Next<Ulid>, AutomationError> {
         let auth =
             automation_auth_for(&self.auto, &self.firing.spec, self.local.1).ok_or_else(|| {
-                AutoError::Conflict("automation has no active service account".into())
+                AutomationError::Conflict("automation has no active service account".into())
             })?;
         self.auth = Some(auth);
         if let Some(applet_id) = self.applet_id() {
@@ -631,7 +648,7 @@ impl Operation for StartStageRun {
         self.validate_call()
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Ulid>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Ulid>, AutomationError> {
         match self.step {
             RunStep::Applet => {
                 match result.child::<Option<Applet>, AppletError>()? {
@@ -643,7 +660,7 @@ impl Operation for StartStageRun {
                     Ok(None) => {
                         self.outside_input = true;
                     }
-                    Err(err) => return Err(AutoError::Storage(err.to_string())),
+                    Err(err) => return Err(AutomationError::Storage(err.to_string())),
                 }
                 if self.outside_input {
                     self.step = RunStep::Sandbox;
@@ -656,7 +673,7 @@ impl Operation for StartStageRun {
                     .child::<Vec<Sandboxing>, AppletError>()?
                     .unwrap_or_default();
                 if !public_ready(&backends) {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 self.validate_call()
             }
@@ -668,27 +685,27 @@ impl Operation for StartStageRun {
                             .first()
                             .and_then(|d| d["message"].as_str())
                             .unwrap_or("workflow values failed validation");
-                        return Err(AutoError::Invalid(msg.to_string()));
+                        return Err(AutomationError::Invalid(msg.to_string()));
                     }
                     Err(CatalogError::Coordinator(WorkflowError::Unavailable)) => {}
-                    Err(CatalogError::NotFound) => return Err(AutoError::NotFound),
-                    Err(CatalogError::Forbidden) => return Err(AutoError::Forbidden),
-                    Err(err) => return Err(AutoError::Invalid(err.to_string())),
+                    Err(CatalogError::NotFound) => return Err(AutomationError::NotFound),
+                    Err(CatalogError::Forbidden) => return Err(AutomationError::Forbidden),
+                    Err(err) => return Err(AutomationError::Invalid(err.to_string())),
                     Ok(_) => {}
                 }
                 self.start_call()
             }
             RunStep::Start => match result.child::<AdmittedRun, CatalogError>()? {
                 Ok(admitted) => Ok(Next::Done(admitted.record.run_id)),
-                Err(CatalogError::Forbidden) => Err(AutoError::Forbidden),
-                Err(CatalogError::Capacity(msg)) => Err(AutoError::Capacity(msg)),
-                Err(CatalogError::Conflict(msg)) => Err(AutoError::Conflict(msg)),
-                Err(err) => Err(AutoError::Invalid(err.to_string())),
+                Err(CatalogError::Forbidden) => Err(AutomationError::Forbidden),
+                Err(CatalogError::Capacity(msg)) => Err(AutomationError::Capacity(msg)),
+                Err(CatalogError::Conflict(msg)) => Err(AutomationError::Conflict(msg)),
+                Err(err) => Err(AutomationError::Invalid(err.to_string())),
             },
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }

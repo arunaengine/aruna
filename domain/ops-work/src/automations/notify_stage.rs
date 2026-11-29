@@ -23,7 +23,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use byteview::ByteView;
 use ulid::Ulid;
 
-use super::AutoError;
+use super::AutomationError;
 use super::copy_stage::{StageOutcome, call_intent, stage_intent_id};
 use super::run_stage::render_text;
 use crate::plugins::intents::{Begun, begin_in, settled_row_in};
@@ -58,15 +58,19 @@ impl NotifyStageOp {
         firing: &Firing,
         stage_idx: usize,
         realm_id: RealmId,
-    ) -> Result<Self, AutoError> {
+    ) -> Result<Self, AutomationError> {
         let (stage_name, audience, message) = match firing.spec.stages.get(stage_idx) {
             Some(stage) => match &stage.kind {
                 StageKind::Notify { audience, message } => {
                     (stage.name.clone(), *audience, message.clone())
                 }
-                _ => return Err(AutoError::Invalid("stage is not a notify stage".into())),
+                _ => {
+                    return Err(AutomationError::Invalid(
+                        "stage is not a notify stage".into(),
+                    ));
+                }
             },
-            None => return Err(AutoError::Invalid("missing notify stage".into())),
+            None => return Err(AutomationError::Invalid("missing notify stage".into())),
         };
         let rendered = render_text(&message, firing);
         let stage_id = stage_intent_id(firing.firing_id, &stage_name);
@@ -89,7 +93,7 @@ impl NotifyStageOp {
 
 impl Operation for NotifyStageOp {
     type Output = StageOutcome;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -99,7 +103,7 @@ impl Operation for NotifyStageOp {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<StageOutcome>, AutoError> {
+    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let begin = begin_in(
             AUTOMATION_INTENTS_KEYSPACE,
             self.stage_id,
@@ -108,11 +112,11 @@ impl Operation for NotifyStageOp {
         Ok(Next::Call(IoCall::child(begin)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
         match std::mem::replace(&mut self.step, NotifyStep::Begin) {
             NotifyStep::Begin => match result
                 .child::<Begun, StoreError>()?
-                .map_err(|e| AutoError::Storage(e.detail()))?
+                .map_err(|e| AutomationError::Storage(e.detail()))?
             {
                 Begun::Fresh => {
                     self.step = NotifyStep::AuthDoc;
@@ -171,7 +175,7 @@ impl Operation for NotifyStageOp {
                     );
                     let outbox = new_outbox_record(outbox_id, rec);
                     let encoded = postcard::to_allocvec(&outbox)
-                        .map_err(|e| AutoError::Storage(e.to_string()))?;
+                        .map_err(|e| AutomationError::Storage(e.to_string()))?;
                     writes.push((
                         NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
                         notification_outbox_key(outbox_id),
@@ -185,7 +189,7 @@ impl Operation for NotifyStageOp {
                         &self.intent,
                         count.to_string(),
                     )
-                    .map_err(|e| AutoError::Storage(e.detail()))?,
+                    .map_err(|e| AutomationError::Storage(e.detail()))?,
                 );
                 self.step = NotifyStep::Write(count);
                 Ok(Next::Call(IoCall::Write(writes)))
