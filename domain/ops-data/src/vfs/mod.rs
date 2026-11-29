@@ -261,6 +261,19 @@ pub(crate) fn live_life(head: Option<&CurrentVersionPointer>) -> Option<Ulid> {
     head.and_then(|head| head.life_id)
 }
 
+/// The row key of a stage: live by handle, retained by stage id.
+pub(crate) fn stage_key(
+    scope: &aruna_core::structs::storage::vfs::BucketScope,
+    record: &aruna_core::structs::storage::vfs::NfsStageRecord,
+) -> VfsKey {
+    match record.disposition {
+        aruna_core::structs::storage::vfs::StageDisposition::Retained { .. } => {
+            VfsKey::RetainedStage(scope.clone(), record.stage_id)
+        }
+        _ => VfsKey::LiveStage(scope.clone(), record.handle_id),
+    }
+}
+
 #[cfg(test)]
 #[path = "path_tests.rs"]
 mod path_tests;

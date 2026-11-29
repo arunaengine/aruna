@@ -3,15 +3,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::STATE_PAGE;
+use super::super::handles::HandleAllocation;
 use super::super::handles_tests::{
     asked, context, denied, granted, head, id, instance, scope, vfs,
 };
 use super::super::mutate::tests::dirty_stage;
 use super::*;
 use aruna_core::calls::ChildOutcome;
-use aruna_core::structs::storage::vfs::VfsRecord;
+use aruna_core::structs::storage::vfs::{
+    DirectoryWitness, FileIdentity, HandleIdentity, HandleKind, NfsStageRecord, StageBase,
+    StageScope, VfsRecord,
+};
 use aruna_core::types::Value;
-use aruna_core::vfs_effects::VfsFailure;
+use aruna_core::vfs_effects::{ReadLockCheck, StageSlice, VfsFailure};
 
 fn release() -> IoCall {
     vfs_call(VfsEffect::ReleaseGuard { guard_id: id(10) })
