@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod enqueue;
+mod retry;
 mod store;
 
 use std::time::Duration;
@@ -27,6 +28,7 @@ use super::{VfsError, vfs_call, vfs_event};
 use crate::replication::live_queue::CompletePutInput;
 
 pub use enqueue::EnqueueCloseOperation;
+pub use retry::{RetryCloseOperation, RetryCloseOutcome};
 pub use store::SettlePublishOperation;
 pub(crate) use store::SyncDeleteOperation;
 use store::{ClaimCloseOperation, DeleteCloseOperation, InsertCloseOperation, SaveCloseOperation};
