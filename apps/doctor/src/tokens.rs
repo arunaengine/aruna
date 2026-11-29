@@ -770,11 +770,13 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: Some(jobs_runtime.clone()),
+            query_handle: None,
         });
         let shutdown = aruna_scheduler::shutdown::Shutdown::new();
         initialize_net_holder(
             context.clone(),
             aruna_core::structs::execution::job::input::RoCrateLimits::default(),
+            Default::default(),
             jobs_runtime.clone(),
             &shutdown,
         );

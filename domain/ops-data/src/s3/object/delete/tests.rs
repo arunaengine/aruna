@@ -10,7 +10,7 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, NODE_STATS_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    PENDING_LOCATION_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, PURGE_FENCE_KEYSPACE,
 };
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::source_access::SourceMetadata;
@@ -59,6 +59,11 @@ fn read(value: Option<aruna_core::types::Value>) -> IoResult {
 
 fn head_read(value: Option<aruna_core::types::Value>) -> IoResult {
     IoResult::Values(vec![value, None])
+}
+
+/// The purge fence and table registration rows of an ordinary bucket.
+fn fences() -> IoResult {
+    IoResult::Values(vec![None, None])
 }
 
 fn test_node_id() -> aruna_core::id::NodeId {
@@ -482,7 +487,8 @@ fn delete_until_lookup(
         node_id: iroh::SecretKey::generate().public(),
         deleted_by: user_id,
     });
-    assert_eq!(space(&op.first()), S3_BUCKET_KEYSPACE);
+    assert_eq!(space(&op.first()), PURGE_FENCE_KEYSPACE);
+    assert_eq!(space(&op.next(fences())), S3_BUCKET_KEYSPACE);
     // An ordinary bucket goes on to the version.
     assert_eq!(space(&op.next(read(None))), BLOB_VERSIONS_KEYSPACE);
     let turn = op.next(read(Some(deleted_version_value(user_id))));
@@ -586,6 +592,7 @@ fn unreadable_version_stops() {
         deleted_by: user_id,
     });
     op.first().unwrap();
+    op.next(fences()).unwrap();
     op.next(read(None)).unwrap();
     op.next(read(Some(deleted_version_value(user_id)))).unwrap();
     op.next(head_answer(target_version_id)).unwrap();
@@ -637,6 +644,7 @@ fn purge_skips_history() {
     })
     .purging(binding.clone());
     op.first().unwrap();
+    op.next(fences()).unwrap();
     let info = BucketInfo {
         group_id: Ulid::generate(),
         created_at: std::time::SystemTime::UNIX_EPOCH,
@@ -674,6 +682,7 @@ async fn missing_version_rejected() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(
@@ -730,6 +739,7 @@ async fn creates_tombstone() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let user_id =
@@ -886,6 +896,7 @@ async fn deletes_version() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let user_id =
@@ -1282,6 +1293,7 @@ async fn pending_archive_shared() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     // Two versions of one key share the archive, as a same-bucket copy does.
     let (first, second) = (Ulid::generate(), Ulid::generate());
@@ -1365,6 +1377,7 @@ async fn malformed_owner_aborts() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let version_id = Ulid::generate();
     let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1416,6 +1429,7 @@ async fn removes_envelope_rows() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let version_id = Ulid::generate();
     let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1483,6 +1497,7 @@ async fn removes_pending_copy() {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let version_id = Ulid::generate();
         let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1811,6 +1826,7 @@ async fn bucket_rows_sum() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let realm_id = RealmId::from_bytes([1u8; 32]);
     let user_id = aruna_core::user::id::UserId::local(Ulid::generate(), realm_id);
@@ -1927,7 +1943,7 @@ fn marker_carries_hint() {
     let marker = |binding: Option<DistributionBinding>, record: Option<Vec<u8>>| {
         let mut operation = audit_op(None);
         operation.state = DeleteObjectState::CheckPurgeFence;
-        assert_eq!(space(&operation.next(read(None))), S3_BUCKET_KEYSPACE);
+        assert_eq!(space(&operation.next(fences())), S3_BUCKET_KEYSPACE);
         let info = BucketInfo {
             group_id: Ulid::from_bytes([2u8; 16]),
             created_at: SystemTime::UNIX_EPOCH,
@@ -1980,7 +1996,8 @@ fn distributed_version_refused() {
     use aruna_core::structs::storage::format::Compression;
     let (snapshot, _) = crate::distribution::test_record::record(true);
     let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
-    assert_eq!(space(&operation.first()), S3_BUCKET_KEYSPACE);
+    assert_eq!(space(&operation.first()), PURGE_FENCE_KEYSPACE);
+    assert_eq!(space(&operation.next(fences())), S3_BUCKET_KEYSPACE);
     let info = BucketInfo {
         group_id: Ulid::from_bytes([2u8; 16]),
         created_at: SystemTime::UNIX_EPOCH,
@@ -2015,6 +2032,7 @@ fn purge_bound_only() {
     let run = |purge: DistributionBinding| {
         let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16]))).purging(purge);
         operation.first().unwrap();
+        operation.next(fences()).unwrap();
         let turn = operation.next(read(Some(info.to_bytes().unwrap().into())));
         (operation, turn)
     };
@@ -2032,7 +2050,7 @@ fn purge_bound_only() {
 fn if_match_guards() {
     let mut missing = audit_op(None).with_if_match(DeleteIfMatch::Strong("abc".into()));
     missing.first().unwrap();
-    missing.next(read(None)).unwrap();
+    missing.next(fences()).unwrap();
     missing.next(read(None)).unwrap();
     let err = missing
         .next(IoResult::Values(vec![None, None]))
@@ -2042,7 +2060,7 @@ fn if_match_guards() {
     let version_id = Ulid::from_bytes([7u8; 16]);
     let mut mismatch = audit_op(None).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
     mismatch.first().unwrap();
-    mismatch.next(read(None)).unwrap();
+    mismatch.next(fences()).unwrap();
     mismatch.next(read(None)).unwrap();
     let head_ptr = CurrentVersionPointer::new(version_id);
     mismatch
@@ -2090,7 +2108,7 @@ fn if_match_guards() {
     // Quoted "*" is a literal ETag, never a wildcard; weak ETags always fail strong comparison.
     let mut quoted_star = audit_op(None).with_if_match(DeleteIfMatch::Strong("*".into()));
     quoted_star.first().unwrap();
-    quoted_star.next(read(None)).unwrap();
+    quoted_star.next(fences()).unwrap();
     quoted_star.next(read(None)).unwrap();
     quoted_star
         .next(IoResult::Values(vec![
@@ -2110,7 +2128,7 @@ fn if_match_guards() {
 
     let mut weak = audit_op(None).with_if_match(DeleteIfMatch::Weak);
     weak.first().unwrap();
-    weak.next(read(None)).unwrap();
+    weak.next(fences()).unwrap();
     weak.next(read(None)).unwrap();
     weak.next(IoResult::Values(vec![
         Some(head_ptr.to_bytes().unwrap().into()),
@@ -2126,7 +2144,7 @@ fn if_match_guards() {
     // Matching ETag passes ReadLivenessLocation and proceeds to WriteHead.
     let mut ok_op = audit_op(None).with_if_match(DeleteIfMatch::Strong("aabb".into()));
     ok_op.first().unwrap();
-    ok_op.next(read(None)).unwrap();
+    ok_op.next(fences()).unwrap();
     ok_op.next(read(None)).unwrap();
     ok_op
         .next(IoResult::Values(vec![
@@ -2147,6 +2165,7 @@ fn if_match_guards() {
     let mut ver_mismatch =
         audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
     ver_mismatch.first().unwrap();
+    ver_mismatch.next(fences()).unwrap();
     ver_mismatch.next(read(None)).unwrap();
     ver_mismatch
         .next(read(Some(version.to_bytes().unwrap().into())))
@@ -2160,6 +2179,7 @@ fn if_match_guards() {
 
     let mut ver_ok = audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("aabb".into()));
     ver_ok.first().unwrap();
+    ver_ok.next(fences()).unwrap();
     ver_ok.next(read(None)).unwrap();
     ver_ok
         .next(read(Some(version.to_bytes().unwrap().into())))
@@ -2169,4 +2189,50 @@ fn if_match_guards() {
         .unwrap();
     assert_eq!(ver_ok.state, DeleteObjectState::ReadCurrentLookup);
     assert!(matches!(turn, Next::Call(IoCall::Read(_))));
+}
+
+#[test]
+fn table_deletes_classed() {
+    // A table bucket refuses an unclassed delete in its transaction and takes a release delete.
+    use aruna_core::structs::storage::table_bucket::{TableBucket, TableClass, TableWrite};
+    let row = TableBucket {
+        incarnation: 6,
+        created_at_ms: 0,
+        created_by: test_user_id(),
+    };
+    let registration = || IoResult::Values(vec![None, Some(row.to_bytes().unwrap().into())]);
+    let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
+    operation.first().unwrap();
+    assert_eq!(
+        operation.next(registration()).err(),
+        Some(DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket))
+    );
+    let mut operation = audit_op(Some(Ulid::from_bytes([3u8; 16])));
+    operation.input.key = "_releases/ns/events/v1.rocrate.json".to_string();
+    let mut operation = operation.with_table(TableWrite {
+        class: TableClass::ReleaseDelete,
+        incarnation: 6,
+    });
+    let tagged = operation.input.clone();
+    operation.first().unwrap();
+    assert_eq!(space(&operation.next(registration())), S3_BUCKET_KEYSPACE);
+    // The version must carry the release tag the release route writes.
+    assert_eq!(space(&operation.next(read(None))), BLOB_VERSIONS_KEYSPACE);
+    let untagged = operation.next(read(Some(deleted_version_value(test_user_id()))));
+    assert_eq!(
+        untagged.err(),
+        Some(DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket))
+    );
+    let mut version = BlobVersion::deleted(SystemTime::UNIX_EPOCH, test_user_id());
+    let tag = aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
+    version.metadata.insert(tag.to_string(), "v1".to_string());
+    let mut operation = DeleteObjectOperation::new(tagged).with_table(TableWrite {
+        class: TableClass::ReleaseDelete,
+        incarnation: 6,
+    });
+    operation.first().unwrap();
+    operation.next(registration()).unwrap();
+    operation.next(read(None)).unwrap();
+    let accepted = operation.next(read(Some(version.to_bytes().unwrap().into())));
+    assert!(accepted.is_ok(), "{accepted:?}");
 }

@@ -46,6 +46,7 @@ pub mod screen;
 pub mod serve_inputs;
 pub mod stage;
 mod submission_rules;
+pub(crate) use submission_rules::written_buckets;
 pub mod submit_external;
 pub mod task_job;
 pub mod updates;

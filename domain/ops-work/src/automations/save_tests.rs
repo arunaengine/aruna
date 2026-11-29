@@ -34,6 +34,7 @@ use crate::automations::change::{AutomationChange, CreateAutomationOperation, Ne
 use crate::automations::flow_tests::Env;
 use crate::automations::lifecycle::ChangeAutomationOperation;
 use crate::automations::reads::{ListAutosOperation, LoadAutoOperation};
+use crate::automations::tables::RefuseTablesOperation;
 use crate::automations::upkeep::AutoUpkeepOperation;
 use crate::workflows::CatalogError;
 use crate::workflows::import::{Prepared, SourceInput};
@@ -788,4 +789,124 @@ fn reports_unsynced_edit() {
     };
     assert_eq!(done.automation.revision, 3);
     assert!(!done.identity_synced);
+}
+
+/// The placeholder spec with its run, at version 1, writing into the bucket `lake`.
+fn lake_spec() -> Spec {
+    let mut spec = placeholder_spec();
+    if let StageKind::Run {
+        output_bucket,
+        version,
+        ..
+    } = &mut spec.stages[0].kind
+    {
+        (*output_bucket, *version) = (Some("lake".into()), 1);
+    }
+    spec.scope.workflows = vec![(Ulid::nil(), 1)];
+    spec
+}
+
+fn allowed() -> IoResult {
+    IoResult::Child(ChildOutcome::new(Ok::<(), AuthorizeError>(())))
+}
+
+fn lake_refused() -> AutomationError {
+    AutomationError::Conflict("lake is a table bucket".into())
+}
+
+#[test]
+fn table_writes_checked() {
+    // Once the caller's rights hold, a bundle, a new automation and a spec change each check
+    // the buckets their stages write, and a table bucket refuses them before any write.
+    let realm = aruna_core::structs::identity::realm::RealmId([4; 32]);
+    let node = iroh::SecretKey::from_bytes(&[5; 32]).public();
+    let group_id = Ulid::from_bytes([6; 16]);
+    let auth = aruna_core::structs::identity::auth::AuthContext::new(
+        aruna_core::user::id::UserId::local(Ulid::from_bytes([1; 16]), realm),
+        realm,
+    );
+    let config = || {
+        IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(enabled_config(
+            realm,
+        ))))
+    };
+    let check = || IoCall::child(RefuseTablesOperation::new(&lake_spec()).unwrap());
+    let refused = || IoResult::Child(ChildOutcome::new(Err::<(), _>(lake_refused())));
+    let bundle = SaveBundle {
+        group_id,
+        workflow: SaveWorkflow {
+            workflow_id: Some(Ulid::from_bytes([7; 16])),
+            name: None,
+            description: None,
+            language: None,
+            visibility: None,
+            message: None,
+            source: None,
+        },
+        automation: SaveAutomation {
+            automation_id: None,
+            expected_revision: None,
+            name: Some("qc-auto".into()),
+            description: None,
+            spec: lake_spec(),
+            pin_version: true,
+        },
+    };
+    let mut save = SaveBundleOperation::new(&auth, node, bundle);
+    save.first().unwrap();
+    save.next(config()).unwrap();
+    save.next(allowed()).unwrap();
+    assert_eq!(save.next(allowed()), Ok(Next::Call(check())));
+    assert_eq!(save.next(refused()), Err(lake_refused()));
+
+    let input = NewAutomation {
+        group_id,
+        name: "qc".into(),
+        description: String::new(),
+        spec: lake_spec(),
+        workflow_id: None,
+    };
+    let mut create = CreateAutomationOperation::new(&auth, node, input);
+    create.first().unwrap();
+    create.next(config()).unwrap();
+    assert_eq!(create.next(allowed()), Ok(Next::Call(check())));
+    assert_eq!(create.next(refused()), Err(lake_refused()));
+
+    let change = AutomationChange::Update {
+        name: None,
+        description: None,
+        spec: Some(lake_spec()),
+        workflow_id: None,
+    };
+    let mut update =
+        ChangeAutomationOperation::new(&auth, (Ulid::from_bytes([8; 16]), Some(1)), change, node);
+    update.first().unwrap();
+    let current = Automation {
+        automation_id: Ulid::from_bytes([8; 16]),
+        group_id,
+        name: "qc".into(),
+        description: String::new(),
+        host_node: node,
+        lifecycle: Lifecycle::Draft,
+        pause_reason: None,
+        spec: placeholder_spec(),
+        pending: None,
+        account: None,
+        role_id: None,
+        approved_by: None,
+        approved_at_ms: None,
+        created_by: auth.user_id,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        revision: 1,
+        identity_synced_revision: 0,
+        workflow_id: None,
+    };
+    update
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(current),
+        )))
+        .unwrap();
+    assert_eq!(update.next(config()), Ok(Next::Call(check())));
+    assert_eq!(update.next(refused()), Err(lake_refused()));
 }

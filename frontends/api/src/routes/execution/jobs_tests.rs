@@ -79,6 +79,8 @@ fn family_report_fixture() -> FamilyReport {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
     FamilyReport {
         job: JobStatusView {
@@ -870,6 +872,8 @@ async fn delete_job_rules() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
+        target_node_id: None,
+        table_job: None,
     });
     record.state = JobState::Succeeded;
     record.finished_at_ms = Some(2000);
@@ -1199,7 +1203,10 @@ async fn refuses_workflow_tags() {
 
     match result {
         Err(ServerError::BadRequestMessage(message)) => {
-            assert!(message.contains("reserved for workflow tasks"), "{message}");
+            assert!(
+                message.contains("reserved for jobs the node starts"),
+                "{message}"
+            );
         }
         other => panic!("expected a refusal, got {:?}", other.err()),
     }

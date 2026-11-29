@@ -10,6 +10,10 @@ use super::{
 use crate::error::ServerError;
 use crate::lookup::ObjectOutput;
 use crate::routes::storage::objects::object_page;
+use crate::routes::storage::query::{
+    InlineFormat, InspectParams, InspectReport, SqlAnswer, SqlOutput, SqlRequest, SqlRows,
+    SqlStored, TableSource, answer_sql, inspect_file,
+};
 use crate::routes::storage::relay::{relay_json, rest_target};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
@@ -330,6 +334,46 @@ pub struct SearchInput {
     /// and the users section is present only for a caller with admin read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<SearchKind>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct InspectFileInput {
+    /// The bucket holding the file, as list_buckets reports it.
+    pub bucket: String,
+    /// The file's key; its extension names the format, such as .parquet or .csv.gz.
+    pub key: String,
+    /// The first sample row, counted from zero.
+    pub offset: Option<u64>,
+    /// Sample rows to return; 50 by default.
+    pub rows: Option<u64>,
+    /// The exact version to read, as list_objects or stat_object report it; the latest otherwise.
+    pub version_id: Option<String>,
+    /// The node holding the bucket, as list_buckets reports it; found by name when omitted.
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct QuerySqlInput {
+    /// The bucket whose files the tables name.
+    pub bucket: String,
+    /// One read-only SELECT, WITH or EXPLAIN statement.
+    pub sql: String,
+    /// Each table name with its source: {"key": "..."} or {"prefix": "...", "format": "csv"}.
+    pub tables: BTreeMap<String, TableSource>,
+    /// Encoded inline bytes at most; 4 MiB by default.
+    pub inline_max_bytes: Option<u64>,
+    /// Store the whole result instead of returning rows.
+    pub output: Option<SqlOutput>,
+    /// The node holding the bucket, as list_buckets reports it; found by name when omitted.
+    pub node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct QuerySqlOutput {
+    /// The inline rows, when no output was named.
+    pub rows: Option<SqlRows>,
+    /// The stored result, when an output was named.
+    pub stored: Option<SqlStored>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -774,6 +818,88 @@ impl McpServer {
         }))
     }
 
+    #[tool(
+        description = "Inspect one tabular file without downloading it: its columns and types, Parquet row count and row group statistics, and sample rows as JSON objects from an offset. Supports Parquet, Arrow IPC, CSV, TSV and JSON Lines, text also gzip or zstd compressed, chosen by the key's extension. Call list_objects for a valid key; use query_sql to filter or aggregate the rows.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn inspect_file(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<InspectFileInput>,
+    ) -> Result<Json<InspectReport>, CallToolResult> {
+        let auth = request_auth(&parts)?;
+        let call = (&parts, &auth);
+        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), &input.key);
+        if let Some(node_id) = node.await? {
+            return Ok(Json(
+                self.forward(&parts, node_id, "inspect_file", &input)
+                    .await?,
+            ));
+        }
+        let params = InspectParams {
+            key: input.key,
+            offset: input.offset.unwrap_or_default(),
+            rows: input.rows,
+            version_id: input.version_id.clone(),
+        };
+        let bearer = request_bearer(&parts);
+        let report = inspect_file(&self.state, &auth, bearer.as_ref(), &input.bucket, params);
+        Ok(Json(report.await.map_err(server_error)?))
+    }
+
+    #[tool(
+        description = "Run one read-only SQL statement (SELECT, WITH or EXPLAIN) over the files of one bucket, each table named by a key or by a prefix and format. Every input is checked against the caller's access first; one unreadable file fails the whole query. Without output the rows come back as JSON objects, cut at inline_max_bytes (4 MiB by default) and marked truncated. With output the whole result is stored as a new Parquet, CSV or Arrow IPC object in an ordinary bucket the caller may write to, by default under _query_results/ for one day.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn query_sql(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<QuerySqlInput>,
+    ) -> Result<Json<QuerySqlOutput>, CallToolResult> {
+        let auth = request_auth(&parts)?;
+        let call = (&parts, &auth);
+        let node = self.bucket_node(call, &input.bucket, input.node_id.as_deref(), "");
+        if let Some(node_id) = node.await? {
+            return Ok(Json(
+                self.forward(&parts, node_id, "query_sql", &input).await?,
+            ));
+        }
+        let request = SqlRequest {
+            sql: input.sql,
+            tables: input.tables,
+            format: InlineFormat::Json,
+            inline_max_bytes: input.inline_max_bytes,
+            strict_inline: false,
+            output: input.output,
+        };
+        let bearer = request_bearer(&parts);
+        let answer = answer_sql(&self.state, &auth, bearer.as_ref(), &input.bucket, request);
+        let output = match answer.await.map_err(server_error)? {
+            SqlAnswer::Rows(rows) => QuerySqlOutput {
+                rows: Some(rows),
+                stored: None,
+            },
+            SqlAnswer::Stored(stored) => QuerySqlOutput {
+                rows: None,
+                stored: Some(stored),
+            },
+            SqlAnswer::Stream { .. } => {
+                return Err(server_error(ServerError::InternalError(
+                    "the tool answers JSON rows only".to_string().into(),
+                )));
+            }
+        };
+        Ok(Json(output))
+    }
+
     async fn bucket_info(&self, bucket: &str) -> Result<BucketInfo, CallToolResult> {
         drive(
             GetBucketOperation::new(bucket.to_string()),
@@ -1103,6 +1229,7 @@ pub(crate) async fn store_text(
         (&input.bucket, &input.key),
         (body, Some(size as u64)),
         (metadata, false),
+        |operation| operation,
     )
     .await?;
     Ok(WriteObjectOutput {
@@ -1115,19 +1242,56 @@ pub(crate) async fn store_text(
     })
 }
 
+/// The bytes of an object write and their length, when known.
+pub(crate) type PutBody = (
+    BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
+    Option<u64>,
+);
+
 /// Stores `body` as a new version of `key` with the caller's quota, routing and restrictions,
 /// then queues replication like every other write.
 pub(crate) async fn store_stream(
-    state: &Arc<ServerState>,
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    target: (&str, &str),
+    body: PutBody,
+    options: (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+) -> Result<PutObjectResult, crate::error::ServerError> {
+    let put = put_stream(state, auth, bucket_info, target, body, options, shape);
+    put.await?.map_err(put_server_error)
+}
+
+/// The object write of [`store_stream`]; a refused write comes back as its own error.
+async fn put_stream(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    target: (&str, &str),
+    body: PutBody,
+    options: (HashMap<String, String>, bool),
+    shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+) -> Result<Result<PutObjectResult, PutObjectError>, crate::error::ServerError> {
+    let operation = prepare_put(state, auth, bucket_info, target, body, options).await?;
+    let result = match drive(shape(operation), &state.get_ctx()).await {
+        Ok(result) => result,
+        Err(error) => return Ok(Err(error)),
+    };
+    finish_put(state, auth, bucket_info, target, &result).await;
+    Ok(Ok(result))
+}
+
+/// The object write of `body` to `target`, with the realm's quota, routing and placement gate,
+/// for a caller that runs it itself.
+pub(crate) async fn prepare_put(
+    state: &ServerState,
     auth: &AuthContext,
     bucket_info: &BucketInfo,
     (bucket, key): (&str, &str),
-    (body, content_length): (
-        BackendStream<Result<Bytes, aruna_core::stream::StreamError>>,
-        Option<u64>,
-    ),
+    (body, content_length): PutBody,
     (metadata, create_only): (HashMap<String, String>, bool),
-) -> Result<PutObjectResult, crate::error::ServerError> {
+) -> Result<PutObjectOperation, crate::error::ServerError> {
     use crate::error::ServerError;
     let internal =
         |error: &dyn std::fmt::Display| ServerError::InternalError(error.to_string().into());
@@ -1182,10 +1346,18 @@ pub(crate) async fn store_stream(
     if create_only {
         operation = operation.create_only();
     }
-    let result = drive(operation, &state.get_ctx())
-        .await
-        .map_err(put_server_error)?;
-    drive(
+    Ok(operation)
+}
+
+/// Records a finished write's events and usage, as every object write does; best effort.
+pub(crate) async fn finish_put(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket_info: &BucketInfo,
+    (bucket, key): (&str, &str),
+    result: &PutObjectResult,
+) {
+    let completed = drive(
         CompletePutOperation::new(CompletePutInput {
             realm_id: state.get_realm_id(),
             node_id: state.get_node_id(),
@@ -1198,9 +1370,10 @@ pub(crate) async fn store_stream(
         }),
         &state.get_ctx(),
     )
-    .await
-    .ok();
-    Ok(result)
+    .await;
+    if let Err(error) = completed {
+        tracing::warn!(%bucket, %key, %error, "A stored object's events and usage were not recorded");
+    }
 }
 
 fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {
@@ -1364,8 +1537,9 @@ fn map_head_error(error: HeadObjectError) -> CallToolResult {
     }
 }
 
-fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
+pub(crate) fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
     use crate::error::ServerError;
+    use aruna_ops_data::s3::purge_fence::PurgeFenceError;
     match error {
         error @ (PutObjectError::MissingBody
         | PutObjectError::IncompleteBody
@@ -1392,7 +1566,7 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         PutObjectError::InvalidPreassignedVersion => {
             ServerError::InternalError("invalid object version".to_string().into())
         }
-        PutObjectError::ObjectExists => ServerError::Refused(
+        PutObjectError::ObjectExists | PutObjectError::SameObject(_) => ServerError::Refused(
             http::StatusCode::CONFLICT,
             "name_taken",
             "another file took this name during the upload; upload again".to_string(),
@@ -1403,6 +1577,10 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         PutObjectError::PutObjectFailed => {
             ServerError::InternalError("object write failed".to_string().into())
         }
+        error @ (PutObjectError::HeadChanged | PutObjectError::FenceTaken) => {
+            ServerError::Conflict(error.to_string())
+        }
+        PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => ServerError::Forbidden,
         error @ (PutObjectError::StorageError(_)
         | PutObjectError::WriteFailed(_)
         | PutObjectError::BlobWriteFailed(_)
@@ -1415,11 +1593,9 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
         | PutObjectError::PolicyError(_)
         | PutObjectError::PolicyGate(_)
         | PutObjectError::PurgeFence(_)
-        | PutObjectError::HeadChanged
         | PutObjectError::ImportRemoved
         | PutObjectError::VersionExists
-        | PutObjectError::HistoryDeleted
-        | PutObjectError::FenceTaken) => ServerError::InternalError(error.into()),
+        | PutObjectError::HistoryDeleted) => ServerError::InternalError(error.into()),
     }
 }
 

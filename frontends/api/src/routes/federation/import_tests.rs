@@ -122,6 +122,7 @@ async fn fixture(with_blob: bool) -> Fixture {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let capabilities = NodeCapabilities::management_node(key(21)).unwrap();
     let limits = RoCrateLimits {

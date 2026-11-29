@@ -3,7 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, VecDeque};
+use aruna_core::structs::storage::table_bucket::TableWrite;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -390,6 +391,11 @@ pub struct PublishInput {
     pub bearer: Option<String>,
     pub key: String,
     pub spec: ReleaseSpec,
+    /// The class of a table release, whose server-chosen crate key a table bucket admits.
+    pub table: Option<TableWrite>,
+    /// Pins only these keys, every one of them, each at the given version when one is named;
+    /// a table release pins exactly the files its snapshot reaches.
+    pub exact: Option<BTreeMap<String, Option<Ulid>>>,
 }
 
 impl std::fmt::Debug for PublishInput {
@@ -400,6 +406,8 @@ impl std::fmt::Debug for PublishInput {
             .field("bearer", &self.bearer.as_ref().map(|_| "<redacted>"))
             .field("key", &self.key)
             .field("spec", &self.spec)
+            .field("table", &self.table)
+            .field("exact", &self.exact)
             .finish()
     }
 }
@@ -690,6 +698,9 @@ impl PutCrateOperation {
         if !guards.is_empty() {
             operation = operation.with_fence(guards, Vec::new());
         }
+        if let Some(table) = input.table {
+            operation = operation.with_table(table);
+        }
         self.step = PutStep::Put;
         Ok(Next::Call(IoCall::child(operation)))
     }
@@ -823,7 +834,21 @@ impl PublishReleaseOperation {
 
     /// The version rows of an ordinary bucket's pinned files as they are now. The crate's write
     /// keeps them, so a file deleted meanwhile fails the publish instead of breaking the release.
-    fn read_guards(&mut self, files: Vec<ReleaseFile>) -> ReleaseTurn {
+    fn read_guards(&mut self, mut files: Vec<ReleaseFile>) -> ReleaseTurn {
+        if let Some(exact) = &self.input.exact {
+            files.retain(|file| exact.contains_key(&file.key));
+            let pinned = |file: &ReleaseFile| match (&file.version, exact.get(&file.key)) {
+                (_, Some(None)) => true,
+                (OriginVersion::Node(arn), Some(Some(version))) => arn.version == *version,
+                _ => false,
+            };
+            if files.len() != exact.len() || !files.iter().all(pinned) {
+                return Err(PublishError::Conflict(
+                    "the released files changed while the release was written; publish again"
+                        .to_string(),
+                ));
+            }
+        }
         self.files = files.len();
         self.bytes = release_crate(&self.input.spec, &files);
         self.hash = *blake3::hash(&self.bytes).as_bytes();
@@ -1308,6 +1333,8 @@ mod tests {
             bearer: Some("do-not-print".to_string()),
             key: "db/release.json".to_string(),
             spec: ReleaseSpec::default(),
+            table: None,
+            exact: None,
         }
     }
 

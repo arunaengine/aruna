@@ -385,6 +385,8 @@ mod tests {
             workspace_outputs: Vec::new(),
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
+            target_node_id: None,
+            table_job: None,
         }
     }
 
@@ -440,6 +442,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         (dir, context, record, net)
     }

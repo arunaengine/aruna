@@ -486,6 +486,7 @@ mod tests {
                 outbound_handle: None,
                 vfs_handle: None,
                 jobs_runtime: None,
+                query_handle: None,
             });
             // No incoming loops are started: snapshot and restore are the
             // subject, and a background writer would conflict the fixture.

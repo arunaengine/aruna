@@ -1438,6 +1438,7 @@ fn lasting_put(error: &PutObjectError) -> bool {
         | Put::PolicyError(_)
         | Put::ObjectExists
         | Put::PreconditionFailed
+        | Put::SameObject(_)
         | Put::ConversionError(_) => true,
         Put::QuotaGateError(error) => match error {
             QuotaGateError::ConversionError(_) => true,
@@ -1456,7 +1457,9 @@ fn lasting_put(error: &PutObjectError) -> bool {
         },
         Put::PolicyGate(error) => lasting_gate(error),
         Put::PurgeFence(error) => match error {
-            PurgeFenceError::Invalid => true,
+            PurgeFenceError::Invalid
+            | PurgeFenceError::TableBucket
+            | PurgeFenceError::Registration(_) => true,
             PurgeFenceError::Suspended
             | PurgeFenceError::Busy
             | PurgeFenceError::Storage(_)

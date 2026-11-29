@@ -850,8 +850,9 @@ impl Operation for SealedCopyOperation {
             Step::ReadEnvelope(id) => self.envelope_read(id, outside_answer(result)?.value()?),
             Step::CreateEnvelope => self.envelope_created(result.event()?),
             Step::Fence => {
-                let (bucket, key) = (&self.input.bucket, &self.input.dest_key);
-                check_published(result.values()?, bucket, key, self.authority.as_ref())?;
+                // A sealed copy is no write class of a table bucket, so one refuses it.
+                let scope = (self.input.bucket.as_str(), self.input.dest_key.as_str());
+                check_published(result.values()?, scope, self.authority.as_ref(), None)?;
                 self.step = Step::Drift;
                 Ok(Next::Call(drift_reads(&self.input.bucket, None).into()))
             }

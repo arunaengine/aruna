@@ -34,6 +34,7 @@ mod runner_tests;
 pub mod save;
 mod schedule;
 pub mod start;
+pub mod tables;
 pub mod timer;
 pub mod upkeep;
 

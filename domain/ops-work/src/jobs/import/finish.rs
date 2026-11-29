@@ -548,6 +548,7 @@ impl RollbackOperation {
                 deleted_by: auth.user_id,
                 restrictions: auth.path_restrictions.clone(),
                 guards: std::mem::take(&mut self.guards),
+                table: None,
             },
         ))))
     }

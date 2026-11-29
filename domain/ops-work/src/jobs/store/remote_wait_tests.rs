@@ -50,6 +50,7 @@ async fn wake_until_acknowledged() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     for generation in [1, 2] {
         let register = WaitRowOperation::register(key(generation), waiter(), job(), &auth());

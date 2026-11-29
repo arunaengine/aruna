@@ -10,7 +10,7 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BUCKET_STATS_DB, DHT_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
+    S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
@@ -25,7 +25,7 @@ use aruna_core::structs::storage::format::{Compression, EncodingClass};
 use aruna_core::structs::storage::multipart::{
     COMPLETION_LEASE_MS, MultipartChecksumHint, MultipartChecksumType, MultipartObjectKey,
     MultipartObjectPart, MultipartObjectSummary, MultipartPartKey, MultipartUpload,
-    MultipartUploadStatus,
+    MultipartUploadStatus, RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey,
 };
 use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::user::id::UserId;
@@ -97,6 +97,7 @@ async fn setup_context() -> TestContext {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     }
 }
@@ -1607,6 +1608,123 @@ async fn dropped_completion_retries() {
     assert!(read_upload(&context, upload.upload_id).await.is_none());
 }
 
+/// Opens an upload of `stalled.bin` with one part; the input completes it at `now`.
+async fn one_part_upload(context: &TestContext, byte: u8, now: u64) -> (Ulid, CompleteUploadInput) {
+    let realm_id = RealmId::from_bytes([9u8; 32]);
+    let node_id = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
+    let created_by = UserId::local(Ulid::generate(), realm_id);
+    let upload = create_upload(
+        context,
+        "bucket-a",
+        "stalled.bin",
+        Ulid::generate(),
+        created_by,
+    );
+    let upload = upload.await;
+    let bytes = vec![byte; MIN_PART_SIZE];
+    let part = upload_part_bytes(
+        context,
+        "bucket-a",
+        "stalled.bin",
+        upload.upload_id,
+        1,
+        &bytes,
+        created_by,
+    )
+    .await;
+    let input = completion_input(upload.upload_id, &part, realm_id, node_id, created_by, now);
+    (upload.upload_id, input)
+}
+
+// Two create-only completions race for one new key: one publishes, the other is refused and its
+// upload reopens for a retry or an abort.
+#[tokio::test]
+async fn create_only_race() {
+    let context = setup_context().await;
+    let now = unix_timestamp_millis();
+    let (first_id, first) = one_part_upload(&context, 6, now).await;
+    let (second_id, second) = one_part_upload(&context, 7, now).await;
+
+    let (first, second) = tokio::join!(
+        drive(
+            CompleteUploadOperation::new(first).create_only(),
+            &context.driver
+        ),
+        drive(
+            CompleteUploadOperation::new(second).create_only(),
+            &context.driver
+        ),
+    );
+
+    let (winner, loser_id) = match (first, second) {
+        (Ok(winner), Err(CompleteUploadError::ObjectExists)) => (winner, second_id),
+        (Err(CompleteUploadError::ObjectExists), Ok(winner)) => (winner, first_id),
+        other => panic!("expected one winner and one refusal, got {other:?}"),
+    };
+    let head = BlobHeadKey::new("bucket-a", "stalled.bin")
+        .to_bytes()
+        .unwrap();
+    let head = read_value(&context.driver.storage_handle, BLOB_HEAD_KEYSPACE, head).await;
+    let head = CurrentVersionPointer::from_bytes(head.unwrap().as_ref()).unwrap();
+    assert_eq!(head.version_id, winner.version_id);
+    let reopened = read_upload(&context, loser_id).await.unwrap();
+    assert_eq!(reopened.status, MultipartUploadStatus::Open);
+}
+
+// A table bucket completion commits a receipt: the same retry replays it after the upload record
+// is gone, while other parts or another upload of the live key are refused.
+#[tokio::test]
+async fn receipt_replays_retry() {
+    let context = setup_context().await;
+    let now = unix_timestamp_millis();
+    let (upload_id, input) = one_part_upload(&context, 8, now).await;
+    let complete = |input: CompleteUploadInput| {
+        drive(
+            CompleteUploadOperation::new(input).with_receipt(),
+            &context.driver,
+        )
+    };
+
+    let first = complete(input.clone()).await.unwrap();
+    assert!(read_upload(&context, upload_id).await.is_none());
+    let replayed = complete(input.clone()).await.unwrap();
+
+    assert_eq!(replayed.version_id, first.version_id);
+    assert_eq!(
+        replayed.location.hashes.get("md5"),
+        first.location.hashes.get("md5")
+    );
+    assert_eq!(replayed.part_count, first.part_count);
+    let mut other = input.clone();
+    other.completed_parts[0].etag = Some("00".repeat(16));
+    let refused = complete(other).await;
+    assert_eq!(refused.err(), Some(CompleteUploadError::ReceiptMismatch));
+    let (_, again) = one_part_upload(&context, 9, now).await;
+    let refused = complete(again).await;
+    assert_eq!(refused.err(), Some(CompleteUploadError::ObjectExists));
+    let receipt = UploadReceiptKey::new(upload_id, "bucket-a", "stalled.bin");
+    let receipt = receipt.to_bytes().unwrap();
+    let stored = read_value(
+        &context.driver.storage_handle,
+        UPLOAD_RECEIPT_KEYSPACE,
+        receipt,
+    );
+    let stored = UploadReceipt::from_bytes(stored.await.unwrap().as_ref()).unwrap();
+    assert_eq!(stored.version_id, first.version_id);
+    assert_eq!(stored.expires_at_ms, now + RECEIPT_TTL_MS);
+
+    // Past its day the sweep drops the receipt, and a retry finds no upload to complete.
+    let swept = drive(
+        SweepUploadsOperation::new(now + RECEIPT_TTL_MS),
+        &context.driver,
+    );
+    assert_eq!(swept.await.unwrap().receipts, 1);
+    let mut late = input;
+    late.now_ms = now + RECEIPT_TTL_MS;
+    let late = complete(late).await;
+    assert_eq!(late.err(), Some(CompleteUploadError::NoSuchUpload));
+}
+
 // A live lease still owns the upload, so an abort is refused rather than
 // deleting the object a running completion is about to publish.
 #[tokio::test]
@@ -1836,6 +1954,7 @@ async fn setup_s3_context() -> (TestContext, HashMap<String, String>) {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     };
     (context, config)

@@ -1744,6 +1744,7 @@ async fn build_context(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     Ok(TestContext {
         _test_lock: test_lock,

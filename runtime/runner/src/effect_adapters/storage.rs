@@ -197,6 +197,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         // The operation's own commit is the managed effect whose refresh the actor holds.
         let task_context = context.clone();
@@ -293,6 +294,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let realm_id = *net_handle.realm_id();
         let actor = Actor {
@@ -347,6 +349,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let event = dispatch_storage(

@@ -279,7 +279,9 @@ impl Operation for MirrorServeOperation {
                     let read = GetBucketOperation::new(self.bucket.clone());
                     self.call(MirrorStage::Bucket, IoCall::child(read))
                 }
-                Err(BucketGuardError::ReadOnly(_)) => reject("access_denied"),
+                Err(BucketGuardError::ReadOnly(_) | BucketGuardError::TableBucket(_)) => {
+                    reject("access_denied")
+                }
                 Err(_) => reject("mirror_internal"),
             },
             MirrorStage::Bucket => match result.child::<BucketInfo, GetBucketError>()? {

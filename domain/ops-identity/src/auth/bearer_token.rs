@@ -5,7 +5,8 @@
 use crate::auth::error::ArunaBearerError;
 use crate::document_repository::read_row;
 use aruna_core::auth::{
-    REALMS_LIST_KEY, REVOCATION_GRACE_SECS, bearer_token_hash, valid_token_lifetime,
+    LASTING_GRANT_SECS, REALMS_LIST_KEY, REVOCATION_GRACE_SECS, bearer_token_hash,
+    valid_token_lifetime,
 };
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::DocumentTarget;
@@ -228,6 +229,8 @@ pub struct GrantValidOperation {
     user_id: UserId,
     now_ms: u64,
     via_valid: bool,
+    /// Whether the token's own lifetime is left out, as for a job it admitted.
+    lasting: bool,
 }
 
 impl GrantValidOperation {
@@ -237,7 +240,15 @@ impl GrantValidOperation {
             user_id: *user_id,
             now_ms: 0,
             via_valid: false,
+            lasting: false,
         }
+    }
+
+    /// Checks revocation, cutoffs and the linked login: a job outlives its token by at most
+    /// [`LASTING_GRANT_SECS`], the time its revocation and cutoff entries stay live.
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
+        self
     }
 }
 
@@ -250,7 +261,8 @@ impl Operation for GrantValidOperation {
     }
 
     fn first(&mut self) -> Result<Next<bool>, ArunaBearerError> {
-        if now_secs(self.now_ms) > self.grant.expires_at_secs {
+        let grace = if self.lasting { LASTING_GRANT_SECS } else { 0 };
+        if now_secs(self.now_ms) > self.grant.expires_at_secs.saturating_add(grace) {
             return Ok(Next::Done(false));
         }
         Ok(Next::Call(config_call(self.grant.issuer)))

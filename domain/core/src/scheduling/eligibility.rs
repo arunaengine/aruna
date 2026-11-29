@@ -48,6 +48,8 @@ pub enum RejectionVerdict {
     GroupNotAllowed,
     /// The request names another backend.
     BackendName,
+    /// The request is pinned to another node, as a table write is to its table's owner.
+    TargetNode,
 }
 
 /// Bounded, serializable projection of a [`PlacementDecision`] for audit.
@@ -104,6 +106,7 @@ impl RejectionVerdict {
                 "the backend does not serve this group".to_string()
             }
             RejectionVerdict::BackendName => "no backend of that name".to_string(),
+            RejectionVerdict::TargetNode => "the run is pinned to another node".to_string(),
         }
     }
 }
@@ -145,6 +148,12 @@ pub fn backend_verdict(
 pub fn screen(request: &PlanRequest, candidate: &TargetCandidate) -> Option<RejectionVerdict> {
     if !candidate.group_allowed {
         return Some(RejectionVerdict::NotAuthorized);
+    }
+    if request
+        .target_node_id
+        .is_some_and(|node| node != candidate.node_id)
+    {
+        return Some(RejectionVerdict::TargetNode);
     }
     if !candidate.node_kind.is_sync_eligible() {
         return Some(RejectionVerdict::NodeKind);

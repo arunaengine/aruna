@@ -386,6 +386,8 @@ fn resolves_workspace_outputs() {
         output_prefixes: vec!["outputs/".to_string()],
         collision_policy: Default::default(),
         backend: None,
+        target_node_id: None,
+        table_job: None,
     };
 
     spec.resolve_outputs("ws-job", node_id);
@@ -744,6 +746,8 @@ fn sample_spec() -> LogicalJobSpec {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             backend: None,
+            target_node_id: None,
+            table_job: None,
         },
         request_digest: [1u8; 32],
         spec_digest: [0u8; 32],
@@ -963,15 +967,15 @@ fn canonical_encodings() {
         digests,
         [
             "2e3adfb3440145e2f0acf7dcac006c00cdbccb0fa8df37b935fc0ba4055993d2",
-            "82df1160068a95a1bbc7e7f7c35f7d26f852fda6fe5ead1b8361da79507d3eef",
+            "b12593fde01f590ee852367e894ace5de34dbaae0ea7aba66755556ee9df3d8b",
             "dbf2e891f86ecc501865cc534fc54319e31258b38e83a3b5787cabe98d466547",
-            "1a27d20bb23cbd8d961014bbbb505d555039e8cb631383515abc6cc4b5baceb4",
-            "348021af7e7900faf65ede976a43fdfb00bf1a42f26c821772a59b34fd26f46d",
-            "5a950925dd15248da24cb2c6d70b3584f2c51270125363f409e532cb3eaae360",
-            "c16329566ab10bc6d1516f66adaa6bb95c0aabe3b0061f63e3204813e41ee58a",
-            "fcce6edd3a31904205618d7b992c1e6b86c7f806a55db7c72e47a463477ddacc",
-            "ef41145d60d92be31c4789591b2c3e5b5f64bce53d8ea8c97be00c529ea8fbc3",
-            "8d9df8b5138fba963a1ab4b42ea59d979fe744565d553d8b6c376a9650358e5d",
+            "c0e67d61b26cb0e9c005d79a20e63f4da8f08388497bc7e4248bf49916d62654",
+            "060db57d071ce2b488647239115bed2a7fcec46cc243b8d08013c163ac749bb0",
+            "6465f326b702a46e89e643d6a58323184d5dca31ce09d85da3bd98a924914314",
+            "2a34b6a80a6dd55f3884c12aa7a22d2fbf2ecac6ff57fc14a0b170e4e21bbe9b",
+            "438a9944c7f58c8b6249b93150b027424389d3e1790cae25f1c33dc1426e1111",
+            "f8dcb9e3efc39129fc07eded71ac3fb623f1bb0149ba209dc325a0a629706bf9",
+            "b664afcbd2e26182847c168d6f1d17763d4161eccfa4fcb2d6533051176eed26",
             "4fc7a54b9e841491ec560e5aa7d9c7559b9bbdb966cb63dc7e97a0d93ad64894",
         ]
     );

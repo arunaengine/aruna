@@ -436,6 +436,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let location = location_with_hash();
@@ -553,6 +554,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let location = location_with_hash();
@@ -736,6 +738,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let version_id = Ulid::generate();

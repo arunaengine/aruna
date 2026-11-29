@@ -348,6 +348,7 @@ impl DeleteLocalOperation {
             deleted_by: folder.created_by,
             restrictions: None,
             guards: Vec::new(),
+            table: None,
         });
         self.step = BucketStep::Bulk;
         Ok(Next::Call(IoCall::child(bulk)))

@@ -4,6 +4,8 @@
 
 use aruna_core::calls::{IoCall, IoError, IoResult};
 use aruna_core::errors::StorageError;
+use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
+use aruna_core::query::ResultFence;
 use aruna_core::structs::storage::blob::CurrentVersionPointer;
 use aruna_core::types::{Key, Value};
 use ulid::Ulid;
@@ -29,6 +31,8 @@ pub struct RowFence {
     guards: Vec<(String, Key, Option<Value>)>,
     receipts: Vec<(String, Key)>,
     writes: Vec<(String, Key, Value)>,
+    /// Rows written with the version, each value followed by the version id's 16 bytes.
+    rows: Vec<(String, Key, Value)>,
     deletes: Vec<(String, Key)>,
     ranges: Vec<RangeGuard>,
     /// The range being read and the key its next page continues after.
@@ -67,6 +71,7 @@ impl RowFence {
             guards,
             receipts,
             writes: Vec::new(),
+            rows: Vec::new(),
             deletes: Vec::new(),
             ranges: Vec::new(),
             range: 0,
@@ -76,9 +81,33 @@ impl RowFence {
     }
 
     /// Rows the transaction writes after its own mutation, such as receipts and markers.
+    /// The fence of a query result's publication: its expiry intent must still read open, and
+    /// the published row records the version id.
+    pub fn for_result(fence: ResultFence) -> Self {
+        let space = RESULT_EXPIRY_KEYSPACE.to_string();
+        let guard = (
+            space.clone(),
+            fence.intent_key.into(),
+            Some(fence.open.into()),
+        );
+        Self::new(vec![guard], vec![(space, fence.published_key.into())])
+    }
+
     pub fn with_writes(mut self, writes: Vec<(String, Key, Value)>) -> Self {
         self.writes = writes;
         self
+    }
+
+    /// Also writes `rows` in the transaction, each value followed by the version id, so a
+    /// ledger entry or receipt names the exact version it committed with.
+    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+        self.rows.extend(rows);
+        self
+    }
+
+    /// The rows to write, for a fence that replaces this one.
+    pub fn into_rows(self) -> Vec<(String, Key, Value)> {
+        self.rows
     }
 
     /// Rows the transaction deletes after its own mutation, such as watch keys.
@@ -144,10 +173,16 @@ impl RowFence {
         }
         if self.step == FenceStep::Checked {
             self.step = FenceStep::Written;
-            let value: Value = version_id.to_bytes().to_vec().into();
+            let id = version_id.to_bytes();
+            let value: Value = id.to_vec().into();
             let receipts = self.receipts.iter();
             let receipts = receipts.map(|(space, key)| (space.clone(), key.clone(), value.clone()));
-            let writes: Vec<_> = receipts.chain(self.writes.iter().cloned()).collect();
+            let stamped = self.rows.iter().map(|(space, key, row)| {
+                let stamped: Value = [row.as_ref(), &id[..]].concat().into();
+                (space.clone(), key.clone(), stamped)
+            });
+            let writes = receipts.chain(self.writes.iter().cloned()).chain(stamped);
+            let writes: Vec<_> = writes.collect();
             if !writes.is_empty() {
                 self.step = FenceStep::Writing;
                 return Some(IoCall::Write(writes));
@@ -221,6 +256,25 @@ mod tests {
 
     fn read(value: Option<Value>) -> IoResult {
         IoResult::Values(vec![value])
+    }
+
+    #[test]
+    fn stamps_written_rows() {
+        // A ledger row is written with the version, its bytes followed by the version id.
+        let version_id = Ulid::from_parts(4, 4);
+        let row = (
+            "ledger".to_string(),
+            Key::from(b"entry".to_vec()),
+            Value::from(b"x".to_vec()),
+        );
+        let mut fence = RowFence::new(Vec::new(), Vec::new()).with_rows(vec![row]);
+        let Some(IoCall::Write(writes)) = fence.apply_mutations(version_id) else {
+            panic!("the row is written in the transaction");
+        };
+        assert_eq!(
+            writes[0].2.as_ref(),
+            [b"x".as_slice(), &version_id.to_bytes()].concat()
+        );
     }
 
     #[test]

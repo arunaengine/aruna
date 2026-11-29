@@ -17,6 +17,10 @@ pub const MAX_TOKEN_LIFETIME: u64 = 366 * 24 * 60 * 60;
 /// is treated as a rollback rather than as skew.
 pub const REVOCATION_GRACE_SECS: u64 = 5 * 60;
 
+/// How long a job's lasting grant outlives the token that admitted it: as long as job records
+/// are kept. Token revocations and user cutoffs stay live that much longer.
+pub const LASTING_GRANT_SECS: u64 = crate::structs::execution::job::identity::RETENTION_MS / 1000;
+
 /// Maximum number of issuer keys a process cache retains.
 pub const KEY_CACHE_CAPACITY: usize = 1024;
 /// Time a cached issuer key is retained before it is checked again.
@@ -35,9 +39,19 @@ pub fn user_cutoff_hash(user_id: &crate::user::id::UserId) -> String {
     credential_hash(format!("aruna user cutoff {user_id}"))
 }
 
-/// Revocation expiry that keeps a user cutoff until every older token has expired.
+/// Revocation expiry that keeps a user cutoff until every older token and its jobs have expired.
 pub fn user_cutoff_expiry(cutoff: u64) -> u64 {
-    cutoff.saturating_add(MAX_TOKEN_LIFETIME)
+    cutoff.saturating_add(MAX_TOKEN_LIFETIME + LASTING_GRANT_SECS)
+}
+
+/// The cutoff a user cutoff entry expiring at `expires_at` stands for.
+pub fn cutoff_of(expires_at: u64) -> u64 {
+    expires_at.saturating_sub(MAX_TOKEN_LIFETIME + LASTING_GRANT_SECS)
+}
+
+/// Revocation expiry that keeps a token refused while a job it admitted may still read.
+pub fn token_revocation_expiry(expires_at: u64) -> u64 {
+    expires_at.saturating_add(LASTING_GRANT_SECS)
 }
 
 /// Shape check for a replicated revocation entry, so a realm-wide revocation
@@ -58,7 +72,8 @@ pub fn revocation_retained(expires_at: u64, now: u64) -> bool {
 }
 
 pub fn valid_revocation_expiry(expires_at: u64, now: u64) -> bool {
-    expires_at.saturating_sub(now) <= MAX_TOKEN_LIFETIME.saturating_add(REVOCATION_GRACE_SECS)
+    let bound = MAX_TOKEN_LIFETIME + LASTING_GRANT_SECS + REVOCATION_GRACE_SECS;
+    expires_at.saturating_sub(now) <= bound
 }
 
 /// Whether the signed lifetime of a token stays revocable. Issuance and

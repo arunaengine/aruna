@@ -326,6 +326,7 @@ async fn corrupt_job_only() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_materialization_batch(&context)
@@ -404,6 +405,7 @@ async fn corrupt_global_job() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_materialization_batch(&context)
@@ -503,6 +505,7 @@ async fn orphan_global_job() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_materialization_batch(&context)
@@ -1848,6 +1851,7 @@ async fn late_merges_chain() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let document_id = Ulid::from_bytes([6u8; 16]);
     let newer = create_event(document_id, Ulid::from_parts(9, 1), "newer");
@@ -2381,6 +2385,7 @@ async fn failing_apply_reschedules() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_materialization_batch(&context)

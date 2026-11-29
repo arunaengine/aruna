@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::heartbeat::HeldHeartbeat;
@@ -16,6 +16,7 @@ use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
 use aruna_core::structs::identity::auth::PathRestriction;
+use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::record::LabelMatch;
 use aruna_core::user::id::UserId;
@@ -28,7 +29,9 @@ use super::forward::ForwardSubmissionOperation;
 use super::input_walk::InputCaller;
 use super::plan::missing_label;
 use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs};
-use super::submission_rules::{caller_of, family_view, is_device, pin_outputs, reference_shape};
+use super::submission_rules::{
+    caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
+};
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -36,6 +39,7 @@ use aruna_core::job_request::{
     self, RequestIdentity, SubmissionRequest, SubmissionScope, SubmitJobError, mint_configured_job,
     store_workspace,
 };
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 
 /// This node as a submission sees it: its identity, its clock and its fresh heartbeats.
@@ -116,6 +120,7 @@ pub struct ExternalSubmission {
 #[derive(Debug, PartialEq)]
 enum SubmitStep {
     Config,
+    Guard(Box<RealmConfigDocument>, VecDeque<String>),
     Labels(Box<RealmConfigDocument>),
     Resolve(Box<RealmConfigDocument>),
     Store(Box<(RealmConfigDocument, SubmissionRequest, RequestIdentity)>),
@@ -131,6 +136,8 @@ pub struct SubmitExternalOperation {
     precaptured: Vec<PrecapturedInput>,
     path_restrictions: Option<Vec<PathRestriction>>,
     disallow_encrypted: bool,
+    /// The features this node's operator turned off.
+    disabled: BTreeSet<Feature>,
     ids: IdMint,
     step: SubmitStep,
 }
@@ -151,9 +158,16 @@ impl SubmitExternalOperation {
             precaptured: Vec::new(),
             path_restrictions: None,
             disallow_encrypted: false,
+            disabled: BTreeSet::new(),
             ids: IdMint::default(),
             step: SubmitStep::Config,
         }
+    }
+
+    /// Refuses the run where this node's operator turned runs off, as the realm policy does.
+    pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Reuses remote inputs already captured and granted during workflow admission.
@@ -226,6 +240,30 @@ impl SubmitExternalOperation {
     }
 
     fn configured(&mut self, config: RealmConfigDocument) -> SubmitNext {
+        // Every route's run is refused here, at the write boundary, when its group's runs are off.
+        let group = self.submission.spec.group_id;
+        if !resolve(&config, &self.disabled, Feature::Runs, Some(&group)).on {
+            return Err(SubmitJobError::RunsOff);
+        }
+        let submission = &self.submission;
+        let written = written_buckets(
+            &submission.spec,
+            submission.workspace_bucket.as_deref(),
+            None,
+        );
+        self.guard(config, written)
+    }
+
+    /// Refuses the run when a bucket it writes is a table bucket, one bucket per turn.
+    fn guard(&mut self, config: RealmConfigDocument, mut buckets: VecDeque<String>) -> SubmitNext {
+        let Some(bucket) = buckets.pop_front() else {
+            return self.guarded(config);
+        };
+        self.step = SubmitStep::Guard(Box::new(config), buckets);
+        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
+    }
+
+    fn guarded(&mut self, config: RealmConfigDocument) -> SubmitNext {
         if is_device(&config, self.node()?.local) {
             return self.forward_device(&config);
         }
@@ -337,6 +375,15 @@ impl Operation for SubmitExternalOperation {
                 let config = config.map_err(|_| unavailable("realm config unavailable"))?;
                 self.configured(config)
             }
+            SubmitStep::Guard(config, buckets) => match result.child::<(), BucketGuardError>()? {
+                // Offered directories keep the write rules of their own paths.
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(*config, buckets),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(SubmitJobError::TableBucket(bucket))
+                }
+                Err(BucketGuardError::Storage(error)) => Err(SubmitJobError::Storage(error)),
+                Err(BucketGuardError::Conversion(error)) => Err(SubmitJobError::Conversion(error)),
+            },
             SubmitStep::Labels(config) => {
                 let read = result.child::<Advertised, IoError>()?;
                 let read = read
@@ -428,6 +475,24 @@ mod tests {
         assert_eq!(
             submit.next(child(Ok::<_, GetConfigError>(config))),
             Err(SubmitJobError::AuthorityDenied)
+        );
+    }
+
+    // A run that writes a table bucket is refused before any input is resolved.
+    #[test]
+    fn table_writes_refused() {
+        let mut held = submission(None);
+        held.workspace_mode = WorkspaceMode::Existing;
+        held.workspace_bucket = Some("lake".to_string());
+        let mut submit = SubmitExternalOperation::new(held, Some(local_ingress()));
+        calls_child(submit.first());
+        let config = Family::new([4; 32]).config;
+        calls_child(submit.next(child(Ok::<_, GetConfigError>(config))));
+        assert!(matches!(&submit.step, SubmitStep::Guard(_, rest) if rest.is_empty()));
+        let refused = BucketGuardError::TableBucket("lake".to_string());
+        assert_eq!(
+            submit.next(child(Err::<(), _>(refused))),
+            Err(SubmitJobError::TableBucket("lake".to_string()))
         );
     }
 

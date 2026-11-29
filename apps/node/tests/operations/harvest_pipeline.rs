@@ -161,6 +161,7 @@ async fn build_fixture() -> Result<Fixture, BoxError> {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     Ok(Fixture {
         _root: root,

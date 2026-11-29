@@ -1424,6 +1424,7 @@ async fn build_fixture(gated: bool) -> Result<Fixture, Box<dyn std::error::Error
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     create_bucket(&context, &actor, group_id).await?;
     Ok(Fixture {

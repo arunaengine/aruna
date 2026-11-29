@@ -38,5 +38,7 @@ pub(crate) fn execution_spec() -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     }
 }

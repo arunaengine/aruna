@@ -35,6 +35,7 @@ use aruna_core::managed_copy::{
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::query::ResultFence;
 use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::{ExpectedChecksum, HASH_MD5};
@@ -64,6 +65,7 @@ use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
 use aruna_core::structs::storage::routing::{RoutingError, RoutingSnapshot, resolve_backend};
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
@@ -228,6 +230,9 @@ pub enum PutObjectError {
     ObjectExists,
     #[error("object ETag did not match If-Match precondition")]
     PreconditionFailed,
+    /// A create-only table file write found its own bytes live; the head is the answer.
+    #[error("the object already holds these bytes")]
+    SameObject(Box<PutObjectResult>),
     #[error(transparent)]
     ConversionError(#[from] ConversionError),
     #[error(transparent)]
@@ -463,6 +468,8 @@ pub struct PutObjectOperation {
     /// An import registered the version with the same bytes, so nothing is written.
     registered: bool,
     row_fence: Option<RowFence>,
+    /// The class a write to a table bucket was admitted as; any other write there is refused.
+    table: Option<TableWrite>,
     /// The set hint of a distributed bucket; ordinary buckets mint plain ULIDs.
     pub set_hint: Option<SetHint>,
     /// The bucket's distribution binding, whose inventory the version transaction maintains.
@@ -568,6 +575,7 @@ impl PutObjectOperation {
             replayed: false,
             registered: false,
             row_fence: None,
+            table: None,
             set_hint: None,
             binding: None,
             authority: None,
@@ -736,19 +744,40 @@ impl PutObjectOperation {
         self
     }
 
+    /// Writes `rows` in the version transaction too, each value followed by the version id.
+    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+        let fence = self.row_fence.take();
+        let fence = fence.unwrap_or_else(|| RowFence::new(Vec::new(), Vec::new()));
+        self.row_fence = Some(fence.with_rows(rows));
+        self
+    }
+
     /// Refuses the write with `FenceTaken` unless the version transaction still reads each
     /// guard as given; each receipt key then records the version id in that transaction.
     pub fn with_fence(
-        self,
+        mut self,
         guards: Vec<(String, Key, Option<Value>)>,
         receipts: Vec<(String, Key)>,
     ) -> Self {
-        self.with_row_fence(RowFence::new(guards, receipts))
+        let rows = self.row_fence.take().map(RowFence::into_rows);
+        let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
+        self.with_row_fence(fence)
+    }
+
+    /// Publishes a query result only while its expiry intent stays open.
+    pub fn with_result_fence(self, fence: ResultFence) -> Self {
+        self.with_row_fence(RowFence::for_result(fence))
     }
 
     /// The full fence: its guards are read before the version rows, its rows written after.
     pub fn with_row_fence(mut self, fence: RowFence) -> Self {
         self.row_fence = Some(fence);
+        self
+    }
+
+    /// Admits the write on a table bucket as `table`, checked in the version transaction.
+    pub fn with_table(mut self, table: TableWrite) -> Self {
+        self.table = Some(table);
         self
     }
 
@@ -1129,6 +1158,7 @@ impl PutObjectOperation {
         child.trail_scan = self.trail_scan.clone();
         child.rule_scan = self.rule_scan.clone();
         child.row_fence = self.row_fence.clone();
+        child.table = self.table;
         child.set_hint = self.set_hint;
         child.binding = self.binding.clone();
         child.authority = self.authority.clone();

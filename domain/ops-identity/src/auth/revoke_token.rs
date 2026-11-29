@@ -702,6 +702,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let realm_id = RealmId([31u8; 32]);
         let actor = Actor {
@@ -1410,7 +1411,7 @@ mod tests {
             RevokeTokenOperation::new(revocation(
                 &actor,
                 &bearer_token_hash("long-expiry"),
-                1_000 + MAX_TOKEN_LIFETIME + 301,
+                1_000 + MAX_TOKEN_LIFETIME + aruna_core::auth::LASTING_GRANT_SECS + 301,
                 1_000,
             )),
             &context,

@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::keyspaces::{BLOB_VERSIONS_KEYSPACE, IMPORTED_OBJECT_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_VERSIONS_KEYSPACE, IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::rows::values;
 use aruna_core::structs::storage::backend_import::{ExternalObject, ImportedObject, object_key};
@@ -298,6 +300,12 @@ impl RecoverOperation {
         ];
         if self.row.is_none() {
             guards.extend(shared_guards(&run, &self.object.key));
+        }
+        // The intent that named the file must still read as chosen: one the write marked
+        // refused meanwhile fails the publication, which is skipped.
+        if let (Some((intent_key, _)), Some(row)) = (&identity.intent, &identity.intent_row) {
+            let space = IMPORT_INTENT_KEYSPACE.to_string();
+            guards.push((space, intent_key.clone(), Some(row.clone())));
         }
         // Older history joins below a head; a newer file becomes the head. A conditional write
         // never joins history behind another head and must satisfy its original guard.

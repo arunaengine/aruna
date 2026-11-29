@@ -10,6 +10,7 @@ use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::PathRestriction;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
 use std::collections::VecDeque;
@@ -32,6 +33,8 @@ pub struct BulkDeleteInput {
     pub restrictions: Option<Vec<PathRestriction>>,
     /// Rows each permanent delete's transaction must still read as given.
     pub guards: Vec<(String, Key, Option<Value>)>,
+    /// The class every delete was admitted as on a table bucket.
+    pub table: Option<TableWrite>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -43,13 +46,15 @@ pub struct BulkDeleteOutcome {
 
 type BulkTurn = Result<Next<Vec<BulkDeleteOutcome>>, DeleteObjectError>;
 
-/// Deletes the entries one after the other. A failed entry only fails its own outcome.
+/// Deletes the entries one after the other. A failed entry only fails its own outcome, unless
+/// the batch stops on its first failure.
 #[derive(Debug, PartialEq)]
 pub struct BulkDeleteOperation {
     input: BulkDeleteInput,
     entries: VecDeque<BulkDeleteEntry>,
     running: Option<BulkDeleteEntry>,
     outcomes: Vec<BulkDeleteOutcome>,
+    stops: bool,
 }
 
 impl BulkDeleteOperation {
@@ -61,7 +66,15 @@ impl BulkDeleteOperation {
             entries,
             running: None,
             outcomes,
+            stops: false,
         }
+    }
+
+    /// Ends the batch at the first delete that failed, other than a version already gone; the
+    /// entries after it are not deleted and get no outcome.
+    pub fn stop_on_failure(mut self) -> Self {
+        self.stops = true;
+        self
     }
 
     fn next_entry(&mut self) -> BulkTurn {
@@ -79,12 +92,16 @@ impl BulkDeleteOperation {
             deleted_by: input.deleted_by,
         };
         let restrictions = input.restrictions.clone();
+        let table = input.table;
         let guards = (entry.version_id.is_some()).then(|| input.guards.clone());
         let guards = guards.filter(|guards| !guards.is_empty());
         // A lost commit conflict deletes again after a backoff; nothing moves before the commit.
         let build = move || {
-            let operation =
+            let mut operation =
                 DeleteObjectOperation::new(delete.clone()).with_restrictions(restrictions.clone());
+            if let Some(table) = table {
+                operation = operation.with_table(table);
+            }
             match guards.clone() {
                 Some(guards) => operation.with_fence(guards, Vec::new()),
                 None => operation,
@@ -106,12 +123,16 @@ impl Operation for BulkDeleteOperation {
 
     fn next(&mut self, result: IoResult) -> BulkTurn {
         let result = result.child::<DeleteObjectResult, DeleteObjectError>()?;
+        let failed = matches!(&result, Err(error) if *error != DeleteObjectError::NoSuchVersion);
         if let Some(entry) = self.running.take() {
             self.outcomes.push(BulkDeleteOutcome {
                 key: entry.key,
                 requested_version_id: entry.version_id,
                 result,
             });
+        }
+        if self.stops && failed {
+            return Ok(Next::Done(std::mem::take(&mut self.outcomes)));
         }
         self.next_entry()
     }
@@ -180,6 +201,7 @@ mod test {
             deleted_by: UserId::nil(realm_id),
             restrictions: None,
             guards: Vec::new(),
+            table: None,
         }
     }
 
@@ -225,6 +247,31 @@ mod test {
         assert_eq!(keys, [("first", Some(version)), ("second", None)]);
     }
 
+    #[test]
+    fn stops_on_failure() {
+        // A batch that stops on failure ends at the first failed delete; a gone version is
+        // no failure.
+        let entry = |key: &str| BulkDeleteEntry {
+            key: key.to_string(),
+            version_id: Some(Ulid::from_bytes([4; 16])),
+        };
+        let entries = vec![entry("gone"), entry("raced"), entry("never")];
+        let mut operation = BulkDeleteOperation::new(batch(entries)).stop_on_failure();
+        let answer =
+            |error| IoResult::Child(ChildOutcome::new(Err::<DeleteObjectResult, _>(error)));
+        operation.first().unwrap();
+        let next = operation.next(answer(DeleteObjectError::NoSuchVersion));
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        let Ok(Next::Done(outcomes)) = operation.next(answer(DeleteObjectError::FenceTaken)) else {
+            panic!("the failed delete ends the batch");
+        };
+        let keys: Vec<_> = outcomes
+            .iter()
+            .map(|outcome| outcome.key.as_str())
+            .collect();
+        assert_eq!(keys, ["gone", "raced"]);
+    }
+
     #[tokio::test]
     async fn mixed_batch_processed() {
         let (_temp, context) = test_context().await;
@@ -267,6 +314,7 @@ mod test {
                 deleted_by: user_id,
                 restrictions: None,
                 guards: Vec::new(),
+                table: None,
             }),
             &context,
         )
@@ -320,6 +368,7 @@ mod test {
                 deleted_by: user_id,
                 restrictions: None,
                 guards: Vec::new(),
+                table: None,
             }),
             &context,
         )

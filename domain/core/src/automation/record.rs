@@ -208,6 +208,17 @@ impl Spec {
             )
         })
     }
+
+    /// Every bucket a stage writes into: run outputs and copy destinations.
+    pub fn written_buckets(&self) -> impl Iterator<Item = &str> {
+        self.stages.iter().filter_map(|stage| match &stage.kind {
+            StageKind::Run { output_bucket, .. } => output_bucket.as_deref(),
+            StageKind::Copy { dest_bucket, .. } => Some(dest_bucket.as_str()),
+            StageKind::Dataset { .. } | StageKind::Notify { .. } | StageKind::Approval { .. } => {
+                None
+            }
+        })
+    }
 }
 
 /// A proposed definition waiting for a human group admin's approval.
@@ -329,5 +340,55 @@ impl KeptEvent {
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
         Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_buckets_listed() {
+        // A run's output bucket and a copy's destination are the buckets an automation writes.
+        let stage = |name: &str, kind| Stage {
+            name: name.to_string(),
+            needs: None,
+            when: When::default(),
+            kind,
+        };
+        let run = StageKind::Run {
+            workflow_id: Ulid::from_parts(1, 1),
+            version: 1,
+            values_json: "{}".to_string(),
+            inputs_json: None,
+            output_bucket: Some("results".to_string()),
+            output_prefix: None,
+            placement_site: None,
+            secrets: BTreeMap::new(),
+            provenance_crate: false,
+        };
+        let copy = StageKind::Copy {
+            from_stage: "run".to_string(),
+            file: None,
+            dest_bucket: "archive".to_string(),
+            dest_template: "{name}".to_string(),
+            allow_downgrade: false,
+        };
+        let notify = StageKind::Notify {
+            audience: Audience::GroupMembers,
+            message: "done".to_string(),
+        };
+        let spec = Spec {
+            stages: vec![
+                stage("run", run),
+                stage("copy", copy),
+                stage("tell", notify),
+            ],
+            ..Spec::default()
+        };
+        assert_eq!(
+            spec.written_buckets().collect::<Vec<_>>(),
+            ["results", "archive"]
+        );
     }
 }

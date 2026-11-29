@@ -34,6 +34,15 @@ pub fn plan_digest(
     hasher.update(&request.group_id.to_bytes());
     write_fingerprint_field(&mut hasher, request.executor_constraint.as_deref());
     write_fingerprint_field(&mut hasher, request.backend.as_deref());
+    match request.target_node_id {
+        Some(node_id) => {
+            hasher.update(&[1]);
+            hasher.update(node_id.as_bytes());
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
     count(&mut hasher, request.required_labels.len());
     for label in &request.required_labels {
         write_fingerprint_field(&mut hasher, Some(&label.key));

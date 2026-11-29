@@ -110,7 +110,9 @@ impl RevokeSessionOperation {
             return Ok(Next::Done(Some(session)));
         }
         self.session = Some(session.clone());
-        if session.expires_at <= self.now {
+        // An expired session's token still admits its jobs' reads until their lasting grant ends.
+        let lasting = aruna_core::auth::token_revocation_expiry(session.expires_at);
+        if lasting < self.now {
             return Ok(self.write());
         }
         self.state = RevokeSessionState::RevokeToken;
@@ -118,7 +120,7 @@ impl RevokeSessionOperation {
             RevokeTokenConfig {
                 actor: self.actor.clone(),
                 token_hash: session.token_hash,
-                expires_at: session.expires_at,
+                expires_at: lasting,
                 token_owner: session.user_id,
                 admission: match session.user_id == self.actor.user_id {
                     true => RevokeTokenAdmission::SelfService,
@@ -385,6 +387,42 @@ mod pure_tests {
             operation.next(full()),
             Err(RevokeSessionError::TokenRevoke(_))
         ));
+    }
+
+    #[test]
+    fn expired_sessions_revoke() {
+        // A session revoked after its expiry still revokes its token while a job it admitted
+        // may read; once the lasting grant ended, only the session row is marked.
+        let realm_id = RealmId::from_bytes([3; 32]);
+        let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
+        let session_id = Ulid::from_bytes([5; 16]).to_string();
+        let record = UserSession {
+            sid: session_id.clone(),
+            user_id,
+            kind: SessionKind::Portal,
+            label: None,
+            created_at: 10,
+            expires_at: 20,
+            token_hash: "a".repeat(64),
+            revoked: false,
+            via: None,
+        };
+        let actor = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[65; 32]).public(),
+            user_id,
+            realm_id,
+        };
+        let revoke_at = |now: u64| {
+            let mut operation = RevokeSessionOperation::new(actor.clone(), session_id.clone(), now);
+            operation.first().unwrap();
+            let stored = IoResult::Values(vec![Some(record.to_bytes().unwrap().into())]);
+            operation.next(stored).unwrap();
+            operation.state
+        };
+        let lasting = aruna_core::auth::token_revocation_expiry(20);
+        assert_eq!(revoke_at(21), RevokeSessionState::RevokeToken);
+        assert_eq!(revoke_at(lasting), RevokeSessionState::RevokeToken);
+        assert_eq!(revoke_at(lasting + 1), RevokeSessionState::Write);
     }
 
     #[test]

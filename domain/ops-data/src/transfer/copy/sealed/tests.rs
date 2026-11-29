@@ -30,6 +30,7 @@ fn context() -> (TempDir, DriverContext) {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     (temp, context)
 }
@@ -392,8 +393,8 @@ fn copy_skips_content() {
     for result in [
         IoResult::Values(vec![None]),
         IoResult::Values(vec![None; 4]),
-        // No purge fence covers the key.
-        IoResult::Values(vec![None]),
+        // No purge fence covers the key and the bucket is no table bucket.
+        IoResult::Values(vec![None, None]),
         event(unset),
         IoResult::Values(vec![Some(source.to_bytes().unwrap().into()), None, None]),
     ] {

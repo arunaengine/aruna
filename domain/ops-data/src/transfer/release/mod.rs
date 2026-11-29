@@ -29,7 +29,7 @@ use aruna_core::structs::storage::release::{
     CrateBytes, CrateRead, CrateReadError, HolderAnswer, HolderAsk, ValidRelease,
 };
 use aruna_core::structs::storage::release::{MembershipQuery, ReleaseMembers};
-use aruna_core::structs::storage::replication::VersionedObjectArn;
+use aruna_core::structs::storage::replication::{ARUNA_DATA_PREFIX, VersionedObjectArn};
 use aruna_core::types::Key;
 use serde_json::Value;
 use thiserror::Error;
@@ -548,6 +548,26 @@ pub fn pinned_ids(crate_json: &Value) -> BTreeSet<String> {
         .filter(|entity| entity["@type"] == "File")
         .filter_map(|entity| entity["@id"].as_str().map(str::to_string))
         .collect()
+}
+
+/// The exact version the release crate pins for `key`, `None` when it pins none of it. A crate
+/// without a graph, or a member whose id is no Aruna object version, is malformed.
+pub fn pinned_version(
+    crate_json: &Value,
+    key: &str,
+) -> Result<Option<VersionedObjectArn>, ConversionError> {
+    let malformed = |reason: &str| ConversionError::FromStrError(reason.to_string());
+    let graph = crate_json["@graph"].as_array();
+    let graph = graph.ok_or_else(|| malformed("the release crate has no graph"))?;
+    let Some(member) = graph.iter().find(|entity| entity["name"] == key) else {
+        return Ok(None);
+    };
+    let id = member["@id"]
+        .as_str()
+        .ok_or_else(|| malformed("a member has no id"))?;
+    let arn = id.strip_prefix(ARUNA_DATA_PREFIX);
+    let arn = arn.ok_or_else(|| malformed("a member is no Aruna object"))?;
+    Ok(Some(VersionedObjectArn::parse(arn)?))
 }
 
 /// The upstream identifiers the release crate's root names.

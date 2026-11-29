@@ -220,6 +220,8 @@ pub struct ServerState {
     started: (SystemTime, Instant),
     archive_links: Arc<crate::routes::storage::archive::ArchiveLinks>,
     signin_codes: Arc<crate::routes::applets::signin::SigninCodes>,
+    /// The digest-pinned node image `aruna query-job` runs from; query jobs need it.
+    query_image: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -344,6 +346,7 @@ impl ServerState {
             started: (SystemTime::now(), Instant::now()),
             archive_links: Arc::default(),
             signin_codes: Arc::default(),
+            query_image: None,
         };
         state
             .identity
@@ -470,6 +473,16 @@ impl ServerState {
 
     pub fn applet_settings(&self) -> &aruna_core::applet::settings::AppletSettings {
         &self.applets
+    }
+
+    /// Sets the digest-pinned image query jobs run, as the configuration checked it.
+    pub fn with_query_image(mut self, image: Option<String>) -> Self {
+        self.query_image = image;
+        self
+    }
+
+    pub fn query_image(&self) -> Option<&str> {
+        self.query_image.as_deref()
     }
 
     pub fn with_import_roots(mut self, roots: BTreeMap<String, ImportRoot>) -> Self {

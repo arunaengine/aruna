@@ -90,6 +90,18 @@ pub enum Command {
     Meta(MetaCommand),
     /// Create a share link for a bucket, folder or file.
     Share(ShareArgs),
+    /// Show the columns, statistics and sample rows of a tabular file at bucket/key.
+    Inspect {
+        /// bucket/key of a Parquet, Arrow IPC, CSV, TSV or JSON Lines file
+        path: String,
+        /// The first sample row, counted from zero.
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
+        #[arg(long, default_value_t = 20)]
+        rows: u64,
+    },
+    /// Run one read-only SQL statement over a bucket's files.
+    Query(QueryArgs),
     /// Start and build WASM plugins.
     #[command(subcommand)]
     Plugin(PluginCommand),
@@ -283,6 +295,30 @@ pub enum BucketsCommand {
         #[arg(long)]
         group: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct QueryArgs {
+    /// The bucket whose files the tables name.
+    pub bucket: String,
+    /// One SELECT, WITH or EXPLAIN statement.
+    pub sql: String,
+    /// A table as name=key, or name=prefix/:format for every object below a prefix, such as
+    /// samples=runs/2026/:csv. Repeat for more tables.
+    #[arg(long = "table", required = true)]
+    pub tables: Vec<String>,
+    /// Store the whole result at bucket/key, or in bucket/ under _query_results/.
+    #[arg(long)]
+    pub output: Option<String>,
+    /// The stored format: parquet, csv or arrow_ipc.
+    #[arg(long, default_value = "parquet")]
+    pub output_format: String,
+    /// Keep the stored result instead of letting it expire.
+    #[arg(long)]
+    pub keep: bool,
+    /// Copy the stored result to this local path.
+    #[arg(long, requires = "output")]
+    pub download: Option<String>,
 }
 
 #[derive(Debug, Args)]

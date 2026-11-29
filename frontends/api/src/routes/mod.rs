@@ -24,6 +24,7 @@ pub mod features;
 pub mod federation;
 pub mod git;
 pub mod hooks;
+pub mod iceberg;
 pub mod identifiers;
 pub mod info;
 pub mod install_changes;
@@ -98,6 +99,9 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::discovery::router())
         .merge(storage::distributed::router())
         .merge(storage::text::router())
+        .merge(storage::query::router())
+        .merge(storage::tables::router())
+        .merge(storage::table_jobs::router())
         .merge(storage::objects::router())
         .merge(storage::organize::router())
         .merge(storage::origin::router())
@@ -184,6 +188,21 @@ pub fn rest_router(state: Arc<ServerState>) -> Router {
             request_tracing_middleware,
         ))
         .layer(axum::middleware::from_fn(crate::object_key::middleware))
+        .with_state(state)
+}
+
+/// The Iceberg REST catalog, behind the same authentication, limits and tracing as REST.
+pub fn iceberg_router(state: Arc<ServerState>) -> Router {
+    iceberg::routes()
+        .layer(from_fn_with_state(
+            state.clone(),
+            crate::rate_limit::principal_middleware,
+        ))
+        .layer(from_fn_with_state(state.clone(), auth_middleware))
+        .layer(from_fn_with_state(
+            state.clone(),
+            request_tracing_middleware,
+        ))
         .with_state(state)
 }
 
@@ -510,6 +529,12 @@ pub(crate) mod tests {
         ),
         ("GET", "/data/groups/{group_id}/storage/routing"),
         ("GET", "/data/groups/{group_id}/storage/imports"),
+        ("GET", "/data/groups/{group_id}/table-buckets"),
+        ("GET", "/data/buckets/{bucket}/objects/inspect"),
+        (
+            "GET",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
+        ),
         ("GET", "/data/groups/{group_id}/storage/imports/{import_id}"),
         (
             "GET",
@@ -700,6 +725,25 @@ pub(crate) mod tests {
             "/data/groups/{group_id}/storage/backends/{backend_id}/enable",
         ),
         ("POST", "/data/groups/{group_id}/storage/imports"),
+        ("POST", "/data/groups/{group_id}/table-buckets"),
+        ("POST", "/data/buckets/{bucket}/sql"),
+        ("POST", "/data/sql/jobs"),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/ingest",
+        ),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/compact",
+        ),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/releases",
+        ),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
+        ),
         (
             "POST",
             "/data/groups/{group_id}/storage/imports/{import_id}/run",

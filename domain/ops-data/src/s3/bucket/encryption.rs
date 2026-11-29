@@ -19,8 +19,8 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_CREATION_KEYSPACE,
-    BUCKET_HOLDER_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE, NFS_STATE_KEYSPACE, TRANSITION_KEYSPACE,
-    UPLOAD_KEYSPACE,
+    BUCKET_ENCRYPTION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE,
+    NFS_STATE_KEYSPACE, TABLE_BUCKET_KEYSPACE, TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -37,6 +37,7 @@ use aruna_core::structs::storage::holders::{
 };
 use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
 use aruna_core::structs::storage::pithos::MAX_SIZE;
+use aruna_core::structs::storage::table_bucket::bucket_key;
 use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::structs::storage::vfs::{BucketScope, STAGE_TAG, VfsKey};
 use aruna_core::task::{TaskEffect, TaskKey};
@@ -52,6 +53,8 @@ const SIZE_PAGE: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EnableState {
+    /// A `vault_locked` change first reads the table registration, which refuses it.
+    ReadTable,
     /// Reads the bucket incarnation outside the transaction for the `vault_locked` fence.
     ReadCreation,
     /// Waits for the file servers to fence stage admission of the bucket.
@@ -108,6 +111,9 @@ pub enum EnableError {
     RecoveryUnmet,
     #[error("{}", crate::s3::imports::MAPPED_REASON)]
     Mapped,
+    /// Query workers read table buckets on the server, which a vault locked bucket forbids.
+    #[error("a table bucket cannot be vault locked")]
+    TableBucket,
     #[error("unexpected event in state {state}: expected {expected}, got {received}")]
     InvalidStateEvent {
         state: String,
@@ -591,17 +597,26 @@ impl Operation for EnableEncryptionOperation {
         if self.input.mode == EncryptionMode::NodeManaged && self.input.max_unlock_ms.is_some() {
             return Err(BucketKeyError::ManagedLimit.into());
         }
-        // The fence is taken before the transaction, which never waits on the file servers.
+        // The table registration and the fence are read before the transaction, which never
+        // waits on the file servers.
         if self.input.mode == EncryptionMode::VaultLocked {
-            let bucket = self.input.bucket.as_bytes().to_vec();
-            let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
-            return self.call(EnableState::ReadCreation, read);
+            let key = bucket_key(&self.input.bucket);
+            let read = outside_call(read_row(TABLE_BUCKET_KEYSPACE, key));
+            return self.call(EnableState::ReadTable, read);
         }
         self.read_authority()
     }
 
     fn next(&mut self, result: IoResult) -> EnableTurn {
         match self.state {
+            EnableState::ReadTable => match outside_answer(result)?.value()? {
+                Some(_) => Err(EnableError::TableBucket),
+                None => {
+                    let bucket = self.input.bucket.as_bytes().to_vec();
+                    let read = outside_call(read_row(BUCKET_CREATION_KEYSPACE, bucket));
+                    self.call(EnableState::ReadCreation, read)
+                }
+            },
             EnableState::ReadCreation => self.creation_read(result),
             EnableState::FenceVault => self.vault_fenced(result),
             EnableState::ReadBucket => self.read_bucket(result.values()?),
@@ -745,6 +760,44 @@ fn encrypt_rows(
             Vec::new().into(),
         ),
     ])
+}
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum ModeReadError {
+    #[error(transparent)]
+    Io(#[from] IoError),
+    #[error(transparent)]
+    Conversion(#[from] ConversionError),
+}
+
+/// Reads a bucket's encryption mode; a bucket without a settings row is plain.
+#[derive(Debug, PartialEq)]
+pub struct ReadModeOperation {
+    bucket: String,
+}
+
+impl ReadModeOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
+    }
+}
+
+impl Operation for ReadModeOperation {
+    type Output = aruna_core::structs::storage::encryption::EncryptionMode;
+    type Error = ModeReadError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, ModeReadError> {
+        let key = self.bucket.as_bytes().to_vec();
+        Ok(Next::Call(read_row(BUCKET_ENCRYPTION_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ModeReadError> {
+        let row = result.value()?;
+        let settings = BucketEncryption::from_row(row.as_deref())?;
+        Ok(Next::Done(settings.mode))
+    }
 }
 
 #[cfg(test)]

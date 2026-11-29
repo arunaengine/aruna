@@ -152,6 +152,8 @@ fn execution() -> ExecutionSpec {
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
         backend: None,
+        target_node_id: None,
+        table_job: None,
     }
 }
 
@@ -161,7 +163,8 @@ fn user() -> UserId {
 
 /// `value` as alpha.206 stored it: without the execution spec's empty backend name.
 fn without_name(value: &[u8]) -> Vec<u8> {
-    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 1)
+    // Alpha.206 stored no backend name, target node or table job: three empty options.
+    strip(value, &postcard::to_allocvec(&execution()).unwrap(), 3)
 }
 
 fn spec_row() -> Vec<u8> {
@@ -739,6 +742,7 @@ async fn tombstones_old_families() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let now_ms = aruna_clock::unix_timestamp_millis();
     let status =

@@ -288,7 +288,8 @@ impl ApplyRevokeOperation {
         };
         let token_hash = bearer_token_hash(token.expose());
         let self_hash = bearer_token_hash(caller_token.as_str()) == token_hash;
-        let expires_at = claims.exp;
+        // The entry outlives the token by the time a job it admitted may still read.
+        let expires_at = aruna_core::auth::token_revocation_expiry(claims.exp);
         let now = self.now_ms / 1000;
         if !valid_revocation_expiry(expires_at, now) {
             return done(reject(

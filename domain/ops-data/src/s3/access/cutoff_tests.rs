@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
-use aruna_core::auth::{MAX_TOKEN_LIFETIME, user_cutoff_expiry, user_cutoff_hash};
+use aruna_core::auth::{user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::credential_encryption::EncryptedS3Secret;
 use aruna_core::structs::identity::auth::Actor;
@@ -119,10 +119,10 @@ fn deletes_cut_off() {
 #[test]
 fn pruned_cutoff_keeps() {
     // Once the cutoff left the revocation set the sweep cannot see it; it must run before.
-    let mut operation = sweep(CUTOFF + MAX_TOKEN_LIFETIME + 1);
+    let mut operation = sweep(user_cutoff_expiry(CUTOFF) + 1);
     operation.cutoffs = Some(cutoffs(user(2)));
     assert!(!operation.cut_off(&credential(user(2), CUTOFF - 10, node(1), 1)));
-    operation.config.now = CUTOFF + MAX_TOKEN_LIFETIME - 1;
+    operation.config.now = user_cutoff_expiry(CUTOFF) - 1;
     assert!(operation.cut_off(&credential(user(2), CUTOFF - 10, node(1), 1)));
 }
 

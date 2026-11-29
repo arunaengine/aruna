@@ -3,8 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::{
-    MAX_TOKEN_LIFETIME, REVOCATION_GRACE_SECS, revocation_live, revocation_retained,
-    user_cutoff_hash,
+    REVOCATION_GRACE_SECS, cutoff_of, revocation_live, revocation_retained, user_cutoff_hash,
 };
 use crate::errors::ConversionError;
 use crate::id::NodeId;
@@ -805,7 +804,7 @@ impl RealmConfigDocument {
         self.revoked_tokens
             .iter()
             .filter(|entry| entry.token_hash == hash && revocation_live(entry.expires_at, now))
-            .map(|entry| entry.expires_at.saturating_sub(MAX_TOKEN_LIFETIME))
+            .map(|entry| cutoff_of(entry.expires_at))
             .max()
     }
 

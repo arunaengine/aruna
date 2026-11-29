@@ -56,6 +56,7 @@ async fn fixture(limits: RoCrateLimits) -> Fixture {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let state = ServerState::new(
         Arc::clone(&ctx),

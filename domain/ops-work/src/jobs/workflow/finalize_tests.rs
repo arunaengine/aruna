@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
+use aruna_core::structs::storage::table_job::TableJob;
 use ulid::Ulid;
 
 use super::super::fixtures::{
     BUCKET, EPOCH, child, compute, control, is_child, job, node, record, scope, scope_of, spec,
-    status, stops, token,
+    status, stops, table_spec, token,
 };
 use super::*;
 
@@ -162,7 +163,7 @@ fn clean_exit_completes() {
 #[test]
 fn late_cancel_restarts() {
     let mut finalize = finalize(FinalizeGoal::Walltime);
-    finalize.step = Step::Completed;
+    finalize.step = Step::Completed(Box::new(result(None)));
     let raced = ExecutionCompleteOutcome::CancelRequested(record());
     assert_eq!(
         finalize.next(child(Ok::<_, JobMutationError>(raced))),
@@ -606,4 +607,130 @@ fn exit_message_bounded() {
     let message = exit_message(2, Some(&detail));
     assert!(message.starts_with("container exited with code 2: "));
     assert!(message.len() <= MAX_MESSAGE_BYTES);
+}
+
+fn table_job() -> TableJob {
+    table_spec().table_job.unwrap()
+}
+
+fn table_scope() -> Arc<AttemptScope> {
+    scope_of(table_spec())
+}
+
+fn table_finalize(goal: FinalizeGoal) -> FinalizeOperation {
+    let mut finalize = FinalizeOperation::new(table_scope(), goal);
+    finalize.stamp(NOW);
+    finalize
+}
+
+fn receipt_read() -> Next<()> {
+    Next::Call(super::super::receipt::receipt_call(job()))
+}
+
+fn receipt(found: bool) -> IoResult {
+    IoResult::Values(vec![found.then(super::super::fixtures::receipt_row)])
+}
+
+fn table_ended(ending: RunEnding) -> Next<()> {
+    let end = EndRunOperation::new(job(), token(), ending, table_scope().settle(NOW));
+    Next::Call(IoCall::child(end))
+}
+
+// A cancel of a table job reads its receipt before the backend; a receipt means succeeded.
+#[test]
+fn receipt_settles_cancel() {
+    let mut finalize = table_finalize(FinalizeGoal::Cancel);
+    assert_eq!(finalize.first(), Ok(receipt_read()));
+    assert_eq!(finalize.next(receipt(true)), Ok(read_control()));
+    let mut stored = control();
+    stored.output_record = Some([5; 32]);
+    let complete = RunEnding::Complete {
+        result: digested(Some(0)),
+    };
+    let control = child(Ok::<_, JobMutationError>(Some(stored)));
+    assert_eq!(finalize.next(control), Ok(table_ended(complete)));
+}
+
+// A cancel that committed after the table commit settles the job as succeeded, with its stored
+// result, before the backend is asked anything.
+#[test]
+fn committed_cancel_completes() {
+    let mut finalize = table_finalize(FinalizeGoal::Walltime);
+    finalize.step = Step::Completed(Box::new(digested(Some(0))));
+    let raced = ExecutionCompleteOutcome::CancelRequested(record());
+    let complete = RunEnding::Complete {
+        result: digested(Some(0)),
+    };
+    let next = finalize.next(child(Ok::<_, JobMutationError>(raced)));
+    assert_eq!(next, Ok(table_ended(complete)));
+}
+
+// Without a receipt the cancel stops the attempt and ends cancelled.
+#[test]
+fn uncommitted_cancel_ends() {
+    let mut finalize = table_finalize(FinalizeGoal::Cancel);
+    finalize.first().unwrap();
+    assert_eq!(finalize.next(receipt(false)), Ok(cancelling()));
+    assert_eq!(finalize.next(stored()), Ok(stop_backend()));
+    let gone = stop_answer(Ok(CancelEvidence::AlreadyGone));
+    assert_eq!(finalize.next(gone), Ok(read_control()));
+    assert_eq!(finalize.next(control_read()), Ok(receipt_read()));
+    let cancel = RunEnding::Cancel {
+        result: result(None),
+    };
+    assert_eq!(finalize.next(receipt(false)), Ok(table_ended(cancel)));
+}
+
+// The commit runs only without a receipt, and its answer decides how the run goes on.
+#[test]
+fn commit_answers_decide() {
+    let commit = |answer: Result<(), FinishError>| {
+        let mut finalize = table_finalize(FinalizeGoal::Walltime);
+        finalize.plan = VecDeque::from([Task::Table]);
+        // The finish reads exactly the workspace versions the stored result names.
+        let stored = OutputObject {
+            node_id: node(),
+            bucket: BUCKET.to_string(),
+            key: "jobs/q/commit-spec.json".to_string(),
+            version_id: Ulid::from_parts(4, 4),
+            execution_id: control().execution_id,
+            container_path: "/query/out/commit-spec.json".to_string(),
+            size: 2,
+            digest: None,
+        };
+        let logs = LogTails::default();
+        finalize.result = Some(execution_result(
+            BUCKET,
+            Some(0),
+            vec![stored.clone()],
+            logs,
+        ));
+        assert_eq!(finalize.next_task(), Ok(receipt_read()));
+        assert_eq!(finalize.next(receipt(false)), Ok(read_job()));
+        let finish = TableFinish {
+            job_id: job(),
+            token: token(),
+            attempt: table_scope().fence.attempt_epoch,
+            created_by: record().created_by,
+            job: table_job(),
+            outputs: [(stored.key, stored.version_id)].into(),
+        };
+        let wiring = &table_scope().wiring;
+        let ids = wiring.serving.map(|(node, realm)| (realm, node)).unwrap();
+        let commit = FinishTableOperation::new(finish, ids, wiring.routing.clone());
+        let call = IoCall::child(commit);
+        assert_eq!(finalize.next(job_read(record())), Ok(Next::Call(call)));
+        finalize.next(child(answer))
+    };
+    assert_eq!(commit(Ok(())), Ok(Next::Done(())));
+    assert_eq!(commit(Err(FinishError::Cancelled)), Ok(cancelling()));
+    assert_eq!(commit(Err(FinishError::ClaimLost)), Ok(Next::Done(())));
+    let error = JobError::retryable("table commit not done: busy");
+    let park = ParkAttemptOperation::new(job(), token(), error, table_scope().settle(NOW));
+    let retried = commit(Err(FinishError::Retry("busy".into())));
+    assert_eq!(retried, Ok(Next::Call(IoCall::child(park))));
+    let mut done = table_finalize(FinalizeGoal::Walltime);
+    done.plan = VecDeque::from([Task::Table]);
+    done.next_task().unwrap();
+    assert_eq!(done.next(receipt(true)), Ok(Next::Done(())));
 }

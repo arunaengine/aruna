@@ -118,6 +118,8 @@ pub struct NodeShutdown {
     pub nfs: Option<aruna_nfs::NfsServerHandle>,
     /// Native HTTPS front, redirect and reload; handed-over connections drain with their service.
     pub https: Option<aruna_api::https::listener::HttpsHandle>,
+    /// The loopback S3 listener of query workers; it stops after workers, jobs and timers.
+    pub query: Option<crate::startup::query::QueryListener>,
     /// The monitoring refresher owner. Its sampler is cancelled and awaited
     /// before storage closes; the ops HTTP task above stays separate.
     pub monitoring: Option<Arc<MonitoringState>>,
@@ -349,6 +351,12 @@ impl NodeShutdown {
                 pending = self.shutdown.tracked_children(),
                 "Background children failed to drain before shutdown continued"
             );
+        }
+
+        // 6c. Query workers read and write through their loopback listener until requests, jobs
+        //     and timers have drained above, so it stops only now.
+        if let Some(query) = self.query {
+            phase("query", writer_budget(budget.remaining()), query.stop()).await;
         }
 
         // 7. Network last among the writers: its eviction path re-emits
@@ -632,6 +640,7 @@ mod tests {
             smb: None,
             nfs: None,
             https: None,
+            query: None,
             monitoring: None,
             task_handle: TaskHandle::new(),
             jobs_runtime: JobsRuntime::new(),
@@ -648,6 +657,47 @@ mod tests {
     fn open_storage(dir: &tempfile::TempDir) -> StorageHandle {
         aruna_storage::storage::worker::FjallStorage::open(dir.path().to_str().expect("utf8 path"))
             .expect("storage opens")
+    }
+
+    // Workers, jobs and timers read and write through the loopback listener while they drain, so
+    // a child still draining reaches it, and it is closed once the sequence returns.
+    #[tokio::test]
+    async fn query_stops_last() {
+        let dir = tempdir().unwrap();
+        let storage = open_storage(&dir);
+        let context = Arc::new(DriverContext::storage_only(storage.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = aruna_api::s3::server::S3Server::new(
+            address.to_string().as_str(),
+            "localhost",
+            context,
+            aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]),
+            iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            aruna_core::credential_encryption::CredentialEncryptionKey::random(),
+            Default::default(),
+            aruna_api::cors::CorsConfig::new(Vec::new()),
+            Arc::new(aruna_core::metrics::NodeMetrics::new()),
+        )
+        .await
+        .unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let (_, handle) = server.run_with_listener(listener, stop.clone()).unwrap();
+        let shutdown = Shutdown::new();
+        let (reached, token) = (Arc::new(AtomicBool::new(false)), shutdown.token());
+        let seen = reached.clone();
+        shutdown.spawn(async move {
+            token.cancelled().await;
+            let connected = tokio::net::TcpStream::connect(address).await.is_ok();
+            seen.store(connected, Ordering::SeqCst);
+        });
+        let mut owners = node_shutdown(shutdown, storage);
+        owners.query = Some(crate::startup::query::QueryListener { handle, stop });
+
+        owners.run().await;
+
+        assert!(reached.load(Ordering::SeqCst));
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
     }
 
     // A phase whose future never resolves must return without running the rest
@@ -1006,6 +1056,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x58; 32]);
         let server = S3Server::new(

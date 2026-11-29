@@ -5,7 +5,7 @@
 use crate::cors::CorsConfig;
 use crate::csp::baseline_security_headers;
 use crate::error::ServerSetupError;
-use crate::routes::rest_router;
+use crate::routes::{iceberg_router, rest_router};
 pub mod state;
 use crate::forwarded::DirectOrigin;
 use crate::https::check_host;
@@ -81,8 +81,10 @@ impl Server {
 
         // Build the root router with body size limit for REST API
 
+        let iceberg = iceberg_router(self.state.clone()).layer(from_fn(rest_timeout));
         let mut router = Router::new()
             .nest("/api/v1", api_v1)
+            .nest("/iceberg/v1", iceberg)
             .layer(DefaultBodyLimit::max(self.config.max_body_size))
             .merge(swagger_ui());
         if self.mcp_enabled {
@@ -231,6 +233,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let state = Arc::new(
             ServerState::new(
@@ -295,6 +298,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let state = Arc::new(
             ServerState::new(

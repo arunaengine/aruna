@@ -23,7 +23,8 @@ impl PutObjectOperation {
     pub(super) fn publication_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
         let request = &self.config.request;
         let authority = self.authority.as_ref();
-        check_published(values, &request.bucket, &request.key, authority)?;
+        let scope = (request.bucket.as_str(), request.key.as_str());
+        check_published(values, scope, authority, self.table.as_ref())?;
         let reads = vec![
             (
                 S3_BUCKET_KEYSPACE.to_string(),
@@ -252,6 +253,10 @@ impl PutObjectOperation {
     pub(super) fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
+        // A write that names an ETag to match gets its own answer, never the replay of a head.
+        if self.create_only && self.was_live && self.table.is_some() && self.if_match.is_none() {
+            self.same_object(head.as_ref())?;
+        }
         let request = &self.config.request;
         // A history write leaves the head charged as it is.
         self.released_bytes = head
@@ -308,6 +313,25 @@ impl PutObjectOperation {
         }
         let existing = self.existing_pointer.clone();
         self.write_current_lookup(existing.as_ref())
+    }
+
+    /// A retried table file write of the bytes the live head already holds is that version: a
+    /// content hash match means the same size, so it answers the head and commits nothing.
+    fn same_object(&self, head: Option<&BlobVersion>) -> Result<(), PutObjectError> {
+        let written = self.get_output();
+        let hash = head.and_then(BlobVersion::blob_hash);
+        let pointer = self.existing_pointer.as_ref();
+        let (Some(written), Some(hash), Some(pointer)) = (written, hash, pointer) else {
+            return Ok(());
+        };
+        if written.get_blake3() != Some(&hash[..]) {
+            return Ok(());
+        }
+        Err(PutObjectError::SameObject(Box::new(PutObjectResult {
+            location: written.clone(),
+            version_id: pointer.version_id,
+            replayed: true,
+        })))
     }
 
     pub(super) fn write_current_lookup(

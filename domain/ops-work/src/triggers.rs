@@ -139,7 +139,9 @@ use aruna_ops_data::s3::object::metadata::REFRESH_RETRY_AFTER;
 use aruna_ops_data::s3::object::metadata_drain::DrainRefreshOperation;
 use aruna_ops_data::s3::usage::SNAPSHOT_PUBLISH_DEBOUNCE;
 use aruna_ops_data::staging::native_source::{NativeAnswer, NativeAnswerOperation};
+use aruna_ops_data::transfer::result_expiry::{EXPIRY_INTERVAL, ExpireResultsOperation};
 use aruna_ops_data::transfer::sharding::maintain_retry;
+use aruna_ops_data::transfer::table_sweep::{SWEEP_INTERVAL, SWEEP_RETRY, SweepTablesOperation};
 use aruna_ops_data::usage_publish::PublishUsageOperation;
 use aruna_ops_data::vfs::closes::{CLOSE_RETRY_MAX, DrainClosesOperation};
 use aruna_ops_data::vfs::recovery::{TOMBSTONE_SWEEP_AFTER, TOMBSTONE_SWEEP_RETRY};
@@ -194,6 +196,8 @@ pub enum TimerOperation {
     ReconcileSyncedFolders(FolderTimerOperation),
     DrainReclaimQueue(ReclaimTimerOperation),
     DrainJobQueue(DrainJobsOperation),
+    QueryResultExpiry(ExpireResultsOperation),
+    CollectTables(SweepTablesOperation),
     /// A timer this node cannot run yet, which only plans its next run.
     Wait(WaitOperation),
 }
@@ -366,6 +370,22 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
             None => TimerOperation::Wait(WaitOperation::after(None)),
         }),
         // The net adapter signs with the node's key, so no key enters this input.
+        TaskKey::QueryResultExpiry => Some(match input.serving {
+            Some((node_id, realm_id)) => {
+                let cursor = input.memory.cursor.clone();
+                let expire = ExpireResultsOperation::new(input.now_ms, (realm_id, node_id), cursor);
+                TimerOperation::QueryResultExpiry(expire)
+            }
+            None => TimerOperation::Wait(WaitOperation::after(Some(EXPIRY_INTERVAL))),
+        }),
+        TaskKey::CollectTables => Some(match input.serving {
+            Some((node_id, realm_id)) => {
+                let cursor = input.memory.cursor.clone();
+                let sweep = SweepTablesOperation::new((realm_id, node_id), cursor);
+                TimerOperation::CollectTables(sweep)
+            }
+            None => TimerOperation::Wait(WaitOperation::after(Some(SWEEP_INTERVAL))),
+        }),
         TaskKey::PublishRegistration => Some(match input.serving {
             Some((node_id, realm_id)) => {
                 let renewal = RenewalTimerOperation::new(realm_id, node_id);
@@ -497,6 +517,8 @@ macro_rules! each_timer {
             TimerOperation::ReconcileSyncedFolders($operation) => $body,
             TimerOperation::DrainReclaimQueue($operation) => $body,
             TimerOperation::DrainJobQueue($operation) => $body,
+            TimerOperation::QueryResultExpiry($operation) => $body,
+            TimerOperation::CollectTables($operation) => $body,
             TimerOperation::Wait($operation) => $body,
         }
     };
@@ -1078,6 +1100,51 @@ impl TimerRun for DrainPublishOperation {
             PUBLISH_DEFER_AFTER,
             PUBLISH_CONTINUE_AFTER,
         ))
+    }
+}
+
+impl TimerRun for ExpireResultsOperation {
+    /// A full page of due rows runs again at once after its cursor; else the next pass waits
+    /// and starts over.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let outcome = result.map_err(|error| TimerFailure {
+            retry_after: EXPIRY_INTERVAL,
+            reason: error.to_string(),
+        })?;
+        let after = match outcome.more {
+            true => Duration::ZERO,
+            false => EXPIRY_INTERVAL,
+        };
+        Ok(TimerPlan {
+            after: Some(after),
+            memory: TimerMemory {
+                cursor: outcome.next,
+                ..TimerMemory::default()
+            },
+            handoff: TimerHandoff::Nothing,
+        })
+    }
+}
+
+impl TimerRun for SweepTablesOperation {
+    /// Another table bucket runs at once after the cursor; a finished round waits an hour.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let outcome = result.map_err(|error| TimerFailure {
+            retry_after: SWEEP_RETRY,
+            reason: error.to_string(),
+        })?;
+        let after = match outcome.more {
+            true => Duration::ZERO,
+            false => SWEEP_INTERVAL,
+        };
+        Ok(TimerPlan {
+            after: Some(after),
+            memory: TimerMemory {
+                cursor: outcome.next,
+                ..TimerMemory::default()
+            },
+            handoff: TimerHandoff::Nothing,
+        })
     }
 }
 

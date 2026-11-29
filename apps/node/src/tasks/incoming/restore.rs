@@ -448,6 +448,16 @@ impl TaskQueues {
                 .reschedule_timer(TaskKey::DrainVfsCloses, Duration::ZERO)
                 .await;
         }
+        // Query results due while the node was down expire once the sweep runs.
+        handler
+            .reschedule_timer(TaskKey::QueryResultExpiry, Duration::ZERO)
+            .await;
+        // Table collection needs query workers; a node without them never arms it.
+        if context.query_handle.is_some() {
+            handler
+                .reschedule_timer(TaskKey::CollectTables, Duration::ZERO)
+                .await;
+        }
         if context.blob_handle.is_some() {
             let arm = ArmSweepOperation::new(TaskKey::SweepHiddenBlobs);
             if let Err(error) = drive(arm, &context).await {
@@ -623,6 +633,7 @@ mod stop_tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let queues = install_task_queues(
             context,

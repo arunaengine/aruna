@@ -141,6 +141,7 @@ async fn open_harness(
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
         storage,
         group_id,

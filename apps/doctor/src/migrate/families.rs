@@ -767,6 +767,8 @@ pub(super) mod tests {
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
             backend: None,
+            target_node_id: None,
+            table_job: None,
         }
     }
 
@@ -1070,6 +1072,7 @@ pub(super) mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let (jobs, _) = drive(ListJobsOperation::new(user(), None, 10, |_| true), &context)
             .await

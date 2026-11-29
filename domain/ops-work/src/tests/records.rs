@@ -412,6 +412,8 @@ pub fn payload() -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
+        target_node_id: None,
+        table_job: None,
     }
 }
 
@@ -456,6 +458,7 @@ pub async fn context(config: &RealmConfigDocument, publisher: NodeId) -> (TempDi
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
     )
 }

@@ -9,7 +9,7 @@ use aruna_blob::blob::registry::{BackendRegistry, NodeBackend};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::effects::StorageEffect;
 use aruna_core::egress::EgressPolicy;
-use aruna_core::keyspaces::{DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE};
+use aruna_core::keyspaces::{DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE, TABLE_BUCKET_KEYSPACE};
 use aruna_core::structs::checksum::{ChecksumAlgorithm, HASH_BLAKE3};
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef, HashIndex};
 use aruna_core::structs::storage::format::{Compression, StoredFormat};
@@ -170,8 +170,11 @@ fn bucket(group_id: Ulid, created_by: UserId, compression: Compression) -> Bucke
 /// Runs the version transaction up to its bucket read and answers it with `bucket`.
 fn bucket_answer(child: &mut PutObjectOperation, bucket: &BucketInfo) -> Turn {
     assert_eq!(child.transaction(), TransactionMode::Write);
-    assert_eq!(read_spaces(&child.first()), [PURGE_FENCE_KEYSPACE]);
-    let turn = child.next(values(vec![None]));
+    assert_eq!(
+        read_spaces(&child.first()),
+        [PURGE_FENCE_KEYSPACE, TABLE_BUCKET_KEYSPACE]
+    );
+    let turn = child.next(values(vec![None, None]));
     assert_eq!(
         read_spaces(&turn),
         [S3_BUCKET_KEYSPACE, NODE_SUBJECT_KEYSPACE]
@@ -223,6 +226,23 @@ fn stale_encoding_rejected() {
     let turn = bucket_answer(&mut child, &current);
 
     assert_eq!(turn.err(), Some(StorageError::TransactionConflict.into()));
+}
+
+#[test]
+fn table_put_refused() {
+    // A table bucket registration read in the version transaction refuses an unclassed write.
+    use aruna_core::structs::storage::table_bucket::TableBucket;
+    let config = config();
+    let row = TableBucket {
+        incarnation: 1,
+        created_at_ms: 0,
+        created_by: config.user_id,
+    };
+    let created_by = config.user_id;
+    let mut child = publisher(PutObjectOperation::new(config), test_location(created_by));
+    child.first().unwrap();
+    let turn = child.next(values(vec![None, Some(row.to_bytes().unwrap().into())]));
+    assert_eq!(turn.err(), Some(PurgeFenceError::TableBucket.into()));
 }
 
 #[test]
@@ -885,6 +905,7 @@ pub async fn test_put_object() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     // Jesus, Take the Wheel!
     let result = drive(put_operation, &context).await.unwrap();
@@ -1143,6 +1164,7 @@ pub async fn deduplicates_blob() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let data = b"hello, world!";
@@ -1329,6 +1351,7 @@ async fn setup_two_backends(temp_root: &str) -> (DriverContext, String, String) 
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         },
         hot_root,
         cold_root,
@@ -1612,6 +1635,7 @@ pub async fn overwrite_retains_index() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let realm_id = RealmId::from_bytes([1u8; 32]);
@@ -1799,6 +1823,7 @@ async fn mismatch_cleans_blob() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let data = b"hello, world!";
@@ -2046,6 +2071,51 @@ fn registered_commits_nothing() {
     assert_eq!(result.location, output);
     assert!(child.registered);
     assert!(calls.iter().all(|call| !matches!(call, IoCall::Write(_))));
+}
+
+#[test]
+fn table_retry_replays() {
+    // A retried create-only table file write of the live head's bytes answers that head and
+    // writes nothing; other bytes under the key stay refused.
+    use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
+    let live = |hash: [u8; 32]| {
+        let version = BlobVersion::materialized(
+            hash,
+            BackendRef::node_default(),
+            EncodingClass::Raw,
+            std::time::SystemTime::UNIX_EPOCH,
+            UserId::default(),
+            None,
+        );
+        Some(version.to_bytes().unwrap().into())
+    };
+    let head = Ulid::from_bytes([4; 16]);
+    let child = |config: PutObjectConfig| {
+        let output = hashed(test_location(config.user_id));
+        let mut child = publishing(config, output).create_only();
+        child.table = Some(TableWrite {
+            class: TableClass::DataOrMetadata,
+            incarnation: 1,
+        });
+        let life = Ulid::from_parts(9, 9);
+        child.existing_pointer =
+            Some(CurrentVersionPointer::next_live_fresh(None, head, life).unwrap());
+        child
+    };
+    let Err(PutObjectError::SameObject(result)) = child(config()).liveness_read(live([7; 32]))
+    else {
+        panic!("expected the live head to answer the retry");
+    };
+    assert_eq!((result.version_id, result.replayed), (head, true));
+    let refused = child(config()).liveness_read(live([8; 32]));
+    assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
+    // A retry that also names an ETag to match is refused, even with the same bytes.
+    for etag in [DeleteIfMatch::Weak, DeleteIfMatch::Strong("other".into())] {
+        let guarded = child(config())
+            .with_if_match(etag)
+            .liveness_read(live([7; 32]));
+        assert_eq!(guarded.err(), Some(PutObjectError::ObjectExists));
+    }
 }
 
 #[test]
@@ -2393,7 +2463,7 @@ mod sealed {
         op.seal_plan = plan;
         let mut child = publisher(op, location);
         child.first().unwrap();
-        child.next(row(None)).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![None, None])).unwrap();
         let turn = child.next(row(Some(current.to_bytes().unwrap())));
         (child, turn)
@@ -2760,7 +2830,7 @@ mod routing {
 
         let mut child = operation.publish_child();
         child.first().unwrap();
-        child.next(values(vec![None])).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![None, None])).unwrap();
         let turn = child.next(values(vec![None]));
         assert_eq!(read_spaces(&turn), [STORAGE_BACKEND_KEYSPACE]);
@@ -3066,7 +3136,7 @@ mod decisions {
         operation.next(event(Event::blob(finished))).unwrap();
         let mut child = operation.publish_child();
         child.first().unwrap();
-        child.next(values(vec![None])).unwrap();
+        child.next(values(vec![None, None])).unwrap();
         child.next(values(vec![Some(bucket_now), subject]))
     }
 
@@ -3126,6 +3196,7 @@ async fn fjall_context(root: &Path) -> DriverContext {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     }
 }
 

@@ -17,9 +17,12 @@ use aruna_core::structs::storage::delete_audit::BlobAuditRecord;
 /// Trail entries one read of the finalize transaction returns.
 const TRAIL_PAGE: usize = 500;
 use aruna_core::structs::storage::backend_import::{
-    WriteIntent, import_key, intent_key, object_key, tagged_path,
+    WriteIntent, WritePrecondition, import_key, intent_key, object_key, tagged_path,
 };
 use aruna_core::structs::storage::multipart::BackendUpload;
+
+/// Intent rows of one write, keyspace, key and stored value.
+type IntentRows = Vec<(String, Key, Value)>;
 
 impl CompleteUploadOperation {
     /// Routing inputs that may name a plain path for the completed object.
@@ -198,7 +201,7 @@ impl CompleteUploadOperation {
             created_by: self.input.created_by,
             written: None,
             mover: None,
-            condition: Default::default(),
+            condition: self.write_condition(),
             refused: false,
         };
         let keys = intent_keys(target.import_id, path, version_id, if_not_exists);
@@ -209,6 +212,90 @@ impl CompleteUploadOperation {
         self.pending_compose = Some(compose);
         let fence = IoCall::child(FencedWrite::new(rule, rows));
         self.call(CompleteUploadState::WriteIntent, fence)
+    }
+
+    /// The guard a recovery of this upload's file must still hold: a create-only completion
+    /// takes only a new key.
+    fn write_condition(&self) -> WritePrecondition {
+        WritePrecondition {
+            create_only: self.create_only,
+            if_match: None,
+        }
+    }
+
+    /// The intent of a refused create-only completion, which recovery never registers.
+    pub(super) fn refused_intent(&self) -> Option<WriteIntent> {
+        let target = self
+            .plain
+            .as_ref()
+            .filter(|_| !self.written_intent.is_empty())?;
+        let written = (self.composed_location.as_ref()).and_then(|location| location.get_blake3());
+        Some(WriteIntent {
+            key: self.input.key.clone(),
+            version_id: self.version_id?,
+            backend: target.backend.clone(),
+            created_by: self.input.created_by,
+            written: written.and_then(|hash| hash.try_into().ok()),
+            mover: None,
+            condition: self.write_condition(),
+            refused: true,
+        })
+    }
+
+    /// Marks the intents of a refused create-only completion refused on disk before the
+    /// refusal answers, as a refused plain write does; `None` when it recorded none.
+    pub(super) fn mark_refused_intent(&mut self) -> Option<Turn> {
+        let rule = self.rule_key()?;
+        let rows = match self.refused_rows()? {
+            Ok(rows) => rows,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let fence = IoCall::child(FencedWrite::new(rule, rows));
+        Some(self.call(CompleteUploadState::MarkRefusedIntent, fence))
+    }
+
+    /// The refused intent rows of every path the completion claimed. Only the path the bytes
+    /// reached keeps their hash, so another file at an unused path stays its own.
+    pub(super) fn refused_rows(&self) -> Option<Result<IntentRows, ConversionError>> {
+        let intent = self.refused_intent()?;
+        let target = self.plain.as_ref()?;
+        let composed = (self.composed_location.as_ref())
+            .map(|written| intent_key(target.import_id, &written.backend_path, intent.version_id));
+        let mut keys = self.written_intent.clone();
+        if let Some(key) = composed.as_ref().filter(|key| !keys.contains(key)) {
+            keys.push(key.clone());
+        }
+        let unproven = WriteIntent {
+            written: None,
+            ..intent.clone()
+        };
+        let mut rows = Vec::with_capacity(keys.len());
+        for key in keys {
+            let row = match Some(&key) == composed.as_ref() {
+                true => &intent,
+                false => &unproven,
+            };
+            match intent_rows(&[key], row) {
+                Ok(mut written) => rows.append(&mut written),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Ok(rows))
+    }
+
+    /// The refused intent is synced before the refusal; a removed rule leaves nothing to mark.
+    pub(super) fn refused_intent_written(&mut self, result: IoResult) -> Turn {
+        match result.child::<Fenced, StorageError>()? {
+            Ok(Fenced::Written) => self.call(CompleteUploadState::SyncRefusedIntent, IoCall::Sync),
+            Ok(Fenced::RuleGone) => {
+                self.state = CompleteUploadState::Error;
+                Err(CompleteUploadError::ObjectExists)
+            }
+            Err(error) => {
+                self.state = CompleteUploadState::Error;
+                Err(error.into())
+            }
+        }
     }
 
     /// The key of the import rule of a listed object.
@@ -246,7 +333,7 @@ impl CompleteUploadOperation {
             created_by: self.input.created_by,
             written: Some(written.get_blake3()?.try_into().ok()?),
             mover: None,
-            condition: Default::default(),
+            condition: self.write_condition(),
             refused: false,
         };
         let path = &written.backend_path;
@@ -1202,6 +1289,50 @@ mod tests {
         // The test goes on as the finalize, which got these from the parent.
         operation.plain_version = Some("v1".to_string());
         operation.final_location = operation.composed_location.clone();
+    }
+
+    #[test]
+    fn refused_intents_kept() {
+        // A create-only completion refused for a live key leaves its file at the path, so its
+        // intents record the guard and are marked refused on disk before the refusal answers.
+        let mut operation = in_place(Ulid::from_parts(6, 6));
+        operation.create_only = true;
+        written_in_place(&mut operation);
+        let intent = operation.refused_intent().unwrap();
+        assert!(intent.refused && intent.condition.create_only);
+        assert_eq!(intent.written, Some([7u8; 32]));
+        let refused = Err::<CompleteUploadResult, _>(CompleteUploadError::ObjectExists);
+        let turn = operation.next(IoResult::Child(ChildOutcome::new(refused)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+        assert_eq!(operation.state, CompleteUploadState::MarkRefusedIntent);
+        let turn = operation.next(fenced(Ok(Fenced::Written)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
+        let turn = operation.next(IoResult::Done);
+        assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
+    }
+
+    #[test]
+    fn unused_paths_unproven() {
+        // A compose that fell back to the tagged path stamps the composed hash on that path's
+        // intent only; the unused free path's refused intent proves no file there.
+        let id = Ulid::from_parts(6, 6);
+        let mut operation = in_place(id);
+        operation.create_only = true;
+        written_in_place(&mut operation);
+        let import_id = Ulid::from_bytes([4u8; 16]);
+        let tagged = tagged_path("raw/object", id);
+        let mut location = operation.composed_location.clone().unwrap();
+        location.backend_path = tagged.clone();
+        operation.composed_location = Some(location);
+        operation.written_intent = intent_keys(import_id, "raw/object", id, true);
+        let rows = operation.refused_rows().unwrap().unwrap();
+        let hash_of = |path: &str| {
+            let key = intent_key(import_id, path, id);
+            let (_, _, value) = rows.iter().find(|(_, row, _)| *row == key).unwrap();
+            WriteIntent::from_bytes(value.as_ref()).unwrap().written
+        };
+        assert_eq!(hash_of(&tagged), Some([7u8; 32]));
+        assert_eq!(hash_of("raw/object"), None);
     }
 
     #[test]

@@ -112,6 +112,8 @@ pub struct Config {
     /// Features the operator turned off on this node.
     pub disabled_features:
         std::collections::BTreeSet<aruna_core::structs::identity::features::Feature>,
+    /// The digest-pinned node image query jobs run `aruna query-job` from.
+    pub query_job_image: Option<String>,
     pub startup_mode: StartupMode,
     pub node_state: PersistedNodeState,
     pub node_labels: BTreeMap<String, String>,
@@ -297,6 +299,7 @@ pub async fn resolve_config<H: Handle>(
         portal,
         assistant_proxy,
         disabled_features,
+        query_job_image,
         node_labels,
         node_location,
         node_weight,
@@ -463,6 +466,7 @@ pub async fn resolve_config<H: Handle>(
         portal,
         assistant_proxy,
         disabled_features,
+        query_job_image,
         startup_mode,
         node_state,
         node_labels,

@@ -678,6 +678,7 @@ async fn repair_live(storage: &StorageHandle) {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     process_live_obligations(&context)
         .await
@@ -697,6 +698,7 @@ async fn queue_persists_first() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(QueueBlobOperation::new(on_demand_input(), None), &context)
@@ -723,6 +725,7 @@ async fn duplicate_requests_coalesce() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     drive(QueueBlobOperation::new(on_demand_input(), None), &context)
@@ -753,6 +756,7 @@ async fn enqueue_renews_id() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let queue = || drive(QueueBlobOperation::new(on_demand_input(), None), &context);
     queue().await.expect("first queue succeeds");
@@ -778,6 +782,7 @@ async fn retire_keeps_replaced() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let retired = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
     let replaced = BlobJobRecord::new(on_demand_input(), None, 7, Ulid::generate());
@@ -1076,6 +1081,7 @@ async fn retry_preserves_fields() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let relationship_id = Ulid::from(77u128);
     let mut relationship = relationship(77, 2, None, true);
@@ -1150,6 +1156,7 @@ async fn missing_relationship_skips() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(
         QueueBlobOperation::new_relationship(on_demand_input(), None, Ulid::from(78u128)),
@@ -1181,6 +1188,7 @@ async fn refused_member_retries() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let mut job = BlobJobRecord::new(on_demand_input(), None, 0, Ulid::generate()).with_member(
         MemberTarget {
@@ -1228,6 +1236,7 @@ async fn denied_job_fails() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(
         QueueBlobOperation::new_relationship(on_demand_input(), None, relationship.id),
@@ -1321,6 +1330,7 @@ async fn success_updates_status() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(
         QueueBlobOperation::new_relationship(
@@ -1398,6 +1408,7 @@ async fn revalidation_keeps_group() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let relationship = relationship(83, 2, None, true);
@@ -1435,6 +1446,7 @@ async fn deleted_status_skips() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let stored = store_relationship(&context, relationship(84, 2, None, true))
@@ -1510,6 +1522,7 @@ async fn duplicate_preserves_retry() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     drive(QueueBlobOperation::new(on_demand_input(), None), &context)
@@ -1911,6 +1924,7 @@ async fn relationship_prefix_filters() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(
@@ -1964,6 +1978,7 @@ async fn relationship_delete_filters() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(
@@ -2015,6 +2030,7 @@ async fn advance_filters_targets() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let advance = reference_advance();
 
@@ -2098,6 +2114,7 @@ async fn live_queue_retry() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = drive(
@@ -2208,6 +2225,7 @@ async fn future_job_pending() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_blob_batch(&context)
@@ -2241,6 +2259,7 @@ async fn past_due_settles() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     for _ in 0..2 {
@@ -2466,6 +2485,7 @@ async fn deletes_corrupt_job() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_blob_batch(&context)
@@ -2491,6 +2511,7 @@ async fn corrupt_precedes_valid() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     write_corrupt_job(&storage, "000-corrupt-blob-job").await;
     drive(QueueBlobOperation::new(on_demand_input(), None), &context)
@@ -2522,6 +2543,7 @@ async fn deletes_corrupt_obligation() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let result = process_blob_batch(&context)
@@ -2557,6 +2579,7 @@ async fn deletes_corrupt_obligations() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
 
     let first = process_blob_batch(&context)
@@ -2907,6 +2930,7 @@ async fn denied_standalone_drops() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(QueueBlobOperation::new(on_demand_input(), None), &context)
         .await
@@ -2952,6 +2976,7 @@ async fn failed_drain_retains() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(QueueBlobOperation::new(on_demand_input(), None), &context)
         .await
@@ -2988,6 +3013,7 @@ async fn empty_drain_deletes() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     drive(
         QueueBlobOperation::new(

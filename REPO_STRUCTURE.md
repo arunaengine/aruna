@@ -50,7 +50,7 @@ They start an operation in the same way as an HTTP request does.
 | Inputs | `apps/doctor`, `apps/cli`, `apps/registry` | operator tool on a stopped node; user client; standalone identifier registry |
 | Operations | `domain/ops-identity`, `domain/ops-data`, `domain/ops-work` | pure sans-IO use-case state machines in three layer crates (`aruna-ops-identity` -> `aruna-ops-data` -> `aruna-ops-work`, which also holds the trigger tables) |
 | Drivers | `runtime/runner` (`aruna-runner`) | the drive loop, effect routing to the backends and the job runtime |
-| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/workflow`, `runtime/vfs` | Fjall, Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, workflow coordinator sessions, local VFS staging/locking/fencing |
+| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/workflow`, `runtime/vfs`, `runtime/query` | Fjall, Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, workflow coordinator sessions, local VFS staging/locking/fencing, DataFusion and Iceberg query workers |
 | Foundations | `domain/core`, `domain/kpabe`, `domain/plugin-contract`, `domain/workflow-contract` | domain types, record formats, keyspaces, effects, events, the `Operation` trait, pure helpers, plugin and workflow contracts |
 | Foundations | `runtime/clock` | host clocks and the OS random source for the runner, backends and inputs; never core or operations |
 | Tests | `testing/harness` (`aruna-test-harness`) | test helpers that drive operations through the drivers; only dev-dependencies use it |
@@ -66,7 +66,8 @@ Do not add new async services to the operations crates.
 
 ## Call flows
 
-- **External request.** The `frontends/api` handler checks the input and builds the
+- **External request.** The `frontends/api` handler (REST under `/api/v1`, S3, MCP and
+  the Iceberg REST catalog under `/iceberg/v1`) checks the input and builds the
   operation. `aruna_runner::driver::drive` wraps it in `CallRun`, calls `first`,
   sends each effect to its backend, calls `next` with the answering result, and
   returns the output or error. The handler maps the result to a response.
@@ -79,6 +80,10 @@ Do not add new async services to the operations crates.
   `domain/ops-work/src/triggers.rs`, drives it, and writes the answer back on the stream.
 - **Sub-operation.** An operation emits a sub-operation effect, the drivers run
   the child operation and return its result as an event.
+- **Query worker.** An operation emits `Effect::Query` with a grant and a task. The
+  runner hands it to the supervisor in `DriverContext.query_handle`, which runs the task
+  in a fresh `runtime/query` worker process, and answers `Event::Query`. Workers read
+  only through the loopback S3 listener, which admits each request against the grant.
 - **Startup.** `apps/node` builds the backends and the drivers, then runs the
   startup phases (see Node lifecycle).
 

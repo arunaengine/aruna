@@ -16,6 +16,8 @@ const LEASE_LIMIT: usize = 2;
 pub enum LocalKey {
     User(UserId),
     Ip(IpAddr),
+    /// The query workers of a user, so their scans never slow the user's own clients.
+    Query(UserId),
 }
 
 /// Per-key semaphores with `capacity` permits each, and at most `limit` keys at once.

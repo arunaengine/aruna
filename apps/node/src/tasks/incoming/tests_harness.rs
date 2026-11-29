@@ -26,6 +26,7 @@ async fn paused_runtime_waits() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let job_id = job_id();
     let record = JobRecord::new(
@@ -110,6 +111,7 @@ async fn start_keeps_job() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let job_id = job_id();
     let record = JobRecord::new(

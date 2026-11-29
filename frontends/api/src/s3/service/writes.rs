@@ -18,17 +18,20 @@ use crate::s3::util::{
     validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::query::QueryGrant;
+
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
 use aruna_core::structs::storage::origin::VersionOrigin;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_ops_data::s3::object::delete::bulk::{
     BulkDeleteEntry, BulkDeleteInput, BulkDeleteOperation,
 };
 use aruna_ops_data::s3::object::delete::{DeleteIfMatch, DeleteObjectOperation};
 use aruna_ops_data::s3::object::member::read::{MemberPayload, MemberRequest};
 use aruna_ops_data::s3::object::member::write::CopyPath;
-use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectOperation};
+use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectError, PutObjectOperation};
 use aruna_ops_data::transfer::copy::CopyObjectInput as CopyObjectData;
 use aruna_ops_data::transfer::copy::{CopyObjectOperation, CopyReferences};
 use aruna_ops_identity::auth::check_permissions::{
@@ -118,6 +121,7 @@ pub(super) async fn put_object(
         .forward_target(&req.extensions, bucket_info.as_ref(), &req.input.key)
         .await?
     {
+        unforwarded_result(&req.extensions)?;
         let request = MemberRequest {
             method: aruna_core::member_read::MemberMethod::Put,
             operation: "PutObject",
@@ -161,6 +165,8 @@ pub(super) async fn put_object(
     let copied = forward::copy_context(&req.extensions, &req.headers)?;
     let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let if_match = req.input.if_match.as_ref().map(delete_if_match);
+    let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());
+    let table = req.extensions.get::<TableWrite>().copied();
     let routing = match bucket_info.as_ref() {
         Some(info) => {
             drive(
@@ -229,10 +235,23 @@ pub(super) async fn put_object(
     if let Some(etag) = if_match {
         operation = operation.with_if_match(etag);
     }
+    // A table file is written once, so a second write of its key is refused.
+    if let Some(table) = table {
+        operation = operation.with_table(table).create_only();
+    }
+    // A query result goes only to a key without history, and only while its intent is open.
+    if let Some(scope) = result_scope {
+        operation = operation.with_expected_head(None);
+        if let Some(fence) = scope.intent {
+            operation = operation.with_result_fence(fence);
+        }
+    }
 
-    let result = drive(operation, &adapter.state)
-        .await
-        .map_err(IntoS3Error::into_s3_error)?;
+    // A retried table file write of the bytes already live answers that version.
+    let result = match drive(operation, &adapter.state).await {
+        Err(PutObjectError::SameObject(result)) => *result,
+        result => result.map_err(IntoS3Error::into_s3_error)?,
+    };
     // The unframed stream already checked a forwarded trailing checksum.
     validate_trailing_checksum(
         trailer_algorithm.filter(|_| delegated_trailer.is_none()),
@@ -512,6 +531,7 @@ pub(super) async fn delete_object(
     let expected_head = parse_head_guard(&req.headers, version_id.is_some())?;
     let if_match_header = req.input.if_match.as_ref().map(format_etag_condition);
     let if_match = req.input.if_match.as_ref().map(delete_if_match);
+    let table = req.extensions.get::<TableWrite>().copied();
     // A delete marker for a key another member coordinates is forwarded there.
     let bucket_info = req.extensions.get::<BucketInfo>();
     if version_id.is_none()
@@ -585,6 +605,9 @@ pub(super) async fn delete_object(
         }
         if let Some(etag) = &if_match {
             operation = operation.with_if_match(etag.clone());
+        }
+        if let Some(table) = table {
+            operation = operation.with_table(table);
         }
         match guards.is_empty() {
             true => operation,
@@ -798,6 +821,7 @@ pub(super) async fn delete_objects(
             deleted_by: user_access.user_identity,
             restrictions: replication_auth.path_restrictions.clone(),
             guards,
+            table: None,
         }),
         &adapter.state,
     )
@@ -813,4 +837,52 @@ pub(super) async fn delete_objects(
             outcomes,
         )
         .await)
+}
+
+/// A query result's empty-head and expiry fences hold only where it was admitted, so its write
+/// is never forwarded to another member.
+pub(super) fn unforwarded_result(extensions: &http::Extensions) -> S3Result<()> {
+    match (extensions.get::<QueryGrant>()).is_some_and(|grant| grant.write.is_some()) {
+        true => Err(s3_error!(
+            AccessDenied,
+            "A query result is written only on the node that admitted it"
+        )),
+        false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aruna_core::query::ResultScope;
+    use aruna_core::structs::identity::auth::AuthContext;
+
+    use super::*;
+
+    #[test]
+    fn results_stay_local() {
+        // A write under a query grant with a result scope is never forwarded; others may be.
+        let realm = aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]);
+        let user = aruna_core::user::id::UserId::local(ulid::Ulid::from_parts(1, 1), realm);
+        let mut grant = QueryGrant {
+            auth: AuthContext::new(user, realm),
+            reads: Vec::new(),
+            write: None,
+            expires_at_ms: u64::MAX,
+            owner: aruna_core::query::GrantOwner::Node,
+        };
+        let mut extensions = http::Extensions::new();
+        assert!(unforwarded_result(&extensions).is_ok());
+        extensions.insert(grant.clone());
+        assert!(unforwarded_result(&extensions).is_ok());
+        grant.write = Some(ResultScope {
+            group_id: ulid::Ulid::from_parts(2, 2),
+            bucket: "results".to_string(),
+            incarnation: 1,
+            key: "_query_results/q.parquet".to_string(),
+            query_id: ulid::Ulid::from_parts(3, 3),
+            intent: None,
+        });
+        extensions.insert(grant);
+        assert!(unforwarded_result(&extensions).is_err());
+    }
 }

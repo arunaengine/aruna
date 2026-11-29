@@ -296,6 +296,24 @@ pub const UPLOAD_KEYSPACE: &str = "s3_multipart_uploads";
 pub const UPLOAD_PART_KEYSPACE: &str = "s3_multipart_upload_parts";
 /// One active, scope-aware permanent-purge fence per bucket.
 pub const PURGE_FENCE_KEYSPACE: &str = "s3_purge_fences";
+/// Table bucket completion receipts by upload id, bucket and key, kept for a day so a retried
+/// create-only completion replays its version and ETag.
+pub const UPLOAD_RECEIPT_KEYSPACE: &str = "table_upload_receipts";
+/// Upload receipt row keys by big-endian expiry, so a cleanup pass reads only the due ones.
+pub const RECEIPT_EXPIRY_KEYSPACE: &str = "table_receipt_expiry";
+/// Expiring query results by due time and query id, with the version each one published.
+pub const RESULT_EXPIRY_KEYSPACE: &str = "query_result_expiry";
+/// Table bucket registrations by bucket name.
+pub const TABLE_BUCKET_KEYSPACE: &str = "table_buckets";
+/// The table buckets of each group, by group id and bucket name.
+pub const TABLE_GROUP_KEYSPACE: &str = "table_bucket_groups";
+/// Namespace create markers by bucket and namespace.
+pub const TABLE_MARKER_KEYSPACE: &str = "table_namespace_markers";
+/// Retired table metadata roots and dropped tables, by bucket, namespace, table and retirement
+/// time.
+pub const TABLE_RETIREMENT_KEYSPACE: &str = "table_retirements";
+/// Table job commit receipts by job id, each with the pointer version its commit wrote.
+pub const JOB_COMMIT_KEYSPACE: &str = "table_job_commits";
 /// Durable inventory and batch counters for resumable permanent-purge jobs.
 pub const PURGE_CHECKPOINT_KEYSPACE: &str = "s3_purge_checkpoints";
 /// Linked-storage files a purge releases once its versions are gone, and its pause marker,
@@ -809,6 +827,14 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     UPLOAD_KEYSPACE,
     UPLOAD_PART_KEYSPACE,
     PURGE_FENCE_KEYSPACE,
+    UPLOAD_RECEIPT_KEYSPACE,
+    RECEIPT_EXPIRY_KEYSPACE,
+    RESULT_EXPIRY_KEYSPACE,
+    TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE,
+    TABLE_MARKER_KEYSPACE,
+    TABLE_RETIREMENT_KEYSPACE,
+    JOB_COMMIT_KEYSPACE,
     PURGE_CHECKPOINT_KEYSPACE,
     PURGE_FILES_KEYSPACE,
     REPLICATION_JOB_KEYSPACE,

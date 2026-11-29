@@ -730,6 +730,7 @@ async fn spawn_single() -> Result<Node, BoxError> {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     Ok(Node {
         _dir: dir,
@@ -836,6 +837,7 @@ async fn measure_runner() -> Result<(), BoxError> {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     for (detail, reads, grouped) in [
         ("short", 1, false),

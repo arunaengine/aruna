@@ -34,6 +34,21 @@ pub(super) const EPOCH: u64 = 3;
 pub(super) const BUCKET: &str = "work";
 pub(super) const PINNED: &str = "alpine@sha256:1";
 
+/// A bucket of the test group with no routing, placement or distribution.
+pub(super) fn bucket_info() -> aruna_core::structs::storage::blob::BucketInfo {
+    aruna_core::structs::storage::blob::BucketInfo {
+        group_id: Ulid::from_bytes([3u8; 16]),
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        created_by: Default::default(),
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: aruna_core::structs::storage::format::Compression::Off,
+        distribution: None,
+    }
+}
+
 pub(super) fn job() -> JobId {
     JobId::from_bytes([1; 16])
 }
@@ -73,6 +88,8 @@ pub(crate) fn spec() -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     }
 }
 
@@ -169,6 +186,34 @@ pub(super) fn scope_of(spec: ExecutionSpec) -> Arc<AttemptScope> {
     })
 }
 
+/// The test spec as an ingest into table `lab.runs` of bucket `tables`.
+pub(crate) fn table_spec() -> ExecutionSpec {
+    use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
+    let job = TableJob {
+        kind: TableJobKind::Ingest,
+        bucket: "tables".to_string(),
+        incarnation: 1,
+        namespace: "lab".to_string(),
+        table: "runs".to_string(),
+        table_uuid: "0198a5b2-7c1e-7000-8000-000000000001".to_string(),
+        base_snapshot_id: None,
+        replaced: Vec::new(),
+        workspace: BUCKET.to_string(),
+        prefix: "jobs/q/".to_string(),
+        auth: aruna_core::structs::identity::auth::AuthContext::new(record().created_by, realm()),
+        grant: aruna_core::structs::storage::backend_import::TokenGrant {
+            token_hash: "hash".to_string(),
+            issuer: realm(),
+            issued_at_secs: 0,
+            expires_at_secs: u64::MAX,
+            via: None,
+        },
+    };
+    let mut spec = spec();
+    spec.table_job = Some(job);
+    spec
+}
+
 /// The reservation of the test job's receipted execution at `subject_generation`.
 pub(super) fn reservation(subject_generation: u64) -> JobReservationRecord {
     JobReservationRecord {
@@ -241,4 +286,25 @@ pub(super) fn stops(cancelled: bool) -> IoResult {
 
 pub(super) fn is_child<T, E>(next: &Result<Next<T>, E>) -> bool {
     matches!(next, Ok(Next::Call(IoCall::Child(_))))
+}
+
+/// A stored commit receipt row of the test table job, which decodes.
+pub(crate) fn receipt_row() -> aruna_core::types::Value {
+    use aruna_core::structs::storage::table_job::TableReceipt;
+    let receipt = TableReceipt {
+        attempt: 1,
+        bucket: "tables".into(),
+        incarnation: 7,
+        namespace: "lab".into(),
+        table: "runs".into(),
+        table_uuid: "0198a5b2-7c1e-7000-8000-000000000001".into(),
+        metadata_location: "s3://tables/_tables/lab/runs/x/metadata/1.json".into(),
+        snapshot_id: 42,
+        output_summary: "1 file".into(),
+    };
+    let row = [
+        receipt.to_bytes().unwrap(),
+        Ulid::from_parts(9, 9).to_bytes().to_vec(),
+    ];
+    aruna_core::types::Value::from(row.concat())
 }

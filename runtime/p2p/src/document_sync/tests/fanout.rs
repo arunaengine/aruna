@@ -281,7 +281,8 @@ fn write_permission_scope() {
 fn revocation_expiry_bound() {
     // The shared admission window bounds replicated reducer retention.
     let now = 1_000;
-    let bound = now + MAX_TOKEN_LIFETIME + REVOCATION_GRACE_SECS;
+    let bound =
+        now + MAX_TOKEN_LIFETIME + aruna_core::auth::LASTING_GRANT_SECS + REVOCATION_GRACE_SECS;
 
     assert!(valid_revocation_expiry(bound, now));
     assert!(!valid_revocation_expiry(bound + 1, now));

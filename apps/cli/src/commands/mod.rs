@@ -9,6 +9,7 @@ mod jobs;
 mod meta;
 mod mount;
 mod plugin;
+mod query;
 mod realm;
 
 use crate::args::{Cli, Command, S3Command};
@@ -86,6 +87,10 @@ pub async fn dispatch(cli: Cli, out: &mut dyn Write) -> Result<(), CliError> {
             limit,
         } => data::search(context, &query, types, limit).await,
         Command::Cp(args) => copy::copy(context, args).await,
+        Command::Inspect { path, offset, rows } => {
+            query::inspect(context, &path, offset, rows).await
+        }
+        Command::Query(args) => query::query(context, args).await,
         Command::Sync(args) => copy::sync(context, args).await,
         Command::Mount(args) => mount::mount(context, args).await,
         Command::S3(S3Command::Env { group, show_secret }) => {

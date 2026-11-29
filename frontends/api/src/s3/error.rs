@@ -111,6 +111,11 @@ fn placement_unavailable_error() -> S3Error {
     error
 }
 
+/// A write a table bucket's layout or incarnation does not admit.
+fn table_refusal() -> S3Error {
+    s3_error!(AccessDenied, "This table bucket takes no such write")
+}
+
 fn purge_progress_error() -> S3Error {
     let mut error = S3Error::with_message(
         S3ErrorCode::Custom("PurgeInProgress".into()),
@@ -483,6 +488,7 @@ impl IntoS3Error for PutObjectError {
             PutObjectError::PolicyGate(ref error) => policy_gate_error(error, "PutObject"),
             PutObjectError::ManagedCopyError(ref error) => managed_copy_error(error),
             PutObjectError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            PutObjectError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             PutObjectError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }
@@ -497,6 +503,14 @@ impl IntoS3Error for PutObjectError {
             PutObjectError::PreconditionFailed => s3_error!(
                 PreconditionFailed,
                 "At least one of the pre-conditions you specified did not hold"
+            ),
+            PutObjectError::HeadChanged => s3_error!(
+                PreconditionFailed,
+                "The key's current version changed or the key is not new"
+            ),
+            PutObjectError::FenceTaken => s3_error!(
+                PreconditionFailed,
+                "The write's condition no longer holds; the result expired or was taken"
             ),
             err => internal_error(err),
         }
@@ -625,11 +639,28 @@ impl IntoS3Error for CompleteUploadError {
                 quota_exceeded_error(limit, usage)
             }
             CompleteUploadError::UsageRebuilding => usage_rebuilding_error(),
+            CompleteUploadError::ObjectExists => s3_error!(
+                PreconditionFailed,
+                "An object exists at this key; If-None-Match: * allows only a new key"
+            ),
+            CompleteUploadError::ReceiptMismatch => s3_error!(
+                PreconditionFailed,
+                "This upload was already completed with other parts"
+            ),
+            CompleteUploadError::HeadChanged => s3_error!(
+                PreconditionFailed,
+                "The key's current version changed or the key is not new"
+            ),
+            CompleteUploadError::FenceTaken => s3_error!(
+                PreconditionFailed,
+                "The write's condition no longer holds; the result expired or was taken"
+            ),
             CompleteUploadError::PolicyGate(ref error) => {
                 policy_gate_error(error, "CompleteMultipartUpload")
             }
             CompleteUploadError::ManagedCopyError(ref error) => managed_copy_error(error),
             CompleteUploadError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            CompleteUploadError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             CompleteUploadError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }
@@ -838,6 +869,7 @@ impl IntoS3Error for DeleteObjectError {
         match self {
             DeleteObjectError::NoSuchVersion => missing_version_error(),
             DeleteObjectError::PurgeFence(PurgeFenceError::Suspended) => purge_progress_error(),
+            DeleteObjectError::PurgeFence(PurgeFenceError::TableBucket) => table_refusal(),
             DeleteObjectError::PurgeFence(PurgeFenceError::Distribution(ref error)) => {
                 guard_error(error)
             }

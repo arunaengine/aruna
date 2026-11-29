@@ -72,6 +72,8 @@ pub enum Event {
     Workflow(Box<crate::workflow::WorkflowAnswer>),
     /// Answers `Effect::Vfs`; never persisted.
     Vfs(Box<crate::vfs_effects::VfsEvent>),
+    /// Answers `Effect::Query`; never persisted.
+    Query(Box<Result<crate::query::QueryOutput, crate::query::QueryError>>),
 }
 
 impl Event {
@@ -1251,6 +1253,7 @@ impl Event {
             Event::Git(_) => "Event::Git",
             Event::Workflow(_) => "Event::Workflow",
             Event::Vfs(_) => "Event::Vfs",
+            Event::Query(_) => "Event::Query",
             Event::Plugin(_) => "Event::Plugin",
             Event::Index(event) => variant_label!(
                 event,

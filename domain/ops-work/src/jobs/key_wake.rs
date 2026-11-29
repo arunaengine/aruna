@@ -352,6 +352,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let storage = &context.storage_handle;
         let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
@@ -399,6 +400,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let job_id = JobId::from_bytes([5; 16]);
@@ -477,6 +479,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let key = BucketKeyRef::new(Ulid::from_bytes([8; 16]), 1);

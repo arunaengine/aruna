@@ -171,6 +171,39 @@ impl Operation for PutMetadataOperation {
     }
 }
 
+/// Reads the incarnation of `bucket` from its creation row, which a recreated bucket of the same
+/// name replaces; an absent bucket reads as incarnation 0.
+#[derive(Debug, PartialEq)]
+pub struct ReadIncarnationOperation {
+    bucket: String,
+}
+
+impl ReadIncarnationOperation {
+    pub fn new(bucket: impl Into<String>) -> Self {
+        Self {
+            bucket: bucket.into(),
+        }
+    }
+}
+
+impl Operation for ReadIncarnationOperation {
+    type Output = u128;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<u128>, IoError> {
+        let key = Key::from(self.bucket.as_bytes().to_vec());
+        Ok(Next::Call(IoCall::Read(vec![(
+            BUCKET_CREATION_KEYSPACE.to_string(),
+            key,
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<u128>, IoError> {
+        let row = result.values()?.into_iter().next().flatten();
+        Ok(Next::Done(incarnation(row.as_deref())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +235,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let realm_id = RealmId::from_bytes([1; 32]);
         let admin = UserId::local(Ulid::from_bytes([2; 16]), realm_id);
@@ -281,5 +315,20 @@ mod tests {
         drive(retried, &context).await.unwrap();
         let current = put(admin).expecting(metadata.clone());
         drive(current, &context).await.unwrap();
+    }
+
+    #[test]
+    fn incarnations_read() {
+        // The creation row names the incarnation; an absent or older row reads as 0.
+        let mut read = ReadIncarnationOperation::new("lake");
+        let key = Key::from(b"lake".to_vec());
+        let call = IoCall::Read(vec![(BUCKET_CREATION_KEYSPACE.to_string(), key)]);
+        assert_eq!(read.first(), Ok(Next::Call(call)));
+        let row = Some(Value::from(7u128.to_be_bytes().to_vec()));
+        assert_eq!(read.next(IoResult::Values(vec![row])), Ok(Next::Done(7)));
+        let short = Some(Value::from(vec![1, 2]));
+        assert_eq!(read.next(IoResult::Values(vec![short])), Ok(Next::Done(0)));
+        assert_eq!(read.next(IoResult::Values(vec![None])), Ok(Next::Done(0)));
+        assert!(read.next(IoResult::Done).is_err());
     }
 }

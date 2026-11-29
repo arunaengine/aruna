@@ -154,6 +154,8 @@ impl JobRequestError {
             }
             SubmitJobError::QuotaDenied(denied) => Self::ComputeQuotaDenied(denied),
             SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => Self::Forbidden,
+            SubmitJobError::RunsOff => Self::Forbidden,
+            error @ SubmitJobError::TableBucket(_) => Self::Conflict(error.to_string()),
             other => Self::InternalError(other.to_string()),
         }
     }
@@ -220,7 +222,7 @@ pub(crate) async fn admit_execution(
     }
     if let Some(key) = aruna_core::structs::execution::job::input::node_tag(&command.tags) {
         return Err(JobRequestError::BadRequestMessage(format!(
-            "tag `{key}` is reserved for workflow tasks"
+            "tag `{key}` is reserved for jobs the node starts"
         )));
     }
     let target = command.target.unwrap_or_default();
@@ -282,7 +284,8 @@ pub(crate) async fn admit_execution(
     }
     let (file_outputs, workspace_outputs) =
         native_outputs(std::mem::take(&mut command.outputs), workspace_mode)?;
-    for bucket in output_buckets(workspace_bucket.as_deref(), &file_outputs) {
+    let written = output_buckets(workspace_bucket.as_deref(), &file_outputs);
+    for bucket in written {
         validate_owned_bucket(state, &auth, group_id, &bucket, extras.clone()).await?;
     }
     // The mounted folder is written freely from the kernel, so the caller needs
@@ -330,6 +333,8 @@ pub(crate) async fn admit_execution(
         workspace_outputs,
         output_prefixes,
         collision_policy: collision_policy(command.collision_policy),
+        target_node_id: None,
+        table_job: None,
     };
     if auth.path_restrictions.is_some() {
         restricted_scope(state, &auth, &spec, workspace_bucket.as_deref(), extras).await?;
@@ -339,30 +344,57 @@ pub(crate) async fn admit_execution(
             local_submit(state, &auth, spec, command.idempotency_key, workspace_mode).await?
         }
         ExecutionTarget::Realm => {
-            let result = submit_external_job(
-                &state.get_ctx(),
-                spec,
-                auth.user_id,
-                command.idempotency_key,
+            let realm = RealmSubmit {
+                idempotency_key: command.idempotency_key,
                 workspace_mode,
                 workspace_bucket,
-                state.rocrate_limits().artifact_retention_ms,
-                crate::metadata::forwarded_auth_token(bearer)
-                    .map_err(JobRequestError::from_server)?,
-            )
-            .await
-            .map_err(JobRequestError::from_submit)?;
-            AcceptedExecution {
-                job_id: result.job_id,
-                created: result.created,
-                submission_id: Some(hex32(&result.submission_id.0)),
-                canonical_job_id: result.job_id,
-                state: result.state.name().to_string(),
-            }
+            };
+            submit_realm(state, &auth, bearer, spec, realm).await?
         }
     };
 
     Ok(accepted)
+}
+
+/// How a realm run is submitted: its replay key and its workspace.
+pub(crate) struct RealmSubmit {
+    pub idempotency_key: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub workspace_bucket: Option<String>,
+}
+
+/// Submits a realm run of `spec`, whose admission the caller has already checked.
+pub(crate) async fn submit_realm(
+    state: &ServerState,
+    auth: &AuthContext,
+    bearer: Option<ValidatedBearer>,
+    spec: ExecutionSpec,
+    realm: RealmSubmit,
+) -> Result<AcceptedExecution, JobRequestError> {
+    let RealmSubmit {
+        idempotency_key,
+        workspace_mode,
+        workspace_bucket,
+    } = realm;
+    let result = submit_external_job(
+        state,
+        spec,
+        auth.user_id,
+        idempotency_key,
+        workspace_mode,
+        workspace_bucket,
+        state.rocrate_limits().artifact_retention_ms,
+        crate::metadata::forwarded_auth_token(bearer).map_err(JobRequestError::from_server)?,
+    )
+    .await
+    .map_err(JobRequestError::from_submit)?;
+    Ok(AcceptedExecution {
+        job_id: result.job_id,
+        created: result.created,
+        submission_id: Some(hex32(&result.submission_id.0)),
+        canonical_job_id: result.job_id,
+        state: result.state.name().to_string(),
+    })
 }
 
 /// The owner of this device, for a run that must stay on this machine. A node
@@ -398,7 +430,8 @@ async fn local_submit(
         retention_ms: state.rocrate_limits().artifact_retention_ms,
     };
     let result = drive(
-        LocalRunOperation::new(config, context.node_and_realm()),
+        LocalRunOperation::new(config, context.node_and_realm())
+            .with_disabled(state.disabled_features()),
         context.as_ref(),
     )
     .await
@@ -446,7 +479,7 @@ pub(crate) async fn family_report(
 /// Normalizes, authorizes and admits one external execution request.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_external_job(
-    context: &DriverContext,
+    state: &ServerState,
     spec: ExecutionSpec,
     created_by: UserId,
     idempotency_key: Option<String>,
@@ -468,15 +501,17 @@ pub(crate) async fn submit_external_job(
         retention_ms,
         auth_token,
     };
-    let submit = SubmitExternalOperation::new(
-        submission,
-        ingress_node(
-            context.node_and_realm(),
-            context.fresh_heartbeats(),
-            unix_timestamp_millis(),
-        ),
+    let context = state.get_ctx();
+    let node = ingress_node(
+        context.node_and_realm(),
+        context.fresh_heartbeats(),
+        unix_timestamp_millis(),
     );
-    drive(submit, context).await.map_err(placement_failure)
+    let submit = SubmitExternalOperation::new(submission, node);
+    let submit = submit.with_disabled(state.disabled_features());
+    drive(submit, context.as_ref())
+        .await
+        .map_err(placement_failure)
 }
 
 /// The answer of the caller's live session on this node, for callers that have no coded
@@ -546,7 +581,7 @@ pub(crate) fn workspace_request(
 /// A bucket the run writes into: it must exist, belong to the execution group,
 /// and grant the caller WRITE. Both the workspace and every explicit output
 /// destination pass this gate.
-async fn validate_owned_bucket(
+pub(crate) async fn validate_owned_bucket(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,

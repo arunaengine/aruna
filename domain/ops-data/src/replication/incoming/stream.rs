@@ -818,7 +818,9 @@ impl Operation for ManifestPolicyOperation {
                 let guard = result.child::<(), BucketGuardError>()?;
                 match guard {
                     Ok(()) => {}
-                    Err(BucketGuardError::ReadOnly(_)) => return Ok(Next::Done((None, None))),
+                    Err(BucketGuardError::ReadOnly(_) | BucketGuardError::TableBucket(_)) => {
+                        return Ok(Next::Done((None, None)));
+                    }
                     Err(error) => return Err(policy_failed(error)),
                 }
                 let bucket = GetBucketOperation::new(self.manifest.bucket.clone());

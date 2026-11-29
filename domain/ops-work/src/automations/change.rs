@@ -29,6 +29,7 @@ use aruna_ops_identity::document_repository::GetConfigOperation;
 use ulid::Ulid;
 
 use super::firing_reads::decode_ulid;
+use super::tables::RefuseTablesOperation;
 use super::{
     AutomationError, active_page, allowed, authorize_path, auto_rows, check_features,
     plan_schedule_sync,
@@ -107,6 +108,7 @@ enum CreateStep {
     Config,
     AuthGroup,
     AuthWorkflow,
+    Tables,
     Commit,
 }
 
@@ -139,6 +141,17 @@ impl CreateAutomationOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
+    }
+
+    /// Refuses table bucket writes once the caller is authorized, before anything is written.
+    fn check_tables(&mut self) -> Result<Next<Automation>, AutomationError> {
+        match RefuseTablesOperation::new(&self.input.spec) {
+            Some(check) => {
+                self.step = CreateStep::Tables;
+                Ok(Next::Call(IoCall::child(check)))
+            }
+            None => self.start_commit(),
+        }
     }
 
     fn start_commit(&mut self) -> Result<Next<Automation>, AutomationError> {
@@ -230,12 +243,16 @@ impl Operation for CreateAutomationOperation {
                         Permission::WRITE,
                     )));
                 }
-                self.start_commit()
+                self.check_tables()
             }
             CreateStep::AuthWorkflow => {
                 if !allowed(result)? {
                     return Err(AutomationError::Forbidden);
                 }
+                self.check_tables()
+            }
+            CreateStep::Tables => {
+                result.child::<(), AutomationError>()??;
                 self.start_commit()
             }
             CreateStep::Commit => Ok(Next::Done(result.child::<Automation, AutomationError>()??)),

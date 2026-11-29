@@ -324,6 +324,7 @@ async fn bad_config_degrades() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     // A failed config read must not unbind the cursor from its plan.
     let bound = ShardRestoreCursor {

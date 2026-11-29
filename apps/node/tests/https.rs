@@ -506,6 +506,7 @@ fn shutdown_sequence(
         https: None,
         smb: None,
         nfs: None,
+        query: None,
         monitoring: None,
         task_handle: aruna_scheduler::TaskHandle::new(),
         jobs_runtime: aruna_runner::jobs::runtime::JobsRuntime::new(),
@@ -543,6 +544,7 @@ async fn drained_stack(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let secret = iroh::SecretKey::from_bytes(&[0x61; 32]);
     let stack = tls_s3(

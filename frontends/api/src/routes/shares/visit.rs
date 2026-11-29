@@ -964,7 +964,15 @@ async fn store_upload(
     let Some(forward) = target.map_err(|error| upload_error(&error))? else {
         let metadata = [(CONTENT_TYPE_KEY.to_string(), content_type)].into();
         let upload = (stream, content_length);
-        let stored = store_stream(state, auth, info, (bucket, key), upload, (metadata, true));
+        let stored = store_stream(
+            state,
+            auth,
+            info,
+            (bucket, key),
+            upload,
+            (metadata, true),
+            |operation| operation,
+        );
         return Ok(stored.await?.location.blob_size);
     };
     let counted = Arc::new(AtomicU64::new(0));

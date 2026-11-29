@@ -22,6 +22,7 @@ use aruna_ops_identity::document_repository::GetConfigOperation;
 use super::commit_bundle::{CommitBundleInput, CommitBundleOperation, SaveTarget, map_catalog};
 pub use super::commit_bundle::{SaveAutomation, SaveBundle, SaveWorkflow, SavedBundle};
 use super::identity::SyncIdentityOperation;
+use super::tables::RefuseTablesOperation;
 use super::{AutomationError, allowed, authorize_path, auto_answer, check_features, read_auto};
 use crate::workflows::CatalogError;
 use crate::workflows::import::{PrepareVersionOperation, Prepared};
@@ -31,6 +32,7 @@ enum SaveStep {
     Config,
     AuthGroup,
     AuthWorkflow,
+    Tables,
     LoadWorkflow,
     LoadAutomation,
     Prepare,
@@ -72,6 +74,22 @@ impl SaveBundleOperation {
     pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
         self.disabled_features = disabled;
         self
+    }
+
+    /// Reads the workflow and the automation the save changes, when it names them.
+    fn load(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
+        if let Some(workflow_id) = self.input.workflow.workflow_id {
+            self.step = SaveStep::LoadWorkflow;
+            return Ok(Next::Call(read_row(
+                WORKFLOW_KEYSPACE,
+                workflow_key(workflow_id),
+            )));
+        }
+        if let Some(automation_id) = self.input.automation.automation_id {
+            self.step = SaveStep::LoadAutomation;
+            return Ok(Next::Call(read_auto(automation_id)));
+        }
+        self.start_prepare()
     }
 
     fn start_prepare(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
@@ -199,18 +217,16 @@ impl Operation for SaveBundleOperation {
                 if !allowed(result)? {
                     return Err(AutomationError::Forbidden);
                 }
-                if let Some(workflow_id) = self.input.workflow.workflow_id {
-                    self.step = SaveStep::LoadWorkflow;
-                    return Ok(Next::Call(read_row(
-                        WORKFLOW_KEYSPACE,
-                        workflow_key(workflow_id),
-                    )));
+                // Table bucket writes are refused once the caller is authorized.
+                if let Some(check) = RefuseTablesOperation::new(&self.input.automation.spec) {
+                    self.step = SaveStep::Tables;
+                    return Ok(Next::Call(IoCall::child(check)));
                 }
-                if let Some(automation_id) = self.input.automation.automation_id {
-                    self.step = SaveStep::LoadAutomation;
-                    return Ok(Next::Call(read_auto(automation_id)));
-                }
-                self.start_prepare()
+                self.load()
+            }
+            SaveStep::Tables => {
+                result.child::<(), AutomationError>()??;
+                self.load()
             }
             SaveStep::LoadWorkflow => {
                 let bytes = result.value()?.ok_or(AutomationError::NotFound)?;

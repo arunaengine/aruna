@@ -16,7 +16,8 @@ impl CompleteUploadOperation {
     /// parts were still being uploaded.
     pub(super) fn publication_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
         let (bucket, key) = (&self.input.bucket, &self.input.key);
-        check_published(values, bucket, key, self.authority.as_ref())?;
+        let scope = (bucket.as_str(), key.as_str());
+        check_published(values, scope, self.authority.as_ref(), self.table.as_ref())?;
         let reads = vec![
             (S3_BUCKET_KEYSPACE.to_string(), bucket.as_bytes().into()),
             (
@@ -205,6 +206,11 @@ impl CompleteUploadOperation {
         let existing = (value.as_ref())
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
             .transpose()?;
+        if let Some(expected) = self.expected_head
+            && existing.as_ref().map(|pointer| pointer.version_id) != expected
+        {
+            return Err(CompleteUploadError::HeadChanged);
+        }
         self.existing_pointer = existing.clone();
         if let Some(pointer) = existing.as_ref() {
             let key = VersionKey::new(&self.input.bucket, &self.input.key, pointer.version_id);
@@ -220,6 +226,9 @@ impl CompleteUploadOperation {
         self.released_bytes = head
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.key))
             .unwrap_or(0);
+        if self.create_only && self.was_live {
+            return Err(CompleteUploadError::ObjectExists);
+        }
         let existing = self.existing_pointer.clone();
         self.write_current_lookup(existing.as_ref())
     }
@@ -697,8 +706,39 @@ impl CompleteUploadOperation {
         }
     }
 
-    /// The finalize's result; the transaction commits with it.
-    fn finish_finalize(&mut self) -> Turn {
+    /// The finalize's result; the transaction commits with it and with its receipt.
+    pub(super) fn finish_finalize(&mut self) -> Turn {
+        let version_id = self.version_id;
+        let version_id = version_id.ok_or(CompleteUploadError::CompleteUploadFailed)?;
+        let fence = self.row_fence.as_mut();
+        if let Some(call) = fence.and_then(|fence| fence.apply_mutations(version_id)) {
+            return self.call(CompleteUploadState::RowFence, call);
+        }
+        let result = self.finalize_result()?;
+        if !self.receipt {
+            return Ok(self.observed(result));
+        }
+        let rows = self.receipt_rows(&result)?;
+        self.call(CompleteUploadState::WriteReceipt, IoCall::Write(rows))
+    }
+
+    /// The caller's fence read as given, or its receipt rows written; else nothing publishes.
+    pub(super) fn fence_answered(&mut self, result: IoResult) -> Turn {
+        match self
+            .row_fence
+            .as_mut()
+            .map(|fence| fence.answer_call(result))
+        {
+            Some(Ok(())) => self.finish_finalize(),
+            Some(Err(FenceError::Taken)) => Err(CompleteUploadError::FenceTaken),
+            Some(Err(FenceError::Storage(error))) => Err(error.into()),
+            Some(Err(FenceError::Unexpected)) | None => {
+                Err(CompleteUploadError::InvalidOperationState)
+            }
+        }
+    }
+
+    pub(super) fn finalize_result(&self) -> Result<CompleteUploadResult, CompleteUploadError> {
         let location = self.final_location.clone();
         let location = location.ok_or(CompleteUploadError::CompleteUploadFailed)?;
         let version_id = self.version_id;
@@ -707,22 +747,26 @@ impl CompleteUploadOperation {
             MultipartChecksumType::FullObject => location.hashes.clone(),
             MultipartChecksumType::Composite => self.composite_hashes.clone(),
         };
-        let output = CompleteUploadResult {
+        Ok(CompleteUploadResult {
             location,
             version_id,
             checksum_type: self.input.checksum_type,
             response_hashes,
             part_count: self.resolved_parts.len(),
-        };
+        })
+    }
+
+    /// The finalize's `output`, with the head observation of a key that has a pointer now.
+    pub(super) fn observed(&self, output: CompleteUploadResult) -> Next<CompleteUploadResult> {
         if self.head_pointer.is_some()
             && let Some(observe) =
                 crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
         {
-            return Ok(Next::Then {
+            return Next::Then {
                 output,
                 calls: vec![observe],
-            });
+            };
         }
-        Ok(Next::Done(output))
+        Next::Done(output)
     }
 }

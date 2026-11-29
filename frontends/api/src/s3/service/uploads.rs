@@ -25,6 +25,7 @@ use crate::s3::util::{
     parse_source_range, reject_sse, sse_header, stored_encrypted, validate_object_key,
 };
 use aruna_clock::unix_timestamp_millis;
+use aruna_core::query::QueryGrant;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::HASH_MD5;
@@ -33,6 +34,7 @@ use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::{Payload, body_digest};
 use aruna_core::structs::storage::distribution::upload::UploadTag;
 use aruna_core::structs::storage::origin::VersionOrigin;
+use aruna_core::structs::storage::table_bucket::TableWrite;
 use aruna_ops_data::s3::multipart::abort::{AbortUploadInput, AbortUploadOperation};
 use aruna_ops_data::s3::multipart::complete::{CompleteUploadInput, CompleteUploadOperation};
 use aruna_ops_data::s3::multipart::create::{CreateMultipartInput, CreateMultipartOperation};
@@ -525,6 +527,7 @@ pub(super) async fn complete_multipart_upload(
         .forward_upload(&req.extensions, bucket_info.as_ref(), &req.input.key)
         .await?
     {
+        super::writes::unforwarded_result(&req.extensions)?;
         let body = forward::parts::completion_body(req.input.multipart_upload.as_ref());
         let mut headers = forward::passed_headers(&req.headers, Some(body.len() as i64));
         headers.retain(|(name, _)| name != "content-type");
@@ -616,12 +619,14 @@ pub(super) async fn complete_multipart_upload(
         checksum_type,
         explicit: checksum_request.checksum_type_declared,
     };
+    let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let request = CompletionRequest::new(
         &completed_parts,
         &checksum_request.expected,
         declared,
         object_size,
-    );
+    )
+    .with_create_only(create_only);
     let mut operation = CompleteUploadOperation::new(CompleteUploadInput {
         bucket: req.input.bucket.clone(),
         key: req.input.key.clone(),
@@ -648,6 +653,21 @@ pub(super) async fn complete_multipart_upload(
     ));
     if let Some(gate) = gate {
         operation = operation.with_gate(gate);
+    }
+    if create_only {
+        operation = operation.create_only();
+    }
+    // A table file is written once; a retried completion gets the version it published.
+    if let Some(table) = req.extensions.get::<TableWrite>().copied() {
+        operation = operation.with_table(table).create_only().with_receipt();
+    }
+    // A query result goes only to a key without history, and only while its intent is open.
+    let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());
+    if let Some(scope) = result_scope {
+        operation = operation.with_expected_head(None);
+        if let Some(fence) = scope.intent {
+            operation = operation.with_result_fence(fence);
+        }
     }
 
     // The completion outlives its request: a dropped connection must not

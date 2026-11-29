@@ -28,6 +28,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
 use crate::portal;
+use crate::startup::query::PendingQuery;
 use aruna_config::settings::VfsSettings;
 use aruna_config::{Config, PortalConfig, StartupMode};
 
@@ -45,6 +46,8 @@ pub(crate) struct ServerBindings {
     pub(crate) nfs_handle: Option<NfsServerHandle>,
     /// Native HTTPS: the front, redirect and reload tasks.
     pub(crate) https_handle: Option<HttpsHandle>,
+    /// The loopback listener of query workers, absent without the `query` feature.
+    pub(crate) query: Option<crate::startup::query::QueryListener>,
     pub(crate) realm_id: aruna_core::structs::identity::realm::RealmId,
     pub(crate) node_id: iroh::PublicKey,
     pub(crate) is_initial_boot: bool,
@@ -63,6 +66,7 @@ struct StartedListeners {
     smb: Option<SmbServerHandle>,
     nfs: Option<NfsServerHandle>,
     https: Option<HttpsHandle>,
+    query: Option<crate::startup::query::QueryListener>,
 }
 
 impl StartedListeners {
@@ -70,6 +74,9 @@ impl StartedListeners {
     /// handles await their connection children after the abort, so a partial
     /// bind releases every accepted connection, not just the accept loop.
     async fn abort_all(&mut self) {
+        if let Some(query) = self.query.take() {
+            query.stop().await;
+        }
         if let Some(mut handle) = self.https.take() {
             handle.abort();
             handle.wait_until_released().await;
@@ -230,7 +237,7 @@ async fn bind_session_s3(
 pub(crate) async fn bind(
     config: &Config,
     vfs: &VfsSettings,
-    session_s3: Option<std::net::SocketAddr>,
+    (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
     driver_ctx: Arc<DriverContext>,
     jobs_runtime: Arc<JobsRuntime>,
     metrics: Arc<NodeMetrics>,
@@ -240,7 +247,7 @@ pub(crate) async fn bind(
     match started
         .bind_all(
             (config, vfs),
-            session_s3,
+            (session_s3, query),
             driver_ctx,
             jobs_runtime,
             metrics,
@@ -262,7 +269,7 @@ impl StartedListeners {
     async fn bind_all(
         &mut self,
         (config, vfs): (&Config, &VfsSettings),
-        session_s3: Option<std::net::SocketAddr>,
+        (session_s3, query): (Option<std::net::SocketAddr>, Option<PendingQuery>),
         driver_ctx: Arc<DriverContext>,
         jobs_runtime: Arc<JobsRuntime>,
         metrics: Arc<NodeMetrics>,
@@ -345,6 +352,11 @@ impl StartedListeners {
                     .into());
                 }
             }
+        }
+        if let Some(pending) = query {
+            let served =
+                crate::startup::query::serve(pending, config, driver_ctx.clone(), metrics.clone());
+            started.query = Some(served.await?);
         }
         // One set of limits for every frontend, so another protocol or session never adds
         // to one user's allowance.
@@ -430,6 +442,7 @@ impl StartedListeners {
         if let Some(tunnel) = smb_tunnel {
             state = state.with_smb_tunnel(tunnel);
         }
+        state = state.with_query_image(config.query_job_image.clone());
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
 
@@ -549,6 +562,7 @@ impl StartedListeners {
             smb_handle: started.smb.take(),
             nfs_handle: started.nfs.take(),
             https_handle: started.https.take(),
+            query: started.query.take(),
             realm_id: config.realm_id,
             node_id: config.node_id,
             is_initial_boot,
@@ -828,6 +842,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x46; 32]);
         let shutdown = Shutdown::new();
@@ -946,12 +961,13 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
 
         let error = match bind(
             &config,
             &VfsSettings::default(),
-            None,
+            (None, None),
             driver_ctx,
             JobsRuntime::new_paused(),
             std::sync::Arc::new(NodeMetrics::new()),
@@ -1047,11 +1063,12 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         match bind(
             config,
             &VfsSettings::default(),
-            None,
+            (None, None),
             driver_ctx,
             aruna_runner::jobs::runtime::JobsRuntime::new_paused(),
             std::sync::Arc::new(aruna_core::metrics::NodeMetrics::new()),
@@ -1115,6 +1132,7 @@ mod tests {
                 outbound_handle: None,
                 vfs_handle: None,
                 jobs_runtime: None,
+                query_handle: None,
             }),
             CorsConfig::default(),
             std::sync::Arc::new(aruna_core::metrics::NodeMetrics::new()),
@@ -1150,6 +1168,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x44; 32]);
         let session = SessionS3 {
@@ -1204,6 +1223,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x45; 32]);
         let session = SessionS3 {

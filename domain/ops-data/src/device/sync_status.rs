@@ -708,6 +708,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
 
         assert!(drive(start_sync_run(), &context).await.unwrap());
@@ -741,6 +742,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let now = aruna_core::time::unix_timestamp_millis();
         let note = |note| aruna_runner::driver::drive(NoteSyncOperation::new(note, now), &context);
@@ -781,6 +783,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let document_id = Ulid::generate();
         let retryable = draft(PublishState::Failed {

@@ -64,6 +64,7 @@ async fn spawn_probe_node(with_drains: bool) -> Result<ProbeNode, BoxError> {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     if let Some(task_handle) = task_handle {
         let shutdown = aruna_scheduler::shutdown::Shutdown::new();

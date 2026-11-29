@@ -784,6 +784,7 @@ async fn rest_stack(cors: crate::cors::CorsConfig) -> RestStack {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let realm_id = RealmId::from_bytes(
         ed25519_dalek::SigningKey::from_bytes(&[5u8; 32])
@@ -1022,6 +1023,7 @@ async fn s3_stack(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let server = crate::s3::server::S3Server::new(
         "127.0.0.1:0",

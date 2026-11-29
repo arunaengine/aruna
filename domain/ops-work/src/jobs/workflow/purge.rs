@@ -24,6 +24,7 @@ use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::storage_purge::{
     StoragePurgeCheckpoint, StoragePurgeResult, StoragePurgeScope, StoragePurgeSpec,
 };
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::types::Key;
 use ulid::Ulid;
 
@@ -42,6 +43,7 @@ use aruna_ops_data::blob::purge::{
     PlanFilesOperation, PurgeFilesError, StorageFile, StorageFilesOperation,
 };
 use aruna_ops_data::s3::bucket::delete::{DeleteBucketError, DeleteBucketOperation};
+use aruna_ops_data::s3::bucket::table::{LiveTablesOperation, ReadTableError};
 use aruna_ops_data::s3::fence_store::AcquireFenceOperation;
 use aruna_ops_data::s3::multipart::abort::{
     AbortUploadError, AbortUploadInput, AbortUploadOperation,
@@ -93,7 +95,9 @@ fn retry(message: impl Into<String>) -> PurgeStop {
 /// A fence that cannot be acquired fails the job only when no retry can change that.
 fn fence_error(error: PurgeFenceError) -> JobError {
     match error {
-        PurgeFenceError::Invalid => JobError::permanent(error.to_string()),
+        PurgeFenceError::Invalid
+        | PurgeFenceError::TableBucket
+        | PurgeFenceError::Registration(_) => JobError::permanent(error.to_string()),
         PurgeFenceError::Suspended
         | PurgeFenceError::Busy
         | PurgeFenceError::Storage(_)
@@ -762,6 +766,10 @@ impl PurgeTurnOperation {
             deleted_by: spec.auth_context.user_id,
             restrictions: spec.auth_context.path_restrictions.clone(),
             guards: run.guards.clone().unwrap_or_default(),
+            table: (run.incarnation).map(|incarnation| TableWrite {
+                class: TableClass::Teardown,
+                incarnation,
+            }),
         });
         self.call(TurnStep::Deleted { indexes, batch }, IoCall::child(delete))
     }
@@ -1069,6 +1077,8 @@ impl Operation for PurgeTurnOperation {
 #[derive(Debug, PartialEq)]
 enum JobStep {
     Fence,
+    /// A whole table bucket is purged only while no namespace is live, checked under the fence.
+    Tables,
     Stops,
     Turn,
     Reported(PurgeTurn),
@@ -1101,6 +1111,15 @@ impl PurgeJobOperation {
             run: Some(run),
             step: JobStep::Fence,
         }
+    }
+
+    fn check_tables(&mut self) -> Next<JobRunOutcome> {
+        let (StoragePurgeScope::Bucket { bucket }, Some(run)) = (&self.scope, &self.run) else {
+            return self.ask_stops();
+        };
+        self.step = JobStep::Tables;
+        let live = LiveTablesOperation::new(bucket.clone(), run.spec.group_id);
+        Next::Call(IoCall::child(live))
     }
 
     fn ask_stops(&mut self) -> Next<JobRunOutcome> {
@@ -1174,8 +1193,17 @@ impl Operation for PurgeJobOperation {
     fn next(&mut self, result: IoResult) -> JobNext {
         match std::mem::replace(&mut self.step, JobStep::Stops) {
             JobStep::Fence => match result.child::<(), PurgeFenceError>()? {
-                Ok(()) => Ok(self.ask_stops()),
+                Ok(()) => Ok(self.check_tables()),
                 Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
+            },
+            JobStep::Tables => match result.child::<bool, ReadTableError>()? {
+                Ok(false) => Ok(self.ask_stops()),
+                Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
+                    "the table bucket still holds a live namespace",
+                )))),
+                Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
+                    error.to_string(),
+                )))),
             },
             JobStep::Stops => match job_event(result)? {
                 JobEvent::Stops(stops) => self.stops_read(stops),

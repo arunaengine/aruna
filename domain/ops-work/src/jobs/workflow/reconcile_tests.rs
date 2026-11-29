@@ -50,12 +50,43 @@ fn finalized<T>(goal: FinalizeGoal) -> Next<T> {
     Next::Call(IoCall::child(FinalizeOperation::new(scope(), goal)))
 }
 
-fn adopt() -> AdoptAttemptOperation {
-    let mut adopt = AdoptAttemptOperation::new(job(), node(), scope().wiring.clone());
+fn recovery(adopts: bool) -> AdoptAttemptOperation {
+    let mut adopt = AdoptAttemptOperation::new(record(), node(), scope().wiring.clone(), adopts);
     adopt.stamp(NOW);
-    let write = adopt_external_attempt(job(), node(), NOW);
-    assert_eq!(adopt.first(), Ok(Next::Call(IoCall::child(write))));
+    let serving = scope().wiring.serving;
+    let settle = SettleReceiptOperation::new(record(), node(), serving);
+    assert_eq!(adopt.first(), Ok(Next::Call(IoCall::child(settle))));
     adopt
+}
+
+fn settlement(settlement: ReceiptSettlement) -> IoResult {
+    child(Ok::<_, IoError>(settlement))
+}
+
+fn adopt() -> AdoptAttemptOperation {
+    let mut adopt = recovery(true);
+    let write = adopt_external_attempt(job(), node(), NOW);
+    let turn = adopt.next(settlement(ReceiptSettlement::Absent));
+    assert_eq!(turn, Ok(Next::Call(IoCall::child(write))));
+    adopt
+}
+
+// Recovery adopts only once the receipt is known to be absent, and only where it may adopt; a
+// failed settlement is an error, never a reason to go on to the backend.
+#[test]
+fn settlement_comes_first() {
+    let mut settled_job = recovery(true);
+    let turn = settled_job.next(settlement(ReceiptSettlement::Settled));
+    assert_eq!(turn, Ok(Next::Done(Adoption::Done)));
+    let mut idle = recovery(false);
+    let turn = idle.next(settlement(ReceiptSettlement::Absent));
+    assert_eq!(turn, Ok(Next::Done(Adoption::Done)));
+    let mut failed = recovery(true);
+    assert!(
+        failed
+            .next(child(Err::<ReceiptSettlement, _>(IoError::Conflict)))
+            .is_err()
+    );
 }
 
 fn adopted(job: JobRecord) -> IoResult {
@@ -71,17 +102,19 @@ fn with_intent() -> JobRecord {
     job
 }
 
-// A held or terminal attempt, a failed adoption and a job without a claim leave nothing to do.
+// A held or terminal attempt and a job without a claim leave nothing to do; a failed adoption
+// is an error for a later pass.
 #[test]
 fn unadopted_attempt_ends() {
     let replies = [
         child(Ok::<_, JobMutationError>(AdoptOutcome::Skipped)),
-        child(Err::<AdoptOutcome, _>(JobMutationError::NotFound)),
         adopted(record()),
     ];
     for reply in replies {
         assert_eq!(adopt().next(reply), Ok(Next::Done(Adoption::Done)));
     }
+    let failed = child(Err::<AdoptOutcome, _>(JobMutationError::NotFound));
+    assert!(adopt().next(failed).is_err());
 }
 
 // An attempt that was never submitted goes back without charging an attempt.
@@ -568,4 +601,24 @@ fn lost_claim_ends() {
     assert_eq!(resume.next(compute(accepted)), Ok(running_write(None)));
     let lost_write = child(Err::<JobRecord, _>(JobMutationError::TokenMismatch));
     assert_eq!(resume.next(lost_write), Ok(Next::Done(())));
+}
+
+// A table job's receipt is read before the backend is asked anything, and settles it.
+#[test]
+fn receipt_before_backend() {
+    let scope = super::super::fixtures::scope_of(super::super::fixtures::table_spec());
+    let mut settle = SettleAdoptedOperation::new(scope.clone(), Arc::new(record()));
+    settle.stamp(NOW);
+    let read = receipt_call(job());
+    assert_eq!(settle.first(), Ok(Next::Call(read)));
+    let found = IoResult::Values(vec![Some(super::super::fixtures::receipt_row())]);
+    let committed = FinalizeOperation::new(scope.clone(), FinalizeGoal::Committed);
+    assert_eq!(settle.next(found), Ok(Next::Call(IoCall::child(committed))));
+    let mut absent = SettleAdoptedOperation::new(scope.clone(), Arc::new(record()));
+    absent.first().unwrap();
+    let fence = scope.backend(ComputeRequest::Fence);
+    assert_eq!(
+        absent.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(fence))
+    );
 }

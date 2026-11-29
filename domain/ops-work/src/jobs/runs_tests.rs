@@ -113,6 +113,7 @@ async fn run_read_rights() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let realm_id = RealmId::from_bytes([1; 32]);
     let (submitter, reader, other) = (user(2, realm_id), user(3, realm_id), user(4, realm_id));

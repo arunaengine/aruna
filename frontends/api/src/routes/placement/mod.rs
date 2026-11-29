@@ -1279,6 +1279,7 @@ pub async fn mint_object_placement(
     Json(request): Json<ObjectPlacementRequest>,
 ) -> ServerResult<Json<ObjectPlacementResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
+    crate::routes::iceberg::refuse_table(&state, &bucket).await?;
     let realm_id = auth.realm_id;
     let info = bucket_info(&state, &bucket).await?;
     // In a distributed bucket the coordinator of the key's range mints the successor.

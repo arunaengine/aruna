@@ -133,6 +133,7 @@ async fn spawn_test_node(provider: OidcProviderConfig) -> TestNode {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let incoming = initialize_incoming_fixture(context.clone());
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();

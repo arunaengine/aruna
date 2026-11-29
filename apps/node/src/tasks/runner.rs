@@ -680,13 +680,13 @@ pub async fn reconcile_lost_attempt(
     record: JobRecord,
 ) {
     let job_id = record.job_id;
-    if context.compute_handle.is_none() || !matches!(record.payload, JobPayload::Execution(_)) {
-        return;
-    }
     let holder = (context.net_handle.as_ref())
         .map(|net| net.node_id())
         .unwrap_or_else(|| iroh::SecretKey::from_bytes(&[0u8; 32]).public());
-    let adopt = AdoptAttemptOperation::new(job_id, holder, run_wiring(context));
+    // A committed table job settles from its receipt before an executor or backend is needed.
+    let adopts =
+        context.compute_handle.is_some() && matches!(record.payload, JobPayload::Execution(_));
+    let adopt = AdoptAttemptOperation::new(record, holder, run_wiring(context), adopts);
     let (scope, adopted) = match drive(adopt, context).await {
         Ok(Adoption::Adopted { scope, record }) => (scope, record),
         Ok(Adoption::Done) => return,

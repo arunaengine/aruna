@@ -6,7 +6,7 @@ use crate::distribution::guard::{GuardError, authority_reads, write_epoch};
 use crate::distribution::inventory::{
     AddedVersion, HeadChange, InventoryChange, stamp_head, stamp_version, version_written,
 };
-use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
+use crate::s3::purge_fence::{PurgeFenceError, check_fences, fence_rows};
 use crate::s3::row_fence::{FenceError, RowFence};
 use crate::s3::usage::{
     RowChange, UsageCounterUpdate, UsageUpdateError, schedule_snapshot_publish,
@@ -20,7 +20,7 @@ use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
     BUCKET_CREATION_KEYSPACE, COPY_OWNER_KEYSPACE, DELETE_AUDIT_KEYSPACE, DELETE_TRAIL_KEYSPACE,
     MANAGED_COPY_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE,
-    PENDING_LOCATION_KEYSPACE, PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, S3_BUCKET_KEYSPACE,
 };
 use aruna_core::managed_copy::{COPY_PAGE_LIMIT, ManagedCopyError, version_scope};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -32,6 +32,7 @@ use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobHeadKey, BlobLocationKey, BlobVersion, BlobVersionState,
     BucketInfo, CopyOwner, CurrentVersionPointer, VersionKey, incarnation,
 };
+use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
 use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
 use aruna_core::structs::storage::delete_audit::{
     BlobAuditKind, BlobAuditRecord, delete_audit_key, trail_key,
@@ -44,6 +45,7 @@ use aruna_core::structs::storage::multipart::MultipartObjectKey;
 use aruna_core::structs::storage::replication_queue::{
     LiveObligationRecord, live_obligation_entry,
 };
+use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;
@@ -263,6 +265,8 @@ pub struct DeleteObjectOperation {
     watch_present: bool,
     head_mutated: bool,
     rolled_back: bool,
+    /// The class a delete in a table bucket was admitted as; any other delete there is refused.
+    table: Option<TableWrite>,
 }
 
 impl DeleteObjectOperation {
@@ -307,7 +311,14 @@ impl DeleteObjectOperation {
             watch_present: false,
             head_mutated: false,
             rolled_back: false,
+            table: None,
         }
+    }
+
+    /// Admits the delete on a table bucket as `table`, checked in the delete's transaction.
+    pub fn with_table(mut self, table: TableWrite) -> Self {
+        self.table = Some(table);
+        self
     }
 
     /// Lets a purge delete a version of the member bucket bound by `binding`; the bucket is
@@ -345,14 +356,24 @@ impl DeleteObjectOperation {
         self
     }
 
+    /// Writes `rows` in the delete transaction too, each value followed by the version id.
+    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+        let fence = self.row_fence.take();
+        let fence = fence.unwrap_or_else(|| RowFence::new(Vec::new(), Vec::new()));
+        self.row_fence = Some(fence.with_rows(rows));
+        self
+    }
+
     /// Refuses the delete with `FenceTaken` unless its transaction still reads each guard as
     /// given; each receipt key then records the delete marker's id in that transaction.
     pub fn with_fence(
-        self,
+        mut self,
         guards: Vec<(String, Key, Option<Value>)>,
         receipts: Vec<(String, Key)>,
     ) -> Self {
-        self.with_row_fence(RowFence::new(guards, receipts))
+        let rows = self.row_fence.take().map(RowFence::into_rows);
+        let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
+        self.with_row_fence(fence)
     }
 
     /// The full fence: its guards are read before the head or a version row moves, its rows
@@ -459,9 +480,22 @@ impl DeleteObjectOperation {
         }
     }
 
-    fn fence_checked(&mut self, value: Option<Value>) -> Turn {
-        check_fence_row(value.as_deref(), &self.input.bucket, &self.input.key)?;
-        self.read_bucket(DeleteObjectState::ReadBucketBinding)
+    /// A version delete is what a purge makes under its own fence, so only a marker checks it.
+    fn fence_checked(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let [purge, registration] =
+            <[_; 2]>::try_from(values).map_err(|_| DeleteObjectError::InvalidOperationState)?;
+        let purge = purge.filter(|_| self.input.version_id.is_none());
+        let scope = (self.input.bucket.as_str(), self.input.key.as_str());
+        check_fences(
+            purge.as_deref(),
+            registration.as_deref(),
+            scope,
+            self.table.as_ref(),
+        )?;
+        match self.input.version_id {
+            Some(_) => self.read_bucket(DeleteObjectState::ReadVersionBucket),
+            None => self.read_bucket(DeleteObjectState::ReadBucketBinding),
+        }
     }
 
     fn binding_read(&mut self, value: Option<Value>) -> Turn {
@@ -537,6 +571,12 @@ impl DeleteObjectOperation {
                     return Err(DeleteObjectError::PreconditionFailed);
                 }
             }
+        }
+        // A release delete takes only a version the release route tagged as a release crate.
+        let release =
+            (self.table.as_ref()).is_some_and(|table| table.class == TableClass::ReleaseDelete);
+        if release && !version.metadata.contains_key(RELEASE_TAG) {
+            return Err(PurgeFenceError::TableBucket.into());
         }
         let location_key = version.location_key();
         let summary = VersionSummary::from_blob_version(&self.version_key(version_id), &version);
@@ -1212,16 +1252,13 @@ impl Operation for DeleteObjectOperation {
     type Error = DeleteObjectError;
 
     fn first(&mut self) -> Turn {
-        if self.input.version_id.is_some() {
-            return self.read_bucket(DeleteObjectState::ReadVersionBucket);
-        }
-        let read = read_row(PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket));
-        self.call(DeleteObjectState::CheckPurgeFence, read)
+        let reads = IoCall::Read(fence_rows(&self.input.bucket));
+        self.call(DeleteObjectState::CheckPurgeFence, reads)
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
         match self.state {
-            DeleteObjectState::CheckPurgeFence => self.fence_checked(result.value()?),
+            DeleteObjectState::CheckPurgeFence => self.fence_checked(result.values()?),
             DeleteObjectState::ReadBucketBinding => self.binding_read(result.value()?),
             DeleteObjectState::ReadRecord => self.record_checked(result.values()?),
             DeleteObjectState::ReadVersionBucket => self.version_bucket_read(result.value()?),

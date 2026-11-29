@@ -125,7 +125,9 @@ impl From<ListOffersError> for OfferedDirectoryError {
 impl From<BucketGuardError> for OfferedDirectoryError {
     fn from(error: BucketGuardError) -> Self {
         match error {
-            BucketGuardError::ReadOnly(bucket) => OfferedDirectoryError::ReadOnly(bucket),
+            BucketGuardError::ReadOnly(bucket) | BucketGuardError::TableBucket(bucket) => {
+                OfferedDirectoryError::ReadOnly(bucket)
+            }
             BucketGuardError::Storage(error) => OfferedDirectoryError::Storage(error),
             BucketGuardError::Conversion(error) => OfferedDirectoryError::Conversion(error),
         }

@@ -289,6 +289,53 @@ fn taken_reads_rules() {
     assert!(paths.contains("raw/a"));
 }
 
+// A refused write's intent takes only the path its bytes reached; one without a hash leaves
+// the path to an independent file.
+#[test]
+fn unused_intents_free() {
+    let other = SharedRule {
+        rule: rule(),
+        earlier: Vec::new(),
+        discovery: Vec::new(),
+    };
+    let import_id = other.rule.import_id;
+    let listed = [object("raw/a"), object("raw/b"), object("raw/c")];
+    let mut taken = TakenPathsOperation::new(&[other], &listed);
+    taken.first().unwrap();
+    let iter = |values| {
+        IoResult::Event(Box::new(Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after: None,
+        })))
+    };
+    taken.next(iter(Vec::new())).unwrap();
+    let id = Ulid::from_parts(7, 7);
+    let row = |path: &str, refused: bool, written: Option<[u8; 32]>| {
+        let intent = WriteIntent {
+            key: format!("in/{path}"),
+            version_id: id,
+            backend: BackendRef::Group(rule().backend_id),
+            created_by: Default::default(),
+            written,
+            mover: None,
+            condition: Default::default(),
+            refused,
+        };
+        let key = aruna_core::structs::storage::backend_import::intent_key(import_id, path, id);
+        (key, Value::from(intent.to_bytes().unwrap()))
+    };
+    let rows = vec![
+        row("raw/a", true, None),
+        row("raw/b", true, Some([1; 32])),
+        row("raw/c", false, None),
+    ];
+    let Ok(Next::Done(paths)) = taken.next(iter(rows)) else {
+        panic!("expected the taken paths");
+    };
+    let expected: HashSet<String> = ["raw/b", "raw/c"].map(str::to_string).into();
+    assert_eq!(paths, expected);
+}
+
 // A removed rule ends the job for good; an unreadable row only retries it.
 #[test]
 fn prepare_ends_run() {
@@ -582,7 +629,7 @@ fn skips_refused_conditional() {
             .to_bytes()
             .unwrap();
     recover
-        .next(IoResult::Values(vec![Some(older_head.into())]))
+        .next(IoResult::Values(vec![Some(older_head.clone().into())]))
         .unwrap();
     let put_turn = recover
         .next(answer(Ok::<_, ItemError>(vec![intent_row.clone()])))
@@ -592,6 +639,37 @@ fn skips_refused_conditional() {
         PutObjectError::PreconditionFailed,
     )));
     assert_eq!(ended, Ok(Next::Done(Some(Outcome::Ignored))));
+
+    // The publication requires the chosen intent row as it was read, so a write that marks it
+    // refused meanwhile fails the transaction and the file is skipped.
+    let put = format!("{put_turn:?}");
+    let row = aruna_core::types::Value::from(conditional_intent.to_bytes().unwrap());
+    assert!(
+        put.contains(aruna_core::keyspaces::IMPORT_INTENT_KEYSPACE),
+        "{put}"
+    );
+    assert!(put.contains(&format!("{:?}", Some(row))), "{put}");
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        make_run(&intent_row, &conditional_intent),
+        object("raw/a"),
+        (None, None),
+        resolved.clone(),
+    );
+    recover.first().unwrap();
+    let claim = vec![(intent_row.clone(), conditional_intent.clone(), false)];
+    recover.next(answer(Ok::<_, ItemError>(claim))).unwrap();
+    recover.next(make_hashed()).unwrap();
+    recover.next(IoResult::Values(vec![None])).unwrap();
+    recover
+        .next(IoResult::Values(vec![Some(older_head.into())]))
+        .unwrap();
+    recover
+        .next(answer(Ok::<_, ItemError>(vec![intent_row.clone()])))
+        .unwrap();
+    let changed = Err::<PutObjectResult, _>(PutObjectError::HeadChanged);
+    let ended = recover.next(answer(changed));
+    assert_eq!(ended, Ok(Next::Done(Some(Outcome::Skipped))));
 
     // Case 3: conditional intent when a newer head already committed -> ignored before Put.
     let mut recover = super::recover::RecoverOperation::new(

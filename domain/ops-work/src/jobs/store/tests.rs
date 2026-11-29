@@ -269,6 +269,16 @@ fn prune_covers_controls() {
 }
 
 #[test]
+fn prune_covers_receipt() {
+    // A pruned job takes its table commit receipt with it.
+    let record = queued_record(JobId::from_bytes([0x56; 16]));
+    let deletes = prune_delete_entries(&record);
+    let space = aruna_core::keyspaces::JOB_COMMIT_KEYSPACE.to_string();
+    let key = aruna_core::structs::storage::table_job::TableReceipt::key(record.job_id);
+    assert!(deletes.contains(&(space, key)));
+}
+
+#[test]
 fn prune_covers_dedup() {
     let mut record = rocrate_record(JobId::from_bytes([0x57; 16]));
     record.dedup_key = Some(b"import".to_vec());
@@ -1334,6 +1344,8 @@ fn execution_record(job_id: JobId, token: Ulid, state: JobState) -> JobRecord {
             workspace_outputs: Vec::new(),
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
+            target_node_id: None,
+            table_job: None,
         }),
         UserId::new(Ulid::from_bytes([2u8; 16]), RealmId([1u8; 32])),
         node_id(7),
@@ -1687,6 +1699,8 @@ async fn terminal_enqueues_cleanup() {
             workspace_outputs: Vec::new(),
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
+            target_node_id: None,
+            table_job: None,
         }),
         owner,
         node_id(7),
@@ -1770,6 +1784,8 @@ async fn run_delete_rules() {
                 workspace_outputs: Vec::new(),
                 output_prefixes: Vec::new(),
                 collision_policy: Default::default(),
+                target_node_id: None,
+                table_job: None,
             }),
             owner,
             node_id(7),
@@ -1914,6 +1930,8 @@ async fn session_skips_crate() {
                 workspace_outputs: Vec::new(),
                 output_prefixes: Vec::new(),
                 collision_policy: Default::default(),
+                target_node_id: None,
+                table_job: None,
             }),
             owner,
             node_id(7),

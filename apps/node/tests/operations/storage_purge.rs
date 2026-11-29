@@ -132,6 +132,7 @@ async fn setup_context() -> TestContext {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let actor = Actor {
         node_id,
@@ -419,6 +420,7 @@ async fn scoped_fence_isolates() {
             deleted_by: context.user_id,
             restrictions: None,
             guards: Vec::new(),
+            table: None,
         }),
         &context.driver,
     )

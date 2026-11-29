@@ -28,6 +28,7 @@ async fn session_realm() -> (
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         task_handle: Some(aruna_scheduler::TaskHandle::new()),
         compute_handle: None,
     };

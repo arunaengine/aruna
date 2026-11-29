@@ -146,6 +146,7 @@ async fn stored(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     (directory, context)
 }

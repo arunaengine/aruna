@@ -19,6 +19,7 @@ use ulid::Ulid;
 
 use super::change::{AutomationChange, WriteAutoOperation};
 use super::identity::SyncIdentityOperation;
+use super::tables::RefuseTablesOperation;
 use super::{
     AutomationAccessOperation, AutomationError, Need, allowed, authorize_path, check_features,
 };
@@ -29,6 +30,7 @@ enum Step {
     Config(Box<Automation>),
     AuthWorkflow(Box<Automation>),
     Admin,
+    Tables,
     Write,
     Sync,
 }
@@ -114,7 +116,24 @@ impl ChangeAutomationOperation {
             let check = AdminCheckOperation::new(self.auth.clone(), auto.group_id);
             return Next::Call(IoCall::child(check));
         }
-        self.write_call()
+        self.check_tables()
+    }
+
+    /// Refuses a new spec that writes a table bucket, once the caller is authorized.
+    fn check_tables(&mut self) -> Next<Automation> {
+        let AutomationChange::Update {
+            spec: Some(spec), ..
+        } = &self.change
+        else {
+            return self.write_call();
+        };
+        match RefuseTablesOperation::new(spec) {
+            Some(check) => {
+                self.step = Step::Tables;
+                Next::Call(IoCall::child(check))
+            }
+            None => self.write_call(),
+        }
     }
 
     fn write_call(&mut self) -> Next<Automation> {
@@ -176,6 +195,10 @@ impl Operation for ChangeAutomationOperation {
                 if !is_admin {
                     return Err(AutomationError::Forbidden);
                 }
+                Ok(self.check_tables())
+            }
+            Step::Tables => {
+                result.child::<(), AutomationError>()??;
                 Ok(self.write_call())
             }
             Step::Write => {

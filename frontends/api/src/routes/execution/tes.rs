@@ -758,7 +758,8 @@ pub async fn create_task(
             aruna_ops_work::jobs::local_run::LocalRunOperation::new(
                 config,
                 context.node_and_realm(),
-            ),
+            )
+            .with_disabled(state.disabled_features()),
             context.as_ref(),
         )
         .await
@@ -782,7 +783,7 @@ pub async fn create_task(
         Err(error) => return error.into_response(),
     };
     match submit_external_job(
-        &state.get_ctx(),
+        &state,
         spec,
         caller.auth.user_id,
         idempotency_key,
@@ -1350,6 +1351,8 @@ fn map_execution_spec(
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
 
     // Ingress adds the per-user namespace to this raw idempotency key.
@@ -1383,7 +1386,7 @@ fn validate_task_shape(task: &TesTask) -> Result<&TesExecutor, TesError> {
     if let Some(key) = aruna_core::structs::execution::job::input::node_tag(&task.tags) {
         return Err(TesError::coded(
             StatusCode::BAD_REQUEST,
-            format!("tag `{key}` is reserved for workflow tasks"),
+            format!("tag `{key}` is reserved for jobs the node starts"),
             "reserved_tag",
         ));
     }

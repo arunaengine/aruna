@@ -19,6 +19,7 @@ use aruna_core::structs::execution::job::input::{PLUGIN_REPORT_TAG, WORKFLOW_SEC
 use aruna_core::structs::execution::job::local::{
     AttemptControl, JobError, JobErrorKind, JobProgress, JobRecord, JobResultPayload, OutputObject,
 };
+use aruna_core::structs::storage::table_job::{FinishError, TableFinish};
 use tracing::{info, warn};
 
 use super::attempt::{AttemptScope, stops_call};
@@ -26,10 +27,12 @@ use super::compute::compute_answer;
 use super::inventory::CollectOutputsOperation;
 use super::outputs::CaptureOutputsOperation;
 use super::prepare::job_bucket;
+use super::receipt::{receipt_call, receipt_found};
 use super::session::SessionReportOperation;
 use super::settle::{
     AnnounceTerminalOperation, EndRunOperation, ParkAttemptOperation, RunEnding, execution_result,
 };
+use super::table::finish::FinishTableOperation;
 use super::workspace::merge_outputs;
 use crate::jobs::output_record::StoreOutputsOperation;
 use crate::jobs::store::job_calls::{
@@ -52,6 +55,8 @@ pub enum FinalizeGoal {
     Session(EndReason),
     /// The walltime passed.
     Walltime,
+    /// The table job's commit receipt is durable: it settles as succeeded without the backend.
+    Committed,
 }
 
 /// One piece of work left before the terminal write.
@@ -70,7 +75,23 @@ enum Task {
     Check,
     Report(EndReason),
     Store,
+    /// Commits a table job, unless its receipt shows the commit already happened.
+    Table,
+    /// Reads the receipt of a table job whose run is being cancelled or settled.
+    Receipt(ReceiptFor),
     Finish(Finish),
+}
+
+/// What a table job's receipt is read for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReceiptFor {
+    Commit,
+    /// A cancel that has not stopped the attempt yet: without a receipt the stop goes on.
+    CancelFirst,
+    /// A stopped cancelled attempt: a receipt still makes it a success.
+    Cancelled,
+    /// A recovery that found the receipt first.
+    Settle,
 }
 
 /// The terminal write that ends the plan.
@@ -109,7 +130,13 @@ enum Step {
     Store(Arc<JobRecord>),
     FailRecord(Box<JobError>),
     Progress(Box<JobResultPayload>),
-    Completed,
+    /// The success write of this result.
+    Completed(Box<JobResultPayload>),
+    Receipt(ReceiptFor),
+    /// The attempt control of a job whose receipt settles it, for its output record.
+    ReceiptControl,
+    TableRecord,
+    Table,
     /// A child that ends the operation.
     Last,
 }
@@ -144,6 +171,11 @@ pub struct FinalizeOperation {
     result: Option<JobResultPayload>,
     now_ms: u64,
     step: Step,
+}
+
+/// A job row that could not be read is a fault for a later pass, never an absent row.
+fn unreadable(error: JobMutationError) -> JobError {
+    JobError::retryable(format!("the job record is not readable: {error}"))
 }
 
 impl FinalizeOperation {
@@ -234,6 +266,9 @@ impl FinalizeOperation {
                     Store,
                     End(Finish::Execution),
                 ]);
+                if self.table_job() {
+                    self.plan.insert(self.plan.len() - 1, Task::Table);
+                }
             }
             AttemptPhase::Exited { code } => {
                 self.exit_code = Some(code);
@@ -269,7 +304,13 @@ impl FinalizeOperation {
     /// Plans the end of a cancelled attempt from what stopping it showed.
     fn plan_cancelled(&mut self, evidence: Result<CancelEvidence, BackendError>) -> FinalNext {
         use Task::{Check, Collect, Control, Export, Finish as End, Logs, Merge, Store};
+        let table = self.table_job();
         let status = match evidence {
+            // A stopped table job ends by its receipt: committed means succeeded.
+            Ok(CancelEvidence::Stopped(_) | CancelEvidence::AlreadyGone) if table => {
+                self.plan = VecDeque::from([Task::Receipt(ReceiptFor::Cancelled)]);
+                return self.next_task();
+            }
             Ok(CancelEvidence::Stopped(status)) => status,
             Ok(CancelEvidence::AlreadyGone) => {
                 self.plan = VecDeque::from([Collect, End(Finish::Cancel)]);
@@ -452,7 +493,105 @@ impl FinalizeOperation {
                 let read = read_job_record(scope.job_id);
                 self.call(Step::StoreRecord, IoCall::child(read))
             }
+            Task::Table => self.read_receipt(ReceiptFor::Commit),
+            Task::Receipt(purpose) => self.read_receipt(purpose),
             Task::Finish(finish) => self.finish(finish),
+        }
+    }
+
+    fn table_job(&self) -> bool {
+        self.scope.spec.table_job.is_some()
+    }
+
+    fn read_receipt(&mut self, purpose: ReceiptFor) -> FinalNext {
+        let read = receipt_call(self.scope.job_id);
+        self.call(Step::Receipt(purpose), read)
+    }
+
+    /// A cancel of a table job reads its receipt before it contacts the backend.
+    fn cancel(&mut self) -> FinalNext {
+        match self.table_job() {
+            true => self.read_receipt(ReceiptFor::CancelFirst),
+            false => self.stop_attempt(StopFor::Cancel),
+        }
+    }
+
+    /// Goes on from the receipt read for `purpose`.
+    fn receipt_read(&mut self, purpose: ReceiptFor, found: bool) -> FinalNext {
+        match (purpose, found) {
+            (ReceiptFor::Commit, true) => self.next_task(),
+            (ReceiptFor::Commit, false) => {
+                let read = read_job_record(self.scope.job_id);
+                self.call(Step::TableRecord, IoCall::child(read))
+            }
+            (ReceiptFor::CancelFirst, false) => self.stop_attempt(StopFor::Cancel),
+            // The receipt settles the job with the output record its run stored before the commit.
+            (_, true) => {
+                let epoch = self.scope.fence.attempt_epoch;
+                let read = read_attempt_control(self.scope.job_id, epoch);
+                self.call(Step::ReceiptControl, IoCall::child(read))
+            }
+            (ReceiptFor::Cancelled, false) => self.end_cancelled(),
+            (ReceiptFor::Settle, false) => {
+                self.park(JobError::retryable("the table job receipt is not readable"))
+            }
+        }
+    }
+
+    fn end_cancelled(&mut self) -> FinalNext {
+        let bucket = &self.scope.bucket;
+        let result = execution_result(bucket, None, Vec::new(), LogTails::default());
+        self.end(RunEnding::Cancel { result })
+    }
+
+    /// Commits the table job as the attempt this run holds, on this node.
+    fn commit_table(&mut self, record: JobRecord) -> FinalNext {
+        let scope = self.scope.clone();
+        let Some(job) = scope.spec.table_job.clone() else {
+            return self.fail_or_park(JobError::permanent("the run is no table job"));
+        };
+        let Some(ids) = scope.wiring.serving.map(|(node, realm)| (realm, node)) else {
+            return self.park(JobError::retryable("the node serves no realm yet"));
+        };
+        // The stored result names the exact versions this attempt wrote to its workspace.
+        let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
+            return self.park(JobError::retryable("the table job has no stored outputs"));
+        };
+        let outputs = (outputs.iter())
+            .filter(|output| output.bucket == job.workspace)
+            .map(|output| (output.key.clone(), output.version_id))
+            .collect();
+        let finish = TableFinish {
+            job_id: scope.job_id,
+            token: scope.token,
+            attempt: scope.fence.attempt_epoch,
+            created_by: record.created_by,
+            job,
+            outputs,
+        };
+        let routing = scope.wiring.routing.clone();
+        let commit = FinishTableOperation::new(finish, ids, routing);
+        self.call(Step::Table, IoCall::child(commit))
+    }
+
+    fn table_committed(&mut self, answer: Result<(), FinishError>) -> FinalNext {
+        let job_id = self.scope.job_id;
+        match answer {
+            Ok(()) => self.next_task(),
+            Err(FinishError::Cancelled) => self.stop_attempt(StopFor::Cancel),
+            Err(FinishError::ClaimLost) => {
+                info!(job_id = %job_id, "Table commit superseded by another attempt");
+                Ok(Next::Done(()))
+            }
+            Err(FinishError::Refused(reason)) => {
+                warn!(job_id = %job_id, %reason, "Table commit refused; failing");
+                let message = format!("table commit refused: {reason}");
+                self.fail_or_park(JobError::permanent(message))
+            }
+            Err(FinishError::Retry(reason)) => {
+                let message = format!("table commit not done: {reason}");
+                self.park(JobError::retryable(message))
+            }
         }
     }
 
@@ -515,7 +654,7 @@ impl FinalizeOperation {
 
     fn judge(&mut self, cancel_requested: bool, status: AttemptStatus) -> FinalNext {
         match cancel_requested {
-            true => self.stop_attempt(StopFor::Cancel),
+            true => self.cancel(),
             false => self.plan_status(status),
         }
     }
@@ -536,7 +675,8 @@ impl Operation for FinalizeOperation {
                 let read = read_job_record(scope.job_id);
                 self.call(Step::Intent(Box::new(result)), IoCall::child(read))
             }
-            Some(FinalizeGoal::Cancel) | None => self.stop_attempt(StopFor::Cancel),
+            Some(FinalizeGoal::Cancel) | None => self.cancel(),
+            Some(FinalizeGoal::Committed) => self.read_receipt(ReceiptFor::Settle),
             Some(FinalizeGoal::Session(reason)) => self.stop_attempt(StopFor::Session(reason)),
             Some(FinalizeGoal::Walltime) => self.stop_attempt(StopFor::Walltime),
         }
@@ -546,11 +686,11 @@ impl Operation for FinalizeOperation {
         let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, Step::Last) {
             Step::Intent(attempt) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                let cancel_requested = record
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| record.cancel_requested);
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let cancel_requested = record.is_some_and(|record| record.cancel_requested);
                 self.intent_read(cancel_requested, *attempt)
             }
             Step::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
@@ -632,12 +772,11 @@ impl Operation for FinalizeOperation {
                 }
             },
             Step::ExportIntent(error) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                match record
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| record.cancel_requested)
-                {
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(read) => return self.park(unreadable(read)),
+                };
+                match record.is_some_and(|record| record.cancel_requested) {
                     true => {
                         info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
                         self.cancel_capture()
@@ -741,25 +880,30 @@ impl Operation for FinalizeOperation {
                 _ => self.park(*error),
             },
             Step::Progress(payload) => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                let progress = record
-                    .ok()
-                    .flatten()
-                    .map_or_else(|| JobProgress::new("phases"), |record| record.progress);
+                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+                    Ok(record) => record,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let progress =
+                    record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
                 let success = RunSuccess {
-                    result: *payload,
+                    result: (*payload).clone(),
                     progress,
                     now_ms: self.now_ms,
                 };
                 let write = complete_execution(scope.job_id, scope.token, success);
-                self.call(Step::Completed, IoCall::child(write))
+                self.call(Step::Completed(payload), IoCall::child(write))
             }
-            Step::Completed => {
+            Step::Completed(payload) => {
                 match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
                     Ok(ExecutionCompleteOutcome::Completed(record)) => {
                         let settle = scope.settle(self.now_ms);
                         let announce = AnnounceTerminalOperation::new(record, settle);
                         self.call(Step::Last, IoCall::child(announce))
+                    }
+                    // A table job is committed by now, so a late cancel settles it as succeeded.
+                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
+                        self.end(RunEnding::Complete { result: *payload })
                     }
                     Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
                         *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
@@ -770,6 +914,33 @@ impl Operation for FinalizeOperation {
                         Ok(Next::Done(()))
                     }
                 }
+            }
+            Step::Receipt(purpose) => {
+                let found = receipt_found(result)?;
+                self.receipt_read(purpose, found)
+            }
+            Step::ReceiptControl => {
+                let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
+                    Ok(read) => read,
+                    Err(error) => return self.park(unreadable(error)),
+                };
+                let Some(digest) = read.and_then(|control| control.output_record) else {
+                    return self.park(JobError::retryable(
+                        "the committed run has no output record",
+                    ));
+                };
+                let mut result =
+                    execution_result(&scope.bucket, Some(0), Vec::new(), LogTails::default());
+                name_output_record(&mut result, digest);
+                self.end(RunEnding::Complete { result })
+            }
+            Step::TableRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
+                Ok(Some(record)) => self.commit_table(record),
+                _ => self.park(JobError::retryable("table job lookup failed")),
+            },
+            Step::Table => {
+                let answer = result.child::<(), FinishError>()?;
+                self.table_committed(answer)
             }
             Step::Last => {
                 if let Err(error) = result.child::<(), IoError>()? {

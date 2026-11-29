@@ -1050,6 +1050,7 @@ pub async fn spawn_node(realm_id: RealmId, kind: RealmNodeKind) -> TestResult<Te
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
 
     let incoming = initialize_incoming_fixture(context.clone());
@@ -1597,12 +1598,19 @@ pub async fn spawn_node_with(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
 
     let shutdown = Shutdown::new();
     let incoming = if hold_shutdown {
         let limits = RoCrateLimits::default();
-        initialize_net_holder(context.clone(), limits, JobsRuntime::new(), &shutdown);
+        initialize_net_holder(
+            context.clone(),
+            limits,
+            Default::default(),
+            JobsRuntime::new(),
+            &shutdown,
+        );
         None
     } else {
         initialize_incoming_fixture(context.clone())
@@ -1995,11 +2003,18 @@ pub async fn spawn_replica_with(
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: Some(jobs_runtime.clone()),
+        query_handle: None,
     });
     let shutdown = Shutdown::new();
     let incoming = if holder {
         let limits = RoCrateLimits::default();
-        initialize_net_holder(context.clone(), limits, jobs_runtime.clone(), &shutdown);
+        initialize_net_holder(
+            context.clone(),
+            limits,
+            Default::default(),
+            jobs_runtime.clone(),
+            &shutdown,
+        );
         None
     } else {
         initialize_incoming_fixture(context.clone())

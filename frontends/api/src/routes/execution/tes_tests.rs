@@ -867,6 +867,8 @@ fn maps_states() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
     let mut record = execution_record(JobId::from_bytes([1u8; 16]), user(2), spec());
     let cases = [
@@ -1066,6 +1068,8 @@ fn family_fixture() -> aruna_ops_work::jobs::lifecycle::report::FamilyReport {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
     payload.name = Some("family task".to_string());
     let spec = LogicalJobSpec {
@@ -1462,6 +1466,20 @@ fn rejects_plugin_tag() {
 }
 
 #[test]
+fn tags_never_commit() {
+    // Only the table job routes set the field that makes the node commit a job into a table;
+    // a task tag of any name stays a visible tag.
+    let mut task = sample_task(Ulid::from_bytes([5u8; 16]));
+    task.tags.insert(
+        "aruna-engine.org/table-commit".to_string(),
+        "{}".to_string(),
+    );
+
+    let (spec, _) = map_execution_spec(&task, None, ExecutionTarget::Realm).unwrap();
+    assert!(spec.table_job.is_none());
+}
+
+#[test]
 fn rejects_workflow_tag() {
     let mut task = sample_task(Ulid::from_bytes([5u8; 16]));
     task.tags.insert(
@@ -1495,6 +1513,8 @@ fn projects_full_command() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
     let record = execution_record(JobId::from_bytes([3u8; 16]), user(2), spec.clone());
     let task = project_task(
@@ -2068,6 +2088,8 @@ fn projects_input_identity() {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     };
     let spec = ExecutionSpec {
         inputs: vec![InputSelection {

@@ -10,6 +10,7 @@ mod keepalive;
 mod post;
 mod response;
 
+use crate::s3::query_keys::QueryKeys;
 use body::DeleteObjectsBody;
 
 use self::activity::{
@@ -565,6 +566,8 @@ pub struct S3Server {
     capture_limit: Arc<Semaphore>,
     trusted_proxies: Arc<Vec<ipnet::IpNet>>,
     timeouts: S3ServerTimeouts,
+    query_keys: QueryKeys,
+    query_access: bool,
 }
 
 #[derive(Clone)]
@@ -657,6 +660,8 @@ impl S3Server {
                 node_id,
                 encryption_key: encryption_key.clone(),
                 rate_limits: rate_limits.clone(),
+                query_keys: QueryKeys::default(),
+                query_access: false,
             },
         )?;
 
@@ -684,7 +689,30 @@ impl S3Server {
             capture_limit: Arc::new(Semaphore::new(body::DELETE_CAPTURE_LIMIT)),
             trusted_proxies: Arc::new(Vec::new()),
             timeouts: S3ServerTimeouts::default(),
+            query_keys: QueryKeys::default(),
+            query_access: false,
         })
+    }
+
+    fn auth_provider(&self, rate_limits: Arc<crate::rate_limit::ApiRateLimits>) -> AuthProvider {
+        AuthProvider {
+            driver_ctx: self.driver_ctx.clone(),
+            realm_id: self.realm_id,
+            node_id: self.node_id,
+            encryption_key: self.encryption_key.clone(),
+            rate_limits,
+            query_keys: self.query_keys.clone(),
+            query_access: self.query_access,
+        }
+    }
+
+    /// Shares the node's query credentials; only a listener built with `accept` takes them, and
+    /// that one serves the loopback address of query workers alone.
+    pub fn with_query_keys(mut self, keys: QueryKeys, accept: bool) -> Result<Self, S3ServerError> {
+        (self.query_keys, self.query_access) = (keys, accept);
+        let provider = self.auth_provider(self.rate_limits.clone());
+        self.s3service = build_s3_service(&self.aruna_service, &self.domain, provider)?;
+        Ok(self)
     }
 
     /// Installs operator-configured listener deadlines; the defaults apply when
@@ -721,17 +749,8 @@ impl S3Server {
         limits: crate::rate_limit::ApiRateLimits,
     ) -> Result<Self, S3ServerError> {
         let rate_limits = Arc::new(limits);
-        self.s3service = build_s3_service(
-            &self.aruna_service,
-            &self.domain,
-            AuthProvider {
-                driver_ctx: self.driver_ctx.clone(),
-                realm_id: self.realm_id,
-                node_id: self.node_id,
-                encryption_key: self.encryption_key.clone(),
-                rate_limits: rate_limits.clone(),
-            },
-        )?;
+        let provider = self.auth_provider(rate_limits.clone());
+        self.s3service = build_s3_service(&self.aruna_service, &self.domain, provider)?;
         self.rate_limits = rate_limits;
         Ok(self)
     }
@@ -1167,6 +1186,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let mut builder = S3ServiceBuilder::new(TestS3);
         let mut auth = s3s::auth::SimpleAuth::from_single("TOKENKEY", "signing-secret");
@@ -1533,6 +1553,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("local addr");
@@ -1598,6 +1619,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let address = listener.local_addr().expect("local addr");
@@ -1660,6 +1682,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let node_id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
         let server = S3Server::new(
@@ -1724,6 +1747,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let node_id = iroh::SecretKey::from_bytes(&[0x56; 32]).public();
         let server = S3Server::new(
@@ -1786,6 +1810,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let node_id = iroh::SecretKey::from_bytes(&[0x57; 32]).public();
         let server = S3Server::new(

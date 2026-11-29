@@ -15,7 +15,8 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BUCKET_CREATION_KEYSPACE, GROUP_KEYSPACE, S3_BUCKET_KEYSPACE,
-    STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, STORAGE_ROUTING_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+    TABLE_GROUP_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{StagedCall, outside_answer, read_row};
@@ -26,6 +27,7 @@ use aruna_core::structs::storage::backend_import::PLAIN_PATTERN;
 use aruna_core::structs::storage::blob::{BackendRef, BucketInfo};
 use aruna_core::structs::storage::group_backend::{GroupStorage, template_bucket, valid_bucket};
 use aruna_core::structs::storage::routing::{GroupStorageRouting, RoutingTarget};
+use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, group_key};
 use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::types::{Key, Value};
 use aruna_ops_identity::groups::backends::backend_key;
@@ -61,6 +63,8 @@ pub enum CreateBucketError {
     UsageUpdateError(#[from] UsageUpdateError),
     #[error("CreateBucket failed")]
     CreateBucketFailed,
+    #[error("a table bucket cannot be distributed")]
+    TableDistributed,
 }
 
 impl From<IoError> for CreateBucketError {
@@ -90,6 +94,8 @@ pub struct CreateBucketOperation {
     preflight: bool,
     /// The provider bucket ensured before the transaction, and whether Aruna created it.
     ensured: Option<(ulid::Ulid, String, bool)>,
+    /// Registers the bucket as a table bucket in its creation transaction.
+    table: bool,
 }
 
 /// Rules one scan page of the automatic link check reads.
@@ -110,7 +116,14 @@ impl CreateBucketOperation {
             provider: None,
             preflight: false,
             ensured: None,
+            table: false,
         }
+    }
+
+    /// Creates a table bucket: its registration commits with the bucket, bound to its incarnation.
+    pub fn as_table(mut self) -> Self {
+        self.table = true;
+        self
     }
 
     /// Links a new bucket to its own provider bucket when the group default storage sets a
@@ -311,11 +324,38 @@ impl CreateBucketOperation {
         let bytes = self.bucket_info.to_bytes()?;
         self.state = CreateBucketState::CreateBucket;
         let key: Key = self.bucket.as_bytes().into();
-        let creation = creation.to_vec();
-        Ok(Next::Call(IoCall::Write(vec![
+        let mut writes = vec![
             (S3_BUCKET_KEYSPACE.to_string(), key.clone(), bytes.into()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), key, creation.into()),
-        ])))
+            (
+                BUCKET_CREATION_KEYSPACE.to_string(),
+                key,
+                creation.to_vec().into(),
+            ),
+        ];
+        if self.table {
+            if self.bucket_info.distribution.is_some() {
+                return Err(CreateBucketError::TableDistributed);
+            }
+            let table = TableBucket {
+                incarnation: u128::from_be_bytes(creation),
+                created_at_ms: self.now_ms,
+                created_by: self.bucket_info.created_by,
+            };
+            let row = (
+                TABLE_BUCKET_KEYSPACE.to_string(),
+                bucket_key(&self.bucket).into(),
+            );
+            writes.push((row.0, row.1, table.to_bytes()?.into()));
+            // The group's listing pages this index, never another group's registrations.
+            let index = group_key(self.bucket_info.group_id, &self.bucket);
+            let index = (
+                TABLE_GROUP_KEYSPACE.to_string(),
+                index.into(),
+                Vec::new().into(),
+            );
+            writes.push(index);
+        }
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 
     fn handle_bucket_created(&mut self) -> Turn {
@@ -785,6 +825,61 @@ mod mapped_tests {
                 if writes[0].0 == S3_BUCKET_KEYSPACE
         ));
     }
+
+    #[test]
+    fn tables_register_together() {
+        // A table bucket writes its registration, bound to the new incarnation, and its group
+        // index with the bucket row.
+        let create = CreateBucketOperation::new("x".to_string(), info()).as_table();
+        let (mut operation, _) = Stepper::new(create);
+        let txn_id = TxnId::default();
+        operation.step(Event::Storage(StorageEvent::TransactionStarted { txn_id }));
+        let effects = operation.step(batch(vec![None, None]));
+        let [Effect::Storage(StorageEffect::BatchWrite { writes, .. })] = effects.as_slice() else {
+            panic!("one write: {effects:?}")
+        };
+        let spaces: Vec<&str> = writes.iter().map(|write| write.0.as_str()).collect();
+        let expected = [
+            S3_BUCKET_KEYSPACE,
+            BUCKET_CREATION_KEYSPACE,
+            TABLE_BUCKET_KEYSPACE,
+            TABLE_GROUP_KEYSPACE,
+        ];
+        assert_eq!(spaces, expected);
+        let creation: [u8; 16] = writes[1].2.as_ref().try_into().unwrap();
+        let table = TableBucket::from_bytes(&writes[2].2).unwrap();
+        assert_eq!(table.incarnation, u128::from_be_bytes(creation));
+        assert_eq!(writes[3].1.as_ref(), group_key(GROUP, "x").as_slice());
+    }
+
+    #[test]
+    fn distributed_tables_refused() {
+        // A table bucket is never distributed, so such a create fails before it writes.
+        let mut distributed = info();
+        distributed.distribution = Some(
+            aruna_core::structs::storage::distribution::DistributionBinding {
+                set_id: Ulid::from_bytes([5; 16]),
+                member_id: Ulid::from_bytes([6; 16]),
+                incarnation: 0,
+                revision: Default::default(),
+            },
+        );
+        let create = CreateBucketOperation::new("x".to_string(), distributed).as_table();
+        let (mut operation, _) = Stepper::new(create);
+        let txn_id = TxnId::default();
+        operation.step(Event::Storage(StorageEvent::TransactionStarted { txn_id }));
+        let effects = operation.step(batch(vec![None, None]));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Storage(StorageEffect::BatchWrite { .. }))),
+            "{effects:?}"
+        );
+        assert!(matches!(
+            operation.finish(),
+            Err(CreateBucketError::TableDistributed)
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -811,6 +906,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket_info = BucketInfo {
@@ -848,6 +944,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let bucket_info = BucketInfo {
@@ -894,6 +991,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         // A replicated recreation carries the same record, creation time included.
         let bucket_info = BucketInfo {
@@ -950,6 +1048,7 @@ mod test {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         let binding = aruna_core::structs::storage::distribution::DistributionBinding {
             set_id: Ulid::generate(),

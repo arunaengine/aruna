@@ -69,6 +69,8 @@ pub struct NodeResources {
     /// settings; listener assembly consumes this instead of rereading the
     /// environment.
     pub(crate) session_s3: Option<std::net::SocketAddr>,
+    /// The bound loopback socket of query workers, served with the other listeners.
+    pub(crate) query: Option<crate::startup::query::PendingQuery>,
     pub(crate) monitoring: Arc<MonitoringState>,
     pub(crate) ops_handle: tokio::task::JoinHandle<()>,
     /// The SMB and NFS settings, which the resolved configuration does not carry.
@@ -94,6 +96,7 @@ struct Acquired {
     task_queues: Option<TaskQueues>,
     usage_counters_rebuilt: bool,
     session_s3: Option<std::net::SocketAddr>,
+    query: Option<crate::startup::query::PendingQuery>,
 }
 
 impl Acquired {
@@ -119,6 +122,7 @@ impl Acquired {
             task_queues: None,
             usage_counters_rebuilt: false,
             session_s3: None,
+            query: None,
         }
     }
 
@@ -142,6 +146,7 @@ impl Acquired {
             smb: None,
             nfs: None,
             https: None,
+            query: None,
             monitoring: self.monitoring,
             task_handle: self.task_handle,
             jobs_runtime: self.jobs_runtime,
@@ -184,6 +189,7 @@ impl Acquired {
                 .expect("acquisition builds the task queues"),
             usage_counters_rebuilt: self.usage_counters_rebuilt,
             session_s3: self.session_s3,
+            query: self.query,
             monitoring: self
                 .monitoring
                 .expect("acquisition builds the monitoring state"),
@@ -550,6 +556,14 @@ async fn fill(
     stopped(stop)?;
 
     let vfs_handle = open_vfs(vfs, config)?;
+    #[cfg(feature = "query")]
+    let query_handle = {
+        let (runner, pending) = crate::startup::query::bind(config).await?;
+        acquired.query = Some(pending);
+        Some(runner)
+    };
+    #[cfg(not(feature = "query"))]
+    let query_handle = None;
     let (http, policy) = blob_handle.repository_client();
     let driver_ctx = Arc::new(DriverContext {
         storage_handle: acquired.storage_handle.clone(),
@@ -561,6 +575,7 @@ async fn fill(
         outbound_handle: Some(aruna_egress::OutboundHandle::new(http, policy)),
         vfs_handle,
         jobs_runtime: Some(acquired.jobs_runtime.clone()),
+        query_handle,
     });
     // The driver context and the monitoring refresher it feeds are owned before
     // the ops listener can fail to bind.
@@ -627,10 +642,14 @@ async fn fill(
         stopped(stop)?;
     }
 
+    acquired
+        .jobs_runtime
+        .set_disabled(config.disabled_features.clone());
     // Bind compute reconciliation before startup recovery.
     initialize_net_holder(
         driver_ctx.clone(),
         config.rocrate_limits.clone(),
+        config.disabled_features.clone(),
         acquired.jobs_runtime.clone(),
         &acquired.shutdown,
     );

@@ -979,6 +979,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         });
         let realm_id = RealmId::from_bytes([7u8; 32]);
         let member = UserId::local(Ulid::from_bytes([8u8; 16]), realm_id);

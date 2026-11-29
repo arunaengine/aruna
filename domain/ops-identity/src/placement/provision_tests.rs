@@ -41,6 +41,7 @@ fn with_storage(storage_handle: StorageHandle) -> DriverContext {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
         task_handle: None,
         compute_handle: None,
     }

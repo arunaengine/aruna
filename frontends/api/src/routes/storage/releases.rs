@@ -159,6 +159,8 @@ pub async fn publish_release(
         bearer: bearer.as_ref().map(|bearer| bearer.as_str().to_string()),
         key: request.key.clone(),
         spec,
+        table: None,
+        exact: None,
     };
     let published = drive(
         release_publish::PublishReleaseOperation::new(

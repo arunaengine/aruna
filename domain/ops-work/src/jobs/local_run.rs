@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::{BTreeSet, VecDeque};
+
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::ResourceEnvelope;
 use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect};
@@ -15,6 +17,7 @@ use aruna_core::structs::execution::job::input::{
     ExecutionSpec, InputMode, InputSource, JobPayload, OutputDestination, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::execution::job::local::{JobRecord, LocalAdmission, WorkspaceMode};
+use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
@@ -22,10 +25,12 @@ use tracing::warn;
 use ulid::Ulid;
 
 use crate::jobs::device_admission::{BackendAdmission, select_offer};
+use crate::jobs::lifecycle::written_buckets;
 use crate::jobs::store::list_jobs::{ListJobsError, ListJobsOperation};
 use crate::jobs::submit::execution::{ExecutionSubmission, SubmitExecutionOperation};
 use crate::jobs::workflow::compute::{compute_answer, compute_call};
 use aruna_core::job_request::{SubmitJobError, SubmitJobResult};
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use aruna_ops_data::s3::object::head::{
     HeadObjectError, HeadObjectInput, HeadObjectOperation, HeadObjectResult,
 };
@@ -94,6 +99,8 @@ fn unavailable(error: impl std::fmt::Display) -> LocalExecutionError {
 enum RunStep {
     Config,
     Drain,
+    /// The guards of the buckets the run writes that are left after the one asked.
+    Guard(VecDeque<String>),
     Offers,
     Admission,
     /// The head of the input at `index`, requested at `version` when the run named one.
@@ -116,6 +123,8 @@ pub struct LocalRunOperation {
     /// The chosen backend's concurrency ceiling, which bounds this owner's active runs.
     active_cap: Option<u32>,
     admission: Option<LocalAdmission>,
+    /// The features this device's operator turned off.
+    disabled: BTreeSet<Feature>,
     now_ms: u64,
     step: RunStep,
 }
@@ -127,9 +136,16 @@ impl LocalRunOperation {
             serving,
             active_cap: None,
             admission: None,
+            disabled: BTreeSet::new(),
             now_ms: 0,
             step: RunStep::Config,
         }
+    }
+
+    /// Refuses the run where this device's operator or the realm turned runs off.
+    pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     /// Chooses the backend; with none, the first backend's reason refuses the run.
@@ -158,8 +174,22 @@ impl LocalRunOperation {
         if owner != self.config.owner {
             return Err(LocalExecutionError::NotOwner);
         }
+        let group = self.config.spec.group_id;
+        if !resolve(realm, &self.disabled, Feature::Runs, Some(&group)).on {
+            return Err(SubmitJobError::RunsOff.into());
+        }
         self.step = RunStep::Drain;
         Ok(Next::Call(IoCall::child(DrainStateOperation::new())))
+    }
+
+    /// Refuses a run that writes a table bucket before it takes a backend, one bucket per turn.
+    fn guard(&mut self, mut buckets: VecDeque<String>) -> RunTurn {
+        let Some(bucket) = buckets.pop_front() else {
+            self.step = RunStep::Offers;
+            return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
+        };
+        self.step = RunStep::Guard(buckets);
+        Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))))
     }
 
     /// Refuses at submit time what staging could only discover mid-run: other-node inputs are
@@ -276,8 +306,21 @@ impl Operation for LocalRunOperation {
                     return Err(LocalExecutionError::Paused);
                 }
                 local_staging(&self.config.spec, self.config.workspace_mode)?;
-                self.step = RunStep::Offers;
-                Ok(Next::Call(compute_call(ComputeEffect::Offers)))
+                self.guard(written_buckets(&self.config.spec, None, None))
+            }
+            RunStep::Guard(_) => {
+                let RunStep::Guard(buckets) = std::mem::replace(&mut self.step, RunStep::Offers)
+                else {
+                    return Err(unavailable("the run lost its bucket checks"));
+                };
+                match result.child::<(), BucketGuardError>()? {
+                    // Offered directories keep the write rules of their own paths.
+                    Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(buckets),
+                    Err(BucketGuardError::TableBucket(bucket)) => {
+                        Err(SubmitJobError::TableBucket(bucket).into())
+                    }
+                    Err(error) => Err(unavailable(error)),
+                }
             }
             RunStep::Offers => self.select(compute_answer(result)?),
             RunStep::Admission => {
@@ -645,6 +688,43 @@ mod tests {
         let mut refused = local_run(run_config(node(1), owner(2)));
         let walltime = LocalExecutionError::Refused(RejectionVerdict::WalltimeLimit);
         assert_eq!(offered(&mut refused, vec![short]), Err(walltime));
+    }
+
+    #[test]
+    fn runs_off_refused() {
+        // A device whose operator turned runs off refuses its owner's run once it read the realm.
+        let (local, caller) = (node(1), owner(2));
+        let device = realm_config(local, RealmNodeKind::User { owner: caller });
+        let disabled = BTreeSet::from([Feature::Runs]);
+        let mut run = local_run(run_config(local, caller)).with_disabled(disabled);
+        run.first().unwrap();
+        let config = outcome::<RealmConfigDocument, GetConfigError>(Ok(device));
+        let refused = LocalExecutionError::Submit(SubmitJobError::RunsOff);
+        assert_eq!(run.next(config), Err(refused));
+    }
+
+    #[test]
+    fn table_outputs_refused() {
+        // A run whose output lands in a table bucket is refused before it takes a backend.
+        let mut config = run_config(node(1), owner(2));
+        config.spec.file_outputs.push(OutputSelection {
+            container_path: "/out/rows.parquet".to_string(),
+            path_prefix: None,
+            destination_node_id: None,
+            destination: OutputDestination::S3 {
+                bucket: "lake".to_string(),
+                key: "rows.parquet".to_string(),
+            },
+            name: None,
+            description: None,
+        });
+        let mut run = local_run(config);
+        run.step = RunStep::Drain;
+        let guard = IoCall::child(BucketGuardOperation::new("lake"));
+        assert_eq!(run.next(drain(false)), Ok(Next::Call(guard)));
+        let refused = outcome::<(), _>(Err(BucketGuardError::TableBucket("lake".into())));
+        let table = SubmitJobError::TableBucket("lake".to_string());
+        assert_eq!(run.next(refused), Err(LocalExecutionError::Submit(table)));
     }
 
     #[test]

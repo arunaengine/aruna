@@ -1087,6 +1087,7 @@ async fn net_context(storage: StorageHandle) -> (Arc<DriverContext>, aruna_p2p::
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     (context, net)
 }
@@ -1979,6 +1980,7 @@ fn compute_context(storage: StorageHandle) -> Arc<DriverContext> {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     })
 }
 

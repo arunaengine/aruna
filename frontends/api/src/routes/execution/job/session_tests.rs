@@ -202,6 +202,8 @@ fn session_spec() -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: CollisionPolicy::default(),
+        target_node_id: None,
+        table_job: None,
     }
 }
 
@@ -225,6 +227,7 @@ async fn build_node(owner: UserId) -> (TempDir, Arc<ServerState>, JobId, DuplexS
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     });
     let job_id = JobId::from_bytes([3u8; 16]);
     let mut record = JobRecord::new(

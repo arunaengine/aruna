@@ -108,6 +108,7 @@ pub(crate) fn request(inputs: Vec<ResolvedInput>) -> PlanRequest {
         group_id: Ulid::from_bytes([3u8; 16]),
         executor_constraint: None,
         backend: None,
+        target_node_id: None,
         required_labels: Vec::new(),
         staging: StagingMode::Files,
         network: NetworkAccess::Isolated,

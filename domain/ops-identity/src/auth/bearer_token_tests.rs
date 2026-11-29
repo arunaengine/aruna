@@ -93,6 +93,38 @@ fn checks_saved_grant() {
 }
 
 #[test]
+fn lasting_grants_revocable() {
+    // A job's grant outlives its token, but a revocation made while the token lived refuses it
+    // past the token's expiry too, and the grant ends once its revocation entry may lapse.
+    let realm = RealmId::from_bytes([1; 32]);
+    let user = UserId::local(ulid::Ulid::from_parts(5, 5), realm);
+    let expired = grant(realm, None, FIXED_NOW - 3_600);
+    let check = |config: &RealmConfigDocument, now: u64| {
+        let mut operation = GrantValidOperation::new(&expired, &user).lasting();
+        operation.stamp(now * 1000);
+        match operation.first() {
+            Ok(Next::Done(valid)) => valid,
+            _ => matches!(operation.next(config_row(config)), Ok(Next::Done(true))),
+        }
+    };
+    let mut config = RealmConfigDocument::new(realm, Vec::new(), 2);
+    assert!(check(&config, FIXED_NOW));
+    let mut plain = GrantValidOperation::new(&expired, &user);
+    plain.stamp(FIXED_NOW * 1000);
+    assert!(matches!(plain.first(), Ok(Next::Done(false))));
+    config.revoked_tokens.push(TokenRevocation {
+        token_hash: "hash".to_string(),
+        expires_at: aruna_core::auth::token_revocation_expiry(expired.expires_at_secs),
+    });
+    assert!(!check(&config, FIXED_NOW));
+    let lapsed = expired.expires_at_secs + aruna_core::auth::LASTING_GRANT_SECS + 1;
+    assert!(!check(
+        &RealmConfigDocument::new(realm, Vec::new(), 2),
+        lapsed
+    ));
+}
+
+#[test]
 fn linked_grant_resolves() {
     // A grant through a linked login holds only while the link names its user.
     let realm = RealmId::from_bytes([1; 32]);

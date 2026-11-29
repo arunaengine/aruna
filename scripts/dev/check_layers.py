@@ -133,6 +133,8 @@ CRATE_TARGETS = {
     "aruna-workflow": ("aruna-core", "aruna-compute", "aruna-workflow-contract"),
     "aruna-rdf-graph": ("aruna-core",),
     "aruna-egress": ("aruna-core",),
+    # DataFusion and Iceberg for query workers; only the node reaches it, operations use the effect.
+    "aruna-query": ("aruna-core",),
     # Test helpers that drive operations; only dev-dependencies name it.
     "aruna-test-harness": (
         "aruna-core",

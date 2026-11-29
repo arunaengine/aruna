@@ -115,6 +115,8 @@ fn spec(output_prefixes: Vec<String>) -> ExecutionSpec {
         workspace_outputs: Vec::new(),
         output_prefixes,
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     }
 }
 
@@ -418,6 +420,7 @@ async fn credential_fixture() -> CredentialFixture {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let job_id = JobId::from_bytes([4; 16]);
     let record = JobRecord::new(
@@ -785,6 +788,7 @@ async fn rejects_oversized_mounts() {
         outbound_handle: None,
         vfs_handle: None,
         jobs_runtime: None,
+        query_handle: None,
     };
     let realm_id = RealmId([1; 32]);
     let user_id = UserId::local(Ulid::from_bytes([2; 16]), realm_id);

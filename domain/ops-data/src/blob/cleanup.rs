@@ -11,8 +11,8 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLEANUP_CURSOR_KEYSPACE, COPY_OWNER_KEYSPACE,
-    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE,
-    UPLOAD_PART_KEYSPACE,
+    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, outside_call, read_row};
@@ -25,7 +25,8 @@ use aruna_core::structs::storage::blob::{
     WriteOwner,
 };
 use aruna_core::structs::storage::multipart::{
-    COMPLETION_DEADLINE_MS, MultipartPart, MultipartPartKey, MultipartUpload, MultipartUploadStatus,
+    COMPLETION_DEADLINE_MS, MultipartPart, MultipartPartKey, MultipartUpload,
+    MultipartUploadStatus, receipt_expiry_parts,
 };
 use aruna_core::types::{Key, Value};
 use tracing::{error, warn};
@@ -316,6 +317,8 @@ impl Operation for RemovedBackendOperation {
 pub struct UploadSweepOutcome {
     pub aborted: usize,
     pub failed: usize,
+    /// Completion receipts past their time that the sweep dropped.
+    pub receipts: usize,
 }
 
 /// An upload no client will finish: an `Open` record past its TTL, a `Completing` one whose
@@ -347,6 +350,13 @@ pub struct SweepUploadsOperation {
     /// The upload being aborted, with the status the scan saw.
     aborting: Option<(Ulid, MultipartUploadStatus)>,
     outcome: UploadSweepOutcome,
+    /// The receipt expiry index, paged once the stale uploads are handled, due rows first.
+    receipts: PrefixPages,
+    receipt_pass: bool,
+    /// The index reached a receipt that is not due yet, so no later row is due either.
+    receipts_later: bool,
+    /// Expired receipts the delete in flight removes.
+    dropping: Option<usize>,
 }
 
 impl SweepUploadsOperation {
@@ -358,12 +368,50 @@ impl SweepUploadsOperation {
             stale: VecDeque::new(),
             aborting: None,
             outcome: UploadSweepOutcome::default(),
+            receipts: PrefixPages::new(RECEIPT_EXPIRY_KEYSPACE, Vec::new(), CLEANUP_PAGE_SIZE),
+            receipt_pass: false,
+            receipts_later: false,
+            dropping: None,
         }
+    }
+
+    fn next_receipts(&mut self) -> Turn<UploadSweepOutcome> {
+        if self.receipts.done() || self.receipts_later {
+            return Ok(Next::Done(std::mem::take(&mut self.outcome)));
+        }
+        Ok(Next::Call(self.receipts.call()))
+    }
+
+    /// Deletes the page's due receipts with their index rows, up to the first that is not due.
+    fn receipts_read(&mut self, rows: Vec<(Key, Value)>) -> Turn<UploadSweepOutcome> {
+        let mut expired = Vec::new();
+        for (key, _) in rows {
+            match receipt_expiry_parts(&key) {
+                Some((due, _)) if due > self.now_ms => {
+                    self.receipts_later = true;
+                    break;
+                }
+                Some((_, receipt)) => {
+                    let receipt = Key::from(receipt.to_vec());
+                    expired.push((UPLOAD_RECEIPT_KEYSPACE.to_string(), receipt));
+                }
+                None => warn!("Dropping a malformed receipt expiry row"),
+            }
+            expired.push((RECEIPT_EXPIRY_KEYSPACE.to_string(), key));
+        }
+        if expired.is_empty() {
+            return self.next_receipts();
+        }
+        let receipts = expired.iter();
+        let receipts = receipts.filter(|(space, _)| space == UPLOAD_RECEIPT_KEYSPACE);
+        self.dropping = Some(receipts.count());
+        Ok(Next::Call(IoCall::Delete(expired)))
     }
 
     fn next_abort(&mut self) -> Turn<UploadSweepOutcome> {
         let Some(record) = self.stale.pop_front() else {
-            return Ok(Next::Done(std::mem::take(&mut self.outcome)));
+            self.receipt_pass = true;
+            return self.next_receipts();
         };
         let upload_id = record.upload_id;
         let mut abort = AbortUploadOperation::new(AbortUploadInput {
@@ -408,6 +456,15 @@ impl Operation for SweepUploadsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Turn<UploadSweepOutcome> {
+        if let Some(dropped) = self.dropping.take() {
+            result.done()?;
+            self.outcome.receipts = self.outcome.receipts.saturating_add(dropped);
+            return self.next_receipts();
+        }
+        if self.receipt_pass {
+            let rows = self.receipts.take(result)?;
+            return self.receipts_read(rows);
+        }
         let Some((upload_id, status)) = self.aborting.take() else {
             let rows = self.pages.take(result)?;
             return self.page_read(rows);
@@ -1176,6 +1233,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         (dir, storage, context)
     }
@@ -1239,6 +1297,80 @@ mod tests {
             .await
             .unwrap();
         values.len()
+    }
+
+    #[tokio::test]
+    async fn sweep_drops_receipts() {
+        use super::SweepUploadsOperation;
+        use aruna_core::keyspaces::{RECEIPT_EXPIRY_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE};
+        use aruna_core::structs::storage::multipart::{
+            MultipartChecksumType, UploadReceipt, UploadReceiptKey, receipt_expiry_key,
+        };
+        let (_dir, storage, context) = setup_context();
+        let BlobCleanupWork::DeleteBlob { location } =
+            BlobCleanupWork::from_bytes(&delete_work()).unwrap()
+        else {
+            unreachable!()
+        };
+        let receipt = |expires_at_ms| UploadReceipt {
+            parts_digest: [1u8; 32],
+            version_id: Ulid::from_parts(2, 2),
+            location: location.clone(),
+            checksum_type: MultipartChecksumType::FullObject,
+            response_hashes: Default::default(),
+            part_count: 1,
+            expires_at_ms,
+        };
+        // Each receipt is indexed by its due time, as the finalize writes it.
+        let writes = [
+            (Ulid::from_parts(1, 1), 1_000),
+            (Ulid::from_parts(1, 2), 3_000),
+        ]
+        .into_iter()
+        .flat_map(|(upload_id, expires_at_ms)| {
+            let key = UploadReceiptKey::new(upload_id, "bucket", "object");
+            let key = key.to_bytes().unwrap();
+            let due = receipt_expiry_key(expires_at_ms, &key);
+            [
+                (
+                    UPLOAD_RECEIPT_KEYSPACE.to_string(),
+                    key.into(),
+                    receipt(expires_at_ms).to_bytes().unwrap().into(),
+                ),
+                (
+                    RECEIPT_EXPIRY_KEYSPACE.to_string(),
+                    due.into(),
+                    Vec::new().into(),
+                ),
+            ]
+        })
+        .collect();
+        let event = storage
+            .send_storage_effect(StorageEffect::BatchWrite {
+                writes,
+                txn_id: None,
+            })
+            .await;
+        assert!(matches!(
+            event,
+            Event::Storage(StorageEvent::BatchWriteResult { .. })
+        ));
+        let receipts = || async {
+            let page = iter_prefix_page(&storage, UPLOAD_RECEIPT_KEYSPACE, None, None, 16, None);
+            page.await.unwrap().0.len()
+        };
+
+        // Only the receipt past its time goes; the other still replays its upload.
+        let outcome = drive(SweepUploadsOperation::new(2_000), &context)
+            .await
+            .unwrap();
+        assert_eq!((outcome.aborted, outcome.receipts), (0, 1));
+        assert_eq!(receipts().await, 1);
+        let outcome = drive(SweepUploadsOperation::new(3_000), &context)
+            .await
+            .unwrap();
+        assert_eq!(outcome.receipts, 1);
+        assert_eq!(receipts().await, 0);
     }
 
     #[tokio::test]
@@ -1653,5 +1785,53 @@ mod tests {
 
         assert_eq!(outcome.dropped, CLEANUP_PAGE_SIZE + 5);
         assert_eq!(remaining_rows(&storage).await, 0);
+    }
+
+    #[test]
+    fn due_receipts_dropped() {
+        // Due receipts and malformed index rows go; the first row not yet due ends the pass.
+        use super::{SweepUploadsOperation, UploadSweepOutcome};
+        use aruna_core::calls::{IoCall, IoResult, Next};
+        use aruna_core::keyspaces::{
+            RECEIPT_EXPIRY_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+        };
+        use aruna_core::operation::Operation;
+        use aruna_core::structs::storage::multipart::receipt_expiry_key;
+        use aruna_core::types::{Key, Value};
+        let mut sweep = SweepUploadsOperation::new(100);
+        let Ok(Next::Call(IoCall::Page { space, .. })) = sweep.first() else {
+            panic!("an upload page")
+        };
+        assert_eq!(space, UPLOAD_KEYSPACE);
+        let empty = IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        };
+        let Ok(Next::Call(IoCall::Page { space, .. })) = sweep.next(empty) else {
+            panic!("a receipt page")
+        };
+        assert_eq!(space, RECEIPT_EXPIRY_KEYSPACE);
+        let due = receipt_expiry_key(50, b"r1");
+        let rows = [due.clone(), vec![1], receipt_expiry_key(150, b"r2")];
+        let rows = rows.map(|key| (Key::from(key), Value::from(Vec::new())));
+        let expected = vec![
+            (
+                UPLOAD_RECEIPT_KEYSPACE.to_string(),
+                Key::from(b"r1".to_vec()),
+            ),
+            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(due)),
+            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(vec![1])),
+        ];
+        let page = IoResult::Page {
+            rows: rows.to_vec(),
+            next: Some(Key::from(vec![9])),
+        };
+        let deleted = sweep.next(page);
+        assert!(matches!(&deleted, Ok(Next::Call(IoCall::Delete(rows))) if *rows == expected));
+        let outcome = UploadSweepOutcome {
+            receipts: 1,
+            ..Default::default()
+        };
+        assert!(matches!(sweep.next(IoResult::Done), Ok(Next::Done(done)) if done == outcome));
     }
 }

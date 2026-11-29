@@ -404,6 +404,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
 
         let realm_config = CreateRealmConfig {
@@ -682,6 +683,7 @@ mod tests {
             outbound_handle: None,
             vfs_handle: None,
             jobs_runtime: None,
+            query_handle: None,
         };
         for user_id in [admin_id, UserId::local(Ulid::generate(), realm_id)] {
             let result = drive(

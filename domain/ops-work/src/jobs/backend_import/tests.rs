@@ -831,6 +831,7 @@ fn chooses_identity() {
         key: "x/a.csv".to_string(),
         version_id: id,
         intent: None,
+        intent_row: None,
         condition: Default::default(),
         refused: false,
     };

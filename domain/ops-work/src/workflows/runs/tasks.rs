@@ -33,6 +33,7 @@ use aruna_core::structs::execution::workflow_run::{
     task_key,
 };
 use aruna_core::structs::identity::auth::Permission;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::encryption::BucketEncryption;
 use aruna_core::structs::storage::node_info::{LOCATION_LABEL_KEY, NODE_LABEL_KEY};
@@ -462,6 +463,8 @@ pub fn task_spec(
         workspace_outputs: Vec::new(),
         output_prefixes: Vec::new(),
         collision_policy: Default::default(),
+        target_node_id: None,
+        table_job: None,
     })
 }
 
@@ -691,6 +694,8 @@ pub struct RunTaskOperation {
     run: WorkflowRunRecord,
     node: IngressNode,
     routing: NodeRouting,
+    /// The features this node's operator turned off.
+    disabled: BTreeSet<Feature>,
     request: Box<StartTask>,
     task_key: String,
     scope: CacheScope,
@@ -712,6 +717,7 @@ impl RunTaskOperation {
             run,
             node,
             routing: NodeRouting::default(),
+            disabled: BTreeSet::new(),
             request,
             task_key,
             scope,
@@ -726,6 +732,12 @@ impl RunTaskOperation {
     /// The node's routing, which a copy of a foreign cache hit writes with.
     pub fn routing(mut self, routing: NodeRouting) -> Self {
         self.routing = routing;
+        self
+    }
+
+    /// Refuses the task's run where this node's operator turned runs off.
+    pub fn disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled = disabled;
         self
     }
 
@@ -1035,7 +1047,8 @@ impl RunTaskOperation {
                     retention_ms: RETENTION_MS,
                 },
                 None,
-            );
+            )
+            .with_disabled(self.disabled.clone());
             self.step = TaskStep::Submit;
             return Ok(Next::Call(IoCall::child(local)));
         }
@@ -1053,6 +1066,7 @@ impl RunTaskOperation {
         let submit = SubmitExternalOperation::new(submission, Some(node))
             .with_precaptured(self.run.captured_remote.clone())
             .with_path_restrictions(self.run.path_restrictions.clone())
+            .with_disabled(self.disabled.clone())
             .disallow_encrypted(!self.run.protected);
         self.step = TaskStep::Submit;
         Ok(Next::Call(IoCall::child(submit)))

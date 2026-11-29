@@ -347,6 +347,12 @@ pub enum SubmitJobError {
     ClockHealth(#[from] ClockHealthError),
     #[error("job placement unavailable: {0}")]
     PlacementUnavailable(String),
+    /// The realm, the node or the group turned runs off.
+    #[error("runs are turned off for this group")]
+    RunsOff,
+    /// A bucket the run writes is a table bucket, whose files change only through its catalog.
+    #[error("{0} is a table bucket; its tables change through the Iceberg catalog")]
+    TableBucket(String),
     /// The routed authority no longer has the document the job is scoped to.
     #[error("persistent id target document is absent")]
     DocumentMissing,
@@ -454,6 +460,8 @@ mod tests {
             workspace_outputs: Vec::new(),
             output_prefixes: Vec::new(),
             collision_policy: Default::default(),
+            target_node_id: None,
+            table_job: None,
         }
     }
 

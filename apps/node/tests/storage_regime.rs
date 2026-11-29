@@ -10,12 +10,18 @@ mod compression;
 mod drs;
 #[path = "elabftw_storage.rs"]
 mod elabftw_storage;
+#[cfg(feature = "query")]
+#[path = "iceberg_tables.rs"]
+mod iceberg_tables;
 #[path = "operations/linked_import.rs"]
 mod linked_import;
 #[path = "operations/multipart.rs"]
 mod multipart;
 #[path = "public_access.rs"]
 mod public_access;
+#[cfg(feature = "query")]
+#[path = "query_sql.rs"]
+mod query_sql;
 #[path = "s3_attributes.rs"]
 mod s3_attributes;
 #[path = "s3_copy.rs"]
@@ -30,6 +36,9 @@ mod storage_check;
 mod storage_move;
 #[path = "operations/storage_purge.rs"]
 mod storage_purge;
+#[cfg(feature = "query")]
+#[path = "table_jobs.rs"]
+mod table_jobs;
 #[path = "operations/usage_deltas.rs"]
 mod usage_deltas;
 #[path = "vfs_mounts/mod.rs"]
