@@ -191,11 +191,17 @@ impl CompleteUploadOperation {
 
     pub(super) fn read_object_lookup(&mut self) -> Turn {
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
-        let read = read_row(BLOB_HEAD_KEYSPACE, key);
-        self.call(CompleteUploadState::ReadObjectLookup, read)
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
+        ];
+        self.call(CompleteUploadState::ReadObjectLookup, IoCall::Read(reads))
     }
 
-    pub(super) fn object_lookup_read(&mut self, value: Option<Value>) -> Turn {
+    pub(super) fn object_lookup_read(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let [value, watch] = <[Option<Value>; 2]>::try_from(values)
+            .map_err(|_| CompleteUploadError::InvalidOperationState)?;
+        self.watch_present = watch.is_some();
         let existing = (value.as_ref())
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
             .transpose()?;
@@ -251,6 +257,15 @@ impl CompleteUploadOperation {
         );
         self.head_pointer = Some(pointer);
         self.call(CompleteUploadState::WriteBlobHead, IoCall::Write(vec![row]))
+    }
+
+    pub(super) fn head_written(&mut self) -> Turn {
+        if self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(&self.input.bucket, &self.input.key)?];
+            return self.call(CompleteUploadState::DeleteWatch, IoCall::Delete(delete));
+        }
+        self.write_path_index()
     }
 
     pub(super) fn write_path_index(&mut self) -> Turn {
@@ -692,12 +707,22 @@ impl CompleteUploadOperation {
             MultipartChecksumType::FullObject => location.hashes.clone(),
             MultipartChecksumType::Composite => self.composite_hashes.clone(),
         };
-        Ok(Next::Done(CompleteUploadResult {
+        let output = CompleteUploadResult {
             location,
             version_id,
             checksum_type: self.input.checksum_type,
             response_hashes,
             part_count: self.resolved_parts.len(),
-        }))
+        };
+        if self.head_pointer.is_some()
+            && let Some(observe) =
+                crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+        {
+            return Ok(Next::Then {
+                output,
+                calls: vec![observe],
+            });
+        }
+        Ok(Next::Done(output))
     }
 }

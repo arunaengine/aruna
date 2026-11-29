@@ -17,7 +17,8 @@ use aruna_core::keyspaces::{
     NODE_STATE_KEYSPACE, NODE_SUBJECT_KEYSPACE, OBJECT_METADATA_KEYSPACE, ONBOARDING_KEYSPACE,
     OUTPUT_RECORD_KEYSPACE, PATHS_INDEX_KEYSPACE, PLACEMENT_POLICY_KEYSPACE, PLAN_EXPLAIN_KEYSPACE,
     POLICY_CACHE_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, SYNC_PLACEMENT_KEYSPACE,
-    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
+    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USER_ACCESS_KEYSPACE, VFS_WATCH_KEYSPACE,
+    WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::onboarding::OnboardingSecretRecord;
 use aruna_core::structs::execution::job::family::{JobFamilyId, JobRecordEnvelope, JobRecordKey};
@@ -209,6 +210,7 @@ fn decode_key(keyspace_name: &str, key: &[u8]) -> DecodedField {
             .unwrap_or_else(|_| raw_field(key)),
         DHT_KEYSPACE => decode_dht_key(key),
         BLOB_HEAD_KEYSPACE => decode_head_key(key),
+        VFS_WATCH_KEYSPACE => decode_watch_key(key),
         PATHS_INDEX_KEYSPACE => HashIndex::from_bytes(key)
             .map(|value| DecodedField::HashIndex { value })
             .unwrap_or_else(|_| raw_field(key)),
@@ -248,7 +250,7 @@ fn decode_value(keyspace_name: &str, key: &[u8], value: &[u8]) -> DecodedValue {
         S3_BUCKET_KEYSPACE => decode_value_with(value, BucketInfo::from_bytes, |data| {
             DecodedValue::BucketInfo { data }
         }),
-        BLOB_HEAD_KEYSPACE if VfsWatchKey::is_watch_key(key) => {
+        VFS_WATCH_KEYSPACE => {
             decode_value_with(value, decode_token, |token| DecodedValue::WatchToken {
                 token: token.to_string(),
             })
@@ -610,18 +612,18 @@ fn decode_object_metadata(key: &[u8], value: &[u8]) -> DecodedValue {
     }
 }
 
-/// A head keyspace key: an ordinary head, or the watch key of an unpublished name.
 fn decode_head_key(key: &[u8]) -> DecodedField {
-    if VfsWatchKey::is_watch_key(key) {
-        return VfsWatchKey::from_bytes(key)
-            .map(|value| DecodedField::WatchKey {
-                bucket: value.bucket,
-                key: value.key,
-            })
-            .unwrap_or_else(|_| raw_field(key));
-    }
     BlobHeadKey::from_bytes(key)
         .map(|value| DecodedField::BlobHeadKey { value })
+        .unwrap_or_else(|_| raw_field(key))
+}
+
+fn decode_watch_key(key: &[u8]) -> DecodedField {
+    VfsWatchKey::from_bytes(key)
+        .map(|value| DecodedField::WatchKey {
+            bucket: value.bucket,
+            key: value.key,
+        })
         .unwrap_or_else(|_| raw_field(key))
 }
 

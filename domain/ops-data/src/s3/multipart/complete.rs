@@ -138,6 +138,7 @@ pub enum CompleteUploadState {
     ReadObjectLookup,
     ReadLivenessVersion,
     WriteBlobHead,
+    DeleteWatch,
     WritePathIndex,
     WriteVersionRecord,
     WriteEnvelope,
@@ -401,6 +402,8 @@ pub struct CompleteUploadOperation {
     /// The rules that read the composed path, as the finalize transaction reads them.
     readers: crate::s3::object::put::sharing::ReaderScan,
     version_origin: Option<VersionOrigin>,
+    watch_present: bool,
+    rolled_back: bool,
 }
 
 impl CompleteUploadOperation {
@@ -467,6 +470,8 @@ impl CompleteUploadOperation {
             written_intent: Vec::new(),
             readers: Default::default(),
             version_origin: None,
+            watch_present: false,
+            rolled_back: false,
         }
     }
 
@@ -1161,9 +1166,13 @@ impl Operation for CompleteUploadOperation {
                 result.done()?;
                 self.read_object_lookup()
             }
-            CompleteUploadState::ReadObjectLookup => self.object_lookup_read(result.value()?),
+            CompleteUploadState::ReadObjectLookup => self.object_lookup_read(result.values()?),
             CompleteUploadState::ReadLivenessVersion => self.liveness_read(result.value()?),
             CompleteUploadState::WriteBlobHead => {
+                result.done()?;
+                self.head_written()
+            }
+            CompleteUploadState::DeleteWatch => {
                 result.done()?;
                 self.write_path_index()
             }
@@ -1244,11 +1253,20 @@ impl Operation for CompleteUploadOperation {
         )
     }
 
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
     /// Reopens a record the mark may have left completing, rolls the composed object back and
     /// releases its reservation; the runner makes these calls in order before the run ends.
     /// The finalize child leaves all of it to its parent.
     fn abort(&mut self) -> Vec<IoCall> {
         if self.finalizing {
+            if self.head_pointer.is_some() && !self.rolled_back {
+                return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                    .into_iter()
+                    .collect();
+            }
             return Vec::new();
         }
         // The finalize was cut off: its commit may have applied.

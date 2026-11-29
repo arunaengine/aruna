@@ -285,7 +285,6 @@ mod tests {
     use aruna_core::structs::storage::replication_queue::{
         ReplicateScopeInput, ReplicateScopeTarget,
     };
-    use aruna_core::structs::storage::vfs::VfsWatchKey;
     use aruna_core::user::id::UserId;
     use std::collections::HashMap;
     use std::time::SystemTime;
@@ -300,7 +299,6 @@ mod tests {
             .with_life(Some(Ulid::from(2)))
             .to_bytes()
             .unwrap();
-        let watch = VfsWatchKey::new("b", "k").to_bytes().unwrap();
         let job = job(ReplicateScopeTarget::Bucket);
         let job_key = blob_job_key(&job).unwrap().to_vec();
         let job_bytes = stored(&job);
@@ -331,10 +329,7 @@ mod tests {
         .unwrap();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("db");
-        let heads = vec![
-            (b"head".as_slice(), head.clone()),
-            (watch.as_slice(), vec![3; 16]),
-        ];
+        let heads = vec![(b"head".as_slice(), head.clone())];
         write(&path, BLOB_HEAD_KEYSPACE, heads);
         let old_key = &job_key[..job_key.len() - 1];
         let old_job = job_bytes[..job_bytes.len() - 1].to_vec();
@@ -368,10 +363,9 @@ mod tests {
 
         let output = migrate_output(path.to_str().unwrap()).unwrap();
 
-        // Heads and the watch keys of unpublished names stay exactly as stored.
+        // Heads stay exactly as stored.
         let heads = read(&path, BLOB_HEAD_KEYSPACE);
         assert_eq!(heads[b"head".as_slice()], head);
-        assert_eq!(heads[&watch], vec![3; 16]);
         let jobs = read(&path, REPLICATION_JOB_KEYSPACE);
         assert_eq!(jobs.keys().collect::<Vec<_>>(), vec![&job_key]);
         assert_eq!(migrated(&jobs[&job_key], &job), job);

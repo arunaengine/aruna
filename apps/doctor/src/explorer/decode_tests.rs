@@ -1137,11 +1137,11 @@ fn decodes_blob_keyspaces() {
         }
         other => panic!("expected current version pointer, got {other:?}"),
     }
-    // The watch key of an unpublished name shares the keyspace and decodes as its own kind.
+    // Watch keys of unpublished names live in `vfs_watches` and decode as their own kind.
     let watch = aruna_core::structs::storage::vfs::VfsWatchKey::new("bucket", "new.txt");
     let token = Ulid::from_bytes([7_u8; 16]);
     let decoded_watch = decode_entry(
-        BLOB_HEAD_KEYSPACE,
+        aruna_core::keyspaces::VFS_WATCH_KEYSPACE,
         &watch.to_bytes().unwrap(),
         &token.to_bytes(),
     );

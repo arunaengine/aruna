@@ -79,6 +79,8 @@ struct RefreshApply {
     version_key: Vec<u8>,
     refreshed: Option<Vec<u8>>,
     minted: bool,
+    after_commit: Vec<IoCall>,
+    rolled_back: bool,
     now_ms: u64,
     entropy: u128,
 }
@@ -93,6 +95,8 @@ impl RefreshApply {
             version_key: Vec::new(),
             refreshed: None,
             minted: false,
+            after_commit: Vec::new(),
+            rolled_back: false,
             now_ms: 0,
             entropy: 0,
         }
@@ -150,13 +154,29 @@ impl RefreshApply {
                 self.minted = written;
                 self.write_version()
             }
-            Next::Wait | Next::Then { .. } => Err(IoError::Unfinished.into()),
+            Next::Then { output, calls } => {
+                self.minted = output;
+                self.after_commit.extend(calls);
+                self.write_version()
+            }
+            Next::Wait => Err(IoError::Unfinished.into()),
         }
+    }
+
+    fn finish(&mut self) -> ApplyTurn {
+        let calls = std::mem::take(&mut self.after_commit);
+        if calls.is_empty() {
+            return Ok(Next::Done(self.minted));
+        }
+        Ok(Next::Then {
+            output: self.minted,
+            calls,
+        })
     }
 
     fn write_version(&mut self) -> ApplyTurn {
         let Some(value) = self.refreshed.take() else {
-            return Ok(Next::Done(self.minted));
+            return self.finish();
         };
         self.state = ApplyState::WriteVersion;
         Ok(Next::Call(IoCall::Write(vec![(
@@ -188,13 +208,33 @@ impl Operation for RefreshApply {
             }
             ApplyState::WriteVersion => {
                 result.done()?;
-                Ok(Next::Done(self.minted))
+                self.finish()
             }
         }
     }
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+        if let ApplyState::Mint(mint) = &mut self.state {
+            mint.rolled_back();
+        }
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.rolled_back {
+            return Vec::new();
+        }
+        if let ApplyState::Mint(mint) = &mut self.state {
+            let calls = mint.abort();
+            if !calls.is_empty() {
+                return calls;
+            }
+        }
+        std::mem::take(&mut self.after_commit)
     }
 
     fn stamp(&mut self, now_ms: u64) {

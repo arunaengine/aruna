@@ -209,6 +209,7 @@ enum MintState {
     ReadSuccessor,
     ScanCopies,
     WriteRecords,
+    DeleteWatch,
     ReadQuota,
     EnforceQuota,
     UpdateUsage,
@@ -243,6 +244,8 @@ pub struct SuccessorMint {
     /// New logical bytes the successor books; only these need the quota gate.
     quota_bytes: u64,
     quota_gate: Option<QuotaGate>,
+    watch_present: bool,
+    head_written: bool,
 }
 
 impl SuccessorMint {
@@ -262,6 +265,8 @@ impl SuccessorMint {
             usage: None,
             quota_bytes: 0,
             quota_gate: None,
+            watch_present: false,
+            head_written: false,
         }
     }
 
@@ -282,13 +287,17 @@ impl SuccessorMint {
         match self.state {
             MintState::ReadMutation => self.handle_mutation(result.value()?),
             MintState::ReadIntent => self.handle_intent(result.value()?),
-            MintState::ReadHead => self.handle_head(result.value()?),
+            MintState::ReadHead => self.handle_head(result.values()?),
             MintState::ReadBucket => self.handle_bucket(keyed(&result.values()?)),
             MintState::ReadRecord => self.handle_record(result.values()?),
             MintState::ReadVersion => self.handle_version(result.value()?),
             MintState::ReadSuccessor => self.handle_successor(result.value()?),
             MintState::ScanCopies => self.handle_copies(result.page()?.0),
             MintState::WriteRecords => {
+                result.done()?;
+                self.after_write_records()
+            }
+            MintState::DeleteWatch => {
                 result.done()?;
                 self.start_quota()
             }
@@ -345,10 +354,18 @@ impl SuccessorMint {
 
     fn read_head(&mut self) -> Step {
         let key = self.plan.context.head_key().to_bytes()?;
-        self.read(MintState::ReadHead, BLOB_HEAD_KEYSPACE, key)
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            crate::s3::watch_entry(&self.plan.context.bucket, &self.plan.context.key)?,
+        ];
+        self.state = MintState::ReadHead;
+        Ok(Some(IoCall::Read(reads)))
     }
 
-    fn handle_head(&mut self, value: Option<Value>) -> Step {
+    fn handle_head(&mut self, values: Vec<Option<Value>>) -> Step {
+        let [value, watch] =
+            <[Option<Value>; 2]>::try_from(values).map_err(|_| SuccessorError::InvalidEvent)?;
+        self.watch_present = watch.is_some();
         let Some(value) = value else {
             return Err(SuccessorError::HeadConflict { current: None });
         };
@@ -685,8 +702,22 @@ impl SuccessorMint {
             refs: self.effective_refs.clone(),
             materialized: location.is_some(),
         });
+        self.head_written = true;
         self.state = MintState::WriteRecords;
         Ok(Some(IoCall::Write(writes)))
+    }
+
+    fn after_write_records(&mut self) -> Step {
+        if self.head_written && self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(
+                &self.plan.context.bucket,
+                &self.plan.context.key,
+            )?];
+            self.state = MintState::DeleteWatch;
+            return Ok(Some(IoCall::Delete(delete)));
+        }
+        self.start_quota()
     }
 
     /// A materialized successor books new logical bytes, so the owning group's
@@ -839,6 +870,7 @@ enum OperationState {
 pub struct MintSuccessorOperation {
     mint: SuccessorMint,
     state: OperationState,
+    rolled_back: bool,
 }
 
 type Turn = Result<Next<SuccessorOutcome>, SuccessorError>;
@@ -848,6 +880,7 @@ impl MintSuccessorOperation {
         Self {
             mint: SuccessorMint::new(plan),
             state: OperationState::CheckPurgeFence,
+            rolled_back: false,
         }
     }
 
@@ -856,7 +889,19 @@ impl MintSuccessorOperation {
             Some(call) => Ok(Next::Call(call)),
             None => {
                 let outcome = self.mint.outcome().cloned();
-                Ok(Next::Done(outcome.ok_or(SuccessorError::InvalidEvent)?))
+                let outcome = outcome.ok_or(SuccessorError::InvalidEvent)?;
+                if self.mint.head_written
+                    && let Some(observe) = crate::s3::observe_heads(
+                        &self.mint.plan.context.bucket,
+                        vec![self.mint.plan.context.key.clone()],
+                    )
+                {
+                    return Ok(Next::Then {
+                        output: outcome,
+                        calls: vec![observe],
+                    });
+                }
+                Ok(Next::Done(outcome))
             }
         }
     }
@@ -892,6 +937,22 @@ impl Operation for MintSuccessorOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.mint.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(
+                &self.mint.plan.context.bucket,
+                vec![self.mint.plan.context.key.clone()],
+            )
+            .into_iter()
+            .collect();
+        }
+        Vec::new()
     }
 
     fn expected_error(error: &Self::Error) -> bool {
@@ -1162,6 +1223,10 @@ mod pure_tests {
         IoResult::Values(vec![value.map(Into::into)])
     }
 
+    fn head_read(value: Option<Vec<u8>>) -> IoResult {
+        IoResult::Values(vec![value.map(Into::into), None])
+    }
+
     /// The bucket and the live subject the exposing transaction re-reads.
     fn drift(bucket: Option<Vec<u8>>, record: NodeSubjectRecord) -> IoResult {
         IoResult::Values(vec![
@@ -1186,7 +1251,7 @@ mod pure_tests {
         if mint.plan.intent.is_some() {
             mint.step_calls(read(None)).expect("intent absent");
         }
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         mint.step_calls(drift(Some(bucket().to_bytes().unwrap()), advertised()))
             .expect("bucket matches");
@@ -1297,7 +1362,7 @@ mod pure_tests {
         let moved = CurrentVersionPointer::new_with_generation(Ulid::from_bytes([1u8; 16]), 5);
 
         assert_eq!(
-            mint.step_calls(read(Some(moved.to_bytes().unwrap()))),
+            mint.step_calls(head_read(Some(moved.to_bytes().unwrap()))),
             Err(SuccessorError::HeadConflict {
                 current: Some(moved)
             })
@@ -1309,7 +1374,7 @@ mod pure_tests {
         let mut mint = SuccessorMint::new(plan(Vec::new(), PolicyRefMode::Replace));
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         let mut recreated = bucket();
         recreated.created_at = UNIX_EPOCH + std::time::Duration::from_secs(9);
@@ -1326,7 +1391,7 @@ mod pure_tests {
         let mut mint = SuccessorMint::new(plan(Vec::new(), PolicyRefMode::Replace));
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         let mut bound = bucket();
         bound.distribution = Some(super::DistributionBinding {
@@ -1374,7 +1439,7 @@ mod pure_tests {
         let mut mint = SuccessorMint::new(plan(Vec::new(), PolicyRefMode::Union));
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         let mut moved = advertised();
         moved.subject.generation = 9;
@@ -1388,7 +1453,7 @@ mod pure_tests {
         let mut mint = SuccessorMint::new(plan(Vec::new(), PolicyRefMode::Union));
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         let mut blocked = advertised();
         blocked.serving_blocked = true;
@@ -1410,7 +1475,7 @@ mod pure_tests {
         });
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
 
         assert_eq!(
@@ -1428,7 +1493,7 @@ mod pure_tests {
         mint.plan.resolved = resolution(&policy);
         mint.start_calls().expect("start builds");
         mint.step_calls(read(None)).expect("mutation absent");
-        mint.step_calls(read(Some(head().to_bytes().unwrap())))
+        mint.step_calls(head_read(Some(head().to_bytes().unwrap())))
             .expect("head matches");
         mint.step_calls(drift(Some(bucket().to_bytes().unwrap()), advertised()))
             .expect("bucket matches");
