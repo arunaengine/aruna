@@ -25,6 +25,7 @@ pub mod pinned;
 pub mod pull;
 pub mod purge_steps;
 pub mod read;
+pub mod readable;
 mod refresh;
 pub mod release;
 pub mod replica_shares;
