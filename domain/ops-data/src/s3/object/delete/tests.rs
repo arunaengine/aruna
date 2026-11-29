@@ -57,6 +57,10 @@ fn read(value: Option<aruna_core::types::Value>) -> IoResult {
     IoResult::Values(vec![value])
 }
 
+fn head_read(value: Option<aruna_core::types::Value>) -> IoResult {
+    IoResult::Values(vec![value, None])
+}
+
 fn test_node_id() -> aruna_core::id::NodeId {
     iroh::SecretKey::from_bytes(&[7; 32]).public()
 }
@@ -189,7 +193,7 @@ fn fence_refuses_marker() {
         operation.state = DeleteObjectState::ReadCurrentLookup;
         operation.pending_version_id = Some(marker);
         // The guard is read before the marker moves the head.
-        let turn = operation.next(read(None));
+        let turn = operation.next(head_read(None));
         assert_eq!(operation.state, DeleteObjectState::RowGuards);
         assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
         operation
@@ -489,7 +493,7 @@ fn delete_until_lookup(
 /// A head pointer naming `version_id`, as the head read answers it.
 fn head_answer(version_id: Ulid) -> IoResult {
     let pointer = CurrentVersionPointer::new_with_generation(version_id, 20);
-    read(Some(pointer.to_bytes().unwrap().into()))
+    head_read(Some(pointer.to_bytes().unwrap().into()))
 }
 
 /// One page of versions of the key, then the version key to continue after.
@@ -649,7 +653,7 @@ fn purge_skips_history() {
     let turn = op.next(read(Some(deleted_version_value(user_id))));
     assert_eq!(space(&turn), BLOB_HEAD_KEYSPACE);
     let pointer = CurrentVersionPointer::new_with_generation(version_id, 20);
-    let turn = op.next(read(Some(pointer.to_bytes().unwrap().into())));
+    let turn = op.next(head_read(Some(pointer.to_bytes().unwrap().into())));
     assert!(
         matches!(turn, Ok(Next::Call(IoCall::Delete(_)))),
         "the purged head is removed, not moved to an older version"
@@ -1688,7 +1692,7 @@ fn marker_needs_head() {
         operation.state = DeleteObjectState::ReadCurrentLookup;
         operation.pending_version_id = Some(Ulid::generate());
         let pointer = CurrentVersionPointer::new(current).to_bytes().unwrap();
-        operation.next(read(Some(pointer.into())))
+        operation.next(head_read(Some(pointer.into())))
     };
     // A head written meanwhile is never covered by the marker.
     let moved = marked(Ulid::from_parts(6, 6));
@@ -1705,7 +1709,7 @@ fn marker_needs_life() {
         operation.state = DeleteObjectState::ReadCurrentLookup;
         operation.pending_version_id = Some(Ulid::generate());
         let pointer = CurrentVersionPointer::new(Ulid::from_parts(5, 5)).with_life(current);
-        operation.next(read(Some(pointer.to_bytes().unwrap().into())))
+        operation.next(head_read(Some(pointer.to_bytes().unwrap().into())))
     };
     assert!(marked(Some(life), Some(life)).is_ok());
     assert!(marked(None, None).is_ok());
@@ -1735,7 +1739,7 @@ fn fence_rows_commit() {
     operation.version_id = Some(marker);
     operation.state = DeleteObjectState::ReadCurrentLookup;
     operation.pending_version_id = Some(marker);
-    assert_eq!(space(&operation.next(read(None))), nfs);
+    assert_eq!(space(&operation.next(head_read(None))), nfs);
     let taken: Value = b"token".to_vec().into();
     let mut refused = audit_op(None).with_row_fence(RowFence::new(
         vec![(nfs.clone(), watch.clone(), None)],
@@ -1743,7 +1747,7 @@ fn fence_rows_commit() {
     ));
     refused.state = DeleteObjectState::ReadCurrentLookup;
     refused.pending_version_id = Some(marker);
-    refused.next(read(None)).unwrap();
+    refused.next(head_read(None)).unwrap();
     let turn = refused.next(read(Some(taken)));
     assert_eq!(turn.err(), Some(DeleteObjectError::FenceTaken));
 
@@ -2022,4 +2026,147 @@ fn purge_bound_only() {
     let replaced = crate::distribution::test_record::binding(&snapshot, 1, 6);
     let (_, turn) = run(replaced);
     assert_eq!(turn.err(), Some(DeleteObjectError::NoSuchVersion));
+}
+
+#[test]
+fn if_match_guards() {
+    let mut missing = audit_op(None).with_if_match(DeleteIfMatch::Strong("abc".into()));
+    missing.first().unwrap();
+    missing.next(read(None)).unwrap();
+    missing.next(read(None)).unwrap();
+    let err = missing
+        .next(IoResult::Values(vec![None, None]))
+        .unwrap_err();
+    assert_eq!(err, DeleteObjectError::PreconditionFailed);
+
+    let version_id = Ulid::from_bytes([7u8; 16]);
+    let mut mismatch = audit_op(None).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
+    mismatch.first().unwrap();
+    mismatch.next(read(None)).unwrap();
+    mismatch.next(read(None)).unwrap();
+    let head_ptr = CurrentVersionPointer::new(version_id);
+    mismatch
+        .next(IoResult::Values(vec![
+            Some(head_ptr.to_bytes().unwrap().into()),
+            None,
+        ]))
+        .unwrap();
+    let hash = [9u8; 32];
+    let version = BlobVersion::materialized(
+        hash,
+        aruna_core::structs::storage::blob::BackendRef::node_default(),
+        EncodingClass::Raw,
+        SystemTime::UNIX_EPOCH,
+        test_user_id(),
+        None,
+    );
+    let turn = mismatch
+        .next(read(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    assert_eq!(mismatch.state, DeleteObjectState::ReadLivenessLocation);
+    assert_eq!(space(&Ok(turn)), BLOB_LOCATIONS_KEYSPACE);
+    let mut hashes = HashMap::new();
+    hashes.insert(HASH_MD5.to_string(), vec![0xaa, 0xbb]);
+    let location = BackendLocation {
+        backend: aruna_core::structs::storage::blob::BackendRef::node_default(),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: "bucket".to_string(),
+        backend_path: "blob".to_string(),
+        ulid: version_id,
+        format: aruna_core::structs::storage::format::StoredFormat::default(),
+        created_by: test_user_id(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 4,
+        hashes,
+    };
+    let err = mismatch
+        .next(read(Some(location.to_bytes().unwrap().into())))
+        .unwrap_err();
+    assert_eq!(err, DeleteObjectError::PreconditionFailed);
+
+    // Quoted "*" is a literal ETag, never a wildcard; weak ETags always fail strong comparison.
+    let mut quoted_star = audit_op(None).with_if_match(DeleteIfMatch::Strong("*".into()));
+    quoted_star.first().unwrap();
+    quoted_star.next(read(None)).unwrap();
+    quoted_star.next(read(None)).unwrap();
+    quoted_star
+        .next(IoResult::Values(vec![
+            Some(head_ptr.to_bytes().unwrap().into()),
+            None,
+        ]))
+        .unwrap();
+    quoted_star
+        .next(read(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    assert_eq!(
+        quoted_star
+            .next(read(Some(location.to_bytes().unwrap().into())))
+            .unwrap_err(),
+        DeleteObjectError::PreconditionFailed
+    );
+
+    let mut weak = audit_op(None).with_if_match(DeleteIfMatch::Weak);
+    weak.first().unwrap();
+    weak.next(read(None)).unwrap();
+    weak.next(read(None)).unwrap();
+    weak.next(IoResult::Values(vec![
+        Some(head_ptr.to_bytes().unwrap().into()),
+        None,
+    ]))
+    .unwrap();
+    assert_eq!(
+        weak.next(read(Some(version.to_bytes().unwrap().into())))
+            .unwrap_err(),
+        DeleteObjectError::PreconditionFailed
+    );
+
+    // Matching ETag passes ReadLivenessLocation and proceeds to WriteHead.
+    let mut ok_op = audit_op(None).with_if_match(DeleteIfMatch::Strong("aabb".into()));
+    ok_op.first().unwrap();
+    ok_op.next(read(None)).unwrap();
+    ok_op.next(read(None)).unwrap();
+    ok_op
+        .next(IoResult::Values(vec![
+            Some(head_ptr.to_bytes().unwrap().into()),
+            None,
+        ]))
+        .unwrap();
+    ok_op
+        .next(read(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    let turn = ok_op
+        .next(read(Some(location.to_bytes().unwrap().into())))
+        .unwrap();
+    assert_eq!(ok_op.state, DeleteObjectState::WriteHead);
+    assert!(matches!(turn, Next::Call(IoCall::Write(_))));
+
+    // Explicit versionId deletes also enforce If-Match before reading heads or mutating.
+    let mut ver_mismatch =
+        audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
+    ver_mismatch.first().unwrap();
+    ver_mismatch.next(read(None)).unwrap();
+    ver_mismatch
+        .next(read(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    assert_eq!(
+        ver_mismatch
+            .next(read(Some(location.to_bytes().unwrap().into())))
+            .unwrap_err(),
+        DeleteObjectError::PreconditionFailed
+    );
+
+    let mut ver_ok = audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("aabb".into()));
+    ver_ok.first().unwrap();
+    ver_ok.next(read(None)).unwrap();
+    ver_ok
+        .next(read(Some(version.to_bytes().unwrap().into())))
+        .unwrap();
+    let turn = ver_ok
+        .next(read(Some(location.to_bytes().unwrap().into())))
+        .unwrap();
+    assert_eq!(ver_ok.state, DeleteObjectState::ReadCurrentLookup);
+    assert!(matches!(turn, Next::Call(IoCall::Read(_))));
 }
