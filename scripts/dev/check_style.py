@@ -39,7 +39,6 @@ SMALL_DOMAINS = {
     "apps/doctor/src/explorer": "grouped shared-prefix domain",
     "apps/doctor/src/migrate": "grouped shared-prefix domain",
     "apps/node/src/compute_setup": "coherent ownership scope",
-    "domain/core/src/workflow": "coherent ownership scope",
     "runtime/blob/src/blob/pithos": "grouped shared-prefix domain",
     "runtime/compute/src/executor/apptainer": "grouped shared-prefix domain",
     "runtime/compute/src/executor/docker": "grouped shared-prefix domain",
@@ -119,12 +118,14 @@ HEADER_EXCEPTIONS = {
     "runtime/blob/tests/fixtures/autoindex_nginx.html": "copied index page; the parser test needs its bytes",
     "runtime/blob/tests/fixtures/non_index.html": "copied page; the rejection test needs its bytes",
     "domain/ops-work/tests/fixtures/ELN_README.md": "copied fixture; its bytes must stay unchanged",
+    "apps/applet-builder/starter/.gitignore": "scaffold copied into each applet's own source; no Aruna copyright",
+    "apps/applet-builder/starter/APPLET_GUIDE.md": "scaffold copied into each applet's own source; no Aruna copyright",
+    "apps/applet-builder/starter/THIRD_PARTY.md": "scaffold copied into each applet's own source; no Aruna copyright",
 }
 
 # Folders whose files carry no repository header, each with its reason.
 HEADER_FOLDERS = {
     "plugins/templates": "scaffold copied into plugin authors' own projects; no Aruna copyright",
-    "apps/applet-builder/starter": "scaffold copied into each applet's own source; no Aruna copyright",
 }
 
 WORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")

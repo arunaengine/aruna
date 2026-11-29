@@ -32,10 +32,13 @@ def write_tree(root, files):
 
 # The dispatch shells the trigger guard expects, each with one arm that only drives.
 TRIGGER_SITES = {
-    **{
-        rel: f"fn serve(on: Kind) {{\n    match on {{\n        {prefix}One => {{}}\n    }}\n}}\n"
-        for rel, prefix in check_layers.TRIGGER_MATCHES
-    },
+    "apps/node/src/tasks/incoming/mod.rs": (
+        "fn serve(on: TaskKey, handoff: TimerHandoff) {\n"
+        "    match on {\n        TaskKey::One => {}\n    }\n"
+        "    match handoff {\n        TimerHandoff::Nothing => {}\n    }\n"
+        "}\n"
+    ),
+    "apps/node/src/inbound.rs": "fn serve(on: Alpn) {\n    match on {\n        Alpn::One => {}\n    }\n}\n",
     "apps/node/src/plugin_host/broker.rs": "impl Broker for RunBroker {}\n",
 }
 
@@ -368,6 +371,66 @@ class DuplicatesTest(unittest.TestCase):
         )
         self.assertEqual(groups, [])
 
+    def test_near_duplicates(self):
+        lines = "\n".join(f"    let x{idx} = item.step({idx});" for idx in range(15)) + "\n"
+        renamed = lines.replace("item", "other").replace("step", "call")
+        files = {
+            "a/src/one.rs": "fn first(item: A) {\n" + lines + "}\n",
+            "b/src/two.rs": "fn second(other: B) {\n" + renamed + "}\n",
+            "c/src/three_tests.rs": "fn probe(item: A) {\n" + lines + "}\n",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, files)
+            sources = [check_layers.load_source(root, rel) for rel in check_layers.rust_files(root)]
+        self.assertEqual(
+            check_layers.near_duplicates(sources),
+            [["a/src/one.rs:1 first", "b/src/two.rs:1 second"]],
+        )
+
+    def test_timer_handoffs(self):
+        rel = check_layers.HANDOFF_FILE
+        text = (
+            "fn hand_off(h: TimerHandoff) {\n    match h {\n"
+            "        TimerHandoff::Nothing => {}\n"
+            "        TimerHandoff::Work => run(),\n"
+            "        _ => fallback(),\n    }\n}\n"
+        )
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, {rel: text})
+            sources = {rel: check_layers.load_source(root, rel)}
+        self.assertEqual(
+            check_layers.timer_handoffs(sources),
+            [f"{rel}: TimerHandoff::Work", f"{rel}: _"],
+        )
+        self.assertEqual(
+            check_layers.timer_handoffs({}),
+            [f"{rel}: no TimerHandoff:: dispatch"],
+        )
+
+    def test_node_spawns(self):
+        files = {
+            "apps/node/src/loop.rs": (
+                "use tokio::spawn;\nfn start(shutdown: S) {\n"
+                "    shutdown.spawn(async move {});\n    tokio::spawn(async move {});\n"
+                "    spawn(async move {});\n    tokio::task::spawn_blocking(|| {});\n}\n"
+                "fn spawn_helper() {}\nfn spawn() {}\n"
+                "#[cfg(test)]\nmod tests {\n    fn t(shutdown: S) { shutdown.spawn(async {}); }\n}\n"
+            ),
+            "frontends/api/src/other.rs": "fn start(shutdown: S) { shutdown.spawn(async {}); }\n",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, files)
+            sources = [check_layers.load_source(root, rel) for rel in check_layers.rust_files(root)]
+        self.assertEqual(
+            check_layers.node_spawns(sources),
+            [
+                "apps/node/src/loop.rs:3",
+                "apps/node/src/loop.rs:4",
+                "apps/node/src/loop.rs:5",
+                "apps/node/src/loop.rs:6",
+            ],
+        )
+
 
 class CratesTest(unittest.TestCase):
     def test_outside_target(self):
@@ -612,8 +675,8 @@ class GuardTest(unittest.TestCase):
         baseline = zero_baseline()
         baseline["structural"]["mixed_files"] = 2
         errors, output = run_report(files, baseline)
-        self.assertEqual(errors, 1)
-        self.assertIn("note: mixed_files fell below its baseline", output)
+        self.assertEqual(errors, 2)
+        self.assertIn("error: mixed_files fell below its baseline", output)
 
     def test_baseline_keys(self):
         path = os.path.join(REPO_ROOT, check_layers.BASELINE_PATH)

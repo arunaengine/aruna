@@ -225,9 +225,20 @@ COUNTS = (
     ("test_sleeps", "real sleeps in tests without paused time"),
     ("silent_skips", "tests that print and return early"),
     ("duplicate_groups", "duplicate function bodies of six or more lines"),
+    ("near_duplicates", "alpha-normalized duplicate production fn bodies of fifteen or more lines"),
     ("api_raw_effects", "raw storage, net and blob effects in API production code"),
+    ("timer_handoffs", "non-empty TimerHandoff arms in the task shell"),
+    ("node_spawn_loops", "background task spawns in apps/node"),
 )
 DUPLICATE_LINES = 6
+NEAR_LINES = 15
+HANDOFF_FILE = "apps/node/src/tasks/incoming/mod.rs"
+SPAWN_RE = re.compile(r"\bspawn(?:_blocking|_local)?\s*\(")
+IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+RUST_KEYWORDS = frozenset(
+    "as async await break const continue crate dyn else enum extern false fn for if impl in let loop "
+    "match mod move mut pub ref return self Self static struct super trait true type unsafe use where while".split()
+)
 
 TOKEN_RE = re.compile(r"//|/\*|(?<!\w)(?:[bc]?r#*|[bc])?\"|'")
 STRING_RE = re.compile(r'(?:[^"\\]|\\.)*"', re.S)
@@ -613,14 +624,15 @@ def depth_find(masked, pos, stop, wanted):
     return None
 
 
-def match_arms(masked):
-    """Yield (pattern, body) for every arm of every match expression."""
+def match_groups(masked):
+    """Yield the list of (pattern, body) arms for each match expression."""
     for found in MATCH_RE.finditer(masked):
         opening = depth_find(masked, found.end(), len(masked), ("{",))
         if not opening:
             continue
         stop = pair_end(masked, opening.start(), BRACE_RE) - 1
         pos = opening.end()
+        arms = []
         while pos < stop:
             arrow = depth_find(masked, pos, stop, ("=>",))
             if not arrow:
@@ -636,8 +648,16 @@ def match_arms(masked):
                 comma = depth_find(masked, body_start, stop, (",",))
                 body_end = comma.start() if comma else stop
                 next_pos = comma.end() if comma else stop
-            yield masked[pos : arrow.start()], masked[body_start:body_end]
+            arms.append((masked[pos : arrow.start()], masked[body_start:body_end]))
             pos = next_pos
+        if arms:
+            yield arms
+
+
+def match_arms(masked):
+    """Yield (pattern, body) for every arm of every match expression."""
+    for arms in match_groups(masked):
+        yield from arms
 
 
 def trigger_arms(sources):
@@ -777,6 +797,66 @@ def duplicate_groups(sources):
                 line = code.count("\n", 0, start) + 1
                 groups[digest].append(f"{source.rel}:{line} {name}")
     return sorted(sorted(members) for members in groups.values() if len(members) > 1)
+
+
+def alpha_body(text):
+    """Alpha-normalize identifiers in masked Rust text while keeping keywords and punctuation."""
+    names = {}
+
+    def slot(found):
+        word = found.group(0)
+        if word in RUST_KEYWORDS:
+            return word
+        return names.setdefault(word, f"v{len(names)}")
+
+    return SPACE_RE.sub("", IDENT_RE.sub(slot, text))
+
+
+def near_duplicates(sources):
+    """Groups of alpha-normalized production fn bodies with at least NEAR_LINES code lines."""
+    groups = collections.defaultdict(list)
+    for source in sources:
+        for name, _, start, end in function_bodies(source.masked):
+            inner = source.masked[start + 1 : end - 1]
+            if code_lines(inner) < NEAR_LINES:
+                continue
+            digest = hashlib.sha1(alpha_body(inner).encode()).hexdigest()
+            line = source.masked.count("\n", 0, start) + 1
+            groups[digest].append(f"{source.rel}:{line} {name}")
+    return sorted(sorted(members) for members in groups.values() if len(members) > 1)
+
+
+def timer_handoffs(sources):
+    """Non-empty arms of any TimerHandoff match in the task shell; a missing match counts."""
+    source = sources.get(HANDOFF_FILE)
+    masked = source.masked if source else ""
+    groups = [
+        arms
+        for arms in match_groups(masked)
+        if any("TimerHandoff::" in pattern for pattern, _ in arms)
+    ]
+    if not groups:
+        return [f"{HANDOFF_FILE}: no TimerHandoff:: dispatch"]
+    found = []
+    for arms in groups:
+        for pattern, body in arms:
+            if body.strip() not in ("", "{}", "()"):
+                found.append(f"{HANDOFF_FILE}: {SPACE_RE.sub(' ', pattern.strip())}")
+    return found
+
+
+def node_spawns(sources):
+    """Production background task spawn sites under apps/node/src/."""
+    found = []
+    for source in sources:
+        if not source.rel.startswith("apps/node/src/"):
+            continue
+        for hit in SPAWN_RE.finditer(source.masked):
+            if source.masked[: hit.start()].rstrip().endswith("fn"):
+                continue
+            line = source.masked.count("\n", 0, hit.start()) + 1
+            found.append(f"{source.rel}:{line}")
+    return found
 
 
 def similar_names(sources):
@@ -990,7 +1070,11 @@ def measure(root):
     details["operation_clocks"] = core_clocks(sources, OPERATIONS_SRCS)
     duplicates = duplicate_groups(sources)
     details["duplicate_groups"] = [" | ".join(group) for group in duplicates]
+    near = near_duplicates(sources)
+    details["near_duplicates"] = [" | ".join(group) for group in near]
     details["api_raw_effects"] = raw_effects(sources)
+    details["timer_handoffs"] = timer_handoffs(by_rel)
+    details["node_spawn_loops"] = node_spawns(sources)
     for key in (
         "trigger_arms",
         "state_clones",
@@ -1000,7 +1084,10 @@ def measure(root):
         "core_clocks",
         "operation_clocks",
         "duplicate_groups",
+        "near_duplicates",
         "api_raw_effects",
+        "timer_handoffs",
+        "node_spawn_loops",
     ):
         counts[key] = len(details[key])
     return counts, details, async_lines(ops), ops, sources
@@ -1082,7 +1169,8 @@ def report(root, baseline, show_all):
             errors += 1
             print(f"  error: {key} rose above its baseline; fix the cause or raise it in {BASELINE_PATH}")
         elif now < limit:
-            print(f"  note: {key} fell below its baseline; lower it in {BASELINE_PATH}")
+            errors += 1
+            print(f"  error: {key} fell below its baseline; lower it in {BASELINE_PATH}")
         if show_all or now > limit:
             for line in details[key]:
                 print(f"    {line}")
