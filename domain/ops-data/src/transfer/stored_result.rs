@@ -77,12 +77,21 @@ pub struct ResultPlace {
 #[derive(Debug, PartialEq)]
 enum Step {
     Bucket,
-    Guard,
     Allow,
+    Guard,
     Intent,
 }
 
-/// Checks the result target, then opens its expiry intent when it expires.
+/// The expiry intent a result opens: its row key, the intent and when it is due.
+#[derive(Debug, PartialEq)]
+struct OpenedIntent {
+    key: Vec<u8>,
+    intent: ResultIntent,
+    due_ms: u64,
+}
+
+/// Checks the caller's write of the result key before the bucket's kind, so a caller without
+/// it learns nothing of the bucket, then opens its expiry intent when it expires.
 #[derive(Debug, PartialEq)]
 pub struct ResultScopeOperation {
     auth: AuthContext,
@@ -91,7 +100,7 @@ pub struct ResultScopeOperation {
     key: String,
     ttl_ms: Option<u64>,
     bucket: Option<(BucketInfo, u128)>,
-    intent: Option<(Vec<u8>, ResultIntent, u64)>,
+    intent: Option<OpenedIntent>,
     now_ms: u64,
     step: Step,
 }
@@ -143,7 +152,12 @@ impl ResultScopeOperation {
             query_id: self.request.query_id,
         };
         let open = OpenIntentOperation::new(due, intent.clone());
-        self.intent = Some((open.key().to_vec(), intent, due));
+        let key = open.key().to_vec();
+        self.intent = Some(OpenedIntent {
+            key,
+            intent,
+            due_ms: due,
+        });
         self.step = Step::Intent;
         Ok(Next::Call(IoCall::child(open)))
     }
@@ -151,7 +165,7 @@ impl ResultScopeOperation {
     fn placed(&mut self, expires_at_ms: Option<u64>) -> Turn {
         let (info, incarnation) = self.bucket.take().ok_or(IoError::Unfinished)?;
         let fence = match self.intent.take() {
-            Some((key, intent, _)) => {
+            Some(OpenedIntent { key, intent, .. }) => {
                 let fence = intent.fence(key);
                 Some(fence.map_err(|error| ResultScopeError::Storage(error.to_string()))?)
             }
@@ -220,13 +234,6 @@ impl Operation for ResultScopeOperation {
                     return Err(ResultScopeError::Distributed);
                 }
                 self.bucket = Some(bucket);
-                self.step = Step::Guard;
-                let guard = BucketGuardOperation::new(self.request.bucket.clone());
-                Ok(Next::Call(IoCall::child(guard)))
-            }
-            Step::Guard => {
-                let guarded = result.child::<(), BucketGuardError>()?;
-                guarded.map_err(ResultScopeError::Guard)?;
                 let (realm, node) = self.ids;
                 let group = self.scope()?.0.group_id;
                 let path =
@@ -244,12 +251,19 @@ impl Operation for ResultScopeOperation {
             Step::Allow => {
                 let allowed = result.child::<(), AuthorizeError>()?;
                 allowed.map_err(ResultScopeError::Authorize)?;
+                self.step = Step::Guard;
+                let guard = BucketGuardOperation::new(self.request.bucket.clone());
+                Ok(Next::Call(IoCall::child(guard)))
+            }
+            Step::Guard => {
+                let guarded = result.child::<(), BucketGuardError>()?;
+                guarded.map_err(ResultScopeError::Guard)?;
                 self.open_intent()
             }
             Step::Intent => {
                 let opened = result.child::<(), ResultExpiryError>()?;
                 opened.map_err(|error| ResultScopeError::Storage(error.to_string()))?;
-                let due = self.intent.as_ref().map(|(_, _, due)| *due);
+                let due = self.intent.as_ref().map(|opened| opened.due_ms);
                 self.placed(due)
             }
         }

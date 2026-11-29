@@ -32,16 +32,23 @@ fn operation(request: ResultRequest) -> ResultScopeOperation {
     scope
 }
 
-/// A target past its bucket read and guard, at the caller's write check.
+/// A target past its bucket read, at the caller's write check.
 fn allowing(request: ResultRequest) -> ResultScopeOperation {
     let mut scope = operation(request);
     let read = IoCall::child(ReadableBucketOperation::new("data"));
     assert_eq!(scope.first(), Ok(Next::Call(read)));
-    let guard = IoCall::child(BucketGuardOperation::new("data"));
     let bucket = child(Ok::<_, ReadableError>((info(), 9u128)));
-    assert_eq!(scope.next(bucket), Ok(Next::Call(guard)));
-    assert!(scope.next(child(Ok::<(), BucketGuardError>(()))).is_ok());
+    assert!(scope.next(bucket).is_ok());
     assert_eq!(scope.step, Step::Allow);
+    scope
+}
+
+/// A target past its write check, at the guard of its bucket.
+fn guarding(request: ResultRequest) -> ResultScopeOperation {
+    let mut scope = allowing(request);
+    let guard = IoCall::child(BucketGuardOperation::new("data"));
+    let allowed = child(Ok::<(), AuthorizeError>(()));
+    assert_eq!(scope.next(allowed), Ok(Next::Call(guard)));
     scope
 }
 
@@ -89,11 +96,7 @@ fn odd_buckets_refused() {
         || BucketGuardError::ReadOnly("data".into()),
     ];
     for refusal in refusals {
-        let mut guarded = operation(request(None, None));
-        guarded.first().unwrap();
-        guarded
-            .next(child(Ok::<_, ReadableError>((info(), 9u128))))
-            .unwrap();
+        let mut guarded = guarding(request(None, None));
         let turn = guarded.next(child(Err::<(), _>(refusal())));
         assert_eq!(turn, Err(ResultScopeError::Guard(refusal())));
     }
@@ -101,18 +104,19 @@ fn odd_buckets_refused() {
 
 #[test]
 fn writes_need_permission() {
-    // The caller must be allowed to write the result key.
+    // The caller must be allowed to write the result key, before the bucket's kind is read.
     let mut denied = allowing(request(None, None));
     let refused = denied.next(child(Err::<(), _>(AuthorizeError::PermissionDenied)));
     let expected = ResultScopeError::Authorize(AuthorizeError::PermissionDenied);
     assert_eq!(refused, Err(expected));
+    assert_eq!(denied.step, Step::Allow);
 }
 
 #[test]
 fn default_results_expire() {
     // A result under the default key expires after a day, with its intent opened first.
-    let mut scope = allowing(request(None, None));
-    let turn = scope.next(child(Ok::<(), AuthorizeError>(())));
+    let mut scope = guarding(request(None, None));
+    let turn = scope.next(child(Ok::<(), BucketGuardError>(())));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     assert_eq!(scope.step, Step::Intent);
     let Ok(Next::Done(place)) = scope.next(child(Ok::<(), ResultExpiryError>(()))) else {
@@ -130,13 +134,13 @@ fn default_results_expire() {
 #[test]
 fn named_results_stay() {
     // A result under its own key stays unless the request sets a life.
-    let mut scope = allowing(request(Some("out/r.parquet"), None));
-    let Ok(Next::Done(place)) = scope.next(child(Ok::<(), AuthorizeError>(()))) else {
+    let mut scope = guarding(request(Some("out/r.parquet"), None));
+    let Ok(Next::Done(place)) = scope.next(child(Ok::<(), BucketGuardError>(()))) else {
         panic!("a lasting result opens no intent");
     };
     assert_eq!((place.expires_at_ms, place.scope.intent), (None, None));
-    let mut taken = allowing(request(Some("out/r.parquet"), Some(Some(120))));
-    taken.next(child(Ok::<(), AuthorizeError>(()))).unwrap();
+    let mut taken = guarding(request(Some("out/r.parquet"), Some(Some(120))));
+    taken.next(child(Ok::<(), BucketGuardError>(()))).unwrap();
     let exists = child(Err::<(), _>(ResultExpiryError::IntentExists));
     assert!(matches!(
         taken.next(exists),
