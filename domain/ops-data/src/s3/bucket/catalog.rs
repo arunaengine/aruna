@@ -51,16 +51,20 @@ impl From<IoError> for CatalogError {
 }
 
 /// Rows a fenced write requires as read, and the rows it records its version in.
-type Fence = (Vec<(String, Key, Option<Value>)>, Vec<(String, Key)>);
+#[derive(Debug, PartialEq)]
+struct Fence {
+    guards: Vec<(String, Key, Option<Value>)>,
+    receipts: Vec<(String, Key)>,
+}
 
 /// The guard that the namespace marker still reads `marker`, and the receipt that advances it.
 fn marker_fence(bucket: &str, namespace: &str, marker: Option<Value>) -> Fence {
     let key: Key = namespace_marker(bucket, namespace).into();
     let space = TABLE_MARKER_KEYSPACE.to_string();
-    (
-        vec![(space.clone(), key.clone(), marker)],
-        vec![(space, key)],
-    )
+    Fence {
+        guards: vec![(space.clone(), key.clone(), marker)],
+        receipts: vec![(space, key)],
+    }
 }
 
 /// Whether a lookup found a live version; a failed read is never an answer.
@@ -134,8 +138,8 @@ impl CreateTableOperation {
             .put
             .take()
             .ok_or_else(|| unreadable("the create already ran"))?;
-        let (guards, receipts) = marker_fence(&self.bucket, &self.namespace, self.marker.take());
-        let put = put.create_only().with_fence(guards, receipts);
+        let fence = marker_fence(&self.bucket, &self.namespace, self.marker.take());
+        let put = put.create_only().with_fence(fence.guards, fence.receipts);
         self.step = CreateStep::Put;
         Ok(Next::Call(IoCall::child(put)))
     }
@@ -312,11 +316,10 @@ impl DropNamespaceOperation {
                 .delete
                 .take()
                 .ok_or_else(|| unreadable("the drop already ran"))?;
-            let (guards, receipts) =
-                marker_fence(&self.bucket, &self.namespace, self.marker.take());
+            let fence = marker_fence(&self.bucket, &self.namespace, self.marker.take());
             self.step = DropStep::Delete;
             return Ok(Next::Call(IoCall::child(
-                delete.with_fence(guards, receipts),
+                delete.with_fence(fence.guards, fence.receipts),
             )));
         };
         let pointer = pointer_key(&self.namespace, &table);
