@@ -1177,3 +1177,453 @@ fn open_delete_persists() {
     assert!(updated.wants_delete());
 }
 
+#[test]
+fn handoff_syncs_owner() {
+    use crate::vfs::io::{DispositionInput, VfsDispositionOperation};
+    use aruna_core::structs::storage::vfs::{StageOwner, StageScope};
+
+    let mut record = sample_record(None);
+    record.write = false;
+    record.delete_on_close = true;
+    record.delete_pending = true;
+    let owner_a = StageOwner {
+        user: record.owner_user,
+        access_key: "AK_A".into(),
+        mount_id: Ulid::nil(),
+        scope: StageScope::User,
+    };
+    let owner_b = StageOwner {
+        user: UserId::local(Ulid::from_parts(9, 9), RealmId::from_bytes([1; 32])),
+        access_key: "AK_B".into(),
+        mount_id: Ulid::nil(),
+        scope: StageScope::User,
+    };
+    record.disposition_owner = Some(owner_b.clone());
+
+    // Surviving open clears its disposition while a closed FILE_DELETE_ON_CLOSE keeps
+    // delete_pending true and hands off disposition_owner from owner_b to owner_a.
+    let mut disp = VfsDispositionOperation::new(DispositionInput {
+        context: smb_context(serving(), &record, 620),
+        key: record.key.clone(),
+        kind: HandleKind::File,
+        instance_id: record.instance_id,
+        open_id: Ulid::from_parts(88, 88),
+        pending: false,
+        owner: None,
+    });
+    disp.first().unwrap();
+    disp.next(granted()).unwrap();
+    let permit = Ulid::from_parts(22, 22);
+    disp.next(vfs_result(VfsEvent::PermitAcquired { permit_id: permit }))
+        .unwrap();
+    let mut summary = sample_summary(false);
+    summary.delete_pending = true;
+    summary.disposition_owner = Some(owner_a.clone());
+    assert!(matches!(
+        disp.next(vfs_result(VfsEvent::Instance(Some(summary)))),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    assert!(matches!(
+        disp.next(IoResult::Values(vec![boot_value(4)])),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let row_val = Value::from(record.to_bytes().expect("encodes"));
+    assert!(matches!(
+        disp.next(IoResult::Page {
+            rows: vec![(Key::from(vec![1u8]), row_val)],
+            next: None,
+        }),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        disp.next(IoResult::Child(ChildOutcome::new(Ok::<bool, VfsError>(
+            true
+        ))))
+        .unwrap(),
+        Next::Call(IoCall::Sync)
+    );
+    assert!(matches!(disp.next(IoResult::Done), Ok(Next::Then { .. })));
+
+    // Verify SyncDeleteOperation itself writes owner_a while preserving delete_pending.
+    let mut sync = SyncDeleteOperation::new(
+        record.scope.clone(),
+        record.open_id,
+        4,
+        true,
+        Some(owner_a.clone()),
+    );
+    sync.first().unwrap();
+    let Next::Call(IoCall::Write(rows)) = sync
+        .next(IoResult::Values(vec![Some(Value::from(
+            record.to_bytes().expect("encodes"),
+        ))]))
+        .unwrap()
+    else {
+        panic!("expected Write updating disposition_owner");
+    };
+    let updated = PendingCloseRecord::from_bytes(rows[0].2.as_ref()).expect("decodes");
+    assert!(updated.delete_pending);
+    assert_eq!(updated.disposition_owner, Some(owner_a.clone()));
+    assert_eq!(updated.generation, record.generation + 1);
+    assert_eq!(sync.next(IoResult::Done).unwrap(), Next::Done(true));
+
+    // A live drain while the survivor is still open must NOT retire this delete obligation.
+    let mut close = crate::vfs::publish::VfsCloseOperation::new(crate::vfs::publish::CloseInput {
+        context: smb_context(serving(), &updated, 650),
+        scope: updated.scope.clone(),
+        open_id: updated.open_id,
+        publish: None,
+        stage: None,
+    })
+    .with_instance(updated.instance_id)
+    .with_keep_delete();
+    assert!(matches!(close.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    assert!(matches!(
+        close.next(vfs_result(VfsEvent::Failed(VfsFailure::NotFound))),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    let mut held_delete = sample_summary(false);
+    held_delete.delete_pending = true;
+    held_delete.open_count = 1;
+    held_delete.disposition_owner = Some(owner_a.clone());
+    assert_eq!(
+        close
+            .next(vfs_result(VfsEvent::Instance(Some(held_delete.clone()))))
+            .unwrap(),
+        Next::Done(CloseOutcome::DeleteDeferred)
+    );
+
+    let mut live_retry =
+        RetryCloseOperation::new(serving(), NodeRouting::default(), updated.clone(), 650);
+    live_retry.first().unwrap();
+    let mut claimed = updated.clone();
+    claimed.generation += 1;
+    live_retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<PendingCloseRecord>,
+            VfsError,
+        >(Some(
+            claimed.clone(),
+        )))))
+        .unwrap();
+    live_retry
+        .next(IoResult::Values(vec![boot_value(4)]))
+        .unwrap();
+    assert!(matches!(
+        live_retry.next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<InstanceSummary>,
+            VfsError,
+        >(Some(
+            held_delete
+        ))))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let marker = sample_prepared(&updated, "", 0);
+    assert!(matches!(
+        live_retry.next(IoResult::Child(ChildOutcome::new(Ok::<
+            PreparedPut,
+            PreparePutError,
+        >(marker)))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    // Child VfsCloseOperation returns Pending -> SaveCloseOperation retains the row on boot 4.
+    let turn = live_retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            CloseOutcome,
+            VfsError,
+        >(
+            CloseOutcome::Pending
+        ))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    assert!(matches!(
+        live_retry
+            .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(3))))
+            .unwrap(),
+        Next::Done(RetryCloseOutcome::Pending { .. })
+    ));
+
+    // After restart on boot 5, recovery deletes the file under replacement owner_a.
+    let mut restart =
+        RetryCloseOperation::new(serving(), NodeRouting::default(), claimed.clone(), 900);
+    restart.first().unwrap();
+    claimed.generation = 4;
+    restart
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<PendingCloseRecord>,
+            VfsError,
+        >(Some(claimed)))))
+        .unwrap();
+    // Restarted boot runs VfsRemoveOperation (for top-level key, skipping parent marker).
+    let remove_turn = restart.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    assert!(matches!(remove_turn, Next::Call(IoCall::Child(_))));
+    assert!(matches!(
+        restart
+            .next(IoResult::Child(ChildOutcome::new(Ok::<(), VfsError>(()))))
+            .unwrap(),
+        Next::Call(IoCall::Child(_))
+    ));
+    assert_eq!(
+        restart
+            .next(IoResult::Child(ChildOutcome::new(Ok::<(), VfsError>(()))))
+            .unwrap(),
+        Next::Done(RetryCloseOutcome::Ended)
+    );
+}
+
+#[test]
+fn drain_keeps_writer() {
+    use crate::vfs::publish::{CloseInput, VfsCloseOperation};
+
+    let stage_id = Ulid::from_parts(36, 36);
+    let token = Ulid::from_parts(5, 5);
+    let mut record = sample_record(None);
+    record.write = true;
+    record.delete_on_close = false;
+    record.delete_pending = false;
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token,
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+
+    // VfsCloseOperation::with_keep_dirty returns Pending when an already-closed writer finds the
+    // same dirty attached instance still held by a reopened writer.
+    let mut close = VfsCloseOperation::new(CloseInput {
+        context: smb_context(serving(), &record, 700),
+        scope: record.scope.clone(),
+        open_id: record.open_id,
+        publish: None,
+        stage: None,
+    })
+    .with_instance(record.instance_id)
+    .with_keep_dirty();
+    assert!(matches!(close.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    assert!(matches!(
+        close.next(vfs_result(VfsEvent::Failed(VfsFailure::NotFound))),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    let mut live_writer = sample_summary(true);
+    live_writer.open_count = 1;
+    live_writer.writer_count = 1;
+    live_writer.stage_id = Some(stage_id);
+    live_writer.generation = 1;
+    live_writer.sealed_edit = Some(live_writer.edit_generation);
+    assert_eq!(
+        close
+            .next(vfs_result(VfsEvent::Instance(Some(live_writer.clone()))))
+            .unwrap(),
+        Next::Done(CloseOutcome::Pending)
+    );
+
+    // RetryCloseOperation keeps the row and checkpoint queued when drain runs with a live writer.
+    let mut retry =
+        RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 700);
+    retry.seed(19);
+    retry.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation += 1;
+    retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<PendingCloseRecord>,
+            VfsError,
+        >(Some(
+            claimed.clone(),
+        )))))
+        .unwrap();
+    retry.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    // LookupInstance -> PrepareMarker -> PreparePublish -> OpenCheckpoint -> SavePrior -> Close.
+    assert!(matches!(
+        retry.next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<InstanceSummary>,
+            VfsError,
+        >(Some(
+            live_writer
+        ))))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let marker = sample_prepared(&record, "", 0);
+    assert!(matches!(
+        retry.next(IoResult::Child(ChildOutcome::new(Ok::<
+            PreparedPut,
+            PreparePutError,
+        >(marker)))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let publish = sample_prepared(&record, "file.txt", 4);
+    assert!(matches!(
+        retry.next(IoResult::Child(ChildOutcome::new(Ok::<
+            PreparedPut,
+            PreparePutError,
+        >(publish)))),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    assert!(matches!(
+        retry.next(vfs_result(VfsEvent::CheckpointStream(
+            aruna_core::stream::BackendStream::empty(),
+        ))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        retry.next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(2)))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    // Child VfsCloseOperation returns Pending -> SaveCloseOperation keeps row + sealed checkpoint.
+    let turn = retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            CloseOutcome,
+            VfsError,
+        >(
+            CloseOutcome::Pending
+        ))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    assert!(matches!(
+        retry
+            .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(3))))
+            .unwrap(),
+        Next::Done(RetryCloseOutcome::Pending { .. })
+    ));
+
+    // A restart before the new writer flushes still recovers the earlier sealed bytes.
+    let mut restart =
+        RetryCloseOperation::new(serving(), NodeRouting::default(), claimed.clone(), 900);
+    restart.first().unwrap();
+    claimed.generation = 4;
+    restart
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<PendingCloseRecord>,
+            VfsError,
+        >(Some(claimed)))))
+        .unwrap();
+    let check_turn = restart.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    assert!(matches!(
+        check_turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::CheckStage { stage_id: id, generation: 1, expected_size: 4 } if id == stage_id))
+    ));
+}
+
+#[test]
+fn drain_waits_disposition() {
+    // Live drain between enqueue and disposition clear must keep a closed dirty writer's row
+    // pending instead of letting VfsCloseOperation return terminal NotFound.
+    let mut record = sample_record(None);
+    record.write = true;
+    record.delete_on_close = false;
+    record.delete_pending = true;
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id: Ulid::from_parts(35, 35),
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(5, 5),
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 700);
+    op.first().unwrap();
+    let mut claimed = record;
+    claimed.generation += 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    // Same live boot (4 == 4) looks up the live instance.
+    op.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    let mut summary = sample_summary(true);
+    summary.delete_pending = true;
+    summary.open_count = 1;
+    summary.writer_count = 0;
+    // Must persist retry (SaveCloseOperation), NOT run VfsCloseOperation or DeleteClose.
+    let turn = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<InstanceSummary>,
+            VfsError,
+        >(Some(summary)))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let done = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(2))))
+        .unwrap();
+    assert!(matches!(
+        done,
+        Next::Done(RetryCloseOutcome::Pending { .. })
+    ));
+}
+
+#[test]
+fn restart_quota_keeps() {
+    let mut record = sample_record(None);
+    let stage_id = Ulid::from_parts(31, 31);
+    let token = Ulid::from_parts(5, 5);
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token,
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.seed(15);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    op.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    op.next(vfs_result(VfsEvent::StageChecked {
+        valid: true,
+        size: 4,
+    }))
+    .unwrap();
+    let watch = Value::from(aruna_core::structs::storage::vfs::encode_token(token).to_vec());
+    op.next(IoResult::Values(vec![None, Some(watch)])).unwrap();
+    op.next(granted()).unwrap();
+    let prepared = sample_prepared(&record, "file.txt", 4);
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        PreparedPut,
+        PreparePutError,
+    >(prepared))))
+        .unwrap();
+    op.next(vfs_result(VfsEvent::CheckpointStream(
+        aruna_core::stream::BackendStream::empty(),
+    )))
+    .unwrap();
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(2))))
+        .unwrap();
+    // QuotaExceeded on restored sealed PUT keeps the row and checkpoint queued instead of deleting.
+    let quota_err = crate::s3::object::put::PutObjectError::QuotaExceeded {
+        limit: 10,
+        usage: 10,
+    };
+    let turn = op
+        .next(IoResult::Child(ChildOutcome::new(Err::<
+            crate::s3::object::put::PutObjectResult,
+            crate::s3::object::put::PutObjectError,
+        >(quota_err))))
+        .unwrap();
+    // Next call is SaveCloseOperation (PersistRetry), NOT RemoveCheckpoint or DeleteClose.
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let done = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(3))))
+        .unwrap();
+    assert!(matches!(
+        done,
+        Next::Done(RetryCloseOutcome::Pending { .. })
+    ));
+}
+
