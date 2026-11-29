@@ -17,7 +17,7 @@ use ulid::Ulid;
 use super::copy_stage::StageOutcome;
 use super::firing_reads::decode_ulid;
 use super::run_stage::render_text;
-use super::{ACTIVE_RETRY_SECONDS, AutoError, active_page, firing_row};
+use super::{ACTIVE_RETRY_SECONDS, AutomationError, active_page, firing_row};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PollDelta {
@@ -71,7 +71,7 @@ pub(crate) enum FiringDelta {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FiringTxResult {
+pub(crate) struct FiringCommitResult {
     pub firing: Firing,
     pub changed: bool,
     pub claimed: bool,
@@ -82,20 +82,20 @@ pub(crate) struct FiringTxResult {
 enum TxStep {
     Read,
     CheckActive {
-        out: Box<FiringTxResult>,
+        out: Box<FiringCommitResult>,
         limit: u32,
         active_count: u32,
     },
     Write {
-        out: Box<FiringTxResult>,
+        out: Box<FiringCommitResult>,
         deletes: Vec<(KeySpace, Key)>,
     },
-    Delete(Box<FiringTxResult>),
+    Delete(Box<FiringCommitResult>),
 }
 
 /// Applies one conditional [`FiringDelta`] inside a write transaction and reconciles `active_key`.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FiringTxOp {
+pub(crate) struct FiringCommitOperation {
     auto_id: Ulid,
     firing_id: Ulid,
     delta: FiringDelta,
@@ -107,7 +107,7 @@ pub(crate) struct FiringTxOp {
 
 type DeltaOutcome = (bool, bool, Vec<(usize, Ulid)>);
 
-impl FiringTxOp {
+impl FiringCommitOperation {
     pub(crate) fn new(auto_id: Ulid, firing_id: Ulid, delta: FiringDelta) -> Self {
         Self {
             auto_id,
@@ -130,7 +130,7 @@ impl FiringTxOp {
         self
     }
 
-    fn apply_delta(&self, firing: &mut Firing) -> Result<DeltaOutcome, AutoError> {
+    fn apply_delta(&self, firing: &mut Firing) -> Result<DeltaOutcome, AutomationError> {
         let now_ms = self.now_ms;
         let mut changed = false;
         let mut claimed = false;
@@ -176,11 +176,13 @@ impl FiringTxOp {
                         note.clone(),
                         now_ms,
                     )
-                    .map_err(AutoError::Conflict)?;
+                    .map_err(AutomationError::Conflict)?;
                 changed = true;
             }
             FiringDelta::Resume => {
-                firing.prepare_resume(now_ms).map_err(AutoError::Conflict)?;
+                firing
+                    .prepare_resume(now_ms)
+                    .map_err(AutomationError::Conflict)?;
                 changed = true;
             }
             FiringDelta::Decide {
@@ -190,16 +192,16 @@ impl FiringTxOp {
                 note,
             } => {
                 if firing.state == FiringState::Cancelling || firing.state.is_terminal() {
-                    return Err(AutoError::Conflict(format!(
+                    return Err(AutomationError::Conflict(format!(
                         "firing is already {}",
                         firing.state.as_str()
                     )));
                 }
-                let idx = firing.stage_index(stage).ok_or(AutoError::NotFound)?;
+                let idx = firing.stage_index(stage).ok_or(AutomationError::NotFound)?;
                 if !matches!(firing.spec.stages[idx].kind, StageKind::Approval { .. })
                     || firing.stages[idx].state != StageState::WaitingForApproval
                 {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "stage is not waiting for approval".into(),
                     ));
                 }
@@ -208,7 +210,7 @@ impl FiringTxOp {
                     .expires_at_ms
                     .is_some_and(|exp| now_ms >= exp)
                 {
-                    return Err(AutoError::Conflict("approval stage expired".into()));
+                    return Err(AutomationError::Conflict("approval stage expired".into()));
                 }
                 let st = &mut firing.stages[idx];
                 if *approve {
@@ -446,9 +448,9 @@ impl FiringTxOp {
     }
 }
 
-impl Operation for FiringTxOp {
-    type Output = FiringTxResult;
-    type Error = AutoError;
+impl Operation for FiringCommitOperation {
+    type Output = FiringCommitResult;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -458,7 +460,7 @@ impl Operation for FiringTxOp {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<FiringTxResult>, AutoError> {
+    fn first(&mut self) -> Result<Next<FiringCommitResult>, AutomationError> {
         self.step = TxStep::Read;
         let mut reads = vec![(
             AUTOMATION_RUNS_KEYSPACE.to_string(),
@@ -470,7 +472,7 @@ impl Operation for FiringTxOp {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<FiringTxResult>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<FiringCommitResult>, AutomationError> {
         match std::mem::replace(&mut self.step, TxStep::Read) {
             TxStep::Read => {
                 let (bytes, auto_bytes) = if matches!(self.delta, FiringDelta::Resume) {
@@ -479,19 +481,19 @@ impl Operation for FiringTxOp {
                         .first()
                         .and_then(Option::as_ref)
                         .cloned()
-                        .ok_or(AutoError::NotFound)?;
+                        .ok_or(AutomationError::NotFound)?;
                     let auto_bytes = values
                         .get(1)
                         .and_then(Option::as_ref)
                         .cloned()
-                        .ok_or(AutoError::NotFound)?;
+                        .ok_or(AutomationError::NotFound)?;
                     (firing_bytes, Some(auto_bytes))
                 } else {
-                    (result.value()?.ok_or(AutoError::NotFound)?, None)
+                    (result.value()?.ok_or(AutomationError::NotFound)?, None)
                 };
                 let mut firing = Firing::from_bytes(&bytes)?;
                 let (changed, claimed, child_runs) = self.apply_delta(&mut firing)?;
-                let out = FiringTxResult {
+                let out = FiringCommitResult {
                     firing,
                     changed,
                     claimed,
@@ -530,7 +532,7 @@ impl Operation for FiringTxOp {
                     return Ok(Next::Call(active_page(Some(after))));
                 }
                 if active_count >= limit {
-                    return Err(AutoError::limited(
+                    return Err(AutomationError::limited(
                         "max_active_firings limit reached",
                         ACTIVE_RETRY_SECONDS,
                     ));
@@ -552,13 +554,16 @@ impl Operation for FiringTxOp {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
-impl FiringTxOp {
-    fn commit_out(&mut self, out: FiringTxResult) -> Result<Next<FiringTxResult>, AutoError> {
+impl FiringCommitOperation {
+    fn commit_out(
+        &mut self,
+        out: FiringCommitResult,
+    ) -> Result<Next<FiringCommitResult>, AutomationError> {
         let terminal = out.firing.state.is_terminal();
         let mut writes = std::mem::take(&mut self.extra_writes);
         let mut deletes = std::mem::take(&mut self.extra_deletes);
@@ -590,5 +595,212 @@ impl FiringTxOp {
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
         Ok(Next::Done(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::automation::firing::TriggerPayload;
+    use aruna_core::automation::record::{Spec, Stage, Trigger, When};
+    use aruna_core::automation::scope::Audience;
+    use aruna_core::structs::identity::realm::RealmId;
+
+    fn sample_firing(kind: StageKind) -> (Firing, UserId) {
+        let realm = RealmId([9; 32]);
+        let actor = UserId::local(Ulid::from_bytes([1; 16]), realm);
+        let spec = Spec {
+            triggers: vec![Trigger::Manual { form_json: None }],
+            conditions: Default::default(),
+            stages: vec![Stage {
+                name: "step".into(),
+                needs: Some(vec![]),
+                when: When::Passed,
+                kind,
+            }],
+            scope: Default::default(),
+        };
+        let firing = Firing::new(
+            Ulid::from_bytes([2; 16]),
+            Ulid::from_bytes([3; 16]),
+            Ulid::from_bytes([4; 16]),
+            1,
+            &spec,
+            TriggerPayload::Manual {
+                values_json: "{}".into(),
+                actor,
+            },
+            10,
+        );
+        (firing, actor)
+    }
+
+    #[test]
+    fn cancel_and_reply() {
+        let (mut firing, _) = sample_firing(StageKind::Run {
+            workflow_id: Ulid::from_bytes([5; 16]),
+            version: 1,
+            values_json: "{}".into(),
+            inputs_json: None,
+            output_bucket: None,
+            output_prefix: None,
+            placement_site: None,
+            secrets: Default::default(),
+            provenance_crate: false,
+        });
+        let run_id = Ulid::from_bytes([6; 16]);
+        firing.stages[0].state = StageState::Running;
+        firing.stages[0].receipt.workflow_run_id = Some(run_id);
+
+        let mut cancel = FiringCommitOperation::new(
+            firing.automation_id,
+            firing.firing_id,
+            FiringDelta::BeginCancel,
+        );
+        cancel.stamp(20);
+        assert!(matches!(cancel.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let bytes = ByteView::from(firing.to_bytes().unwrap());
+        assert!(matches!(
+            cancel.next(IoResult::Values(vec![Some(bytes)])),
+            Ok(Next::Call(IoCall::Write(rows))) if rows.len() == 2
+        ));
+        let Next::Done(after_cancel) = cancel.next(IoResult::Done).unwrap() else {
+            panic!("expected done");
+        };
+        assert_eq!(after_cancel.firing.state, FiringState::Cancelling);
+        assert_eq!(after_cancel.child_runs, vec![(0, run_id)]);
+
+        let mut reply = FiringCommitOperation::new(
+            firing.automation_id,
+            firing.firing_id,
+            FiringDelta::CancelReply {
+                idx: 0,
+                run_id,
+                error: None,
+            },
+        );
+        reply.stamp(25);
+        assert!(matches!(reply.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let bytes = ByteView::from(after_cancel.firing.to_bytes().unwrap());
+        assert!(matches!(
+            reply.next(IoResult::Values(vec![Some(bytes)])),
+            Ok(Next::Call(IoCall::Write(_)))
+        ));
+        let Next::Done(replied) = reply.next(IoResult::Done).unwrap() else {
+            panic!("expected done");
+        };
+        assert!(replied.firing.stages[0].receipt.cancel_sent);
+    }
+
+    #[test]
+    fn decide_checks_expiry() {
+        let (mut firing, actor) = sample_firing(StageKind::Approval {
+            message: "ok?".into(),
+            timeout_ms: Some(100),
+        });
+        firing.stages[0].state = StageState::WaitingForApproval;
+        firing.stages[0].receipt.expires_at_ms = Some(50);
+
+        let mut expired = FiringCommitOperation::new(
+            firing.automation_id,
+            firing.firing_id,
+            FiringDelta::Decide {
+                stage: "step".into(),
+                approve: true,
+                actor,
+                note: None,
+            },
+        );
+        expired.stamp(50);
+        assert!(matches!(expired.first(), Ok(Next::Call(IoCall::Read(_)))));
+        let bytes = ByteView::from(firing.to_bytes().unwrap());
+        assert!(matches!(
+            expired.next(IoResult::Values(vec![Some(bytes.clone())])),
+            Err(AutomationError::Conflict(_))
+        ));
+
+        let mut reject = FiringCommitOperation::new(
+            firing.automation_id,
+            firing.firing_id,
+            FiringDelta::Decide {
+                stage: "step".into(),
+                approve: false,
+                actor,
+                note: Some("nope".into()),
+            },
+        );
+        reject.stamp(40);
+        assert!(matches!(reject.first(), Ok(Next::Call(IoCall::Read(_)))));
+        assert!(matches!(
+            reject.next(IoResult::Values(vec![Some(bytes)])),
+            Ok(Next::Call(IoCall::Write(rows))) if rows.len() == 1
+        ));
+        assert!(matches!(
+            reject.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Delete(keys))) if keys.len() == 1
+        ));
+        let Next::Done(done) = reject.next(IoResult::Done).unwrap() else {
+            panic!("expected done");
+        };
+        assert_eq!(done.firing.state, FiringState::Failed);
+        assert_eq!(done.firing.stages[0].receipt.rejected_by, Some(actor));
+    }
+
+    #[test]
+    fn resume_enforces_cap() {
+        let (mut firing, actor) = sample_firing(StageKind::Notify {
+            audience: Audience::GroupAdmins,
+            message: "hi".into(),
+        });
+        firing.state = FiringState::Failed;
+        firing.stages[0].state = StageState::Failed;
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let mut auto = Automation {
+            automation_id: firing.automation_id,
+            group_id: firing.group_id,
+            name: "a".into(),
+            description: String::new(),
+            host_node: node,
+            lifecycle: aruna_core::automation::record::Lifecycle::Active,
+            pause_reason: None,
+            spec: firing.spec.clone(),
+            pending: None,
+            account: None,
+            role_id: None,
+            approved_by: Some(actor),
+            approved_at_ms: Some(1),
+            created_by: actor,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            revision: 1,
+            identity_synced_revision: 0,
+            workflow_id: None,
+        };
+        auto.spec.scope.limits.max_active_firings = Some(1);
+
+        let mut op =
+            FiringCommitOperation::new(firing.automation_id, firing.firing_id, FiringDelta::Resume);
+        op.stamp(30);
+        assert!(matches!(
+            op.first(),
+            Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2
+        ));
+        let loaded = IoResult::Values(vec![
+            Some(ByteView::from(firing.to_bytes().unwrap())),
+            Some(ByteView::from(auto.to_bytes().unwrap())),
+        ]);
+        assert!(matches!(
+            op.next(loaded),
+            Ok(Next::Call(IoCall::Page { .. }))
+        ));
+        let other = active_key(Ulid::from_bytes([8; 16]));
+        let val = ByteView::from(firing.automation_id.to_bytes().to_vec());
+        assert!(matches!(
+            op.next(IoResult::Page {
+                rows: vec![(other, val)],
+                next: None,
+            }),
+            Err(AutomationError::Limited { .. })
+        ));
     }
 }

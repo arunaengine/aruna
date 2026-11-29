@@ -30,10 +30,10 @@ use aruna_storage::storage::memory::MemoryStorage;
 use byteview::ByteView;
 use ulid::Ulid;
 
-use super::change::{AutoChange, CreateAutoOperation, NewAuto};
-use super::lifecycle::ChangeAutoOperation;
+use super::change::{AutomationChange, CreateAutomationOperation, NewAutomation};
+use super::lifecycle::ChangeAutomationOperation;
 use super::reads::ListAutosOperation;
-use super::{AutoAccessOperation, AutoError, Need, automation_auth};
+use super::{AutomationAccessOperation, AutomationError, Need, automation_auth};
 
 pub(super) struct Env {
     pub(super) ctx: DriverContext,
@@ -275,10 +275,10 @@ impl Env {
 
     pub(super) async fn create_active(&self, spec: Spec) -> Automation {
         let created = drive(
-            CreateAutoOperation::new(
+            CreateAutomationOperation::new(
                 &self.owner,
                 self.node,
-                NewAuto {
+                NewAutomation {
                     group_id: self.group,
                     name: "ingest".into(),
                     description: "test".into(),
@@ -290,17 +290,17 @@ impl Env {
         )
         .await
         .unwrap();
-        let req = ChangeAutoOperation::new(
+        let req = ChangeAutomationOperation::new(
             &self.owner,
             (created.automation_id, Some(1)),
-            AutoChange::RequestApproval,
+            AutomationChange::RequestApproval,
             self.node,
         );
         drive(req, &self.ctx).await.unwrap();
-        let approve = ChangeAutoOperation::new(
+        let approve = ChangeAutomationOperation::new(
             &self.owner,
             (created.automation_id, Some(2)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             self.node,
         );
         drive(approve, &self.ctx).await.unwrap()
@@ -311,10 +311,10 @@ impl Env {
 async fn crud_and_widening() {
     let env = Env::new().await;
     let created = drive(
-        CreateAutoOperation::new(
+        CreateAutomationOperation::new(
             &env.owner,
             env.node,
-            NewAuto {
+            NewAutomation {
                 group_id: env.group,
                 name: "qc".into(),
                 description: "checks".into(),
@@ -335,19 +335,19 @@ async fn crud_and_widening() {
     .unwrap();
     assert_eq!(list.items.len(), 1);
     let denied = drive(
-        AutoAccessOperation::new(&env.stranger, created.automation_id, env.node, Need::Read),
+        AutomationAccessOperation::new(&env.stranger, created.automation_id, env.node, Need::Read),
         &env.ctx,
     )
     .await;
-    assert_eq!(denied, Err(AutoError::NotFound));
+    assert_eq!(denied, Err(AutomationError::NotFound));
 
     // Request approval, refuse non-admin writer, then approve as human admin.
     let id = created.automation_id;
     let wait = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.member,
             (id, Some(1)),
-            AutoChange::RequestApproval,
+            AutomationChange::RequestApproval,
             env.node,
         ),
         &env.ctx,
@@ -357,14 +357,24 @@ async fn crud_and_widening() {
     assert_eq!(wait.lifecycle, Lifecycle::WaitingForApproval);
     assert_eq!(
         drive(
-            ChangeAutoOperation::new(&env.member, (id, Some(2)), AutoChange::Approve, env.node),
+            ChangeAutomationOperation::new(
+                &env.member,
+                (id, Some(2)),
+                AutomationChange::Approve,
+                env.node
+            ),
             &env.ctx,
         )
         .await,
-        Err(AutoError::Forbidden)
+        Err(AutomationError::Forbidden)
     );
     let active = drive(
-        ChangeAutoOperation::new(&env.owner, (id, Some(2)), AutoChange::Approve, env.node),
+        ChangeAutomationOperation::new(
+            &env.owner,
+            (id, Some(2)),
+            AutomationChange::Approve,
+            env.node,
+        ),
         &env.ctx,
     )
     .await
@@ -373,7 +383,7 @@ async fn crud_and_widening() {
     assert!(active.account.is_some() && active.role_id.is_some());
 
     // Stale revision conflicts; narrowing applies live; widening waits in pending.
-    let stale = AutoChange::Update {
+    let stale = AutomationChange::Update {
         name: Some("x".into()),
         description: None,
         spec: None,
@@ -381,19 +391,19 @@ async fn crud_and_widening() {
     };
     assert!(matches!(
         drive(
-            ChangeAutoOperation::new(&env.owner, (id, Some(1)), stale, env.node),
+            ChangeAutomationOperation::new(&env.owner, (id, Some(1)), stale, env.node),
             &env.ctx,
         )
         .await,
-        Err(AutoError::Conflict(_))
+        Err(AutomationError::Conflict(_))
     ));
     let mut narrower = active.spec.clone();
     narrower.scope.limits.per_hour = Some(5);
     let narrowed = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(active.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(narrower),
@@ -410,10 +420,10 @@ async fn crud_and_widening() {
     let mut wider = narrowed.spec.clone();
     wider.scope.limits.per_hour = Some(500);
     let staged = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(narrowed.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(wider),
@@ -427,10 +437,10 @@ async fn crud_and_widening() {
     .unwrap();
     assert!(staged.pending.is_some());
     let rej = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(staged.revision)),
-            AutoChange::Reject,
+            AutomationChange::Reject,
             env.node,
         ),
         &env.ctx,
@@ -439,7 +449,7 @@ async fn crud_and_widening() {
     .unwrap();
     assert!(rej.pending.is_none());
     let del = drive(
-        ChangeAutoOperation::new(&env.owner, (id, None), AutoChange::Delete, env.node),
+        ChangeAutomationOperation::new(&env.owner, (id, None), AutomationChange::Delete, env.node),
         &env.ctx,
     )
     .await
@@ -456,10 +466,10 @@ async fn paused_widening_staged() {
     let active = env.create_active(env.base_spec()).await;
     let id = active.automation_id;
     let paused = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(active.revision)),
-            AutoChange::Pause(PauseReason::Owner),
+            AutomationChange::Pause(PauseReason::Owner),
             env.node,
         ),
         &env.ctx,
@@ -473,10 +483,10 @@ async fn paused_widening_staged() {
     let mut wider = paused.spec.clone();
     wider.scope.limits.per_hour = Some(orig_per_hour + 100);
     let edited = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(paused.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(wider.clone()),
@@ -499,10 +509,10 @@ async fn paused_widening_staged() {
 
     // Resuming without approval activates only the previously approved spec.
     let resumed = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(edited.revision)),
-            AutoChange::Resume,
+            AutomationChange::Resume,
             env.node,
         ),
         &env.ctx,
@@ -515,10 +525,10 @@ async fn paused_widening_staged() {
 
     // Pause -> RequestApproval -> Reject returns to Paused with approved spec intact.
     let paused2 = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(resumed.revision)),
-            AutoChange::Pause(PauseReason::Owner),
+            AutomationChange::Pause(PauseReason::Owner),
             env.node,
         ),
         &env.ctx,
@@ -526,10 +536,10 @@ async fn paused_widening_staged() {
     .await
     .unwrap();
     let waiting = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.member,
             (id, Some(paused2.revision)),
-            AutoChange::RequestApproval,
+            AutomationChange::RequestApproval,
             env.node,
         ),
         &env.ctx,
@@ -539,10 +549,10 @@ async fn paused_widening_staged() {
     assert_eq!(waiting.lifecycle, Lifecycle::WaitingForApproval);
     assert_eq!(waiting.spec.scope.limits.hour_limit(), orig_per_hour);
     let rejected = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (id, Some(waiting.revision)),
-            AutoChange::Reject,
+            AutomationChange::Reject,
             env.node,
         ),
         &env.ctx,
@@ -579,18 +589,18 @@ async fn delete_blocked_active() {
     )
     .await;
     assert!(
-        matches!(second, Err(AutoError::Limited { retry_after, .. }) if retry_after > 0),
+        matches!(second, Err(AutomationError::Limited { retry_after, .. }) if retry_after > 0),
         "{second:?}"
     );
 
     // Deletion is refused while an active firing exists.
     let blocked = drive(
-        ChangeAutoOperation::new(&env.owner, (id, None), AutoChange::Delete, env.node),
+        ChangeAutomationOperation::new(&env.owner, (id, None), AutomationChange::Delete, env.node),
         &env.ctx,
     )
     .await;
     assert!(
-        matches!(blocked, Err(AutoError::Conflict(_))),
+        matches!(blocked, Err(AutomationError::Conflict(_))),
         "{blocked:?}"
     );
 
@@ -602,7 +612,7 @@ async fn delete_blocked_active() {
     .await
     .unwrap();
     let deleted = drive(
-        ChangeAutoOperation::new(&env.owner, (id, None), AutoChange::Delete, env.node),
+        ChangeAutomationOperation::new(&env.owner, (id, None), AutomationChange::Delete, env.node),
         &env.ctx,
     )
     .await

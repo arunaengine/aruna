@@ -20,8 +20,8 @@ use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceOperation,
 };
 
-use super::AutoError;
-use super::change::{AutoChange, WriteAutoOperation};
+use super::AutomationError;
+use super::change::{AutomationChange, WriteAutoOperation};
 use crate::plugins::account::step;
 
 /// Deterministic service account and role ids derived from `auto.automation_id`.
@@ -154,7 +154,7 @@ impl SyncIdentityOperation {
                 let id = self.auto.automation_id;
                 let write = WriteAutoOperation::node(
                     id,
-                    AutoChange::Identity {
+                    AutomationChange::Identity {
                         account,
                         role_id,
                         synced_revision: self.auto.revision,
@@ -167,46 +167,45 @@ impl SyncIdentityOperation {
         }
     }
 
-    fn next_task(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn next_task(&mut self) -> Result<Next<Automation>, AutomationError> {
         let Some(task) = self.tasks.front().copied() else {
             return Ok(Next::Done(self.auto.clone()));
         };
-        let actor = self
-            .actor
-            .clone()
-            .ok_or_else(|| AutoError::Conflict("no approver granted this automation".into()))?;
+        let actor = self.actor.clone().ok_or_else(|| {
+            AutomationError::Conflict("no approver granted this automation".into())
+        })?;
         Ok(Next::Call(self.call(task, &actor)))
     }
 }
 
 impl Operation for SyncIdentityOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_secs = now_ms / 1000;
     }
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         Ok(Next::Call(read_user_call(self.account)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         let Some(done) = self.tasks.pop_front() else {
             let user = read_user_result(result)?;
             self.tasks = self.plan(user.map(|user| !user.is_deactivated()));
             return self.next_task();
         };
         match done {
-            Task::Record => self.auto = result.child::<Automation, AutoError>()??,
+            Task::Record => self.auto = result.child::<Automation, AutomationError>()??,
             _ => result.child::<(), String>()?.map_err(|reason| {
-                AutoError::Storage(format!("automation account sync failed: {reason}"))
+                AutomationError::Storage(format!("automation account sync failed: {reason}"))
             })?,
         }
         self.next_task()
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
