@@ -104,6 +104,8 @@ pub enum MaterializeReferenceError {
     Purge(#[from] PurgeFenceError),
     #[error(transparent)]
     Distribution(#[from] GuardError),
+    #[error("destination already exists")]
+    PreconditionFailed,
 }
 
 impl From<IoError> for MaterializeReferenceError {
@@ -279,6 +281,10 @@ pub struct WriteReferenceOperation {
     pointer: Option<CurrentVersionPointer>,
     rows: VecDeque<Effect>,
     usage: Option<UsageCounterUpdate>,
+    watch_present: bool,
+    head_written: bool,
+    rolled_back: bool,
+    create_only: bool,
 }
 
 impl WriteReferenceOperation {
@@ -299,7 +305,16 @@ impl WriteReferenceOperation {
             pointer: None,
             rows: VecDeque::new(),
             usage: None,
+            watch_present: false,
+            head_written: false,
+            rolled_back: false,
+            create_only: false,
         }
+    }
+
+    pub fn with_create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
+        self
     }
 
     fn call(&mut self, state: WriteState, call: IoCall) -> WriteNext {
@@ -311,15 +326,19 @@ impl WriteReferenceOperation {
         self.call(state, read_row(key_space, key))
     }
 
-    /// Ends with `result`; a changed head wakes the usage snapshot after the commit, and a
-    /// missed wake only delays that snapshot.
+    /// Ends with `result`; a changed head wakes the usage snapshot and file servers after commit.
     fn finish(&self, result: (Ulid, bool)) -> WriteNext {
         if !result.1 {
             return Ok(Next::Done(result));
         }
+        let mut calls = vec![IoCall::Effect(Box::new(schedule_snapshot_publish()))];
+        calls.extend(crate::s3::observe_heads(
+            &self.write.bucket,
+            vec![self.write.key.clone()],
+        ));
         Ok(Next::Then {
             output: result,
-            calls: vec![IoCall::Effect(Box::new(schedule_snapshot_publish()))],
+            calls,
         })
     }
 
@@ -405,7 +424,11 @@ impl WriteReferenceOperation {
 
     fn pointer(&mut self) -> WriteNext {
         let head = BlobHeadKey::new(&self.write.bucket, &self.write.key).to_bytes()?;
-        self.read(WriteState::Pointer, BLOB_HEAD_KEYSPACE, head)
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            crate::s3::watch_entry(&self.write.bucket, &self.write.key)?,
+        ];
+        self.call(WriteState::Pointer, IoCall::Read(reads))
     }
 
     /// Whether `version` already references the same source with the same observation.
@@ -441,6 +464,16 @@ impl WriteReferenceOperation {
             build_transition_effects(&alias, Some(next_pointer), None)?
                 .into_iter()
                 .collect();
+        self.head_written = true;
+        if self.watch_present {
+            self.watch_present = false;
+            let (key_space, key) = crate::s3::watch_entry(&write.bucket, &write.key)?;
+            rows.push_back(Effect::Storage(StorageEffect::Delete {
+                key_space,
+                key,
+                txn_id: None,
+            }));
+        }
         let version_key = VersionKey::new(&write.bucket, &write.key, version_id);
         let version = BlobVersion::reference(
             write.version_source.clone(),
@@ -611,7 +644,9 @@ impl Operation for WriteReferenceOperation {
                 None => self.pointer(),
             },
             WriteState::Pointer => {
-                self.pointer = (result.value()?.as_ref())
+                let [value, watch] = values::<2>(result)?;
+                self.watch_present = watch.is_some();
+                self.pointer = (value.as_ref())
                     .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
                     .transpose()?;
                 match self.pointer.as_ref() {
@@ -624,6 +659,13 @@ impl Operation for WriteReferenceOperation {
             }
             WriteState::Current => {
                 let existing = Self::existing(result.value()?)?;
+                if self.create_only
+                    && existing
+                        .as_ref()
+                        .is_some_and(|version| !version.is_deleted())
+                {
+                    return Err(MaterializeReferenceError::PreconditionFailed);
+                }
                 let kept = (self.write.preassigned_version_id.is_none())
                     .then(|| {
                         existing
@@ -661,6 +703,19 @@ impl Operation for WriteReferenceOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.write.bucket, vec![self.write.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {
@@ -1584,7 +1639,7 @@ mod tests {
     #[test]
     fn head_wakes_publisher() {
         let mut operation = at_head();
-        let absent = IoResult::Values(vec![None]);
+        let absent = IoResult::Values(vec![None, None]);
         assert!(matches!(
             operation.next(absent),
             Ok(Next::Call(IoCall::Effect(_)))
@@ -1607,7 +1662,7 @@ mod tests {
             panic!("expected the version and the wake");
         };
         assert_eq!(output, (Ulid::from_bytes([5; 16]), true));
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
     }
 
     // A head that already references the same observation keeps it and changes nothing.
@@ -1616,7 +1671,7 @@ mod tests {
         let mut operation = at_head();
         let held = Ulid::from_bytes([8; 16]);
         let pointer = CurrentVersionPointer::new(held).to_bytes().unwrap();
-        let stored = IoResult::Values(vec![Some(pointer.into())]);
+        let stored = IoResult::Values(vec![Some(pointer.into()), None]);
         assert!(matches!(
             operation.next(stored),
             Ok(Next::Call(IoCall::Read(_)))
