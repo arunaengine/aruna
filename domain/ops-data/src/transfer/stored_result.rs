@@ -90,8 +90,8 @@ struct OpenedIntent {
     due_ms: u64,
 }
 
-/// Checks the caller's write of the result key before the bucket's kind, so a caller without
-/// it learns nothing of the bucket, then opens its expiry intent when it expires.
+/// Checks the result bucket, then the caller's write of the result key before the table bucket
+/// and read-only guard, then opens the result's expiry intent when it expires.
 #[derive(Debug, PartialEq)]
 pub struct ResultScopeOperation {
     auth: AuthContext,
