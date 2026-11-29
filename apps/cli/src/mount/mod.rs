@@ -6,6 +6,8 @@ pub mod helper;
 pub mod placeholder;
 pub mod s3_store;
 pub mod tunnel;
+#[cfg(windows)]
+pub mod win32;
 
 use std::path::Path;
 
