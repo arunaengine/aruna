@@ -22,7 +22,7 @@ use super::super::rows::{StoreError, encode};
 use super::super::submit::digest;
 use super::super::unavailable;
 use super::super::work::{Reserve, WorkError};
-use super::change::{ChangeTask, Changed, TaskChange};
+use super::change::{Changed, TaskChange, change_call};
 use super::send::SendTask;
 use super::spec::{TaskIo, task_spec};
 use crate::jobs::lifecycle::screen::{ScreenError, ScreenTask};
@@ -259,9 +259,9 @@ impl Operation for StartTask {
                 Err(error) => {
                     // Nothing was sent when preparation refused, so the task holds no slot.
                     let ids = (self.scope.run.install_id, work_id);
-                    let drop = ChangeTask::new(ids, TaskChange::DropUnsent, self.node.now_ms);
+                    let drop = change_call(ids, TaskChange::DropUnsent, self.node.now_ms);
                     self.phase = StartPhase::Drop(error);
-                    Ok(Next::Call(IoCall::child(drop)))
+                    Ok(Next::Call(drop))
                 }
             },
             StartPhase::Drop(error) => {

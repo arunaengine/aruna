@@ -24,7 +24,7 @@ use super::super::check::CallError;
 use super::super::marks::{MARKED, is_marked};
 use super::super::rows::{StoreError, decode, read_call, values};
 use super::super::unavailable;
-use super::change::{ChangeTask, Changed, SendOutcome, TaskChange};
+use super::change::{Changed, SendOutcome, TaskChange, change_call};
 use crate::jobs::lifecycle::admit::here::AcceptedSubmission;
 use crate::jobs::lifecycle::screen::{ScreenError, ScreenTask};
 use crate::jobs::lifecycle::submit_external::IngressNode;
@@ -285,9 +285,9 @@ impl SendTask {
             request: Box::new(submission.request.clone()),
             digest: submission.identity.request_digest,
         };
-        let mark = ChangeTask::new(self.ids(), change, self.node.now_ms);
+        let mark = change_call(self.ids(), change, self.node.now_ms);
         self.phase = SendPhase::Mark(Box::new((config, submission)));
-        Ok(Next::Call(IoCall::child(mark)))
+        Ok(Next::Call(mark))
     }
 
     /// Sends to exactly the marked targets, as the install account vouched for by this node.
@@ -397,8 +397,8 @@ impl Operation for SendTask {
                 let answer = result.child::<AcceptedSubmission, SubmitJobError>()?;
                 let sent = classify(answer, family);
                 let record = TaskChange::Sent { attempt, sent };
-                let record = ChangeTask::new(self.ids(), record, self.node.now_ms);
-                Ok(Next::Call(IoCall::child(record)))
+                let record = change_call(self.ids(), record, self.node.now_ms);
+                Ok(Next::Call(record))
             }
             SendPhase::Record => {
                 result.child::<Changed, StoreError>()?.map_err(stored)?;

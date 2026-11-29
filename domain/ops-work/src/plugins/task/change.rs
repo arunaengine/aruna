@@ -116,6 +116,15 @@ pub struct ChangeTask {
 
 type ChangeNext = Result<Next<Changed>, StoreError>;
 
+/// Runs `change` as a child that reads the rows again and reapplies it after a lost commit.
+pub fn change_call(ids: (Ulid, Ulid), change: TaskChange, now_ms: u64) -> IoCall {
+    let seed = ids.1.to_bytes();
+    IoCall::retry_with(
+        move || ChangeTask::new(ids, change.clone(), now_ms),
+        &seed[8..],
+    )
+}
+
 impl ChangeTask {
     pub fn new((install_id, work_id): (Ulid, Ulid), change: TaskChange, now_ms: u64) -> Self {
         Self {
