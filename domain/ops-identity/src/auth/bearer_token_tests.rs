@@ -93,7 +93,7 @@ fn checks_saved_grant() {
 }
 
 #[test]
-fn lasting_grants_stay_revocable() {
+fn lasting_grants_revocable() {
     // A job's grant outlives its token, but a revocation made while the token lived refuses it
     // past the token's expiry too, and the grant ends once its revocation entry may lapse.
     let realm = RealmId::from_bytes([1; 32]);
