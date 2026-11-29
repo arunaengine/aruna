@@ -743,4 +743,200 @@ mod tests {
         );
     }
 
+    #[test]
+    fn verifies_placeholder_binding() {
+        let file = FileIdentity {
+            is_dir: false,
+            key: "raw/new.csv".to_string(),
+            etag: Some("\"e1\"".to_string()),
+        };
+        assert!(binding_matches(&file, "raw/", "new.csv"));
+        assert!(!binding_matches(&file, "raw/", "old.csv"));
+        let folder = FileIdentity {
+            is_dir: true,
+            key: "raw/sub/".to_string(),
+            etag: None,
+        };
+        assert!(binding_matches(&folder, "raw/", "sub"));
+        assert!(!binding_matches(&folder, "raw/", "other"));
+    }
+
+    #[test]
+    fn strips_unicode_root() {
+        assert_eq!(
+            relative_to_root(r"C:\Users\ÄÖÜ\Aruna", r"c:\users\äöü\aruna\sub\café.csv").as_deref(),
+            Some(r"sub\café.csv")
+        );
+        assert_eq!(
+            relative_to_root(r"C:\Users\İ\Aruna", r"c:\users\i̇\aruna\a.txt").as_deref(),
+            Some("a.txt")
+        );
+        assert_eq!(
+            relative_to_root(r"C:\Users\Me\Aruna\", r"C:\Users\Me\Aruna").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            relative_to_root(r"C:\Users\Me\Aruna", r"C:\Users\Me\Aruna2\x.txt"),
+            None
+        );
+        assert_eq!(
+            relative_to_root(r"\\server\share\root", r"C:\server\share\root\a.txt"),
+            None
+        );
+    }
+
+    #[test]
+    fn roundtrips_rebinds() {
+        let root_a = cloud_root_id("node\0n1\0g1\0data\0", Path::new(r"C:\Aruna\Data"));
+        let root_b = cloud_root_id("node\0n2\0g1\0data\0", Path::new(r"C:\Aruna\Data"));
+        let root_same = cloud_root_id("node\0n1\0g1\0data\0", Path::new(r"c:\aruna\data"));
+        assert_ne!(root_a, root_b);
+        assert_eq!(root_a, root_same);
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = rebind_store_path(dir.path(), &root_a);
+        assert!(load_rebinds(&store).unwrap().is_empty());
+
+        let mut map = HashMap::new();
+        map.insert(
+            r"c:\aruna\data\new.csv".to_string(),
+            PendingRebind {
+                source_path: PathBuf::from(r"C:\Aruna\Data\old.csv"),
+                target_path: PathBuf::from(r"C:\Aruna\Data\new.csv"),
+                source_key: "old.csv".to_string(),
+                target_key: "new.csv".to_string(),
+                source_etag: "\"e0\"".to_string(),
+                preserve_in_sync: true,
+                file_id: 42,
+                phase: RenamePhase::LocalPending {
+                    target_identity: b"ACF2\x00\x00\x04\"e1\"new.csv".to_vec(),
+                },
+                completed: false,
+            },
+        );
+        save_rebinds(&store, &map).unwrap();
+        assert!(store.exists());
+
+        let loaded = load_rebinds(&store).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let entry = loaded.get(r"c:\aruna\data\new.csv").unwrap();
+        assert_eq!(entry.file_id, 42);
+        assert_eq!(entry.source_key, "old.csv");
+        assert_eq!(entry.target_key, "new.csv");
+        assert!(entry.preserve_in_sync);
+        assert!(entry.completed);
+
+        map.insert(
+            r"c:\aruna\data\rollback.csv".to_string(),
+            PendingRebind {
+                source_path: PathBuf::from(r"C:\Aruna\Data\a.csv"),
+                target_path: PathBuf::from(r"C:\Aruna\Data\rollback.csv"),
+                source_key: "a.csv".to_string(),
+                target_key: "rollback.csv".to_string(),
+                source_etag: "\"s0\"".to_string(),
+                preserve_in_sync: false,
+                file_id: 43,
+                phase: RenamePhase::RollbackPending {
+                    target_etag: "\"t1\"".to_string(),
+                    source_identity: b"ACF2\x00\x00\x04\"s1\"a.csv".to_vec(),
+                },
+                completed: true,
+            },
+        );
+        save_rebinds(&store, &map).unwrap();
+        let loaded_two = load_rebinds(&store).unwrap();
+        assert_eq!(loaded_two.len(), 2);
+        assert!(matches!(
+            loaded_two.get(r"c:\aruna\data\rollback.csv").unwrap().phase,
+            RenamePhase::RollbackPending { .. }
+        ));
+
+        save_rebinds(&store, &HashMap::new()).unwrap();
+        assert!(!store.exists());
+
+        let del_store = delete_store_path(dir.path(), &root_a);
+        assert!(load_deletes(&del_store).unwrap().is_empty());
+        let mut del_map = HashMap::new();
+        del_map.insert(
+            r"c:\aruna\data\gone.csv".to_string(),
+            PendingDelete {
+                path: PathBuf::from(r"C:\Aruna\Data\gone.csv"),
+                key: "gone.csv".to_string(),
+                is_dir: false,
+                etag: Some("\"d1\"".to_string()),
+                version_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string()),
+                file_id: 99,
+                completed: false,
+            },
+        );
+        save_deletes(&del_store, &del_map).unwrap();
+        let loaded_del = load_deletes(&del_store).unwrap();
+        let del_entry = loaded_del.get(r"c:\aruna\data\gone.csv").unwrap();
+        assert_eq!(del_entry.file_id, 99);
+        assert_eq!(del_entry.etag.as_deref(), Some("\"d1\""));
+        assert_eq!(
+            del_entry.version_id.as_deref(),
+            Some("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        );
+        assert!(del_entry.completed);
+        save_deletes(&del_store, &HashMap::new()).unwrap();
+        assert!(!del_store.exists());
+
+        let up_store = upload_store_path(dir.path(), &root_a);
+        assert!(load_uploads(&up_store).unwrap().is_empty());
+        let mut up_map = HashMap::new();
+        up_map.insert(
+            r"c:\aruna\data\edit.csv".to_string(),
+            PendingUpload {
+                path: PathBuf::from(r"C:\Aruna\Data\edit.csv"),
+                key: "edit.csv".to_string(),
+                file_id: 77,
+                phase: UploadPhase::InFlight {
+                    base_etag: Some("\"e1\"".to_string()),
+                    expected_etag: "\"e2\"".to_string(),
+                    size: 128,
+                },
+            },
+        );
+        save_uploads(&up_store, &up_map).unwrap();
+        let loaded_up = load_uploads(&up_store).unwrap();
+        let up_entry = loaded_up.get(r"c:\aruna\data\edit.csv").unwrap();
+        assert_eq!(up_entry.file_id, 77);
+        assert_eq!(
+            up_entry.phase,
+            UploadPhase::InFlight {
+                base_etag: Some("\"e1\"".to_string()),
+                expected_etag: "\"e2\"".to_string(),
+                size: 128,
+            }
+        );
+        save_uploads(&up_store, &HashMap::new()).unwrap();
+        assert!(!up_store.exists());
+
+        let ref_store = refresh_store_path(dir.path(), &root_a);
+        assert!(load_refreshes(&ref_store).unwrap().is_empty());
+        let stage = refresh_stage_path(dir.path(), &root_a, r"c:\aruna\data\pin.csv");
+        let mut ref_map = HashMap::new();
+        ref_map.insert(
+            r"c:\aruna\data\pin.csv".to_string(),
+            PendingRefresh {
+                path: PathBuf::from(r"C:\Aruna\Data\pin.csv"),
+                key: "pin.csv".to_string(),
+                file_id: 88,
+                old_etag: "\"p1\"".to_string(),
+                new_etag: "\"p2\"".to_string(),
+                size: 42,
+                modified_secs: 1_700_000_000,
+                staged_path: stage.clone(),
+            },
+        );
+        save_refreshes(&ref_store, &ref_map).unwrap();
+        let loaded_ref = load_refreshes(&ref_store).unwrap();
+        let ref_entry = loaded_ref.get(r"c:\aruna\data\pin.csv").unwrap();
+        assert_eq!(ref_entry.file_id, 88);
+        assert_eq!(ref_entry.new_etag, "\"p2\"");
+        assert_eq!(ref_entry.staged_path, stage);
+        save_refreshes(&ref_store, &HashMap::new()).unwrap();
+        assert!(!ref_store.exists());
+    }
 }
