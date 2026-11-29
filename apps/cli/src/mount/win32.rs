@@ -2271,6 +2271,331 @@ async fn reconcile_delete(state: &ProviderState, key: &str) -> bool {
     }
 }
 
+unsafe extern "system" fn on_notify_rename(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        if state.backend.is_read_only() {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_READ_ONLY_VOLUME);
+            return;
+        }
+        let rename = (*params).Anonymous.Rename;
+        let is_dir = rename.Flags.contains(CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY);
+        let target_in_scope = rename
+            .Flags
+            .contains(CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE);
+
+        let Ok(source) = decode_identity(info_ref) else {
+            let _ = ack_rename(info_ref, STATUS_SUCCESS);
+            return;
+        };
+        // Refuse folder renames so non-atomic S3 tree moves never leave partial remote state or
+        // stale placeholder bindings on populated descendant files.
+        if source.is_dir || is_dir {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+            return;
+        }
+        let source_path = full_path(info_ref);
+        let matches_path = relative_to_root(&state.sync_root, &source_path)
+            .is_some_and(|rel| binding_matches(&source, state.backend.prefix(), &rel));
+        if !matches_path {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+            return;
+        }
+        let Some(source_etag) = source.etag.as_deref() else {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+            return;
+        };
+
+        // Refuse moves out of the sync root until deletion can be journaled and deferred to
+        // confirmed local rename completion.
+        if !target_in_scope {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+            return;
+        }
+        let volume = read_pcwstr(info_ref.VolumeDosName);
+        let target_path = read_pcwstr(rename.TargetPath);
+        let target_full = PathBuf::from(format!("{volume}{target_path}"));
+        let _locks = state
+            .runtime
+            .block_on(lock_paths(state, &source_path, &target_full));
+        let was_in_sync = match inspect_placeholder(&source_path) {
+            Ok(PlaceholderKind::InSync(_)) => true,
+            Ok(PlaceholderKind::Dirty(_)) => false,
+            Ok(PlaceholderKind::Regular | PlaceholderKind::Missing) | Err(_) => {
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        };
+        let new_key = match relative_to_root(&state.sync_root, &target_full)
+            .ok_or_else(|| CliError::usage("rename target fell outside sync root"))
+            .and_then(|relative_target| object_key(state.backend.prefix(), &relative_target))
+        {
+            Ok(key) => key,
+            Err(error) => {
+                eprintln!("warning: Cloud Files rename rejected: {error}");
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        };
+        let target_key = path_key(&target_full);
+        let source_key_path = path_key(&source_path);
+        // Case-only or NTFS-equivalent renames between distinct S3 keys cannot be disambiguated
+        // by target-first path probes during recovery.
+        if source.key != new_key {
+            if source_key_path == target_key {
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+                return;
+            }
+            match probe_file_id(&target_full) {
+                Ok(Some(existing_id)) if existing_id == info_ref.FileId => {
+                    let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!(
+                        "warning: Cloud Files rename target probe failed for {}: {error}",
+                        target_full.display()
+                    );
+                    let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                    return;
+                }
+            }
+        }
+        let intent = PendingRebind {
+            source_path: source_path.clone(),
+            target_path: target_full.clone(),
+            source_key: source.key.clone(),
+            target_key: new_key.clone(),
+            source_etag: source_etag.to_string(),
+            preserve_in_sync: was_in_sync,
+            file_id: info_ref.FileId,
+            phase: RenamePhase::CopyPending,
+            completed: false,
+        };
+        let delete_conflict = state
+            .pending_deletes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| {
+                entry.file_id == info_ref.FileId
+                    || path_key(&entry.path) == target_key
+                    || path_key(&entry.path) == source_key_path
+            });
+        let upload_conflict = state
+            .pending_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| {
+                entry.file_id == info_ref.FileId
+                    || path_key(&entry.path) == target_key
+                    || path_key(&entry.path) == source_key_path
+            });
+        let refresh_conflict = state
+            .pending_refreshes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| {
+                entry.file_id == info_ref.FileId
+                    || path_key(&entry.path) == target_key
+                    || path_key(&entry.path) == source_key_path
+            });
+        let journal_ok = if delete_conflict || upload_conflict || refresh_conflict {
+            false
+        } else {
+            let mut pending = state
+                .pending_renames
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let conflict = pending.values().any(|entry| {
+                entry.file_id == info_ref.FileId
+                    || path_key(&entry.target_path) == target_key
+                    || path_key(&entry.source_path) == target_key
+                    || path_key(&entry.target_path) == source_key_path
+                    || path_key(&entry.source_path) == source_key_path
+            });
+            if conflict {
+                false
+            } else {
+                pending.insert(target_key.clone(), intent);
+                if let Err(error) = save_rebinds(&state.rebind_path, &pending) {
+                    eprintln!(
+                        "warning: failed to persist Cloud Files rename intent {}: {error}",
+                        state.rebind_path.display()
+                    );
+                    pending.remove(&target_key);
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        if !journal_ok {
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+
+        let target_etag = match state.runtime.block_on(state.backend.copy_create(
+            &source.key,
+            &new_key,
+            source_etag,
+        )) {
+            CopyOutcome::Created(etag) => etag,
+            CopyOutcome::Refused(error) => {
+                eprintln!("warning: Cloud Files rename refused: {error}");
+                let keep_dirty_conflict = !was_in_sync
+                    && !matches!(
+                        state.runtime.block_on(state.backend.head_object(&source.key)),
+                        Ok(ObjectHead::Strong(ref etag))
+                            if etag.trim_matches('"') == source_etag.trim_matches('"')
+                    );
+                if keep_dirty_conflict
+                    || !remove_pending_rebind(state, &target_key, info_ref.FileId)
+                {
+                    let _ = mark_rebind_complete(state, info_ref.FileId);
+                    let _ = state.retry_sender.send(target_full);
+                }
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+            CopyOutcome::Uncertain(error) => {
+                eprintln!("warning: Cloud Files rename copy uncertain: {error}");
+                let _ = mark_rebind_complete(state, info_ref.FileId);
+                let _ = state.retry_sender.send(target_full);
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        };
+
+        if !update_rebind_phase(
+            state,
+            &target_key,
+            info_ref.FileId,
+            RenamePhase::DeletePending {
+                target_etag: target_etag.clone(),
+            },
+        ) {
+            if source.key != new_key {
+                let cleaned = matches!(
+                    state
+                        .runtime
+                        .block_on(state.backend.delete_matched(&new_key, &target_etag)),
+                    Ok(DeleteMatch::Deleted | DeleteMatch::Missing | DeleteMatch::Mismatch)
+                );
+                if !cleaned {
+                    let _ = mark_rebind_complete(state, info_ref.FileId);
+                    let _ = state.retry_sender.send(target_full);
+                    let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                    return;
+                }
+            }
+            if !remove_pending_rebind(state, &target_key, info_ref.FileId) {
+                let _ = mark_rebind_complete(state, info_ref.FileId);
+                let _ = state.retry_sender.send(target_full);
+            }
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+
+        if source.key != new_key {
+            let deleted = match state
+                .runtime
+                .block_on(state.backend.delete_matched(&source.key, source_etag))
+            {
+                Ok(DeleteMatch::Deleted | DeleteMatch::Missing) => true,
+                Ok(DeleteMatch::Mismatch) => {
+                    eprintln!("warning: Cloud Files rename source changed before delete");
+                    false
+                }
+                Err(error) => {
+                    eprintln!("warning: Cloud Files rename source delete failed: {error}");
+                    false
+                }
+            };
+            if !deleted {
+                let _ = mark_rebind_complete(state, info_ref.FileId);
+                let _ = state.retry_sender.send(target_full);
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        }
+
+        let encoded = match (FileIdentity {
+            is_dir: false,
+            key: new_key,
+            etag: Some(target_etag),
+        })
+        .encode()
+        {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                eprintln!("warning: Cloud Files target identity encode failed: {error}");
+                let _ = mark_rebind_complete(state, info_ref.FileId);
+                let _ = state.retry_sender.send(target_full);
+                let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        };
+        if !update_rebind_phase(
+            state,
+            &target_key,
+            info_ref.FileId,
+            RenamePhase::LocalPending {
+                target_identity: encoded,
+            },
+        ) {
+            let _ = mark_rebind_complete(state, info_ref.FileId);
+            let _ = state.retry_sender.send(target_full);
+            let _ = ack_rename(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+        if !ack_rename(info_ref, STATUS_SUCCESS) {
+            let _ = mark_rebind_complete(state, info_ref.FileId);
+            let _ = state.retry_sender.send(target_full);
+        }
+    });
+}
+
+unsafe extern "system" fn on_rename_complete(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        let Some((rebind_key, source_path, target_path)) =
+            mark_rebind_complete(state, info_ref.FileId)
+        else {
+            return;
+        };
+        let _locks = state
+            .runtime
+            .block_on(lock_paths(state, &source_path, &target_path));
+        match state.runtime.block_on(reconcile_rebind(state, &rebind_key)) {
+            RebindState::Done { dirty: None } => {}
+            RebindState::Done { dirty: Some(path) } => {
+                if !state.backend.is_read_only() {
+                    let _ = state.retry_sender.send(path);
+                }
+            }
+            RebindState::Retry => {
+                let _ = state.retry_sender.send(target_path);
+            }
+        }
+    });
+}
+
 fn update_rebind_phase(state: &ProviderState, key: &str, file_id: i64, phase: RenamePhase) -> bool {
     let mut pending = state
         .pending_renames
