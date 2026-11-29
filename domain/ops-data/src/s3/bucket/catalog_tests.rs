@@ -230,7 +230,7 @@ fn namespace_drops_wait() {
     // Every listed page is read, only valid table names are checked, and a live table
     // refuses the drop.
     let mut drop = dropping();
-    assert!(matches!(drop.next(listed(&["_tables/ns/a/"], true)), Ok(_)));
+    assert!(drop.next(listed(&["_tables/ns/a/"], true)).is_ok());
     assert_eq!(drop.step, DropStep::List);
     let pointer = lookup("lake", pointer_key("ns", "b"));
     let page = listed(&["_tables/ns/b/", "_tables/ns/Bad/"], false);

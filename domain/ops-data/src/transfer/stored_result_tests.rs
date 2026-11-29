@@ -40,10 +40,7 @@ fn allowing(request: ResultRequest) -> ResultScopeOperation {
     let guard = IoCall::child(BucketGuardOperation::new("data"));
     let bucket = child(Ok::<_, ReadableError>((info(), 9u128)));
     assert_eq!(scope.next(bucket), Ok(Next::Call(guard)));
-    assert!(matches!(
-        scope.next(child(Ok::<(), BucketGuardError>(()))),
-        Ok(_)
-    ));
+    assert!(scope.next(child(Ok::<(), BucketGuardError>(()))).is_ok());
     assert_eq!(scope.step, Step::Allow);
     scope
 }
