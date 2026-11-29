@@ -335,13 +335,14 @@ impl AdmitForwardedOperation {
             return Err(SubmissionRefusal::NotHolder);
         }
         // The holder decides the run, its outputs resolved: runs off or a table bucket refuse it.
-        // An output pinned to another node is that node's bucket, not one of this holder's.
+        // An output or a workspace of another ingress node is that node's bucket, not the holder's.
         let spec = &self.request.spec;
         if !resolve(&config, &self.disabled, Feature::Runs, Some(&spec.group_id)).on {
             return Err(refused(SubmitJobError::RunsOff));
         }
         let (_, workspace) = aruna_core::job_request::workspace_of(spec);
         let local = self.node()?.local;
+        let workspace = workspace.filter(|_| local == ingress);
         let written = written_buckets(spec, workspace.as_deref(), Some(local));
         self.guard(Box::new((config, identity)), written)
     }
@@ -687,18 +688,17 @@ mod tests {
         calls_child(table(Some(node(2))).configured(&auth(user()), config));
     }
 
-    // An output pinned to the ingress node is that node's bucket: the holder never weighs its
-    // own bucket of the same name.
-    #[test]
-    fn ingress_outputs_unguarded() {
+    /// A forwarded request from `ingress` with an output and the workspace `work` on it.
+    fn written_on(ingress: NodeId) -> AdmitForwardedOperation {
         use aruna_core::structs::execution::job::input::{OutputDestination, OutputSelection};
-        let mut config = Family::new([4; 32]).config;
-        config.seed_job_control(node(1), 0);
         let mut request = request();
+        request.ingress_node_id = ingress;
+        let tag = "aruna-engine.org/workspace-bucket".to_string();
+        request.spec.tags.insert(tag, "work".to_string());
         request.spec.file_outputs.push(OutputSelection {
             container_path: "/out/report.txt".to_string(),
             path_prefix: None,
-            destination_node_id: Some(node(2)),
+            destination_node_id: Some(ingress),
             destination: OutputDestination::S3 {
                 bucket: "results".to_string(),
                 key: "report.txt".to_string(),
@@ -708,17 +708,36 @@ mod tests {
         });
         let id = request.identity().unwrap().submission_id;
         let token = AuthToken::bearer("token").unwrap();
-        let ingress = Some(local_ingress());
-        let mut admit = AdmitForwardedOperation::new(node(2), token, id, request, ingress);
-        let turn = admit.check_request(config, node(2));
-        let guard = IoCall::child(BucketGuardOperation::new("results"));
+        AdmitForwardedOperation::new(ingress, token, id, request, Some(local_ingress()))
+    }
+
+    // The output and the workspace of another ingress node are that node's buckets: the holder
+    // never weighs its own buckets of the same names.
+    #[test]
+    fn ingress_outputs_unguarded() {
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut admit = written_on(node(2));
+        calls_child(admit.check_request(config, node(2)));
         assert!(
-            matches!(turn, Ok(Next::Call(ref call)) if *call != guard),
-            "{turn:?}"
+            matches!(admit.step, ForwardedStep::Store(_)),
+            "{:?}",
+            admit.step
         );
-        if let ForwardedStep::Guard(_, rest) = &admit.step {
-            assert!(!rest.contains(&"results".to_string()));
-        }
+    }
+
+    // When the holder is the ingress node, its workspace and outputs are its own and guarded.
+    #[test]
+    fn holder_buckets_guarded() {
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut admit = written_on(node(1));
+        let guard = IoCall::child(BucketGuardOperation::new("work"));
+        assert_eq!(admit.check_request(config, node(1)), Ok(Next::Call(guard)));
+        let ForwardedStep::Guard(_, rest) = &admit.step else {
+            panic!("the outputs wait for their guard, at {:?}", admit.step);
+        };
+        assert_eq!(rest, &VecDeque::from(["results".to_string()]));
     }
 
     // A holder whose operator turned runs off refuses the run once it decides it.
