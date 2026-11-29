@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use aruna_workflow_contract::preflight::{
@@ -15,7 +15,7 @@ use serde_json::Value;
 use tool_definition::{Definition, Fit};
 use uwe::tools::composed::{ComposedWorkflow, from_json};
 use uwe::tools::{LoweringError, ToolLibrary, lower};
-use wir::{Document, Kind, Type, TypeDef};
+use wir::{Content, Document, Kind, Op, Type, TypeDef};
 
 /// A composed workflow without its `aruna` keys, and what they held.
 pub struct Stripped {
@@ -190,8 +190,8 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
     }
     let generated = folder.join("generated");
     match lower(&workflow, &library, (folder, &generated)) {
-        Ok(lowered) => {
-            let default_errors = filesystem_default_errors(text, &workflow, &lowered.document);
+        Ok(mut lowered) => {
+            let default_errors = prepare_file_defaults(text, &workflow, &mut lowered.document);
             if !default_errors.is_empty() {
                 lowering.diagnostics.extend(default_errors);
             } else {
@@ -447,23 +447,49 @@ pub fn step_line(text: &str, step: &str, key: Option<&str>) -> Option<u32> {
     u32::try_from(start + 1).ok()
 }
 
-fn filesystem_default_errors(
+fn prepare_file_defaults(
     text: &str,
     workflow: &ComposedWorkflow,
-    document: &Document,
+    document: &mut Document,
 ) -> Vec<Diagnostic> {
+    let mut active = HashSet::new();
+    let mut memo = HashMap::new();
+    let mut graph_skips = HashSet::new();
+    let mut op_skips = HashSet::new();
+    for (graph_index, graph) in document.graphs.iter().enumerate() {
+        for port in &graph.inputs {
+            let skip = port.default.is_none()
+                || port_data_only(document, &graph.name, &port.name, &mut active, &mut memo)
+                || !holds_files(&port.r#type, &document.types, &mut HashSet::new());
+            if skip {
+                graph_skips.insert((graph_index, port.name.clone()));
+            }
+        }
+        for (op_index, op) in graph.ops.iter().enumerate() {
+            for port in &op.inputs {
+                let skip = port.default.is_none()
+                    || op_data_only(document, op, &port.name, &mut active, &mut memo)
+                    || !holds_files(&port.r#type, &document.types, &mut HashSet::new());
+                if skip {
+                    op_skips.insert((graph_index, op_index, port.name.clone()));
+                }
+            }
+        }
+    }
+
     let mut diagnostics = Vec::new();
     let mut seen_ports = HashSet::new();
-    for graph in &document.graphs {
-        for port in &graph.inputs {
-            let Some(default) = &port.default else {
-                continue;
-            };
-            if !has_file_type(&port.r#type, &document.types, &mut HashSet::new()) {
+    let types = &document.types;
+    for (graph_index, graph) in document.graphs.iter_mut().enumerate() {
+        for port in &mut graph.inputs {
+            if graph_skips.contains(&(graph_index, port.name.clone())) {
                 continue;
             }
-            let file_only = only_files(&port.r#type, &document.types, &mut HashSet::new());
-            if let Some(location) = find_filesystem_location(default, file_only)
+            let Some(default) = port.default.as_mut() else {
+                continue;
+            };
+            let file_only = only_files(&port.r#type, types, &mut HashSet::new());
+            if let Some(location) = prepare_default_value(default, file_only)
                 && seen_ports.insert((None, port.name.clone()))
             {
                 let pointer = DiagnosticPointer {
@@ -480,49 +506,117 @@ fn filesystem_default_errors(
                 ));
             }
         }
-        for op in &graph.ops {
-            let parameter_ports: HashSet<&str> = match &op.kind {
-                Kind::Task(task) => task
-                    .parameter_schema
-                    .as_ref()
-                    .map(|schema| schema.inputs.values().map(String::as_str).collect())
-                    .unwrap_or_default(),
-                _ => HashSet::new(),
-            };
-            for port in &op.inputs {
-                if parameter_ports.contains(port.name.as_str()) {
+        for (op_index, op) in graph.ops.iter_mut().enumerate() {
+            let step = step_name(workflow, &op.path);
+            for port in &mut op.inputs {
+                if op_skips.contains(&(graph_index, op_index, port.name.clone())) {
                     continue;
                 }
-                let Some(default) = &port.default else {
+                let Some(default) = port.default.as_mut() else {
                     continue;
                 };
-                if !has_file_type(&port.r#type, &document.types, &mut HashSet::new()) {
-                    continue;
-                }
-                let file_only = only_files(&port.r#type, &document.types, &mut HashSet::new());
-                if let Some(location) = find_filesystem_location(default, file_only) {
-                    let step = step_name(workflow, &op.path);
-                    if seen_ports.insert((Some(step.clone()), port.name.clone())) {
-                        let pointer = DiagnosticPointer {
-                            line: step_line(text, &step, None),
-                            node: Some(step.clone()),
-                            field: Some(port.name.clone()),
-                            ..DiagnosticPointer::default()
-                        };
-                        diagnostics.push(error(
-                            format!(
-                                "step {step}: input {} default {location:?} must use a portable \
-                                 URI or inline contents, not a local filesystem path",
-                                port.name
-                            ),
-                            pointer,
-                        ));
-                    }
+                let file_only = only_files(&port.r#type, types, &mut HashSet::new());
+                if let Some(location) = prepare_default_value(default, file_only)
+                    && seen_ports.insert((Some(step.clone()), port.name.clone()))
+                {
+                    let pointer = DiagnosticPointer {
+                        line: step_line(text, &step, None),
+                        node: Some(step.clone()),
+                        field: Some(port.name.clone()),
+                        ..DiagnosticPointer::default()
+                    };
+                    diagnostics.push(error(
+                        format!(
+                            "step {step}: input {} default {location:?} must use a portable URI \
+                             or inline contents, not a local filesystem path",
+                            port.name
+                        ),
+                        pointer,
+                    ));
                 }
             }
         }
     }
     diagnostics
+}
+
+fn port_data_only(
+    document: &Document,
+    graph_name: &str,
+    port: &str,
+    active: &mut HashSet<(String, String)>,
+    memo: &mut HashMap<(String, String), bool>,
+) -> bool {
+    let key = (graph_name.to_owned(), port.to_owned());
+    if let Some(&cached) = memo.get(&key) {
+        return cached;
+    }
+    if !active.insert(key.clone()) {
+        return false;
+    }
+    let result = document
+        .graphs
+        .iter()
+        .find(|graph| graph.name == graph_name)
+        .is_some_and(|graph| {
+            let outgoing: Vec<_> = graph
+                .edges
+                .iter()
+                .filter(|edge| edge.from.op.is_none() && edge.from.port == port)
+                .collect();
+            !outgoing.is_empty()
+                && outgoing.iter().all(|edge| {
+                    let Some(op_name) = edge.to.op.as_deref() else {
+                        return false;
+                    };
+                    let Some(op) = graph.ops.iter().find(|op| op.path == op_name) else {
+                        return false;
+                    };
+                    op_data_only(document, op, &edge.to.port, active, memo)
+                })
+        });
+    active.remove(&key);
+    memo.insert(key, result);
+    result
+}
+
+fn op_data_only(
+    document: &Document,
+    op: &Op,
+    port: &str,
+    active: &mut HashSet<(String, String)>,
+    memo: &mut HashMap<(String, String), bool>,
+) -> bool {
+    match &op.kind {
+        Kind::Task(task) => {
+            let staged_file = task
+                .files
+                .iter()
+                .any(|staged| matches!(&staged.value, Content::Input { input } if input == port));
+            if staged_file {
+                return false;
+            }
+            let is_param = task
+                .parameter_schema
+                .as_ref()
+                .is_some_and(|schema| schema.inputs.values().any(|name| name == port));
+            let plain_container = task.replaces_entrypoint
+                && op
+                    .inputs
+                    .iter()
+                    .find(|item| item.name == port)
+                    .is_some_and(|item| {
+                        !has_file_type(&item.r#type, &document.types, &mut HashSet::new())
+                    });
+            is_param || plain_container
+        }
+        Kind::Map(map) => port_data_only(document, &map.body, port, active, memo),
+        Kind::Call(call) => port_data_only(document, &call.graph, port, active, memo),
+        Kind::Branch(branch) => {
+            port != branch.condition && port_data_only(document, &branch.body, port, active, memo)
+        }
+        _ => false,
+    }
 }
 
 fn step_name(workflow: &ComposedWorkflow, op_path: &str) -> String {
@@ -558,14 +652,40 @@ fn sanitized_name(text: &str) -> String {
     }
 }
 
+fn holds_files(value_type: &Type, definitions: &[TypeDef], visited: &mut HashSet<String>) -> bool {
+    match value_type {
+        Type::File(_) | Type::Directory | Type::Dynamic => true,
+        Type::Null | Type::Bool | Type::Int | Type::Float | Type::String | Type::Enum(_) => false,
+        Type::Optional(inner) => holds_files(inner, definitions, visited),
+        Type::Array(array_type) => holds_files(&array_type.items, definitions, visited),
+        Type::Map(map_type) => holds_files(&map_type.value, definitions, visited),
+        Type::Record(fields) => fields
+            .iter()
+            .any(|field| holds_files(&field.r#type, definitions, visited)),
+        Type::Union(members) | Type::Tuple(members) => members
+            .iter()
+            .any(|member| holds_files(member, definitions, visited)),
+        Type::Named(name) => {
+            if !visited.insert(name.clone()) {
+                return false;
+            }
+            let found = definitions
+                .iter()
+                .find(|definition| &definition.name == name)
+                .is_some_and(|definition| holds_files(&definition.r#type, definitions, visited));
+            visited.remove(name);
+            found
+        }
+    }
+}
+
 fn has_file_type(
     value_type: &Type,
     definitions: &[TypeDef],
     visited: &mut HashSet<String>,
 ) -> bool {
     match value_type {
-        Type::File(_) | Type::Directory | Type::Dynamic => true,
-        Type::Null | Type::Bool | Type::Int | Type::Float | Type::String | Type::Enum(_) => false,
+        Type::File(_) | Type::Directory => true,
         Type::Optional(inner) => has_file_type(inner, definitions, visited),
         Type::Array(array_type) => has_file_type(&array_type.items, definitions, visited),
         Type::Map(map_type) => has_file_type(&map_type.value, definitions, visited),
@@ -586,6 +706,13 @@ fn has_file_type(
             visited.remove(name);
             found
         }
+        Type::Null
+        | Type::Bool
+        | Type::Int
+        | Type::Float
+        | Type::String
+        | Type::Enum(_)
+        | Type::Dynamic => false,
     }
 }
 
@@ -633,17 +760,35 @@ fn only_files(value_type: &Type, definitions: &[TypeDef], visited: &mut HashSet<
     }
 }
 
-fn find_filesystem_location(value: &Value, bare_string: bool) -> Option<String> {
+fn prepare_default_value(value: &mut Value, bare_string: bool) -> Option<String> {
     match value {
         Value::String(text) if bare_string => (!is_portable_location(text)).then(|| text.clone()),
         Value::Array(items) => items
-            .iter()
-            .find_map(|item| find_filesystem_location(item, bare_string)),
+            .iter_mut()
+            .find_map(|item| prepare_default_value(item, bare_string)),
         Value::Object(fields) => {
-            if matches!(
-                fields.get("class").and_then(Value::as_str),
-                Some("File" | "Directory")
-            ) {
+            let kind = fields
+                .get("class")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(kind @ ("File" | "Directory")) = kind.as_deref() {
+                let present: Vec<&Value> = ["location", "path"]
+                    .into_iter()
+                    .filter_map(|key| fields.get(key).filter(|entry| !entry.is_null()))
+                    .collect();
+                let all_blank = !present.is_empty()
+                    && present
+                        .iter()
+                        .all(|entry| entry.as_str().is_some_and(|raw| raw.starts_with("_:")));
+                let has_inline = match kind {
+                    "File" => fields.get("contents").and_then(Value::as_str).is_some(),
+                    "Directory" => fields.get("listing").and_then(Value::as_array).is_some(),
+                    _ => false,
+                };
+                if all_blank && has_inline {
+                    fields.remove("location");
+                    fields.remove("path");
+                }
                 for key in ["location", "path"] {
                     if let Some(entry) = fields.get(key)
                         && !entry.is_null()
@@ -659,8 +804,8 @@ fn find_filesystem_location(value: &Value, bare_string: bool) -> Option<String> 
                     }
                 }
                 for key in ["listing", "secondaryFiles", "secondary_files"] {
-                    if let Some(nested) = fields.get(key)
-                        && let Some(found) = find_filesystem_location(nested, false)
+                    if let Some(nested) = fields.get_mut(key)
+                        && let Some(found) = prepare_default_value(nested, false)
                     {
                         return Some(found);
                     }
@@ -668,8 +813,8 @@ fn find_filesystem_location(value: &Value, bare_string: bool) -> Option<String> 
                 return None;
             }
             fields
-                .values()
-                .find_map(|item| find_filesystem_location(item, false))
+                .values_mut()
+                .find_map(|item| prepare_default_value(item, false))
         }
         _ => None,
     }
@@ -678,9 +823,6 @@ fn find_filesystem_location(value: &Value, bare_string: bool) -> Option<String> 
 fn is_portable_location(text: &str) -> bool {
     if text.is_empty() {
         return false;
-    }
-    if text.starts_with("_:") {
-        return true;
     }
     let Some((scheme, rest)) = text.split_once("://") else {
         return false;
@@ -957,7 +1099,7 @@ steps:
     #[test]
     fn refuses_local_defaults() {
         let folder = tempfile::tempdir().expect("tempdir");
-        let make_tool = |id: &str, kind: &str, default_value: Value| {
+        let make_tool = |id: &str, kind: Value, default_value: Value| {
             serde_json::json!({
                 "id": id,
                 "version": "1",
@@ -980,20 +1122,23 @@ steps:
                  {tool_id}\n    version: \"1\"\noutputs:\n  out: run/out\n"
             )
         };
+        let file_kind = serde_json::json!("file");
+        let directory_kind = serde_json::json!("directory");
+        let object_kind = serde_json::json!({"value": "object"});
         let catalog = [
             make_tool(
                 "rel_tool",
-                "file",
+                file_kind.clone(),
                 serde_json::json!({"class": "File", "location": "ref.fa"}),
             ),
             make_tool(
                 "file_uri_tool",
-                "file",
+                file_kind.clone(),
                 serde_json::json!({"class": "File", "location": "file:///etc/passwd"}),
             ),
             make_tool(
                 "dir_listing_tool",
-                "directory",
+                directory_kind.clone(),
                 serde_json::json!({
                     "class": "Directory",
                     "basename": "refs",
@@ -1002,17 +1147,63 @@ steps:
             ),
             make_tool(
                 "aruna_tool",
-                "file",
+                file_kind.clone(),
                 serde_json::json!({"class": "File", "location": "aruna://bucket/ref.fa"}),
             ),
             make_tool(
                 "inline_tool",
-                "file",
+                file_kind.clone(),
                 serde_json::json!({"class": "File", "basename": "cfg.txt", "contents": "a=1\n"}),
+            ),
+            make_tool(
+                "blank_inline_tool",
+                file_kind.clone(),
+                serde_json::json!({
+                    "class": "File",
+                    "location": "_:config",
+                    "basename": "cfg.txt",
+                    "contents": "a=1\n"
+                }),
+            ),
+            make_tool(
+                "blank_dir_tool",
+                directory_kind.clone(),
+                serde_json::json!({
+                    "class": "Directory",
+                    "location": "_:refs",
+                    "basename": "refs",
+                    "listing": [{
+                        "class": "File",
+                        "location": "_:a",
+                        "basename": "a.txt",
+                        "contents": "ok\n"
+                    }]
+                }),
+            ),
+            make_tool(
+                "blank_file_only",
+                file_kind,
+                serde_json::json!({"class": "File", "location": "_:config", "basename": "cfg.txt"}),
+            ),
+            make_tool(
+                "blank_dir_only",
+                directory_kind,
+                serde_json::json!({"class": "Directory", "location": "_:refs", "basename": "refs"}),
+            ),
+            make_tool(
+                "json_object_tool",
+                object_kind,
+                serde_json::json!({"class": "File", "path": "settings.json"}),
             ),
         ];
 
-        for rejected in ["rel_tool", "file_uri_tool", "dir_listing_tool"] {
+        for rejected in [
+            "rel_tool",
+            "file_uri_tool",
+            "dir_listing_tool",
+            "blank_file_only",
+            "blank_dir_only",
+        ] {
             let lowered = lower_composed(&make_workflow(rejected), &catalog, folder.path());
             assert!(
                 lowered.wir_json.is_none(),
@@ -1032,7 +1223,7 @@ steps:
             );
         }
 
-        for accepted in ["aruna_tool", "inline_tool"] {
+        for accepted in ["aruna_tool", "inline_tool", "json_object_tool"] {
             let lowered = lower_composed(&make_workflow(accepted), &catalog, folder.path());
             let errors: Vec<_> = lowered
                 .diagnostics
@@ -1044,6 +1235,98 @@ steps:
                 lowered.wir_json.is_some(),
                 "{accepted} should lower cleanly"
             );
+        }
+
+        let blank_file_wir =
+            lower_composed(&make_workflow("blank_inline_tool"), &catalog, folder.path())
+                .wir_json
+                .expect("blank-node file literal with contents lowers cleanly");
+        let blank_file_default = &blank_file_wir["graphs"][0]["ops"][0]["inputs"][0]["default"];
+        assert!(
+            blank_file_default.get("location").is_none(),
+            "blank-node File literal must strip location: {blank_file_default}"
+        );
+        assert_eq!(blank_file_default["basename"], "cfg.txt");
+        assert_eq!(blank_file_default["contents"], "a=1\n");
+
+        let blank_dir_wir =
+            lower_composed(&make_workflow("blank_dir_tool"), &catalog, folder.path())
+                .wir_json
+                .expect("blank-node dir literal with listing lowers cleanly");
+        let blank_dir_default = &blank_dir_wir["graphs"][0]["ops"][0]["inputs"][0]["default"];
+        assert!(
+            blank_dir_default.get("location").is_none(),
+            "blank-node Directory literal must strip location: {blank_dir_default}"
+        );
+        assert!(
+            blank_dir_default["listing"][0].get("location").is_none(),
+            "nested blank-node File literal must strip location: {blank_dir_default}"
+        );
+        assert_eq!(blank_dir_default["listing"][0]["contents"], "ok\n");
+
+        let plain_object_tool = serde_json::json!({
+            "id": "object_reader",
+            "version": "1",
+            "title": "Object Reader",
+            "source": {"kind": "container", "address": "oci://reader", "revision": "1"},
+            "image": {"name": "alpine:3.20"},
+            "command": {"base": ["echo"]},
+            "inputs": [{"name": "settings", "kind": {"value": "object"}, "binding": {"position": 1}}],
+            "outputs": [{"name": "out", "kind": "file", "capture": "stdout"}]
+        });
+        let direct_object_workflow = "\
+uwe_version: \"1\"
+name: data_only_object
+inputs:
+  cfg:
+    type: object
+    default:
+      class: File
+      path: settings.json
+steps:
+  run:
+    tool: object_reader
+    version: \"1\"
+    in:
+      settings: cfg
+outputs:
+  out: run/out
+";
+        let scattered_object_workflow = "\
+uwe_version: \"1\"
+name: scattered_object
+inputs:
+  cfg:
+    type: object
+    list: true
+    default:
+      - class: File
+        path: settings.json
+steps:
+  run:
+    tool: object_reader
+    version: \"1\"
+    in:
+      settings: cfg
+outputs:
+  out: run/out
+";
+        for object_workflow in [direct_object_workflow, scattered_object_workflow] {
+            let lowered = lower_composed(
+                object_workflow,
+                std::slice::from_ref(&plain_object_tool),
+                folder.path(),
+            );
+            let errors: Vec<_> = lowered
+                .diagnostics
+                .iter()
+                .filter(|item| item.severity == Severity::Error)
+                .collect();
+            assert!(errors.is_empty(), "{errors:?}");
+            let wir = lowered
+                .wir_json
+                .expect("data-only object default must lower cleanly");
+            assert!(!wir["graphs"][0]["inputs"][0]["default"].is_null());
         }
     }
 }
