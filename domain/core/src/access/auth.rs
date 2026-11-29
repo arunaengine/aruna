@@ -19,7 +19,7 @@ pub const REVOCATION_GRACE_SECS: u64 = 5 * 60;
 
 /// How long a job's lasting grant outlives the token that admitted it: as long as job records
 /// are kept. Token revocations and user cutoffs stay live that much longer.
-pub const LASTING_GRANT_SECS: u64 = 7 * 24 * 60 * 60;
+pub const LASTING_GRANT_SECS: u64 = crate::structs::execution::job::identity::RETENTION_MS / 1000;
 
 /// Maximum number of issuer keys a process cache retains.
 pub const KEY_CACHE_CAPACITY: usize = 1024;
