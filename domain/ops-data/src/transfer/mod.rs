@@ -34,6 +34,7 @@ pub mod run_query;
 pub mod search_scan;
 pub mod sharding;
 pub mod source_keep;
+pub mod sql_tables;
 pub mod status;
 pub mod status_view;
 pub mod stored_result;
