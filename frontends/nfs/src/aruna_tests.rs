@@ -11,7 +11,7 @@ use aruna_core::structs::execution::job::local::workspace_credential_id;
 use aruna_core::structs::storage::vfs::{EnrolledHostRecord, FileIdentity, StageScope};
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::{ByteRange, ReadLockCheck, VfsFailure};
-use aruna_ops_data::vfs::admin::{EnrollInput, HostChange};
+use aruna_ops_data::vfs::{EnrollInput, HostChange};
 use aruna_ops_data::vfs::handles::{ListNext, ListResume};
 use aruna_ops_data::vfs::{EnrollHostOperation, RevokeHostOperation, RotateHostOperation};
 use aruna_runner::driver::drive;

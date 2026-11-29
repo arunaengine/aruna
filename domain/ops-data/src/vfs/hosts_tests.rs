@@ -1,0 +1,259 @@
+//! Unit tests for enrolled NFS host operations: enrollment, rotation, revocation and loopback.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::vfs::{EnrolledHostRecord, HOST_TAG, VfsKey, VfsRecord};
+use aruna_core::types::{Key, Value};
+use aruna_core::user::id::UserId;
+use aruna_core::vfs_effects::VfsEffect;
+
+use super::*;
+use crate::vfs::handles_tests::{asked, id, user};
+
+pub(crate) fn stranger() -> UserId {
+    UserId::new(id(40), RealmId::from_bytes([1; 32]))
+}
+
+pub(crate) fn host(owner: UserId) -> EnrolledHostRecord {
+    EnrolledHostRecord {
+        host_id: id(30),
+        owner,
+        fingerprints: vec![[1; 32]],
+        allowed_networks: vec!["10.0.0.0/8".to_string()],
+        worker_pool: false,
+        created_at_ms: 1,
+        revoked_at_ms: None,
+    }
+}
+
+pub(crate) fn row<T: VfsRecord>(record: &T) -> Option<Value> {
+    Some(Value::from(record.to_bytes().unwrap()))
+}
+
+fn hosts(records: Vec<EnrolledHostRecord>, more: bool) -> IoResult {
+    let rows: Vec<(Key, Value)> = records
+        .iter()
+        .map(|host| {
+            let key = Key::from(VfsKey::Host(host.host_id).to_bytes().unwrap());
+            (key, row(host).unwrap())
+        })
+        .collect();
+    let next = more.then(|| rows.last().map(|row| row.0.clone())).flatten();
+    IoResult::Page { rows, next }
+}
+
+#[test]
+fn network_notation_checked() {
+    for good in ["10.0.0.0/8", "192.168.1.7/32", "fd00::/8", "::1/128"] {
+        assert!(valid_network(good), "{good}");
+    }
+    for bad in [
+        "10.0.0.0",
+        "10.0.0.0/33",
+        "fd00::/129",
+        "host/8",
+        "10.0.0.0/x",
+    ] {
+        assert!(!valid_network(bad), "{bad}");
+    }
+}
+
+#[test]
+fn enrollment_needs_possession() {
+    let input = |proven| EnrollInput {
+        owner: user(),
+        fingerprints: vec![[1; 32]],
+        proven,
+        allowed_networks: vec!["10.0.0.0/8".to_string()],
+        worker_pool: false,
+    };
+    let mut refused = EnrollHostOperation::new(input([2; 32]));
+    assert_eq!(refused.first(), Err(VfsError::Denied));
+    let mut operation = EnrollHostOperation::new(input([1; 32]));
+    operation.seed(7);
+    operation.stamp(5);
+    assert_eq!(operation.transaction(), TransactionMode::Write);
+    assert!(matches!(
+        operation.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let turn = operation.next(hosts(Vec::new(), false));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
+    let turn = operation.next(IoResult::Values(vec![None]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Write(_)))));
+    let Ok(Next::Done(enrolled)) = operation.next(IoResult::Done) else {
+        panic!("expected the enrolled host");
+    };
+    assert_eq!((enrolled.owner, enrolled.created_at_ms), (user(), 5));
+}
+
+#[test]
+fn host_owner_only() {
+    let mut foreign = HostChangeOperation::new(id(30), stranger(), HostChange::Revoke);
+    foreign.first().unwrap();
+    let turn = foreign.next(IoResult::Values(vec![row(&host(user()))]));
+    assert_eq!(turn, Err(VfsError::Denied));
+
+    let mut operation = HostChangeOperation::new(id(30), user(), HostChange::Revoke);
+    operation.stamp(9);
+    operation.first().unwrap();
+    let turn = operation.next(IoResult::Values(vec![row(&host(user()))]));
+    let Ok(Next::Call(IoCall::Write(writes))) = turn else {
+        panic!("expected the host row");
+    };
+    let stored = EnrolledHostRecord::from_bytes(&writes[0].2).unwrap();
+    assert_eq!(stored.revoked_at_ms, Some(9));
+    let Ok(Next::Then { calls, .. }) = operation.next(IoResult::Done) else {
+        panic!("expected the revocation of live grants");
+    };
+    let revoke = VfsEffect::RevokeGrant {
+        host_id: Some(id(30)),
+        mount_id: None,
+        access_key: None,
+    };
+    assert_eq!(
+        asked(&Ok::<_, VfsError>(Next::<()>::Call(
+            calls.into_iter().next().unwrap()
+        ))),
+        revoke
+    );
+
+    let rotate = HostChange::Rotate {
+        fingerprints: vec![[3; 32]],
+        proven: [1; 32],
+    };
+    let mut unproven = HostChangeOperation::new(id(30), user(), rotate);
+    assert_eq!(unproven.first(), Err(VfsError::Denied));
+}
+
+fn local_host(seed: u8, network: &str, revoked: bool) -> (Key, Value) {
+    let mut record = host(user());
+    record.host_id = id(seed);
+    record.allowed_networks = vec!["10.0.0.0/8".to_string(), network.to_string()];
+    record.revoked_at_ms = revoked.then_some(5);
+    let key = Key::from(vec![HOST_TAG, seed]);
+    (key, row(&record).unwrap())
+}
+
+fn loopback_found(peer: &str, rows: Vec<(Key, Value)>) -> Option<EnrolledHostRecord> {
+    let mut operation = LoopbackHostOperation::new(peer.parse().unwrap());
+    assert!(matches!(
+        operation.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    match operation.next(IoResult::Page { rows, next: None }) {
+        Ok(Next::Done(found)) => found,
+        other => panic!("expected the lookup outcome, got {other:?}"),
+    }
+}
+
+#[test]
+fn loopback_host_unique() {
+    let rows = vec![
+        local_host(50, "127.0.0.0/8", true),
+        local_host(51, "192.168.0.0/16", false),
+        local_host(52, "127.0.0.1/32", false),
+    ];
+    let found = loopback_found("127.0.0.1", rows.clone()).map(|host| host.host_id);
+    assert_eq!(found, Some(id(52)));
+    let found = loopback_found("::ffff:127.0.0.1", rows.clone()).map(|host| host.host_id);
+    assert_eq!(found, Some(id(52)));
+    assert_eq!(loopback_found("127.0.0.2", rows), None);
+    let rows = vec![local_host(53, "::1/128", false)];
+    assert!(loopback_found("::1", rows).is_some());
+}
+
+#[test]
+fn ambiguous_loopback_refused() {
+    let rows = vec![
+        local_host(52, "127.0.0.1/32", false),
+        local_host(53, "127.0.0.0/8", false),
+    ];
+    assert_eq!(loopback_found("127.0.0.1", rows), None);
+}
+
+#[test]
+fn remote_peer_skipped() {
+    let mut operation = LoopbackHostOperation::new("10.1.2.3".parse().unwrap());
+    assert_eq!(operation.first(), Ok(Next::Done(None)));
+}
+
+fn enrolling(fingerprints: Vec<[u8; 32]>) -> EnrollHostOperation {
+    EnrollHostOperation::new(EnrollInput {
+        owner: user(),
+        fingerprints,
+        proven: [1; 32],
+        allowed_networks: Vec::new(),
+        worker_pool: false,
+    })
+}
+
+#[test]
+fn enrollment_one_key() {
+    for fingerprints in [vec![], vec![[1; 32], [2; 32]], vec![[1; 32], [1; 32]]] {
+        let mut operation = enrolling(fingerprints);
+        assert_eq!(operation.first(), Err(VfsError::Denied));
+    }
+}
+
+#[test]
+fn enrollment_unique_key() {
+    let mut operation = enrolling(vec![[1; 32]]);
+    operation.seed(7);
+    operation.first().unwrap();
+    let mut revoked = host(stranger());
+    revoked.revoked_at_ms = Some(3);
+    let mut filler: Vec<_> = (0..STATE_PAGE)
+        .map(|index| {
+            let mut other = host(stranger());
+            other.host_id = ulid::Ulid::from_parts(u64::try_from(index).unwrap(), 1);
+            other.fingerprints = vec![[9; 32]];
+            other
+        })
+        .collect();
+    filler[0] = revoked;
+    let turn = operation.next(hosts(filler, true));
+    assert!(matches!(
+        turn,
+        Ok(Next::Call(IoCall::Page { after: Some(_), .. }))
+    ));
+    let turn = operation.next(hosts(vec![host(stranger())], false));
+    assert_eq!(turn, Err(VfsError::Exists));
+}
+
+#[test]
+fn rotation_proves_new() {
+    let rotate = |fingerprints| HostChange::Rotate {
+        fingerprints,
+        proven: [2; 32],
+    };
+    let mut extra = HostChangeOperation::new(id(30), user(), rotate(vec![[2; 32], [3; 32]]));
+    extra.first().unwrap();
+    let turn = extra.next(IoResult::Values(vec![row(&host(user()))]));
+    assert_eq!(turn, Err(VfsError::Denied));
+
+    let mut taken = HostChangeOperation::new(id(30), user(), rotate(vec![[1; 32], [2; 32]]));
+    taken.first().unwrap();
+    let turn = taken.next(IoResult::Values(vec![row(&host(user()))]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+    let mut other = host(stranger());
+    other.host_id = id(31);
+    other.fingerprints = vec![[2; 32]];
+    let turn = taken.next(hosts(vec![host(user()), other], false));
+    assert_eq!(turn, Err(VfsError::Exists));
+
+    let mut operation = HostChangeOperation::new(id(30), user(), rotate(vec![[1; 32], [2; 32]]));
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![row(&host(user()))]))
+        .unwrap();
+    let turn = operation.next(hosts(vec![host(user())], false));
+    let Ok(Next::Call(IoCall::Write(writes))) = turn else {
+        panic!("expected the host row");
+    };
+    let stored = EnrolledHostRecord::from_bytes(&writes[0].2).unwrap();
+    assert_eq!(stored.fingerprints, vec![[1; 32], [2; 32]]);
+}

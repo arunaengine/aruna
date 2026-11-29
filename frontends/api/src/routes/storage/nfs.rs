@@ -21,10 +21,8 @@ use aruna_core::vfs_effects::VfsProtocol;
 use aruna_ops_data::replication::live_queue::{CompletePutInput, CompletePutOperation};
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput};
-use aruna_ops_data::vfs::admin::{
-    AdminPage, EnrollInput, HostChange, MountInput, PublishStageInput, StageAdmin,
-};
 use aruna_ops_data::vfs::{
+    AdminPage, EnrollInput, HostChange, MountInput, PublishStageInput, StageAdmin,
     BucketScopeOperation, CHUNK_BYTES, CreateMountOperation, DeleteMountOperation,
     DeleteStageOperation, EnrollHostOperation, GetHostOperation, GetMountOperation,
     GetStageOperation, ListHostsOperation, ListMountsOperation, ListStagesOperation,

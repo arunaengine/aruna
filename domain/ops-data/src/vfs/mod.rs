@@ -3,7 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-pub mod admin;
+pub mod hosts;
+pub mod mounts;
+pub mod stages;
 pub mod handles;
 pub mod io;
 pub mod mutate;
@@ -12,13 +14,19 @@ pub mod policy;
 pub mod publish;
 pub mod recovery;
 
-pub use admin::{
-    BucketScopeOperation, CheckpointChunk, CreateMountOperation, DeleteMountOperation,
-    DeleteStageOperation, EnrollHostOperation, FindHostOperation, GetHostOperation,
-    GetMountOperation, GetStageOperation, ListHostsOperation, ListMountsOperation,
-    ListStagesOperation, LiveStageOperation, LookupHostOperation, LookupMountOperation,
-    LoopbackHostOperation, PublishStageOperation, ReadCheckpointOperation, RevokeHostOperation,
-    RevokeMountsOperation, RotateHostOperation,
+pub use hosts::{
+    AdminPage, EnrollHostOperation, EnrollInput, FindHostOperation, GetHostOperation, HostChange,
+    ListHostsOperation, LookupHostOperation, LoopbackHostOperation, RevokeHostOperation,
+    RotateHostOperation, valid_network,
+};
+pub use mounts::{
+    BucketScopeOperation, CreateMountOperation, DeleteMountOperation, GetMountOperation,
+    ListMountsOperation, LookupMountOperation, MountInput, RevokeMountsOperation,
+};
+pub use stages::{
+    CheckpointChunk, DeleteStageOperation, GetStageOperation, ListStagesOperation,
+    LiveStageOperation, PublishStageInput, PublishStageOperation,
+    ReadCheckpointOperation, StageAdmin,
 };
 pub use handles::{
     AllocateHandleOperation, ResolveHandleOperation, RetireHandleOperation, VfsListOperation,
@@ -274,6 +282,15 @@ pub(crate) fn stage_key(
     }
 }
 
+/// Revokes live VFS grants matching `host_id` or `mount_id`.
+pub(crate) fn revoke_call(host_id: Option<Ulid>, mount_id: Option<Ulid>) -> IoCall {
+    vfs_call(VfsEffect::RevokeGrant {
+        host_id,
+        mount_id,
+        access_key: None,
+    })
+}
+
 #[cfg(test)]
 #[path = "path_tests.rs"]
 mod path_tests;
@@ -290,6 +307,3 @@ mod change_tests;
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
 
-#[cfg(test)]
-#[path = "admin_tests.rs"]
-mod admin_tests;
