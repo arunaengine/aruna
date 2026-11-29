@@ -7,7 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, SystemTime};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::effects::Effect;
+use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
@@ -15,7 +15,7 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, journaled};
-use aruna_core::rows::read_row;
+use aruna_core::rows::{read_row, values};
 use aruna_core::structs::execution::offered_directory::{
     FileStat, OFFERED_DIRECTORY_BUCKET, weak_fingerprint,
 };
@@ -97,6 +97,7 @@ impl VersionChange {
         key: &str,
         (pointer, version_id, life_id): (Option<&CurrentVersionPointer>, Ulid, Option<Ulid>),
         write: Effect,
+        watch_present: bool,
         (usage, generation): (UsageCounterUpdate, Ulid),
     ) -> Result<Self, OfferError> {
         let next = match life_id {
@@ -113,7 +114,20 @@ impl VersionChange {
             key,
         );
         let transition = build_transition_effects(&alias, Some(next), None)?;
-        let calls = (transition.into_iter()).chain([write]).map(IoCall::from);
+        let watch = watch_present
+            .then(|| crate::s3::watch_entry(&scope.bucket, key))
+            .transpose()?
+            .map(|(key_space, key)| {
+                Effect::Storage(StorageEffect::Delete {
+                    key_space,
+                    key,
+                    txn_id: None,
+                })
+            });
+        let calls = (transition.into_iter())
+            .chain(watch)
+            .chain([write])
+            .map(IoCall::from);
         Ok(Self {
             calls: calls.collect(),
             usage,
@@ -153,22 +167,28 @@ impl VersionChange {
 struct CurrentRows {
     pointer: Option<CurrentVersionPointer>,
     pointer_read: bool,
+    watch_present: bool,
 }
 
 impl CurrentRows {
     fn first(bucket: &str, key: &str) -> Result<IoCall, OfferError> {
         let head = BlobHeadKey::new(bucket, key).to_bytes()?;
-        Ok(read_row(BLOB_HEAD_KEYSPACE, head))
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            crate::s3::watch_entry(bucket, key)?,
+        ];
+        Ok(IoCall::Read(reads))
     }
 
-    /// Takes the pointer row and answers the read of its version, when there is one.
+    /// Takes the pointer and watch rows and answers the read of the head version, if any.
     fn pointer(
         &mut self,
         bucket: &str,
         key: &str,
         result: IoResult,
     ) -> Result<Option<IoCall>, OfferError> {
-        let row = result.value()?;
+        let [row, watch] = values::<2>(result)?;
+        self.watch_present = watch.is_some();
         self.pointer = row
             .map(|row| CurrentVersionPointer::from_bytes(&row))
             .transpose()?;
@@ -199,6 +219,7 @@ pub(in crate::staging) struct ObserveFileOperation {
     change: Option<VersionChange>,
     now_ms: u64,
     mint: IdMint,
+    rolled_back: bool,
 }
 
 type ObserveTurn = Result<Next<Ulid>, OfferError>;
@@ -215,6 +236,7 @@ impl ObserveFileOperation {
             rows: CurrentRows::default(),
             version_id: None,
             change: None,
+            rolled_back: false,
         }
     }
 
@@ -268,7 +290,8 @@ impl ObserveFileOperation {
             .in_bucket(&scope.bucket, RowChange::AddedVersion);
         let usage = (usage, self.mint.mint(self.now_ms));
         let head = (pointer, version_id, Some(self.mint.mint(self.now_ms)));
-        let mut change = VersionChange::new(scope, &self.path, head, write, usage)?;
+        let watch = self.rows.watch_present;
+        let mut change = VersionChange::new(scope, &self.path, head, write, watch, usage)?;
         let call = change.next_call().ok_or(IoError::Unfinished)?;
         self.version_id = Some(version_id);
         self.change = Some(change);
@@ -292,6 +315,19 @@ impl Operation for ObserveFileOperation {
         TransactionMode::Write
     }
 
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.change.is_some() && !self.rolled_back {
+            return crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
     fn first(&mut self) -> ObserveTurn {
         let call = CurrentRows::first(&self.scope.bucket, &self.path)?;
         Ok(Next::Call(call))
@@ -301,7 +337,14 @@ impl Operation for ObserveFileOperation {
         if let Some(change) = self.change.as_mut() {
             return match change.advance(result)? {
                 Some(call) => Ok(Next::Call(call)),
-                None => Ok(Next::Done(self.version_id.ok_or(IoError::Unfinished)?)),
+                None => {
+                    let output = self.version_id.ok_or(IoError::Unfinished)?;
+                    let calls =
+                        crate::s3::observe_heads(&self.scope.bucket, vec![self.path.clone()])
+                            .into_iter()
+                            .collect();
+                    Ok(Next::Then { output, calls })
+                }
             };
         }
         if self.rows.pointer_read {
@@ -324,6 +367,7 @@ pub(in crate::staging) struct TombstoneOperation {
     change: Option<VersionChange>,
     now_ms: u64,
     mint: IdMint,
+    rolled_back: bool,
 }
 
 type TombstoneTurn = Result<Next<bool>, OfferError>;
@@ -337,6 +381,7 @@ impl TombstoneOperation {
             key,
             rows: CurrentRows::default(),
             change: None,
+            rolled_back: false,
         }
     }
 
@@ -361,7 +406,8 @@ impl TombstoneOperation {
         let pointer = self.rows.pointer.as_ref();
         let usage = (usage, self.mint.mint(self.now_ms));
         let head = (pointer, version_id, None);
-        let mut change = VersionChange::new(scope, &self.key, head, write, usage)?;
+        let watch = self.rows.watch_present;
+        let mut change = VersionChange::new(scope, &self.key, head, write, watch, usage)?;
         let call = change.next_call().ok_or(IoError::Unfinished)?;
         self.change = Some(change);
         Ok(Next::Call(call))
@@ -384,6 +430,19 @@ impl Operation for TombstoneOperation {
         TransactionMode::Write
     }
 
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.change.is_some() && !self.rolled_back {
+            return crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
+    }
+
     fn first(&mut self) -> TombstoneTurn {
         let call = CurrentRows::first(&self.scope.bucket, &self.key)?;
         Ok(Next::Call(call))
@@ -393,7 +452,16 @@ impl Operation for TombstoneOperation {
         if let Some(change) = self.change.as_mut() {
             return match change.advance(result)? {
                 Some(call) => Ok(Next::Call(call)),
-                None => Ok(Next::Done(true)),
+                None => {
+                    let calls =
+                        crate::s3::observe_heads(&self.scope.bucket, vec![self.key.clone()])
+                            .into_iter()
+                            .collect();
+                    Ok(Next::Then {
+                        output: true,
+                        calls,
+                    })
+                }
             };
         }
         if self.rows.pointer_read {

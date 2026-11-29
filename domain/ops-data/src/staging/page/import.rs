@@ -58,6 +58,10 @@ pub struct PageImportOperation {
     /// Only builds the rows, in a read snapshot, and keeps them in `prepared`.
     prepare: bool,
     prepared: Option<PreparedRows>,
+    watch_deletes: Vec<(aruna_core::types::KeySpace, aruna_core::types::Key)>,
+    changed_heads: Vec<String>,
+    heads_written: bool,
+    rolled_back: bool,
 }
 
 impl PageImportOperation {
@@ -72,6 +76,10 @@ impl PageImportOperation {
             result: None,
             prepare: false,
             prepared: None,
+            watch_deletes: Vec::new(),
+            changed_heads: Vec::new(),
+            heads_written: false,
+            rolled_back: false,
         }
     }
 
@@ -172,6 +180,9 @@ impl PageImportOperation {
                 .with_versions(rows.result.registered);
             self.usage = Some(usage.with_inventories(rows.inventory));
         }
+        self.watch_deletes = rows.watch_deletes;
+        self.changed_heads = rows.changed_heads;
+        self.heads_written = !self.changed_heads.is_empty();
         self.result = Some(rows.result);
         self.call(PageStep::WriteRows, IoCall::Write(rows.writes))
     }
@@ -198,17 +209,18 @@ impl PageImportOperation {
     /// the timers that pick them up are only woken after the commit.
     fn finish(&mut self) -> PageNext {
         let output = self.result.take().ok_or(PageImportError::NotFinished)?;
-        if self.usage.is_none() {
+        let mut calls = Vec::new();
+        if self.usage.is_some() {
+            let wake = |effect: Effect| IoCall::Effect(Box::new(effect));
+            calls.push(wake(schedule_snapshot_publish()));
+            calls.push(wake(schedule_blob_drain()));
+        }
+        let keys = std::mem::take(&mut self.changed_heads);
+        calls.extend(crate::s3::observe_heads(&self.input.bucket, keys));
+        if calls.is_empty() {
             return Ok(Next::Done(output));
         }
-        let wake = |effect: Effect| IoCall::Effect(Box::new(effect));
-        Ok(Next::Then {
-            output,
-            calls: vec![
-                wake(schedule_snapshot_publish()),
-                wake(schedule_blob_drain()),
-            ],
-        })
+        Ok(Next::Then { output, calls })
     }
 }
 
@@ -270,7 +282,8 @@ impl Operation for PageImportOperation {
             }
             PageStep::WriteRows => {
                 result.done()?;
-                let deletes = self.input.deletes.clone();
+                let mut deletes = self.input.deletes.clone();
+                deletes.extend(std::mem::take(&mut self.watch_deletes));
                 self.call(PageStep::DeleteRows, IoCall::Delete(deletes))
             }
             PageStep::DeleteRows => {
@@ -286,6 +299,20 @@ impl Operation for PageImportOperation {
             true => TransactionMode::ReadSnapshot,
             false => TransactionMode::Write,
         }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.heads_written && !self.rolled_back {
+            let keys = std::mem::take(&mut self.changed_heads);
+            return crate::s3::observe_heads(&self.input.bucket, keys)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

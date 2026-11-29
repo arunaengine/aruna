@@ -68,6 +68,10 @@ pub(super) fn row(value: Option<Value>) -> IoResult {
     IoResult::Values(vec![value])
 }
 
+pub(super) fn head_row(value: Option<Value>) -> IoResult {
+    IoResult::Values(vec![value, None])
+}
+
 pub(super) fn rows(values: Vec<Option<Value>>) -> IoResult {
     IoResult::Values(values)
 }
@@ -995,7 +999,7 @@ fn valid_advance() {
         &mut op,
         Some(make_bucket_info(test_group_id()).to_bytes().unwrap().into()),
     );
-    op.next(row(Some(
+    op.next(head_row(Some(
         CurrentVersionPointer::new_with_generation(advance.predecessor, advance.generation - 1)
             .to_bytes()
             .unwrap()
@@ -1159,8 +1163,8 @@ fn advance_requires_predecessor() {
     for pointer in pointers {
         let mut op = advance_operation(manifest.clone(), publisher);
         start_apply_transaction(&mut op);
-        let turn = op.next(row(
-            pointer.map(|pointer| pointer.to_bytes().unwrap().into())
+        let turn = op.next(head_row(
+            pointer.map(|pointer| pointer.to_bytes().unwrap().into()),
         ));
         assert!(matches!(
             turn,
@@ -1170,7 +1174,7 @@ fn advance_requires_predecessor() {
 
     let mut op = advance_operation(manifest, publisher);
     start_apply_transaction(&mut op);
-    op.next(row(Some(
+    op.next(head_row(Some(
         CurrentVersionPointer::new_with_generation(advance.predecessor, advance.generation - 1)
             .to_bytes()
             .unwrap()
@@ -1265,7 +1269,7 @@ fn later_head_noop() {
         &mut op,
         Some(make_bucket_info(test_group_id()).to_bytes().unwrap().into()),
     );
-    let effects = op.next(row(Some(
+    let effects = op.next(head_row(Some(
         CurrentVersionPointer::new_with_generation(
             Ulid::from_bytes([50u8; 16]),
             advance.generation + 1,
@@ -1831,7 +1835,7 @@ fn head_releases_observation() {
     );
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(Ulid::from_parts(35, 35), 5);
-    op.next(row(Some(existing_pointer.to_bytes().unwrap().into())))
+    op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())))
         .unwrap();
     assert_eq!(op.state, IncomingVersionState::ReadCurrentVersion);
 
@@ -1872,7 +1876,7 @@ fn stale_pointer_skips() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(Ulid::from_parts(35, 35), 20);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     assert_eq!(op.state, IncomingVersionState::WriteBlobVersion);
     assert!(matches!(
         &effects,
@@ -1921,7 +1925,7 @@ fn rejects_bad_pointer() {
     );
     start_apply_transaction(&mut op);
 
-    let effects = op.next(row(Some(vec![255, 255, 255].into())));
+    let effects = op.next(head_row(Some(vec![255, 255, 255].into())));
 
     assert!(matches!(
         effects,
@@ -1942,7 +1946,7 @@ fn stale_pointer_writes() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(Ulid::from_parts(40, 40), 2);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     let (_, _, value) = &written(&effects)[0];
     let version = BlobVersion::from_bytes(value.as_ref()).unwrap();
     assert!(version.is_deleted());
@@ -2093,7 +2097,7 @@ fn newer_generation_rollback() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(existing_version_id, 10);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     assert_eq!(op.state, IncomingVersionState::ReadCurrentVersion);
     assert!(matches!(
         &effects,
@@ -2139,7 +2143,7 @@ fn materialized_restores_object() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(Ulid::from_parts(49, 49), 1);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     assert_eq!(op.state, IncomingVersionState::ReadCurrentVersion);
     assert!(matches!(
         &effects,
@@ -2179,7 +2183,7 @@ fn higher_ulid_skips() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(existing_version_id, 7);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     assert_eq!(op.state, IncomingVersionState::WriteBlobVersion);
     assert!(matches!(
         &effects,
@@ -2203,7 +2207,7 @@ fn lower_ulid_skips() {
     start_apply_transaction(&mut op);
     let existing_pointer = CurrentVersionPointer::new_with_generation(existing_version_id, 7);
 
-    let effects = op.next(row(Some(existing_pointer.to_bytes().unwrap().into())));
+    let effects = op.next(head_row(Some(existing_pointer.to_bytes().unwrap().into())));
     assert_eq!(op.state, IncomingVersionState::WriteBlobVersion);
     assert!(matches!(
         &effects,
@@ -3044,7 +3048,7 @@ fn materialized_trace() {
     child.next(IoResult::Done).unwrap();
     assert_eq!(child.state, IncomingVersionState::ReadObjectLookup);
 
-    child.next(row(None)).unwrap();
+    child.next(head_row(None)).unwrap();
     assert_eq!(child.state, IncomingVersionState::ApplyHeadTransition);
 
     child.next(IoResult::Done).unwrap();
@@ -3060,9 +3064,14 @@ fn materialized_trace() {
     child.next(IoResult::Done).unwrap();
     assert_eq!(child.state, IncomingVersionState::WriteCleanupRow);
 
-    let Ok(Next::Done(result)) = child.next(IoResult::Done) else {
+    let Ok(Next::Then {
+        output: result,
+        calls,
+    }) = child.next(IoResult::Done)
+    else {
         panic!("the apply finishes after its cleanup row");
     };
+    assert_eq!(calls.len(), 1);
     op.next(applied(result)).unwrap();
     assert_eq!(op.state, IncomingVersionState::ReleaseReservation);
 
@@ -3241,7 +3250,7 @@ fn historical_replacement_liveness() {
         };
         assert_eq!(reads[0].0, BLOB_HEAD_KEYSPACE);
         assert_eq!(op.state, IncomingVersionState::ReadNamedHead);
-        op.next(row(Some(head(named, 3).into()))).unwrap();
+        op.next(head_row(Some(head(named, 3).into()))).unwrap();
         assert_eq!(op.object_delta, delta);
     }
     // A row of the same kind changes no liveness, so the head is not read.
@@ -3361,7 +3370,7 @@ fn delete_marker_trace() {
     child.next(row(None)).unwrap();
     assert_eq!(child.state, IncomingVersionState::ReadObjectLookup);
 
-    child.next(row(None)).unwrap();
+    child.next(head_row(None)).unwrap();
     assert_eq!(child.state, IncomingVersionState::ApplyHeadTransition);
 
     child.next(IoResult::Done).unwrap();
@@ -3374,9 +3383,14 @@ fn delete_marker_trace() {
     // The marker moves no group counter, but its bucket counts the new marker row.
     assert_eq!(child.state, IncomingVersionState::UpdateUsage);
     child.next(IoResult::Done).unwrap();
-    let Ok(Next::Done(result)) = child.next(IoResult::Done) else {
+    let Ok(Next::Then {
+        output: result,
+        calls,
+    }) = child.next(IoResult::Done)
+    else {
         panic!("the marker's apply finishes after its usage");
     };
+    assert_eq!(calls.len(), 1);
 
     op.next(applied(result)).unwrap();
     assert_eq!(op.state, IncomingVersionState::ScheduleUsage);

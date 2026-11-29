@@ -169,6 +169,8 @@ pub struct PageGuards {
     pub policies: Vec<PlacementPolicyRef>,
     pub job_created_ms: u64,
     pub heads: Vec<Option<CurrentVersionPointer>>,
+    /// Present VFS watch keys for each entry, in entry order.
+    pub watches: Vec<bool>,
     /// The set hint of a distributed bucket; ordinary buckets mint plain ULIDs.
     pub set_hint: Option<SetHint>,
     pub binding: Option<DistributionBinding>,
@@ -184,6 +186,8 @@ pub struct PageGuards {
 #[derive(Debug, PartialEq)]
 pub struct PageRows {
     pub writes: Vec<(KeySpace, Key, Value)>,
+    pub watch_deletes: Vec<(KeySpace, Key)>,
+    pub changed_heads: Vec<String>,
     pub delta: UsageDelta,
     pub result: PageImportResult,
     /// The inventory changes of a distributed bucket, one per registered key.
@@ -225,7 +229,11 @@ pub fn guard_reads(input: &PageImportInput) -> Result<Vec<(KeySpace, Key)>, Conv
         let key = source_connector_key(connector.group_id, connector.connector_id);
         (SOURCE_INDEX_KEYSPACE.to_string(), key)
     });
-    Ok(reads.into_iter().chain(mirrors).collect())
+    let mut reads: Vec<_> = reads.into_iter().chain(mirrors).collect();
+    for entry in &input.entries {
+        reads.push(crate::s3::watch_entry(&input.bucket, &entry.target_key)?);
+    }
+    Ok(reads)
 }
 
 fn head_keys(input: &PageImportInput) -> Result<Vec<Vec<u8>>, ConversionError> {
@@ -291,7 +299,7 @@ pub fn check_guards(
     input: &PageImportInput,
     values: Vec<Option<Value>>,
 ) -> Result<PageGuards, PageImportError> {
-    if values.len() != GUARD_READS + input.mirror_connectors.len() {
+    if values.len() != GUARD_READS + input.mirror_connectors.len() + input.entries.len() {
         return Err(StorageError::ReadError("short guard read".to_string()).into());
     }
     let mut values = values.into_iter();
@@ -341,10 +349,14 @@ pub fn check_guards(
             return Err(PageImportError::ConnectorChanged);
         }
     }
+    let watches = (0..input.entries.len())
+        .map(|_| values.next().flatten().is_some())
+        .collect();
     Ok(PageGuards {
         policies,
         job_created_ms: claim.created_at_ms,
         heads: Vec::new(),
+        watches,
         set_hint: binding.as_ref().map(DistributionBinding::hint),
         binding,
         epochs: Vec::new(),
@@ -436,6 +448,8 @@ pub fn page_rows(
 ) -> Result<PageRows, PageImportError> {
     let mut versions = versions.into_iter();
     let mut writes = Vec::new();
+    let mut watch_deletes = Vec::new();
+    let mut changed_heads = Vec::new();
     let mut inventory = Vec::new();
     let mut roots = BTreeMap::new();
     let mut delta = UsageDelta::default();
@@ -474,6 +488,10 @@ pub fn page_rows(
                 writes.extend(rows);
                 roots.extend(root);
                 inventory.extend(change);
+                changed_heads.push(entry.target_key.clone());
+                if guards.watches.get(index).copied().unwrap_or(false) {
+                    watch_deletes.push(crate::s3::watch_entry(&input.bucket, &entry.target_key)?);
+                }
                 // An offered directory observation is charged only while it is the head.
                 let released = existing
                     .as_ref()
@@ -514,6 +532,8 @@ pub fn page_rows(
     }
     Ok(PageRows {
         writes,
+        watch_deletes,
+        changed_heads,
         delta,
         result,
         inventory,

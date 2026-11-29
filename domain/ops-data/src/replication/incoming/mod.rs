@@ -134,6 +134,7 @@ enum IncomingVersionState {
     ReadNamedHead,
     ReadCurrentVersion,
     ApplyHeadTransition,
+    DeleteWatch,
     WriteBlobVersion,
     WriteMultipartMetadata,
     WriteLiveObligation,
@@ -414,6 +415,9 @@ pub struct IncomingVersionOperation {
     /// The replica's own envelope, created before the transfer and published with its version.
     envelope: Option<ObjectEnvelope>,
     envelope_bytes: u64,
+    watch_present: bool,
+    head_written: bool,
+    rolled_back: bool,
 }
 
 impl IncomingVersionOperation {
@@ -480,6 +484,9 @@ impl IncomingVersionOperation {
             destination_settings: None,
             envelope: None,
             envelope_bytes: 0,
+            watch_present: false,
+            head_written: false,
+            rolled_back: false,
         }
     }
 
@@ -665,10 +672,14 @@ impl Operation for IncomingVersionOperation {
                 result.done()?;
                 self.write_object_lookup()
             }
-            State::ReadObjectLookup => self.accept_object_lookup(result.value()?),
-            State::ReadNamedHead => self.accept_named_head(result.value()?),
+            State::ReadObjectLookup => self.accept_object_lookup(result.values()?),
+            State::ReadNamedHead => self.accept_named_head(result.values()?),
             State::ReadCurrentVersion => self.accept_current_version(result.value()?),
             State::ApplyHeadTransition => {
+                result.done()?;
+                self.head_transition_applied()
+            }
+            State::DeleteWatch => {
                 result.done()?;
                 self.write_version()
             }
@@ -708,10 +719,22 @@ impl Operation for IncomingVersionOperation {
         }
     }
 
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
     /// A failed run tells a waiting sender, deletes bytes no commit owns and closes the stream.
     /// While the apply may have committed the copy stays and goes to reconciliation.
     fn abort(&mut self) -> Vec<IoCall> {
         if self.applying {
+            if self.head_written && !self.rolled_back {
+                return crate::s3::observe_heads(
+                    &self.manifest.bucket,
+                    vec![self.manifest.key.clone()],
+                )
+                .into_iter()
+                .collect();
+            }
             return Vec::new();
         }
         // A child failure was already judged; only a cut-off leaves the commit outcome open.
@@ -791,6 +814,7 @@ impl IncomingVersionOperation {
             IncomingVersionState::ReadNamedHead => "ReadNamedHead",
             IncomingVersionState::ReadCurrentVersion => "ReadCurrentVersion",
             IncomingVersionState::ApplyHeadTransition => "ApplyHeadTransition",
+            IncomingVersionState::DeleteWatch => "DeleteWatch",
             IncomingVersionState::WriteBlobVersion => "WriteBlobVersion",
             IncomingVersionState::WriteMultipartMetadata => "WriteMultipartMetadata",
             IncomingVersionState::WriteLiveObligation => "WriteLiveObligation",
@@ -1112,12 +1136,22 @@ impl IncomingVersionOperation {
             None => (None, None),
         };
         self.installed_head = pointer.clone();
+        self.head_written = true;
         let head_key = match context.head_key().to_bytes() {
             Ok(key) => Key::from(key),
             Err(err) => return self.fail(err.into()),
         };
         let Some(pointer) = pointer else {
-            let delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head_key)];
+            let mut delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head_key)];
+            if self.watch_present {
+                match crate::s3::watch_entry(&self.manifest.bucket, &self.manifest.key) {
+                    Ok(row) => {
+                        delete.push(row);
+                        self.watch_present = false;
+                    }
+                    Err(err) => return self.fail(err.into()),
+                }
+            }
             return self.call(
                 IncomingVersionState::ApplyHeadTransition,
                 IoCall::Delete(delete),
