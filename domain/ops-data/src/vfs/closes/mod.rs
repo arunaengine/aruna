@@ -226,3 +226,5 @@ pub(super) fn log_cleanup(
     }
 }
 
+#[cfg(test)]
+mod tests;
