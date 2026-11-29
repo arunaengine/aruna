@@ -22,6 +22,7 @@ use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
 use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
 use aruna_ops_data::transfer::result_expiry::OpenIntentOperation;
+use aruna_ops_data::transfer::run_query::{RunQueryError, RunQueryOperation};
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -956,11 +957,12 @@ async fn run_class(
     grant: QueryGrant,
     task: QueryTask,
 ) -> ServerResult<QueryOutput> {
-    let context = state.get_ctx();
-    let runner = context.query_handle.as_ref().ok_or_else(|| {
-        ServerError::ServiceUnavailableReason("this node runs no query workers".into())
-    })?;
-    runner.run(class, grant, task).await.map_err(query_error)
+    let run = RunQueryOperation::new(class, grant, task);
+    match drive(run, state.get_ctx().as_ref()).await {
+        Ok(output) => Ok(output),
+        Err(RunQueryError::Query(error)) => Err(query_error(error)),
+        Err(RunQueryError::Io(error)) => Err(ServerError::InternalError(error.into())),
+    }
 }
 
 /// Runs a catalog task in a slot SQL never takes; the grant admits no read or write.

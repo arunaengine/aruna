@@ -29,6 +29,7 @@ mod refresh;
 pub mod release;
 pub mod replica_shares;
 pub mod result_expiry;
+pub mod run_query;
 pub mod search_scan;
 pub mod sharding;
 pub mod source_keep;
