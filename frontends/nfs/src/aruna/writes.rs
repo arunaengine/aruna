@@ -93,12 +93,13 @@ fn close_status(outcome: CloseOutcome, detached: bool) -> Result<(), NfsStat4> {
         CloseOutcome::Published(_)
         | CloseOutcome::Closed
         | CloseOutcome::Deleted
-        | CloseOutcome::Discarded => Ok(()),
+        | CloseOutcome::Discarded
+        | CloseOutcome::DeleteDeferred => Ok(()),
         CloseOutcome::Pending if detached => Ok(()),
         CloseOutcome::Pending => Err(NfsStat4::Delay),
         CloseOutcome::QuotaBlocked => Err(NfsStat4::QuotaExceeded),
         // The acknowledged bytes stay retained for recovery, but the name did not get them.
-        CloseOutcome::Retained(_) => Err(NfsStat4::Io),
+        CloseOutcome::Retained(_) | CloseOutcome::RetainedPending(_) => Err(NfsStat4::Io),
     }
 }
 

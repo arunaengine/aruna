@@ -230,7 +230,7 @@ pub fn view_status(error: &ViewError) -> NfsStat4 {
         ViewError::NotFound => NfsStat4::NoEntry,
         ViewError::Denied | ViewError::Locked | ViewError::KeyRequired => NfsStat4::Access,
         ViewError::MissingVersion => NfsStat4::Stale,
-        ViewError::Unavailable(_) => NfsStat4::Io,
+        ViewError::Unavailable(_) | ViewError::AmbiguousTree => NfsStat4::Io,
     }
 }
 

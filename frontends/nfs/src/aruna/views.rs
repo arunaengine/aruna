@@ -7,10 +7,10 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::vfs::{NfsMountBinding, NfsMountTarget};
-use aruna_ops_data::vfs::path::{JOB_ROOT, JobEntry, JobNodeKind, JobTree, JobTreeItem};
-use aruna_ops_work::jobs::store::row_calls::read_job_record;
+use aruna_ops_data::vfs::path::{JOB_ROOT, JobNodeKind, JobTree, JobTreeItem};
 use aruna_ops_work::jobs::workflow::input_view::{
-    ViewEntry, ViewEntryOperation, ViewError, ViewFrom, ViewLister, creator, view_entries,
+    LoadViewOperation, ShowNodeOperation, ViewEntry, ViewEntryOperation, ViewError, ViewFrom,
+    ViewLister, ViewLocality,
 };
 use aruna_runner::driver::drive;
 use bytes::Bytes;
@@ -53,16 +53,6 @@ fn job_of(binding: &NfsMountBinding) -> Result<JobId, NfsStat4> {
     }
 }
 
-/// The neutral entry list a view tree is built from; it never depends on the caller.
-pub(super) fn tree_entries(entries: &[ViewEntry]) -> Vec<JobEntry> {
-    let entry = |view: &ViewEntry| JobEntry {
-        path: view.key.clone(),
-        identity: format!("{}@{}", view.key, view.captured.version_id),
-        size: view.captured.bytes,
-    };
-    entries.iter().map(entry).collect()
-}
-
 /// The time a run was created, which every entry of its immutable view shows.
 fn created_time(record: &JobRecord) -> NfsTime {
     let millis = record.created_at_ms;
@@ -75,19 +65,22 @@ fn created_time(record: &JobRecord) -> NfsTime {
 impl ArunaNfsBackend {
     /// Reads the run again; a missing, finished or ambiguous run serves nothing.
     pub(super) async fn view(&self, job_id: JobId) -> Result<RunView, NfsStat4> {
-        let record = drive(read_job_record(job_id), &self.context)
+        let serving_realm = self.context.node_and_realm().map(|(_, realm)| realm);
+        let load = LoadViewOperation::new(job_id, serving_realm).with_tree();
+        let loaded = drive(load, &self.context)
             .await
-            .map_err(|_| NfsStat4::Delay)?
-            .ok_or(NfsStat4::Stale)?;
-        let entries = view_entries(&record).map_err(|_| NfsStat4::Stale)?;
-        let tree = JobTree::build(&tree_entries(&entries)).map_err(|_| NfsStat4::Io)?;
-        let realm = self.context.serving_realm(record.created_by.realm_id);
-        let creator = creator(&record, realm);
+            .map_err(|error| match error {
+                ViewError::NotFound => NfsStat4::Stale,
+                ViewError::Unavailable(_) => NfsStat4::Delay,
+                ViewError::AmbiguousTree => NfsStat4::Io,
+                other => view_status(&other),
+            })?;
+        let tree = loaded.tree.ok_or(NfsStat4::Io)?;
         Ok(RunView {
-            record,
-            entries,
+            record: loaded.record,
+            entries: loaded.entries,
             tree,
-            creator,
+            creator: loaded.creator,
         })
     }
 
@@ -98,15 +91,15 @@ impl ArunaNfsBackend {
     /// Whether the run's creator may still read `entry` at its source on this node; an entry
     /// held elsewhere is never read from a holder or through a grant.
     async fn entry_shows(&self, view: &RunView, entry: &ViewEntry) -> Result<bool, NfsStat4> {
-        let head = ViewEntryOperation::head(view.creator.clone(), entry.clone(), self.node_id);
-        let Some(head) = head.local_only() else {
-            return Ok(false);
-        };
-        match drive(head, &self.context).await {
-            Ok(_) => Ok(true),
-            Err(ViewError::Denied | ViewError::NotFound) => Ok(false),
-            Err(error) => Err(view_status(&error)),
-        }
+        let op = ShowNodeOperation::entry(
+            view.creator.clone(),
+            entry.clone(),
+            self.node_id,
+            ViewLocality::LocalOnly,
+        );
+        drive(op, &self.context)
+            .await
+            .map_err(|error| view_status(&error))
     }
 
     /// A file shows when its entry does; a directory when any entry below it does.
@@ -114,23 +107,16 @@ impl ArunaNfsBackend {
         if item.node_id == JOB_ROOT {
             return Ok(true);
         }
-        if item.kind == JobNodeKind::File {
-            return match view.entry(item) {
-                Some(entry) => self.entry_shows(view, entry).await,
-                None => Ok(false),
-            };
-        }
-        let below = format!("{}/", item.path);
-        for entry in view
-            .entries
-            .iter()
-            .filter(|entry| entry.key.starts_with(&below))
-        {
-            if self.entry_shows(view, entry).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let op = ShowNodeOperation::node(
+            view.creator.clone(),
+            &view.entries,
+            item,
+            self.node_id,
+            ViewLocality::LocalOnly,
+        );
+        drive(op, &self.context)
+            .await
+            .map_err(|error| view_status(&error))
     }
 
     /// The shown item of `object`; a hidden one is as missing as a deleted one.
