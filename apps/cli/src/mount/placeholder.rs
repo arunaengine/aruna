@@ -428,3 +428,319 @@ pub struct PendingRefresh {
     pub staged_path: PathBuf,
 }
 
+/// Builds the sync root identity binding `sync_root` to its exact remote bucket placement.
+pub fn cloud_root_id(remote_id: &str, sync_root: &Path) -> Vec<u8> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aruna-sync-root-v2:");
+    hasher.update(remote_id.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(sync_root.to_string_lossy().to_lowercase().as_bytes());
+    let mut out = b"aruna-sync-root-v2:".to_vec();
+    out.extend_from_slice(hasher.finalize().as_bytes());
+    out
+}
+
+/// Returns the per-root journal file path under `state_dir` storing pending rename rebinds.
+pub fn rebind_store_path(state_dir: &Path, root_id: &[u8]) -> PathBuf {
+    let hex = blake3::hash(root_id).to_hex();
+    state_dir.join(format!("rebinds-{}.json", &hex[..32]))
+}
+
+/// Returns the per-root journal file path under `state_dir` storing pending deletions.
+pub fn delete_store_path(state_dir: &Path, root_id: &[u8]) -> PathBuf {
+    let hex = blake3::hash(root_id).to_hex();
+    state_dir.join(format!("deletes-{}.json", &hex[..32]))
+}
+
+/// Returns the per-root journal file path under `state_dir` storing pending upload handoffs.
+pub fn upload_store_path(state_dir: &Path, root_id: &[u8]) -> PathBuf {
+    let hex = blake3::hash(root_id).to_hex();
+    state_dir.join(format!("uploads-{}.json", &hex[..32]))
+}
+
+/// Returns the per-root journal file path under `state_dir` storing pending pinned refreshes.
+pub fn refresh_store_path(state_dir: &Path, root_id: &[u8]) -> PathBuf {
+    let hex = blake3::hash(root_id).to_hex();
+    state_dir.join(format!("refreshes-{}.json", &hex[..32]))
+}
+
+/// Returns the durable staged replacement file path under `state_dir` for one pinned refresh.
+pub fn refresh_stage_path(state_dir: &Path, root_id: &[u8], entry_key: &str) -> PathBuf {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(root_id);
+    hasher.update(&[0]);
+    hasher.update(entry_key.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    state_dir.join(format!("refresh-{}.part", &hex[..32]))
+}
+
+/// Loads persisted rename rebinds and marks them completed since prior OS IRPs end on exit.
+pub fn load_rebinds(path: &Path) -> Result<HashMap<String, PendingRebind>, CliError> {
+    let mut rebinds: HashMap<String, PendingRebind> = load_journal(path, "rebind")?;
+    for entry in rebinds.values_mut() {
+        entry.completed = true;
+    }
+    Ok(rebinds)
+}
+
+/// Atomically persists pending rename rebinds, removing the store file once the map is empty.
+pub fn save_rebinds(path: &Path, rebinds: &HashMap<String, PendingRebind>) -> Result<(), CliError> {
+    save_journal(path, rebinds)
+}
+
+/// Loads persisted pending deletions and marks them completed since prior OS IRPs end on exit.
+pub fn load_deletes(path: &Path) -> Result<HashMap<String, PendingDelete>, CliError> {
+    let mut deletes: HashMap<String, PendingDelete> = load_journal(path, "delete")?;
+    for entry in deletes.values_mut() {
+        entry.completed = true;
+    }
+    Ok(deletes)
+}
+
+/// Atomically persists pending deletions, removing the store file once the map is empty.
+pub fn save_deletes(path: &Path, deletes: &HashMap<String, PendingDelete>) -> Result<(), CliError> {
+    save_journal(path, deletes)
+}
+
+/// Loads persisted pending upload handoffs whose remote ETag must be carried into the next upload.
+pub fn load_uploads(path: &Path) -> Result<HashMap<String, PendingUpload>, CliError> {
+    load_journal(path, "upload")
+}
+
+/// Atomically persists pending upload handoffs, removing the store file once the map is empty.
+pub fn save_uploads(path: &Path, uploads: &HashMap<String, PendingUpload>) -> Result<(), CliError> {
+    save_journal(path, uploads)
+}
+
+/// Loads persisted interrupted pinned-placeholder refreshes that must complete before user sync.
+pub fn load_refreshes(path: &Path) -> Result<HashMap<String, PendingRefresh>, CliError> {
+    load_journal(path, "refresh")
+}
+
+/// Atomically persists pending pinned-placeholder refreshes, removing the file once empty.
+pub fn save_refreshes(
+    path: &Path,
+    refreshes: &HashMap<String, PendingRefresh>,
+) -> Result<(), CliError> {
+    save_journal(path, refreshes)
+}
+
+fn load_journal<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    kind: &str,
+) -> Result<HashMap<String, T>, CliError> {
+    let raw = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    serde_json::from_slice(&raw).map_err(|error| {
+        CliError::Io(std::io::Error::other(format!(
+            "corrupt Cloud Files {kind} store {}: {error}",
+            path.display()
+        )))
+    })
+}
+
+fn save_journal<T: Serialize>(path: &Path, entries: &HashMap<String, T>) -> Result<(), CliError> {
+    if entries.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        };
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let bytes =
+        serde_json::to_vec(entries).map_err(|error| CliError::Io(std::io::Error::other(error)))?;
+    let mut temp = NamedTempFile::new_in(parent)?;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)
+        .map_err(|error| CliError::Io(error.error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_identities() {
+        let id = FileIdentity {
+            is_dir: false,
+            key: "raw/sample.csv".to_string(),
+            etag: Some("\"abc123\"".to_string()),
+        };
+        let encoded = id.encode().unwrap();
+        assert_eq!(&encoded[..4], IDENTITY_MAGIC);
+        assert_eq!(FileIdentity::decode(&encoded).unwrap(), id);
+
+        let root = FileIdentity {
+            is_dir: true,
+            key: String::new(),
+            etag: None,
+        };
+        assert_eq!(FileIdentity::decode(&root.encode().unwrap()).unwrap(), root);
+        assert!(FileIdentity::decode(b"BAD!0\x00\x00x").is_err());
+        assert!(FileIdentity::decode(b"ACF2\x02\x00\x00x").is_err());
+        assert!(FileIdentity::decode(b"ACF2\x00\x00\x05a").is_err());
+        assert!(FileIdentity::decode(b"ACF2\x00\x00\x00a.txt").is_err());
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "a.txt".to_string(),
+                etag: None,
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "../escape".to_string(),
+                etag: None,
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "a.txt".to_string(),
+                etag: Some("bad\netag".to_string()),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "a.txt".to_string(),
+                etag: Some(String::new()),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "a.txt".to_string(),
+                etag: Some("W/\"weak\"".to_string()),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            FileIdentity {
+                is_dir: false,
+                key: "a".repeat(MAX_IDENTITY_BYTES),
+                etag: None,
+            }
+            .encode()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn plans_hydration_chunks() {
+        let chunks = plan_chunks(0, 25, 22, 10);
+        assert_eq!(
+            chunks,
+            vec![
+                ByteChunk {
+                    offset: 0,
+                    length: 10
+                },
+                ByteChunk {
+                    offset: 10,
+                    length: 10
+                },
+                ByteChunk {
+                    offset: 20,
+                    length: 2
+                },
+            ]
+        );
+        assert_eq!(chunks[0].http_range(), "bytes=0-9");
+        assert_eq!(chunks[2].http_range(), "bytes=20-21");
+        assert!(plan_chunks(22, 10, 22, 10).is_empty());
+        assert!(plan_chunks(0, 0, 22, 10).is_empty());
+    }
+
+    #[test]
+    fn maps_relative_keys() {
+        assert_eq!(dir_prefix("", "").unwrap(), "");
+        assert_eq!(dir_prefix("raw/", r"run1\sub").unwrap(), "raw/run1/sub/");
+        assert_eq!(
+            object_key("raw/", r"run1\data.parquet").unwrap(),
+            "raw/run1/data.parquet"
+        );
+        assert!(object_key("raw/", "").is_err());
+        assert!(object_key("raw/", r"..\secret").is_err());
+    }
+
+    #[test]
+    fn converts_filetime_epoch() {
+        assert_eq!(unix_to_filetime(0), 116_444_736_000_000_000);
+        assert_eq!(unix_to_filetime(-WINDOWS_EPOCH_OFFSET), 0);
+    }
+
+    #[test]
+    fn matches_windows_wildcards() {
+        assert!(matches_pattern("report.csv", "*"));
+        assert!(matches_pattern("report.csv", "*.*"));
+        assert!(matches_pattern("Report.CSV", "*.csv"));
+        assert!(matches_pattern("a1.txt", "a?.txt"));
+        assert!(!matches_pattern("a12.txt", "a?.txt"));
+        assert!(!matches_pattern("report.tsv", "*.csv"));
+    }
+
+    #[test]
+    fn prepares_paired_entries() {
+        let entries = vec![
+            CloudEntry {
+                name: "a.csv".to_string(),
+                key: "a.csv".to_string(),
+                is_dir: false,
+                size: 10,
+                modified_secs: 1,
+                etag: Some("\"e1\"".to_string()),
+            },
+            CloudEntry {
+                name: "bad.csv".to_string(),
+                key: "../escape.csv".to_string(),
+                is_dir: false,
+                size: 20,
+                modified_secs: 2,
+                etag: Some("\"e2\"".to_string()),
+            },
+            CloudEntry {
+                name: "b.csv".to_string(),
+                key: "b.csv".to_string(),
+                is_dir: false,
+                size: 30,
+                modified_secs: 3,
+                etag: Some("\"e3\"".to_string()),
+            },
+        ];
+        let prepared = prepare_placeholders(entries, "*.csv");
+        assert_eq!(prepared.len(), 2);
+        assert_eq!(prepared[0].entry.name, "a.csv");
+        assert_eq!(prepared[0].entry.size, 10);
+        let first = FileIdentity::decode(&prepared[0].identity).unwrap();
+        assert_eq!(
+            (first.key.as_str(), first.etag.as_deref()),
+            ("a.csv", Some("\"e1\""))
+        );
+        assert_eq!(prepared[1].entry.name, "b.csv");
+        assert_eq!(prepared[1].entry.size, 30);
+        let second = FileIdentity::decode(&prepared[1].identity).unwrap();
+        assert_eq!(
+            (second.key.as_str(), second.etag.as_deref()),
+            ("b.csv", Some("\"e3\""))
+        );
+    }
+
+}
