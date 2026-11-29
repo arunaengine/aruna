@@ -35,6 +35,7 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/git/{repository}/info/lfs/objects/{oid}",
     "/git/{repository}/{service}",
     "/shares/visit/uploads",
+    "/data/vfs/smb/tunnel",
 ];
 
 #[derive(Clone, Debug)]

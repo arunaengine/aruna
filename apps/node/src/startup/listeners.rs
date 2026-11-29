@@ -361,6 +361,48 @@ impl StartedListeners {
                 ..Default::default()
             }),
         );
+        let file_driver_ctx = driver_ctx.clone();
+        let mut smb_backend = None;
+        let mut smb_tunnel = None;
+        if vfs.smb_listen_addr.is_some() || vfs.smb_tunnel {
+            let credential_key = aruna_core::credential_encryption::CredentialEncryptionKey::derive(
+                &config.node_state.net_secret_key,
+            );
+            let backend = Arc::new(ArunaSmbBackend::new(
+                file_driver_ctx.clone(),
+                ArunaSmbConfig {
+                    realm_id: config.realm_id,
+                    node_id: config.node_id,
+                    credential_key,
+                },
+            ));
+            let smb_server =
+                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?;
+            let (tunnel, handle) = match vfs.smb_listen_addr {
+                Some(address) => {
+                    let listener = TcpListener::bind(address).await?;
+                    if vfs.smb_tunnel {
+                        let (_, tunnel, handle) =
+                            smb_server.run_with_tunnel(listener, shutdown.token())?;
+                        (Some(tunnel), handle)
+                    } else {
+                        let (_, handle) =
+                            smb_server.run_with_listener(listener, shutdown.token())?;
+                        (None, handle)
+                    }
+                }
+                None => {
+                    let (tunnel, handle) = smb_server.into_tunnel(shutdown.token());
+                    (Some(tunnel), handle)
+                }
+            };
+            started.smb = Some(handle);
+            smb_backend = Some(backend);
+            smb_tunnel = tunnel.map(|inner| {
+                Arc::new(NodeSmbTunnel(inner))
+                    as Arc<dyn aruna_api::routes::storage::vfs_tunnel::SmbTunnel>
+            });
+        }
         let mut state = ServerState::new(
             driver_ctx.clone(),
             config.realm_id,
@@ -384,6 +426,9 @@ impl StartedListeners {
         .with_shutdown_token(shutdown.token());
         if let Some(wipe) = device_wipe.clone() {
             state = state.with_device_wipe(wipe);
+        }
+        if let Some(tunnel) = smb_tunnel {
+            state = state.with_smb_tunnel(tunnel);
         }
         let state = Arc::new(state);
         portal::initialize(config.portal.clone(), state.clone()).await;
@@ -415,7 +460,6 @@ impl StartedListeners {
         // A device serves S3 only where S3_HOST and S3_ADDRESS are configured; the
         // desktop shell sets both to loopback by default, and the pair stays whole.
         let session_driver_ctx = driver_ctx.clone();
-        let file_driver_ctx = driver_ctx.clone();
         let cors_for_sessions = cors.clone();
         let metrics_for_sessions = metrics.clone();
         if let (Some(s3_address), Some(s3_host)) =
@@ -472,26 +516,6 @@ impl StartedListeners {
             .await;
         }
 
-        let mut smb_backend = None;
-        if let Some(address) = vfs.smb_listen_addr {
-            let credential_key = aruna_core::credential_encryption::CredentialEncryptionKey::derive(
-                &config.node_state.net_secret_key,
-            );
-            let backend = Arc::new(ArunaSmbBackend::new(
-                file_driver_ctx.clone(),
-                ArunaSmbConfig {
-                    realm_id: config.realm_id,
-                    node_id: config.node_id,
-                    credential_key,
-                },
-            ));
-            let server =
-                SmbServer::new(backend.clone(), shared_limits.clone(), SmbConfig::default())?;
-            let listener = TcpListener::bind(address).await?;
-            let (_, handle) = server.run_with_listener(listener, shutdown.token())?;
-            started.smb = Some(handle);
-            smb_backend = Some(backend);
-        }
         let mut nfs_backend = None;
         if let (Some(address), Some(tls)) = (vfs.nfs_listen_addr, nfs_tls) {
             let backend = Arc::new(ArunaNfsBackend::new(ArunaNfsConfig {
@@ -530,6 +554,32 @@ impl StartedListeners {
             is_initial_boot,
             device_wipe,
         })
+    }
+}
+
+/// Bridges the node's SMB tunnel handle into the REST WebSocket route without coupling `aruna-api`
+/// to `aruna-smb`.
+#[derive(Debug)]
+pub struct NodeSmbTunnel(pub aruna_smb::SmbTunnel<ArunaSmbBackend>);
+
+impl aruna_api::routes::storage::vfs_tunnel::SmbTunnel for NodeSmbTunnel {
+    fn try_serve(
+        &self,
+        stream: tokio::io::DuplexStream,
+        peer: std::net::IpAddr,
+        read_only: bool,
+    ) -> Result<tokio::task::JoinHandle<()>, aruna_api::routes::storage::vfs_tunnel::SmbTunnelError>
+    {
+        self.0
+            .try_serve(stream, peer, read_only)
+            .map_err(|error| match error {
+                aruna_smb::TunnelError::Limit => {
+                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Limit
+                }
+                aruna_smb::TunnelError::Stopped => {
+                    aruna_api::routes::storage::vfs_tunnel::SmbTunnelError::Stopped
+                }
+            })
     }
 }
 

@@ -83,6 +83,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::releases::router())
         .merge(storage::moves::router())
         .merge(storage::nfs::router())
+        .merge(storage::vfs_tunnel::router())
         .merge(storage::rename::router())
         .merge(storage::checks::router())
         .merge(storage::encryption::router())
@@ -1034,6 +1035,8 @@ pub(crate) mod tests {
         ("GET", "/plugin-installs/{id}/delivery"),
         ("POST", "/plugin-installs/{id}/jobs/{job}/drop"),
         ("POST", "/plugin-hooks/{id}"),
+        ("GET", "/data/vfs/smb/tunnel"),
+        ("HEAD", "/data/vfs/smb/tunnel"),
     ];
 
     /// Documented path to the runtime template that serves it. Catch-all ids
