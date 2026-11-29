@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -15,6 +15,7 @@ use aruna_core::handle::Handle;
 use aruna_core::structs::execution::job::identity::JobExecutionClass;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::Key;
 use aruna_scheduler::shutdown::Shutdown;
@@ -77,7 +78,6 @@ pub mod folder_pass;
 pub mod git_drain;
 pub mod outbox;
 pub mod restore;
-mod vfs_retry;
 
 /// The logical cores this host offers, as the operating system reports them.
 fn host_cores() -> usize {
@@ -126,6 +126,7 @@ pub(crate) struct OperationsTaskHandler {
     outbox_limits: OutboxLimits,
     tombstone_retention_ms: u64,
     stage_retention_ms: u64,
+    disabled_features: BTreeSet<Feature>,
 }
 
 impl OperationsTaskHandler {
@@ -138,6 +139,7 @@ impl OperationsTaskHandler {
             outbox_limits: OutboxLimits::default(),
             tombstone_retention_ms: TOMBSTONE_RETENTION_MS,
             stage_retention_ms: STAGE_RETENTION_MS,
+            disabled_features: BTreeSet::new(),
         }
     }
 
@@ -150,6 +152,12 @@ impl OperationsTaskHandler {
     fn with_vfs_retention(mut self, tombstone_ms: u64, stage_ms: u64) -> Self {
         self.tombstone_retention_ms = tombstone_ms;
         self.stage_retention_ms = stage_ms;
+        self
+    }
+
+    /// Features disabled locally on this node, passed to feature-aware timers.
+    fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
         self
     }
 
@@ -256,6 +264,7 @@ impl OperationsTaskHandler {
             external_slots: slots(JobExecutionClass::ExternalAttempt).unwrap_or_default(),
             tombstone_retention_ms: self.tombstone_retention_ms,
             stage_retention_ms: self.stage_retention_ms,
+            disabled_features: self.disabled_features.clone(),
         };
         let Some(operation) = timer_operation(&key, &input) else {
             error!(task_id = ?key, "The trigger table names no operation for this timer");
@@ -310,9 +319,6 @@ impl OperationsTaskHandler {
                 claimed,
                 lost_attempts,
             } => self.start_jobs(claimed, lost_attempts).await,
-            TimerHandoff::RetryVfsStages(due) => {
-                vfs_retry::retry_due_stages(&self.context, due).await
-            }
         }
     }
 
@@ -453,6 +459,10 @@ impl OperationsTaskHandler {
             | TaskKey::DrainLinkQueue
             | TaskKey::DrainCaptures
             | TaskKey::SweepNfsTombstones
+            | TaskKey::DrainVfsCloses
+            | TaskKey::RunAppletUpkeep
+            | TaskKey::PruneWorkflowRuns
+            | TaskKey::TickAutomations
             | TaskKey::ReconcileSyncedFolders
             | TaskKey::DrainUploadOutbox
             | TaskKey::DrainDeviceIntake => Box::pin(self.run_trigger(key)),

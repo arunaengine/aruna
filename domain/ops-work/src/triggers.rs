@@ -70,6 +70,9 @@ impl Operation for WaitOperation {
     }
 }
 
+use crate::automations::matcher::MatchCursor;
+use crate::automations::runner::{AutomationTickOperation, TICK_BUSY, TICK_IDLE};
+use crate::automations::upkeep::{UPKEEP_INTERVAL, UpkeepTimerOperation};
 use crate::federation::registration::RenewalTimerOperation;
 use crate::jobs::backend_import::schedule::RunDueOperation;
 use crate::jobs::drain::{DrainJobsOperation, JobClassBudget};
@@ -104,6 +107,9 @@ use crate::notifications::watch::drain::WatchDrainOperation;
 use crate::notifications::watch::interest::PublishInterestOperation;
 use crate::notifications::watch::remove::RemoveWatchOperation;
 use crate::plugins::work::PruneKeepingWork;
+use crate::workflows::runs::prune::{
+    PRUNE_INTERVAL, PRUNE_RETRY as WORKFLOW_PRUNE_RETRY, PruneRunsOperation,
+};
 use aruna_ops_data::blob::cleanup_timer::CleanupTimerOperation;
 use aruna_ops_data::blob::hidden::{
     HIDDEN_SWEEP_AFTER, HIDDEN_SWEEP_RETRY, ProcessHiddenOperation,
@@ -135,9 +141,9 @@ use aruna_ops_data::s3::usage::SNAPSHOT_PUBLISH_DEBOUNCE;
 use aruna_ops_data::staging::native_source::{NativeAnswer, NativeAnswerOperation};
 use aruna_ops_data::transfer::sharding::maintain_retry;
 use aruna_ops_data::usage_publish::PublishUsageOperation;
-use aruna_ops_data::vfs::recovery::{
-    SweepTombstonesOperation, TOMBSTONE_SWEEP_AFTER, TOMBSTONE_SWEEP_RETRY,
-};
+use aruna_ops_data::vfs::closes::{CLOSE_RETRY_MAX, DrainClosesOperation};
+use aruna_ops_data::vfs::recovery::{TOMBSTONE_SWEEP_AFTER, TOMBSTONE_SWEEP_RETRY};
+use aruna_ops_data::vfs::retry::SweepVfsOperation;
 use aruna_ops_identity::shard::incoming::{ManifestAnswer, ServeManifestOperation};
 
 /// The operation of one timer run. Its output is when the timer runs again and what it keeps;
@@ -153,7 +159,11 @@ pub enum TimerOperation {
     RealmPresence(PresenceTimerOperation),
     MigrateCompression(ProcessMigrationsOperation),
     SweepHiddenBlobs(ProcessHiddenOperation),
-    SweepNfsTombstones(SweepTombstonesOperation),
+    SweepNfsTombstones(SweepVfsOperation),
+    DrainVfsCloses(DrainClosesOperation),
+    RunAppletUpkeep(UpkeepTimerOperation),
+    PruneWorkflowRuns(PruneRunsOperation),
+    TickAutomations(AutomationTickOperation),
     PruneConnectorReferences(PruneReferencesOperation),
     DeliverKeyWakes(DeliverWakesOperation),
     DrainCleanupQueue(CleanupTimerOperation),
@@ -221,15 +231,51 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
         TaskKey::SweepHiddenBlobs => Some(TimerOperation::SweepHiddenBlobs(
             ProcessHiddenOperation::new(input.now_ms),
         )),
-        TaskKey::DrainVfsCloses
-            | TaskKey::RunAppletUpkeep
-            | TaskKey::PruneWorkflowRuns
-            | TaskKey::TickAutomations => None,
-            TaskKey::SweepNfsTombstones => {
-            let sweep = SweepTombstonesOperation::new(input.now_ms, input.memory.cursor.clone())
-                .with_retention(input.tombstone_retention_ms, input.stage_retention_ms);
+        TaskKey::SweepNfsTombstones => {
+            let sweep = SweepVfsOperation::new(
+                input.now_ms,
+                input.memory.cursor.clone(),
+                input.serving,
+                input.routing.clone(),
+            )
+            .with_retention(input.tombstone_retention_ms, input.stage_retention_ms);
             Some(TimerOperation::SweepNfsTombstones(sweep))
         }
+        TaskKey::DrainVfsCloses => Some(TimerOperation::DrainVfsCloses(DrainClosesOperation::all(
+            input.now_ms,
+            input.memory.cursor.clone().map(Key::from),
+            (input.memory.due_ms > 0).then_some(input.memory.due_ms),
+            input.serving,
+            input.routing.clone(),
+        ))),
+        TaskKey::RunAppletUpkeep => Some(match input.serving {
+            Some(serving) => {
+                TimerOperation::RunAppletUpkeep(UpkeepTimerOperation::new(serving, input.now_ms))
+            }
+            None => TimerOperation::Wait(WaitOperation::after(Some(UPKEEP_INTERVAL))),
+        }),
+        TaskKey::PruneWorkflowRuns => Some(TimerOperation::PruneWorkflowRuns(
+            PruneRunsOperation::new(input.now_ms).with_cursors(
+                input.memory.cursor.clone().map(Key::from),
+                input.memory.cache_cursor.clone().map(Key::from),
+            ),
+        )),
+        TaskKey::TickAutomations => Some(match input.serving {
+            Some(serving) => {
+                let cursor = match (
+                    input.memory.cursor.clone(),
+                    input.memory.cache_cursor.clone(),
+                ) {
+                    (Some(after), Some(end_key)) => Some(MatchCursor { after, end_key }),
+                    _ => None,
+                };
+                TimerOperation::TickAutomations(
+                    AutomationTickOperation::new(serving, input.disabled_features.clone())
+                        .with_cursor(cursor),
+                )
+            }
+            None => TimerOperation::Wait(WaitOperation::after(Some(TICK_IDLE))),
+        }),
         TaskKey::PruneConnectorReferences => Some(TimerOperation::PruneConnectorReferences(
             PruneReferencesOperation::new(),
         )),
@@ -417,6 +463,10 @@ macro_rules! each_timer {
             TimerOperation::MigrateCompression($operation) => $body,
             TimerOperation::SweepHiddenBlobs($operation) => $body,
             TimerOperation::SweepNfsTombstones($operation) => $body,
+            TimerOperation::DrainVfsCloses($operation) => $body,
+            TimerOperation::RunAppletUpkeep($operation) => $body,
+            TimerOperation::PruneWorkflowRuns($operation) => $body,
+            TimerOperation::TickAutomations($operation) => $body,
             TimerOperation::PruneConnectorReferences($operation) => $body,
             TimerOperation::DeliverKeyWakes($operation) => $body,
             TimerOperation::DrainCleanupQueue($operation) => $body,
@@ -660,9 +710,9 @@ impl TimerRun for ProcessHiddenOperation {
     }
 }
 
-impl TimerRun for SweepTombstonesOperation {
+impl TimerRun for SweepVfsOperation {
     /// A page that left more rows runs again at once with its cursor; a finished pass waits,
-    /// shorter after due quota retries, which go to the shell.
+    /// shorter after due quota retries ran in place.
     fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
         let outcome = result.map_err(|error| TimerFailure {
             retry_after: TOMBSTONE_SWEEP_RETRY,
@@ -673,19 +723,80 @@ impl TimerRun for SweepTombstonesOperation {
             (false, false) => TOMBSTONE_SWEEP_RETRY,
             (false, true) => TOMBSTONE_SWEEP_AFTER,
         };
-        let handoff = match outcome.due.is_empty() {
-            true => TimerHandoff::Nothing,
-            false => TimerHandoff::RetryVfsStages(outcome.due),
-        };
         let memory = TimerMemory {
             cursor: outcome.next,
             ..TimerMemory::default()
         };
-        Ok(TimerPlan {
-            after: Some(after),
-            memory,
-            handoff,
-        })
+        Ok(TimerPlan::keep(Some(after), memory))
+    }
+}
+
+impl TimerRun for DrainClosesOperation {
+    /// Remaining pending closes rearm at their earliest deadline; an empty queue stays idle.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let outcome = result.map_err(|error| TimerFailure {
+            retry_after: CLOSE_RETRY_MAX,
+            reason: error.to_string(),
+        })?;
+        let due_ms = if outcome.next_cursor.is_some() {
+            outcome.earliest_due_ms.unwrap_or(0)
+        } else {
+            0
+        };
+        let memory = TimerMemory {
+            cursor: outcome.next_cursor.map(|key| key.to_vec()),
+            due_ms,
+            ..TimerMemory::default()
+        };
+        Ok(TimerPlan::keep(outcome.next_after, memory))
+    }
+}
+
+impl TimerRun for UpkeepTimerOperation {
+    /// Runs again after the upkeep interval; errors inside sub-operations are already logged.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        result.map_err(|error| TimerFailure {
+            retry_after: UPKEEP_INTERVAL,
+            reason: error.to_string(),
+        })?;
+        Ok(TimerPlan::from(Some(UPKEEP_INTERVAL)))
+    }
+}
+
+impl TimerRun for PruneRunsOperation {
+    /// Continues immediately from its cursors while expired runs or cache entries remain.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let report = result.map_err(|error| TimerFailure {
+            retry_after: WORKFLOW_PRUNE_RETRY,
+            reason: error.to_string(),
+        })?;
+        let after = match report.has_more {
+            true => Duration::ZERO,
+            false => PRUNE_INTERVAL,
+        };
+        let memory = TimerMemory {
+            cursor: report.next_run_cursor.map(|key| key.to_vec()),
+            cache_cursor: report.next_cache_cursor.map(|key| key.to_vec()),
+            ..TimerMemory::default()
+        };
+        Ok(TimerPlan::keep(Some(after), memory))
+    }
+}
+
+impl TimerRun for AutomationTickOperation {
+    /// Shortens the tick interval while events, timers or firings advance; idles otherwise.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure> {
+        let outcome = result.map_err(|error| TimerFailure {
+            retry_after: TICK_IDLE,
+            reason: error.to_string(),
+        })?;
+        let after = if outcome.busy { TICK_BUSY } else { TICK_IDLE };
+        let memory = TimerMemory {
+            cursor: outcome.next_cursor.as_ref().map(|c| c.after.clone()),
+            cache_cursor: outcome.next_cursor.map(|c| c.end_key),
+            ..TimerMemory::default()
+        };
+        Ok(TimerPlan::keep(Some(after), memory))
     }
 }
 
@@ -1515,17 +1626,17 @@ mod tests {
     }
 
     #[test]
-    fn sweep_hands_retries() {
-        // Due quota retries go to the shell and bring the next pass closer; none hands nothing.
+    fn sweep_plans_retries() {
+        // Due quota retries run inside the sweep and bring the next pass closer; no shell handoff.
         let scope = aruna_core::structs::storage::vfs::BucketScope::new("bucket", 7);
         let due = SweepOutcome {
-            due: vec![(scope.clone(), 3)],
+            due: vec![(scope, 3)],
             ..SweepOutcome::default()
         };
-        let plan = SweepTombstonesOperation::rearm(Ok(due)).unwrap();
-        assert_eq!(plan.handoff, TimerHandoff::RetryVfsStages(vec![(scope, 3)]));
+        let plan = SweepVfsOperation::rearm(Ok(due)).unwrap();
+        assert_eq!(plan.handoff, TimerHandoff::Nothing);
         assert_eq!(plan.after, Some(TOMBSTONE_SWEEP_RETRY));
-        let idle = SweepTombstonesOperation::rearm(Ok(SweepOutcome::default())).unwrap();
+        let idle = SweepVfsOperation::rearm(Ok(SweepOutcome::default())).unwrap();
         assert_eq!(idle.handoff, TimerHandoff::Nothing);
         assert_eq!(idle.after, Some(TOMBSTONE_SWEEP_AFTER));
     }
@@ -1890,6 +2001,7 @@ mod tests {
             head: true,
             range: None,
             disallow_encrypted: false,
+            require_bound: false,
         };
         let native = peer_request(Alpn::NativeReference, PeerRequest::Native(request));
         assert!(matches!(

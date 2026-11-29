@@ -17,7 +17,6 @@ use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
-use aruna_core::structs::storage::vfs::BucketScope;
 use aruna_core::task::TaskKey;
 use aruna_ops_identity::sync::outbox::batches::OutboxLimits;
 use aruna_ops_identity::sync::outbox::cleanup::Publication;
@@ -65,7 +64,6 @@ pub enum TimerHandoff {
         claimed: Vec<JobRecord>,
         lost_attempts: Vec<JobRecord>,
     },
-    RetryVfsStages(Vec<(BucketScope, u64)>),
 }
 
 /// Retry steps after which a timer's retry ladder stops doubling.
