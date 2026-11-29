@@ -193,7 +193,7 @@ pub(crate) struct Mounts {
     pub(crate) keys: S3Credentials,
     pub(crate) smb: Option<SocketAddr>,
     pub(crate) nfs: Option<SocketAddr>,
-    token: String,
+    pub(crate) token: String,
     group_id: String,
     handles: (Option<SmbServerHandle>, Option<NfsServerHandle>),
     stop: CancellationToken,

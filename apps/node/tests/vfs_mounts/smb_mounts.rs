@@ -9,7 +9,7 @@ use aruna_smb::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
 use aruna_smb::status;
 
 use super::smb_client::{DELETE, DIRECTORY, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY};
-use super::smb_client::{READ_ATTRIBUTES, SmbClient, WRITER};
+use super::smb_client::{READ_ATTRIBUTES, READ_DATA, SmbClient, WRITER};
 use super::{BUCKET, Mounts};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
 
@@ -275,5 +275,401 @@ async fn revocation_steps(mounts: &Mounts) -> TestResult<()> {
         status::LOGON_FAILURE,
         "a revoked key cannot log in again"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn smb_tunnel_roundtrip() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = tunnel_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn tunnel_steps(mounts: &Mounts) -> TestResult<()> {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let backend = std::sync::Arc::new(aruna_smb::ArunaSmbBackend::new(
+        mounts.seed.context.clone(),
+        aruna_smb::ArunaSmbConfig {
+            realm_id: mounts.seed.realm_id,
+            node_id: mounts.seed.net.node_id(),
+            credential_key: mounts.seed.net.credential_encryption_key(),
+        },
+    ));
+    let server = aruna_smb::SmbServer::new(
+        backend,
+        std::sync::Arc::new(aruna_admission::RateLimits::default()),
+        aruna_smb::SmbConfig::default(),
+    )?;
+    let (smb_tunnel, mut smb_handle) = server.into_tunnel(stop.clone());
+    assert!(!smb_handle.is_finished(), "tunnel-only handle stays alive");
+
+    let state = std::sync::Arc::new(
+        aruna_api::server::state::ServerState::new(
+            mounts.seed.context.clone(),
+            mounts.seed.realm_id,
+            mounts.seed.net.node_id(),
+            mounts.seed.capabilities.clone(),
+            false,
+            None,
+            aruna_runner::jobs::runtime::JobsRuntime::new(),
+        )
+        .await
+        .with_smb_tunnel(std::sync::Arc::new(
+            aruna::startup::listeners::NodeSmbTunnel(smb_tunnel),
+        )),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let rest_addr = listener.local_addr()?;
+    state.register_rest_interface(rest_addr).await;
+    let api_server = aruna_api::server::Server::new(
+        state,
+        aruna_api::server::ServerConfig {
+            http_addr: rest_addr,
+            max_body_size: aruna_core::listener::MAX_BODY_SIZE,
+            cors: aruna_api::cors::CorsConfig::new(vec![]),
+        },
+    );
+    let router = api_server.build_router();
+    let rest_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
+    });
+
+    let api_origin = format!("http://{rest_addr}");
+    let http = reqwest::Client::new();
+    let unauth = http
+        .head(format!("{api_origin}/api/v1/data/vfs/smb/tunnel"))
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let ready = http
+        .head(format!("{api_origin}/api/v1/data/vfs/smb/tunnel"))
+        .bearer_auth(&mounts.token)
+        .send()
+        .await?;
+    assert_eq!(ready.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let tunnel = aruna_cli::mount::tunnel::start_tunnel(aruna_cli::mount::tunnel::TunnelConfig {
+        api_base: api_origin.clone(),
+        bearer_token: mounts.token.clone(),
+        bind_port: 0,
+        read_only: false,
+    })
+    .await?;
+
+    let mut client = SmbClient::login(tunnel.local_addr(), &mounts.keys, BUCKET).await?;
+    let payload = pattern(ALPHA_BYTES);
+    let file = client
+        .open("tunneled.bin", WRITER, FILE_CREATE, NOT_DIRECTORY)
+        .await?;
+    client.write_all(file, &payload).await?;
+    client.flush(file).await?;
+    assert!(
+        client.read_all(file, payload.len()).await? == payload,
+        "tunneled SMB reads its own bytes"
+    );
+    client.close(file).await?;
+    assert!(
+        mounts.get("tunneled.bin").await? == payload,
+        "tunneled SMB write published to S3"
+    );
+
+    let opened = client
+        .open("tunneled.bin", WRITER, FILE_OPEN, NOT_DIRECTORY)
+        .await?;
+    client.rename(opened, "renamed.bin", true).await?;
+    client.close(opened).await?;
+    assert!(mounts.missing("tunneled.bin").await);
+    assert!(mounts.get("renamed.bin").await? == payload);
+
+    let doomed = client
+        .open(
+            "renamed.bin",
+            DELETE | READ_ATTRIBUTES,
+            FILE_OPEN,
+            NOT_DIRECTORY,
+        )
+        .await?;
+    client.dispose(doomed).await?;
+    client.close(doomed).await?;
+    assert!(mounts.missing("renamed.bin").await);
+
+    drop(client);
+    tunnel.stop().await;
+
+    mounts.put("readonly.bin", b"kept").await?;
+    let read_only_tunnel =
+        aruna_cli::mount::tunnel::start_tunnel(aruna_cli::mount::tunnel::TunnelConfig {
+            api_base: api_origin,
+            bearer_token: mounts.token.clone(),
+            bind_port: 0,
+            read_only: true,
+        })
+        .await?;
+    let mut read_only_client =
+        SmbClient::login(read_only_tunnel.local_addr(), &mounts.keys, BUCKET).await?;
+    let readable = read_only_client
+        .open(
+            "readonly.bin",
+            READ_DATA | READ_ATTRIBUTES,
+            FILE_OPEN,
+            NOT_DIRECTORY,
+        )
+        .await?;
+    assert_eq!(read_only_client.read_all(readable, 4).await?, b"kept");
+    read_only_client.close(readable).await?;
+    assert!(
+        read_only_client
+            .open("denied.bin", WRITER, FILE_CREATE, NOT_DIRECTORY)
+            .await
+            .is_err(),
+        "read-only tunnel refuses writes even with a writable key"
+    );
+    drop(read_only_client);
+    read_only_tunnel.stop().await;
+
+    stop.cancel();
+    smb_handle.wait_until_released().await;
+    assert!(smb_handle.is_finished());
+    assert_eq!(smb_handle.connection_count(), 0);
+    rest_task.abort();
+    let _ = rest_task.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_files_s3() -> TestResult<()> {
+    let mounts = Mounts::start(false, None).await?;
+    let result = cloud_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn cloud_steps(mounts: &Mounts) -> TestResult<()> {
+    use aruna_cli::mount::placeholder::plan_chunks;
+    use aruna_cli::mount::s3_store::{CloudBackend, S3Source};
+
+    let big = pattern(200_000);
+    mounts.put("proj/a.txt", b"hello cloud").await?;
+    mounts.put("proj/sub/b.bin", &big).await?;
+
+    let backend = CloudBackend::new(
+        S3Source::from_client(mounts.s3.clone()),
+        BUCKET.to_string(),
+        "proj/".to_string(),
+        false,
+    );
+
+    let root = backend.list_dir("").await?;
+    assert_eq!(root.len(), 2);
+    assert!(
+        root.iter()
+            .any(|entry| entry.name == "a.txt" && !entry.is_dir)
+    );
+    assert!(root.iter().any(|entry| entry.name == "sub" && entry.is_dir));
+
+    let sub = backend.list_dir("sub").await?;
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].name, "b.bin");
+    assert_eq!(sub[0].size as usize, big.len());
+
+    let mut hydrated = Vec::with_capacity(big.len());
+    let pinned_etag = sub[0]
+        .etag
+        .as_deref()
+        .expect("list_dir captures object ETag");
+    for chunk in plan_chunks(0, big.len() as u64, big.len() as u64, 65_536) {
+        let bytes = backend.fetch_range(&sub[0].key, pinned_etag, chunk).await?;
+        hydrated.extend(bytes);
+    }
+    assert!(hydrated == big, "chunked range hydration matches source");
+    assert!(
+        backend
+            .fetch_range(
+                &sub[0].key,
+                "\"stale-etag-mismatch\"",
+                plan_chunks(0, 16, big.len() as u64, 65_536)[0],
+            )
+            .await
+            .is_err(),
+        "stale ETag fails closed instead of mixing versions"
+    );
+
+    let temp = tempfile::NamedTempFile::new()?;
+    std::fs::write(temp.path(), b"uploaded via cloud files")?;
+    let up_etag = match backend
+        .upload_file(
+            "proj/up.txt",
+            temp.path(),
+            aruna_cli::mount::s3_store::PutPrecondition::IfNoneMatch,
+        )
+        .await
+    {
+        aruna_cli::mount::s3_store::UploadOutcome::Uploaded(etag) => etag,
+        other => return Err(format!("expected Uploaded, got {other:?}").into()),
+    };
+    assert_eq!(
+        mounts.get("proj/up.txt").await?,
+        b"uploaded via cloud files"
+    );
+    // Conditional PUT rejects creating over an existing key or updating with a stale ETag.
+    assert!(matches!(
+        backend
+            .upload_file(
+                "proj/up.txt",
+                temp.path(),
+                aruna_cli::mount::s3_store::PutPrecondition::IfNoneMatch,
+            )
+            .await,
+        aruna_cli::mount::s3_store::UploadOutcome::Conflict(_)
+    ));
+    assert!(matches!(
+        backend
+            .upload_file(
+                "proj/up.txt",
+                temp.path(),
+                aruna_cli::mount::s3_store::PutPrecondition::IfMatch("\"wrong-etag\"".into()),
+            )
+            .await,
+        aruna_cli::mount::s3_store::UploadOutcome::Conflict(_)
+    ));
+    let up_etag = match backend
+        .upload_file(
+            "proj/up.txt",
+            temp.path(),
+            aruna_cli::mount::s3_store::PutPrecondition::IfMatch(up_etag),
+        )
+        .await
+    {
+        aruna_cli::mount::s3_store::UploadOutcome::Uploaded(etag) => etag,
+        other => {
+            return Err(
+                format!("expected conditional If-Match upload to succeed, got {other:?}").into(),
+            );
+        }
+    };
+    // Conditional delete rejects a mismatched ETag so a newer source version is never deleted.
+    assert!(
+        backend
+            .delete_if_match("proj/up.txt", "\"wrong-etag\"")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        mounts.get("proj/up.txt").await?,
+        b"uploaded via cloud files"
+    );
+
+    // Destination-fenced copy refuses to overwrite an existing key (If-None-Match: *).
+    assert!(matches!(
+        backend
+            .copy_create("proj/up.txt", "proj/a.txt", &up_etag)
+            .await,
+        aruna_cli::mount::s3_store::CopyOutcome::Refused(_)
+    ));
+    assert_eq!(mounts.get("proj/a.txt").await?, b"hello cloud");
+
+    let moved_etag = backend
+        .rename_object("proj/up.txt", "proj/moved.txt", &up_etag)
+        .await?;
+    assert!(!moved_etag.is_empty());
+    assert!(mounts.missing("proj/up.txt").await);
+    assert_eq!(
+        mounts.get("proj/moved.txt").await?,
+        b"uploaded via cloud files"
+    );
+
+    backend
+        .delete_if_match("proj/moved.txt", &moved_etag)
+        .await?;
+    assert!(mounts.missing("proj/moved.txt").await);
+
+    // Non-empty folders are refused; once empty, marker identity guards conditional deletion.
+    assert_eq!(
+        backend.inspect_empty_dir("proj/sub/").await?,
+        aruna_cli::mount::s3_store::DirState::NonEmpty
+    );
+    assert!(!mounts.missing("proj/sub/b.bin").await);
+    backend.delete_object("proj/sub/b.bin").await?;
+    assert!(mounts.missing("proj/sub/b.bin").await);
+    assert_eq!(
+        backend.inspect_empty_dir("proj/sub/").await?,
+        aruna_cli::mount::s3_store::DirState::EmptyNoMarker
+    );
+    mounts.put("proj/sub/", b"").await?;
+    let aruna_cli::mount::s3_store::DirState::EmptyWithMarker {
+        etag: marker_etag,
+        version_id: first_version,
+    } = backend.inspect_empty_dir("proj/sub/").await?
+    else {
+        panic!("expected empty folder marker with strong ETag and version ID");
+    };
+    assert_eq!(
+        backend
+            .delete_dir_matched(
+                "proj/sub/",
+                "\"00000000000000000000000000000000\"",
+                &first_version,
+            )
+            .await?,
+        aruna_cli::mount::s3_store::DeleteMatch::Mismatch
+    );
+    assert!(!mounts.missing("proj/sub/").await);
+    // Deleting and recreating an empty folder yields the same MD5 ETag but a new version ID;
+    // replaying the stale delete must leave the recreated replacement folder intact.
+    backend.delete_object("proj/sub/").await?;
+    assert!(mounts.missing("proj/sub/").await);
+    mounts.put("proj/sub/", b"").await?;
+    let aruna_cli::mount::s3_store::DirState::EmptyWithMarker {
+        etag: replaced_etag,
+        version_id: replaced_version,
+    } = backend.inspect_empty_dir("proj/sub/").await?
+    else {
+        panic!("expected recreated empty folder marker with strong ETag and version ID");
+    };
+    assert_eq!(replaced_etag, marker_etag);
+    assert_ne!(replaced_version, first_version);
+    assert_eq!(
+        backend
+            .delete_dir_matched("proj/sub/", &marker_etag, &first_version)
+            .await?,
+        aruna_cli::mount::s3_store::DeleteMatch::Mismatch
+    );
+    assert!(!mounts.missing("proj/sub/").await);
+    assert_eq!(
+        backend
+            .delete_dir_matched("proj/sub/", &replaced_etag, &replaced_version)
+            .await?,
+        aruna_cli::mount::s3_store::DeleteMatch::Deleted
+    );
+    assert!(mounts.missing("proj/sub/").await);
+
+    let readonly = CloudBackend::new(
+        S3Source::from_client(mounts.s3.clone()),
+        BUCKET.to_string(),
+        "proj/".to_string(),
+        true,
+    );
+    assert!(matches!(
+        readonly
+            .upload_file(
+                "proj/ro.txt",
+                temp.path(),
+                aruna_cli::mount::s3_store::PutPrecondition::IfNoneMatch,
+            )
+            .await,
+        aruna_cli::mount::s3_store::UploadOutcome::Failed(_)
+    ));
+    assert!(
+        readonly
+            .rename_object("proj/a.txt", "proj/x.txt", &moved_etag)
+            .await
+            .is_err()
+    );
+    assert!(readonly.delete_object("proj/a.txt").await.is_err());
     Ok(())
 }
