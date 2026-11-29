@@ -54,7 +54,8 @@ impl Operation for RefuseTablesOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, AutomationError> {
         let bucket = self.current.take();
-        let bucket = bucket.ok_or_else(|| AutomationError::Storage("a table check ran twice".into()))?;
+        let bucket =
+            bucket.ok_or_else(|| AutomationError::Storage("a table check ran twice".into()))?;
         match result.child::<Option<TableBucket>, ReadTableError>()? {
             Ok(None) => self.read_next(),
             Ok(Some(_)) => Err(AutomationError::Conflict(format!(

@@ -810,8 +810,8 @@ fn allowed() -> IoResult {
     IoResult::Child(ChildOutcome::new(Ok::<(), AuthorizeError>(())))
 }
 
-fn lake_refused() -> AutoError {
-    AutoError::Conflict("lake is a table bucket".into())
+fn lake_refused() -> AutomationError {
+    AutomationError::Conflict("lake is a table bucket".into())
 }
 
 #[test]
@@ -859,27 +859,27 @@ fn table_writes_checked() {
     assert_eq!(save.next(allowed()), Ok(Next::Call(check())));
     assert_eq!(save.next(refused()), Err(lake_refused()));
 
-    let input = NewAuto {
+    let input = NewAutomation {
         group_id,
         name: "qc".into(),
         description: String::new(),
         spec: lake_spec(),
         workflow_id: None,
     };
-    let mut create = CreateAutoOperation::new(&auth, node, input);
+    let mut create = CreateAutomationOperation::new(&auth, node, input);
     create.first().unwrap();
     create.next(config()).unwrap();
     assert_eq!(create.next(allowed()), Ok(Next::Call(check())));
     assert_eq!(create.next(refused()), Err(lake_refused()));
 
-    let change = AutoChange::Update {
+    let change = AutomationChange::Update {
         name: None,
         description: None,
         spec: Some(lake_spec()),
         workflow_id: None,
     };
     let mut update =
-        ChangeAutoOperation::new(&auth, (Ulid::from_bytes([8; 16]), Some(1)), change, node);
+        ChangeAutomationOperation::new(&auth, (Ulid::from_bytes([8; 16]), Some(1)), change, node);
     update.first().unwrap();
     let current = Automation {
         automation_id: Ulid::from_bytes([8; 16]),
@@ -903,9 +903,9 @@ fn table_writes_checked() {
         workflow_id: None,
     };
     update
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            current,
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(current),
+        )))
         .unwrap();
     assert_eq!(update.next(config()), Ok(Next::Call(check())));
     assert_eq!(update.next(refused()), Err(lake_refused()));

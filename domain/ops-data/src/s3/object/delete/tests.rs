@@ -2050,7 +2050,7 @@ fn purge_bound_only() {
 fn if_match_guards() {
     let mut missing = audit_op(None).with_if_match(DeleteIfMatch::Strong("abc".into()));
     missing.first().unwrap();
-    missing.next(read(None)).unwrap();
+    missing.next(fences()).unwrap();
     missing.next(read(None)).unwrap();
     let err = missing
         .next(IoResult::Values(vec![None, None]))
@@ -2060,7 +2060,7 @@ fn if_match_guards() {
     let version_id = Ulid::from_bytes([7u8; 16]);
     let mut mismatch = audit_op(None).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
     mismatch.first().unwrap();
-    mismatch.next(read(None)).unwrap();
+    mismatch.next(fences()).unwrap();
     mismatch.next(read(None)).unwrap();
     let head_ptr = CurrentVersionPointer::new(version_id);
     mismatch
@@ -2108,7 +2108,7 @@ fn if_match_guards() {
     // Quoted "*" is a literal ETag, never a wildcard; weak ETags always fail strong comparison.
     let mut quoted_star = audit_op(None).with_if_match(DeleteIfMatch::Strong("*".into()));
     quoted_star.first().unwrap();
-    quoted_star.next(read(None)).unwrap();
+    quoted_star.next(fences()).unwrap();
     quoted_star.next(read(None)).unwrap();
     quoted_star
         .next(IoResult::Values(vec![
@@ -2128,7 +2128,7 @@ fn if_match_guards() {
 
     let mut weak = audit_op(None).with_if_match(DeleteIfMatch::Weak);
     weak.first().unwrap();
-    weak.next(read(None)).unwrap();
+    weak.next(fences()).unwrap();
     weak.next(read(None)).unwrap();
     weak.next(IoResult::Values(vec![
         Some(head_ptr.to_bytes().unwrap().into()),
@@ -2144,7 +2144,7 @@ fn if_match_guards() {
     // Matching ETag passes ReadLivenessLocation and proceeds to WriteHead.
     let mut ok_op = audit_op(None).with_if_match(DeleteIfMatch::Strong("aabb".into()));
     ok_op.first().unwrap();
-    ok_op.next(read(None)).unwrap();
+    ok_op.next(fences()).unwrap();
     ok_op.next(read(None)).unwrap();
     ok_op
         .next(IoResult::Values(vec![
@@ -2165,6 +2165,7 @@ fn if_match_guards() {
     let mut ver_mismatch =
         audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
     ver_mismatch.first().unwrap();
+    ver_mismatch.next(fences()).unwrap();
     ver_mismatch.next(read(None)).unwrap();
     ver_mismatch
         .next(read(Some(version.to_bytes().unwrap().into())))
@@ -2178,6 +2179,7 @@ fn if_match_guards() {
 
     let mut ver_ok = audit_op(Some(version_id)).with_if_match(DeleteIfMatch::Strong("aabb".into()));
     ver_ok.first().unwrap();
+    ver_ok.next(fences()).unwrap();
     ver_ok.next(read(None)).unwrap();
     ver_ok
         .next(read(Some(version.to_bytes().unwrap().into())))

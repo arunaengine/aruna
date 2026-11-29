@@ -2292,7 +2292,7 @@ fn fresh_key_refused() {
     let mut child = result_child(None);
     let head = CurrentVersionPointer::next_deleted(None, Ulid::from_parts(5, 5)).unwrap();
 
-    let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into())]));
+    let turn = child.next(values(vec![Some(head.to_bytes().unwrap().into()), None]));
 
     assert_eq!(turn.err(), Some(CompleteUploadError::HeadChanged));
 }
