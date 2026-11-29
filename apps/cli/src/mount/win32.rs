@@ -428,3 +428,396 @@ pub async fn run_sync_root(
 ) -> Result<(), CliError> {
     Err(CliError::usage("sync root setup pending"))
 }
+fn read_file_id(handle: HANDLE) -> Option<i64> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    ok.ok()
+        .map(|()| ((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)) as i64)
+}
+
+fn read_file_usn(handle: HANDLE) -> i64 {
+    let mut buffer = [0u64; 128];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_READ_FILE_USN_DATA,
+            None,
+            0,
+            Some(buffer.as_mut_ptr().cast()),
+            (buffer.len() * size_of::<u64>()) as u32,
+            Some(&mut returned),
+            None,
+        )
+    };
+    if ok.is_err() || (returned as usize) < size_of::<USN_RECORD_V2>() {
+        return 0;
+    }
+    let record = unsafe { &*(buffer.as_ptr().cast::<USN_RECORD_V2>()) };
+    record.Usn
+}
+
+unsafe fn callback_state<'a>(info: *const CF_CALLBACK_INFO) -> Option<&'a ProviderState> {
+    if info.is_null() {
+        return None;
+    }
+    let ptr = unsafe { (*info).CallbackContext } as *const ProviderState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*ptr })
+    }
+}
+
+unsafe fn decode_identity(info: &CF_CALLBACK_INFO) -> Result<FileIdentity, CliError> {
+    if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
+        return Err(CliError::usage("empty Cloud Files identity"));
+    }
+    let slice = unsafe {
+        std::slice::from_raw_parts(
+            info.FileIdentity.cast::<u8>(),
+            info.FileIdentityLength as usize,
+        )
+    };
+    FileIdentity::decode(slice)
+}
+
+unsafe fn relative_dir(state: &ProviderState, info: &CF_CALLBACK_INFO) -> String {
+    if let Ok(id) = unsafe { decode_identity(info) } {
+        let base = state.backend.prefix();
+        if let Some(rest) = id.key.strip_prefix(base) {
+            return rest.trim_matches('/').to_string();
+        }
+    }
+    let path = unsafe { full_path(info) };
+    relative_to_root(&state.sync_root, &path).unwrap_or_default()
+}
+
+unsafe fn full_path(info: &CF_CALLBACK_INFO) -> PathBuf {
+    let volume = unsafe { read_pcwstr(info.VolumeDosName) };
+    let normalized = unsafe { read_pcwstr(info.NormalizedPath) };
+    PathBuf::from(format!("{volume}{normalized}"))
+}
+
+unsafe fn read_pcwstr(ptr: PCWSTR) -> String {
+    if ptr.0.is_null() {
+        return String::new();
+    }
+    unsafe { ptr.to_string() }.unwrap_or_default()
+}
+
+fn operation_info(info: &CF_CALLBACK_INFO, kind: CF_OPERATION_TYPE) -> CF_OPERATION_INFO {
+    CF_OPERATION_INFO {
+        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+        Type: kind,
+        ConnectionKey: info.ConnectionKey,
+        TransferKey: info.TransferKey,
+        CorrelationVector: info.CorrelationVector,
+        SyncStatus: std::ptr::null(),
+        RequestKey: info.RequestKey,
+    }
+}
+
+fn param_size<T>() -> u32 {
+    (offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + size_of::<T>()) as u32
+}
+
+unsafe fn complete_placeholders(
+    info: &CF_CALLBACK_INFO,
+    entries: &mut [CF_PLACEHOLDER_CREATE_INFO],
+    status: NTSTATUS,
+) -> bool {
+    let header = operation_info(info, CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+    let flags = if status == STATUS_SUCCESS {
+        CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION
+    } else {
+        CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_NONE
+    };
+    let mut parameters = CF_OPERATION_PARAMETERS {
+        ParamSize: param_size::<CF_OPERATION_PARAMETERS_0_4>(),
+        Anonymous: CF_OPERATION_PARAMETERS_0 {
+            TransferPlaceholders: CF_OPERATION_PARAMETERS_0_4 {
+                Flags: flags,
+                CompletionStatus: status,
+                PlaceholderTotalCount: entries.len() as i64,
+                PlaceholderArray: if entries.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    entries.as_mut_ptr()
+                },
+                PlaceholderCount: entries.len() as u32,
+                EntriesProcessed: 0,
+            },
+        },
+    };
+    if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
+        eprintln!("warning: CfExecute(TRANSFER_PLACEHOLDERS) failed: {error}");
+        return false;
+    }
+    status == STATUS_SUCCESS
+}
+
+unsafe fn transfer_chunk(
+    info: &CF_CALLBACK_INFO,
+    data: &[u8],
+    offset: u64,
+    length: u64,
+    status: NTSTATUS,
+) -> bool {
+    let header = operation_info(info, CF_OPERATION_TYPE_TRANSFER_DATA);
+    let mut parameters = CF_OPERATION_PARAMETERS {
+        ParamSize: param_size::<CF_OPERATION_PARAMETERS_0_0>(),
+        Anonymous: CF_OPERATION_PARAMETERS_0 {
+            TransferData: CF_OPERATION_PARAMETERS_0_0 {
+                Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                CompletionStatus: status,
+                Buffer: if data.is_empty() {
+                    std::ptr::null()
+                } else {
+                    data.as_ptr().cast()
+                },
+                Offset: offset as i64,
+                Length: length as i64,
+            },
+        },
+    };
+    if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
+        eprintln!("warning: CfExecute(TRANSFER_DATA) failed: {error}");
+        return false;
+    }
+    true
+}
+
+enum AckKind {
+    Delete,
+    Rename,
+}
+
+unsafe fn ack_operation(info: &CF_CALLBACK_INFO, kind: AckKind, status: NTSTATUS) -> bool {
+    let (op_type, size, anonymous, label) = match kind {
+        AckKind::Delete => (
+            CF_OPERATION_TYPE_ACK_DELETE,
+            param_size::<CF_OPERATION_PARAMETERS_0_7>(),
+            CF_OPERATION_PARAMETERS_0 {
+                AckDelete: CF_OPERATION_PARAMETERS_0_7 {
+                    Flags: CF_OPERATION_ACK_DELETE_FLAG_NONE,
+                    CompletionStatus: status,
+                },
+            },
+            "ACK_DELETE",
+        ),
+        AckKind::Rename => (
+            CF_OPERATION_TYPE_ACK_RENAME,
+            param_size::<CF_OPERATION_PARAMETERS_0_6>(),
+            CF_OPERATION_PARAMETERS_0 {
+                AckRename: CF_OPERATION_PARAMETERS_0_6 {
+                    Flags: CF_OPERATION_ACK_RENAME_FLAG_NONE,
+                    CompletionStatus: status,
+                },
+            },
+            "ACK_RENAME",
+        ),
+    };
+    let header = operation_info(info, op_type);
+    let mut parameters = CF_OPERATION_PARAMETERS {
+        ParamSize: size,
+        Anonymous: anonymous,
+    };
+    if let Err(error) = unsafe { CfExecute(&header, &mut parameters) } {
+        eprintln!("warning: CfExecute({label}) failed: {error}");
+        return false;
+    }
+    true
+}
+
+unsafe fn ack_delete(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
+    unsafe { ack_operation(info, AckKind::Delete, status) }
+}
+
+unsafe fn ack_rename(info: &CF_CALLBACK_INFO, status: NTSTATUS) -> bool {
+    unsafe { ack_operation(info, AckKind::Rename, status) }
+}
+
+fn probe_sync_root(root_wide: &[u16], expected: &[u8]) -> Result<RootProbe, CliError> {
+    let bytes = size_of::<CF_SYNC_ROOT_STANDARD_INFO>() + MAX_ROOT_IDENTITY;
+    let words = bytes.div_ceil(size_of::<u64>());
+    let mut buffer = vec![0u64; words];
+    let capacity = buffer.len() * size_of::<u64>();
+    let mut returned = 0u32;
+    let status = unsafe {
+        CfGetSyncRootInfoByPath(
+            PCWSTR(root_wide.as_ptr()),
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buffer.as_mut_ptr().cast(),
+            capacity as u32,
+            Some(&mut returned),
+        )
+    };
+    if let Err(error) = status {
+        let code = error.code();
+        if code == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+            || code == HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE.0)
+            || code == HRESULT::from_nt(STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+            || code == HRESULT::from_nt(STATUS_NOT_A_CLOUD_FILE.0)
+        {
+            return Ok(RootProbe::Unregistered);
+        }
+        if code == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0)
+            || code == HRESULT::from_win32(ERROR_MORE_DATA.0)
+            || code == HRESULT::from_nt(STATUS_BUFFER_TOO_SMALL.0)
+        {
+            return Ok(RootProbe::Foreign);
+        }
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "CfGetSyncRootInfoByPath failed: {error}"
+        ))));
+    }
+    let id_offset = offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+    let returned = (returned as usize).min(capacity);
+    if returned < id_offset {
+        return Err(CliError::Io(std::io::Error::other(
+            "CfGetSyncRootInfoByPath returned a truncated sync root header",
+        )));
+    }
+    let info = unsafe { &*(buffer.as_ptr().cast::<CF_SYNC_ROOT_STANDARD_INFO>()) };
+    let id_len = info.SyncRootIdentityLength as usize;
+    if id_offset.saturating_add(id_len) > returned {
+        return Err(CliError::Io(std::io::Error::other(
+            "CfGetSyncRootInfoByPath returned a truncated sync root identity",
+        )));
+    }
+    let raw =
+        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(id_offset), id_len) };
+    if raw == expected {
+        Ok(RootProbe::Owned)
+    } else {
+        Ok(RootProbe::Foreign)
+    }
+}
+
+fn inspect_placeholder(path: &Path) -> Result<PlaceholderKind, std::io::Error> {
+    inspect_placeholder_state(path).map(|(kind, _)| kind)
+}
+
+fn inspect_placeholder_state(path: &Path) -> Result<(PlaceholderKind, bool), std::io::Error> {
+    let wide = encode_wide(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(error) => {
+            let code = error.code();
+            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+            {
+                return Ok((PlaceholderKind::Missing, false));
+            }
+            return Err(std::io::Error::other(error.to_string()));
+        }
+    };
+    let _guard = HandleGuard(handle);
+    probe_placeholder_handle(handle)
+}
+
+fn inspect_placeholder_handle(handle: HANDLE) -> Result<PlaceholderKind, std::io::Error> {
+    probe_placeholder_handle(handle).map(|(kind, _)| kind)
+}
+
+fn probe_placeholder_handle(handle: HANDLE) -> Result<(PlaceholderKind, bool), std::io::Error> {
+    let bytes = size_of::<CF_PLACEHOLDER_STANDARD_INFO>() + MAX_IDENTITY_BYTES;
+    let words = bytes.div_ceil(size_of::<u64>());
+    let mut buffer = vec![0u64; words];
+    let capacity = buffer.len() * size_of::<u64>();
+    let mut returned = 0u32;
+    let status = unsafe {
+        CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_STANDARD,
+            buffer.as_mut_ptr().cast(),
+            capacity as u32,
+            Some(&mut returned),
+        )
+    };
+    if let Err(error) = status {
+        let code = error.code();
+        if code == HRESULT::from_win32(ERROR_NOT_A_CLOUD_FILE.0)
+            || code == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+            || code == HRESULT::from_nt(STATUS_NOT_A_CLOUD_FILE.0)
+            || code == HRESULT::from_nt(STATUS_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0)
+        {
+            return Ok((PlaceholderKind::Regular, false));
+        }
+        return Err(std::io::Error::other(error.to_string()));
+    }
+    let id_offset = offset_of!(CF_PLACEHOLDER_STANDARD_INFO, FileIdentity);
+    let returned = (returned as usize).min(capacity);
+    let info = unsafe { &*(buffer.as_ptr().cast::<CF_PLACEHOLDER_STANDARD_INFO>()) };
+    let id_len = info.FileIdentityLength as usize;
+    let identity = if returned >= id_offset.saturating_add(id_len) && id_len > 0 {
+        let raw = unsafe {
+            std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(id_offset), id_len)
+        };
+        FileIdentity::decode(raw).ok()
+    } else {
+        None
+    };
+    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    let attr_pinned = unsafe { GetFileInformationByHandle(handle, &mut file_info) }.is_ok()
+        && (file_info.dwFileAttributes & FILE_ATTRIBUTE_PINNED.0) != 0;
+    let pinned = info.PinState == CF_PIN_STATE_PINNED || attr_pinned;
+    let kind = if info.InSyncState == CF_IN_SYNC_STATE_IN_SYNC {
+        PlaceholderKind::InSync(identity)
+    } else {
+        PlaceholderKind::Dirty(identity)
+    };
+    Ok((kind, pinned))
+}
+
+fn is_cancelled(state: &ProviderState, transfer_key: i64) -> bool {
+    state
+        .cancelled
+        .lock()
+        .is_ok_and(|set| set.contains(&transfer_key))
+}
+
+fn clear_cancelled(state: &ProviderState, transfer_key: i64) {
+    if let Ok(mut set) = state.cancelled.lock() {
+        set.remove(&transfer_key);
+    }
+}
+
+fn encode_wide(value: &std::ffi::OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(raw) if raw.starts_with(r"\\?\") => PathBuf::from(&raw[4..]),
+        _ => path,
+    }
+}
+
+fn relative_to_root(sync_root: &Path, full: &Path) -> Option<String> {
+    relative_path(&sync_root.to_string_lossy(), &full.to_string_lossy())
+}
+
+fn provider_guid(remote_id: &str, sync_root: &Path) -> GUID {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"aruna-cloud-files-v2:");
+    hasher.update(remote_id.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(sync_root.to_string_lossy().to_lowercase().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    GUID::from_u128(u128::from_be_bytes(bytes))
+}
