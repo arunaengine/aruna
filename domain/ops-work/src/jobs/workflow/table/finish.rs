@@ -10,7 +10,6 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::JOB_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::query::{
     GrantOwner, IcebergInput, ManifestBytes, QueryEffect, QueryError, QueryOutput, QueryTask,
@@ -25,9 +24,8 @@ use aruna_core::structs::storage::table_bucket::{
     removed_lists, table_root,
 };
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableReceipt};
-use aruna_core::types::Value;
 use aruna_ops_data::s3::bucket::commit::{
-    CommitTable, CommitTableError, CommitTableOperation,
+    ClaimFence, CommitTable, CommitTableError, CommitTableOperation,
 };
 use aruna_ops_data::s3::bucket::encryption::{ModeReadError, ReadModeOperation};
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
@@ -63,7 +61,6 @@ enum Step {
     MetadataBytes(Ulid, TablePointer),
     Query,
     Stored,
-    Guard,
     Commit,
     Recorded,
 }
@@ -226,10 +223,7 @@ impl FinishTableOperation {
             .as_mut()
             .ok_or_else(|| retry("nothing was built"))?;
         let Some((key, bytes)) = built.files.pop_front() else {
-            return self.call(
-                Step::Guard,
-                IoCall::child(ReceiptRowsOperation::new(self.finish.job_id)),
-            );
+            return self.commit();
         };
         let scope = self.scope()?;
         let plan = &self
@@ -241,8 +235,8 @@ impl FinishTableOperation {
         self.call(Step::Stored, IoCall::child(store))
     }
 
-    /// Moves the pointer with the receipt, guarded on the job row as read just now.
-    fn commit(&mut self, job_row: Value) -> FinishNext {
+    /// Moves the pointer with the receipt, fenced on the job row the commit reads last.
+    fn commit(&mut self) -> FinishNext {
         let built = self
             .built
             .take()
@@ -282,7 +276,11 @@ impl FinishTableOperation {
             next_pointer: next.clone(),
             retired,
             receipt: Some((key.clone(), receipt.to_bytes().map_err(retry)?.into())),
-            guards: vec![(JOB_KEYSPACE.to_string(), key, Some(job_row))],
+            guards: Vec::new(),
+            claim: Some(ClaimFence {
+                key: key.clone(),
+                token: finish.token,
+            }),
         };
         let plan = &self
             .copied
@@ -451,14 +449,6 @@ impl Operation for FinishTableOperation {
                 result.child::<PutObjectResult, FinishError>()??;
                 self.store_next()
             }
-            Step::Guard => {
-                let rows = result.child::<ReceiptRows, FinishError>()??;
-                if rows.receipt.is_some() {
-                    return Ok(Next::Done(()));
-                }
-                let job_row = rows.fenced(self.finish.token)?;
-                self.commit(job_row)
-            }
             Step::Commit => match result.child::<PutObjectResult, CommitTableError>()? {
                 Ok(stored) => {
                     let job = &self.finish.job;
@@ -475,6 +465,7 @@ impl Operation for FinishTableOperation {
                 Err(CommitTableError::Invalid(reason)) => Err(refused(reason)),
                 Err(CommitTableError::Retry(reason)) => Err(retry(reason)),
                 Err(CommitTableError::Put(error)) => Err(retry(error)),
+                Err(CommitTableError::Released(error)) => Err(error),
             },
             // The pointer moved with the receipt; an unrecorded write only delays its events.
             Step::Recorded => {

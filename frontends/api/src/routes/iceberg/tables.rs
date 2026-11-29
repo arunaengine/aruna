@@ -76,6 +76,7 @@ pub(super) fn commit_error(error: CommitTableError) -> IcebergError {
         CommitTableError::Invalid(reason) => IcebergError::bad(reason),
         CommitTableError::Retry(reason) => IcebergError::unavailable(reason),
         CommitTableError::Put(error) => put_server_error(error).into(),
+        CommitTableError::Released(error) => internal(error),
     }
 }
 
@@ -333,6 +334,7 @@ pub(super) async fn apply(
         retired,
         receipt: None,
         guards: Vec::new(),
+        claim: None,
     };
     let pointer_file = pointer_key(namespace, table);
     let put = warehouse.prepare(&pointer_file, next.to_json().map_err(internal)?);

@@ -13,7 +13,7 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload, job_record_key};
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::storage::table_job::{FinishError, TableReceipt};
+use aruna_core::structs::storage::table_job::{FinishError, TableReceipt, claimed_row};
 use aruna_core::types::{Key, Value};
 use tracing::{info, warn};
 use ulid::Ulid;
@@ -50,17 +50,7 @@ impl ReceiptRows {
     /// The job row a commit fences on, while the attempt holding `token` still owns the job
     /// and no cancel came first.
     pub fn fenced(&self, token: Ulid) -> Result<Value, FinishError> {
-        let row = self.job.clone().ok_or(FinishError::ClaimLost)?;
-        let record = JobRecord::from_bytes(row.as_ref());
-        let record = record.map_err(|error| FinishError::Retry(error.to_string()))?;
-        let claimed = record.claim.as_ref().map(|claim| claim.claim_token);
-        if claimed != Some(token) || record.state.is_terminal() {
-            return Err(FinishError::ClaimLost);
-        }
-        match record.cancel_requested {
-            true => Err(FinishError::Cancelled),
-            false => Ok(row),
-        }
+        claimed_row(self.job.clone(), token)
     }
 }
 

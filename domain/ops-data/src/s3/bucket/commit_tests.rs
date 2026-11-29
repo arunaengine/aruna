@@ -4,6 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::ChildOutcome;
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::input::JobPayload;
+use aruna_core::structs::execution::job::local::{JobClaim, JobRecord};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::storage::table_bucket::RetiredKind;
@@ -84,6 +87,7 @@ fn operation() -> CommitTableOperation {
         retired,
         receipt: None,
         guards: Vec::new(),
+        claim: None,
     };
     CommitTableOperation::new((scope(), ROOT.to_string()), commit, put)
 }
@@ -159,5 +163,62 @@ fn added_files_guarded() {
     assert!(
         matches!(turn, Err(CommitTableError::Invalid(_))),
         "{turn:?}"
+    );
+}
+
+/// The stored row of a job claimed by the attempt holding `token`.
+fn job_row(token: Ulid, cancelled: bool) -> Value {
+    let realm = RealmId::from_bytes([1; 32]);
+    let node = iroh::SecretKey::from_bytes(&[2; 32]).public();
+    let payload = JobPayload::Probe {
+        steps: 1,
+        step_sleep_ms: 0,
+        fail_at: None,
+        panic_at: None,
+        cleanup_marker: None,
+    };
+    let user = UserId::local(Ulid(5), realm);
+    let mut record = JobRecord::new(JobId::from_bytes([4; 16]), payload, user, node, 1, 1, None);
+    record.claim = Some(JobClaim {
+        holder_node_id: node,
+        claim_token: token,
+        lease_expires_ms: 1,
+    });
+    record.cancel_requested = cancelled;
+    Value::from(record.to_bytes().unwrap())
+}
+
+/// A commit of a job past its file checks, at the read of its job row.
+fn claiming() -> CommitTableOperation {
+    let mut commit = operation();
+    commit.commit.claim = Some(ClaimFence {
+        key: Key::from(vec![4; 16]),
+        token: Ulid(8),
+    });
+    commit.first().unwrap();
+    commit.next(files(&[])).unwrap();
+    let read = IoCall::Read(vec![(JOB_KEYSPACE.to_string(), Key::from(vec![4; 16]))]);
+    assert_eq!(commit.next(files(&[])), Ok(Next::Call(read)));
+    commit
+}
+
+#[test]
+fn claims_read_last() {
+    // The job row is read after every file check, so a lease renewal during them is no
+    // conflict; the move is fenced on that row, and a lost claim or a cancel stops it.
+    let mut commit = claiming();
+    let row = job_row(Ulid(8), false);
+    let turn = commit.next(IoResult::Values(vec![Some(row)]));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(commit.step, Step::Move);
+    let taken = claiming().next(IoResult::Values(vec![Some(job_row(Ulid(9), false))]));
+    assert_eq!(
+        taken,
+        Err(CommitTableError::Released(FinishError::ClaimLost))
+    );
+    let cancelled = claiming().next(IoResult::Values(vec![Some(job_row(Ulid(8), true))]));
+    assert_eq!(
+        cancelled,
+        Err(CommitTableError::Released(FinishError::Cancelled))
     );
 }

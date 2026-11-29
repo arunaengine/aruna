@@ -9,7 +9,9 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, TABLE_RETIREMENT_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_HEAD_KEYSPACE, JOB_COMMIT_KEYSPACE, JOB_KEYSPACE, TABLE_RETIREMENT_KEYSPACE,
+};
 use aruna_core::operation::Operation;
 use aruna_core::query::{
     GrantOwner, IcebergInput, QueryEffect, QueryError, QueryGrant, QueryOutput, QueryTask,
@@ -18,6 +20,7 @@ use aruna_core::query::{
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
 use aruna_core::structs::storage::table_bucket::{RetirementEntry, TablePointer};
+use aruna_core::structs::storage::table_job::{FinishError, claimed_row};
 use aruna_core::types::{Key, Value};
 use thiserror::Error;
 use ulid::Ulid;
@@ -132,6 +135,9 @@ pub enum CommitTableError {
     Retry(String),
     #[error(transparent)]
     Put(PutObjectError),
+    /// The job the commit finishes lost its claim or was cancelled before the move.
+    #[error(transparent)]
+    Released(FinishError),
 }
 
 fn retry(error: impl ToString) -> CommitTableError {
@@ -168,8 +174,17 @@ pub struct CommitTable {
     pub retired: RetirementEntry,
     /// The job commit receipt, written with the move under the job's key.
     pub receipt: Option<(Key, Value)>,
-    /// Rows the move requires as read, such as the job row.
+    /// Rows the move requires as read.
     pub guards: Vec<(String, Key, Option<Value>)>,
+    /// The job the move finishes, its row read after every file check and fenced as read.
+    pub claim: Option<ClaimFence>,
+}
+
+/// A job row the move requires to stay claimed by one attempt and not cancelled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClaimFence {
+    pub key: Key,
+    pub token: Ulid,
 }
 
 #[derive(Debug, PartialEq)]
@@ -178,6 +193,7 @@ enum Step {
     Next,
     Row(String),
     Head(String, Option<Value>),
+    Claim(ClaimFence),
     Move,
 }
 
@@ -228,7 +244,7 @@ impl CommitTableOperation {
     /// The head row of the next added file, read before its live check.
     fn next_file(&mut self) -> Turn {
         let Some(key) = self.added.pop_front() else {
-            return self.move_pointer();
+            return self.read_claim();
         };
         let row = HeadRowOperation::new(&self.scope.bucket, &key);
         let row = row.map_err(|error| CommitTableError::Invalid(error.to_string()))?;
@@ -261,6 +277,16 @@ impl CommitTableOperation {
         self.guards
             .push((BLOB_HEAD_KEYSPACE.to_string(), head_key.into(), row));
         self.next_file()
+    }
+
+    /// Reads the job row just before the move, so a lease heartbeat during the checks is fine.
+    fn read_claim(&mut self) -> Turn {
+        let Some(claim) = self.commit.claim.take() else {
+            return self.move_pointer();
+        };
+        let read = IoCall::Read(vec![(JOB_KEYSPACE.to_string(), claim.key.clone())]);
+        self.step = Step::Claim(claim);
+        Ok(Next::Call(read))
     }
 
     fn move_pointer(&mut self) -> Turn {
@@ -335,6 +361,13 @@ impl Operation for CommitTableOperation {
                     ) => self.head_read(key, row, false),
                     Err(error) => Err(retry(error)),
                 }
+            }
+            Step::Claim(claim) => {
+                let row = result.values()?.into_iter().next().flatten();
+                let row = claimed_row(row, claim.token).map_err(CommitTableError::Released)?;
+                self.guards
+                    .push((JOB_KEYSPACE.to_string(), claim.key, Some(row)));
+                self.move_pointer()
             }
             Step::Move => match result
                 .child::<PutObjectResult, PutObjectError>()

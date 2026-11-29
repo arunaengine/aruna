@@ -11,10 +11,10 @@ use ulid::Ulid;
 use crate::calls::IoError;
 use crate::errors::ConversionError;
 use crate::structs::execution::job::identity::JobId;
-use crate::structs::execution::job::local::job_record_key;
+use crate::structs::execution::job::local::{JobRecord, job_record_key};
 use crate::structs::identity::auth::AuthContext;
 use crate::structs::storage::backend_import::TokenGrant;
-use crate::types::Key;
+use crate::types::{Key, Value};
 use crate::user::id::UserId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +79,22 @@ pub enum FinishError {
 impl From<IoError> for FinishError {
     fn from(error: IoError) -> Self {
         Self::Retry(error.to_string())
+    }
+}
+
+/// The stored job row a table commit fences on, while the attempt holding `token` still owns
+/// the job and no cancel came first.
+pub fn claimed_row(row: Option<Value>, token: Ulid) -> Result<Value, FinishError> {
+    let row = row.ok_or(FinishError::ClaimLost)?;
+    let record = JobRecord::from_bytes(row.as_ref());
+    let record = record.map_err(|error| FinishError::Retry(error.to_string()))?;
+    let claimed = record.claim.as_ref().map(|claim| claim.claim_token);
+    if claimed != Some(token) || record.state.is_terminal() {
+        return Err(FinishError::ClaimLost);
+    }
+    match record.cancel_requested {
+        true => Err(FinishError::Cancelled),
+        false => Ok(row),
     }
 }
 
