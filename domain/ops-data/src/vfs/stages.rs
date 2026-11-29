@@ -6,8 +6,8 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::keyspaces::NFS_STATE_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::vfs::{BucketScope, NfsStageRecord, RETAINED_STAGE, VfsKey};
-use aruna_core::stream::ByteStream;
 use aruna_core::types::Value;
 use aruna_core::vfs_effects::{VfsEffect, VfsEvent};
 use ulid::Ulid;
@@ -19,9 +19,13 @@ use super::{
     STATE_PAGE, VfsError, record_of, stage_key, state_delete, state_key, state_page, state_read,
     unexpected, vfs_call, vfs_event,
 };
+use crate::replication::live_queue::{CompletePutInput, CompletePutOperation};
 use crate::s3::bucket::key::rows::{authority_keys, parse_authority};
 use crate::s3::object::put::abe::keyed;
-use crate::s3::object::put::{PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult, RowFence};
+use crate::s3::object::put::prepare::{
+    PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut,
+};
+use crate::s3::object::put::{PutObjectError, PutObjectOperation, PutObjectResult, RowFence};
 
 /// A bucket admin's request on the retained stages of the current bucket incarnation.
 #[derive(Clone, Debug, PartialEq)]
@@ -216,7 +220,7 @@ impl Operation for DeleteStageOperation {
 }
 
 /// Publishes one retained stage at its name or at a separate recovery destination.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PublishStageInput {
     pub admin: StageAdmin,
     pub stage_id: Ulid,
@@ -228,6 +232,15 @@ pub struct PublishStageInput {
     pub expected_life: Option<Ulid>,
     /// A recovery key used instead of the stage's own name, so no newer life is overwritten.
     pub destination: Option<String>,
+    /// Node-local routing rules and backend catalog for the prepared object write.
+    pub routing: NodeRouting,
+}
+
+/// The version id and destination key of a published retained stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedStage {
+    pub version_id: Ulid,
+    pub key: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,32 +248,36 @@ enum StagePublishStep {
     Gate,
     Stage,
     Target,
+    Prepare,
+    Open,
     Put,
-    Synced,
+    Done,
 }
 
-/// Publishes a retained stage as an admin: target rights with the stage's length, quota and
-/// placement through the ordinary write, and the retained row removed in its transaction.
+/// Publishes a retained stage as an admin: admits the target write, prepares quota and routing,
+/// streams the sealed checkpoint directly from the file server adapter, writes the object and
+/// deletes the retained row in one transaction, then queues live replication and drops the file.
 #[derive(Debug, PartialEq)]
 pub struct PublishStageOperation {
     input: PublishStageInput,
-    put: Option<PutObjectConfig>,
     gate: AdminGate,
     step: StagePublishStep,
     scope: Option<BucketScope>,
     stage: Option<(NfsStageRecord, Value)>,
+    target_grant: Option<VfsGrant>,
+    prepared: Option<PreparedPut>,
 }
 
 impl PublishStageOperation {
-    /// `put` writes the checkpoint image the frontend streams to the destination key.
-    pub fn new(input: PublishStageInput, put: PutObjectConfig) -> Self {
+    pub fn new(input: PublishStageInput) -> Self {
         Self {
             input,
-            put: Some(put),
             gate: AdminGate::new(),
             step: StagePublishStep::Gate,
             scope: None,
             stage: None,
+            target_grant: None,
+            prepared: None,
         }
     }
 
@@ -271,7 +288,7 @@ impl PublishStageOperation {
             .unwrap_or_else(|| stage.key.clone())
     }
 
-    fn stage_read(&mut self, result: IoResult) -> Result<Next<Ulid>, VfsError> {
+    fn stage_read(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
         let [row] = aruna_core::rows::values::<1>(result)?;
         let value = row.ok_or(VfsError::NotFound)?;
         let stage = record_of::<NfsStageRecord>(Some(&value))?.ok_or(VfsError::NotFound)?;
@@ -290,15 +307,56 @@ impl PublishStageOperation {
         )))
     }
 
-    fn target_admitted(&mut self, result: IoResult) -> Result<Next<Ulid>, VfsError> {
+    fn target_admitted(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
         let grant = grant_of(result)?;
+        let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+        let prepare = PreparePutOperation::new(PreparePutInput {
+            realm_id: self.input.admin.context.realm_id,
+            node_id: self.input.admin.context.node_id,
+            user_id: grant.owner,
+            bucket: self.input.admin.bucket.clone(),
+            key: self.destination(stage),
+            content_length: stage.logical_size,
+            exists: self.input.expected_head.is_some(),
+            preassigned_version_id: Some(stage.stage_id),
+            routing: self.input.routing.clone(),
+        })
+        .with_bucket(grant.bucket.clone());
+        self.target_grant = Some(grant);
+        self.step = StagePublishStep::Prepare;
+        Ok(Next::Call(IoCall::child(prepare)))
+    }
+
+    fn prepared(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
+        let prepared = match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => prepared,
+            Err(PreparePutError::BucketNotFound) => return Err(VfsError::NotFound),
+            Err(PreparePutError::Unavailable(reason)) => return Err(VfsError::Unavailable(reason)),
+        };
+        let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+        self.prepared = Some(prepared);
+        self.step = StagePublishStep::Open;
+        let open = VfsEffect::OpenCheckpoint {
+            stage_id: stage.stage_id,
+            generation: stage.generation,
+            expected_size: stage.logical_size,
+        };
+        Ok(Next::Call(vfs_call(open)))
+    }
+
+    fn opened(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
+        let body = match vfs_event(result)? {
+            VfsEvent::CheckpointStream(stream) => stream,
+            other => return Err(unexpected(&other)),
+        };
+        let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
         let (stage, value) = self.stage.clone().ok_or(VfsError::Conflict)?;
         let scope = self.scope.clone().ok_or(VfsError::Denied)?;
-        let mut config = self.put.take().ok_or(VfsError::Conflict)?;
-        if config.request.key != self.destination(&stage) {
-            return Err(VfsError::InvalidName);
-        }
-        config.preassigned_version_id.get_or_insert(stage.stage_id);
+        let config = self
+            .prepared
+            .take()
+            .ok_or(VfsError::Conflict)?
+            .into_config(Some(body));
         let key = stage_key(&scope, &stage);
         let guard = (
             NFS_STATE_KEYSPACE.to_string(),
@@ -307,7 +365,7 @@ impl PublishStageOperation {
         );
         let fence = RowFence::new(vec![guard], Vec::new()).with_deletes(vec![state_delete(&key)?]);
         let mut put = PutObjectOperation::new(config)
-            .with_bucket_guard(grant.bucket)
+            .with_bucket_guard(grant.bucket.clone())
             .with_preserve_envelope(true)
             .with_expected_head(self.input.expected_head)
             .with_row_fence(fence);
@@ -320,14 +378,14 @@ impl PublishStageOperation {
 }
 
 impl Operation for PublishStageOperation {
-    type Output = Ulid;
+    type Output = PublishedStage;
     type Error = VfsError;
 
-    fn first(&mut self) -> Result<Next<Ulid>, VfsError> {
+    fn first(&mut self) -> Result<Next<PublishedStage>, VfsError> {
         Ok(Next::Call(AdminGate::first(&self.input.admin)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Ulid>, VfsError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<PublishedStage>, VfsError> {
         match (self.step, self.gate.step) {
             (StagePublishStep::Gate, AdminStep::Authorize) => {
                 Ok(Next::Call(self.gate.authorized(&self.input.admin, result)?))
@@ -341,18 +399,35 @@ impl Operation for PublishStageOperation {
             }
             (StagePublishStep::Stage, _) => self.stage_read(result),
             (StagePublishStep::Target, _) => self.target_admitted(result),
+            (StagePublishStep::Prepare, _) => self.prepared(result),
+            (StagePublishStep::Open, _) => self.opened(result),
             (StagePublishStep::Put, _) => {
                 match result.child::<PutObjectResult, PutObjectError>()? {
                     Ok(written) => {
-                        self.step = StagePublishStep::Synced;
+                        self.step = StagePublishStep::Done;
                         let (stage, _) = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+                        let grant = self.target_grant.as_ref().ok_or(VfsError::Conflict)?;
+                        let key = self.destination(stage);
                         let remove = vfs_call(VfsEffect::RemoveCheckpoint {
                             stage_id: stage.stage_id,
                             generation: stage.generation,
                         });
+                        let complete = CompletePutOperation::new(CompletePutInput {
+                            realm_id: self.input.admin.context.realm_id,
+                            node_id: self.input.admin.context.node_id,
+                            auth: grant.context.clone(),
+                            group_id: grant.bucket.group_id,
+                            bucket: self.input.admin.bucket.clone(),
+                            key: key.clone(),
+                            version_id: written.version_id,
+                            size_bytes: stage.logical_size,
+                        });
                         Ok(Next::Then {
-                            output: written.version_id,
-                            calls: vec![IoCall::Sync, remove],
+                            output: PublishedStage {
+                                version_id: written.version_id,
+                                key,
+                            },
+                            calls: vec![IoCall::Sync, remove, IoCall::child(complete)],
                         })
                     }
                     Err(error) => {
@@ -360,14 +435,10 @@ impl Operation for PublishStageOperation {
                     }
                 }
             }
-            (StagePublishStep::Synced, _) => {
-                vfs_event(result)?;
-                Err(VfsError::Conflict)
-            }
+            (StagePublishStep::Done, _) => Err(VfsError::Conflict),
         }
     }
 }
-
 
 /// One bounded slice of a sealed checkpoint file returned by [`ReadCheckpointOperation`].
 #[derive(Clone, Debug, PartialEq, Eq)]
