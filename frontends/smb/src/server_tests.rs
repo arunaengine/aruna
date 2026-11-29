@@ -770,3 +770,70 @@ async fn abort_stops_connection() {
     assert_eq!(backend.state.lock().handles.len(), 1, "abort skips cleanup");
     assert_closed(&mut client).await;
 }
+
+#[tokio::test]
+async fn tunnel_serves_streams() {
+    let server =
+        SmbServer::new(MockBackend::new(), test_limits(), SmbConfig::default()).expect("server");
+    let shutdown = CancellationToken::new();
+    let (tunnel, mut handle) = server.into_tunnel(shutdown.clone());
+    assert!(!handle.is_finished(), "tunnel-only handle stays alive");
+
+    let (mut client, server_side) = tokio::io::duplex(64 * 1024);
+    let _task = tunnel
+        .try_serve(server_side, IpAddr::from([127, 0, 0, 1]), false)
+        .expect("admit");
+    let header = Header {
+        command: Command::Negotiate.code(),
+        credits: 1,
+        ..Header::default()
+    };
+    let message = TestClient::message(&header, &negotiate_request(&[0x0311], &default_contexts()));
+    client
+        .write_all(&wire::frame(&message).expect("frame"))
+        .await
+        .expect("send");
+    let reply = wire::read_frame(&mut client, wire::TRANSPORT_LIMIT)
+        .await
+        .expect("frame")
+        .expect("response");
+    assert_eq!(
+        Header::decode(&reply).expect("header").status,
+        status::SUCCESS
+    );
+
+    shutdown.cancel();
+    let stopped = tunnel.try_serve(
+        tokio::io::duplex(1024).1,
+        IpAddr::from([127, 0, 0, 1]),
+        false,
+    );
+    assert_eq!(stopped.unwrap_err(), TunnelError::Stopped);
+    handle.wait_until_released().await;
+    assert!(handle.is_finished());
+    assert_eq!(handle.connection_count(), 0);
+}
+
+#[tokio::test]
+async fn tunnel_read_only() {
+    let backend = MockBackend::new();
+    let server = SmbServer::new(backend, test_limits(), SmbConfig::default()).expect("server");
+    let shutdown = CancellationToken::new();
+    let (tunnel, mut handle) = server.into_tunnel(shutdown.clone());
+
+    let (client_side, server_side) = tokio::io::duplex(1 << 20);
+    let _task = tunnel
+        .try_serve(server_side, IpAddr::from([127, 0, 0, 1]), true)
+        .expect("admit");
+
+    let mut client = TestClient::new(client_side);
+    client.login().await;
+    let create = client
+        .create("blocked.txt", crate::access::FILE_WRITE_DATA, 2, 0x0040)
+        .await;
+    assert_eq!(create.status(), status::ACCESS_DENIED);
+
+    drop(client);
+    shutdown.cancel();
+    handle.wait_until_released().await;
+}

@@ -83,6 +83,8 @@ pub(crate) struct MockState {
     pub calls: Vec<String>,
     pub cancelled: Vec<u64>,
     pub page_size: usize,
+    pub fail_close: bool,
+    pub adopted: Vec<u64>,
 }
 
 /// An in-memory backend with one bucket named `data` and configurable job views.
@@ -124,6 +126,8 @@ impl MockBackend {
                 calls: Vec::new(),
                 cancelled: Vec::new(),
                 page_size: 100,
+                fail_close: false,
+                adopted: Vec::new(),
             }),
             revocations,
             released: Notify::new(),
@@ -310,6 +314,9 @@ impl SmbBackend for MockBackend {
 
     async fn close(&self, _scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
         let mut state = self.state.lock();
+        if state.fail_close && state.handles.contains_key(&handle) {
+            return Err(BackendError::Internal("simulated handoff failure".into()));
+        }
         let open = state
             .handles
             .remove(&handle)
@@ -325,6 +332,14 @@ impl SmbBackend for MockBackend {
         drop(state);
         self.released.notify_waiters();
         Ok(info)
+    }
+
+    fn holds_handle(&self, _scope: &Scope, handle: u64) -> bool {
+        self.state.lock().handles.contains_key(&handle)
+    }
+
+    fn adopt_orphan(self: &Arc<Self>, _scope: Scope, handle: u64) {
+        self.state.lock().adopted.push(handle);
     }
 
     async fn read(
@@ -582,6 +597,7 @@ pub(crate) fn start(
         shared,
         server,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
+        false,
         shutdown.clone(),
         abort.clone(),
     ));

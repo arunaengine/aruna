@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::future::Future;
+use std::sync::Arc;
 
 use aruna_core::user::id::UserId;
 use bytes::Bytes;
@@ -351,6 +352,16 @@ pub trait SmbBackend: Send + Sync + 'static {
         scope: &Scope,
         handle: u64,
     ) -> impl Future<Output = Result<FileInfo, BackendError>> + Send;
+
+    /// True while the backend still owns `handle` after a failed close whose durable handoff
+    /// did not commit, so the caller can retain and retry the open.
+    fn holds_handle(&self, _scope: &Scope, _handle: u64) -> bool {
+        false
+    }
+
+    /// Adopts a handle whose cleanup close failed during logoff, tree disconnect or TCP teardown
+    /// so the backend keeps retrying close and durable handoff after connection state drops.
+    fn adopt_orphan(self: &Arc<Self>, _scope: Scope, _handle: u64) {}
 
     fn read(
         &self,

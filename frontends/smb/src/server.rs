@@ -74,6 +74,74 @@ pub enum SmbServerError {
     Random,
 }
 
+/// Refusal of one tunneled SMB stream before serving starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TunnelError {
+    #[error("peer reached the SMB connection limit")]
+    Limit,
+    #[error("SMB server is stopping")]
+    Stopped,
+}
+
+/// Serves tunneled SMB byte streams through the same backend, limits and drain tracker as TCP.
+pub struct SmbTunnel<B> {
+    backend: Arc<B>,
+    shared: Arc<Shared>,
+    connections: TaskTracker,
+    shutdown: CancellationToken,
+    abort: CancellationToken,
+}
+
+impl<B> Clone for SmbTunnel<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: self.backend.clone(),
+            shared: self.shared.clone(),
+            connections: self.connections.clone(),
+            shutdown: self.shutdown.clone(),
+            abort: self.abort.clone(),
+        }
+    }
+}
+
+impl<B> std::fmt::Debug for SmbTunnel<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmbTunnel")
+            .field("connections", &self.connections.len())
+            .finish()
+    }
+}
+
+impl<B: SmbBackend> SmbTunnel<B> {
+    /// Admits one tunneled stream under `peer`'s connection slot and serves it until EOF or drain.
+    /// Setting `read_only` forces every share opened on this connection into read-only mode.
+    pub fn try_serve<S>(
+        &self,
+        stream: S,
+        peer: IpAddr,
+        read_only: bool,
+    ) -> Result<JoinHandle<()>, TunnelError>
+    where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
+        if self.shutdown.is_cancelled() || self.abort.is_cancelled() {
+            return Err(TunnelError::Stopped);
+        }
+        let Some(slot) = self.shared.limits.try_acquire_peer(peer) else {
+            debug!(%peer, "tunneled SMB peer at its connection limit");
+            return Err(TunnelError::Limit);
+        };
+        let backend = self.backend.clone();
+        let shared = self.shared.clone();
+        let shutdown = self.shutdown.clone();
+        let abort = self.abort.clone();
+        Ok(self.connections.spawn(async move {
+            let _slot = slot;
+            serve_stream(backend, shared, stream, peer, read_only, shutdown, abort).await;
+        }))
+    }
+}
+
 /// A protocol violation or transport failure that ends the connection.
 #[derive(Debug)]
 pub(crate) struct Fatal(pub &'static str);
@@ -116,6 +184,7 @@ pub(crate) struct Connection<B> {
     pub backend: Arc<B>,
     pub shared: Arc<Shared>,
     pub peer: IpAddr,
+    pub force_read_only: bool,
     pub state: Mutex<ConnectionState>,
     outgoing: mpsc::Sender<Vec<u8>>,
     tasks: TaskTracker,
@@ -148,11 +217,28 @@ impl<B: SmbBackend> SmbServer<B> {
         listener: TcpListener,
         shutdown: CancellationToken,
     ) -> Result<(SocketAddr, SmbServerHandle), SmbServerError> {
+        let (addr, _, handle) = self.run_with_tunnel(listener, shutdown)?;
+        Ok((addr, handle))
+    }
+
+    /// Runs a TCP accept loop and returns a tunnel handle sharing the same backend and drain.
+    pub fn run_with_tunnel(
+        self,
+        listener: TcpListener,
+        shutdown: CancellationToken,
+    ) -> Result<(SocketAddr, SmbTunnel<B>, SmbServerHandle), SmbServerError> {
         let local_addr = listener.local_addr()?;
         let connections = TaskTracker::new();
         let tracker = connections.clone();
         let abort_connections = CancellationToken::new();
         let abort = abort_connections.clone();
+        let tunnel = SmbTunnel {
+            backend: self.backend.clone(),
+            shared: self.shared.clone(),
+            connections: connections.clone(),
+            shutdown: shutdown.clone(),
+            abort: abort_connections.clone(),
+        };
         let backend = self.backend;
         let shared = self.shared;
         let server = async move {
@@ -182,7 +268,7 @@ impl<B: SmbBackend> SmbServer<B> {
                 let abort = abort.clone();
                 tracker.spawn(async move {
                     let _slot = slot;
-                    serve_stream(backend, shared, socket, peer.ip(), shutdown, abort).await;
+                    serve_stream(backend, shared, socket, peer.ip(), false, shutdown, abort).await;
                 });
             }
         };
@@ -190,12 +276,37 @@ impl<B: SmbBackend> SmbServer<B> {
         info!("SMB server is running at {local_addr}");
         Ok((
             local_addr,
+            tunnel,
             SmbServerHandle {
                 task: Some(task),
                 connections,
                 abort_connections,
+                stopped: false,
             },
         ))
+    }
+
+    /// Runs SMB without a direct TCP socket, accepting connections only through the tunnel.
+    pub fn into_tunnel(self, shutdown: CancellationToken) -> (SmbTunnel<B>, SmbServerHandle) {
+        let connections = TaskTracker::new();
+        let abort_connections = CancellationToken::new();
+        let tunnel = SmbTunnel {
+            backend: self.backend,
+            shared: self.shared,
+            connections: connections.clone(),
+            shutdown,
+            abort: abort_connections.clone(),
+        };
+        info!("SMB WebSocket tunnel is ready");
+        (
+            tunnel,
+            SmbServerHandle {
+                task: None,
+                connections,
+                abort_connections,
+                stopped: false,
+            },
+        )
     }
 
     pub async fn run(
@@ -212,15 +323,17 @@ impl<B: SmbBackend> SmbServer<B> {
 /// Completion boundary for one bound SMB server, like the S3 server handle: the accept
 /// task ends with the accept loop while connection children stay owned here.
 pub struct SmbServerHandle {
-    /// `None` once `exit` consumed the accept task's result.
+    /// `None` for a tunnel-only server, or once `exit` / `wait_until_released` consumed the task.
     task: Option<JoinHandle<()>>,
     connections: TaskTracker,
     abort_connections: CancellationToken,
+    /// True once the accept loop exited or `wait_until_released` completed.
+    stopped: bool,
 }
 
 impl SmbServerHandle {
     pub fn is_finished(&self) -> bool {
-        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+        self.stopped || self.task.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     /// The accepted connections whose tasks still run.
@@ -248,6 +361,7 @@ impl SmbServerHandle {
             Err(error) => format!("panicked: {error}"),
         };
         self.task = None;
+        self.stopped = true;
         format!("{label} server {outcome}")
     }
 
@@ -264,6 +378,7 @@ impl SmbServerHandle {
             info!(in_flight, "Draining in-flight SMB connections");
         }
         self.connections.wait().await;
+        self.stopped = true;
     }
 
     pub async fn wait(mut self) {
@@ -294,6 +409,7 @@ pub(crate) async fn serve_stream<B, S>(
     shared: Arc<Shared>,
     stream: S,
     peer: IpAddr,
+    force_read_only: bool,
     shutdown: CancellationToken,
     abort: CancellationToken,
 ) where
@@ -333,6 +449,7 @@ pub(crate) async fn serve_stream<B, S>(
         backend: backend.clone(),
         shared,
         peer,
+        force_read_only,
         state: Mutex::new(ConnectionState::new(credit_limit)),
         outgoing,
         tasks: TaskTracker::new(),
