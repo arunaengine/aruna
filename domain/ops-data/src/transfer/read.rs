@@ -1237,6 +1237,7 @@ fn routed_result(
         resolved_range: None,
         source_policies: read.source_policies,
         served_source: None,
+        reference_bound: true,
     }
 }
 

@@ -250,6 +250,45 @@ pub struct GetObjectResult {
     pub source_policies: Vec<PlacementPolicyRef>,
     /// The one source of a reference that delivered the bytes.
     pub served_source: Option<VersionSourceBinding>,
+    /// True when the served bytes are bound by materialized storage, enforced digests, or an
+    /// upstream `If-Match`-enforcing source validator.
+    pub reference_bound: bool,
+}
+
+impl GetObjectResult {
+    /// Returns true when the served bytes are pinned to one immutable byte identity.
+    pub fn reference_byte_bound(&self) -> bool {
+        self.location.is_some() || self.source_metadata.is_none() || self.reference_bound
+    }
+
+    /// Evaluates a strong S3 `If-Match` precondition against this read result, rejecting
+    /// unbound external references when an exact ETag match is required.
+    pub fn matches_if_match(
+        &self,
+        condition: &aruna_core::structs::storage::backend_import::ObjectIfMatch,
+    ) -> bool {
+        if matches!(
+            condition,
+            aruna_core::structs::storage::backend_import::ObjectIfMatch::Strong(_)
+        ) && !self.reference_byte_bound()
+        {
+            return false;
+        }
+        let actual = self.info.etag.as_deref().or_else(|| {
+            self.source_metadata
+                .as_ref()
+                .and_then(|meta| meta.etag.as_deref())
+        });
+        if actual.is_some() {
+            return condition.matches(actual);
+        }
+        let md5 = self
+            .location
+            .as_ref()
+            .and_then(|loc| loc.hashes.get(HASH_MD5))
+            .map(hex::encode);
+        condition.matches(md5.as_deref())
+    }
 }
 
 impl From<IoError> for GetObjectError {
@@ -280,6 +319,8 @@ pub struct GetObjectOperation {
     reference_last_refresh: Option<SystemTime>,
     /// Recorded digests a complete read of an unconfirmed reference must match.
     verify_digests: Vec<ExpectedChecksum>,
+    /// True when the active reference read enforces byte identity via `If-Match` or digests.
+    reference_bound: bool,
     /// Whether the caller pinned an explicit version (a historical read).
     reference_explicit: bool,
     /// Fresh observation to record in the successor and then serve.
@@ -355,6 +396,7 @@ impl GetObjectOperation {
             reference_cached: None,
             reference_last_refresh: None,
             verify_digests: Vec::new(),
+            reference_bound: false,
             reference_explicit: false,
             advance_observation: None,
             drift_attempts: 0,
@@ -1288,6 +1330,11 @@ impl GetObjectOperation {
             None => None,
         };
         let expected = bound.then(|| metadata.clone());
+        let enforces = match &access {
+            ResolvedSourceAccess::OpenDal { kind, .. } => kind.enforces_if_match(),
+        };
+        self.reference_bound = (bound && enforces && strong_validator(metadata.etag.as_deref()))
+            || !self.verify_digests.is_empty();
         // Verified bytes are read whole and spooled; the range is cut from the spool.
         let range = range.filter(|_| self.verify_digests.is_empty());
         self.source_metadata = Some(metadata);
@@ -1336,6 +1383,9 @@ impl GetObjectOperation {
             released_bytes: 0,
             usage: None,
             advanced: None,
+            watch_present: false,
+            head_written: false,
+            rolled_back: false,
         })
     }
 
@@ -1494,6 +1544,7 @@ impl GetObjectOperation {
             resolved_range: self.resolved_range.clone(),
             source_policies: self.source_policies.clone(),
             served_source: None,
+            reference_bound: true,
         }))
     }
 
@@ -1679,6 +1730,7 @@ impl GetObjectOperation {
             source_policies: self.source_policies.clone(),
             served_source: (self.source_binding.as_ref())
                 .and_then(|binding| binding.source_at(self.source_slot)),
+            reference_bound: self.reference_bound,
         }))
     }
 }
@@ -1762,6 +1814,7 @@ enum AdvanceStep {
     ReadHead,
     ReadVersion,
     WriteSuccessor,
+    DeleteWatch,
     UpdateUsage,
 }
 
@@ -1786,6 +1839,9 @@ struct AdvanceReference {
     released_bytes: u64,
     usage: Option<UsageCounterUpdate>,
     advanced: Option<(Ulid, ReferenceAdvance)>,
+    watch_present: bool,
+    head_written: bool,
+    rolled_back: bool,
 }
 
 type AdvanceTurn = Result<Next<AdvanceEnd>, GetObjectError>;
@@ -1806,10 +1862,17 @@ impl AdvanceReference {
             return Ok(Next::Done(AdvanceEnd::Distributed));
         }
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
-        self.read(AdvanceStep::ReadHead, read_row(BLOB_HEAD_KEYSPACE, key))
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
+        ];
+        self.read(AdvanceStep::ReadHead, IoCall::Read(reads))
     }
 
-    fn head_read(&mut self, value: Option<Value>) -> AdvanceTurn {
+    fn head_read(&mut self, values: Vec<Option<Value>>) -> AdvanceTurn {
+        let [value, watch] =
+            <[Option<Value>; 2]>::try_from(values).map_err(|_| GetObjectError::GetObjectFailed)?;
+        self.watch_present = watch.is_some();
         let Some(value) = value else {
             return Ok(Next::Done(AdvanceEnd::Conflict));
         };
@@ -1905,12 +1968,18 @@ impl AdvanceReference {
         ];
         writes.extend(connector_reference_write(&successor, &successor_key)?);
         self.advanced = Some((new_version_id, reference_advance));
+        self.head_written = true;
         self.read(AdvanceStep::WriteSuccessor, IoCall::Write(writes))
     }
 
     /// The successor adds its own size. A superseded reference stays stored and charged,
     /// except an offered directory observation, which is released.
     fn successor_written(&mut self) -> AdvanceTurn {
+        if self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(&self.input.bucket, &self.input.key)?];
+            return self.read(AdvanceStep::DeleteWatch, IoCall::Delete(delete));
+        }
         let referenced_bytes =
             i128::from(self.observation.content_length) - i128::from(self.released_bytes);
         let delta = UsageDelta {
@@ -1938,10 +2007,16 @@ impl AdvanceReference {
     fn committed(&mut self) -> AdvanceTurn {
         let advanced = self.advanced.take();
         let (version_id, advance) = advanced.ok_or(GetObjectError::GetObjectFailed)?;
-        Ok(Next::Done(AdvanceEnd::Committed {
-            version_id,
-            advance,
-        }))
+        let calls = crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+            .into_iter()
+            .collect();
+        Ok(Next::Then {
+            output: AdvanceEnd::Committed {
+                version_id,
+                advance,
+            },
+            calls,
+        })
     }
 }
 
@@ -1957,9 +2032,9 @@ impl Operation for AdvanceReference {
     fn next(&mut self, result: IoResult) -> AdvanceTurn {
         match self.step {
             AdvanceStep::ReadBucket => self.bucket_read(result.value()?),
-            AdvanceStep::ReadHead => self.head_read(result.value()?),
+            AdvanceStep::ReadHead => self.head_read(result.values()?),
             AdvanceStep::ReadVersion => self.version_read(result.value()?),
-            AdvanceStep::WriteSuccessor => {
+            AdvanceStep::WriteSuccessor | AdvanceStep::DeleteWatch => {
                 result.done()?;
                 self.successor_written()
             }
@@ -1969,6 +2044,19 @@ impl Operation for AdvanceReference {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

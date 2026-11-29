@@ -1290,12 +1290,13 @@ fn drifted_operation() -> GetObjectOperation {
 }
 
 fn head_read(value: Ulid) -> Event {
-    Event::Storage(StorageEvent::ReadResult {
-        key: BlobHeadKey::new("s3test", "range.txt")
-            .to_bytes()
-            .unwrap()
-            .into(),
-        value: Some(CurrentVersionPointer::new(value).to_bytes().unwrap().into()),
+    let key = BlobHeadKey::new("s3test", "range.txt")
+        .to_bytes()
+        .unwrap()
+        .into();
+    let pointer = Some(CurrentVersionPointer::new(value).to_bytes().unwrap().into());
+    Event::Storage(StorageEvent::BatchReadResult {
+        values: vec![(key, pointer), (Vec::new().into(), None)],
     })
 }
 

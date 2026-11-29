@@ -478,6 +478,13 @@ impl Operation for ReadExactOperation {
                 {
                     return Err(Reject::AccessDenied);
                 }
+                if self.request.require_bound
+                    && get.location.is_none()
+                    && get.source_metadata.is_some()
+                    && !get.reference_bound
+                {
+                    return Err(Reject::ConditionFailed);
+                }
                 Ok(Next::Done(PreparedReference {
                     metadata: result_metadata(&get, version_id)?,
                     group_id: Some(self.group()?),
@@ -759,6 +766,7 @@ mod tests {
             head: false,
             range: None,
             disallow_encrypted: false,
+            require_bound: false,
         }
     }
 
@@ -969,6 +977,7 @@ mod tests {
             head: true,
             range: None,
             disallow_encrypted: false,
+            require_bound: false,
         };
 
         assert_eq!(

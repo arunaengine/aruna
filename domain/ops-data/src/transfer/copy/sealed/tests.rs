@@ -395,7 +395,7 @@ fn copy_skips_content() {
         // No purge fence covers the key.
         IoResult::Values(vec![None]),
         event(unset),
-        IoResult::Values(vec![Some(source.to_bytes().unwrap().into()), None]),
+        IoResult::Values(vec![Some(source.to_bytes().unwrap().into()), None, None]),
     ] {
         calls.push(operation.next(result).unwrap());
     }

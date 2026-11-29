@@ -503,6 +503,7 @@ impl PullThroughOperation {
                 resolved_range: self.resolved.take(),
                 source_policies: held.source_policies,
                 served_source: None,
+                reference_bound: true,
             },
             fill: self.fill.take(),
         }))

@@ -535,6 +535,7 @@ fn served_base() -> IoResult {
         resolved_range: None,
         source_policies: Vec::new(),
         served_source: None,
+        reference_bound: true,
     };
     IoResult::Child(ChildOutcome::new(Ok::<GetObjectResult, GetObjectError>(
         read,

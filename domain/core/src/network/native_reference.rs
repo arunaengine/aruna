@@ -37,6 +37,9 @@ pub struct NativeReferenceRequest {
     /// Refuse reads from encrypted buckets or sealed blobs (for unprotected workflow runs).
     #[serde(default)]
     pub disallow_encrypted: bool,
+    /// Refuse unmaterialized reference reads lacking upstream `If-Match` or digest proof.
+    #[serde(default)]
+    pub require_bound: bool,
 }
 
 /// On whose behalf a native read runs: a sync relationship's creator, or a caller a read grant
@@ -70,6 +73,7 @@ pub struct DelegatedReadEffect {
     pub version_id: Ulid,
     pub head: bool,
     pub range: Option<NativeRange>,
+    pub require_bound: bool,
 }
 
 /// What a holder answered a delegated read; the group is named for a caller read.
@@ -126,6 +130,7 @@ pub enum NativeReferenceResponse {
 pub enum NativeReferenceReject {
     AccessDenied,
     NotFound,
+    ConditionFailed,
     Unavailable(String),
 }
 
@@ -140,6 +145,7 @@ impl From<NativeReferenceReject> for StagingSourceError {
         match reject {
             NativeReferenceReject::AccessDenied => StagingSourceError::AccessDenied,
             NativeReferenceReject::NotFound => StagingSourceError::NotFound,
+            NativeReferenceReject::ConditionFailed => StagingSourceError::ConditionFailed,
             NativeReferenceReject::Unavailable(message) => StagingSourceError::ReadError(message),
         }
     }
@@ -197,6 +203,7 @@ pub fn relationship_request(
             head,
             range: NativeRange::checked(range)?,
             disallow_encrypted: false,
+            require_bound: false,
         },
     ))
 }
@@ -215,6 +222,7 @@ mod tests {
             head: false,
             range: Some(NativeRange { start: 3, end: 9 }),
             disallow_encrypted: false,
+            require_bound: true,
         };
         let bytes = postcard::to_allocvec(&request).unwrap();
         assert_eq!(
