@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::tasks::runner::recover_until_stopped;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +79,6 @@ pub(crate) struct Background {
     pub(crate) task_queues: TaskQueues,
     pub(crate) usage_counters_rebuilt: bool,
     pub(crate) core_announcement: CoreAnnouncement,
-    pub(crate) disabled_features: BTreeSet<aruna_core::structs::identity::features::Feature>,
 }
 
 /// One action in the durable background start. `start` runs every phase in
@@ -101,7 +99,6 @@ pub(crate) enum StartupPhase {
     RecoverChild,
     FeedIndexes,
     RepairPlugins,
-    KeepApplets,
     RunPlugins,
 }
 
@@ -123,7 +120,6 @@ pub(crate) const STARTUP_PHASES: &[StartupPhase] = &[
     StartupPhase::RecoverChild,
     StartupPhase::FeedIndexes,
     StartupPhase::RepairPlugins,
-    StartupPhase::KeepApplets,
     StartupPhase::RunPlugins,
 ];
 
@@ -165,7 +161,6 @@ pub(crate) async fn start(
         task_queues,
         usage_counters_rebuilt,
         core_announcement,
-        disabled_features,
     } = background;
     let CoreAnnouncement {
         documents,
@@ -289,19 +284,8 @@ pub(crate) async fn start(
             }
             StartupPhase::FeedIndexes => spawn_index_feed(driver_ctx.clone(), &shutdown),
             StartupPhase::RepairPlugins => spawn_repair(driver_ctx.clone(), &shutdown),
-            StartupPhase::KeepApplets => {
-                crate::applets::spawn_upkeep(driver_ctx.clone(), &shutdown)
-            }
             StartupPhase::RunPlugins => {
                 spawn_worker(driver_ctx.clone(), realm_id, node_id, &shutdown);
-                crate::automations::spawn_worker(
-                    driver_ctx.clone(),
-                    jobs_runtime.clone(),
-                    realm_id,
-                    node_id,
-                    disabled_features.clone(),
-                    &shutdown,
-                );
             }
         }
     }
@@ -381,7 +365,6 @@ mod tests {
                 documents: Vec::new(),
                 allow_genesis: false,
             },
-            disabled_features: BTreeSet::new(),
         };
         (background, temp)
     }
@@ -578,7 +561,7 @@ mod tests {
 mod pure_tests {
     use super::*;
 
-    const ALL_PHASES: [StartupPhase; 16] = [
+    const ALL_PHASES: [StartupPhase; 15] = [
         StartupPhase::Ready,
         StartupPhase::CorePublication,
         StartupPhase::RecoverStaleJobs,
@@ -593,7 +576,6 @@ mod pure_tests {
         StartupPhase::RecoverChild,
         StartupPhase::FeedIndexes,
         StartupPhase::RepairPlugins,
-        StartupPhase::KeepApplets,
         StartupPhase::RunPlugins,
     ];
 
