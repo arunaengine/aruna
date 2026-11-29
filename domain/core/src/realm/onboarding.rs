@@ -8,6 +8,8 @@ use crate::id::NodeId;
 use crate::structs::identity::realm::{RealmId, StaticRealmEndpoint};
 use crate::user::id::UserId;
 use base64::Engine;
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use iroh::EndpointAddr;
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,11 @@ use std::fmt;
 use std::str::FromStr;
 use thiserror::Error;
 use ulid::Ulid;
+use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
+
+const WRAP_CONTEXT: &str = "aruna onboarding realm key wrap v1";
+const SEAL_CONTEXT: &str = "aruna onboarding secret at rest v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OnboardingMode {
@@ -246,10 +253,121 @@ pub enum OnboardingSecretError {
     InvalidSecret,
     #[error("invalid onboarding signature")]
     InvalidSignature,
+    #[error("onboarding encryption failed")]
+    Encrypt,
+    #[error("onboarding decryption failed")]
+    Decrypt,
     #[error(transparent)]
     Base64(#[from] base64::DecodeError),
     #[error(transparent)]
     Postcard(#[from] postcard::Error),
+}
+
+/// Ephemeral X25519 transport secret key for wrapping realm key material during onboarding.
+pub struct TransportSecret([u8; 32]);
+
+impl TransportSecret {
+    /// Moves `raw` into a zeroizing secret and clears the caller buffer.
+    pub fn take(raw: &mut [u8; 32]) -> Self {
+        let secret = Self(*raw);
+        raw.zeroize();
+        secret
+    }
+
+    /// Derives the 32-byte X25519 public key for this secret.
+    pub fn public_bytes(&self) -> [u8; 32] {
+        PublicKey::from(&StaticSecret::from(self.0)).to_bytes()
+    }
+}
+
+impl fmt::Debug for TransportSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TransportSecret(***)")
+    }
+}
+
+impl Drop for TransportSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+fn derive_wrap_key(
+    shared: &[u8; 32],
+    sender_pub: &[u8; 32],
+    recipient_pub: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    let mut input = Zeroizing::new([0u8; 96]);
+    input[..32].copy_from_slice(shared);
+    input[32..64].copy_from_slice(sender_pub);
+    input[64..96].copy_from_slice(recipient_pub);
+    Zeroizing::new(blake3::derive_key(WRAP_CONTEXT, input.as_slice()))
+}
+
+/// Seals a realm key payload for `recipient_pub` with X25519, BLAKE3, and XChaCha20-Poly1305.
+pub fn wrap_transport(
+    recipient_pub: &[u8; 32],
+    sender_secret: &TransportSecret,
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, OnboardingSecretError> {
+    let secret = StaticSecret::from(sender_secret.0);
+    let sender_pub = PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&PublicKey::from(*recipient_pub));
+    if !shared.was_contributory() {
+        return Err(OnboardingSecretError::Encrypt);
+    }
+    let key = derive_wrap_key(shared.as_bytes(), &sender_pub, recipient_pub);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher
+        .encrypt(&XNonce::from(*nonce), plaintext)
+        .map_err(|_| OnboardingSecretError::Encrypt)
+}
+
+/// Opens a realm key payload sealed with [`wrap_transport`].
+pub fn unwrap_transport(
+    sender_pub: &[u8; 32],
+    recipient_secret: &TransportSecret,
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, OnboardingSecretError> {
+    let secret = StaticSecret::from(recipient_secret.0);
+    let recipient_pub = PublicKey::from(&secret).to_bytes();
+    let shared = secret.diffie_hellman(&PublicKey::from(*sender_pub));
+    if !shared.was_contributory() {
+        return Err(OnboardingSecretError::Decrypt);
+    }
+    let key = derive_wrap_key(shared.as_bytes(), sender_pub, &recipient_pub);
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher
+        .decrypt(&XNonce::from(*nonce), ciphertext)
+        .map_err(|_| OnboardingSecretError::Decrypt)
+}
+
+/// Seals an onboarding secret at rest under the node secret key.
+pub fn seal_secret(
+    node_secret: &[u8; 32],
+    nonce: &[u8; 24],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, OnboardingSecretError> {
+    let key = Zeroizing::new(blake3::derive_key(SEAL_CONTEXT, node_secret));
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher
+        .encrypt(&XNonce::from(*nonce), plaintext)
+        .map_err(|_| OnboardingSecretError::Encrypt)
+}
+
+/// Opens an onboarding secret sealed with [`seal_secret`].
+pub fn open_secret(
+    node_secret: &[u8; 32],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, OnboardingSecretError> {
+    let key = Zeroizing::new(blake3::derive_key(SEAL_CONTEXT, node_secret));
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    cipher
+        .decrypt(&XNonce::from(*nonce), ciphertext)
+        .map_err(|_| OnboardingSecretError::Decrypt)
 }
 
 impl OnboardingSecret {
@@ -380,8 +498,9 @@ pub fn issuer_proof_message(
 mod tests {
     use super::{
         BootstrapOnboardingRequest, BootstrapOnboardingResponse, CreateSecretResponse,
-        OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingTicket,
-        RequestedOnboardingMode, credential_hash,
+        OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingSecretError,
+        OnboardingTicket, RequestedOnboardingMode, TransportSecret, credential_hash, open_secret,
+        seal_secret, unwrap_transport, wrap_transport,
     };
     use crate::document::DocumentTarget;
     use crate::structs::identity::realm::RealmId;
@@ -501,5 +620,86 @@ mod tests {
         let encoded = ticket.encode().unwrap();
         let decoded = OnboardingTicket::decode(&encoded).unwrap();
         decoded.verify(node_id, &document, 0).unwrap();
+    }
+
+    #[test]
+    fn transport_wrap_roundtrip() {
+        let mut recipient_raw = [11u8; 32];
+        let recipient_secret = TransportSecret::take(&mut recipient_raw);
+        assert_eq!(recipient_raw, [0u8; 32]);
+        assert!(!format!("{recipient_secret:?}").contains("11"));
+
+        let mut sender_raw = [22u8; 32];
+        let sender_secret = TransportSecret::take(&mut sender_raw);
+        let nonce = [33u8; 24];
+        let plaintext = b"-----BEGIN PRIVATE KEY-----";
+
+        let sealed = wrap_transport(
+            &recipient_secret.public_bytes(),
+            &sender_secret,
+            &nonce,
+            plaintext,
+        )
+        .unwrap();
+        let opened = unwrap_transport(
+            &sender_secret.public_bytes(),
+            &recipient_secret,
+            &nonce,
+            &sealed,
+        )
+        .unwrap();
+        assert_eq!(opened, plaintext);
+
+        let mut wrong_raw = [44u8; 32];
+        let wrong_secret = TransportSecret::take(&mut wrong_raw);
+        assert_eq!(
+            unwrap_transport(
+                &sender_secret.public_bytes(),
+                &wrong_secret,
+                &nonce,
+                &sealed
+            ),
+            Err(OnboardingSecretError::Decrypt)
+        );
+        let bad_nonce = [99u8; 24];
+        assert_eq!(
+            unwrap_transport(
+                &sender_secret.public_bytes(),
+                &recipient_secret,
+                &bad_nonce,
+                &sealed
+            ),
+            Err(OnboardingSecretError::Decrypt)
+        );
+        let zero_pub = [0u8; 32];
+        assert_eq!(
+            wrap_transport(&zero_pub, &sender_secret, &nonce, plaintext),
+            Err(OnboardingSecretError::Encrypt)
+        );
+        assert_eq!(
+            unwrap_transport(&zero_pub, &recipient_secret, &nonce, &sealed),
+            Err(OnboardingSecretError::Decrypt)
+        );
+    }
+
+    #[test]
+    fn secret_seal_roundtrip() {
+        let node_secret = [7u8; 32];
+        let nonce = [9u8; 24];
+        let plaintext = b"onboarding-secret-bytes";
+
+        let mut sealed = seal_secret(&node_secret, &nonce, plaintext).unwrap();
+        let opened = open_secret(&node_secret, &nonce, &sealed).unwrap();
+        assert_eq!(opened, plaintext);
+
+        assert_eq!(
+            open_secret(&[8u8; 32], &nonce, &sealed),
+            Err(OnboardingSecretError::Decrypt)
+        );
+        sealed[0] ^= 1;
+        assert_eq!(
+            open_secret(&node_secret, &nonce, &sealed),
+            Err(OnboardingSecretError::Decrypt)
+        );
     }
 }

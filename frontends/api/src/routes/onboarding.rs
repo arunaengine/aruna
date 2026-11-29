@@ -10,7 +10,8 @@ use aruna_core::id::NodeId;
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, BootstrapOnboardingResponse, CreateSecretRequest,
     CreateSecretResponse, OnboardingMode, OnboardingPurpose, OnboardingSecret,
-    OnboardingSecretRecord, RequestedOnboardingMode, issuer_proof_message, node_proof_message,
+    OnboardingSecretRecord, RequestedOnboardingMode, TransportSecret, issuer_proof_message,
+    node_proof_message, wrap_transport,
 };
 use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission};
@@ -42,10 +43,6 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use base64::Engine;
-use crypto_box::{
-    PublicKey as TransportPublicKey, SalsaBox, SecretKey as TransportSecretKey,
-    aead::{Aead, AeadCore, OsRng as CryptoOsRng},
-};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand::Rng;
 use std::str::FromStr;
@@ -1052,18 +1049,22 @@ fn wrap_realm_key(
     let transport_key_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(transport_public_key)
         .map_err(|_| ServerError::BadRequest)?;
-    let transport_public_key = TransportPublicKey::from(
-        <[u8; 32]>::try_from(transport_key_bytes.as_slice())
-            .map_err(|_| ServerError::BadRequest)?,
-    );
-    let wrapping_secret_key = TransportSecretKey::generate(&mut CryptoOsRng);
-    let wrapping_public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(wrapping_secret_key.public_key().as_bytes());
-    let cipher = SalsaBox::new(&transport_public_key, &wrapping_secret_key);
-    let nonce = SalsaBox::generate_nonce(&mut CryptoOsRng);
-    let ciphertext = cipher
-        .encrypt(&nonce, realm_key_pem.as_bytes())
-        .map_err(|err| ServerError::InternalError(err.to_string().into()))?;
+    let recipient_pub = <[u8; 32]>::try_from(transport_key_bytes.as_slice())
+        .map_err(|_| ServerError::BadRequest)?;
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    let wrapping_secret = TransportSecret::take(&mut raw);
+    let wrapping_public_key =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wrapping_secret.public_bytes());
+    let mut nonce = [0u8; 24];
+    rand::rng().fill_bytes(&mut nonce);
+    let ciphertext = wrap_transport(
+        &recipient_pub,
+        &wrapping_secret,
+        &nonce,
+        realm_key_pem.as_bytes(),
+    )
+    .map_err(|err| ServerError::InternalError(err.to_string().into()))?;
 
     Ok((
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(ciphertext),

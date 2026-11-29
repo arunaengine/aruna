@@ -10,18 +10,16 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::network_config::parse_endpoint_config;
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, BootstrapOnboardingResponse, OnboardingMode, OnboardingPhase,
-    OnboardingSecret, OnboardingTicket, issuer_proof_message, node_proof_message,
+    OnboardingSecret, OnboardingTicket, TransportSecret, issuer_proof_message, node_proof_message,
+    unwrap_transport,
 };
 use aruna_core::structs::identity::realm::{RealmId, StaticRealmEndpoint};
 use base64::Engine;
-use crypto_box::{
-    PublicKey as TransportPublicKey, SalsaBox, SecretKey as TransportSecretKey,
-    aead::{Aead, OsRng as CryptoOsRng},
-};
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{Signer, SigningKey};
 use iroh::EndpointAddr;
+use rand::Rng;
 
 use super::IdentityError;
 use aruna_core::structs::identity::node_state::{
@@ -139,13 +137,14 @@ pub(crate) async fn bootstrap_node_state(
             .encode(issuer_signing_key.verifying_key().to_bytes())
     });
     let transport_secret_key = if matches!(decoded_secret.mode, OnboardingMode::Management) {
-        Some(TransportSecretKey::generate(&mut CryptoOsRng))
+        let mut raw = [0u8; 32];
+        rand::rng().fill_bytes(&mut raw);
+        Some(TransportSecret::take(&mut raw))
     } else {
         None
     };
     let transport_public_key = transport_secret_key.as_ref().map(|transport_secret_key| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(transport_secret_key.public_key().as_bytes())
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(transport_secret_key.public_bytes())
     });
     let node_id_string = node_id.to_string();
     let node_proof = node_signing_key
@@ -227,25 +226,25 @@ pub(crate) async fn bootstrap_node_state(
                 let wrapping_key_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(wrapping_public_key)
                     .map_err(IdentityError::Base64Error)?;
-                let wrapping_public_key = TransportPublicKey::from(
-                    <[u8; 32]>::try_from(wrapping_key_bytes.as_slice())
-                        .map_err(IdentityError::FromSliceError)?,
-                );
-                let cipher = SalsaBox::new(&wrapping_public_key, &transport_secret_key);
+                let sender_pub = <[u8; 32]>::try_from(wrapping_key_bytes.as_slice())
+                    .map_err(IdentityError::FromSliceError)?;
                 let nonce_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(wrapped_nonce)
                     .map_err(IdentityError::Base64Error)?;
-                let nonce = crypto_box::Nonce::from(
-                    <[u8; 24]>::try_from(nonce_bytes.as_slice())
-                        .map_err(IdentityError::FromSliceError)?,
-                );
+                let nonce = <[u8; 24]>::try_from(nonce_bytes.as_slice())
+                    .map_err(IdentityError::FromSliceError)?;
                 let ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD
                     .decode(wrapped_key)
                     .map_err(IdentityError::Base64Error)?;
-                let realm_private_pem =
-                    String::from_utf8(cipher.decrypt(&nonce, ciphertext.as_ref()).map_err(
-                        |error| IdentityError::OnboardingBootstrapFailed(error.to_string()),
-                    )?)?;
+                let realm_private_pem = String::from_utf8(
+                    unwrap_transport(
+                        &sender_pub,
+                        &transport_secret_key,
+                        &nonce,
+                        ciphertext.as_ref(),
+                    )
+                    .map_err(|error| IdentityError::OnboardingBootstrapFailed(error.to_string()))?,
+                )?;
 
                 PersistedNodeIdentity::Management { realm_private_pem }
             }
@@ -294,9 +293,11 @@ pub(crate) async fn refresh_onboarding_bootstrap(
 
     let mut transport_secret_key = None;
     let transport_public_key = if matches!(decoded_secret.mode, OnboardingMode::Management) {
-        let secret_key = TransportSecretKey::generate(&mut CryptoOsRng);
-        let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(secret_key.public_key().as_bytes());
+        let mut raw = [0u8; 32];
+        rand::rng().fill_bytes(&mut raw);
+        let secret_key = TransportSecret::take(&mut raw);
+        let public_key =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret_key.public_bytes());
         transport_secret_key = Some(secret_key);
         Some(public_key)
     } else {

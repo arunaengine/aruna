@@ -145,7 +145,6 @@ craqle = { git = "https://github.com/arunaengine/craqle", rev = "a002de3335dbcca
 crc-fast = "1.10.0"
 croner = { version = "4.0.3", default-features = false, features = ["chrono"] }
 crossfire = "3.1.23"
-crypto_box = "0.9.1"
 csv = "1.4.0"
 datafusion = "54.2.0"
 # Builds libdbus from source, so Linux binaries need no libdbus development package.
