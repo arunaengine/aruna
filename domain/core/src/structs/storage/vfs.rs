@@ -622,9 +622,6 @@ pub struct VfsWatchKey {
 }
 
 impl VfsWatchKey {
-    pub fn is_watch_key(raw: &[u8]) -> bool {
-        raw.first() == Some(&WATCH_TAG)
-    }
     pub fn new(bucket: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             bucket: bucket.into(),
@@ -733,20 +730,6 @@ impl PendingCloseRecord {
 }
 
 impl VfsRecord for PendingCloseRecord {}
-
-/// Told after each committed change of a real head, so storage reports S3 writes to the file
-/// servers without depending on them. A call must not block the storage worker.
-pub trait HeadChangeObserver: Send + Sync {
-    fn on_head_changed(&self, bucket: &str, key: &str);
-
-    /// The heads of one grouped commit.
-    fn on_heads_changed(&self, heads: &[BlobHeadKey]) {
-        for head in heads {
-            self.on_head_changed(&head.bucket, &head.key);
-        }
-    }
-}
-
 
 #[cfg(test)]
 #[path = "vfs_tests.rs"]
