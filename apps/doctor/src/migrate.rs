@@ -607,7 +607,11 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
             .map(|(key, _)| key.as_slice())
             .collect(),
         info.outbox.iter().map(Vec::as_slice).collect(),
-        stale_rows[4].2.iter().map(Vec::as_slice).collect(),
+        stale_rows
+            .iter()
+            .filter(|(_, space, _)| *space == SYNC_OUTBOX_KEYSPACE)
+            .flat_map(|(_, _, keys)| keys.iter().map(Vec::as_slice))
+            .collect(),
     ]
     .into_iter()
     .flatten()

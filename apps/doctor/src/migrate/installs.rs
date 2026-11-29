@@ -20,7 +20,8 @@ use super::session_refs::{self, Layout};
 use super::{Rewrites, decode_error, row_note};
 use crate::explorer::ExplorerError;
 
-/// Installs inside queued publishes: alpha.214 stored 21 fields, alpha.188 20, alpha.184 18.
+/// Installs inside queued publishes: 10-field outbox records with 21-, 20- or 18-field installs,
+/// and 9-field outbox records (missing `incarnation`) with 20- or 18-field installs.
 const INSTALL_LAYOUTS: [Layout; 5] = [
     &[("PluginInstall", 21)],
     &[("PluginInstall", 20)],
@@ -580,5 +581,81 @@ mod tests {
         ));
         let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
         assert_eq!(rows[b"relayed214".as_slice()], relayed);
+    }
+
+    #[test]
+    fn rewrites_old_outbox() {
+        use super::super::migrate_output;
+        use super::super::tests::{read, strip, write};
+        use aruna_core::admin_documents::{
+            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
+        };
+        use aruna_core::document::DocumentTarget;
+        use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::placement::record::PlacementRef;
+        use aruna_ops_identity::sync::outbox::record::new_identified_record;
+
+        let realm_id = RealmId::from_bytes([8; 32]);
+        let origin = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let stored = postcard::to_allocvec(&old_install(9, realm_id)).unwrap();
+        let install: PluginInstall = postcard::from_bytes::<StoredInstall>(&stored)
+            .unwrap()
+            .into();
+        let event = AdminDocumentEvent {
+            event_id: Ulid::from(3),
+            target: AdminDocumentTarget::RealmConfig { realm_id },
+            origin_node_id: origin,
+            origin_seq: 1,
+            observed: AdminDocumentClock::default(),
+            actor: Actor {
+                node_id: origin,
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            op: AdminDocumentOperation::ConfigInstallSet {
+                install_id: install.install_id,
+                install: Some(Box::new(install.clone())),
+            },
+        };
+        let record = new_identified_record(
+            Ulid::generate(),
+            origin,
+            DocumentTarget::RealmConfig { realm_id },
+            Vec::new(),
+            DocumentOutboxEvent::AdminOperation {
+                event: Box::new(event),
+                origin_signature: None,
+            },
+            PlacementRef::NIL,
+            false,
+        );
+        let current = postcard::to_allocvec(&record).unwrap();
+        let encoded = postcard::to_allocvec(&install).unwrap();
+        // Strip 3 bytes for alpha.188 (20 fields) and 5 for alpha.184 (18 fields), plus the
+        // trailing `incarnation: None` byte for a 9-field `DocumentOutboxRecord`.
+        let mut old_20 = strip(&current, &encoded, 3);
+        old_20.pop();
+        let mut old_18 = strip(&current, &encoded, 5);
+        old_18.pop();
+        assert!(postcard::from_bytes::<DocumentOutboxRecord>(&old_20).is_err());
+        assert!(postcard::from_bytes::<DocumentOutboxRecord>(&old_18).is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        write(
+            &path,
+            SYNC_OUTBOX_KEYSPACE,
+            vec![(b"outbox20", old_20), (b"outbox18", old_18)],
+        );
+        let output = migrate_output(database).unwrap();
+        assert_eq!(output.outbox_installs_rewritten, 2);
+        assert!(output.unknown_rows.is_empty(), "{:?}", output.unknown_rows);
+        let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
+        for key in [b"outbox20".as_slice(), b"outbox18".as_slice()] {
+            let migrated: DocumentOutboxRecord = postcard::from_bytes(&rows[key]).unwrap();
+            assert_eq!(migrated, record);
+        }
     }
 }

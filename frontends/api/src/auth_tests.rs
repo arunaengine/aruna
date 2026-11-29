@@ -1981,6 +1981,24 @@ async fn enriches_from_userinfo() {
         .await;
     assert_eq!(email_enriched.display_name.as_deref(), Some("Ada Lovelace"));
 
+    // An unverified ID-token email is replaced when UserInfo supplies a verified address.
+    let unverified_base = crate::auth::OidcIdentity {
+        issuer: issuer.to_string(),
+        subject_id: "subject-ui".to_string(),
+        display_name: Some("Ada".to_string()),
+        auth_time: None,
+        email: Some("old@example.org".to_string()),
+        verified_email: None,
+    };
+    let upgraded_email = validator
+        .enrich_from_userinfo(&provider, unverified_base, "good-access-token")
+        .await;
+    assert_eq!(upgraded_email.email.as_deref(), Some("ada@example.org"));
+    assert_eq!(
+        upgraded_email.verified_email.as_deref(),
+        Some("ada@example.org")
+    );
+
     // A transport error after a valid-looking JSON prefix must degrade to the original identity.
     let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let broken_addr = broken_listener.local_addr().unwrap();
