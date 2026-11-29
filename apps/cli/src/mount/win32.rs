@@ -1436,6 +1436,88 @@ async fn stage_pinned_bytes(
     true
 }
 
+fn finalize_pinned_meta(
+    handle: HANDLE,
+    entry: &PendingRefresh,
+    identity: &[u8],
+    read_only: bool,
+) -> bool {
+    let meta_entry = CloudEntry {
+        name: String::new(),
+        key: entry.key.clone(),
+        is_dir: false,
+        size: entry.size,
+        modified_secs: entry.modified_secs,
+        etag: Some(entry.new_etag.clone()),
+    };
+    let mut fs_meta = placeholder_fs_metadata(&meta_entry, read_only);
+    fs_meta.BasicInfo.FileAttributes |= FILE_ATTRIBUTE_PINNED.0;
+    if let Err(error) = unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            Some(&fs_meta as *const CF_FS_METADATA),
+            Some(identity.as_ptr().cast()),
+            identity.len() as u32,
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        )
+    } {
+        eprintln!(
+            "warning: Cloud Files pinned metadata finalize failed for {}: {error}",
+            entry.path.display()
+        );
+        return false;
+    }
+    true
+}
+
+fn file_md5(file: &mut std::fs::File) -> Option<String> {
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut hasher = md5::Context::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.consume(&buffer[..read]);
+    }
+    Some(format!("\"{:x}\"", hasher.finalize()))
+}
+
+fn finish_refresh_entry(state: &ProviderState, entry_key: &str, file_id: i64, stage_path: &Path) {
+    if drop_pending_refresh(state, entry_key, file_id) {
+        let _ = std::fs::remove_file(stage_path);
+    }
+}
+
+fn refresh_matches_base(
+    file: &mut std::fs::File,
+    handle: HANDLE,
+    kind: Option<&PlaceholderKind>,
+    entry: &PendingRefresh,
+) -> bool {
+    let live_usn = read_file_usn(handle);
+    let live_size = file.metadata().ok().map(|meta| meta.len());
+    if let Some(expected_usn) = entry.base_usn
+        && expected_usn != 0
+        && live_usn == expected_usn
+        && entry.base_size == live_size
+    {
+        return true;
+    }
+    matches!(
+        kind,
+        Some(PlaceholderKind::InSync(Some(now)))
+            if !now.is_dir
+                && now.key == entry.key
+                && now.etag.as_deref() == Some(entry.old_etag.as_str())
+    ) && entry.base_size.is_none_or(|sz| Some(sz) == live_size)
+        && file_md5(file).as_deref() == Some(entry.old_etag.as_str())
+}
+
 fn apply_pinned_stage(
     file: &mut std::fs::File,
     handle: HANDLE,
@@ -1467,35 +1549,11 @@ fn apply_pinned_stage(
     {
         return StageApply::Interrupted;
     }
-    let meta_entry = CloudEntry {
-        name: String::new(),
-        key: entry.key.clone(),
-        is_dir: false,
-        size: entry.size,
-        modified_secs: entry.modified_secs,
-        etag: Some(entry.new_etag.clone()),
-    };
-    let mut fs_meta = placeholder_fs_metadata(&meta_entry, read_only);
-    fs_meta.BasicInfo.FileAttributes |= FILE_ATTRIBUTE_PINNED.0;
-    if let Err(error) = unsafe {
-        CfUpdatePlaceholder(
-            handle,
-            Some(&fs_meta as *const CF_FS_METADATA),
-            Some(identity.as_ptr().cast()),
-            identity.len() as u32,
-            None,
-            CF_UPDATE_FLAG_MARK_IN_SYNC,
-            None,
-            None,
-        )
-    } {
-        eprintln!(
-            "warning: Cloud Files pinned metadata finalize failed for {}: {error}",
-            entry.path.display()
-        );
-        return StageApply::Interrupted;
+    if finalize_pinned_meta(handle, entry, identity, read_only) {
+        StageApply::Applied
+    } else {
+        StageApply::Interrupted
     }
-    StageApply::Applied
 }
 
 async fn update_pinned_file(
@@ -1552,7 +1610,8 @@ async fn update_pinned_file(
         let _ = std::fs::remove_file(&stage_path);
         return;
     };
-    let record = PendingRefresh {
+    let raw_usn = read_file_usn(handle);
+    let mut record = PendingRefresh {
         path: path.to_path_buf(),
         key: item.entry.key.clone(),
         file_id,
@@ -1561,9 +1620,11 @@ async fn update_pinned_file(
         size: item.entry.size,
         modified_secs: item.entry.modified_secs,
         staged_path: stage_path.clone(),
+        base_usn: (raw_usn != 0).then_some(raw_usn),
+        base_size: file.metadata().ok().map(|meta| meta.len()),
     };
-    // Journal before modifying live placeholder bytes so crashes resume cleanly without
-    // treating partial bytes as a local edit.
+    // Journal before modifying live placeholder bytes so crashes resume safely without erasing
+    // subsequent local edits.
     if !record_pending_refresh(state, &entry_key, record.clone()) {
         let _ = std::fs::remove_file(&stage_path);
         return;
@@ -1578,15 +1639,17 @@ async fn update_pinned_file(
         StageApply::Applied => {
             drop(file);
             readonly.commit();
-            let _ = drop_pending_refresh(state, &entry_key, file_id);
-            let _ = std::fs::remove_file(&stage_path);
+            finish_refresh_entry(state, &entry_key, file_id, &stage_path);
         }
         StageApply::Untouched => {
             drop(file);
-            let _ = drop_pending_refresh(state, &entry_key, file_id);
-            let _ = std::fs::remove_file(&stage_path);
+            finish_refresh_entry(state, &entry_key, file_id, &stage_path);
         }
         StageApply::Interrupted => {
+            let after_usn = read_file_usn(handle);
+            record.base_usn = (after_usn != 0).then_some(after_usn);
+            record.base_size = file.metadata().ok().map(|meta| meta.len());
+            let _ = record_pending_refresh(state, &entry_key, record);
             eprintln!(
                 "warning: Cloud Files pinned refresh interrupted for {}; keeping recovery stage",
                 path.display()
@@ -1609,30 +1672,18 @@ async fn replay_pending_refreshes(state: &ProviderState) {
     }
 }
 
-async fn reconcile_pending_refresh(state: &ProviderState, entry_key: &str) {
-    let entry = state
-        .pending_refreshes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(entry_key)
-        .cloned();
-    let Some(entry) = entry else {
-        return;
-    };
-    let stage_ready =
-        std::fs::metadata(&entry.staged_path).is_ok_and(|meta| meta.len() == entry.size);
-    if !stage_ready
-        && !stage_pinned_bytes(
-            state,
-            &entry.key,
-            &entry.new_etag,
-            entry.size,
-            &entry.staged_path,
-        )
-        .await
-    {
-        return;
-    }
+enum RefreshStep {
+    Done,
+    NeedsStage,
+}
+
+fn try_apply_refresh(
+    state: &ProviderState,
+    entry_key: &str,
+    entry: &mut PendingRefresh,
+    identity: &[u8],
+    allow_restage: bool,
+) -> RefreshStep {
     let readonly = WritableAttrGuard::for_update(&entry.path, state.backend.is_read_only());
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
@@ -1642,29 +1693,99 @@ async fn reconcile_pending_refresh(state: &ProviderState, entry_key: &str) {
     {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let _ = drop_pending_refresh(state, entry_key, entry.file_id);
-            let _ = std::fs::remove_file(&entry.staged_path);
-            return;
+            finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+            return RefreshStep::Done;
         }
-        Err(_) => return,
+        Err(_) => return RefreshStep::Done,
     };
     let handle = HANDLE(file.as_raw_handle());
     if read_file_id(handle) != Some(entry.file_id) {
         drop(file);
-        let _ = drop_pending_refresh(state, entry_key, entry.file_id);
-        let _ = std::fs::remove_file(&entry.staged_path);
-        return;
+        finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+        return RefreshStep::Done;
     }
-    if let Ok((PlaceholderKind::InSync(Some(now)), _)) = probe_placeholder_handle(handle)
-        && now.key == entry.key
-        && now.etag.as_deref() == Some(entry.new_etag.as_str())
-    {
+    let kind = probe_placeholder_handle(handle).ok().map(|(k, _)| k);
+    if matches!(
+        kind,
+        Some(PlaceholderKind::InSync(Some(ref now)))
+            if !now.is_dir
+                && now.key == entry.key
+                && now.etag.as_deref() == Some(entry.new_etag.as_str())
+    ) {
         drop(file);
         readonly.commit();
-        let _ = drop_pending_refresh(state, entry_key, entry.file_id);
-        let _ = std::fs::remove_file(&entry.staged_path);
-        return;
+        finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+        return RefreshStep::Done;
     }
+    let live_size = file.metadata().ok().map(|meta| meta.len());
+    if live_size == Some(entry.size)
+        && file_md5(&mut file).as_deref() == Some(entry.new_etag.as_str())
+    {
+        if finalize_pinned_meta(handle, entry, identity, state.backend.is_read_only()) {
+            drop(file);
+            readonly.commit();
+            finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+        }
+        return RefreshStep::Done;
+    }
+    if !refresh_matches_base(&mut file, handle, kind.as_ref(), entry) {
+        drop(file);
+        eprintln!(
+            "warning: Cloud Files pinned refresh skipped for {}: local file changed concurrently; keeping local copy as conflict",
+            entry.path.display()
+        );
+        finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+        return RefreshStep::Done;
+    }
+    let stage_ready =
+        std::fs::metadata(&entry.staged_path).is_ok_and(|meta| meta.len() == entry.size);
+    if !stage_ready {
+        return if allow_restage {
+            RefreshStep::NeedsStage
+        } else {
+            RefreshStep::Done
+        };
+    }
+    match apply_pinned_stage(
+        &mut file,
+        handle,
+        entry,
+        identity,
+        state.backend.is_read_only(),
+    ) {
+        StageApply::Applied => {
+            drop(file);
+            readonly.commit();
+            finish_refresh_entry(state, entry_key, entry.file_id, &entry.staged_path);
+            RefreshStep::Done
+        }
+        StageApply::Untouched => {
+            if allow_restage {
+                RefreshStep::NeedsStage
+            } else {
+                RefreshStep::Done
+            }
+        }
+        StageApply::Interrupted => {
+            let after_usn = read_file_usn(handle);
+            entry.base_usn = (after_usn != 0).then_some(after_usn);
+            entry.base_size = file.metadata().ok().map(|meta| meta.len());
+            let _ = record_pending_refresh(state, entry_key, entry.clone());
+            RefreshStep::Done
+        }
+    }
+}
+
+async fn reconcile_pending_refresh(state: &ProviderState, entry_key: &str) {
+    let entry = state
+        .pending_refreshes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(entry_key)
+        .cloned();
+    let Some(mut entry) = entry else {
+        return;
+    };
     let Ok(identity) = (FileIdentity {
         is_dir: false,
         key: entry.key.clone(),
@@ -1673,21 +1794,26 @@ async fn reconcile_pending_refresh(state: &ProviderState, entry_key: &str) {
     .encode() else {
         return;
     };
+    // Inspect the live placeholder FIRST so already-applied refreshes or local user edits resolve
+    // without restaging remote bytes over S3.
     if matches!(
-        apply_pinned_stage(
-            &mut file,
-            handle,
-            &entry,
-            &identity,
-            state.backend.is_read_only(),
-        ),
-        StageApply::Applied
+        try_apply_refresh(state, entry_key, &mut entry, &identity, true),
+        RefreshStep::Done
     ) {
-        drop(file);
-        readonly.commit();
-        let _ = drop_pending_refresh(state, entry_key, entry.file_id);
-        let _ = std::fs::remove_file(&entry.staged_path);
+        return;
     }
+    if !stage_pinned_bytes(
+        state,
+        &entry.key,
+        &entry.new_etag,
+        entry.size,
+        &entry.staged_path,
+    )
+    .await
+    {
+        return;
+    }
+    let _ = try_apply_refresh(state, entry_key, &mut entry, &identity, false);
 }
 
 fn remove_stale_entry(state: &ProviderState, path: &Path, expect_dir: bool) -> bool {

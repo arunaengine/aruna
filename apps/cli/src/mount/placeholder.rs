@@ -426,6 +426,10 @@ pub struct PendingRefresh {
     pub size: u64,
     pub modified_secs: i64,
     pub staged_path: PathBuf,
+    #[serde(default)]
+    pub base_usn: Option<i64>,
+    #[serde(default)]
+    pub base_size: Option<u64>,
 }
 
 /// Builds the sync root identity binding `sync_root` to its exact remote bucket placement.
@@ -928,6 +932,8 @@ mod tests {
                 size: 42,
                 modified_secs: 1_700_000_000,
                 staged_path: stage.clone(),
+                base_usn: Some(4096),
+                base_size: Some(12),
             },
         );
         save_refreshes(&ref_store, &ref_map).unwrap();
@@ -936,6 +942,8 @@ mod tests {
         assert_eq!(ref_entry.file_id, 88);
         assert_eq!(ref_entry.new_etag, "\"p2\"");
         assert_eq!(ref_entry.staged_path, stage);
+        assert_eq!(ref_entry.base_usn, Some(4096));
+        assert_eq!(ref_entry.base_size, Some(12));
         save_refreshes(&ref_store, &HashMap::new()).unwrap();
         assert!(!ref_store.exists());
     }
