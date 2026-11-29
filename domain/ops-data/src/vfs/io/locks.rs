@@ -2,13 +2,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::closes::SyncDeleteOperation;
 use super::super::handles::{HandleUse, Held, detached_allows};
 use super::super::path::marker_key;
 use super::super::policy::{
     VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of,
 };
 use super::super::{
-    STATE_PAGE, VfsError, head_of, live_life, unexpected,
+    STATE_PAGE, VfsError, head_of, live_life, record_of, state_page, state_read, unexpected,
     vfs_call, vfs_event,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
@@ -16,10 +17,11 @@ use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::BlobHeadKey;
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DetachReason, HandleKind, StageOwner,
+    BucketScope, CLOSE_TAG, HandleKind, PendingCloseRecord, StageOwner, VfsBootState, VfsKey,
 };
 use aruna_core::types::Key;
-use aruna_core::vfs_effects::{ByteLock, InstanceSummary, ShareMode, VfsEffect, VfsEvent, VfsFailure};
+use aruna_core::vfs_effects::{ByteLock, VfsEffect, VfsEvent};
+use std::collections::VecDeque;
 use ulid::Ulid;
 
 /// A byte-range lock request of one open.
@@ -172,6 +174,10 @@ enum DispositionStep {
     Staged,
     Probe,
     Apply,
+    ReadBoot,
+    ScanCloses,
+    ClearClose,
+    SyncClear,
 }
 
 /// Sets or clears delete-pending disposition after live delete authorization and, for directory
@@ -183,6 +189,12 @@ pub struct VfsDispositionOperation {
     grant: Option<VfsGrant>,
     held: Held,
     probe_after: Option<Key>,
+    boot_generation: u64,
+    delete_pending: bool,
+    disposition_owner: Option<StageOwner>,
+    clear_after: Option<Key>,
+    clear_more: bool,
+    clear_opens: VecDeque<Ulid>,
 }
 
 impl VfsDispositionOperation {
@@ -193,6 +205,12 @@ impl VfsDispositionOperation {
             grant: None,
             held: Held::default(),
             probe_after: None,
+            boot_generation: 0,
+            delete_pending: false,
+            disposition_owner: None,
+            clear_after: None,
+            clear_more: false,
+            clear_opens: VecDeque::new(),
         }
     }
 
@@ -214,6 +232,39 @@ impl VfsDispositionOperation {
             pending: self.input.pending,
             owner: self.input.owner.clone(),
         })))
+    }
+
+    fn scan_closes(&mut self) -> Result<Next<()>, VfsError> {
+        let scope = self.scope()?;
+        let prefix = VfsKey::scope_prefix(CLOSE_TAG, &scope)?;
+        self.step = DispositionStep::ScanCloses;
+        Ok(Next::Call(state_page(
+            prefix,
+            self.clear_after.clone(),
+            STATE_PAGE,
+        )))
+    }
+
+    fn next_clear(&mut self) -> Result<Next<()>, VfsError> {
+        if let Some(open_id) = self.clear_opens.pop_front() {
+            let scope = self.scope()?;
+            self.step = DispositionStep::ClearClose;
+            let sync = SyncDeleteOperation::new(
+                scope,
+                open_id,
+                self.boot_generation,
+                self.delete_pending,
+                self.disposition_owner.clone(),
+            );
+            let seed = open_id.to_bytes();
+            return Ok(Next::Call(IoCall::retry(sync, &seed)));
+        }
+        if self.clear_more {
+            return self.scan_closes();
+        }
+        // Always sync before returning so an idempotent retry after a failed sync is durable.
+        self.step = DispositionStep::SyncClear;
+        Ok(Next::Call(IoCall::Sync))
     }
 
     fn probe_call(&mut self) -> Result<Next<()>, VfsError> {
@@ -311,12 +362,56 @@ impl Operation for VfsDispositionOperation {
                 self.apply_call()
             }
             DispositionStep::Apply => match vfs_event(result)? {
-                VfsEvent::Instance(Some(_)) => Ok(Next::Then {
-                    output: (),
-                    calls: self.held.release(),
-                }),
+                VfsEvent::Instance(Some(summary)) => {
+                    if !self.input.pending {
+                        self.delete_pending = summary.delete_pending;
+                        self.disposition_owner = summary
+                            .delete_pending
+                            .then_some(summary.disposition_owner)
+                            .flatten();
+                        self.step = DispositionStep::ReadBoot;
+                        return Ok(Next::Call(state_read(&[VfsKey::Boot])?));
+                    }
+                    Ok(Next::Then {
+                        output: (),
+                        calls: self.held.release(),
+                    })
+                }
                 other => Err(unexpected(&other)),
             },
+            DispositionStep::ReadBoot => {
+                let [boot] = aruna_core::rows::values::<1>(result)?;
+                self.boot_generation =
+                    record_of::<VfsBootState>(boot.as_ref())?.map_or(0, |b| b.boot_generation);
+                self.scan_closes()
+            }
+            DispositionStep::ScanCloses => {
+                let (rows, next) = result.page()?;
+                self.clear_more = next.is_some();
+                self.clear_after = next;
+                for (_, value) in rows {
+                    if let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(&value))
+                        && record.instance_id == self.input.instance_id
+                        && record.boot_generation == self.boot_generation
+                        && (record.delete_pending != self.delete_pending
+                            || record.disposition_owner != self.disposition_owner)
+                    {
+                        self.clear_opens.push_back(record.open_id);
+                    }
+                }
+                self.next_clear()
+            }
+            DispositionStep::ClearClose => {
+                let _ = result.child::<bool, VfsError>()??;
+                self.next_clear()
+            }
+            DispositionStep::SyncClear => {
+                result.done()?;
+                Ok(Next::Then {
+                    output: (),
+                    calls: self.held.release(),
+                })
+            }
         }
     }
 
@@ -324,4 +419,3 @@ impl Operation for VfsDispositionOperation {
         self.held.release()
     }
 }
-
