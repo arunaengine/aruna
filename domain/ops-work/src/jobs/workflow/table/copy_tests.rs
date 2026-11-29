@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::storage::table_job::TableFinish;
+use aruna_ops_identity::auth::error::PolicyEnforcementError;
 
 use super::super::super::fixtures::{
     bucket_info, child, claimed, job, node, realm, table_spec, token,
@@ -77,4 +78,16 @@ fn odd_files_refused() {
         gate: None,
     });
     assert!(matches!(copy.next_file(), Err(FinishError::Refused(_))));
+}
+
+#[test]
+fn policy_outages_retry() {
+    // Unreadable policy state may clear; only a policy that denies refuses the job.
+    let down = AuthorizeError::Policy(PolicyEnforcementError::Unavailable("down".into()));
+    assert!(matches!(authorize_error(down), FinishError::Retry(_)));
+    let denied = AuthorizeError::Policy(PolicyEnforcementError::Denied {
+        name: "no-tables".into(),
+        reason: "closed".into(),
+    });
+    assert!(matches!(authorize_error(denied), FinishError::Refused(_)));
 }

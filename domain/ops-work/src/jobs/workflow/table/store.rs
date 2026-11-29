@@ -25,7 +25,7 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::put::{
     PutObjectConfig, PutObjectError, PutObjectInput, PutObjectOperation, PutObjectResult,
 };
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::placement::policy::gate::GateContext;
 use bytes::Bytes;
@@ -40,11 +40,17 @@ pub(super) fn refused(reason: impl Into<String>) -> FinishError {
     FinishError::Refused(reason.into())
 }
 
-/// A denial or a policy refusal is the caller's to fix; storage faults may clear.
+/// A denial by role or policy is the caller's to fix; unreadable policy state and storage
+/// faults may clear.
 pub(super) fn authorize_error(error: AuthorizeError) -> FinishError {
     match error {
-        AuthorizeError::PermissionDenied | AuthorizeError::Policy(_) => refused(error.to_string()),
-        AuthorizeError::Storage(_) | AuthorizeError::CheckFailed(_) => retry(error),
+        AuthorizeError::PermissionDenied
+        | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => {
+            refused(error.to_string())
+        }
+        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(_))
+        | AuthorizeError::Storage(_)
+        | AuthorizeError::CheckFailed(_) => retry(error),
     }
 }
 
