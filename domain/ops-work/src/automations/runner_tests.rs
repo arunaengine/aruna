@@ -17,7 +17,7 @@ use aruna_core::structs::execution::workflow_run::{RunState, run_key};
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
-use super::AutoError;
+use super::AutomationError;
 use super::control::{
     CancelFiringOperation, DecideStageOperation, ResolveStageOperation, ResumeFiringOperation,
 };
@@ -88,7 +88,7 @@ async fn stages_and_edges() {
         None,
         env.node,
     );
-    assert_eq!(drive(deny, &env.ctx).await, Err(AutoError::Forbidden));
+    assert_eq!(drive(deny, &env.ctx).await, Err(AutomationError::Forbidden));
     let ok = DecideStageOperation::new(
         &env.owner,
         started.firing_id,
@@ -159,7 +159,7 @@ async fn stages_and_edges() {
             &env.ctx,
         )
         .await,
-        Err(AutoError::Conflict(_))
+        Err(AutomationError::Conflict(_))
     ));
     let resolved = drive(
         ResolveStageOperation::new(
@@ -254,8 +254,8 @@ async fn stages_and_edges() {
     )
     .await
     .unwrap();
-    assert_eq!(cancelling.firing.state, FiringState::Cancelling);
-    assert_eq!(cancelling.woken_runs, vec![child_id]);
+    assert_eq!(cancelling.state, FiringState::Cancelling);
+    assert!(cancelling.stages[0].receipt.cancel_sent);
     assert!(
         env.read_row(AUTOMATION_RUNS_KEYSPACE, &active_key(cf.firing_id))
             .await
@@ -323,10 +323,10 @@ async fn stages_and_edges() {
 
 #[tokio::test]
 async fn pinned_spec_cancel() {
-    use super::change::AutoChange;
-    use super::control::{FiringDelta, FiringTxOp};
+    use super::change::AutomationChange;
+    use super::control::{FiringCommitOperation, FiringDelta};
     use super::copy_stage::StageOutcome;
-    use super::lifecycle::ChangeAutoOperation;
+    use super::lifecycle::ChangeAutomationOperation;
     use aruna_core::automation::firing::CopiedFile;
 
     let env = Env::new().await;
@@ -384,10 +384,10 @@ async fn pinned_spec_cancel() {
         },
     });
     let staged = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, Some(auto.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(spec_v2),
@@ -400,10 +400,10 @@ async fn pinned_spec_cancel() {
     .await
     .unwrap();
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto.automation_id, Some(staged.revision)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             env.node,
         ),
         &env.ctx,
@@ -442,7 +442,10 @@ async fn pinned_spec_cancel() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(late, Err(AutoError::Conflict(_))), "{late:?}");
+    assert!(
+        matches!(late, Err(AutomationError::Conflict(_))),
+        "{late:?}"
+    );
 
     // Existing firing still finishes cleanly against its pinned 2-stage spec.
     drive(
@@ -520,7 +523,7 @@ async fn pinned_spec_cancel() {
     .await
     .unwrap();
     let after = drive(
-        FiringTxOp::new(
+        FiringCommitOperation::new(
             auto.automation_id,
             cf.firing_id,
             FiringDelta::StageOutcome {
@@ -541,7 +544,7 @@ async fn pinned_spec_cancel() {
             .is_none()
     );
 
-    // A cancelling firing whose last child succeeds stays Cancelled across re-evaluation (#6).
+    // A cancelling firing whose last child succeeds stays Cancelled across re-evaluation.
     let wf_id = Ulid::from_bytes([66; 16]);
     let run_spec = Spec {
         triggers: vec![Trigger::Manual { form_json: None }],
@@ -612,7 +615,7 @@ async fn pinned_spec_cancel() {
             .is_none()
     );
 
-    // Resuming a failed firing respects max_active_firings (#7).
+    // Resuming a failed firing respects max_active_firings.
     let mut cap_spec = spec_v1.clone();
     cap_spec.scope.limits.max_active_firings = Some(1);
     let cap_auto = env.create_active(cap_spec.clone()).await;
@@ -656,7 +659,7 @@ async fn pinned_spec_cancel() {
     )
     .await;
     assert!(
-        matches!(capped_resume, Err(AutoError::Limited { .. })),
+        matches!(capped_resume, Err(AutomationError::Limited { .. })),
         "{capped_resume:?}"
     );
     assert!(

@@ -4,37 +4,41 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use aruna_core::automation::firing::Firing;
 use aruna_core::automation::record::Automation;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
+use tracing::{debug, warn};
 use ulid::Ulid;
 
-use super::control::CancelAck;
-use super::firing_commit::{FiringDelta, FiringTxResult};
+use super::firing_commit::{FiringCommitResult, FiringDelta};
+use super::matcher::{MatchCursor, MatchEventsOperation, MatchReport};
 use super::schedule::{
-    CancelRetryOutcome, ClaimRecovery, DispatchPlan, NextAction, ReconcileAction, RecoveryStep,
-    RunTrack, StepPhase, build_poll_deltas, build_stage_dispatch, cancel_reply_outcome,
-    claim_recovery_call, decode_pair, drop_active_call, firing_tx_call, first_stranded_claim,
-    in_flight_runs, load_pair_call, poll_reads_call, resolve_claim_recovery,
-    resolve_reconciled_run, stage_outcome_delta, start_run_delta,
+    ClaimRecovery, DispatchPlan, NextAction, ReconcileAction, RecoveryStep, RunTrack, StepPhase,
+    build_poll_deltas, build_stage_dispatch, cancel_reply_delta, claim_recovery_call, decode_pair,
+    drop_active_call, firing_commit_call, first_stranded_claim, in_flight_runs, load_pair_call,
+    poll_reads_call, resolve_claim_recovery, resolve_reconciled_run, stage_outcome_delta,
+    start_run_delta,
 };
-use super::{AutoError, active_page};
+use super::timer::{TickTimersOperation, TimerReport};
+use super::{AutomationError, active_page};
+
+/// Idle wait between automation ticks when neither matching nor stepping made progress.
+pub const TICK_IDLE: Duration = Duration::from_secs(2);
+/// Short wait between automation ticks while events or firings are actively advancing.
+pub const TICK_BUSY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepReport {
     pub checked: usize,
     pub advanced: usize,
     pub finished: usize,
-    pub cancel_jobs: Vec<JobId>,
-    pub wake_runs: Vec<Ulid>,
-    pub cancel_acks: Vec<CancelAck>,
 }
 
 /// Drives every active automation firing one tick forward on `local`.
@@ -69,14 +73,14 @@ impl StepFiringsOperation {
         &mut self,
         delta: FiringDelta,
         phase: StepPhase,
-    ) -> Result<Next<StepReport>, AutoError> {
+    ) -> Result<Next<StepReport>, AutomationError> {
         let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
         self.phase = phase;
-        Ok(Next::Call(firing_tx_call(firing, delta)))
+        Ok(Next::Call(firing_commit_call(firing, delta)))
     }
 
-    fn take_tx(&mut self, result: IoResult) -> Result<(bool, Vec<(usize, Ulid)>), AutoError> {
-        let tx = result.child::<FiringTxResult, AutoError>()??;
+    fn take_tx(&mut self, result: IoResult) -> Result<(bool, Vec<(usize, Ulid)>), AutomationError> {
+        let tx = result.child::<FiringCommitResult, AutomationError>()??;
         if tx.changed {
             self.report.advanced += 1;
         }
@@ -84,7 +88,7 @@ impl StepFiringsOperation {
         Ok((tx.claimed, tx.child_runs))
     }
 
-    fn count_batch(&mut self, offset: usize) -> Result<Next<StepReport>, AutoError> {
+    fn count_batch(&mut self, offset: usize) -> Result<Next<StepReport>, AutomationError> {
         let Some((end, call)) = self.track.count_batch_call(offset) else {
             return self.next_firing();
         };
@@ -92,7 +96,7 @@ impl StepFiringsOperation {
         Ok(Next::Call(call))
     }
 
-    fn next_firing(&mut self) -> Result<Next<StepReport>, AutoError> {
+    fn next_firing(&mut self) -> Result<Next<StepReport>, AutomationError> {
         let Some((firing_id, auto_id)) = self.track.queue.pop() else {
             return Ok(Next::Done(std::mem::take(&mut self.report)));
         };
@@ -101,14 +105,14 @@ impl StepFiringsOperation {
         Ok(Next::Call(load_pair_call(auto_id, firing_id)))
     }
 
-    fn evaluate_current(&mut self) -> Result<Next<StepReport>, AutoError> {
+    fn evaluate_current(&mut self) -> Result<Next<StepReport>, AutomationError> {
         let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
         let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
         let delta = self.track.evaluate_delta(auto, firing);
         self.tx_step(delta, StepPhase::Evaluate)
     }
 
-    fn apply_action(&mut self, action: NextAction) -> Result<Next<StepReport>, AutoError> {
+    fn apply_action(&mut self, action: NextAction) -> Result<Next<StepReport>, AutomationError> {
         match action {
             NextAction::Finished => {
                 self.report.finished += 1;
@@ -123,7 +127,7 @@ impl StepFiringsOperation {
         }
     }
 
-    fn continue_after_load(&mut self) -> Result<Next<StepReport>, AutoError> {
+    fn continue_after_load(&mut self) -> Result<Next<StepReport>, AutomationError> {
         let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
         let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
         if let Some(mut claim) = first_stranded_claim(firing, &self.track.deferred) {
@@ -150,7 +154,7 @@ impl StepFiringsOperation {
         Ok(Next::Call(call))
     }
 
-    fn dispatch_next(&mut self) -> Result<Next<StepReport>, AutoError> {
+    fn dispatch_next(&mut self) -> Result<Next<StepReport>, AutomationError> {
         let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
         let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
         let action = self.track.plan_next(auto, firing, self.local);
@@ -160,15 +164,15 @@ impl StepFiringsOperation {
 
 impl Operation for StepFiringsOperation {
     type Output = StepReport;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<StepReport>, AutoError> {
+    fn first(&mut self) -> Result<Next<StepReport>, AutomationError> {
         Ok(Next::Call(IoCall::child(GetConfigOperation::new(
             self.local.1,
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<StepReport>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<StepReport>, AutomationError> {
         match std::mem::replace(&mut self.phase, StepPhase::Active) {
             StepPhase::Config => {
                 self.track.config = result.child::<RealmConfigDocument, GetConfigError>()?.ok();
@@ -255,26 +259,8 @@ impl Operation for StepFiringsOperation {
                 self.dispatch_next()
             }
             StepPhase::RetryCancel(idx, run_id) => {
-                match cancel_reply_outcome(idx, run_id, result)? {
-                    CancelRetryOutcome::Ack { running, woken } => {
-                        let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
-                        self.report.cancel_jobs.extend(running);
-                        if let Some(woken_id) = woken {
-                            self.report.wake_runs.push(woken_id);
-                        }
-                        self.report.cancel_acks.push(CancelAck {
-                            automation_id: firing.automation_id,
-                            firing_id: firing.firing_id,
-                            stage_idx: idx,
-                            run_id,
-                        });
-                        self.report.advanced += 1;
-                        self.dispatch_next()
-                    }
-                    CancelRetryOutcome::RecordError(delta) => {
-                        self.tx_step(delta, StepPhase::CommitCancel)
-                    }
-                }
+                let delta = cancel_reply_delta(idx, run_id, result)?;
+                self.tx_step(delta, StepPhase::CommitCancel)
             }
             StepPhase::Claim(work) => {
                 if !self.take_tx(result)?.0 {
@@ -335,5 +321,164 @@ impl Operation for StepFiringsOperation {
                 self.next_firing()
             }
         }
+    }
+}
+
+/// Output of one automation timer tick, carrying the bounded journal cursor to the next turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickOutcome {
+    pub busy: bool,
+    pub next_cursor: Option<MatchCursor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickStep {
+    Match,
+    Timers,
+    Step,
+}
+
+/// Runs automation journal matching, schedule ticks and DAG firing advancement for
+/// `TickAutomations`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationTickOperation {
+    local: (NodeId, RealmId),
+    disabled_features: BTreeSet<Feature>,
+    cursor: Option<MatchCursor>,
+    busy: bool,
+    step: TickStep,
+}
+
+impl AutomationTickOperation {
+    pub fn new(local: (NodeId, RealmId), disabled_features: BTreeSet<Feature>) -> Self {
+        Self {
+            local,
+            disabled_features,
+            cursor: None,
+            busy: false,
+            step: TickStep::Match,
+        }
+    }
+
+    pub fn with_cursor(mut self, cursor: Option<MatchCursor>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+}
+
+impl Operation for AutomationTickOperation {
+    type Output = TickOutcome;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<TickOutcome>, IoError> {
+        self.step = TickStep::Match;
+        let matcher = MatchEventsOperation::new(self.local.1)
+            .with_disabled_features(self.disabled_features.clone())
+            .with_cursor(self.cursor.clone());
+        Ok(Next::Call(IoCall::child(matcher)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<TickOutcome>, IoError> {
+        match self.step {
+            TickStep::Match => {
+                match result.child::<MatchReport, AutomationError>()? {
+                    Ok(report) => {
+                        let progressed = report.scanned > report.deferred
+                            || report.fired > 0
+                            || report.skipped > 0;
+                        self.cursor = report.next_cursor.clone();
+                        if progressed || self.cursor.is_some() {
+                            self.busy = true;
+                            debug!(?report, "Matched automation journal events");
+                        }
+                    }
+                    Err(error) => warn!(%error, "Automation event matching failed"),
+                }
+                self.step = TickStep::Timers;
+                let timers = TickTimersOperation::new(self.local.1)
+                    .with_disabled_features(self.disabled_features.clone());
+                Ok(Next::Call(IoCall::child(timers)))
+            }
+            TickStep::Timers => {
+                match result.child::<TimerReport, AutomationError>()? {
+                    Ok(report) if report.fired > 0 || report.skipped > 0 => {
+                        self.busy = true;
+                        debug!(?report, "Processed scheduled automation triggers");
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Automation schedule tick failed"),
+                }
+                self.step = TickStep::Step;
+                let stepper = StepFiringsOperation::new(self.local)
+                    .with_disabled_features(self.disabled_features.clone());
+                Ok(Next::Call(IoCall::child(stepper)))
+            }
+            TickStep::Step => {
+                match result.child::<StepReport, AutomationError>()? {
+                    Ok(report) if report.advanced > 0 || report.finished > 0 => {
+                        self.busy = true;
+                        debug!(?report, "Advanced active automation firings");
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(%error, "Automation firing step failed"),
+                }
+                Ok(Next::Done(TickOutcome {
+                    busy: self.busy,
+                    next_cursor: self.cursor.take(),
+                }))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::calls::ChildOutcome;
+
+    #[test]
+    fn retains_cursor_error() {
+        let realm = RealmId([9; 32]);
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let saved = MatchCursor {
+            after: vec![1, 2, 3],
+            end_key: vec![4, 5, 6],
+        };
+        let mut op = AutomationTickOperation::new((node, realm), BTreeSet::new())
+            .with_cursor(Some(saved.clone()));
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(Err::<
+                MatchReport,
+                AutomationError,
+            >(
+                AutomationError::Storage("transient".into())
+            )))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(Ok::<
+                TimerReport,
+                AutomationError,
+            >(
+                TimerReport::default()
+            )))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let done = op
+            .next(IoResult::Child(ChildOutcome::new(Ok::<
+                StepReport,
+                AutomationError,
+            >(
+                StepReport::default()
+            ))))
+            .unwrap();
+        assert_eq!(
+            done,
+            Next::Done(TickOutcome {
+                busy: false,
+                next_cursor: Some(saved),
+            })
+        );
     }
 }

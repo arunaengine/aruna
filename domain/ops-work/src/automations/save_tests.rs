@@ -29,10 +29,10 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::{SaveAutomation, SaveBundle, SaveBundleOperation, SaveWorkflow, SavedBundle};
-use crate::automations::AutoError;
-use crate::automations::change::{AutoChange, CreateAutoOperation, NewAuto};
+use crate::automations::AutomationError;
+use crate::automations::change::{AutomationChange, CreateAutomationOperation, NewAutomation};
 use crate::automations::flow_tests::Env;
-use crate::automations::lifecycle::ChangeAutoOperation;
+use crate::automations::lifecycle::ChangeAutomationOperation;
 use crate::automations::reads::{ListAutosOperation, LoadAutoOperation};
 use crate::automations::upkeep::AutoUpkeepOperation;
 use crate::workflows::CatalogError;
@@ -174,7 +174,7 @@ fn steps_save_phases() {
     };
     assert!(matches!(
         SaveBundleOperation::new(&auth, node, missing_source).first(),
-        Err(AutoError::Invalid(_))
+        Err(AutomationError::Invalid(_))
     ));
 
     let valid_bundle = SaveBundle {
@@ -213,7 +213,7 @@ fn steps_save_phases() {
         gated.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
             disabled
         )))),
-        Err(AutoError::FeatureOff(Feature::Workflows, _))
+        Err(AutomationError::FeatureOff(Feature::Workflows, _))
     ));
 
     // 3. Group auth denial and workflow auth denial both return Forbidden.
@@ -228,7 +228,7 @@ fn steps_save_phases() {
         group_denied.next(IoResult::Child(ChildOutcome::new(
             Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
         ))),
-        Err(AutoError::Forbidden)
+        Err(AutomationError::Forbidden)
     );
 
     let mut workflow_denied = SaveBundleOperation::new(&auth, node, valid_bundle.clone());
@@ -247,7 +247,7 @@ fn steps_save_phases() {
         workflow_denied.next(IoResult::Child(ChildOutcome::new(
             Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
         ))),
-        Err(AutoError::Forbidden)
+        Err(AutomationError::Forbidden)
     );
 
     // 4. Cross-group workflow and stale automation revision refuse before Prepare.
@@ -286,7 +286,7 @@ fn steps_save_phases() {
         cross_group.next(IoResult::Values(vec![Some(
             foreign_workflow.to_bytes().unwrap().into()
         )])),
-        Err(AutoError::Invalid(_))
+        Err(AutomationError::Invalid(_))
     ));
 
     // 5. Full flow through LoadWorkflow -> LoadAutomation -> Prepare -> Commit -> Sync tolerance.
@@ -343,7 +343,7 @@ fn steps_save_phases() {
         stale_op.next(IoResult::Values(vec![Some(
             stale_auto.to_bytes().unwrap().into()
         )])),
-        Err(AutoError::Conflict(_))
+        Err(AutomationError::Conflict(_))
     ));
 
     // Matching revision runs Prepare -> Commit -> Sync; post-commit Sync failure still returns
@@ -387,17 +387,17 @@ fn steps_save_phases() {
         identity_synced: false,
     };
     let sync_call = full
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            committed,
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(committed),
+        )))
         .unwrap();
     assert!(matches!(sync_call, Next::Call(IoCall::Child(_))));
     let Next::Done(done) = full
         .next(IoResult::Child(ChildOutcome::new(Err::<
             Automation,
-            AutoError,
+            AutomationError,
         >(
-            AutoError::Storage("transient role write error".into()),
+            AutomationError::Storage("transient role write error".into()),
         ))))
         .unwrap()
     else {
@@ -444,7 +444,10 @@ async fn commits_bundle_atomically() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(refused, Err(AutoError::Invalid(_))), "{refused:?}");
+    assert!(
+        matches!(refused, Err(AutomationError::Invalid(_))),
+        "{refused:?}"
+    );
     assert!(env.scan_rows(WORKFLOW_KEYSPACE).await.is_empty());
     assert!(env.scan_rows(WORKFLOW_VERSION_KEYSPACE).await.is_empty());
     assert!(env.scan_rows(AUTOMATIONS_KEYSPACE).await.is_empty());
@@ -480,16 +483,16 @@ async fn commits_bundle_atomically() {
     )
     .await;
     assert!(
-        matches!(conflict, Err(AutoError::Conflict(_))),
+        matches!(conflict, Err(AutomationError::Conflict(_))),
         "{conflict:?}"
     );
 
     // Standalone create against a missing or already-paired workflow is refused.
     let missing_link = drive(
-        CreateAutoOperation::new(
+        CreateAutomationOperation::new(
             &env.owner,
             env.node,
-            NewAuto {
+            NewAutomation {
                 group_id: env.group,
                 name: "orphan".into(),
                 description: String::new(),
@@ -500,12 +503,12 @@ async fn commits_bundle_atomically() {
         &env.ctx,
     )
     .await;
-    assert_eq!(missing_link, Err(AutoError::NotFound));
+    assert_eq!(missing_link, Err(AutomationError::NotFound));
     let taken_link = drive(
-        CreateAutoOperation::new(
+        CreateAutomationOperation::new(
             &env.owner,
             env.node,
-            NewAuto {
+            NewAutomation {
                 group_id: env.group,
                 name: "taken".into(),
                 description: String::new(),
@@ -516,7 +519,7 @@ async fn commits_bundle_atomically() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(taken_link, Err(AutoError::Conflict(_))));
+    assert!(matches!(taken_link, Err(AutomationError::Conflict(_))));
 
     // Stale expected_revision conflicts without committing workflow v2.
     let stale = drive(
@@ -528,7 +531,10 @@ async fn commits_bundle_atomically() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(stale, Err(AutoError::Conflict(_))), "{stale:?}");
+    assert!(
+        matches!(stale, Err(AutomationError::Conflict(_))),
+        "{stale:?}"
+    );
     let stored_workflow = WorkflowRecord::from_bytes(
         &env.read_row(WORKFLOW_KEYSPACE, &workflow_key(workflow_id))
             .await
@@ -614,10 +620,10 @@ async fn commits_bundle_atomically() {
     .await
     .unwrap();
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (pair.automation.automation_id, None),
-            AutoChange::Delete,
+            AutomationChange::Delete,
             env.node,
         ),
         &env.ctx,
@@ -762,9 +768,9 @@ fn reports_unsynced_edit() {
         identity_synced: false,
     };
     let sync_call = operation
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            saved_commit,
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(saved_commit),
+        )))
         .unwrap();
     assert!(matches!(sync_call, Next::Call(IoCall::Child(_))));
 
@@ -773,9 +779,9 @@ fn reports_unsynced_edit() {
     concurrent.identity_synced_revision = 2;
     assert!(concurrent.needs_identity_sync());
     let Next::Done(done) = operation
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            concurrent,
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(concurrent),
+        )))
         .unwrap()
     else {
         panic!("expected Done");

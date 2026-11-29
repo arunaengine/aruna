@@ -22,7 +22,7 @@ use aruna_ops_identity::document_repository::GetConfigOperation;
 use super::commit_bundle::{CommitBundleInput, CommitBundleOperation, SaveTarget, map_catalog};
 pub use super::commit_bundle::{SaveAutomation, SaveBundle, SaveWorkflow, SavedBundle};
 use super::identity::SyncIdentityOperation;
-use super::{AutoError, allowed, authorize_path, auto_answer, check_features, read_auto};
+use super::{AutomationError, allowed, authorize_path, auto_answer, check_features, read_auto};
 use crate::workflows::CatalogError;
 use crate::workflows::import::{PrepareVersionOperation, Prepared};
 
@@ -74,7 +74,7 @@ impl SaveBundleOperation {
         self
     }
 
-    fn start_prepare(&mut self) -> Result<Next<SavedBundle>, AutoError> {
+    fn start_prepare(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
         if let Some(source) = self.input.workflow.source.take() {
             let language = self.workflow_language.or(self.input.workflow.language);
             let prepare = PrepareVersionOperation::new(
@@ -89,7 +89,7 @@ impl SaveBundleOperation {
         self.start_commit()
     }
 
-    fn start_commit(&mut self) -> Result<Next<SavedBundle>, AutoError> {
+    fn start_commit(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
         let workflow_target = match self.input.workflow.workflow_id {
             Some(id) => SaveTarget::Update(id),
             None => SaveTarget::Create(self.ids.mint(self.now_ms)),
@@ -118,7 +118,7 @@ impl SaveBundleOperation {
 
 impl Operation for SaveBundleOperation {
     type Output = SavedBundle;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -128,9 +128,9 @@ impl Operation for SaveBundleOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<SavedBundle>, AutoError> {
+    fn first(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
         if self.input.workflow.workflow_id.is_none() && self.input.workflow.source.is_none() {
-            return Err(AutoError::Invalid(
+            return Err(AutomationError::Invalid(
                 "creating a new workflow requires a workflow source".into(),
             ));
         }
@@ -144,12 +144,12 @@ impl Operation for SaveBundleOperation {
                 .unwrap_or_default()
                 .is_empty()
         {
-            return Err(AutoError::Invalid("a workflow needs a name".into()));
+            return Err(AutomationError::Invalid("a workflow needs a name".into()));
         }
         if self.input.automation.automation_id.is_some()
             && self.input.automation.expected_revision.is_none()
         {
-            return Err(AutoError::Invalid(
+            return Err(AutomationError::Invalid(
                 "expected_revision is required when updating an automation".into(),
             ));
         }
@@ -159,7 +159,7 @@ impl Operation for SaveBundleOperation {
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<SavedBundle>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<SavedBundle>, AutomationError> {
         match std::mem::replace(&mut self.step, SaveStep::Done) {
             SaveStep::Config => {
                 let features: &[Feature] = if self.input.automation.spec.uses_applets() {
@@ -184,7 +184,7 @@ impl Operation for SaveBundleOperation {
             }
             SaveStep::AuthGroup => {
                 if !allowed(result)? {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 let workflow_path =
                     workflow_permission_path(self.auth.realm_id, self.input.group_id);
@@ -197,7 +197,7 @@ impl Operation for SaveBundleOperation {
             }
             SaveStep::AuthWorkflow => {
                 if !allowed(result)? {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 if let Some(workflow_id) = self.input.workflow.workflow_id {
                     self.step = SaveStep::LoadWorkflow;
@@ -213,10 +213,10 @@ impl Operation for SaveBundleOperation {
                 self.start_prepare()
             }
             SaveStep::LoadWorkflow => {
-                let bytes = result.value()?.ok_or(AutoError::NotFound)?;
+                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
                 let record = WorkflowRecord::from_bytes(&bytes)?;
                 if record.group_id != self.input.group_id {
-                    return Err(AutoError::Invalid(
+                    return Err(AutomationError::Invalid(
                         "workflow belongs to a different group".into(),
                     ));
                 }
@@ -230,9 +230,9 @@ impl Operation for SaveBundleOperation {
             SaveStep::LoadAutomation => {
                 let automation = auto_answer(result)?
                     .filter(|item| item.lifecycle != Lifecycle::Removed)
-                    .ok_or(AutoError::NotFound)?;
+                    .ok_or(AutomationError::NotFound)?;
                 if automation.group_id != self.input.group_id {
-                    return Err(AutoError::Invalid(
+                    return Err(AutomationError::Invalid(
                         "automation belongs to a different group".into(),
                     ));
                 }
@@ -242,7 +242,7 @@ impl Operation for SaveBundleOperation {
                     .expected_revision
                     .is_some_and(|expected| expected != automation.revision)
                 {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "automation changed meanwhile; read again".into(),
                     ));
                 }
@@ -256,7 +256,7 @@ impl Operation for SaveBundleOperation {
                 self.start_commit()
             }
             SaveStep::Commit => {
-                let mut saved = result.child::<SavedBundle, AutoError>()??;
+                let mut saved = result.child::<SavedBundle, AutomationError>()??;
                 if saved.automation.needs_identity_sync() && saved.automation.granter().is_some() {
                     let sync = SyncIdentityOperation::new(
                         &saved.automation,
@@ -269,7 +269,7 @@ impl Operation for SaveBundleOperation {
                 Ok(Next::Done(saved))
             }
             SaveStep::Sync(mut saved) => {
-                match result.child::<Automation, AutoError>()? {
+                match result.child::<Automation, AutomationError>()? {
                     Ok(updated) => {
                         saved.identity_synced = !updated.needs_identity_sync();
                         saved.automation = updated;
@@ -286,8 +286,8 @@ impl Operation for SaveBundleOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
