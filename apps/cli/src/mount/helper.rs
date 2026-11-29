@@ -344,3 +344,407 @@ pub fn windows_target(spec: &MountSpec, stdout: &str) -> String {
         .unwrap_or_else(|| windows_unc(&spec.bucket, &spec.prefix))
 }
 
+/// Invokes the native OS mount helper for the running loopback SMB tunnel.
+pub async fn mount_share(os: TargetOs, spec: &MountSpec) -> Result<Option<ActiveMount>, CliError> {
+    match os {
+        TargetOs::Macos => mount_macos(spec).await.map(Some),
+        TargetOs::Linux => mount_linux(spec).await,
+        TargetOs::Windows { .. } => mount_windows(spec).await.map(Some),
+    }
+}
+
+/// Unmounts an active OS mount created by `mount_share`, propagating failures so callers keep the
+/// tunnel and credentials alive while a filesystem is still busy.
+pub async fn unmount_share(active: &ActiveMount) -> Result<(), CliError> {
+    match active {
+        ActiveMount::MacosDir(path) => {
+            let output = Command::new("umount").arg(path).output().await?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let detail = String::from_utf8_lossy(&output.stderr);
+            Err(CliError::Io(std::io::Error::other(format!(
+                "umount {} failed ({}): {}",
+                path.display(),
+                output.status,
+                detail.trim()
+            ))))
+        }
+        ActiveMount::LinuxGvfs(uri) => {
+            let output = Command::new("gio")
+                .args(["mount", "-u", uri])
+                .output()
+                .await?;
+            if output.status.success() {
+                return Ok(());
+            }
+            let detail = String::from_utf8_lossy(&output.stderr);
+            Err(CliError::Io(std::io::Error::other(format!(
+                "gio mount -u {uri} failed ({}): {}",
+                output.status,
+                detail.trim()
+            ))))
+        }
+        ActiveMount::WindowsDrive(target) => {
+            if target.is_empty() || target == "*" {
+                return Err(CliError::usage(
+                    "refusing to run unsafe Windows unmount target",
+                ));
+            }
+            unmount_windows(target).await
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn mount_macos(spec: &MountSpec) -> Result<ActiveMount, CliError> {
+    let dir = spec
+        .mountpoint
+        .clone()
+        .unwrap_or_else(|| default_folder(&spec.bucket));
+    tokio::fs::create_dir_all(&dir).await?;
+    let share_url = display_url(spec.port, &spec.bucket, &spec.prefix);
+    let access_key = spec.access_key.clone();
+    let secret_key = spec.secret_key.clone();
+    let read_only = spec.read_only;
+    let has_prefix = !spec.prefix.is_empty();
+    let target_dir = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        macos_netfs::mount(
+            &share_url,
+            &target_dir,
+            &access_key,
+            &secret_key,
+            read_only,
+            has_prefix,
+        )
+    })
+    .await
+    .map_err(|error| CliError::Io(std::io::Error::other(error.to_string())))??;
+    Ok(ActiveMount::MacosDir(dir))
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn mount_macos(_spec: &MountSpec) -> Result<ActiveMount, CliError> {
+    Err(CliError::usage(
+        "macOS SMB mount is only supported on macOS",
+    ))
+}
+
+async fn mount_linux(spec: &MountSpec) -> Result<Option<ActiveMount>, CliError> {
+    if spec.mountpoint.is_some() {
+        // Explicit Linux mount paths require root CAP_SYS_ADMIN (`mount -t cifs`); print a hint.
+        return Ok(None);
+    }
+    let uri = display_url(spec.port, &spec.bucket, &spec.prefix);
+    let mut child = match Command::new("gio")
+        .args(["mount", &uri])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        // `gio mount` prompts for User, Domain, Password in that order.
+        let payload = format!("{}\nARUNA\n{}\n", spec.access_key, spec.secret_key);
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!(
+            "warning: gio mount did not complete ({}); mount manually while the tunnel stays open",
+            stderr.trim()
+        );
+        return Ok(None);
+    }
+    Ok(Some(ActiveMount::LinuxGvfs(uri)))
+}
+
+#[cfg(windows)]
+async fn mount_windows(spec: &MountSpec) -> Result<ActiveMount, CliError> {
+    if spec.port == 445 {
+        let drive = spec
+            .mountpoint
+            .as_deref()
+            .and_then(normalize_drive)
+            .or_else(windows_net::pick_drive);
+        let unc = windows_unc(&spec.bucket, &spec.prefix);
+        let user = spec.access_key.clone();
+        let pass = spec.secret_key.clone();
+        let target = tokio::task::spawn_blocking(move || {
+            windows_net::connect(drive.as_deref(), &unc, &user, &pass)
+        })
+        .await
+        .map_err(|error| CliError::Io(std::io::Error::other(error.to_string())))??;
+        return Ok(ActiveMount::WindowsDrive(target));
+    }
+    let payload = windows_stdin_payload(spec)?;
+    let mut child = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WINDOWS_MOUNT_SCRIPT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+    let output = child.wait_with_output().await?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "New-SmbMapping failed: {}",
+            stderr.trim()
+        ))));
+    }
+    let target = windows_target(spec, &stdout);
+    Ok(ActiveMount::WindowsDrive(target))
+}
+
+#[cfg(not(windows))]
+async fn mount_windows(_spec: &MountSpec) -> Result<ActiveMount, CliError> {
+    Err(CliError::usage(
+        "Windows SMB mount is only supported on Windows",
+    ))
+}
+
+#[cfg(windows)]
+async fn unmount_windows(target: &str) -> Result<(), CliError> {
+    let name = target.to_string();
+    tokio::task::spawn_blocking(move || windows_net::disconnect(&name))
+        .await
+        .map_err(|error| CliError::Io(std::io::Error::other(error.to_string())))?
+}
+
+#[cfg(not(windows))]
+async fn unmount_windows(target: &str) -> Result<(), CliError> {
+    let output = Command::new("net")
+        .args(["use", target, "/delete", "/yes"])
+        .output()
+        .await?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr);
+    Err(CliError::Io(std::io::Error::other(format!(
+        "net use {target} /delete failed ({}): {}",
+        output.status,
+        detail.trim()
+    ))))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_netfs {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use crate::error::CliError;
+
+    type CfAlloc = *const c_void;
+    type CfRef = *const c_void;
+    type CfStr = *const c_void;
+    type CfUrl = *const c_void;
+    type CfArray = *const c_void;
+    type CfNum = *const c_void;
+    type CfMutDict = *mut c_void;
+    type CfIndex = isize;
+
+    const UTF8_ENC: u32 = 0x0800_0100;
+    const SINT32_KIND: CfIndex = 3;
+    const MNT_RDONLY: i32 = 0x0000_0001;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "kCFAllocatorDefault"]
+        static CF_ALLOC: CfAlloc;
+        #[link_name = "kCFBooleanTrue"]
+        static CF_TRUE: CfRef;
+        #[link_name = "kCFTypeDictionaryKeyCallBacks"]
+        static CF_KEY_CBS: u8;
+        #[link_name = "kCFTypeDictionaryValueCallBacks"]
+        static CF_VAL_CBS: u8;
+        #[link_name = "CFRelease"]
+        fn cf_release(cf: CfRef);
+        #[link_name = "CFStringCreateWithBytes"]
+        fn cf_str_bytes(
+            alloc: CfAlloc,
+            bytes: *const u8,
+            num_bytes: CfIndex,
+            encoding: u32,
+            is_external: u8,
+        ) -> CfStr;
+        #[link_name = "CFURLCreateWithString"]
+        fn cf_url_str(alloc: CfAlloc, url_string: CfStr, base_url: CfUrl) -> CfUrl;
+        #[link_name = "CFURLCreateFromFileSystemRepresentation"]
+        fn cf_url_path(
+            alloc: CfAlloc,
+            buffer: *const u8,
+            buf_len: CfIndex,
+            is_directory: u8,
+        ) -> CfUrl;
+        #[link_name = "CFDictionaryCreateMutable"]
+        fn cf_dict_new(
+            alloc: CfAlloc,
+            capacity: CfIndex,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> CfMutDict;
+        #[link_name = "CFDictionarySetValue"]
+        fn cf_dict_set(dict: CfMutDict, key: CfRef, value: CfRef);
+        #[link_name = "CFNumberCreate"]
+        fn cf_num_new(alloc: CfAlloc, kind: CfIndex, value_ptr: *const c_void) -> CfNum;
+    }
+
+    #[link(name = "NetFS", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "NetFSMountURLSync"]
+        fn netfs_mount(
+            url: CfUrl,
+            mountpath: CfUrl,
+            user: CfStr,
+            passwd: CfStr,
+            open_options: CfMutDict,
+            mount_options: CfMutDict,
+            mountpoints: *mut CfArray,
+        ) -> i32;
+    }
+
+    struct CfOwned(CfRef);
+
+    impl Drop for CfOwned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { cf_release(self.0) };
+            }
+        }
+    }
+
+    fn cf_string(text: &str) -> Result<CfOwned, CliError> {
+        let raw =
+            unsafe { cf_str_bytes(CF_ALLOC, text.as_ptr(), text.len() as CfIndex, UTF8_ENC, 0) };
+        if raw.is_null() {
+            return Err(CliError::Io(std::io::Error::other(
+                "CoreFoundation failed to allocate string",
+            )));
+        }
+        Ok(CfOwned(raw))
+    }
+
+    fn cf_dict() -> Result<CfOwned, CliError> {
+        let raw = unsafe {
+            cf_dict_new(
+                CF_ALLOC,
+                0,
+                (&raw const CF_KEY_CBS).cast(),
+                (&raw const CF_VAL_CBS).cast(),
+            )
+        };
+        if raw.is_null() {
+            return Err(CliError::Io(std::io::Error::other(
+                "CoreFoundation failed to allocate dictionary",
+            )));
+        }
+        Ok(CfOwned(raw.cast()))
+    }
+
+    pub(super) fn mount(
+        share_url: &str,
+        dir: &Path,
+        user: &str,
+        password: &str,
+        read_only: bool,
+        has_prefix: bool,
+    ) -> Result<(), CliError> {
+        let url_str = cf_string(share_url)?;
+        let url = unsafe { cf_url_str(CF_ALLOC, url_str.0, std::ptr::null()) };
+        if url.is_null() {
+            return Err(CliError::usage(format!("invalid SMB URL: {share_url}")));
+        }
+        let url = CfOwned(url);
+
+        let bytes = dir.as_os_str().as_bytes();
+        let path_url = unsafe { cf_url_path(CF_ALLOC, bytes.as_ptr(), bytes.len() as CfIndex, 1) };
+        if path_url.is_null() {
+            return Err(CliError::Io(std::io::Error::other(format!(
+                "invalid mount directory path: {}",
+                dir.display()
+            ))));
+        }
+        let path_url = CfOwned(path_url);
+
+        let user_cf = cf_string(user)?;
+        let pass_cf = cf_string(password)?;
+
+        let open_opts = cf_dict()?;
+        let ui_key = cf_string("UIOption")?;
+        let no_ui = cf_string("NoUI")?;
+        unsafe { cf_dict_set(open_opts.0.cast_mut(), ui_key.0, no_ui.0) };
+
+        let mount_opts = cf_dict()?;
+        let at_dir_key = cf_string("MountAtMountDir")?;
+        unsafe { cf_dict_set(mount_opts.0.cast_mut(), at_dir_key.0, CF_TRUE) };
+        let sub_key = cf_string("AllowSubMounts")?;
+        if has_prefix {
+            unsafe { cf_dict_set(mount_opts.0.cast_mut(), sub_key.0, CF_TRUE) };
+        }
+        let _flags_key;
+        let _flags_val;
+        if read_only {
+            _flags_key = cf_string("MountFlags")?;
+            let flags = MNT_RDONLY;
+            let num = unsafe { cf_num_new(CF_ALLOC, SINT32_KIND, (&raw const flags).cast()) };
+            if num.is_null() {
+                return Err(CliError::Io(std::io::Error::other(
+                    "CoreFoundation failed to allocate mount flags",
+                )));
+            }
+            _flags_val = CfOwned(num);
+            unsafe {
+                cf_dict_set(mount_opts.0.cast_mut(), _flags_key.0, _flags_val.0);
+            }
+        }
+
+        let mut mountpoints: CfArray = std::ptr::null();
+        let status = unsafe {
+            netfs_mount(
+                url.0,
+                path_url.0,
+                user_cf.0,
+                pass_cf.0,
+                open_opts.0.cast_mut(),
+                mount_opts.0.cast_mut(),
+                &mut mountpoints,
+            )
+        };
+        if !mountpoints.is_null() {
+            unsafe { cf_release(mountpoints) };
+        }
+        if status != 0 {
+            let err = std::io::Error::from_raw_os_error(status);
+            return Err(CliError::Io(std::io::Error::other(format!(
+                "NetFSMountURLSync failed (code {status}): {err}"
+            ))));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_net {
+    use crate::error::CliError;
+    pub fn connect(_: &str, _: Option<&str>, _: &str, _: &str) -> Result<String, CliError> { Err(CliError::usage("pending")) }
+    pub fn disconnect(_: &str) -> Result<(), CliError> { Ok(()) }
+}
