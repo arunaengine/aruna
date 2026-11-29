@@ -178,7 +178,7 @@ impl Operation for AdmitQueryOperation {
 #[cfg(test)]
 mod tests {
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::query::{ReadReach, ReadScope};
+    use aruna_core::query::{ReadReach, ReadScope, ResultScope};
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
@@ -255,6 +255,72 @@ mod tests {
 
     fn bearer(answer: Result<bool, ArunaBearerError>) -> IoResult {
         IoResult::Child(ChildOutcome::new(answer))
+    }
+
+    /// A caller's request at its token check, before the grant expires.
+    fn caller(request: QueryRequest) -> AdmitQueryOperation {
+        let mut admit = AdmitQueryOperation::new(grant(GrantOwner::Caller(token())), request);
+        admit.stamp(50);
+        let check = GrantValidOperation::new(&token(), &admit.grant.auth.user_id);
+        assert_eq!(admit.first(), Ok(Next::Call(IoCall::child(check))));
+        admit
+    }
+
+    #[test]
+    fn callers_stay_checked() {
+        // A revoked token or a deactivated account refuses; a failed read of either is the
+        // node's outage, never a refusal.
+        let revoked = caller(read("runs/a.csv")).next(bearer(Ok(false)));
+        assert_eq!(revoked, Err(AdmitQueryError::Revoked));
+        let down = || Err(ArunaBearerError::RevocationUnavailable);
+        let failed = caller(read("runs/a.csv")).next(bearer(down()));
+        assert!(matches!(failed, Err(AdmitQueryError::Unavailable { .. })));
+        let mut admit = caller(read("runs/a.csv"));
+        let account = AccountDeactivatedOperation::new(&admit.grant.auth.user_id);
+        assert_eq!(
+            admit.next(bearer(Ok(true))),
+            Ok(Next::Call(IoCall::child(account)))
+        );
+        assert_eq!(
+            admit.next(bearer(Ok(true))),
+            Err(AdmitQueryError::Deactivated)
+        );
+        let mut unread = caller(read("runs/a.csv"));
+        unread.next(bearer(Ok(true))).unwrap();
+        let failed = unread.next(bearer(down()));
+        assert!(matches!(failed, Err(AdmitQueryError::Unavailable { .. })));
+    }
+
+    #[test]
+    fn writes_need_uploads() {
+        // A write is admitted only as a result upload of the exact key the grant names.
+        let mut written = grant(GrantOwner::Caller(token()));
+        written.write = Some(ResultScope {
+            group_id: Ulid(3),
+            bucket: "data".to_string(),
+            incarnation: 9,
+            key: "results/q.parquet".to_string(),
+            query_id: Ulid(8),
+            intent: None,
+        });
+        let write = |key: &str, uploads: bool| QueryRequest {
+            write: true,
+            uploads,
+            ..read(key)
+        };
+        let admitted = |request: QueryRequest| {
+            let mut admit = AdmitQueryOperation::new(written.clone(), request);
+            admit.stamp(50);
+            admit.first().unwrap();
+            admit.next(bearer(Ok(true))).unwrap();
+            admit.next(bearer(Ok(false)))
+        };
+        let upload = admitted(write("results/q.parquet", true));
+        assert!(matches!(upload, Ok(Next::Call(_))), "{upload:?}");
+        let other = admitted(write("results/other.parquet", true));
+        assert!(matches!(other, Err(AdmitQueryError::Denied(_))));
+        let delete = admitted(write("results/q.parquet", false));
+        assert!(matches!(delete, Err(AdmitQueryError::Denied(_))));
     }
 
     #[test]
