@@ -408,3 +408,446 @@ fn settle_completes_applied() {
     assert!(matches!(calls[0], IoCall::Child(_)));
 }
 
+#[test]
+fn volatile_draft_cleans() {
+    let record = sample_record(None);
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 500);
+    op.seed(42);
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+
+    // ClaimCloseOperation acquires lease -> ReadBoot checks boot generation matches.
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    claimed.lease_until_ms = 500 + CLOSE_LEASE_MS;
+    let lease = Ok::<Option<PendingCloseRecord>, VfsError>(Some(claimed));
+    assert!(matches!(
+        op.next(IoResult::Child(ChildOutcome::new(lease))),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    assert!(matches!(
+        op.next(IoResult::Values(vec![boot_value(4)])),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+
+    // LookupInstance returns dirty volatile SMB stage with no sealed checkpoint.
+    let found = Ok::<Option<InstanceSummary>, VfsError>(Some(sample_summary(true)));
+    assert!(matches!(
+        op.next(IoResult::Child(ChildOutcome::new(found))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+
+    // PrepareMarker succeeds -> triggers PreparePublish.
+    let marker = Ok::<PreparedPut, PreparePutError>(sample_prepared(&record, "", 0));
+    assert!(matches!(
+        op.next(IoResult::Child(ChildOutcome::new(marker))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+
+    // PreparePublish succeeds -> emits BeginCheckpoint for temporary draft.
+    let publish = Ok::<PreparedPut, PreparePutError>(sample_prepared(&record, "file.txt", 4));
+    let turn = op
+        .next(IoResult::Child(ChildOutcome::new(publish)))
+        .unwrap();
+    let Next::Call(IoCall::Effect(effect)) = turn else {
+        panic!("expected BeginCheckpoint effect");
+    };
+    assert!(matches!(
+        *effect,
+        Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::BeginCheckpoint { generation: 1, .. })
+    ));
+
+    // CheckpointPlan with no missing base -> SealCheckpoint.
+    let plan = vfs_result(VfsEvent::CheckpointPlan {
+        missing_base: Vec::new(),
+        logical_size: 4,
+    });
+    let turn = op.next(plan).unwrap();
+    assert!(matches!(
+        turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::SealCheckpoint { .. }))
+    ));
+
+    // Aborting mid-flight emits both AbortCheckpoint and RemoveCheckpoint.
+    let abort_calls = op.abort();
+    assert_eq!(abort_calls.len(), 2);
+    assert!(matches!(
+        abort_calls[0],
+        IoCall::Effect(ref effect)
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::AbortCheckpoint { .. }))
+    ));
+    assert!(matches!(
+        abort_calls[1],
+        IoCall::Effect(ref effect)
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::RemoveCheckpoint { .. }))
+    ));
+}
+
+#[test]
+fn fill_rejects_unexpected() {
+    let mut record = sample_record(None);
+    let life_id = Ulid::from_parts(11, 11);
+    let base_ver = Ulid::from_parts(12, 12);
+    record.version_id = Some(base_ver);
+    record.identity = HandleIdentity::File(FileIdentity::Committed { life_id });
+    let mut summary = sample_summary(true);
+    summary.identity = record.identity.clone();
+    summary.base_version = Some(base_ver);
+
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 500);
+    op.seed(7);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    op.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<InstanceSummary>,
+        VfsError,
+    >(Some(summary)))))
+        .unwrap();
+    let marker = Ok::<PreparedPut, PreparePutError>(sample_prepared(&record, "", 0));
+    op.next(IoResult::Child(ChildOutcome::new(marker))).unwrap();
+    let publish = Ok::<PreparedPut, PreparePutError>(sample_prepared(&record, "file.txt", 4));
+    op.next(IoResult::Child(ChildOutcome::new(publish)))
+        .unwrap();
+    op.next(vfs_result(VfsEvent::CheckpointPlan {
+        missing_base: vec![ByteRange {
+            offset: 0,
+            length: 4,
+        }],
+        logical_size: 4,
+    }))
+    .unwrap();
+    op.next(granted()).unwrap();
+    let read = GetObjectResult {
+        blob: aruna_core::stream::BackendStream::empty(),
+        location: None,
+        metadata: Default::default(),
+        info: ObjectInfo {
+            size: 4,
+            version_created_at: None,
+            etag: None,
+            checksum_type: MultipartChecksumType::FullObject,
+            hashes: Default::default(),
+            composite_hashes: Default::default(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: Some(base_ver),
+        resolved_version_id: Some(base_ver),
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+    };
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        GetObjectResult,
+        GetObjectError,
+    >(read))))
+        .unwrap();
+    let bytes = BlobEvent::StreamCollected {
+        bytes: Ok(b"abcd".to_vec()),
+    };
+    op.next(IoResult::Event(Box::new(Event::Blob(Box::new(bytes)))))
+        .unwrap();
+
+    // Non-Done event on FillDraft must NOT advance to SealCheckpoint; it aborts cleanup instead.
+    let turn = op
+        .next(vfs_result(VfsEvent::CheckpointPlan {
+            missing_base: Vec::new(),
+            logical_size: 4,
+        }))
+        .unwrap();
+    assert!(matches!(
+        turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::AbortCheckpoint { .. }))
+    ));
+}
+
+#[test]
+fn restart_recovers_sealed() {
+    let mut record = sample_record(None);
+    let stage_id = Ulid::from_parts(21, 21);
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(5, 5),
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.seed(12);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+
+    // Boot generation advanced (5 != 4): skips LookupById and checks the durable checkpoint.
+    let turn = op.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    assert!(matches!(
+        turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::CheckStage { stage_id: id, generation: 1, expected_size: 4 } if id == stage_id))
+    ));
+
+    // Valid checkpoint reads current head; a newer committed head retains the stage safely.
+    let turn = op
+        .next(vfs_result(VfsEvent::StageChecked {
+            valid: true,
+            size: 4,
+        }))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Read(_))));
+    let newer = CurrentVersionPointer::next_live_fresh(
+        None,
+        Ulid::from_parts(99, 99),
+        Ulid::from_parts(88, 88),
+    )
+    .unwrap();
+    let turn = op
+        .next(IoResult::Values(vec![
+            Some(Value::from(newer.to_bytes().unwrap())),
+            None,
+        ]))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Write(_))));
+    assert_eq!(op.next(IoResult::Done).unwrap(), Next::Call(IoCall::Sync));
+    assert!(matches!(
+        op.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        op.next(IoResult::Child(ChildOutcome::new(Ok::<(), VfsError>(()))))
+            .unwrap(),
+        Next::Done(RetryCloseOutcome::Ended)
+    );
+}
+
+#[test]
+fn restart_keeps_missing() {
+    let mut record = sample_record(None);
+    let stage_id = Ulid::from_parts(22, 22);
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(5, 5),
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    op.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+
+    // Missing checkpoint file retains the pending obligation instead of silently deleting it.
+    let turn = op
+        .next(vfs_result(VfsEvent::StageChecked {
+            valid: false,
+            size: 0,
+        }))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let Next::Done(RetryCloseOutcome::Pending { next_at_ms }) = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(2))))
+        .unwrap()
+    else {
+        panic!("expected Pending outcome retaining obligation");
+    };
+    assert!(next_at_ms > 900);
+}
+
+#[test]
+fn cas_guards_hold() {
+    let mut record = sample_record(None);
+    record.generation = 2;
+    record.lease_until_ms = 900;
+    let encoded = Value::from(record.to_bytes().expect("encodes"));
+
+    let mut active = ClaimCloseOperation::new(record.scope.clone(), record.open_id, 2, 500);
+    assert!(matches!(active.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert_eq!(
+        active
+            .next(IoResult::Values(vec![Some(encoded.clone())]))
+            .unwrap(),
+        Next::Done(None)
+    );
+
+    let mut wrong_gen = ClaimCloseOperation::new(record.scope.clone(), record.open_id, 1, 1_000);
+    assert!(matches!(wrong_gen.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert_eq!(
+        wrong_gen
+            .next(IoResult::Values(vec![Some(encoded.clone())]))
+            .unwrap(),
+        Next::Done(None)
+    );
+
+    let mut claim = ClaimCloseOperation::new(record.scope.clone(), record.open_id, 2, 1_000);
+    assert!(matches!(claim.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        claim.next(IoResult::Values(vec![Some(encoded.clone())])),
+        Ok(Next::Call(IoCall::Write(_)))
+    ));
+    let Next::Done(Some(claimed)) = claim.next(IoResult::Done).unwrap() else {
+        panic!("expected claimed record");
+    };
+    assert_eq!(claimed.generation, 3);
+    assert_eq!(claimed.lease_until_ms, 1_000 + CLOSE_LEASE_MS);
+
+    let mut save_missing = SaveCloseOperation::new(record.clone(), 2);
+    assert!(matches!(
+        save_missing.first(),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    assert!(matches!(
+        save_missing.next(IoResult::Values(vec![None])),
+        Err(VfsError::Conflict)
+    ));
+
+    let mut save_stale = SaveCloseOperation::new(record.clone(), 1);
+    assert!(matches!(
+        save_stale.first(),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    assert!(matches!(
+        save_stale.next(IoResult::Values(vec![Some(encoded.clone())])),
+        Err(VfsError::Conflict)
+    ));
+
+    let mut save_ok = SaveCloseOperation::new(record.clone(), 2);
+    assert!(matches!(save_ok.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        save_ok.next(IoResult::Values(vec![Some(encoded.clone())])),
+        Ok(Next::Call(IoCall::Write(_)))
+    ));
+    assert_eq!(save_ok.next(IoResult::Done).unwrap(), Next::Done(3));
+
+    let mut del_missing = DeleteCloseOperation::new(record.scope.clone(), record.open_id, 2);
+    assert!(matches!(
+        del_missing.first(),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    assert_eq!(
+        del_missing.next(IoResult::Values(vec![None])).unwrap(),
+        Next::Done(())
+    );
+
+    let mut del_stale = DeleteCloseOperation::new(record.scope.clone(), record.open_id, 1);
+    assert!(matches!(del_stale.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        del_stale.next(IoResult::Values(vec![Some(encoded.clone())])),
+        Err(VfsError::Conflict)
+    ));
+
+    let mut del_ok = DeleteCloseOperation::new(record.scope.clone(), record.open_id, 2);
+    assert!(matches!(del_ok.first(), Ok(Next::Call(IoCall::Read(_)))));
+    assert!(matches!(
+        del_ok.next(IoResult::Values(vec![Some(encoded)])),
+        Ok(Next::Call(IoCall::Delete(_)))
+    ));
+    assert_eq!(del_ok.next(IoResult::Done).unwrap(), Next::Done(()));
+}
+
+#[test]
+fn drain_drops_corrupt() {
+    let mut valid = sample_record(None);
+    valid.next_at_ms = 2_500;
+    let valid_key = Key::from(b"k2".as_slice());
+    let corrupt_key = Key::from(b"k1".as_slice());
+    let rows = vec![
+        (corrupt_key.clone(), Value::from(b"not-a-record".as_slice())),
+        (valid_key, Value::from(valid.to_bytes().expect("encodes"))),
+    ];
+    let mut op =
+        DrainClosesOperation::all(500, None, None, Some(serving()), NodeRouting::default());
+    assert!(matches!(op.first(), Ok(Next::Call(IoCall::Page { .. }))));
+    let turn = op.next(IoResult::Page { rows, next: None }).unwrap();
+    let Next::Call(IoCall::Delete(deletes)) = turn else {
+        panic!("expected Delete for corrupt close row");
+    };
+    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE.to_string(), corrupt_key)]);
+    let Next::Done(outcome) = op.next(IoResult::Done).unwrap() else {
+        panic!("expected Done after deleting corrupt row");
+    };
+    assert_eq!(outcome.next_after, Some(Duration::from_millis(2_000)));
+    assert_eq!(outcome.next_cursor, None);
+    assert_eq!(outcome.earliest_due_ms, Some(2_500));
+}
+
+#[test]
+fn drain_caps_page() {
+    let mut rows = Vec::with_capacity(STATE_PAGE);
+    for index in 0..STATE_PAGE {
+        let mut record = sample_record(None);
+        record.open_id = Ulid::from_parts(10 + index as u64, index as u128);
+        record.next_at_ms = 5_000 + (index as u64) * 100;
+        let key = Key::from(format!("row-{index:04}").into_bytes());
+        rows.push((key, Value::from(record.to_bytes().expect("encodes"))));
+    }
+    let last_key = rows.last().unwrap().0.clone();
+    let mut page_one =
+        DrainClosesOperation::all(1_000, None, None, Some(serving()), NodeRouting::default());
+    assert!(matches!(
+        page_one.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let Next::Done(first) = page_one
+        .next(IoResult::Page {
+            rows,
+            next: Some(last_key.clone()),
+        })
+        .unwrap()
+    else {
+        panic!("expected Done after single page");
+    };
+    assert_eq!(first.next_after, Some(Duration::ZERO));
+    assert_eq!(first.next_cursor, Some(last_key));
+    assert_eq!(first.earliest_due_ms, Some(5_000));
+
+    let mut page_two = DrainClosesOperation::all(
+        1_000,
+        first.next_cursor,
+        first.earliest_due_ms,
+        Some(serving()),
+        NodeRouting::default(),
+    );
+    assert!(matches!(
+        page_two.first(),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let Next::Done(second) = page_two
+        .next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        })
+        .unwrap()
+    else {
+        panic!("expected Done on empty trailing page");
+    };
+    assert_eq!(second.next_after, Some(Duration::from_millis(4_000)));
+    assert_eq!(second.next_cursor, None);
+}
+
