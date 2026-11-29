@@ -280,9 +280,10 @@ pub async fn inspect_table(
 ) -> ServerResult<Json<TableInspectReport>> {
     let name = format!("{namespace}.{table}");
     let source = (name.as_str(), params.snapshot_id, params.release.as_deref());
+    // A locked bucket refuses before the catalog reads anything of it.
+    let (info, incarnation) = readable_bucket(&state, &bucket).await?;
     // The sample reads exactly the snapshot resolved here, which the report names.
     let (input, root) = sql_input(&state, &auth, &bucket, source).await?;
-    let (info, incarnation) = readable_bucket(&state, &bucket).await?;
     let admitted = AdmittedTables {
         info,
         incarnation,
