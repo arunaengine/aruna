@@ -711,6 +711,7 @@ fn pins_transport_docs() {
                     | "/git/{repository}/info/lfs/objects/{oid}"
                     | "/git/{repository}/{service}"
                     | "/shares/visit/uploads"
+                    | "/data/vfs/smb/tunnel"
             ) {
                 assert!(responses["408"]["content"].is_null());
             } else {

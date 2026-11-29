@@ -60,7 +60,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 
 #[utoipa::path(head, path = "/data/vfs/smb/tunnel", tag = "data/vfs",
     summary = "Check whether the SMB WebSocket tunnel is enabled",
-    description = "Returns 204 when the node accepts authenticated SMB WebSocket tunnels, or 503 when disabled.",
+    description = "Returns 204 when the node accepts authenticated SMB WebSocket tunnels, or 503 when disabled.\n\n**Authentication**: realm bearer token without path restrictions.",
     responses(
         (status = 204, description = "SMB tunnel is enabled"),
         (status = 401, body = ErrorResponse, description = "Bearer token required"),
@@ -81,13 +81,14 @@ pub async fn probe_tunnel(
 
 #[utoipa::path(get, path = "/data/vfs/smb/tunnel", tag = "data/vfs",
     summary = "Open an SMB 3.1.1 stream over WebSocket",
-    description = "Upgrades an authenticated HTTPS request to a binary WebSocket bridged directly into this node's embedded SMB 3.1.1 server.",
+    description = "Upgrades an authenticated HTTPS request to a binary WebSocket bridged directly into this node's embedded SMB 3.1.1 server.\n\n**Authentication**: realm bearer token without path restrictions.",
     params(TunnelQuery),
     responses(
         (status = 101, description = "Switched to binary SMB WebSocket stream"),
         (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Restricted tokens cannot open a VFS tunnel"),
-        (status = 429, body = ErrorResponse, description = "Peer reached the SMB connection limit"),
+        (status = 429, body = ErrorResponse, description = "Peer reached the SMB connection limit or request rate exceeded",
+            headers(("Retry-After" = String, description = "Seconds to wait before retrying when rate limited"))),
         (status = 503, body = ErrorResponse, description = "SMB tunnel is disabled or shutting down")),
     security(("bearer_auth" = [])))]
 pub async fn open_tunnel(
