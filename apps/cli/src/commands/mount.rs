@@ -89,7 +89,376 @@ pub async fn mount(context: &mut Context<'_>, args: MountArgs) -> Result<(), Cli
     }
 }
 
-async fn run_smb(_: &mut Context<'_>, _: &Api, _: &Placement, _: &RemotePath, _: &MountArgs, _: TargetOs) -> Result<(), CliError> { Err(CliError::usage("pending")) }
+async fn run_smb(
+    context: &mut Context<'_>,
+    node_api: &Api,
+    placement: &Placement,
+    target: &RemotePath,
+    args: &MountArgs,
+    os: TargetOs,
+) -> Result<(), CliError> {
+    if placement.set_id.is_some() {
+        return Err(CliError::usage(
+            "SMB mounts only support local ordinary buckets, not distributed buckets; on Windows use --driver cloud-files instead",
+        ));
+    }
+    if matches!(os, TargetOs::Windows { .. })
+        && let Some(path) = &args.mountpoint
+        && !is_drive_letter(path)
+    {
+        return Err(CliError::usage(
+            "Windows SMB mounts require a drive letter such as Z: or no target; pass --driver cloud-files to mount into a local folder",
+        ));
+    }
+    if args.no_mount && args.access_key.is_none() {
+        return Err(CliError::usage(
+            "--no-mount requires --access-key and --secret-key because a temporary 12-hour session cannot be safely attached without automatic unmount",
+        ));
+    }
+    if matches!(os, TargetOs::Linux) && args.mountpoint.is_some() && args.access_key.is_none() {
+        return Err(CliError::usage(
+            "an explicit mountpoint on Linux uses manual `mount -t cifs` and requires --access-key and --secret-key; omit the mountpoint to auto-mount via gio with a temporary session key",
+        ));
+    }
+    if let TargetOs::Windows { build } = os
+        && build > 0
+        && build < SMB_PORT_BUILD
+        && args.port != 445
+    {
+        eprintln!(
+            "warning: Windows build {build} is older than Windows 11 24H2 ({SMB_PORT_BUILD}) and does not support custom SMB ports; use --driver cloud-files or --port 445"
+        );
+    }
+
+    validate_mount_url(node_api.base())?;
+    let token = node_api.token().ok_or(CliError::NotSignedIn)?.to_string();
+    probe_tunnel(node_api).await?;
+
+    let credential = acquire_credential(node_api, placement, target, args).await?;
+    let tunnel = match start_tunnel(TunnelConfig {
+        api_base: node_api.base().to_string(),
+        bearer_token: token,
+        bind_port: args.port,
+        read_only: args.read_only,
+    })
+    .await
+    {
+        Ok(tunnel) => tunnel,
+        Err(error) => {
+            cleanup_credential(node_api, &credential).await;
+            return Err(error);
+        }
+    };
+
+    let local_addr = tunnel.local_addr();
+    let spec = MountSpec {
+        port: local_addr.port(),
+        bucket: target.bucket.clone(),
+        prefix: target.key.trim_matches('/').to_string(),
+        access_key: credential.access_key.clone(),
+        secret_key: credential.secret_key.clone(),
+        mountpoint: args.mountpoint.clone(),
+        read_only: args.read_only,
+    };
+
+    let active_mount = if args.no_mount {
+        None
+    } else {
+        match mount_share(os, &spec).await {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                tunnel.stop().await;
+                cleanup_credential(node_api, &credential).await;
+                return Err(error);
+            }
+        }
+    };
+    if active_mount.is_none() && credential.ephemeral {
+        tunnel.stop().await;
+        cleanup_credential(node_api, &credential).await;
+        return Err(CliError::usage(
+            "automatic mount did not attach; pass --access-key and --secret-key to run a manual SMB tunnel (a temporary 12-hour session cannot be safely torn down without automatic unmount)",
+        ));
+    }
+
+    let credentials_file = if active_mount.is_none() && os == TargetOs::Linux {
+        match write_credentials_file(&spec.access_key, &spec.secret_key) {
+            Ok(file) => Some(file),
+            Err(error) => {
+                tunnel.stop().await;
+                cleanup_credential(node_api, &credential).await;
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
+    let share = display_url(local_addr.port(), &spec.bucket, &spec.prefix);
+    let mounted_at = active_mount.as_ref().map(|mount| mount.display_target());
+    let credentials_path = credentials_file.as_ref().map(|file| file.path());
+    let output_result = print_smb_status(
+        context,
+        os,
+        &spec,
+        &placement.node_id,
+        local_addr,
+        share,
+        mounted_at,
+        credentials_path,
+        args.read_only,
+        credential.ephemeral,
+    );
+    let exit_result = match output_result {
+        Ok(()) => {
+            let _ = context.out.out.flush();
+            match wait_mount_lifetime(credential.expires_at).await {
+                MountStop::Signal => {
+                    detach_active_mount(active_mount.as_ref(), local_addr.port(), true).await
+                }
+                MountStop::Expiring { expires_at } => {
+                    eprintln!(
+                        "warning: temporary SMB mount credential expires shortly; detaching mount cleanly. Re-run `aruna-cli mount` to remount or pass --access-key for a persistent key."
+                    );
+                    detach_before_expiry(active_mount.as_ref(), expires_at).await
+                }
+            }
+        }
+        Err(output_error) => {
+            eprintln!("warning: failed to write mount status: {output_error}");
+            let detach_result =
+                detach_active_mount(active_mount.as_ref(), local_addr.port(), false).await;
+            detach_result.and(Err(output_error))
+        }
+    };
+    drop(credentials_file);
+    tunnel.stop().await;
+    cleanup_credential(node_api, &credential).await;
+    exit_result
+}
+
+async fn wait_mount_lifetime(expires_at: Option<Instant>) -> MountStop {
+    let Some(expiry) = expires_at else {
+        wait_for_shutdown().await;
+        return MountStop::Signal;
+    };
+    let detach_at = expiry
+        .checked_sub(CREDENTIAL_DETACH_MARGIN)
+        .unwrap_or(expiry);
+    tokio::select! {
+        _ = wait_for_shutdown() => MountStop::Signal,
+        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(detach_at)) => {
+            MountStop::Expiring { expires_at: expiry }
+        }
+    }
+}
+
+async fn detach_before_expiry(
+    active_mount: Option<&ActiveMount>,
+    expires_at: Instant,
+) -> Result<(), CliError> {
+    let Some(active) = active_mount else {
+        return Ok(());
+    };
+    let target = active.display_target();
+    detach_expiring_with(
+        &target,
+        expires_at,
+        EXPIRY_UNMOUNT_RETRY,
+        || unmount_share(active),
+        wait_for_shutdown,
+    )
+    .await
+}
+
+async fn detach_expiring_with<U, UFut, W, WFut>(
+    target: &str,
+    expires_at: Instant,
+    retry_interval: Duration,
+    mut unmount: U,
+    mut wait: W,
+) -> Result<(), CliError>
+where
+    U: FnMut() -> UFut,
+    UFut: std::future::Future<Output = Result<(), CliError>>,
+    W: FnMut() -> WFut,
+    WFut: std::future::Future<Output = ()>,
+{
+    let mut warned = false;
+    loop {
+        match unmount().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let Some(remaining) = expires_at.checked_duration_since(Instant::now()) else {
+                    eprintln!(
+                        "warning: temporary SMB credential expired before {target} unmounted; stopping tunnel"
+                    );
+                    return Err(error);
+                };
+                if !warned {
+                    eprintln!(
+                        "warning: {target} is busy ({error}); retrying unmount until credential expiry ({}s remaining) or press Ctrl+C to force stop",
+                        remaining.as_secs()
+                    );
+                    warned = true;
+                }
+                let sleep_for = remaining.min(retry_interval);
+                tokio::select! {
+                    _ = wait() => {
+                        eprintln!(
+                            "warning: forcing tunnel shutdown while {target} may still be mounted"
+                        );
+                        return Err(error);
+                    }
+                    _ = tokio::time::sleep(sleep_for) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Keeps the tunnel and credentials alive until an active OS mount detaches cleanly or the user
+/// explicitly forces teardown by signalling twice within [`FORCE_STOP_WINDOW`].
+async fn detach_active_mount(
+    active_mount: Option<&ActiveMount>,
+    local_port: u16,
+    signaled_once: bool,
+) -> Result<(), CliError> {
+    let Some(active) = active_mount else {
+        let manual = manual_cifs_mounts(local_port);
+        if manual.is_empty() {
+            return Ok(());
+        }
+        let target = manual.join(", ");
+        return detach_with(
+            &target,
+            signaled_once,
+            || async move {
+                let remaining = manual_cifs_mounts(local_port);
+                if remaining.is_empty() {
+                    Ok(())
+                } else {
+                    Err(CliError::usage(format!(
+                        "manual CIFS mount still active (run `sudo umount {}`)",
+                        remaining.join(" ")
+                    )))
+                }
+            },
+            wait_for_shutdown,
+        )
+        .await;
+    };
+    let target = active.display_target();
+    detach_with(
+        &target,
+        signaled_once,
+        || unmount_share(active),
+        wait_for_shutdown,
+    )
+    .await
+}
+
+async fn detach_with<U, UFut, W, WFut>(
+    target: &str,
+    mut signaled_once: bool,
+    mut unmount: U,
+    mut wait: W,
+) -> Result<(), CliError>
+where
+    U: FnMut() -> UFut,
+    UFut: std::future::Future<Output = Result<(), CliError>>,
+    W: FnMut() -> WFut,
+    WFut: std::future::Future<Output = ()>,
+{
+    loop {
+        match unmount().await {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                eprintln!("warning: could not unmount {target}: {error}");
+                if !signaled_once {
+                    eprintln!(
+                        "warning: keeping tunnel and credentials alive; close open files and press Ctrl+C to retry unmount"
+                    );
+                    wait().await;
+                    signaled_once = true;
+                    continue;
+                }
+                let failed_at = Instant::now();
+                eprintln!(
+                    "warning: keeping tunnel and credentials alive; close open files and press Ctrl+C to retry, or press Ctrl+C again within {}s to force stop",
+                    FORCE_STOP_WINDOW.as_secs()
+                );
+                wait().await;
+                if failed_at.elapsed() <= FORCE_STOP_WINDOW {
+                    eprintln!(
+                        "warning: forcing tunnel shutdown while {target} may still be mounted"
+                    );
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_smb_status(
+    context: &mut Context<'_>,
+    os: TargetOs,
+    spec: &MountSpec,
+    node_id: &str,
+    local_addr: std::net::SocketAddr,
+    share: String,
+    mounted_at: Option<String>,
+    credentials_path: Option<&std::path::Path>,
+    read_only: bool,
+    ephemeral: bool,
+) -> Result<(), CliError> {
+    if context.out.json {
+        context.out.json(&MountStatus {
+            driver: ResolvedDriver::Smb.label(),
+            bucket: &spec.bucket,
+            prefix: &spec.prefix,
+            node_id,
+            local_addr: Some(local_addr.to_string()),
+            share_url: Some(share),
+            mountpoint: mounted_at,
+            credentials_file: credentials_path.map(|path| path.display().to_string()),
+            read_only,
+        })?;
+    } else {
+        context.out.line(format!(
+            "SMB tunnel listening on {local_addr} -> {} (node {node_id})",
+            spec.bucket
+        ))?;
+        if let Some(location) = mounted_at {
+            context.out.line(format!("Mounted at: {location}"))?;
+        } else {
+            context.out.line(format!(
+                "Mount manually:\n  {}",
+                manual_hint(os, spec, credentials_path)
+            ))?;
+            if let Some(path) = credentials_path {
+                context.out.line(format!(
+                    "Temporary SMB credentials file (mode 0600, deleted on exit): {}",
+                    path.display()
+                ))?;
+            } else {
+                context
+                    .out
+                    .line(format!("SMB username (access key): {}", spec.access_key))?;
+            }
+        }
+        if ephemeral {
+            context.out.line(format!(
+                "Temporary SMB credential expires in {}h (detaches cleanly beforehand; pass --access-key for a persistent key).",
+                CREDENTIAL_LIFETIME_SECS / 3600
+            ))?;
+        }
+        context.out.line("Press Ctrl+C to unmount and stop.")?;
+    }
+    Ok(())
+}
+
 async fn run_cloud(_: &mut Context<'_>, _: &Api, _: &Placement, _: &RemotePath, _: &MountArgs) -> Result<(), CliError> { Err(CliError::usage("pending")) }
 async fn wait_for_shutdown() {
     #[cfg(unix)]
