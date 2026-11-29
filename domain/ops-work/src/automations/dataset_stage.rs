@@ -27,7 +27,7 @@ use ulid::Ulid;
 
 use super::copy_stage::{StageOutcome, call_intent, stage_intent_id};
 use super::run_stage::render_text;
-use super::{AutoError, automation_auth_for};
+use super::{AutomationError, automation_auth_for};
 use crate::plugins::creates::{
     Claim, Lookup, Step as CreateStep, claim_key_in, created_text, next_step, settle_key_in,
 };
@@ -72,7 +72,7 @@ impl DatasetStageOp {
         firing: Firing,
         stage_idx: usize,
         local: (NodeId, RealmId),
-    ) -> Result<Self, AutoError> {
+    ) -> Result<Self, AutomationError> {
         let (stage_name, from_stage, metadata_path, name_template, description, license) =
             match firing.spec.stages.get(stage_idx) {
                 Some(stage) => match &stage.kind {
@@ -91,9 +91,13 @@ impl DatasetStageOp {
                         description.clone(),
                         license.clone(),
                     ),
-                    _ => return Err(AutoError::Invalid("stage is not a dataset stage".into())),
+                    _ => {
+                        return Err(AutomationError::Invalid(
+                            "stage is not a dataset stage".into(),
+                        ));
+                    }
                 },
-                None => return Err(AutoError::Invalid("missing dataset stage".into())),
+                None => return Err(AutomationError::Invalid("missing dataset stage".into())),
             };
         let name = render_text(&name_template, &firing);
         let stage_id = stage_intent_id(firing.firing_id, &stage_name);
@@ -122,7 +126,7 @@ impl DatasetStageOp {
         format!("{}:{}", self.firing.firing_id, self.stage_name)
     }
 
-    fn rocrate_payload(&self) -> Result<CreateDocumentPayload, AutoError> {
+    fn rocrate_payload(&self) -> Result<CreateDocumentPayload, AutomationError> {
         let mut parts = Vec::new();
         let mut graph = vec![json!({
             "@id": "ro-crate-metadata.json",
@@ -180,12 +184,12 @@ impl DatasetStageOp {
             "@context": "https://w3id.org/ro/crate/1.2/context",
             "@graph": graph,
         });
-        let jsonld =
-            serde_json::to_string(&crate_json).map_err(|e| AutoError::Storage(e.to_string()))?;
+        let jsonld = serde_json::to_string(&crate_json)
+            .map_err(|e| AutomationError::Storage(e.to_string()))?;
         Ok(CreateDocumentPayload::RoCrate { jsonld })
     }
 
-    fn dispatch(&mut self) -> Result<Next<StageOutcome>, AutoError> {
+    fn dispatch(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let pinned = self.pinned.as_ref().ok_or(IoError::Unfinished)?;
         let auth = self.auth.clone().ok_or(IoError::Unfinished)?;
         let actor = Actor {
@@ -236,7 +240,7 @@ impl DatasetStageOp {
                     &self.intent,
                     &msg,
                 )
-                .map_err(|e| AutoError::Storage(e.detail()))?;
+                .map_err(|e| AutomationError::Storage(e.detail()))?;
                 self.phase = DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
@@ -246,11 +250,11 @@ impl DatasetStageOp {
 
 impl Operation for DatasetStageOp {
     type Output = StageOutcome;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<StageOutcome>, AutoError> {
+    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let auth = automation_auth_for(&self.auto, &self.firing.spec, self.local.1)
-            .ok_or_else(|| AutoError::Conflict("automation has no active account".into()))?;
+            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
         self.auth = Some(auth);
         let begin = begin_in(
             AUTOMATION_INTENTS_KEYSPACE,
@@ -260,11 +264,11 @@ impl Operation for DatasetStageOp {
         Ok(Next::Call(IoCall::child(begin)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
         match std::mem::replace(&mut self.phase, DatasetPhase::Begin) {
             DatasetPhase::Begin => match result
                 .child::<Begun, StoreError>()?
-                .map_err(|e| AutoError::Storage(e.detail()))?
+                .map_err(|e| AutomationError::Storage(e.detail()))?
             {
                 Begun::Fresh => {
                     let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
@@ -287,7 +291,9 @@ impl Operation for DatasetStageOp {
                         .split_whitespace()
                         .next()
                         .and_then(|s| Ulid::from_string(s).ok())
-                        .ok_or_else(|| AutoError::Storage("invalid dataset receipt".into()))?;
+                        .ok_or_else(|| {
+                            AutomationError::Storage("invalid dataset receipt".into())
+                        })?;
                     Ok(Next::Done(StageOutcome::Dataset(doc_id)))
                 }
                 Begun::Changed | Begun::Unknown(_) => Ok(Next::Done(StageOutcome::NeedsAttention(
@@ -318,7 +324,7 @@ impl Operation for DatasetStageOp {
             DatasetPhase::Claim => {
                 let (pinned, claim) = result
                     .child::<(PinnedCreate, Claim), StoreError>()?
-                    .map_err(|e| AutoError::Storage(e.detail()))?;
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
                 self.pinned = Some(Box::new(pinned));
                 self.claim = claim;
                 self.dispatch()
@@ -363,7 +369,7 @@ impl Operation for DatasetStageOp {
                             &self.intent,
                             &msg,
                         )
-                        .map_err(|e| AutoError::Storage(e.detail()))?;
+                        .map_err(|e| AutomationError::Storage(e.detail()))?;
                         self.phase =
                             DatasetPhase::RecordIntent(StageOutcome::NeedsAttention(msg, None));
                         Ok(Next::Call(IoCall::Write(vec![row])))
@@ -380,7 +386,7 @@ impl Operation for DatasetStageOp {
                             &self.intent,
                             created_text(&doc_id, &Ulid::nil()),
                         )
-                        .map_err(|e| AutoError::Storage(e.detail()))?;
+                        .map_err(|e| AutomationError::Storage(e.detail()))?;
                         self.phase = DatasetPhase::RecordIntent(StageOutcome::Dataset(doc_id));
                         Ok(Next::Call(IoCall::Write(vec![row])))
                     }

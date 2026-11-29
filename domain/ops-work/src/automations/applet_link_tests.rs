@@ -24,11 +24,11 @@ use ulid::Ulid;
 
 use super::{AppletLinkTarget, LinkAppletOperation, WriteLinkOperation};
 use crate::applets::AppletError;
-use crate::automations::AutoError;
-use crate::automations::change::AutoChange;
+use crate::automations::AutomationError;
+use crate::automations::change::AutomationChange;
 use crate::automations::diff::DiffAutoOperation;
 use crate::automations::flow_tests::Env;
-use crate::automations::lifecycle::ChangeAutoOperation;
+use crate::automations::lifecycle::ChangeAutomationOperation;
 use crate::automations::matcher::MatchEventsOperation;
 
 fn sample_applet(env: &Env, applet_id: Ulid, slug: &str, access: Access) -> Applet {
@@ -136,7 +136,7 @@ fn steps_link_phases() {
     ))));
     assert!(matches!(
         refused,
-        Err(AutoError::FeatureOff(Feature::Automations, _))
+        Err(AutomationError::FeatureOff(Feature::Automations, _))
     ));
 
     // Enabled features advance to the transactional WriteLinkOperation child.
@@ -199,7 +199,7 @@ fn steps_link_phases() {
         Some(applet.to_bytes().unwrap().into()),
         Some(other_group.to_bytes().unwrap().into()),
     ]));
-    assert!(matches!(cross_group, Err(AutoError::Invalid(_))));
+    assert!(matches!(cross_group, Err(AutomationError::Invalid(_))));
 
     // Public applet + freshly approved wildcard automation without outside input fails in-tx.
     let mut public_applet = applet;
@@ -217,7 +217,7 @@ fn steps_link_phases() {
         Some(public_applet.to_bytes().unwrap().into()),
         Some(wildcard_auto.to_bytes().unwrap().into()),
     ]));
-    assert!(matches!(stale_err, Err(AutoError::Conflict(_))));
+    assert!(matches!(stale_err, Err(AutomationError::Conflict(_))));
 }
 
 #[test]
@@ -228,7 +228,7 @@ fn steps_gate_phases() {
 
     use crate::automations::change::WriteAutoOperation;
     use crate::automations::control::{DecideStageOperation, ResumeFiringOperation};
-    use crate::automations::firing_commit::FiringTxResult;
+    use crate::automations::firing_commit::FiringCommitResult;
     use crate::automations::start::{StartEventsOperation, StartManualOperation};
 
     let realm = aruna_core::structs::identity::realm::RealmId([6; 32]);
@@ -308,9 +308,9 @@ fn steps_gate_phases() {
         Ok(Next::Call(IoCall::Child(_)))
     ));
     assert!(matches!(
-        manual_op.next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            manual_auto.clone()
-        )))),
+        manual_op.next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(manual_auto.clone())
+        ))),
         Ok(Next::Call(IoCall::Child(_)))
     ));
     let manual_off = manual_op.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
@@ -318,7 +318,7 @@ fn steps_gate_phases() {
     ))));
     assert!(matches!(
         manual_off,
-        Err(AutoError::FeatureOff(Feature::Automations, _))
+        Err(AutomationError::FeatureOff(Feature::Automations, _))
     ));
 
     // 2. StartEventsOperation enforces Feature::Applets for applet-trigger automations.
@@ -326,38 +326,37 @@ fn steps_gate_phases() {
     let mut replay_op = StartEventsOperation::new(&auth, auto_id, node, vec![event_id]);
     replay_op.first().unwrap();
     replay_op
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            applet_auto,
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(applet_auto),
+        )))
         .unwrap();
     let replay_off = replay_op.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
         config_for(true, false),
     ))));
     assert!(matches!(
         replay_off,
-        Err(AutoError::FeatureOff(Feature::Applets, _))
+        Err(AutomationError::FeatureOff(Feature::Applets, _))
     ));
 
     // 3. ResumeFiringOperation enforces Feature::Automations after write access.
     let mut resume_op = ResumeFiringOperation::new(&auth, firing_id, node);
     resume_op.first().unwrap();
     resume_op
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>((
-            firing.clone(),
-            manual_auto.clone(),
-        )))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>((firing.clone(), manual_auto.clone())),
+        )))
         .unwrap();
     resume_op
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            manual_auto.clone(),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(manual_auto.clone()),
+        )))
         .unwrap();
     let resume_off = resume_op.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
         config_for(false, true),
     ))));
     assert!(matches!(
         resume_off,
-        Err(AutoError::FeatureOff(Feature::Automations, _))
+        Err(AutomationError::FeatureOff(Feature::Automations, _))
     ));
 
     // 4. DecideStageOperation checks Feature::Automations on approve, skips on reject.
@@ -365,10 +364,9 @@ fn steps_gate_phases() {
         DecideStageOperation::new(&auth, firing_id, "gate".into(), true, None, node);
     approve_stage.first().unwrap();
     approve_stage
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>((
-            firing.clone(),
-            manual_auto.clone(),
-        )))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>((firing.clone(), manual_auto.clone())),
+        )))
         .unwrap();
     assert!(matches!(
         approve_stage.next(IoResult::Child(ChildOutcome::new(Ok::<
@@ -382,17 +380,16 @@ fn steps_gate_phases() {
     )));
     assert!(matches!(
         stage_off,
-        Err(AutoError::FeatureOff(Feature::Automations, _))
+        Err(AutomationError::FeatureOff(Feature::Automations, _))
     ));
 
     let mut reject_stage =
         DecideStageOperation::new(&auth, firing_id, "gate".into(), false, None, node);
     reject_stage.first().unwrap();
     reject_stage
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>((
-            firing.clone(),
-            manual_auto,
-        )))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>((firing.clone(), manual_auto)),
+        )))
         .unwrap();
     // Reject skips Config and commits directly, finishing on the transaction child outcome.
     let reject_next = reject_stage
@@ -404,10 +401,10 @@ fn steps_gate_phases() {
     assert!(matches!(reject_next, Next::Call(IoCall::Child(_))));
     let reject_done = reject_stage
         .next(IoResult::Child(ChildOutcome::new(Ok::<
-            FiringTxResult,
-            AutoError,
+            FiringCommitResult,
+            AutomationError,
         >(
-            FiringTxResult {
+            FiringCommitResult {
                 firing: firing.clone(),
                 changed: true,
                 claimed: false,
@@ -425,12 +422,12 @@ fn steps_gate_phases() {
     };
     let manual_with_pending = make_auto(manual_spec.clone(), Some(pending_applet));
     let mut resume_manual =
-        ChangeAutoOperation::new(&auth, (auto_id, None), AutoChange::Resume, node);
+        ChangeAutomationOperation::new(&auth, (auto_id, None), AutomationChange::Resume, node);
     resume_manual.first().unwrap();
     resume_manual
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            manual_with_pending.clone(),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(manual_with_pending.clone()),
+        )))
         .unwrap();
     // Applets off: Resume still proceeds because active auto.spec is manual-only.
     let resume_allowed =
@@ -440,19 +437,19 @@ fn steps_gate_phases() {
     assert!(matches!(resume_allowed, Ok(Next::Call(IoCall::Child(_)))));
 
     // Applets off: Approve and RequestApproval are refused because pending.spec uses applets.
-    for change in [AutoChange::Approve, AutoChange::RequestApproval] {
-        let mut op = ChangeAutoOperation::new(&auth, (auto_id, None), change, node);
+    for change in [AutomationChange::Approve, AutomationChange::RequestApproval] {
+        let mut op = ChangeAutomationOperation::new(&auth, (auto_id, None), change, node);
         op.first().unwrap();
-        op.next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            manual_with_pending.clone(),
-        ))))
+        op.next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(manual_with_pending.clone()),
+        )))
         .unwrap();
         let refused = op.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
             config_for(true, false),
         ))));
         assert!(matches!(
             refused,
-            Err(AutoError::FeatureOff(Feature::Applets, _))
+            Err(AutomationError::FeatureOff(Feature::Applets, _))
         ));
     }
 
@@ -464,12 +461,12 @@ fn steps_gate_phases() {
     };
     let applet_with_pending = make_auto(applet_spec, Some(pending_manual));
     let mut resume_applet =
-        ChangeAutoOperation::new(&auth, (auto_id, None), AutoChange::Resume, node);
+        ChangeAutomationOperation::new(&auth, (auto_id, None), AutomationChange::Resume, node);
     resume_applet.first().unwrap();
     resume_applet
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            applet_with_pending.clone(),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(applet_with_pending.clone()),
+        )))
         .unwrap();
     let resume_refused =
         resume_applet.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
@@ -477,17 +474,21 @@ fn steps_gate_phases() {
         ))));
     assert!(matches!(
         resume_refused,
-        Err(AutoError::FeatureOff(Feature::Applets, _))
+        Err(AutomationError::FeatureOff(Feature::Applets, _))
     ));
 
     // Applets off: RequestApproval and Approve allow a pending manual spec and bind revision.
-    let mut request_manual =
-        ChangeAutoOperation::new(&auth, (auto_id, None), AutoChange::RequestApproval, node);
+    let mut request_manual = ChangeAutomationOperation::new(
+        &auth,
+        (auto_id, None),
+        AutomationChange::RequestApproval,
+        node,
+    );
     request_manual.first().unwrap();
     request_manual
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            applet_with_pending.clone(),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(applet_with_pending.clone()),
+        )))
         .unwrap();
     let request_ok = request_manual.next(IoResult::Child(ChildOutcome::new(
         Ok::<_, GetConfigError>(config_for(true, false)),
@@ -496,12 +497,12 @@ fn steps_gate_phases() {
     assert_eq!(request_manual.expected_revision(), Some(2));
 
     let mut approve_manual =
-        ChangeAutoOperation::new(&auth, (auto_id, None), AutoChange::Approve, node);
+        ChangeAutomationOperation::new(&auth, (auto_id, None), AutomationChange::Approve, node);
     approve_manual.first().unwrap();
     approve_manual
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            applet_with_pending.clone(),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(applet_with_pending.clone()),
+        )))
         .unwrap();
     let approve_admin =
         approve_manual.next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
@@ -516,7 +517,7 @@ fn steps_gate_phases() {
     rejected_auto.revision = 3;
     let mut write_op = WriteAutoOperation::new(
         (auto_id, approve_manual.expected_revision()),
-        AutoChange::Approve,
+        AutomationChange::Approve,
         auth.user_id,
         realm,
     );
@@ -525,7 +526,7 @@ fn steps_gate_phases() {
         Some(rejected_auto.to_bytes().unwrap().into()),
         None,
     ]));
-    assert!(matches!(write_conflict, Err(AutoError::Conflict(_))));
+    assert!(matches!(write_conflict, Err(AutomationError::Conflict(_))));
 }
 
 #[tokio::test]
@@ -589,7 +590,7 @@ async fn guards_wildcard_applets() {
     )
     .await;
     assert!(
-        matches!(blocked, Err(AutoError::Conflict(_))),
+        matches!(blocked, Err(AutomationError::Conflict(_))),
         "expected Conflict linking public applet without allow_outside_input, got {blocked:?}"
     );
 
@@ -652,10 +653,10 @@ async fn guards_wildcard_applets() {
     let mut outside_spec = spec;
     outside_spec.scope.allow_outside_input = true;
     let pending = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.member,
             (automation.automation_id, Some(automation.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(outside_spec),
@@ -670,10 +671,10 @@ async fn guards_wildcard_applets() {
     assert!(pending.pending.is_some());
     assert!(!pending.spec.scope.allow_outside_input);
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (automation.automation_id, Some(pending.revision)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             env.node,
         ),
         &env.ctx,
