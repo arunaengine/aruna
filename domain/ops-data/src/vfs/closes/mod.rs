@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod drain;
 mod enqueue;
 mod retry;
 mod store;
@@ -27,6 +28,7 @@ use super::publish::CloseOutcome;
 use super::{VfsError, vfs_call, vfs_event};
 use crate::replication::live_queue::CompletePutInput;
 
+pub use drain::{DrainClosesOperation, DrainClosesOutcome};
 pub use enqueue::EnqueueCloseOperation;
 pub use retry::{RetryCloseOperation, RetryCloseOutcome};
 pub use store::SettlePublishOperation;
