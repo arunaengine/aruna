@@ -227,24 +227,51 @@ mod tests {
         assert!(matches!(longer.first(), Err(AdmitQueryError::Denied(_))));
     }
 
+    /// A token that expired at second 1000, long before the reads below.
     fn token() -> aruna_core::structs::storage::backend_import::TokenGrant {
         aruna_core::structs::storage::backend_import::TokenGrant {
             token_hash: "t".to_string(),
             issuer: RealmId::from_bytes([1; 32]),
-            issued_at_secs: 0,
-            expires_at_secs: 0,
+            issued_at_secs: 1,
+            expires_at_secs: 1_000,
             via: None,
         }
     }
 
+    /// The lasting check's verdict at second `now` against a realm config with `revoked`.
+    fn lasting_verdict(revoked: bool, now: u64) -> bool {
+        use aruna_core::structs::identity::realm::{RealmConfigDocument, TokenRevocation};
+        let realm = RealmId::from_bytes([1; 32]);
+        let user = UserId::local(Ulid(5), realm);
+        let mut config = RealmConfigDocument::new(realm, Vec::new(), 2);
+        if revoked {
+            config.revoked_tokens.push(TokenRevocation {
+                token_hash: "t".to_string(),
+                expires_at: aruna_core::auth::token_revocation_expiry(1_000),
+            });
+        }
+        let actor = aruna_core::structs::identity::auth::Actor {
+            node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+            user_id: user,
+            realm_id: realm,
+        };
+        let row = IoResult::Values(vec![Some(config.to_bytes(&actor).unwrap().into())]);
+        let mut check = GrantValidOperation::new(&token(), &user).lasting();
+        check.stamp(now * 1000);
+        check.first().unwrap();
+        matches!(check.next(row), Ok(Next::Done(true)))
+    }
+
     #[test]
     fn jobs_outlive_tokens() {
-        // A job's reads recheck its token for revocation past the token's own lifetime, and a
-        // job never writes; a caller's request ends with its token.
+        // A job's reads recheck its token past the token's own lifetime: an expired token that
+        // was never revoked still reads, a revoked one stays refused, and a job never writes.
         let mut job = AdmitQueryOperation::new(grant(GrantOwner::Job(token())), read("runs/a.csv"));
         job.stamp(50);
         let check = GrantValidOperation::new(&token(), &job.grant.auth.user_id).lasting();
         assert_eq!(job.first(), Ok(Next::Call(IoCall::child(check))));
+        assert!(lasting_verdict(false, 5_000));
+        assert!(!lasting_verdict(true, 5_000));
         assert_eq!(job.next(bearer(Ok(false))), Err(AdmitQueryError::Revoked));
         let mut write = read("runs/a.csv");
         write.write = true;

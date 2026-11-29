@@ -1123,7 +1123,11 @@ async fn accepts_onboarded_origin() {
         1,
         AdminDocumentOperation::ConfigTokenRevoked {
             token_hash: aruna_core::auth::bearer_token_hash("long-token"),
-            expires_at: unix_timestamp_secs() + MAX_TOKEN_LIFETIME + REVOCATION_GRACE_SECS + 3_600,
+            expires_at: unix_timestamp_secs()
+                + MAX_TOKEN_LIFETIME
+                + aruna_core::auth::LASTING_GRANT_SECS
+                + REVOCATION_GRACE_SECS
+                + 3_600,
             token_owner: attacker.user_id,
         },
     );

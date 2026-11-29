@@ -495,10 +495,11 @@ async fn deactivation_ends_credential() -> TestResult<()> {
         .await?;
     assert_eq!(status.status(), StatusCode::NO_CONTENT);
 
-    // Judged past the 366 day window the cutoff is gone, so a sweep then finds nothing; the
-    // keys must be deleted before. A refused request deletes its key at once.
+    // Judged past its window the cutoff is gone, so a sweep then finds nothing; the keys must be
+    // deleted before. A refused request deletes its key at once.
     let now = aruna_clock::unix_timestamp_secs();
-    let later = now + MAX_TOKEN_LIFETIME + REVOCATION_GRACE_SECS + 1;
+    let window = MAX_TOKEN_LIFETIME + aruna_core::auth::LASTING_GRANT_SECS;
+    let later = now + window + REVOCATION_GRACE_SECS + 1;
     let node_id = seed.net.node_id();
     let sweep = |now| {
         CutoffSweepOperation::new(CutoffSweepConfig {

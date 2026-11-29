@@ -1411,7 +1411,7 @@ mod tests {
             RevokeTokenOperation::new(revocation(
                 &actor,
                 &bearer_token_hash("long-expiry"),
-                1_000 + MAX_TOKEN_LIFETIME + 301,
+                1_000 + MAX_TOKEN_LIFETIME + aruna_core::auth::LASTING_GRANT_SECS + 301,
                 1_000,
             )),
             &context,

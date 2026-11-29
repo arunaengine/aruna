@@ -118,7 +118,7 @@ impl RevokeSessionOperation {
             RevokeTokenConfig {
                 actor: self.actor.clone(),
                 token_hash: session.token_hash,
-                expires_at: session.expires_at,
+                expires_at: aruna_core::auth::token_revocation_expiry(session.expires_at),
                 token_owner: session.user_id,
                 admission: match session.user_id == self.actor.user_id {
                     true => RevokeTokenAdmission::SelfService,
