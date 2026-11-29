@@ -522,49 +522,72 @@ impl ArunaSmbBackend {
         }
     }
 
-    /// Hands a transiently failed close to one background retry, so a pending delete it left
-    /// never wedges the name once the SMB handle is gone. `publish` is the attempt it settles.
-    pub(super) fn queue_pending(
+    /// Durably enqueues a transiently failed close (sealing any dirty volatile overlay first) so
+    /// the `DrainVfsCloses` timer finishes it even across process restarts.
+    pub(super) async fn queue_pending(
         &self,
         open: FileOpen,
-        marker: Option<PutObjectConfig>,
-        publish: Option<PublishRetry>,
-    ) {
-        let key = (
-            BucketScope::new(open.bucket.clone(), open.incarnation),
-            open.open_id,
-        );
-        let entry = Arc::new(PendingDelete {
-            open,
-            marker: Mutex::new(marker),
-            gate: tokio::sync::Mutex::new(()),
-            publish: Mutex::new(publish),
-        });
-        {
-            let mut pending = self.pending.lock();
-            if pending.contains_key(&key) {
-                return;
-            }
-            pending.insert(key.clone(), Arc::clone(&entry));
+        prior: Option<PublishAttempt>,
+    ) -> Result<(), BackendError> {
+        let now_ms = aruna_clock::unix_timestamp_millis();
+        let record = PendingCloseRecord {
+            scope: BucketScope::new(open.bucket, open.incarnation),
+            open_id: open.open_id,
+            instance_id: open.instance_id,
+            boot_generation: 0,
+            identity: open.identity,
+            key: open.key,
+            kind: open.kind,
+            access_key: open.access_key,
+            write: open.write,
+            delete_on_close: open.delete_on_close,
+            delete_pending: false,
+            disposition_owner: None,
+            version_id: open.version_id,
+            owner_user: open.owner.user,
+            auth: open.auth,
+            group_id: open.info.group_id,
+            sealed_checkpoint: None,
+            prior_publish: prior,
+            attempts: 0,
+            next_at_ms: now_ms,
+            generation: 0,
+            lease_until_ms: 0,
+        };
+        let bucket = record.scope.bucket.clone();
+        let open_id = record.open_id;
+        let instance_id = record.instance_id;
+        let enqueue = EnqueueCloseOperation::new((self.node_id, self.realm_id), record, now_ms);
+        if let Err(error) = drive(enqueue, &self.driver).await {
+            tracing::error!(
+                %bucket,
+                %open_id,
+                instance_id,
+                error = %error,
+                "Failed to enqueue durable pending SMB close"
+            );
+            return Err(vfs_failure(error));
         }
-        let (runner, pending) = (self.close_runner(), Arc::clone(&self.pending));
-        let stop = self.stop.clone();
-        tokio::spawn(finish_pending(runner, pending, stop, key, entry));
+        Ok(())
     }
 
-    /// Retries every pending close in `scope` now; true when one ended, so a refused open
-    /// may try again.
+    /// Retries every pending close in `scope` now; true when one ended, so a refused open may
+    /// try again.
     pub(super) async fn drain_pending(&self, scope: &BucketScope) -> bool {
-        let entries: Vec<_> = (self.pending.lock().iter())
-            .filter(|(key, _)| key.0 == *scope)
-            .map(|(key, entry)| (key.clone(), Arc::clone(entry)))
-            .collect();
-        let runner = self.close_runner();
-        let mut ended = false;
-        for (key, entry) in entries {
-            ended |= try_pending(&runner, &self.pending, &key, &entry).await;
+        let now_ms = aruna_clock::unix_timestamp_millis();
+        let drain = DrainClosesOperation::for_scope(
+            scope.clone(),
+            now_ms,
+            (self.node_id, self.realm_id),
+            node_routing(&self.driver),
+        );
+        match drive(drain, &self.driver).await {
+            Ok(outcome) => outcome.ended,
+            Err(error) => {
+                warn!(error = %error, "Failed to drain durable pending SMB closes");
+                false
+            }
         }
-        ended
     }
 
     /// The routed, quota-bounded write of `prepared` for `user` into the open's bucket.
@@ -574,7 +597,41 @@ impl ArunaSmbBackend {
         bucket: (&str, &BucketInfo),
         prepared: Prepared,
     ) -> Result<PutObjectConfig, BackendError> {
-        self.close_runner().put_config(user, bucket, prepared).await
+        let (name, info) = bucket;
+        let prepare = PreparePutOperation::new(PreparePutInput {
+            realm_id: self.realm_id,
+            node_id: self.node_id,
+            user_id: user,
+            bucket: name.to_string(),
+            key: prepared.key,
+            content_length: prepared.length,
+            exists: prepared.exists,
+            preassigned_version_id: prepared.version_id,
+            routing: node_routing(&self.driver),
+        })
+        .with_bucket(info.clone());
+        let out = drive(prepare, &self.driver)
+            .await
+            .map_err(|error| BackendError::Internal(error.to_string()))?;
+        Ok(out.into_config(Some(prepared.body)))
+    }
+
+    /// The zero-length marker write a final delete hands to its removal, which names the parent
+    /// and writes as the disposition owner from the live instance itself.
+    async fn marker_template(&self, open: &FileOpen) -> Result<PutObjectConfig, BackendError> {
+        let prepared = Prepared {
+            key: String::new(),
+            body: BackendStream::empty(),
+            length: 0,
+            exists: false,
+            version_id: None,
+        };
+        self.put_config(
+            open.owner.user,
+            (open.bucket.as_str(), &open.info),
+            prepared,
+        )
+        .await
     }
 
     /// The durable checkpoint row an NFS writer keeps for the instance, as it reads now.
@@ -583,8 +640,64 @@ impl ArunaSmbBackend {
         open: &FileOpen,
         summary: &InstanceSummary,
     ) -> Result<Option<NfsStageRecord>, BackendError> {
-        let runner = self.close_runner();
-        runner.live_stage(open, summary).await.map_err(vfs_failure)
+        let (Some(handle_id), Some(_)) = (summary.handle_id, summary.stage_id) else {
+            return Ok(None);
+        };
+        let scope = BucketScope::new(open.bucket.clone(), open.incarnation);
+        drive(LiveStageOperation::new(scope, handle_id), &self.driver)
+            .await
+            .map_err(vfs_failure)
+    }
+
+    /// A read of the open's effective image over `version_id` as its own writer, which
+    /// byte-range locks never refuse.
+    fn image_read(&self, open: &FileOpen, version_id: Option<Ulid>) -> ReadInput {
+        ReadInput {
+            context: self.open_context(open),
+            key: open.key.clone(),
+            instance_id: Some(open.instance_id),
+            version_id,
+            offset: 0,
+            length: 0,
+            lock_check: ReadLockCheck::Bypass,
+        }
+    }
+
+    /// The `size` bytes `input` reads, each chunk read only when the write consumes it.
+    fn image(&self, input: ReadInput, size: u64) -> ByteStream {
+        let driver = self.driver.clone();
+        checked_body(size, move |offset, length| {
+            let (driver, mut input) = (driver.clone(), input.clone());
+            input.offset = offset;
+            input.length = length;
+            async move {
+                let read = drive(VfsReadOperation::new(input), &driver).await;
+                read.map(|read| Bytes::from(read.data))
+            }
+        })
+    }
+
+    /// Closes `open` with its prepared parts; a retry whose open is gone finds the instance.
+    async fn run_close(
+        &self,
+        open: &FileOpen,
+        parts: CloseParts,
+    ) -> Result<CloseOutcome, VfsError> {
+        let node = (self.realm_id, self.node_id);
+        let input = CloseInput {
+            context: share_context(node, &open.access_key, &open.bucket, open.incarnation),
+            scope: BucketScope::new(open.bucket.clone(), open.incarnation),
+            open_id: open.open_id,
+            publish: parts.publish,
+            stage: parts.stage,
+        };
+        let mut close = VfsCloseOperation::new(input)
+            .with_instance(open.instance_id)
+            .with_keep_delete();
+        if let Some(put) = parts.marker {
+            close = close.with_parent_marker(put);
+        }
+        drive(close, &self.driver).await
     }
 
     /// The exact committed version `version_id` of `key`, else its head, with its length.
@@ -648,14 +761,53 @@ impl ArunaSmbBackend {
         Ok(())
     }
 
-    /// The publication of an open's dirty stage and its live checkpoint row.
+    /// The publication of an open's dirty stage and its live checkpoint row, prepared outside
+    /// the namespace permit. It fences the edit generation it read against later writes.
     async fn prepare(
         &self,
         open: &FileOpen,
         summary: &InstanceSummary,
         stage: Option<NfsStageRecord>,
     ) -> Result<(PublishInput, PutObjectConfig), BackendError> {
-        self.close_runner().prepare(open, summary, stage).await
+        let version_id = summary.base_version.or(open.version_id);
+        let base = match &summary.identity {
+            HandleIdentity::File(FileIdentity::Committed { life_id }) => StageBase::Committed {
+                version_id: version_id.ok_or(BackendError::Busy)?,
+                life_id: *life_id,
+            },
+            HandleIdentity::File(FileIdentity::Unpublished { token, predecessor }) => {
+                StageBase::Unpublished {
+                    token: *token,
+                    predecessor: *predecessor,
+                }
+            }
+            HandleIdentity::Directory(_) => return Err(BackendError::IsDirectory),
+        };
+        let size = summary.logical_size;
+        let prepared = Prepared {
+            key: summary.key.clone(),
+            body: self.image(self.image_read(open, version_id), size),
+            length: size,
+            exists: matches!(base, StageBase::Committed { .. }),
+            version_id: None,
+        };
+        let bucket = (open.bucket.as_str(), &open.info);
+        let put = self.put_config(open.owner.user, bucket, prepared).await?;
+        let input = PublishInput {
+            context: self.open_context(open),
+            instance_id: open.instance_id,
+            key: summary.key.clone(),
+            handle_id: summary.handle_id,
+            base,
+            replaces: false,
+            stage,
+            logical_size: size,
+            attempt_id: Ulid::generate(),
+            updates: Vec::new(),
+            expected_edit: Some(summary.edit_generation),
+            require_writerless: false,
+        };
+        Ok((input, put))
     }
 
     /// Every open of the instance continues from the published version.
@@ -730,7 +882,7 @@ impl ArunaSmbBackend {
         parts: &mut CloseParts,
     ) -> Result<(), BackendError> {
         parts.stage = self.live_stage(open, summary).await?;
-        if owns_publish(open, summary) {
+        if owns_publish(open.write, open.delete_on_close, summary) {
             let stage = parts.stage.clone();
             parts.publish = Some(self.prepare(open, summary, stage).await?);
         }
@@ -738,8 +890,9 @@ impl ArunaSmbBackend {
     }
 
     /// Closes one open. The last dirty writer brings its prepared publication; a pending
-    /// delete is completed inside the close as its disposition owner.
-    pub(super) async fn close_file(&self, open: FileOpen) -> Result<FileInfo, BackendError> {
+    /// delete is completed inside the close as its disposition owner. Retains handle ownership
+    /// if a required durable handoff itself fails to commit.
+    pub(super) async fn close_file(&self, open: FileOpen) -> CloseHandoff {
         let mut parts = CloseParts::default();
         let mut failure = None;
         let mut time = open.version_id;
@@ -755,48 +908,74 @@ impl ArunaSmbBackend {
             Ok(None) => {}
             Err(error) => failure = Some(error),
         }
-        let publish = parts.publish.as_ref().map(retry_of);
-        // Retry in the background if the marker template fails so a final delete never lacks it.
-        let put = match self.close_runner().marker_template(&open).await {
+        let publish = parts.publish.as_ref().map(attempt_of);
+        // Enqueue durable retry if the marker template fails so a final delete never lacks it.
+        let put = match self.marker_template(&open).await {
             Ok(put) => put,
             Err(error) => {
-                self.queue_pending(open, None, None);
-                return Err(error);
+                return match self.queue_pending(open, None).await {
+                    Ok(()) => CloseHandoff::HandedOff(error),
+                    Err(handoff) => CloseHandoff::Retained(handoff),
+                };
             }
         };
-        let marker = Some(marker_copy(&put, None));
         parts.marker = Some(put);
         let size = parts.size;
-        let outcome = match self.close_runner().run_close(&open, parts).await {
+        let (opened_ms, kind) = (open.opened_ms, object_kind(open.kind));
+        let outcome = match self.run_close(&open, parts).await {
             Ok(outcome) => outcome,
             Err(error) => {
-                // The SMB handle is gone already; the backend finishes the close itself.
                 if is_transient_close(&error) {
-                    self.queue_pending(open, marker, publish);
+                    return match self.queue_pending(open, publish).await {
+                        Ok(()) => CloseHandoff::HandedOff(vfs_failure(error)),
+                        Err(handoff) => CloseHandoff::Retained(handoff),
+                    };
                 }
-                return Err(vfs_failure(error));
+                return CloseHandoff::HandedOff(vfs_failure(error));
             }
         };
-        match outcome {
-            CloseOutcome::Published(published) => {
+        match (outcome, open.delete_on_close) {
+            (CloseOutcome::Published(published), _) => {
                 self.published(&open, &published);
                 time = Some(published.version_id);
             }
-            CloseOutcome::Closed | CloseOutcome::Deleted | CloseOutcome::Discarded => {}
+            (CloseOutcome::Closed | CloseOutcome::Deleted | CloseOutcome::Discarded, _) => {}
+            // Persist deferred delete obligations before acknowledging a foreground SMB close.
+            (CloseOutcome::DeleteDeferred, _) | (CloseOutcome::Pending, true) => {
+                if let Err(handoff) = self.queue_pending(open, None).await {
+                    return CloseHandoff::Retained(handoff);
+                }
+                if let Some(cause) = failure {
+                    return CloseHandoff::HandedOff(cause);
+                }
+                let time = time.map_or(opened_ms, |id| id.timestamp_ms());
+                return CloseHandoff::Finished(file_info(kind, size, time, false));
+            }
+            (CloseOutcome::RetainedPending(_), _) => {
+                return match self.queue_pending(open, None).await {
+                    Ok(()) => CloseHandoff::HandedOff(BackendError::Denied),
+                    Err(handoff) => CloseHandoff::Retained(handoff),
+                };
+            }
             // A detached instance has no name left to publish to; a read-only open leaves
             // publication (and any scheduled quota retry) to its writer.
-            CloseOutcome::Pending if detached || !open.write => {}
-            CloseOutcome::QuotaBlocked => return Err(BackendError::DiskFull),
-            CloseOutcome::Retained(_) => return Err(BackendError::Denied),
-            // The backend keeps the close and publishes the dirty bytes on a later retry.
-            CloseOutcome::Pending => {
-                self.queue_pending(open, marker, None);
+            (CloseOutcome::Pending, false) if detached || !open.write => {}
+            (CloseOutcome::QuotaBlocked, _) => {
+                return CloseHandoff::HandedOff(BackendError::DiskFull);
+            }
+            (CloseOutcome::Retained(_), _) => return CloseHandoff::HandedOff(BackendError::Denied),
+            // Enqueue durable retry so dirty bytes publish even across restarts.
+            (CloseOutcome::Pending, false) => {
                 let unpublished = BackendError::Internal("dirty bytes stay unpublished".into());
-                return Err(failure.unwrap_or(unpublished));
+                let cause = failure.unwrap_or(unpublished);
+                return match self.queue_pending(open, None).await {
+                    Ok(()) => CloseHandoff::HandedOff(cause),
+                    Err(handoff) => CloseHandoff::Retained(handoff),
+                };
             }
         }
         let time = time.map_or(open.opened_ms, |id| id.timestamp_ms());
-        Ok(file_info(object_kind(open.kind), size, time, false))
+        CloseHandoff::Finished(file_info(object_kind(open.kind), size, time, false))
     }
 
     /// Renames the open object, keeping the open. A same-parent case change keeps the new
@@ -868,14 +1047,13 @@ impl ArunaSmbBackend {
             stage: self.live_stage(open, &summary).await?,
             source_version: copied.map(|(version_id, _)| version_id),
         };
-        let runner = self.close_runner();
         let moved = match (&summary.identity, copied) {
             (HandleIdentity::File(_), Some((version_id, size))) => {
-                let mut read = runner.image_read(open, Some(version_id));
+                let mut read = self.image_read(open, Some(version_id));
                 read.instance_id = None;
                 Some(Prepared {
                     key: to.clone(),
-                    body: runner.image(read, size),
+                    body: self.image(read, size),
                     length: size,
                     exists,
                     version_id: Some(attempt_id),
@@ -883,7 +1061,7 @@ impl ArunaSmbBackend {
             }
             (HandleIdentity::File(_), None) if replaces => Some(Prepared {
                 key: to.clone(),
-                body: runner.image(runner.image_read(open, None), summary.logical_size),
+                body: self.image(self.image_read(open, None), summary.logical_size),
                 length: summary.logical_size,
                 exists,
                 version_id: Some(attempt_id),
