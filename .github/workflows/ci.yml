@@ -763,7 +763,8 @@ jobs:
   # Builds the release binaries once for the cluster and compose start checks.
   release-build:
     name: Build release binaries
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 (glibc 2.39) stays within the distroless/cc-debian13 (glibc 2.41) floor.
+    runs-on: ubuntu-24.04
     # Hang cap for one release build, not a performance budget.
     timeout-minutes: 60
     env:
@@ -778,7 +779,7 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: release-smoke
+          shared-key: release-build-u24
 
       - name: Build the deployment binaries
         run: |
