@@ -363,7 +363,8 @@ impl Operation for CommitTableOperation {
                 }
             }
             Step::Claim(claim) => {
-                let row = result.values()?.into_iter().next().flatten();
+                let read = <[Option<Value>; 1]>::try_from(result.values()?);
+                let [row] = read.map_err(|_| retry("the job row read answered another shape"))?;
                 let row = claimed_row(row, claim.token).map_err(CommitTableError::Released)?;
                 self.guards
                     .push((JOB_KEYSPACE.to_string(), claim.key, Some(row)));

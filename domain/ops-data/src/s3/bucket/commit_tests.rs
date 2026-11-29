@@ -221,4 +221,9 @@ fn claims_read_last() {
         cancelled,
         Err(CommitTableError::Released(FinishError::Cancelled))
     );
+    let short = claiming().next(IoResult::Values(Vec::new()));
+    assert!(
+        matches!(short, Err(CommitTableError::Retry(_))),
+        "{short:?}"
+    );
 }
