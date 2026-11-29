@@ -434,11 +434,14 @@ impl OidcValidator {
             return identity;
         }
         let userinfo_email = trimmed_non_empty(claims.email.as_deref());
-        if identity.email.is_none() {
-            identity.email = userinfo_email.clone();
-        }
         if identity.verified_email.is_none() && email_verified(claims.email_verified.as_ref()) {
-            identity.verified_email = userinfo_email;
+            identity.verified_email = userinfo_email.clone();
+            if userinfo_email.is_some() {
+                identity.email = userinfo_email.clone();
+            }
+        }
+        if identity.email.is_none() {
+            identity.email = userinfo_email;
         }
         if identity.display_name.is_none() {
             identity.display_name = profile_display_name(

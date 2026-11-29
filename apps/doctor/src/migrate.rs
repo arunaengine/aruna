@@ -378,11 +378,12 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let mut removal = families::old_families(&specs, &evidence)?;
     // Queued publishes gain their incarnation first, so every outbox step below reads them.
     let mut unknown_rows = Vec::new();
+    let mut outbox_unknown = Vec::new();
     let incarnations = trailing::missing_fields::<DocumentOutboxRecord>(
         &db,
         &outbox_rows,
         trailing::OUTBOX,
-        &mut unknown_rows,
+        &mut outbox_unknown,
     )?;
     // Family keyspaces with the byte offset of the family in their keys.
     for (name, offset) in [
@@ -536,6 +537,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     relaid_rows.push((&consent_rows, PLAINTEXT_COPY_KEYSPACE, consents.rows));
     let announced = layouts::cleanup_rows(&db, &cleanup_rows)?.rows;
     relaid_rows.push((&cleanup_rows, BLOB_CLEANUP_KEYSPACE, announced));
+    let old_compute_outbox = compute::old_outbox(&db, &outbox_rows)?;
     let stale_rows: [layouts::KeyspaceRows<Vec<u8>>; 12] = [
         (
             &reservation_rows,
@@ -557,11 +559,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
             PLAN_EXPLAIN_KEYSPACE,
             compute::old_rows(&db, &explain_rows, compute::old_explain)?,
         ),
-        (
-            &outbox_rows,
-            SYNC_OUTBOX_KEYSPACE,
-            compute::old_outbox(&db, &outbox_rows)?,
-        ),
+        (&outbox_rows, SYNC_OUTBOX_KEYSPACE, old_compute_outbox),
         (
             &refresh_rows,
             REFRESH_JOB_KEYSPACE,
@@ -586,6 +584,40 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
             layouts::rebuild_progress(&db, &stats_rows)?,
         ),
     ];
+    // Outbox rows rewritten or dropped by later migrators are known shapes, not unknown rows.
+    let handled_outbox: std::collections::BTreeSet<String> = [
+        outbox
+            .rows
+            .iter()
+            .map(|(key, _)| key.as_slice())
+            .collect::<Vec<_>>(),
+        git_outbox
+            .rows
+            .iter()
+            .map(|(key, _)| key.as_slice())
+            .collect(),
+        removals
+            .rows
+            .iter()
+            .map(|(key, _)| key.as_slice())
+            .collect(),
+        install_writes
+            .rows
+            .iter()
+            .map(|(key, _)| key.as_slice())
+            .collect(),
+        info.outbox.iter().map(Vec::as_slice).collect(),
+        stale_rows[4].2.iter().map(Vec::as_slice).collect(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|key| row_note(SYNC_OUTBOX_KEYSPACE, key, "matches no known shape"))
+    .collect();
+    unknown_rows.extend(
+        outbox_unknown
+            .into_iter()
+            .filter(|note| !handled_outbox.contains(note)),
+    );
     let relaid_infos = (relaid_rows.iter())
         .find(|(_, space, _)| *space == NODE_INFO_KEYSPACE)
         .map_or(&[][..], |(_, _, rows)| &rows[..]);

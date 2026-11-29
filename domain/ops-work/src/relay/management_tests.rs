@@ -125,14 +125,14 @@ fn relays_user_registration() {
     assert_eq!(relay_route("POST", route, true), None);
 
     // Registration relays forbid redirects so access_token cannot be forwarded elsewhere.
-    let mut op = call(
+    let mut operation = call(
         MemberMethod::Post,
         "/access/users/register",
         &["https://mgmt-1.example.test", "https://mgmt-2.example.test"],
     );
-    let sent_fetch = sent(op.first());
+    let sent_fetch = sent(operation.first());
     assert!(sent_fetch.no_redirect);
-    let outcome = done(op.next(reply_of(307)));
+    let outcome = done(operation.next(reply_of(307)));
     assert_eq!(outcome.end, RelayEnd::Failed);
     assert_eq!(
         outcome.marks,

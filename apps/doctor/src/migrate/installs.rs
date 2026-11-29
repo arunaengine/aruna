@@ -21,10 +21,12 @@ use super::{Rewrites, decode_error, row_note};
 use crate::explorer::ExplorerError;
 
 /// Installs inside queued publishes: alpha.214 stored 21 fields, alpha.188 20, alpha.184 18.
-const INSTALL_LAYOUTS: [Layout; 3] = [
+const INSTALL_LAYOUTS: [Layout; 5] = [
     &[("PluginInstall", 21)],
     &[("PluginInstall", 20)],
     &[("PluginInstall", 18)],
+    &[("DocumentOutboxRecord", 9), ("PluginInstall", 20)],
+    &[("DocumentOutboxRecord", 9), ("PluginInstall", 18)],
 ];
 
 /// An install as alpha.184 stored it.
@@ -540,6 +542,7 @@ mod tests {
         write(&path, SYNC_OUTBOX_KEYSPACE, vec![(b"alpha214", old)]);
         let output = migrate_output(database).unwrap();
         assert_eq!(output.outbox_installs_rewritten, 1);
+        assert!(output.unknown_rows.is_empty(), "{:?}", output.unknown_rows);
         let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
         let migrated: DocumentOutboxRecord =
             postcard::from_bytes(&rows[b"alpha214".as_slice()]).unwrap();
@@ -548,6 +551,21 @@ mod tests {
             migrate_output(database).unwrap().outbox_installs_rewritten,
             0
         );
+
+        // Verify the CLI entrypoint exits cleanly on the first run for a local queued write.
+        let cli_temp = tempfile::tempdir().unwrap();
+        let cli_path = cli_temp.path().join("db");
+        let (_, cli_old) = make(None);
+        write(&cli_path, SYNC_OUTBOX_KEYSPACE, vec![(b"cli214", cli_old)]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(super::super::migrate(
+                cli_path.to_str().unwrap().to_string(),
+                None,
+            ))
+            .unwrap();
 
         let signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(b"alpha214");
         let (_, relayed) = make(Some(signature));

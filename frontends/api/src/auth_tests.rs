@@ -2001,9 +2001,9 @@ async fn enriches_from_userinfo() {
             };
             let doc = broken_doc.clone();
             tokio::spawn(async move {
-                let mut req = [0u8; 2048];
-                let n = socket.read(&mut req).await.unwrap_or(0);
-                let head = String::from_utf8_lossy(&req[..n]);
+                let mut request_buffer = [0u8; 2048];
+                let read = socket.read(&mut request_buffer).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&request_buffer[..read]);
                 if head.starts_with("GET /.well-known/openid-configuration") {
                     let reply = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
