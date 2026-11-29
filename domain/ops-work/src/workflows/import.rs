@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
@@ -27,6 +27,7 @@ use aruna_core::structs::execution::workflow::{
     WorkflowRecord, WorkflowVersionRecord, WorkflowVisibility, version_key, workflow_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_core::types::GroupId;
 use aruna_core::workflow::source_digest;
@@ -48,8 +49,8 @@ use ulid::Ulid;
 
 use super::{
     Access, CatalogError, CheckReport, GraphView, GroupAccessOperation, MAX_SOURCE_BYTES, Need,
-    ScanOperation, WorkflowAccessOperation, access_answer, diagnostic, preflight_answer,
-    preflight_call, refused, scan_answer, to_text,
+    ScanOperation, WorkflowAccessOperation, access_answer, diagnostic, feature_answer,
+    feature_call, preflight_answer, preflight_call, refused, scan_answer, to_text,
 };
 
 /// The entry file of a composed workflow.
@@ -1055,6 +1056,7 @@ impl Operation for StoreVersionOperation {
 #[derive(Debug, PartialEq)]
 enum CreateStage {
     Access,
+    Feature,
     Prepare,
     Store,
 }
@@ -1064,6 +1066,7 @@ enum CreateStage {
 pub struct CreateWorkflowOperation {
     auth: AuthContext,
     node_id: NodeId,
+    disabled_features: BTreeSet<Feature>,
     input: Option<NewWorkflow>,
     record: Option<WorkflowRecord>,
     ids: IdMint,
@@ -1076,12 +1079,18 @@ impl CreateWorkflowOperation {
         Self {
             auth: auth.clone(),
             node_id,
+            disabled_features: BTreeSet::new(),
             input: Some(input),
             record: None,
             ids: IdMint::default(),
             now_ms: 0,
             stage: CreateStage::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 }
 
@@ -1101,12 +1110,22 @@ impl Operation for CreateWorkflowOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<Created>, CatalogError> {
         match self.stage {
             CreateStage::Access => {
-                let input = self.input.take().ok_or(IoError::Unfinished)?;
+                let group_id = self.input.as_ref().ok_or(IoError::Unfinished)?.group_id;
                 let access: Access =
-                    (access_answer(result)?.get(&input.group_id).copied()).unwrap_or_default();
+                    (access_answer(result)?.get(&group_id).copied()).unwrap_or_default();
                 if !access.write {
                     return Err(CatalogError::Forbidden);
                 }
+                self.stage = CreateStage::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    group_id,
+                    &self.disabled_features,
+                )))
+            }
+            CreateStage::Feature => {
+                feature_answer(result)?;
+                let input = self.input.take().ok_or(IoError::Unfinished)?;
                 let prepare = PrepareVersionOperation::new(
                     (&self.auth, self.node_id),
                     input.group_id,
@@ -1173,7 +1192,9 @@ impl Operation for CreateWorkflowOperation {
 pub struct AddVersionOperation {
     auth: AuthContext,
     node_id: NodeId,
+    disabled_features: BTreeSet<Feature>,
     workflow_id: Ulid,
+    record: Option<WorkflowRecord>,
     source: Option<SourceInput>,
     message: Option<String>,
     now_ms: u64,
@@ -1190,12 +1211,19 @@ impl AddVersionOperation {
         Self {
             auth: auth.clone(),
             node_id,
+            disabled_features: BTreeSet::new(),
             workflow_id,
+            record: None,
             source: Some(source),
             message,
             now_ms: 0,
             stage: CreateStage::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 }
 
@@ -1212,6 +1240,18 @@ impl Operation for AddVersionOperation {
         match self.stage {
             CreateStage::Access => {
                 let (record, _) = result.child::<(WorkflowRecord, Access), CatalogError>()??;
+                let group_id = record.group_id;
+                self.record = Some(record);
+                self.stage = CreateStage::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    group_id,
+                    &self.disabled_features,
+                )))
+            }
+            CreateStage::Feature => {
+                feature_answer(result)?;
+                let record = self.record.take().ok_or(IoError::Unfinished)?;
                 let source = self.source.take().ok_or(IoError::Unfinished)?;
                 self.stage = CreateStage::Prepare;
                 let prepare = PrepareVersionOperation::new(

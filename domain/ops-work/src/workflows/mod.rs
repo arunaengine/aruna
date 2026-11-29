@@ -26,11 +26,13 @@ use aruna_core::structs::execution::workflow::{
     ToolRecord, WorkflowRecord, WorkflowVisibility, version_prefix, workflow_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::{Feature, Resolved};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError};
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
+use aruna_ops_identity::realm::feature_gate::{FeatureGateError, RequireFeatureOperation};
 use aruna_workflow_contract::preflight::{Diagnostic, DiagnosticPointer, Severity, WorkflowGraph};
 use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde::{Deserialize, Serialize};
@@ -50,6 +52,8 @@ pub enum CatalogError {
     NotFound,
     #[error("permission denied")]
     Forbidden,
+    #[error("feature `{0:?}` is disabled")]
+    FeatureOff(Feature, Resolved),
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -76,6 +80,32 @@ impl From<ConversionError> for CatalogError {
     fn from(error: ConversionError) -> Self {
         Self::Storage(error.to_string())
     }
+}
+
+impl From<FeatureGateError> for CatalogError {
+    fn from(error: FeatureGateError) -> Self {
+        match error {
+            FeatureGateError::FeatureOff(feature, resolved) => Self::FeatureOff(feature, resolved),
+            FeatureGateError::PolicyUnavailable(reason) => Self::Storage(reason),
+        }
+    }
+}
+
+pub(crate) fn feature_call(
+    realm_id: RealmId,
+    group_id: GroupId,
+    disabled_features: &BTreeSet<Feature>,
+) -> IoCall {
+    IoCall::child(RequireFeatureOperation::new(
+        realm_id,
+        Some(group_id),
+        Feature::Workflows,
+        disabled_features.clone(),
+    ))
+}
+
+pub(crate) fn feature_answer(result: IoResult) -> Result<(), CatalogError> {
+    result.child::<(), FeatureGateError>()?.map_err(Into::into)
 }
 
 /// What the caller may do in one group.

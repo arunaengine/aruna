@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::automation::keys::record_key as automation_key;
 use aruna_core::automation::record::Automation;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -15,12 +17,13 @@ use aruna_core::structs::execution::workflow::{
     StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{GroupId, Key};
 use ulid::Ulid;
 
 use super::{
     Access, CatalogError, GroupAccessOperation, Need, ScanOperation, WorkflowAccessOperation,
-    access_answer, page_of, scan_answer, version_rows,
+    access_answer, feature_answer, feature_call, page_of, scan_answer, version_rows,
 };
 
 /// A workflow and whether the caller may change it.
@@ -188,12 +191,21 @@ pub struct WorkflowPatch {
     pub visibility: Option<WorkflowVisibility>,
 }
 
+#[derive(Debug, PartialEq)]
+enum PatchStep {
+    Access,
+    Feature,
+    Write,
+}
+
 /// Renames, describes or shares a workflow the caller may write.
 #[derive(Debug, PartialEq)]
 pub struct PatchWorkflowOperation {
     auth: AuthContext,
     workflow_id: Ulid,
+    disabled_features: BTreeSet<Feature>,
     patch: Option<WorkflowPatch>,
+    step: PatchStep,
 }
 
 impl PatchWorkflowOperation {
@@ -201,8 +213,15 @@ impl PatchWorkflowOperation {
         Self {
             auth: auth.clone(),
             workflow_id,
+            disabled_features: BTreeSet::new(),
             patch: Some(patch),
+            step: PatchStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 }
 
@@ -220,25 +239,46 @@ impl Operation for PatchWorkflowOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<WorkflowView>, CatalogError> {
-        let Some(patch) = self.patch.take() else {
-            let record = result.child::<WorkflowRecord, CatalogError>()??;
-            return Ok(Next::Done(WorkflowView {
-                record,
-                can_write: true,
-            }));
-        };
-        result.child::<(WorkflowRecord, Access), CatalogError>()??;
-        let change = PatchRowOperation {
-            workflow_id: self.workflow_id,
-            patch: Some(patch),
-            now_ms: 0,
-            record: None,
-        };
-        Ok(Next::Call(IoCall::child(change)))
+        match self.step {
+            PatchStep::Access => {
+                let (record, _) = result.child::<(WorkflowRecord, Access), CatalogError>()??;
+                self.step = PatchStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    record.group_id,
+                    &self.disabled_features,
+                )))
+            }
+            PatchStep::Feature => {
+                feature_answer(result)?;
+                let patch = self.patch.take().ok_or(IoError::Unfinished)?;
+                let change = PatchRowOperation {
+                    workflow_id: self.workflow_id,
+                    patch: Some(patch),
+                    now_ms: 0,
+                    record: None,
+                };
+                self.step = PatchStep::Write;
+                Ok(Next::Call(IoCall::child(change)))
+            }
+            PatchStep::Write => {
+                let record = result.child::<WorkflowRecord, CatalogError>()??;
+                Ok(Next::Done(WorkflowView {
+                    record,
+                    can_write: true,
+                }))
+            }
+        }
     }
 
     fn expected_error(error: &CatalogError) -> bool {
-        matches!(error, CatalogError::NotFound | CatalogError::Forbidden)
+        matches!(
+            error,
+            CatalogError::NotFound
+                | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
+                | CatalogError::Invalid(_)
+        )
     }
 }
 
