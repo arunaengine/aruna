@@ -2109,6 +2109,13 @@ fn table_retry_replays() {
     assert_eq!((result.version_id, result.replayed), (head, true));
     let refused = child(config()).liveness_read(live([8; 32]));
     assert_eq!(refused.err(), Some(PutObjectError::ObjectExists));
+    // A retry that also names an ETag to match is refused, even with the same bytes.
+    for etag in [DeleteIfMatch::Weak, DeleteIfMatch::Strong("other".into())] {
+        let guarded = child(config())
+            .with_if_match(etag)
+            .liveness_read(live([7; 32]));
+        assert_eq!(guarded.err(), Some(PutObjectError::ObjectExists));
+    }
 }
 
 #[test]

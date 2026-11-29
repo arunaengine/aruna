@@ -253,7 +253,8 @@ impl PutObjectOperation {
     pub(super) fn liveness_read(&mut self, value: Option<Value>) -> Turn {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
-        if self.create_only && self.was_live && self.table.is_some() {
+        // A write that names an ETag to match gets its own answer, never the replay of a head.
+        if self.create_only && self.was_live && self.table.is_some() && self.if_match.is_none() {
             self.same_object(head.as_ref())?;
         }
         let request = &self.config.request;
