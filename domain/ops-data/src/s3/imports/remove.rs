@@ -869,6 +869,8 @@ mod tests {
             created_by: Default::default(),
             written: None,
             mover,
+            condition: Default::default(),
+            refused: false,
         };
         let (moved, uploaded) = (intent(Some(7)), intent(None));
         let moved_key = intent_key(import_id, "raw/a.csv~X", moved.version_id);

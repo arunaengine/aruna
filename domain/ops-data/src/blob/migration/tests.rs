@@ -1083,6 +1083,8 @@ async fn settles_before_abort() {
         created_by: Default::default(),
         written: Some([1; 32]),
         mover: Some(7),
+        condition: Default::default(),
+        refused: false,
     };
     let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
         key_space: key_space.to_string(),

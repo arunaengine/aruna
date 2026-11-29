@@ -155,6 +155,8 @@ fn reservation_skipped() {
         created_by: Default::default(),
         written: None,
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     run.intents
         .insert("raw/a".to_string(), vec![(Key::from(vec![1]), intent)]);

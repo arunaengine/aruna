@@ -749,6 +749,8 @@ fn claim(rule: &BackendImport, key: &str, committed: bool) -> Claim {
         created_by: Default::default(),
         written: Some(HASH),
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     let stored = intent_key(rule.import_id, "raw/a.csv", intent.version_id);
     (stored, intent, committed)

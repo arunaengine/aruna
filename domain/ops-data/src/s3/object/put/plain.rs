@@ -169,6 +169,8 @@ impl PutObjectOperation {
             created_by: self.config.user_id,
             written: None,
             mover: None,
+            condition: Default::default(),
+            refused: false,
         })
     }
 

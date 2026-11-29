@@ -198,6 +198,8 @@ impl CompleteUploadOperation {
             created_by: self.input.created_by,
             written: None,
             mover: None,
+            condition: Default::default(),
+            refused: false,
         };
         let keys = intent_keys(target.import_id, path, version_id, if_not_exists);
         let rule = self.rule_key();
@@ -244,6 +246,8 @@ impl CompleteUploadOperation {
             created_by: self.input.created_by,
             written: Some(written.get_blake3()?.try_into().ok()?),
             mover: None,
+            condition: Default::default(),
+            refused: false,
         };
         let path = &written.backend_path;
         let key = intent_key(target.import_id, path, intent.version_id);

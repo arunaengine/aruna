@@ -1,4 +1,5 @@
 //! File name patterns of discovery rules: `*`, `?`, character sets, alternatives and counts.
+//! Kept as an NFA rather than `globset` for `{min,max}` counts and static `globs_overlap`.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

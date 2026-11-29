@@ -459,6 +459,8 @@ async fn s3_skips_reservations() {
         created_by: context.auth.user_id,
         written: None,
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     let path = format!("{}/raw/a.txt", context.folder);
     let row = intent_key(context.rule.import_id, &path, id);
