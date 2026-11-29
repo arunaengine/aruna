@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod cloud;
 pub mod helper;
 pub mod placeholder;
 pub mod s3_store;
@@ -50,7 +51,7 @@ pub fn current_os() -> TargetOs {
     #[cfg(target_os = "windows")]
     {
         TargetOs::Windows {
-            build: 0,
+            build: cloud::windows_build(),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

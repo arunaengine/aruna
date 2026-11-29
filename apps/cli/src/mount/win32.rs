@@ -441,11 +441,371 @@ struct LocalSnapshot {
 
 /// Registers or reconnects a Windows Cloud Files sync root and serves callbacks until `shutdown`.
 pub async fn run_sync_root(
-    _config: CloudMountConfig,
-    _shutdown: CancellationToken,
+    config: CloudMountConfig,
+    shutdown: CancellationToken,
 ) -> Result<(), CliError> {
-    Err(CliError::usage("sync root setup pending"))
+    if let Err(error) = std::fs::create_dir_all(&config.sync_root) {
+        config.source.close().await;
+        return Err(error.into());
+    }
+    let canonical_root = std::fs::canonicalize(&config.sync_root)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| config.sync_root.clone());
+    let root_wide = encode_wide(canonical_root.as_os_str());
+    let sync_root_id = cloud_root_id(&config.remote_id, &canonical_root);
+    let already_registered = match probe_sync_root(&root_wide, &sync_root_id) {
+        Ok(RootProbe::Owned) => true,
+        Ok(RootProbe::Foreign) => {
+            config.source.close().await;
+            return Err(CliError::usage(format!(
+                "directory {} is already registered to a different Cloud Files sync root",
+                canonical_root.display()
+            )));
+        }
+        Ok(RootProbe::Unregistered) => {
+            match std::fs::read_dir(&canonical_root) {
+                Ok(mut entries) => {
+                    if entries.next().is_some() {
+                        config.source.close().await;
+                        return Err(CliError::usage(format!(
+                            "Cloud Files sync root {} must be an empty directory",
+                            canonical_root.display()
+                        )));
+                    }
+                }
+                Err(error) => {
+                    config.source.close().await;
+                    return Err(error.into());
+                }
+            }
+            false
+        }
+        Err(error) => {
+            config.source.close().await;
+            return Err(error);
+        }
+    };
+
+    if let Err(error) = std::fs::create_dir_all(&config.state_dir) {
+        config.source.close().await;
+        return Err(error.into());
+    }
+    let rebind_path = rebind_store_path(&config.state_dir, &sync_root_id);
+    let delete_path = delete_store_path(&config.state_dir, &sync_root_id);
+    let upload_path = upload_store_path(&config.state_dir, &sync_root_id);
+    let refresh_path = refresh_store_path(&config.state_dir, &sync_root_id);
+    let initial_rebinds = if already_registered {
+        match load_rebinds(&rebind_path) {
+            Ok(rebinds) => rebinds,
+            Err(error) => {
+                config.source.close().await;
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = save_rebinds(&rebind_path, &HashMap::new()) {
+            config.source.close().await;
+            return Err(error);
+        }
+        HashMap::new()
+    };
+    let initial_deletes = if already_registered {
+        match load_deletes(&delete_path) {
+            Ok(deletes) => deletes,
+            Err(error) => {
+                config.source.close().await;
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = save_deletes(&delete_path, &HashMap::new()) {
+            config.source.close().await;
+            return Err(error);
+        }
+        HashMap::new()
+    };
+    let initial_uploads = if already_registered {
+        match load_uploads(&upload_path) {
+            Ok(uploads) => uploads,
+            Err(error) => {
+                config.source.close().await;
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = save_uploads(&upload_path, &HashMap::new()) {
+            config.source.close().await;
+            return Err(error);
+        }
+        HashMap::new()
+    };
+    let initial_refreshes = if already_registered {
+        match load_refreshes(&refresh_path) {
+            Ok(refreshes) => refreshes,
+            Err(error) => {
+                config.source.close().await;
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = save_refreshes(&refresh_path, &HashMap::new()) {
+            config.source.close().await;
+            return Err(error);
+        }
+        HashMap::new()
+    };
+
+    let version_wide = encode_wide(env!("CARGO_PKG_VERSION").as_ref());
+    let display_wide = encode_wide(config.display_name.as_ref());
+    let root_identity = match (FileIdentity {
+        is_dir: true,
+        key: config.prefix.clone(),
+        etag: None,
+    })
+    .encode()
+    {
+        Ok(identity) => identity,
+        Err(error) => {
+            config.source.close().await;
+            return Err(error);
+        }
+    };
+    let provider_id = provider_guid(&config.remote_id, &canonical_root);
+
+    let registration = CF_SYNC_REGISTRATION {
+        StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+        ProviderName: if display_wide.len() > 1 {
+            PCWSTR(display_wide.as_ptr())
+        } else {
+            w!("Aruna")
+        },
+        ProviderVersion: PCWSTR(version_wide.as_ptr()),
+        SyncRootIdentity: sync_root_id.as_ptr().cast(),
+        SyncRootIdentityLength: sync_root_id.len() as u32,
+        FileIdentity: root_identity.as_ptr().cast(),
+        FileIdentityLength: root_identity.len() as u32,
+        ProviderId: provider_id,
+    };
+
+    let policies = CF_SYNC_POLICIES {
+        StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+        Hydration: CF_HYDRATION_POLICY {
+            Primary: CF_HYDRATION_POLICY_PROGRESSIVE,
+            Modifier: CF_HYDRATION_POLICY_MODIFIER_STREAMING_ALLOWED
+                | CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED,
+        },
+        Population: CF_POPULATION_POLICY {
+            Primary: CF_POPULATION_POLICY_FULL,
+            Modifier: CF_POPULATION_POLICY_MODIFIER_NONE,
+        },
+        InSync: CF_INSYNC_POLICY_NONE,
+        HardLink: CF_HARDLINK_POLICY_NONE,
+        PlaceholderManagement: CF_PLACEHOLDER_MANAGEMENT_POLICY_DEFAULT,
+    };
+
+    let register_flags = if already_registered {
+        CF_REGISTER_FLAG_UPDATE | CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+    } else {
+        CF_REGISTER_FLAG_MARK_IN_SYNC_ON_ROOT
+    };
+    let register_result = unsafe {
+        CfRegisterSyncRoot(
+            PCWSTR(root_wide.as_ptr()),
+            &registration,
+            &policies,
+            register_flags,
+        )
+    };
+    if let Err(error) = register_result {
+        config.source.close().await;
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "CfRegisterSyncRoot failed for {}: {error}",
+            canonical_root.display()
+        ))));
+    }
+
+    let (retry_sender, mut retry_receiver) = mpsc::unbounded_channel();
+    let mut initial_dirs = HashSet::new();
+    initial_dirs.insert(canonical_root.clone());
+    let state = Arc::new(ProviderState {
+        backend: CloudBackend::new(
+            config.source,
+            config.bucket,
+            config.prefix,
+            config.read_only,
+        ),
+        runtime: tokio::runtime::Handle::current(),
+        sync_root: canonical_root.clone(),
+        state_dir: config.state_dir.clone(),
+        root_id: sync_root_id,
+        rebind_path,
+        delete_path,
+        upload_path,
+        refresh_path,
+        cancelled: Mutex::new(HashSet::new()),
+        pending_renames: Mutex::new(initial_rebinds),
+        pending_deletes: Mutex::new(initial_deletes),
+        pending_uploads: Mutex::new(initial_uploads),
+        pending_refreshes: Mutex::new(initial_refreshes),
+        populated_dirs: Mutex::new(initial_dirs),
+        internal_deletes: Mutex::new(HashSet::new()),
+        path_locks: Mutex::new(HashMap::new()),
+        retry_sender,
+    });
+
+    let callbacks = [
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+            Callback: Some(on_fetch_placeholders),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_FETCH_DATA,
+            Callback: Some(on_fetch_data),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_CANCEL_FETCH_DATA,
+            Callback: Some(on_cancel_fetch),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_DELETE,
+            Callback: Some(on_notify_delete),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_DELETE_COMPLETION,
+            Callback: Some(on_delete_complete),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_RENAME,
+            Callback: Some(on_notify_rename),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_RENAME_COMPLETION,
+            Callback: Some(on_rename_complete),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NOTIFY_FILE_CLOSE_COMPLETION,
+            Callback: Some(on_close_file),
+        },
+        CF_CALLBACK_REGISTRATION {
+            Type: CF_CALLBACK_TYPE_NONE,
+            Callback: None,
+        },
+    ];
+
+    let callback_ctx = Arc::into_raw(Arc::clone(&state));
+    let connection = unsafe {
+        CfConnectSyncRoot(
+            PCWSTR(root_wide.as_ptr()),
+            callbacks.as_ptr(),
+            Some(callback_ctx.cast::<c_void>()),
+            CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH | CF_CONNECT_FLAG_BLOCK_SELF_IMPLICIT_HYDRATION,
+        )
+    };
+    let connection = match connection {
+        Ok(key) => key,
+        Err(error) => {
+            unsafe {
+                drop(Arc::from_raw(callback_ctx));
+            }
+            if !already_registered {
+                unsafe {
+                    let _ = CfUnregisterSyncRoot(PCWSTR(root_wide.as_ptr()));
+                }
+            }
+            if let Ok(inner) = Arc::try_unwrap(state) {
+                inner.backend.close().await;
+            }
+            return Err(CliError::Io(std::io::Error::other(format!(
+                "CfConnectSyncRoot failed for {}: {error}",
+                canonical_root.display()
+            ))));
+        }
+    };
+
+    let guard = SyncRootGuard {
+        connection: Some(connection),
+        context: Some(callback_ctx),
+    };
+    if already_registered {
+        replay_pending_refreshes(&state).await;
+        replay_pending_rebinds(&state).await;
+        replay_pending_deletes(&state).await;
+        reconcile_readonly_tree(&canonical_root, state.backend.is_read_only());
+        let (dirty, dirs, _) = scan_dirty_files(&canonical_root);
+        record_populated_dirs(&state, dirs);
+        if !state.backend.is_read_only() {
+            for path in pending_upload_paths(&state) {
+                let _ = state.retry_sender.send(path);
+            }
+            for path in dirty {
+                let _ = state.retry_sender.send(path);
+            }
+        }
+    }
+
+    let watcher = if state.backend.is_read_only() {
+        None
+    } else {
+        start_dir_watcher(canonical_root.clone(), state.retry_sender.clone())
+    };
+
+    let mut pending = run_retry_loop(Arc::clone(&state), &mut retry_receiver, shutdown).await;
+
+    if let Some(watcher) = watcher {
+        watcher.stop();
+    }
+    // Disconnect explicitly before final drain so failed disconnects never free callback context.
+    guard.disconnect()?;
+    replay_pending_refreshes(&state).await;
+    while let Ok(path) = retry_receiver.try_recv() {
+        pending.insert(path);
+    }
+    pending.extend(pending_rebind_paths(&state));
+    pending.extend(pending_delete_paths(&state));
+    pending.extend(pending_upload_paths(&state));
+    let scan_failed = if state.backend.is_read_only() {
+        false
+    } else {
+        let (scanned, _, failed) = scan_dirty_files(&canonical_root);
+        pending.extend(scanned);
+        failed
+    };
+    let unsynced = flush_pending(&state, pending).await;
+    let (still_dirty, _, verify_failed) = if state.backend.is_read_only() {
+        (HashSet::new(), Vec::new(), false)
+    } else {
+        scan_dirty_files(&canonical_root)
+    };
+    let pending_rebinds = pending_rebind_count(&state);
+    let pending_deletes = pending_delete_count(&state);
+    let pending_uploads = pending_upload_count(&state);
+    let pending_refreshes = pending_refresh_count(&state);
+    if let Ok(inner) = Arc::try_unwrap(state) {
+        inner.backend.close().await;
+    }
+    let mut dirty_total = unsynced;
+    dirty_total.extend(still_dirty);
+    if !dirty_total.is_empty()
+        || scan_failed
+        || verify_failed
+        || pending_rebinds > 0
+        || pending_deletes > 0
+        || pending_uploads > 0
+        || pending_refreshes > 0
+    {
+        return Err(CliError::Io(std::io::Error::other(format!(
+            "Cloud Files disconnected with {} unsynced file(s), {} pending upload handoff(s), {} pending refresh(es), {} pending rename rebind(s) and {} pending delete(s); remount {} to finish syncing",
+            dirty_total.len(),
+            pending_uploads,
+            pending_refreshes,
+            pending_rebinds,
+            pending_deletes,
+            canonical_root.display()
+        ))));
+    }
+    Ok(())
 }
+
 async fn run_retry_loop(
     state: Arc<ProviderState>,
     receiver: &mut mpsc::UnboundedReceiver<PathBuf>,
