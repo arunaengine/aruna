@@ -235,6 +235,24 @@ fn reconcile_readonly(path: &Path, read_only: bool) {
     set_readonly_wide(&wide, read_only);
 }
 
+fn reconcile_readonly_tree(root: &Path, read_only: bool) {
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(listing) = enumerate_on_disk(&dir) else {
+            continue;
+        };
+        for child in listing.children {
+            if child.is_dir {
+                if child.populated_dir || child.is_regular_dir {
+                    dirs.push(child.path);
+                }
+            } else {
+                reconcile_readonly(&child.path, read_only);
+            }
+        }
+    }
+}
+
 struct DiskChild {
     path: PathBuf,
     is_dir: bool,
@@ -428,6 +446,360 @@ pub async fn run_sync_root(
 ) -> Result<(), CliError> {
     Err(CliError::usage("sync root setup pending"))
 }
+fn scan_dirty_files(root: &Path) -> (HashSet<PathBuf>, Vec<PathBuf>, bool) {
+    let mut dirty = HashSet::new();
+    let mut discovered_dirs = Vec::new();
+    let mut scan_failed = false;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let listing = match enumerate_on_disk(&dir) {
+            Ok(listing) => listing,
+            Err(error) => {
+                eprintln!(
+                    "warning: Cloud Files scan failed for {}: {error}",
+                    dir.display()
+                );
+                scan_failed = true;
+                continue;
+            }
+        };
+        for child in listing.children {
+            if child.is_dir {
+                if child.populated_dir {
+                    discovered_dirs.push(child.path.clone());
+                }
+                dirs.push(child.path);
+                continue;
+            }
+            match inspect_placeholder(&child.path) {
+                Ok(PlaceholderKind::InSync(_) | PlaceholderKind::Missing) => {}
+                Ok(PlaceholderKind::Dirty(_) | PlaceholderKind::Regular) => {
+                    dirty.insert(child.path);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: Cloud Files placeholder probe failed for {}: {error}",
+                        child.path.display()
+                    );
+                    dirty.insert(child.path);
+                    scan_failed = true;
+                }
+            }
+        }
+    }
+    (dirty, discovered_dirs, scan_failed)
+}
+
+struct FindGuard(HANDLE);
+
+impl Drop for FindGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FindClose(self.0);
+        }
+    }
+}
+
+/// Lists only on-disk directory children using `FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY` so unpopulated
+/// Cloud Files directories never trigger on-demand `FETCH_PLACEHOLDERS` callbacks during scans.
+fn enumerate_on_disk(dir: &Path) -> Result<DiskListing, std::io::Error> {
+    let pattern = dir.join("*");
+    let wide = encode_wide(pattern.as_os_str());
+    let mut data: WIN32_FIND_DATAW = unsafe { zeroed() };
+    let handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(wide.as_ptr()),
+            FindExInfoBasic,
+            (&mut data as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_ON_DISK_ENTRIES_ONLY,
+        )
+    };
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(error) => {
+            let code = error.code();
+            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+                || code == HRESULT::from_win32(ERROR_NO_MORE_FILES.0)
+            {
+                return Ok(DiskListing {
+                    children: Vec::new(),
+                    has_links: false,
+                });
+            }
+            return Err(std::io::Error::other(error.to_string()));
+        }
+    };
+    let _guard = FindGuard(handle);
+    let mut children = Vec::new();
+    let mut has_links = false;
+    loop {
+        let len = data
+            .cFileName
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(data.cFileName.len());
+        let name = OsString::from_wide(&data.cFileName[..len]);
+        if name != "." && name != ".." {
+            let is_reparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+            let is_link = is_reparse && matches!(data.dwReserved0, REPARSE_SYMLINK | REPARSE_MOUNT);
+            if is_link {
+                has_links = true;
+            } else {
+                let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let (populated_dir, is_regular_dir) = if is_dir {
+                    let ph_state = unsafe {
+                        CfGetPlaceholderStateFromAttributeTag(
+                            data.dwFileAttributes,
+                            data.dwReserved0,
+                        )
+                    };
+                    let is_placeholder = ph_state.contains(CF_PLACEHOLDER_STATE_PLACEHOLDER);
+                    let is_partial = ph_state.contains(CF_PLACEHOLDER_STATE_PARTIAL);
+                    (is_placeholder && !is_partial, !is_placeholder)
+                } else {
+                    (false, false)
+                };
+                children.push(DiskChild {
+                    path: dir.join(&name),
+                    is_dir,
+                    populated_dir,
+                    is_regular_dir,
+                });
+            }
+        }
+        match unsafe { FindNextFileW(handle, &mut data) } {
+            Ok(()) => {}
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_NO_MORE_FILES.0) => break,
+            Err(error) => return Err(std::io::Error::other(error.to_string())),
+        }
+    }
+    Ok(DiskListing {
+        children,
+        has_links,
+    })
+}
+
+fn placeholder_fs_metadata(
+    entry: &crate::mount::placeholder::CloudEntry,
+    read_only: bool,
+) -> CF_FS_METADATA {
+    let filetime = unix_to_filetime(entry.modified_secs);
+    let mut attributes = if entry.is_dir {
+        FILE_ATTRIBUTE_DIRECTORY.0
+    } else {
+        FILE_ATTRIBUTE_NORMAL.0
+    };
+    if read_only && !entry.is_dir {
+        attributes |= FILE_ATTRIBUTE_READONLY.0;
+    }
+    CF_FS_METADATA {
+        BasicInfo: FILE_BASIC_INFO {
+            CreationTime: filetime,
+            LastAccessTime: filetime,
+            LastWriteTime: filetime,
+            ChangeTime: filetime,
+            FileAttributes: attributes,
+        },
+        FileSize: entry.size as i64,
+    }
+}
+
+fn build_placeholder_info(
+    item: &PreparedPlaceholder,
+    wide_name: &[u16],
+    read_only: bool,
+) -> CF_PLACEHOLDER_CREATE_INFO {
+    CF_PLACEHOLDER_CREATE_INFO {
+        RelativeFileName: PCWSTR(wide_name.as_ptr()),
+        FsMetadata: placeholder_fs_metadata(&item.entry, read_only),
+        FileIdentity: item.identity.as_ptr().cast(),
+        FileIdentityLength: item.identity.len() as u32,
+        Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+        Result: HRESULT(0),
+        CreateUsn: 0,
+    }
+}
+
+fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
+    let mut source = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(local_path)?;
+    let handle = HANDLE(source.as_raw_handle());
+    let file_id = read_file_id(handle)
+        .ok_or_else(|| std::io::Error::other("could not read NTFS file ID for upload snapshot"))?;
+    let usn = read_file_usn(handle);
+    let metadata = source.metadata()?;
+    let modified = metadata.modified().ok();
+    let mut file = NamedTempFile::new()?;
+    let mut hasher = md5::Context::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let read = source.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.consume(&buffer[..read]);
+        file.as_file_mut().write_all(&buffer[..read])?;
+        size = size.saturating_add(read as u64);
+    }
+    file.as_file_mut().flush()?;
+    let md5_etag = format!("\"{:x}\"", hasher.finalize());
+    Ok(LocalSnapshot {
+        file,
+        file_id,
+        usn,
+        size,
+        modified,
+        md5_etag,
+    })
+}
+
+fn advance_dirty_tag(
+    local_path: &Path,
+    expected_id: i64,
+    identity: &[u8],
+    already_placeholder: bool,
+) -> bool {
+    let wide = encode_wide(local_path.as_os_str());
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            (FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }) else {
+        return false;
+    };
+    let _guard = HandleGuard(handle);
+    if read_file_id(handle) != Some(expected_id) {
+        return false;
+    }
+    let result = if already_placeholder {
+        unsafe {
+            CfUpdatePlaceholder(
+                handle,
+                None,
+                Some(identity.as_ptr().cast()),
+                identity.len() as u32,
+                None,
+                CF_UPDATE_FLAG_NONE,
+                None,
+                None,
+            )
+        }
+    } else {
+        unsafe {
+            CfConvertToPlaceholder(
+                handle,
+                Some(identity.as_ptr().cast()),
+                identity.len() as u32,
+                CF_CONVERT_FLAG_NONE,
+                None,
+                None,
+            )
+        }
+    };
+    result.is_ok()
+}
+
+fn mark_synced_unchanged(
+    local_path: &Path,
+    snapshot: &LocalSnapshot,
+    identity: &[u8],
+    already_placeholder: bool,
+) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(local_path)
+    else {
+        return false;
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    if read_file_id(handle) != Some(snapshot.file_id) {
+        return false;
+    }
+    let current_usn = read_file_usn(handle);
+    if snapshot.usn != 0 {
+        if current_usn != snapshot.usn {
+            return false;
+        }
+    } else {
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        if current_usn != 0
+            || metadata.len() != snapshot.size
+            || metadata.modified().ok() != snapshot.modified
+        {
+            return false;
+        }
+    }
+    let mut expected_usn = snapshot.usn;
+    let usn_guard = (snapshot.usn != 0).then_some(&mut expected_usn as *mut i64);
+    let result = if already_placeholder {
+        unsafe {
+            CfUpdatePlaceholder(
+                handle,
+                None,
+                Some(identity.as_ptr().cast()),
+                identity.len() as u32,
+                None,
+                CF_UPDATE_FLAG_MARK_IN_SYNC,
+                usn_guard,
+                None,
+            )
+        }
+    } else {
+        unsafe {
+            CfConvertToPlaceholder(
+                handle,
+                Some(identity.as_ptr().cast()),
+                identity.len() as u32,
+                CF_CONVERT_FLAG_MARK_IN_SYNC,
+                usn_guard,
+                None,
+            )
+        }
+    };
+    result.is_ok()
+}
+
+fn update_handle_identity(
+    handle: HANDLE,
+    identity: &[u8],
+    verify_in_sync: bool,
+) -> std::io::Result<()> {
+    let flags = if verify_in_sync {
+        CF_UPDATE_FLAG_VERIFY_IN_SYNC | CF_UPDATE_FLAG_MARK_IN_SYNC
+    } else {
+        CF_UPDATE_FLAG_NONE
+    };
+    unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            None,
+            Some(identity.as_ptr().cast()),
+            identity.len() as u32,
+            None,
+            flags,
+            None,
+            None,
+        )
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
 fn read_file_id(handle: HANDLE) -> Option<i64> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
