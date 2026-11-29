@@ -446,6 +446,360 @@ pub async fn run_sync_root(
 ) -> Result<(), CliError> {
     Err(CliError::usage("sync root setup pending"))
 }
+fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> Option<DirWatcher> {
+    let wide = encode_wide(root.as_os_str());
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files directory watcher unavailable for {}: {error}",
+                root.display()
+            );
+            return None;
+        }
+    };
+    let stop_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("warning: Cloud Files watcher stop event failed: {error}");
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+    };
+    let io_event = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("warning: Cloud Files watcher I/O event failed: {error}");
+            unsafe {
+                let _ = CloseHandle(stop_event);
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+    };
+    let raw_handle = handle.0 as isize;
+    let raw_stop = stop_event.0 as isize;
+    let raw_io = io_event.0 as isize;
+    let thread = std::thread::Builder::new()
+        .name("aruna-cloud-watch".to_string())
+        .spawn(move || watch_dir_loop(raw_handle, raw_stop, raw_io, root, sender));
+    match thread {
+        Ok(thread) => Some(DirWatcher {
+            raw_handle,
+            stop_event: raw_stop,
+            io_event: raw_io,
+            thread: Some(thread),
+        }),
+        Err(error) => {
+            eprintln!("warning: failed to spawn Cloud Files directory watcher: {error}");
+            unsafe {
+                let _ = CloseHandle(io_event);
+                let _ = CloseHandle(stop_event);
+                let _ = CloseHandle(handle);
+            }
+            None
+        }
+    }
+}
+
+fn watch_dir_loop(
+    raw_handle: isize,
+    raw_stop: isize,
+    raw_io: isize,
+    root: PathBuf,
+    sender: mpsc::UnboundedSender<PathBuf>,
+) {
+    let handle = HANDLE(raw_handle as *mut c_void);
+    let stop_event = HANDLE(raw_stop as *mut c_void);
+    let io_event = HANDLE(raw_io as *mut c_void);
+    let wait_handles = [stop_event, io_event];
+    let filter = FILE_NOTIFY_CHANGE_FILE_NAME
+        | FILE_NOTIFY_CHANGE_DIR_NAME
+        | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_SIZE
+        | FILE_NOTIFY_CHANGE_CREATION;
+    let mut buffer = vec![0u32; WATCH_BUFFER_WORDS];
+    loop {
+        if unsafe { WaitForMultipleObjects(&[stop_event], false, 0) } == WAIT_OBJECT_0 {
+            break;
+        }
+        let _ = unsafe { ResetEvent(io_event) };
+        let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+        overlapped.hEvent = io_event;
+        let submit = unsafe {
+            ReadDirectoryChangesW(
+                handle,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<u32>()) as u32,
+                true,
+                filter,
+                None,
+                Some(&mut overlapped),
+                None,
+            )
+        };
+        if let Err(error) = submit {
+            let code = error.code();
+            if code != HRESULT::from_win32(ERROR_IO_PENDING.0) {
+                if code == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) {
+                    break;
+                }
+                if code == HRESULT::from_win32(ERROR_NOTIFY_ENUM_DIR.0) {
+                    let (dirty, _, _) = scan_dirty_files(&root);
+                    for path in dirty {
+                        let _ = sender.send(path);
+                    }
+                    continue;
+                }
+                eprintln!("warning: Cloud Files directory watch error: {error}");
+                if unsafe { WaitForMultipleObjects(&[stop_event], false, 500) } == WAIT_OBJECT_0 {
+                    break;
+                }
+                continue;
+            }
+        }
+        let wait = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+        if wait == WAIT_OBJECT_0 {
+            let mut drained = 0u32;
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut drained, true);
+            }
+            break;
+        }
+        if wait != WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            let mut drained = 0u32;
+            unsafe {
+                let _ = CancelIoEx(handle, Some(&overlapped));
+                let _ = GetOverlappedResult(handle, &overlapped, &mut drained, true);
+            }
+            break;
+        }
+        let mut returned = 0u32;
+        let completed = unsafe { GetOverlappedResult(handle, &overlapped, &mut returned, false) };
+        match completed {
+            Ok(()) => {
+                if returned == 0 {
+                    let (dirty, _, _) = scan_dirty_files(&root);
+                    for path in dirty {
+                        let _ = sender.send(path);
+                    }
+                    continue;
+                }
+                let byte_len = (returned as usize).min(buffer.len() * size_of::<u32>());
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), byte_len) };
+                for path in parse_dir_events(&root, bytes) {
+                    let _ = sender.send(path);
+                }
+            }
+            Err(error) => {
+                let code = error.code();
+                if code == HRESULT::from_win32(ERROR_OPERATION_ABORTED.0) {
+                    break;
+                }
+                if code == HRESULT::from_win32(ERROR_NOTIFY_ENUM_DIR.0) {
+                    let (dirty, _, _) = scan_dirty_files(&root);
+                    for path in dirty {
+                        let _ = sender.send(path);
+                    }
+                    continue;
+                }
+                eprintln!("warning: Cloud Files directory watch completion error: {error}");
+                if unsafe { WaitForMultipleObjects(&[stop_event], false, 500) } == WAIT_OBJECT_0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn parse_dir_events(root: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut offset = 0usize;
+    let name_field = offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+    while offset.saturating_add(size_of::<FILE_NOTIFY_INFORMATION>()) <= bytes.len() {
+        let info = unsafe {
+            std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<FILE_NOTIFY_INFORMATION>())
+        };
+        let name_bytes = info.FileNameLength as usize;
+        let name_start = offset.saturating_add(name_field);
+        let name_end = name_start.saturating_add(name_bytes);
+        if name_bytes > 0 && name_bytes % 2 == 0 && name_end <= bytes.len() {
+            let changed = info.Action == FILE_ACTION_ADDED
+                || info.Action == FILE_ACTION_MODIFIED
+                || info.Action == FILE_ACTION_RENAMED_NEW_NAME;
+            if changed {
+                let mut units = Vec::with_capacity(name_bytes / 2);
+                for pair in bytes[name_start..name_end].chunks_exact(2) {
+                    units.push(u16::from_le_bytes([pair[0], pair[1]]));
+                }
+                let rel = OsString::from_wide(&units);
+                paths.push(root.join(rel));
+            }
+        }
+        if info.NextEntryOffset == 0 {
+            break;
+        }
+        let Some(next) = offset.checked_add(info.NextEntryOffset as usize) else {
+            break;
+        };
+        if next <= offset {
+            break;
+        }
+        offset = next;
+    }
+    paths
+}
+
+fn record_populated_dirs(state: &ProviderState, dirs: impl IntoIterator<Item = PathBuf>) {
+    let mut populated = state
+        .populated_dirs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    populated.extend(dirs);
+}
+
+fn record_regular_ancestors(state: &ProviderState, local_path: &Path) {
+    let mut ancestors = Vec::new();
+    let mut cur = local_path.parent();
+    while let Some(dir) = cur {
+        if dir == state.sync_root {
+            break;
+        }
+        if relative_to_root(&state.sync_root, dir).is_none() {
+            break;
+        }
+        ancestors.push(dir.to_path_buf());
+        cur = dir.parent();
+    }
+    if !ancestors.is_empty() {
+        record_populated_dirs(state, ancestors);
+    }
+}
+
+async fn refresh_populated_dirs(state: &ProviderState) {
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    loop {
+        let pending_dirs: Vec<PathBuf> = state
+            .populated_dirs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .filter(|dir| !visited.contains(*dir))
+            .cloned()
+            .collect();
+        if pending_dirs.is_empty() {
+            break;
+        }
+        for dir in pending_dirs {
+            visited.insert(dir.clone());
+            if !dir.is_dir() {
+                if dir != state.sync_root {
+                    state
+                        .populated_dirs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&dir);
+                }
+                continue;
+            }
+            refresh_one_dir(state, &dir).await;
+        }
+    }
+}
+
+async fn refresh_one_dir(state: &ProviderState, dir: &Path) {
+    let Some(relative_folder) = relative_to_root(&state.sync_root, dir) else {
+        return;
+    };
+    let entries = match state.backend.list_dir(&relative_folder).await {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    let prepared = prepare_placeholders(entries, "*");
+    let local_listing = match enumerate_on_disk(dir) {
+        Ok(listing) => listing,
+        Err(_) => return,
+    };
+    let mut local_map: HashMap<String, DiskChild> = HashMap::new();
+    for child in local_listing.children {
+        if let Some(name) = child.path.file_name().and_then(|n| n.to_str()) {
+            local_map.insert(name.to_lowercase(), child);
+        }
+    }
+    let mut remote_names: HashSet<String> = HashSet::with_capacity(prepared.len());
+    let dir_wide = encode_wide(dir.as_os_str());
+    for item in &prepared {
+        let lower = item.entry.name.to_lowercase();
+        remote_names.insert(lower.clone());
+        let child_path = dir.join(&item.entry.name);
+        let _guard = path_lock(state, &child_path).lock_owned().await;
+        if has_pending_path(state, &child_path) {
+            continue;
+        }
+        match local_map.get(&lower) {
+            None => {
+                create_one_placeholder(&dir_wide, &child_path, item, state.backend.is_read_only())
+            }
+            Some(existing) if !existing.is_dir && !item.entry.is_dir => {
+                update_remote_placeholder(state, &existing.path, item).await;
+            }
+            Some(existing) if existing.is_dir && item.entry.is_dir => {
+                if existing.is_regular_dir {
+                    record_populated_dirs(state, [existing.path.clone()]);
+                }
+            }
+            Some(existing) if !existing.is_dir && item.entry.is_dir => {
+                if remove_stale_placeholder(state, &existing.path) {
+                    create_one_placeholder(
+                        &dir_wide,
+                        &child_path,
+                        item,
+                        state.backend.is_read_only(),
+                    );
+                }
+            }
+            Some(existing) => {
+                if remove_stale_dir(state, &existing.path) {
+                    create_one_placeholder(
+                        &dir_wide,
+                        &child_path,
+                        item,
+                        state.backend.is_read_only(),
+                    );
+                }
+            }
+        }
+    }
+    for (lower, existing) in local_map {
+        if remote_names.contains(&lower) {
+            continue;
+        }
+        let _guard = path_lock(state, &existing.path).lock_owned().await;
+        if has_pending_path(state, &existing.path) {
+            continue;
+        }
+        if existing.is_dir {
+            let _ = remove_stale_dir(state, &existing.path);
+        } else {
+            let _ = remove_stale_placeholder(state, &existing.path);
+        }
+    }
+}
+
 fn create_one_placeholder(
     dir_wide: &[u16],
     child_path: &Path,
@@ -467,6 +821,75 @@ fn create_one_placeholder(
             child_path.display()
         );
     }
+}
+
+async fn update_remote_placeholder(state: &ProviderState, path: &Path, item: &PreparedPlaceholder) {
+    let Ok((PlaceholderKind::InSync(Some(current)), pinned)) = inspect_placeholder_state(path)
+    else {
+        return;
+    };
+    if current.is_dir || current.key != item.entry.key {
+        return;
+    }
+    if current.etag == item.entry.etag {
+        reconcile_readonly(path, state.backend.is_read_only());
+        return;
+    }
+    if pinned {
+        update_pinned_file(state, path, &current, item).await;
+        return;
+    }
+    let readonly = WritableAttrGuard::for_update(path, state.backend.is_read_only());
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_NONE.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files refresh open deferred for {}: {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let handle = HANDLE(file.as_raw_handle());
+    let Ok((PlaceholderKind::InSync(Some(now)), now_pinned)) = probe_placeholder_handle(handle)
+    else {
+        return;
+    };
+    if now.is_dir || now.key != current.key || now.etag != current.etag {
+        return;
+    }
+    if now_pinned {
+        drop(file);
+        drop(readonly);
+        update_pinned_file(state, path, &current, item).await;
+        return;
+    }
+    let fs_meta = placeholder_fs_metadata(&item.entry, state.backend.is_read_only());
+    if let Err(error) = unsafe {
+        CfUpdatePlaceholder(
+            handle,
+            Some(&fs_meta as *const CF_FS_METADATA),
+            Some(item.identity.as_ptr().cast()),
+            item.identity.len() as u32,
+            None,
+            CF_UPDATE_FLAG_VERIFY_IN_SYNC | CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAG_DEHYDRATE,
+            None,
+            None,
+        )
+    } {
+        eprintln!(
+            "warning: Cloud Files placeholder update failed for {}: {error}",
+            path.display()
+        );
+        return;
+    }
+    drop(file);
+    readonly.commit();
 }
 
 enum StageApply {
