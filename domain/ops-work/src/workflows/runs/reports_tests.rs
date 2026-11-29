@@ -16,18 +16,18 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
-use super::log::AppendLogOperation;
-use super::provenance::{
+use super::super::log::AppendLogOperation;
+use super::super::provenance::{
     PROCESS_PROFILE, PROVENANCE_PROFILE, RunCrateOperation, WORKFLOW_PROFILE,
     WriteProvenanceOperation, action_id, crate_json, status,
 };
-use super::reports::{
+use super::super::run::{ApplyEventOperation, FinishRunOperation};
+use super::super::tests::{Runs, encrypt, runs, task};
+use super::super::{ChangeRunOperation, RunChange, RunTasksOperation};
+use super::{
     CompareRunsOperation, RunChangesOperation, RunReportOperation, RunTimeOperation,
     TaskWhyOperation,
 };
-use super::run::{ApplyEventOperation, FinishRunOperation};
-use super::tests::{Runs, encrypt, runs, task};
-use super::{ChangeRunOperation, RunChange, RunTasksOperation};
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
 use aruna_workflow_contract::message::TaskState;
@@ -211,7 +211,7 @@ async fn chunks_large_reports() {
         .script(vec![answer(PreflightResult::ComputeCompare {
             comparison_json: Some(json!({"tasks": []})),
         })]);
-    let call = super::reports::ReportCallOperation::new(run_id, kind);
+    let call = super::ReportCallOperation::new(run_id, kind);
     let reply = drive(call, context).await.unwrap().unwrap();
     assert!(matches!(reply, PreflightResult::ComputeCompare { .. }));
     let sent = runs.host.sent();
@@ -333,7 +333,7 @@ fn ids(value: &Value) -> Vec<String> {
 // descriptor move to RO-Crate 1.2, and Aruna's facts join without duplicating uwe's entities.
 #[test]
 fn merges_uwe_crate() {
-    let mut record = super::tests::sample_run();
+    let mut record = super::super::tests::sample_run();
     record.state = RunState::Succeeded;
     let run = record.run_id;
     let uwe = json!({
@@ -350,7 +350,7 @@ fn merges_uwe_crate() {
             {"@id": "#task/7", "@type": "CreateAction", "name": "echo-7", "result": {"@id": "#data/aa"}}
         ]
     });
-    let tasks = vec![super::run::changed_task(
+    let tasks = vec![super::super::run::changed_task(
         run,
         &aruna_workflow_contract::message::TaskChange {
             task_id: 7,
@@ -566,7 +566,7 @@ fn validates_uwe_crate() {
     use aruna_ops_data::metadata::builtin::{BUILTIN_REVISION, builtin_shapes};
     use aruna_rdf_graph::shacl::ProfileShaclEngine;
 
-    let mut record = super::tests::sample_run();
+    let mut record = super::super::tests::sample_run();
     record.state = RunState::Succeeded;
     record.finished_at_ms = Some(record.created_at_ms + 5000);
     let run = record.run_id;

@@ -1967,5 +1967,5 @@ impl Operation for StopTasksOperation {
 }
 
 #[cfg(test)]
-#[path = "place_tests.rs"]
-mod place_tests;
+#[path = "tasks_tests.rs"]
+mod tasks_tests;
