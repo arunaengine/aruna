@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+mod store;
 
 use std::time::Duration;
 
@@ -24,6 +25,9 @@ use super::publish::CloseOutcome;
 use super::{VfsError, vfs_call, vfs_event};
 use crate::replication::live_queue::CompletePutInput;
 
+pub use store::SettlePublishOperation;
+pub(crate) use store::SyncDeleteOperation;
+use store::{ClaimCloseOperation, DeleteCloseOperation, InsertCloseOperation, SaveCloseOperation};
 
 /// First and longest pause between durable retries of a transiently failed close.
 pub const CLOSE_RETRY_MIN: Duration = Duration::from_millis(50);
