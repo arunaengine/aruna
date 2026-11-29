@@ -1357,9 +1357,9 @@ impl Operation for PutObjectOperation {
             | PutObjectState::ReadDedupLocation
             | PutObjectState::ReadDedupProvider
             | PutObjectState::ReadDedupClaim => self.dedup_read(result.value()?),
-            PutObjectState::ReadObjectLookup => self.object_lookup_read(result.value()?),
+            PutObjectState::ReadObjectLookup => self.object_lookup_read(result.values()?),
             PutObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
-            PutObjectState::ReadLivenessLocation => Err(PutObjectError::InvalidOperationState),
+            PutObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
             PutObjectState::WriteBlobHead => {
                 result.done()?;
                 self.write_path_index()
@@ -1431,7 +1431,7 @@ impl Operation for PutObjectOperation {
         if self.publishing {
             if !self.rolled_back {
                 let bucket = &self.config.request.bucket;
-                return crate::s3::observe_heads(bucket, Vec::new())
+                return crate::s3::observe_heads(bucket, self.changed_heads())
                     .into_iter()
                     .collect();
             }
