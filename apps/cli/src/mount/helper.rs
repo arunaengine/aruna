@@ -744,7 +744,258 @@ mod macos_netfs {
 
 #[cfg(windows)]
 mod windows_net {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::{ERROR_NOT_CONNECTED, NO_ERROR};
+    use windows::Win32::NetworkManagement::WNet::{
+        CONNECT_TEMPORARY, NET_CONNECT_FLAGS, NETRESOURCEW, RESOURCETYPE_DISK, WNetAddConnection2W,
+        WNetCancelConnection2W,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
     use crate::error::CliError;
-    pub fn connect(_: &str, _: Option<&str>, _: &str, _: &str) -> Result<String, CliError> { Err(CliError::usage("pending")) }
-    pub fn disconnect(_: &str) -> Result<(), CliError> { Ok(()) }
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn pick_drive() -> Option<String> {
+        for letter in (b'D'..=b'Z').rev() {
+            let root = format!("{}:\\", letter as char);
+            if !Path::new(&root).exists() {
+                return Some(format!("{}:", letter as char));
+            }
+        }
+        None
+    }
+
+    pub(super) fn connect(
+        drive: Option<&str>,
+        unc: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<String, CliError> {
+        let mut local_wide = drive.map(to_wide);
+        let mut remote_wide = to_wide(unc);
+        let user_wide = to_wide(user);
+        let pass_wide = to_wide(password);
+        let resource = NETRESOURCEW {
+            dwType: RESOURCETYPE_DISK,
+            lpLocalName: local_wide
+                .as_mut()
+                .map_or(PWSTR::null(), |buf| PWSTR(buf.as_mut_ptr())),
+            lpRemoteName: PWSTR(remote_wide.as_mut_ptr()),
+            ..NETRESOURCEW::default()
+        };
+        let code = unsafe {
+            WNetAddConnection2W(
+                &resource,
+                PCWSTR(pass_wide.as_ptr()),
+                PCWSTR(user_wide.as_ptr()),
+                CONNECT_TEMPORARY,
+            )
+        };
+        if code != NO_ERROR {
+            return Err(CliError::Io(std::io::Error::other(format!(
+                "WNetAddConnection2W failed with Win32 error {}",
+                code.0
+            ))));
+        }
+        Ok(drive.map(str::to_string).unwrap_or_else(|| unc.to_string()))
+    }
+
+    pub(super) fn disconnect(target: &str) -> Result<(), CliError> {
+        let wide = to_wide(target);
+        let code =
+            unsafe { WNetCancelConnection2W(PCWSTR(wide.as_ptr()), NET_CONNECT_FLAGS(0), false) };
+        if code == NO_ERROR || code == ERROR_NOT_CONNECTED {
+            return Ok(());
+        }
+        Err(CliError::Io(std::io::Error::other(format!(
+            "WNetCancelConnection2W failed for {target} with Win32 error {}",
+            code.0
+        ))))
+    }
+}
+
+/// Returns active Linux kernel CIFS mountpoints attached to this loopback SMB tunnel `port`.
+pub fn manual_cifs_mounts(port: u16) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/mounts")
+            .map(|table| parse_cifs_mounts(&table, port))
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = port;
+        Vec::new()
+    }
+}
+
+/// Parses `/proc/mounts` lines for active CIFS mounts pointing at `127.0.0.1` on `port`.
+pub fn parse_cifs_mounts(table: &str, port: u16) -> Vec<String> {
+    let port_opt = format!("port={port}");
+    let mut mounts = Vec::new();
+    for line in table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype), Some(opts)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if fstype != "cifs" {
+            continue;
+        }
+        let loopback = source.starts_with("//127.0.0.1/")
+            || source.starts_with(r"\\127.0.0.1\")
+            || opts.split(',').any(|opt| opt == "addr=127.0.0.1");
+        let matches_port = opts.split(',').any(|opt| opt == port_opt);
+        if loopback && matches_port {
+            mounts.push(target.replace(r"\040", " "));
+        }
+    }
+    mounts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec() -> MountSpec {
+        MountSpec {
+            port: 14450,
+            bucket: "my-bucket".to_string(),
+            prefix: "raw/run 1".to_string(),
+            access_key: "AKIA+1".to_string(),
+            secret_key: "sec/ret@1".to_string(),
+            mountpoint: None,
+            read_only: false,
+        }
+    }
+
+    #[test]
+    fn recognizes_drives() {
+        assert_eq!(normalize_drive(Path::new("z:")).as_deref(), Some("Z:"));
+        assert_eq!(normalize_drive(Path::new(r"D:\")).as_deref(), Some("D:"));
+        assert!(!is_drive_letter(Path::new(r"C:\Users\me\Aruna")));
+        assert!(!is_drive_letter(Path::new("/mnt/aruna")));
+    }
+
+    #[test]
+    fn encodes_smb_urls() {
+        let spec = sample_spec();
+        assert_eq!(
+            display_url(spec.port, &spec.bucket, &spec.prefix),
+            "smb://127.0.0.1:14450/my%2Dbucket/raw/run%201"
+        );
+        assert!(!manual_hint(TargetOs::Macos, &spec, None).contains("sec/ret@1"));
+        assert!(!manual_hint(TargetOs::Linux, &spec, None).contains("sec/ret@1"));
+        assert!(
+            !manual_hint(TargetOs::Windows { build: 26100 }, &spec, None).contains("sec/ret@1")
+        );
+    }
+
+    #[test]
+    fn hints_include_prefix() {
+        let mut spec = sample_spec();
+        spec.read_only = true;
+        spec.mountpoint = Some(PathBuf::from("/mnt/aruna data"));
+        let cred = Path::new("/run/user/1000/aruna-smb-test.cred");
+        let linux = manual_hint(TargetOs::Linux, &spec, Some(cred));
+        assert!(!linux.contains("gio mount"));
+        assert!(linux.contains("'//127.0.0.1/my-bucket/raw/run 1'"));
+        assert!(linux.contains("'/mnt/aruna data'"));
+        assert!(linux.contains("credentials=/run/user/1000/aruna-smb-test.cred,ro"));
+        assert!(!linux.contains("sec/ret@1"));
+
+        let mac = manual_hint(TargetOs::Macos, &spec, None);
+        assert!(mac.contains("mount_smbfs -o rdonly "));
+        assert!(mac.contains("/my%2Dbucket/raw/run%201'"));
+        assert!(mac.contains("'/mnt/aruna data'"));
+        assert!(!mac.contains("<SECRET>"));
+    }
+
+    #[test]
+    fn writes_private_credentials() {
+        let guard = write_credentials_file("AKIA+1", "sec/ret@1").expect("writes file");
+        let path = guard.path().to_path_buf();
+        let body = std::fs::read_to_string(&path).expect("reads file");
+        assert_eq!(body, "username=AKIA+1\npassword=sec/ret@1\ndomain=ARUNA\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        drop(guard);
+        assert!(!path.exists(), "credentials file removed on drop");
+        assert!(write_credentials_file("bad\nuser", "secret").is_err());
+    }
+
+    #[test]
+    fn formats_windows_stdin() {
+        let mut spec = sample_spec();
+        spec.prefix.clear();
+        spec.mountpoint = Some(PathBuf::from("z:"));
+        assert_eq!(
+            windows_stdin_payload(&spec).unwrap(),
+            "Z:\n\\\\127.0.0.1\\my-bucket\nAKIA+1\nsec/ret@1\n14450\n"
+        );
+        spec.secret_key = "bad\npass".to_string();
+        assert!(windows_stdin_payload(&spec).is_err());
+    }
+
+    #[test]
+    fn extracts_assigned_drive() {
+        assert_eq!(
+            parse_drive("Drive Y: is now connected to \\\\127.0.0.1\\data.\n"),
+            Some("Y:".to_string())
+        );
+        assert_eq!(parse_drive("The command completed successfully."), None);
+    }
+
+    #[test]
+    fn resolves_windows_target() {
+        let mut spec = sample_spec();
+        assert_eq!(windows_target(&spec, "Drive Y: is now connected."), "Y:");
+        assert_eq!(
+            windows_target(&spec, "The command completed successfully."),
+            r"\\127.0.0.1\my-bucket\raw\run 1"
+        );
+        spec.mountpoint = Some(PathBuf::from("z:"));
+        assert_eq!(windows_target(&spec, ""), "Z:");
+        let unc = ActiveMount::WindowsDrive(r"\\127.0.0.1\my-bucket".to_string());
+        assert_eq!(unc.display_target(), r"\\127.0.0.1\my-bucket");
+    }
+
+    #[test]
+    fn quotes_windows_spaces() {
+        let spec = sample_spec();
+        let hint = manual_hint(TargetOs::Windows { build: 26100 }, &spec, None);
+        assert!(hint.contains(r#""\\127.0.0.1\my-bucket\raw\run 1""#));
+        assert!(hint.contains(" * /USER:AKIA+1"));
+    }
+
+    #[tokio::test]
+    async fn refuses_unsafe_unmount() {
+        let unsafe_mount = ActiveMount::WindowsDrive("*".to_string());
+        assert!(unmount_share(&unsafe_mount).await.is_err());
+    }
+
+    #[test]
+    fn parses_cifs_mounts() {
+        let table = concat!(
+            "//127.0.0.1/data /mnt/aruna\\040share cifs rw,vers=3.1.1,addr=127.0.0.1,port=14450 0 0\n",
+            "//10.0.0.5/other /mnt/other cifs rw,vers=3.1.1,port=14450 0 0\n",
+            "//127.0.0.1/data /mnt/other-port cifs rw,vers=3.1.1,port=19999 0 0\n",
+        );
+        assert_eq!(parse_cifs_mounts(table, 14450), vec!["/mnt/aruna share"]);
+        assert!(parse_cifs_mounts(table, 12345).is_empty());
+    }
 }
