@@ -1,6 +1,5 @@
-//! Admits the tables of one bucket a statement may read: each named key or every object below a
-//! prefix, listed in full and authorized for the caller file by file, and the files and table
-//! roots a worker grant must cover.
+//! Admits the tables of one bucket a statement reads: each named key or every object below a
+//! prefix, listed in full and authorized for the caller file by file.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
