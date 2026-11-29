@@ -299,6 +299,34 @@ pub(super) async fn apply(
         return Err(no_table(namespace, table));
     };
     let before = metadata(warehouse, &current).await?;
+    let read = TableRead {
+        head,
+        current,
+        before,
+    };
+    apply_at(warehouse, token, (namespace, table), read, request).await
+}
+
+/// The pointer version a commit builds on, its pointer and the metadata JSON it names.
+pub(super) struct TableRead {
+    pub head: Ulid,
+    pub current: TablePointer,
+    pub before: String,
+}
+
+/// Applies `request` on exactly `read`: the move conflicts once the pointer moved past it.
+pub(super) async fn apply_at(
+    warehouse: &Warehouse<'_>,
+    token: &TokenGrant,
+    (namespace, table): (&str, &str),
+    read: TableRead,
+    request: &Value,
+) -> Answer<(String, String)> {
+    let TableRead {
+        head,
+        current,
+        before,
+    } = read;
     let task = QueryTask::CommitTable {
         metadata: before.clone(),
         metadata_location: current.metadata_location.clone(),
