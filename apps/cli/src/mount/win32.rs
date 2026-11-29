@@ -1738,6 +1738,90 @@ fn drop_delete_id(state: &ProviderState, file_id: i64) -> bool {
     }
 }
 
+async fn reconcile_delete(state: &ProviderState, key: &str) -> bool {
+    let entry = state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned();
+    let Some(entry) = entry else {
+        return true;
+    };
+    if !entry.completed {
+        return false;
+    }
+    match probe_entry_id(&entry.path) {
+        Ok(Some(existing_id)) if existing_id == entry.file_id => {
+            // Local delete was cancelled or failed; keep the remote object untouched.
+            return remove_pending_delete(state, key, entry.file_id);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!(
+                "warning: deferred Cloud Files delete probe for {}: {error}",
+                entry.path.display()
+            );
+            return false;
+        }
+    }
+    if state.backend.is_read_only() {
+        return false;
+    }
+    if entry.is_dir {
+        let (Some(etag), Some(version_id)) = (entry.etag.as_deref(), entry.version_id.as_deref())
+        else {
+            return remove_pending_delete(state, key, entry.file_id);
+        };
+        match state
+            .backend
+            .delete_dir_matched(&entry.key, etag, version_id)
+            .await
+        {
+            Ok(DeleteMatch::Deleted | DeleteMatch::Missing) => {
+                remove_pending_delete(state, key, entry.file_id)
+            }
+            Ok(DeleteMatch::Mismatch) => {
+                eprintln!(
+                    "warning: remote folder '{}' changed or gained children before delete completed; keeping remote folder",
+                    entry.key
+                );
+                remove_pending_delete(state, key, entry.file_id)
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: deferred Cloud Files folder delete for '{}': {error}",
+                    entry.key
+                );
+                false
+            }
+        }
+    } else {
+        let Some(etag) = entry.etag.as_deref() else {
+            return remove_pending_delete(state, key, entry.file_id);
+        };
+        match state.backend.delete_matched(&entry.key, etag).await {
+            Ok(DeleteMatch::Deleted | DeleteMatch::Missing) => {
+                remove_pending_delete(state, key, entry.file_id)
+            }
+            Ok(DeleteMatch::Mismatch) => {
+                eprintln!(
+                    "warning: remote object '{}' changed before local delete completed; keeping newer remote version",
+                    entry.key
+                );
+                remove_pending_delete(state, key, entry.file_id)
+            }
+            Err(error) => {
+                eprintln!(
+                    "warning: deferred Cloud Files delete for '{}': {error}",
+                    entry.key
+                );
+                false
+            }
+        }
+    }
+}
+
 fn update_rebind_phase(state: &ProviderState, key: &str, file_id: i64, phase: RenamePhase) -> bool {
     let mut pending = state
         .pending_renames
@@ -1961,6 +2045,321 @@ fn drop_pending_upload(state: &ProviderState, key: &str, file_id: i64) -> bool {
         |entry| entry.file_id == file_id,
         save_uploads,
     )
+}
+
+enum InFlightCheck {
+    Continue(Option<String>),
+    Synced,
+    Retry,
+}
+
+async fn reconcile_inflight_upload(
+    state: &ProviderState,
+    entry_key: &str,
+    local_path: &Path,
+    key: &str,
+    file_id: i64,
+    inflight: (Option<&str>, &str, u64),
+) -> InFlightCheck {
+    let (base_etag, expected_etag, size) = inflight;
+    match state.backend.head_meta(key).await {
+        Err(error) => {
+            eprintln!("warning: Cloud Files in-flight upload probe failed for '{key}': {error}");
+            InFlightCheck::Retry
+        }
+        Ok(ObjectMeta::Strong {
+            etag,
+            size: remote_size,
+        }) if etag == expected_etag && remote_size == size => {
+            let _ = record_pending_upload(
+                state,
+                entry_key,
+                PendingUpload {
+                    path: local_path.to_path_buf(),
+                    key: key.to_string(),
+                    file_id,
+                    phase: UploadPhase::Committed { etag: etag.clone() },
+                },
+            );
+            let already_placeholder = match inspect_placeholder(local_path) {
+                Ok(PlaceholderKind::Missing) => {
+                    let _ = drop_pending_upload(state, entry_key, file_id);
+                    return InFlightCheck::Synced;
+                }
+                Ok(PlaceholderKind::Regular) => false,
+                Ok(PlaceholderKind::InSync(_) | PlaceholderKind::Dirty(_)) => true,
+                Err(_) => return InFlightCheck::Retry,
+            };
+            let Ok(identity) = (FileIdentity {
+                is_dir: false,
+                key: key.to_string(),
+                etag: Some(etag.clone()),
+            })
+            .encode() else {
+                return InFlightCheck::Retry;
+            };
+            if let Ok(snapshot) = capture_snapshot(local_path)
+                && snapshot.file_id == file_id
+                && snapshot.md5_etag == etag
+                && snapshot.size == size
+                && mark_synced_unchanged(local_path, &snapshot, &identity, already_placeholder)
+            {
+                record_regular_ancestors(state, local_path);
+                return if drop_pending_upload(state, entry_key, file_id) {
+                    InFlightCheck::Synced
+                } else {
+                    InFlightCheck::Retry
+                };
+            }
+            let _ = advance_dirty_tag(local_path, file_id, &identity, already_placeholder);
+            record_regular_ancestors(state, local_path);
+            InFlightCheck::Continue(Some(etag))
+        }
+        Ok(ObjectMeta::Missing) if base_etag.is_none() => {
+            let _ = drop_pending_upload(state, entry_key, file_id);
+            InFlightCheck::Continue(None)
+        }
+        Ok(ObjectMeta::Strong { etag, .. }) if base_etag == Some(etag.as_str()) => {
+            let _ = drop_pending_upload(state, entry_key, file_id);
+            InFlightCheck::Continue(None)
+        }
+        Ok(_) => {
+            let _ = drop_pending_upload(state, entry_key, file_id);
+            eprintln!(
+                "warning: Cloud Files upload conflict for '{key}' (remote changed before uncertain PUT resolved)"
+            );
+            InFlightCheck::Retry
+        }
+    }
+}
+
+/// Uploads one dirty local file from a consistent non-write-shared snapshot under a per-path lock,
+/// enforcing `If-Match` for existing placeholders and `If-None-Match: *` for new regular files.
+async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
+    let _guard = path_lock(state, local_path).lock_owned().await;
+    if state.backend.is_read_only() {
+        return true;
+    }
+    if has_pending_refresh(state, local_path) {
+        return false;
+    }
+    let entry_key = path_key(local_path);
+    let metadata = match std::fs::symlink_metadata(local_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let stale_id = state
+                .pending_uploads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&entry_key)
+                .map(|entry| entry.file_id);
+            if let Some(stale_id) = stale_id {
+                let _ = drop_pending_upload(state, &entry_key, stale_id);
+            }
+            return true;
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files metadata read failed for {}: {error}",
+                local_path.display()
+            );
+            return false;
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return true;
+    }
+    let Some(relative_target) = relative_to_root(&state.sync_root, local_path) else {
+        return true;
+    };
+    let Ok(key) = object_key(state.backend.prefix(), &relative_target) else {
+        return true;
+    };
+    let current_id = match probe_entry_id(local_path) {
+        Ok(Some(id)) => id,
+        Ok(None) => return true,
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files file ID probe deferred for {}: {error}",
+                local_path.display()
+            );
+            return false;
+        }
+    };
+    let pending_upload = state
+        .pending_uploads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&entry_key)
+        .cloned();
+    let carried_etag = match pending_upload {
+        Some(entry) if entry.file_id == current_id && entry.key == key => match entry.phase {
+            UploadPhase::Committed { etag } => Some(etag),
+            UploadPhase::InFlight {
+                base_etag,
+                expected_etag,
+                size,
+            } => match reconcile_inflight_upload(
+                state,
+                &entry_key,
+                local_path,
+                &key,
+                current_id,
+                (base_etag.as_deref(), &expected_etag, size),
+            )
+            .await
+            {
+                InFlightCheck::Continue(etag) => etag,
+                InFlightCheck::Synced => return true,
+                InFlightCheck::Retry => return false,
+            },
+        },
+        Some(entry) => {
+            let _ = drop_pending_upload(state, &entry_key, entry.file_id);
+            None
+        }
+        None => None,
+    };
+    let (already_placeholder, condition) = match inspect_placeholder(local_path) {
+        Ok(PlaceholderKind::Missing) => return true,
+        Ok(PlaceholderKind::InSync(identity)) => {
+            if let Some(etag) = carried_etag.as_deref()
+                && identity
+                    .as_ref()
+                    .and_then(|id| id.etag.as_deref())
+                    .is_some_and(|current| current == etag)
+            {
+                return drop_pending_upload(state, &entry_key, current_id);
+            }
+            if carried_etag.is_none() {
+                return true;
+            }
+            let Some(etag) = carried_etag else {
+                return true;
+            };
+            (true, PutPrecondition::IfMatch(etag))
+        }
+        Ok(PlaceholderKind::Dirty(Some(identity))) => {
+            if !binding_matches(&identity, state.backend.prefix(), &relative_target) {
+                eprintln!(
+                    "warning: Cloud Files placeholder identity mismatch for {}; skipping upload",
+                    local_path.display()
+                );
+                return false;
+            }
+            let Some(etag) = carried_etag.or(identity.etag) else {
+                eprintln!(
+                    "warning: Cloud Files placeholder missing recorded ETag for {}; skipping upload",
+                    local_path.display()
+                );
+                return false;
+            };
+            (true, PutPrecondition::IfMatch(etag))
+        }
+        Ok(PlaceholderKind::Dirty(None)) => {
+            if let Some(etag) = carried_etag {
+                (true, PutPrecondition::IfMatch(etag))
+            } else {
+                eprintln!(
+                    "warning: Cloud Files placeholder identity unreadable for {}; skipping upload",
+                    local_path.display()
+                );
+                return false;
+            }
+        }
+        Ok(PlaceholderKind::Regular) => match carried_etag {
+            Some(etag) => (false, PutPrecondition::IfMatch(etag)),
+            None => (false, PutPrecondition::IfNoneMatch),
+        },
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files placeholder probe deferred for {}: {error}",
+                local_path.display()
+            );
+            return false;
+        }
+    };
+    let snapshot = match capture_snapshot(local_path) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("warning: Cloud Files snapshot deferred for '{key}': {error}");
+            return false;
+        }
+    };
+    if snapshot.file_id != current_id {
+        return false;
+    }
+    let base_etag = match &condition {
+        PutPrecondition::IfNoneMatch => None,
+        PutPrecondition::IfMatch(etag) => Some(etag.clone()),
+    };
+    // Persist the snapshot MD5 ETag and precondition before sending so an uncertain network drop
+    // can reconcile whether S3 committed before retrying.
+    if !record_pending_upload(
+        state,
+        &entry_key,
+        PendingUpload {
+            path: local_path.to_path_buf(),
+            key: key.clone(),
+            file_id: snapshot.file_id,
+            phase: UploadPhase::InFlight {
+                base_etag,
+                expected_etag: snapshot.md5_etag.clone(),
+                size: snapshot.size,
+            },
+        },
+    ) {
+        return false;
+    }
+    let new_etag = match state
+        .backend
+        .upload_file(&key, snapshot.file.path(), condition)
+        .await
+    {
+        UploadOutcome::Uploaded(etag) => etag,
+        UploadOutcome::Conflict(error) => {
+            let _ = drop_pending_upload(state, &entry_key, snapshot.file_id);
+            eprintln!(
+                "warning: Cloud Files upload conflict for '{key}' (remote changed concurrently): {error}"
+            );
+            return false;
+        }
+        UploadOutcome::Failed(error) => {
+            eprintln!("warning: Cloud Files upload failed for '{key}': {error}");
+            return false;
+        }
+    };
+    let _ = record_pending_upload(
+        state,
+        &entry_key,
+        PendingUpload {
+            path: local_path.to_path_buf(),
+            key: key.clone(),
+            file_id: snapshot.file_id,
+            phase: UploadPhase::Committed {
+                etag: new_etag.clone(),
+            },
+        },
+    );
+    let Ok(identity) = (FileIdentity {
+        is_dir: false,
+        key: key.clone(),
+        etag: Some(new_etag),
+    })
+    .encode() else {
+        return false;
+    };
+    if mark_synced_unchanged(local_path, &snapshot, &identity, already_placeholder) {
+        record_regular_ancestors(state, local_path);
+        return drop_pending_upload(state, &entry_key, snapshot.file_id);
+    }
+    // A second save landed while the PUT was in flight: advance the placeholder's ETag without
+    // marking it in-sync so the retry uploads the newer local bytes under `If-Match(new_etag)`.
+    if advance_dirty_tag(local_path, snapshot.file_id, &identity, already_placeholder) {
+        record_regular_ancestors(state, local_path);
+        let _ = drop_pending_upload(state, &entry_key, snapshot.file_id);
+    }
+    false
 }
 
 fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
