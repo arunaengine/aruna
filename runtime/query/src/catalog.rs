@@ -52,6 +52,28 @@ fn broken(error: impl std::fmt::Display) -> QueryError {
     QueryError::Failed(error.to_string())
 }
 
+/// Whether `error` came from an object store request that may succeed later: any store error
+/// but a missing object.
+pub(crate) fn store_outage(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if let Some(store) = error.downcast_ref::<object_store::Error>() {
+            return !matches!(store, object_store::Error::NotFound { .. });
+        }
+        current = error.source();
+    }
+    false
+}
+
+/// A failed read of stored table files: a store outage may clear, a missing or unreadable
+/// file never does.
+pub(crate) fn read_error(error: iceberg::Error) -> QueryError {
+    match store_outage(&error) {
+        true => QueryError::Unavailable(error.to_string()),
+        false => QueryError::Failed(error.to_string()),
+    }
+}
+
 /// The first metadata of a table at `location` with `table_uuid`, as `00000-<uuid>.metadata.json`.
 pub(crate) fn create_table(
     request: &str,
@@ -177,14 +199,14 @@ pub async fn table_files(
             .manifest_list_reader(snapshot)
             .load()
             .await
-            .map_err(broken)?;
+            .map_err(read_error)?;
         for manifest in list.entries() {
             files.insert(manifest.manifest_path.clone());
             let read = table
                 .manifest_reader()
                 .read(manifest)
                 .await
-                .map_err(broken)?;
+                .map_err(read_error)?;
             let live = read.entries().iter().filter(|entry| entry.is_alive());
             files.extend(live.map(|entry| entry.file_path().to_string()));
         }
@@ -209,7 +231,7 @@ pub(crate) async fn open_table(
     let file = file_io
         .new_input(&input.metadata_location)
         .map_err(invalid)?;
-    let bytes = file.read().await.map_err(broken)?;
+    let bytes = file.read().await.map_err(read_error)?;
     let metadata: TableMetadata = serde_json::from_slice(&bytes).map_err(broken)?;
     Table::builder()
         .metadata(metadata)
@@ -276,6 +298,25 @@ mod tests {
             commit_table(&json, &location, stale),
             Err(QueryError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn outages_stay_retryable() {
+        // A store outage may clear; a missing file or one that does not parse never does.
+        let outage = object_store::Error::Generic {
+            store: "bucket",
+            source: "connection reset".into(),
+        };
+        let read = crate::storage::store_error(outage);
+        assert!(matches!(read_error(read), QueryError::Unavailable(_)));
+        let missing = object_store::Error::NotFound {
+            path: "metadata/1.json".into(),
+            source: "gone".into(),
+        };
+        let read = crate::storage::store_error(missing);
+        assert!(matches!(read_error(read), QueryError::Failed(_)));
+        let parse = iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "not avro");
+        assert!(matches!(read_error(parse), QueryError::Failed(_)));
     }
 
     #[test]

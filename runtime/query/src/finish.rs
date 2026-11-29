@@ -24,7 +24,7 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use uuid::Uuid;
 
-use crate::catalog::{encoded, open_table};
+use crate::catalog::{encoded, open_table, read_error, store_outage};
 use crate::data_file::parquet_data_file;
 
 fn refused(error: impl std::fmt::Display) -> QueryError {
@@ -130,11 +130,7 @@ async fn data_file(
     let key = key.ok_or_else(|| refused(format!("{location} is outside the table bucket")))?;
     let reader = ParquetObjectReader::new(store.clone(), Path::from(key)).with_file_size(size);
     let builder = ParquetRecordBatchStreamBuilder::new(reader).await;
-    // A footer the store could not serve may come next time; a footer that does not parse never.
-    let builder = builder.map_err(|error| match error {
-        ParquetError::External(_) => QueryError::Unavailable(format!("{location}: {error}")),
-        error => refused(format!("{location}: {error}")),
-    })?;
+    let builder = builder.map_err(|error| footer_error(location, error))?;
     let found = arrow_schema_to_schema(builder.schema().as_ref());
     let found = found.map_err(|error| refused(format!("{location} lacks field ids: {error}")))?;
     for field in found.as_struct().fields() {
@@ -156,13 +152,24 @@ async fn data_file(
     parquet_data_file(location, size, builder.metadata(), schema)
 }
 
+/// A footer the store could not serve may come next time; a missing file or a footer that does
+/// not parse never does.
+fn footer_error(location: &str, error: ParquetError) -> QueryError {
+    match &error {
+        ParquetError::External(source) if store_outage(source.as_ref()) => {
+            QueryError::Unavailable(format!("{location}: {error}"))
+        }
+        _ => refused(format!("{location}: {error}")),
+    }
+}
+
 /// Every manifest of the current snapshot, as it is.
 async fn current_manifests(table: &Table) -> Result<Vec<ManifestFile>, QueryError> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(Vec::new());
     };
     let list = table.manifest_list_reader(snapshot).load().await;
-    Ok(list.map_err(broken)?.entries().to_vec())
+    Ok(list.map_err(read_error)?.entries().to_vec())
 }
 
 /// The current manifests with `replaced` marked deleted. A base that moved still holds while
@@ -184,7 +191,7 @@ async fn replace(
             .manifest_reader()
             .read(&manifest)
             .await
-            .map_err(broken)?;
+            .map_err(read_error)?;
         let live = read.entries().iter().filter(|entry| entry.is_alive());
         let deletes = manifest.content == ManifestContentType::Deletes;
         if moved
@@ -275,4 +282,31 @@ async fn snapshot_metadata(
         builder = update.apply(builder).map_err(broken)?;
     }
     Ok(builder.build().map_err(broken)?.metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footers_keep_kind() {
+        // A footer read the store failed retries; a missing file or a broken footer refuses.
+        let outage = object_store::Error::Generic {
+            store: "bucket",
+            source: "connection reset".into(),
+        };
+        let error = ParquetError::External(Box::new(outage));
+        assert!(matches!(
+            footer_error("a", error),
+            QueryError::Unavailable(_)
+        ));
+        let missing = object_store::Error::NotFound {
+            path: "data/a.parquet".into(),
+            source: "gone".into(),
+        };
+        let error = ParquetError::External(Box::new(missing));
+        assert!(matches!(footer_error("a", error), QueryError::Refused(_)));
+        let broken = ParquetError::General("bad magic".into());
+        assert!(matches!(footer_error("a", broken), QueryError::Refused(_)));
+    }
 }
