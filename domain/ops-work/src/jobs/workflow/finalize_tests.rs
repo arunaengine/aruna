@@ -628,7 +628,7 @@ fn receipt_read() -> Next<()> {
 }
 
 fn receipt(found: bool) -> IoResult {
-    IoResult::Values(vec![found.then(|| vec![1u8; 20].into())])
+    IoResult::Values(vec![found.then(super::super::fixtures::receipt_row)])
 }
 
 fn table_ended(ending: RunEnding) -> Next<()> {

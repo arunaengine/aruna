@@ -6,9 +6,10 @@
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::storage::routing::NodeRouting;
 use aruna_core::structs::storage::table_job::TableFinish;
+use aruna_core::types::Value;
 
 use super::super::super::fixtures::{
-    bucket_info, child, claimed, job, node, realm, table_spec, token,
+    bucket_info, child, claimed, job, node, realm, receipt_row, table_spec, token,
 };
 use super::*;
 
@@ -33,7 +34,7 @@ fn operation() -> FinishTableOperation {
 fn rows(job: Option<JobRecord>, receipt: bool) -> IoResult {
     let rows = ReceiptRows {
         job: job.map(|job| Value::from(job.to_bytes().unwrap())),
-        receipt: receipt.then(|| Value::from(vec![1])),
+        receipt: receipt.then(receipt_row),
     };
     child(Ok::<_, FinishError>(rows))
 }
@@ -66,6 +67,13 @@ fn receipts_end_finishes() {
         operation().next(rows(Some(other), false)),
         Err(FinishError::ClaimLost)
     );
+    // A receipt row that does not decode is a fault to retry, never taken for a commit.
+    let broken = ReceiptRows {
+        job: None,
+        receipt: Some(Value::from(vec![1])),
+    };
+    let turn = operation().next(child(Ok::<_, FinishError>(broken)));
+    assert!(matches!(turn, Err(FinishError::Retry(_))), "{turn:?}");
 }
 
 #[test]

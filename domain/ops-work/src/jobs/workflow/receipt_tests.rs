@@ -6,7 +6,9 @@
 use aruna_core::structs::execution::job::identity::JobState;
 use aruna_core::types::Value;
 
-use super::super::fixtures::{child, claimed, control, node, realm, table_spec, token};
+use super::super::fixtures::{
+    child, claimed, control, node, realm, receipt_row, table_spec, token,
+};
 use super::*;
 
 fn table_record() -> JobRecord {
@@ -16,7 +18,7 @@ fn table_record() -> JobRecord {
 }
 
 fn found() -> IoResult {
-    IoResult::Values(vec![Some(Value::from(vec![1u8; 20]))])
+    IoResult::Values(vec![Some(receipt_row())])
 }
 
 /// A settlement that found the receipt and now waits for its adoption.
@@ -92,6 +94,17 @@ fn missing_receipts_absent() {
 }
 
 #[test]
+fn odd_receipts_fail() {
+    // A read with no slot or a receipt row that does not decode is an error, never a commit.
+    let record = table_record();
+    for read in [vec![], vec![Some(Value::from(vec![1u8; 20]))]] {
+        let mut settle = SettleReceiptOperation::new(record.clone(), node(), None);
+        settle.first().unwrap();
+        assert!(settle.next(IoResult::Values(read)).is_err());
+    }
+}
+
+#[test]
 fn adoption_outcomes_kept() {
     // A job held elsewhere is left alone; a failed adoption is an error, never an absence.
     let record = table_record();
@@ -120,7 +133,8 @@ fn incomplete_adoptions_fail() {
 
 #[test]
 fn failed_completions_retry() {
-    // A failed completion is an error; a failed announcement still settles the job.
+    // A failed completion is an error, and so is a failed announcement: the family and the
+    // reservation of an unannounced job stay open.
     let record = table_record();
     let mut settle = adopting(&record);
     settle.next(adopted(&record, Some([5; 32]))).unwrap();
@@ -135,10 +149,7 @@ fn failed_completions_retry() {
     let unannounced = child(Err::<(), _>(IoError::Storage(StorageError::WriteError(
         "down".into(),
     ))));
-    assert_eq!(
-        settle.next(unannounced),
-        Ok(Next::Done(ReceiptSettlement::Settled))
-    );
+    assert!(failed(settle.next(unannounced)));
 }
 
 #[test]
@@ -167,6 +178,9 @@ fn rows_read_together() {
     let read = rows.next(IoResult::Values(vec![job.clone(), None]));
     let expected = ReceiptRows { job, receipt: None };
     assert_eq!(read, Ok(Next::Done(expected)));
+    let mut short = ReceiptRowsOperation::new(record.job_id);
+    short.first().unwrap();
+    assert!(short.next(IoResult::Values(vec![None])).is_err());
 }
 
 #[test]

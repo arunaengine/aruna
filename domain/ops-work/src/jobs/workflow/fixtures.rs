@@ -287,3 +287,24 @@ pub(super) fn stops(cancelled: bool) -> IoResult {
 pub(super) fn is_child<T, E>(next: &Result<Next<T>, E>) -> bool {
     matches!(next, Ok(Next::Call(IoCall::Child(_))))
 }
+
+/// A stored commit receipt row of the test table job, which decodes.
+pub(crate) fn receipt_row() -> aruna_core::types::Value {
+    use aruna_core::structs::storage::table_job::TableReceipt;
+    let receipt = TableReceipt {
+        attempt: 1,
+        bucket: "tables".into(),
+        incarnation: 7,
+        namespace: "lab".into(),
+        table: "runs".into(),
+        table_uuid: "0198a5b2-7c1e-7000-8000-000000000001".into(),
+        metadata_location: "s3://tables/_tables/lab/runs/x/metadata/1.json".into(),
+        snapshot_id: 42,
+        output_summary: "1 file".into(),
+    };
+    let row = [
+        receipt.to_bytes().unwrap(),
+        Ulid::from_parts(9, 9).to_bytes().to_vec(),
+    ];
+    aruna_core::types::Value::from(row.concat())
+}

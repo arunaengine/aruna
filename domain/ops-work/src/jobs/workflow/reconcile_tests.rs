@@ -611,7 +611,7 @@ fn receipt_before_backend() {
     settle.stamp(NOW);
     let read = receipt_call(job());
     assert_eq!(settle.first(), Ok(Next::Call(read)));
-    let found = IoResult::Values(vec![Some(vec![1u8; 20].into())]);
+    let found = IoResult::Values(vec![Some(super::super::fixtures::receipt_row())]);
     let committed = FinalizeOperation::new(scope.clone(), FinalizeGoal::Committed);
     assert_eq!(settle.next(found), Ok(Next::Call(IoCall::child(committed))));
     let mut absent = SettleAdoptedOperation::new(scope.clone(), Arc::new(record()));

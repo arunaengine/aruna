@@ -321,7 +321,7 @@ impl Operation for FinishTableOperation {
         match std::mem::replace(&mut self.step, Step::Commit) {
             Step::Rows => {
                 let rows = result.child::<ReceiptRows, FinishError>()??;
-                if rows.receipt.is_some() {
+                if rows.committed()? {
                     return Ok(Next::Done(()));
                 }
                 rows.fenced(self.finish.token)?;

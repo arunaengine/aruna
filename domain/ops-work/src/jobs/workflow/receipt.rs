@@ -15,7 +15,7 @@ use aruna_core::structs::execution::job::local::{JobRecord, JobResultPayload, jo
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::table_job::{FinishError, TableReceipt, claimed_row};
 use aruna_core::types::{Key, Value};
-use tracing::{info, warn};
+use tracing::info;
 use ulid::Ulid;
 
 use super::prepare::job_bucket;
@@ -33,9 +33,16 @@ pub fn receipt_call(job_id: JobId) -> IoCall {
     )])
 }
 
-/// Whether a receipt read found the receipt.
+/// Whether a receipt read found the receipt: one slot, empty or a receipt row that decodes.
 pub(super) fn receipt_found(result: IoResult) -> Result<bool, IoError> {
-    Ok(result.values()?.into_iter().flatten().next().is_some())
+    let read = <[Option<Value>; 1]>::try_from(result.values()?);
+    let [row] = read.map_err(|_| settle_error("a receipt read", "answered another shape"))?;
+    receipt_row(row.as_ref()).map_err(|error| settle_error("a receipt row", error))
+}
+
+/// Whether `row` is a receipt; a row that does not decode is never taken for one.
+fn receipt_row(row: Option<&Value>) -> Result<bool, aruna_core::errors::ConversionError> {
+    row.map_or(Ok(false), |row| TableReceipt::from_row(row).map(|_| true))
 }
 
 /// The stored job row of a table job and its commit receipt row, as they are, so a commit can
@@ -51,6 +58,11 @@ impl ReceiptRows {
     /// and no cancel came first.
     pub fn fenced(&self, token: Ulid) -> Result<Value, FinishError> {
         claimed_row(self.job.clone(), token)
+    }
+
+    /// Whether the job committed already; a receipt row that does not decode is a fault.
+    pub fn committed(&self) -> Result<bool, FinishError> {
+        receipt_row(self.receipt.as_ref()).map_err(|error| FinishError::Retry(error.to_string()))
     }
 }
 
@@ -79,12 +91,10 @@ impl Operation for ReceiptRowsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<ReceiptRows>, FinishError> {
-        let mut values = result.values()?.into_iter();
-        let job = values.next().flatten();
-        Ok(Next::Done(ReceiptRows {
-            job,
-            receipt: values.next().flatten(),
-        }))
+        let read = <[Option<Value>; 2]>::try_from(result.values()?);
+        let [job, receipt] = read
+            .map_err(|_| FinishError::Retry("the job rows read answered another shape".into()))?;
+        Ok(Next::Done(ReceiptRows { job, receipt }))
     }
 }
 
@@ -211,12 +221,11 @@ impl Operation for SettleReceiptOperation {
                 }
                 Err(error) => Err(settle_error("receipt settlement failed", error)),
             },
-            ReceiptStep::Announce => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %job_id, %error, "A settled table job was not announced");
-                }
-                Ok(Next::Done(ReceiptSettlement::Settled))
-            }
+            // An unannounced success leaves its family and reservation open, so it is a fault.
+            ReceiptStep::Announce => match result.child::<(), IoError>()? {
+                Ok(()) => Ok(Next::Done(ReceiptSettlement::Settled)),
+                Err(error) => Err(settle_error("a settled table job was not announced", error)),
+            },
         }
     }
 }
