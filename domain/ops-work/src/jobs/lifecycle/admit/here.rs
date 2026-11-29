@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use aruna_core::backoff::conflict_backoff;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, JobRecordFrame, NetEffect};
 use aruna_core::errors::StorageError;
@@ -188,6 +189,7 @@ enum AdmitStep {
     Claims,
     Quota,
     Admit,
+    Backoff,
     Observed,
 }
 
@@ -446,9 +448,21 @@ impl Operation for AdmitHereOperation {
                     self.attempt += 1;
                     let group_id = self.admission.request.spec.group_id;
                     debug!(group_id = %group_id, "Retrying an admission a concurrent one won");
-                    self.claims()
+                    // An immediate rerun spends every attempt in one contention window.
+                    self.step = AdmitStep::Backoff;
+                    let seed = self.admission.job_id.to_bytes();
+                    let wait = conflict_backoff(self.attempt - 1, &seed[8..]);
+                    Ok(Next::Call(IoCall::Delay(wait)))
                 }
                 Err(error) => Err(admission_error(error)),
+            },
+            AdmitStep::Backoff => match result {
+                IoResult::Woke => self.claims(),
+                other => Err(IoError::Unexpected {
+                    expected: "IoResult::Woke",
+                    got: other.label(),
+                }
+                .into()),
             },
             AdmitStep::Observed => {
                 let state = result.child::<LogicalJobState, IoError>()?;
@@ -599,7 +613,7 @@ mod tests {
         );
     }
 
-    // A lost admission decides again until the attempts run out.
+    // A lost admission decides again after a backoff until the attempts run out.
     #[test]
     fn retries_lost_admission() {
         let family = Family::new([3u8; 32]);
@@ -609,8 +623,11 @@ mod tests {
         };
         let row = || vec![(Key::from(vec![1u8]), Value::from(vec![1u8]))];
         let mut operation = at_admit(&family);
-        for _ in 1..ADMISSION_ATTEMPTS {
-            let again = operation.next(lost());
+        let seed = JobId::from_bytes([7u8; 16]).to_bytes();
+        for attempt in 1..ADMISSION_ATTEMPTS {
+            let wait = conflict_backoff(attempt - 1, &seed[8..]);
+            assert_eq!(operation.next(lost()), Ok(Next::Call(IoCall::Delay(wait))));
+            let again = operation.next(IoResult::Woke);
             assert!(matches!(again, Ok(Next::Call(IoCall::Page { .. }))));
             operation.next(claims(row())).expect("admit child");
         }
