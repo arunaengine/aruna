@@ -149,6 +149,12 @@ impl AdmitTablesOperation {
         Ok(scope.0.group_id)
     }
 
+    /// Admits the bucket's tables with the bucket and incarnation the caller read already.
+    pub fn with_scope(mut self, scope: (BucketInfo, u128)) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     /// Starts the next table, or answers once every table is admitted.
     fn next_table(&mut self) -> Turn {
         let Some((alias, input)) = self.pending.pop_front() else {
@@ -266,6 +272,9 @@ impl Operation for AdmitTablesOperation {
     type Error = AdmitTablesError;
 
     fn first(&mut self) -> Turn {
+        if self.scope.is_some() {
+            return self.next_table();
+        }
         let read = ReadableBucketOperation::new(self.bucket.clone());
         Ok(Next::Call(IoCall::child(read)))
     }

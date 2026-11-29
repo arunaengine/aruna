@@ -524,6 +524,11 @@ async fn locked_buckets_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<
     let (status, answer) = post(seed, &tenant.token, &path, body).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(answer["code"], "bucket_locked");
+    // A table source is refused the same way, before any catalog read.
+    let body = json!({"sql": "SELECT * FROM t", "tables": {"t": {"table": "ns.t"}}});
+    let (status, answer) = post(seed, &tenant.token, &path, body).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(answer["code"], "bucket_locked");
     Ok(())
 }
 

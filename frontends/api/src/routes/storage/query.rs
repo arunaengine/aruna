@@ -19,6 +19,7 @@ use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_ops_data::s3::bucket::write_guard::BucketGuardError;
 use aruna_ops_data::transfer::readable::{ReadableBucketOperation, ReadableError};
 use aruna_ops_data::transfer::run_query::{RunQueryError, RunQueryOperation};
+pub(crate) use aruna_ops_data::transfer::sql_tables::AdmittedTables;
 use aruna_ops_data::transfer::sql_tables::{AdmitTablesError, AdmitTablesOperation, TableInput};
 use aruna_ops_data::transfer::stored_result::{
     ResultRequest, ResultScopeError, ResultScopeOperation,
@@ -566,8 +567,6 @@ pub(crate) async fn answer_admitted(
     }
 }
 
-pub(crate) use aruna_ops_data::transfer::sql_tables::AdmittedTables;
-
 /// Admits the tables of `bucket` a statement names: Iceberg tables through the catalog, keys
 /// and prefixes listed and authorized for the caller by the domain admission.
 pub(crate) async fn admit_tables(
@@ -576,6 +575,8 @@ pub(crate) async fn admit_tables(
     bucket: &str,
     sources: &BTreeMap<String, TableSource>,
 ) -> ServerResult<AdmittedTables> {
+    // A locked bucket refuses before the catalog reads anything of it.
+    let scope = readable_bucket(state, bucket).await?;
     let mut inputs = BTreeMap::new();
     for (alias, source) in sources {
         let input = match source {
@@ -600,7 +601,7 @@ pub(crate) async fn admit_tables(
         inputs.insert(alias.clone(), input);
     }
     let ids = (state.get_realm_id(), state.get_node_id());
-    let admit = AdmitTablesOperation::new(auth, ids, bucket, inputs);
+    let admit = AdmitTablesOperation::new(auth, ids, bucket, inputs).with_scope(scope);
     drive(admit, state.get_ctx().as_ref())
         .await
         .map_err(|error| match error {
