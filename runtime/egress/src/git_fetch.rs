@@ -278,12 +278,12 @@ fn map_status(status: StatusCode) -> GitFetchError {
     GitFetchError::Unavailable(format!("Git server returned HTTP {}", status.as_u16()))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "git_tests.rs"]
 mod tests;
 
-#[cfg(all(test, not(unix)))]
-mod non_unix_tests {
+#[cfg(all(test, not(target_os = "linux")))]
+mod host_tests {
     use std::time::Duration;
 
     use aruna_core::egress::EgressPolicy;

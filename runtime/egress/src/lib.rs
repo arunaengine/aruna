@@ -128,7 +128,12 @@ impl OutboundHandle {
                 }
             }
             OutboundEffect::GitFetch(request) => OutboundEvent::GitFetched {
-                result: git_fetch::fetch_git(&self.inner.http, &self.inner.policy, *request).await,
+                result: Box::pin(git_fetch::fetch_git(
+                    &self.inner.http,
+                    &self.inner.policy,
+                    *request,
+                ))
+                .await,
             },
         }
     }

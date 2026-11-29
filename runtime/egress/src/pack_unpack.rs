@@ -3,46 +3,51 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::path::Path;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::process::Stdio;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use aruna_core::outbound::GitFetchedFile;
 use aruna_core::outbound::{GitFetchError, GitFetchResult};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use tokio::process::Command;
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use crate::smart_http::MAX_PACK_BYTES;
 
 /// OS memory limit applied to each Git helper subprocess before exec.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const GIT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes read from `git ls-tree` output.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bytes kept from git stderr for error diagnostics.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Extra framing overhead per entry in `git cat-file --batch` stdout.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const BATCH_HEADER_PAD: usize = 128;
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported_host() -> GitFetchError {
+    GitFetchError::Invalid(
+        "Git repository import requires a Linux host with process memory limits".into(),
+    )
+}
 
 /// Verifies this host can enforce OS process memory limits on offline Git subprocesses.
 pub(crate) fn ensure_supported() -> Result<(), GitFetchError> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
-        Err(GitFetchError::Invalid(
-            "Git repository import requires a Unix host with process memory limits".into(),
-        ))
+        Err(unsupported_host())
     }
 }
 
@@ -63,7 +68,7 @@ pub(crate) fn check_subpath(raw: Option<&str>) -> Result<Option<String>, GitFetc
     Ok(Some(trimmed.to_owned()))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.env_clear();
@@ -94,20 +99,15 @@ fn git_command(dir: &Path) -> Command {
     command
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn apply_memory_limit(command: &mut Command) {
     use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-
-    #[cfg(target_os = "linux")]
-    let resource = Resource::As;
-    #[cfg(not(target_os = "linux"))]
-    let resource = Resource::Data;
 
     // SAFETY: The closure only invokes `getrlimit` and `setrlimit`, which are async-signal-safe
     // raw syscalls performing no heap allocation or locking after fork.
     unsafe {
         command.pre_exec(move || {
-            let current = getrlimit(resource);
+            let current = getrlimit(Resource::As);
             let cap = [current.current, current.maximum]
                 .into_iter()
                 .flatten()
@@ -116,20 +116,20 @@ fn apply_memory_limit(command: &mut Command) {
                 current: Some(cap),
                 maximum: Some(cap),
             };
-            setrlimit(resource, limit)
+            setrlimit(Resource::As, limit)
                 .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
         });
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
     fail_over: bool,
 ) -> Result<Vec<u8>, GitFetchError> {
     let mut out = Vec::new();
-    let mut buffer = [0u8; 16 * 1024];
+    let mut buffer = vec![0u8; 16 * 1024];
     loop {
         let read = reader
             .read(&mut buffer)
@@ -152,7 +152,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn run_git(
     dir: &Path,
     args: &[&str],
@@ -212,7 +212,7 @@ async fn run_git(
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 struct TreeEntry {
     oid: String,
     path: String,
@@ -221,7 +221,7 @@ struct TreeEntry {
 }
 
 /// Indexes `pack` into a temporary bare repository and reads regular files from `oid`/`subpath`.
-#[cfg(not(unix))]
+#[cfg(not(target_os = "linux"))]
 pub(crate) async fn extract_pack(
     _pack: &[u8],
     _shallows: &[String],
@@ -231,12 +231,11 @@ pub(crate) async fn extract_pack(
     _max_files: usize,
     _max_bytes: u64,
 ) -> Result<GitFetchResult, GitFetchError> {
-    ensure_supported()?;
-    unreachable!()
+    Err(unsupported_host())
 }
 
 /// Indexes `pack` into a temporary bare repository and reads regular files from `oid`/`subpath`.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) async fn extract_pack(
     pack: &[u8],
     shallows: &[String],
@@ -311,7 +310,7 @@ pub(crate) async fn extract_pack(
     Ok(GitFetchResult { commit, files })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parse_tree(
     listing: &[u8],
     max_files: usize,
@@ -367,7 +366,7 @@ fn parse_tree(
     Ok(entries)
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn read_blobs(
     dir: &Path,
     entries: &[TreeEntry],
