@@ -4,11 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::handles::{Held, advance_witness, rests_on};
-use super::io::stage_key;
 use super::mutate::{RemoveInput, VfsRemoveOperation};
 use super::path::{export_holds, marker_key, split_parent};
 use super::policy::{VfsAccess, VfsAccessContext, VfsGrant, VfsRequest, authorize_call, grant_of};
 use super::recovery::{ReceiptInput, ReceiptOutcome, VfsReceiptOperation};
+use super::stage_key;
 use super::{
     VfsError, record_of, state_delete, state_key, state_read, state_row, unexpected, vfs_call,
     vfs_event, watch_key,
@@ -20,7 +20,7 @@ use crate::s3::object::put::{
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::StorageError;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE};
+use aruna_core::keyspaces::{NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::vfs::{
     BucketScope, DetachReason, DirectoryWitness, EnrolledHostRecord, FileIdentity, HandleIdentity,
@@ -327,7 +327,7 @@ impl VfsPublishOperation {
             let watch = watch_key(&scope.bucket, &self.input.key)?;
             let value = Value::from(encode_token(token).to_vec());
             self.guards
-                .push((BLOB_HEAD_KEYSPACE.to_string(), watch, Some(value)));
+                .push((VFS_WATCH_KEYSPACE.to_string(), watch, Some(value)));
         }
         let effect = VfsEffect::BeginAttempt {
             scope,
@@ -482,6 +482,7 @@ pub(crate) fn refusal(error: &PutObjectError) -> Option<VfsError> {
         PutObjectError::HeadChanged
         | PutObjectError::FenceTaken
         | PutObjectError::ObjectExists
+        | PutObjectError::PreconditionFailed
         | PutObjectError::VersionExists
         | PutObjectError::StorageError(StorageError::TransactionConflict) => {
             Some(VfsError::Conflict)
@@ -774,12 +775,16 @@ pub enum CloseOutcome {
     Deleted,
     /// The acknowledged checkpoint was kept for recovery by its stage id.
     Retained(Ulid),
+    /// The checkpoint was retained while surviving opens still defer an active delete disposition.
+    RetainedPending(Ulid),
     /// The writerless checkpoint stays live and retries once quota frees.
     QuotaBlocked,
     /// A proven unlink discarded the detached stage.
     Discarded,
     /// Dirty volatile bytes remain and the frontend has not prepared their publication.
     Pending,
+    /// The close succeeded while surviving opens still defer an active delete disposition.
+    DeleteDeferred,
 }
 
 /// One close of one open.
@@ -836,6 +841,10 @@ pub struct VfsCloseOperation {
     detach_unstable: bool,
     /// The instance a retried close finds again once its open is already gone.
     instance_id: Option<u64>,
+    /// Keeps an already-closed dirty writer pending while the attached instance stays dirty.
+    keep_dirty: bool,
+    /// Keeps a delete obligation pending while surviving opens still defer final deletion.
+    keep_delete: bool,
     /// The definitive final delete refusal the close reports after clearing the disposition.
     failure: Option<VfsError>,
     /// The disposition owner's live mount binding, checked before its host.
@@ -857,6 +866,8 @@ impl VfsCloseOperation {
             reason: None,
             detach_unstable: false,
             instance_id: None,
+            keep_dirty: false,
+            keep_delete: false,
             failure: None,
             owner_binding: None,
             checkpoint: None,
@@ -877,6 +888,19 @@ impl VfsCloseOperation {
         self
     }
 
+    /// Keeps an already-closed dirty writer's recovery obligation pending while the same
+    /// attached instance stays dirty under another live writer or pending delete.
+    pub fn with_keep_dirty(mut self) -> Self {
+        self.keep_dirty = true;
+        self
+    }
+
+    /// Keeps a durable delete obligation pending while another live open still defers deletion.
+    pub fn with_keep_delete(mut self) -> Self {
+        self.keep_delete = true;
+        self
+    }
+
     /// The zero-length write of the parent marker, used when a final delete removes the last
     /// child of an implicit directory.
     pub fn with_parent_marker(mut self, put: PutObjectConfig) -> Self {
@@ -891,22 +915,47 @@ impl VfsCloseOperation {
         self
     }
 
+    fn delete_keep_outcome(&self) -> CloseOutcome {
+        if self.keep_delete
+            && self
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.delete_pending)
+        {
+            CloseOutcome::DeleteDeferred
+        } else {
+            CloseOutcome::Closed
+        }
+    }
+
     /// The stage owner left while another writer stays: the stage moves to the earliest
     /// remaining writer at its exact generation once that writer's own credential is admitted
     /// to write the name and the scopes allow it, else it is retained for recovery.
     fn writer_left(&mut self) -> CloseTurn {
+        let keep_outcome = || {
+            let Some(summary) = self.summary.as_ref() else {
+                return CloseOutcome::Closed;
+            };
+            if self.keep_dirty && summary.dirty && summary.detached.is_none() {
+                CloseOutcome::Pending
+            } else if self.keep_delete && summary.delete_pending {
+                CloseOutcome::DeleteDeferred
+            } else {
+                CloseOutcome::Closed
+            }
+        };
         let Some(stage) = self.input.stage.clone() else {
-            return Ok(Next::Done(CloseOutcome::Closed));
+            return Ok(Next::Done(keep_outcome()));
         };
         if stage.owner.access_key != self.input.context.access_key {
-            return Ok(Next::Done(CloseOutcome::Closed));
+            return Ok(Next::Done(keep_outcome()));
         }
         let successor = self.successor.take();
         let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
         let (key, length) = (summary.key.clone(), summary.logical_size);
         let successor = successor.or_else(|| summary.successor_owner.clone());
         if successor.as_ref() == Some(&stage.owner) {
-            return Ok(Next::Done(CloseOutcome::Closed));
+            return Ok(Next::Done(self.delete_keep_outcome()));
         }
         let Some(next) = successor.filter(|next| may_transfer(&stage.owner.scope, &next.scope))
         else {
@@ -932,7 +981,7 @@ impl VfsCloseOperation {
             Err(error) => return Err(error),
         }
         match handed_over(&stage, next, self.now_ms) {
-            Some(moved) => self.change_stage(Some(moved), CloseOutcome::Closed),
+            Some(moved) => self.change_stage(Some(moved), self.delete_keep_outcome()),
             None => self.retain(DetachReason::LostLife),
         }
     }
@@ -966,6 +1015,7 @@ impl VfsCloseOperation {
             (true, false, Some(reason)) => self.retain(reason),
             _ if dirty && writerless => self.publish(),
             (false, _, _) if !writerless => self.writer_left(),
+            (false, true, _) if self.keep_delete => Ok(Next::Done(CloseOutcome::DeleteDeferred)),
             _ => Ok(Next::Done(CloseOutcome::Closed)),
         }
     }
@@ -990,6 +1040,12 @@ impl VfsCloseOperation {
             && !found.delete_pending
             && self.input.publish.is_some();
         if !pending && !detached_stage && !dirty {
+            if self.keep_dirty && found.dirty && found.detached.is_none() {
+                return Ok(Next::Done(CloseOutcome::Pending));
+            }
+            if self.keep_delete && found.delete_pending && found.open_count > 0 {
+                return Ok(Next::Done(CloseOutcome::DeleteDeferred));
+            }
             return Err(VfsError::Vfs(VfsFailure::NotFound));
         }
         let (instance_id, detached, stage_id) = (found.instance_id, found.detached, found.stage_id);
@@ -1130,9 +1186,7 @@ impl VfsCloseOperation {
         let [row] = aruna_core::rows::values::<1>(result)?;
         let host = record_of::<EnrolledHostRecord>(row.as_ref())?;
         let binding = self.owner_binding.take().ok_or(VfsError::Conflict)?;
-        let live = host.is_some_and(|host| {
-            host.revoked_at_ms.is_none() && (binding.owner == host.owner || host.worker_pool)
-        });
+        let live = host.is_some_and(|host| host.admits(&binding));
         if !live {
             return self.refuse_delete(VfsError::Denied);
         }
@@ -1317,13 +1371,27 @@ impl VfsCloseOperation {
     }
 
     fn retain(&mut self, reason: DetachReason) -> CloseTurn {
+        let defer_delete = self.keep_delete
+            && self
+                .summary
+                .as_ref()
+                .is_some_and(|summary| summary.remaining_opens > 0 && summary.delete_pending);
         let Some(stage) = self.input.stage.as_ref() else {
-            return Ok(Next::Done(CloseOutcome::Closed));
+            return Ok(Next::Done(if defer_delete {
+                CloseOutcome::DeleteDeferred
+            } else {
+                CloseOutcome::Closed
+            }));
         };
         let kept = retained(stage, reason, self.now_ms);
         let stage_id = kept.stage_id;
         self.reason = Some(reason);
-        self.change_stage(Some(kept), CloseOutcome::Retained(stage_id))
+        let outcome = if defer_delete {
+            CloseOutcome::RetainedPending(stage_id)
+        } else {
+            CloseOutcome::Retained(stage_id)
+        };
+        self.change_stage(Some(kept), outcome)
     }
 
     fn quota_blocked(&mut self) -> CloseTurn {
@@ -1405,7 +1473,10 @@ impl VfsCloseOperation {
             }
             // The retained checkpoint leaves the instance, which drops it after its holders.
             (false, Some((stage_id, generation)))
-                if matches!(outcome, CloseOutcome::Retained(_)) =>
+                if matches!(
+                    outcome,
+                    CloseOutcome::Retained(_) | CloseOutcome::RetainedPending(_)
+                ) =>
             {
                 let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
                 let retain = VfsEffect::RetainInstance {
@@ -1473,7 +1544,7 @@ impl Operation for VfsCloseOperation {
 }
 
 /// The bucket and incarnation of a bucket or folder export match the closing scope.
-fn scope_matches(target: &NfsMountTarget, scope: &BucketScope) -> bool {
+pub(crate) fn scope_matches(target: &NfsMountTarget, scope: &BucketScope) -> bool {
     match target {
         NfsMountTarget::Bucket {
             bucket,

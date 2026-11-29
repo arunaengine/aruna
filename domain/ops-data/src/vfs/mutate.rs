@@ -24,7 +24,7 @@ use crate::s3::object::put::{
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::StorageError;
-use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE};
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
 use aruna_core::structs::storage::vfs::{
@@ -472,13 +472,14 @@ impl VfsRemoveOperation {
         let seed = self.input.attempt_id.to_bytes();
         match self.input.identity.clone() {
             HandleIdentity::File(FileIdentity::Unpublished { .. }) => {
-                let space = BLOB_HEAD_KEYSPACE.to_string();
+                let heads = BLOB_HEAD_KEYSPACE.to_string();
+                let watches = VFS_WATCH_KEYSPACE.to_string();
                 plan.guards
-                    .push((space.clone(), head_key(&scope.bucket, &target)?, head));
+                    .push((heads, head_key(&scope.bucket, &target)?, head));
                 plan.guards
-                    .push((space.clone(), watch_key(&scope.bucket, &target)?, watch));
+                    .push((watches.clone(), watch_key(&scope.bucket, &target)?, watch));
                 plan.deletes
-                    .push((space, watch_key(&scope.bucket, &target)?));
+                    .push((watches, watch_key(&scope.bucket, &target)?));
                 let change = GuardedWriteOperation::new(plan);
                 self.call(RemoveStep::Change, IoCall::retry(change, &seed))
             }
@@ -1560,28 +1561,29 @@ pub(crate) fn unpublished_move(
     let at = |index: usize| rows.get(index).cloned().flatten();
     let head = head_of(at(2).as_ref())?;
     let predecessor = head.as_ref().map(|head| head.version_id);
-    let space = BLOB_HEAD_KEYSPACE.to_string();
+    let heads = BLOB_HEAD_KEYSPACE.to_string();
+    let watches = VFS_WATCH_KEYSPACE.to_string();
     let mut plan = MovePlan::default();
     for (index, (key, watch)) in [(&from, false), (&from, true), (&to, false), (&to, true)]
         .into_iter()
         .enumerate()
     {
-        let row = match watch {
-            true => watch_key(&scope.bucket, key)?,
-            false => head_key(&scope.bucket, key)?,
+        let (space, row) = match watch {
+            true => (watches.clone(), watch_key(&scope.bucket, key)?),
+            false => (heads.clone(), head_key(&scope.bucket, key)?),
         };
-        plan.guards.push((space.clone(), row, at(index)));
+        plan.guards.push((space, row, at(index)));
     }
     plan.guard(&VfsKey::Receipt(input.attempt_id), None)?;
     plan.guard(&VfsKey::Name(scope.clone(), from.clone()), at(6))?;
     plan.guard(&VfsKey::Name(scope.clone(), to.clone()), at(7))?;
     plan.deletes
-        .push((space.clone(), watch_key(&scope.bucket, &from)?));
+        .push((watches, watch_key(&scope.bucket, &from)?));
     plan.writes.push(watch_row(&scope.bucket, &to, token)?);
     let identity = HandleIdentity::File(FileIdentity::Unpublished { token, predecessor });
     let displaced = moved_handle(&mut plan, input, scope, rows, identity, now_ms)?;
     if let Some(stage) = input.stage.clone() {
-        let key = super::io::stage_key(scope, &stage);
+        let key = super::stage_key(scope, &stage);
         plan.guard(
             &key,
             Some(Value::from(
@@ -1635,7 +1637,7 @@ pub(crate) fn committed_move(
     // A staged destination name is displaced; its token goes with the head write.
     let watch = watch_key(&scope.bucket, &to)?;
     plan.guards
-        .push((BLOB_HEAD_KEYSPACE.to_string(), watch, at(3)));
+        .push((VFS_WATCH_KEYSPACE.to_string(), watch, at(3)));
     plan.guard(&VfsKey::Receipt(input.attempt_id), None)?;
     plan.guard(&VfsKey::Name(scope.clone(), from.clone()), at(6))?;
     plan.guard(&VfsKey::Name(scope.clone(), to.clone()), at(7))?;
@@ -1650,23 +1652,24 @@ pub(crate) fn committed_move(
         .filter(|_| input.kind == HandleKind::File);
     let stage_id = stage.as_ref().map(|stage| stage.stage_id);
     if let HandleIdentity::File(FileIdentity::Unpublished { .. }) = input.identity {
-        let space = BLOB_HEAD_KEYSPACE.to_string();
+        let heads = BLOB_HEAD_KEYSPACE.to_string();
+        let watches = VFS_WATCH_KEYSPACE.to_string();
         let source_watch = watch_key(&scope.bucket, &from)?;
         plan.guards
-            .push((space.clone(), head_key(&scope.bucket, &from)?, at(0)));
+            .push((heads, head_key(&scope.bucket, &from)?, at(0)));
         plan.guards
-            .push((space.clone(), source_watch.clone(), at(1)));
-        plan.deletes.push((space, source_watch));
+            .push((watches.clone(), source_watch.clone(), at(1)));
+        plan.deletes.push((watches, source_watch));
         // The put publishes the stage image, so the live stage row goes with it.
         if let Some(stage) = stage {
-            let key = super::io::stage_key(scope, &stage);
+            let key = super::stage_key(scope, &stage);
             let row = aruna_core::structs::storage::vfs::VfsRecord::to_bytes(&stage)?;
             plan.guard(&key, Some(Value::from(row)))?;
             plan.deletes.push(state_delete(&key)?);
         }
     } else if let Some(stage) = stage {
         // A dirty source keeps its overlay on top of the destination's new version.
-        let key = super::io::stage_key(scope, &stage);
+        let key = super::stage_key(scope, &stage);
         let row = aruna_core::structs::storage::vfs::VfsRecord::to_bytes(&stage)?;
         plan.guard(&key, Some(Value::from(row)))?;
         let mut moved = stage;
