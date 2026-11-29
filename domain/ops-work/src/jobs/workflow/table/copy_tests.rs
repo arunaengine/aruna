@@ -3,7 +3,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::table_job::TableFinish;
+use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_identity::auth::error::PolicyEnforcementError;
 
 use super::super::super::fixtures::{
@@ -90,4 +92,41 @@ fn policy_outages_retry() {
         reason: "closed".into(),
     });
     assert!(matches!(authorize_error(denied), FinishError::Refused(_)));
+}
+
+#[test]
+fn replays_record_nothing() {
+    // A store that finds its bytes stored before answers that version and records no write.
+    let plan = PutPlan {
+        quota: None,
+        routing: RoutingSnapshot::single(Ulid::nil()),
+        gate: None,
+    };
+    let key = "_tables/lab/runs/x/data/a.parquet";
+    let mut store = StoreObjectOperation::bytes(&scope(), &plan, key, vec![1]);
+    assert!(matches!(store.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let job = table_spec().table_job.unwrap();
+    let location = BackendLocation {
+        backend: BackendRef::node_default(),
+        storage_class: None,
+        root: "/tables".to_string(),
+        storage_bucket: job.bucket.clone(),
+        backend_path: key.to_string(),
+        ulid: Ulid::from_bytes([8; 16]),
+        format: Default::default(),
+        created_by: job.auth.user_id,
+        created_at: std::time::SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 1,
+        hashes: Default::default(),
+    };
+    let stored = PutObjectResult {
+        location,
+        version_id: Ulid::from_bytes([8; 16]),
+        replayed: true,
+    };
+    let same = PutObjectError::SameObject(Box::new(stored.clone()));
+    let replayed = store.next(child(Err::<PutObjectResult, _>(same)));
+    assert_eq!(replayed, Ok(Next::Done(stored)));
 }

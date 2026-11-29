@@ -257,7 +257,8 @@ impl Operation for StoreObjectOperation {
             StoreStep::Put => {
                 let stored = match result.child::<PutObjectResult, PutObjectError>()? {
                     Ok(stored) => stored,
-                    Err(PutObjectError::SameObject(stored)) => *stored,
+                    // The first store of these bytes recorded them; a replay records nothing.
+                    Err(PutObjectError::SameObject(stored)) => return Ok(Next::Done(*stored)),
                     Err(PutObjectError::ObjectExists) => {
                         return Err(refused(format!("{} holds other bytes", self.key)));
                     }
