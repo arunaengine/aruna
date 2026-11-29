@@ -146,9 +146,14 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
             .iter()
             .filter(|finding| finding.fit != Fit::Fits)
         {
+            let key = finding
+                .reason
+                .contains("extra_args")
+                .then_some("extra_args");
             let pointer = DiagnosticPointer {
-                line: step_line(text, &node.id, None),
+                line: step_line(text, &node.id, key),
                 node: Some(node.id.clone()),
+                field: key.map(str::to_owned),
                 ..DiagnosticPointer::default()
             };
             let message = format!("step {}: {}", node.id, finding.reason);
@@ -194,9 +199,11 @@ pub fn lower_composed(text: &str, catalog: &[Value], folder: &Path) -> ComposedL
             }
         },
         Err(LoweringError::Node { node, reason }) => {
+            let key = reason.contains("extra_args").then_some("extra_args");
             let pointer = DiagnosticPointer {
-                line: step_line(text, &node, None),
+                line: step_line(text, &node, key),
                 node: Some(node.clone()),
+                field: key.map(str::to_owned),
                 ..DiagnosticPointer::default()
             };
             lowering
@@ -432,12 +439,15 @@ pub fn step_line(text: &str, step: &str, key: Option<&str>) -> Option<u32> {
 
 /// A pointer to the step a uwe message names as `step <id>: ...`.
 fn pointer_of(text: &str, message: &str) -> DiagnosticPointer {
-    let step = (message.strip_prefix("step "))
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(id, _)| id.to_owned());
+    let parsed = (message.strip_prefix("step ")).and_then(|rest| rest.split_once(':'));
+    let step = parsed.map(|(id, _)| id.to_owned());
+    let key = parsed
+        .is_some_and(|(_, tail)| tail.contains("extra_args"))
+        .then_some("extra_args");
     DiagnosticPointer {
-        line: step.as_deref().and_then(|id| step_line(text, id, None)),
+        line: step.as_deref().and_then(|id| step_line(text, id, key)),
         node: step,
+        field: key.map(str::to_owned),
         ..DiagnosticPointer::default()
     }
 }
@@ -554,5 +564,123 @@ mod tests {
         assert_eq!(step_line(TEXT, "count", Some("aruna")), Some(6));
         assert_eq!(step_line(TEXT, "sort", Some("tool")), Some(10));
         assert_eq!(step_line(TEXT, "missing", None), None);
+    }
+
+    #[test]
+    fn lowers_extra_args() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let container_tool = serde_json::json!({
+            "id": "sorter",
+            "version": "1",
+            "title": "Sorter",
+            "source": {"kind": "container", "address": "oci://sorter", "revision": "1"},
+            "image": {"name": "alpine:3.20"},
+            "command": {
+                "base": ["sort"],
+                "bindings": {"threads": {"prefix": "--parallel", "position": 1}}
+            },
+            "inputs": [{
+                "name": "lines",
+                "kind": "file",
+                "binding": {"position": 2}
+            }],
+            "parameters": {
+                "type": "object",
+                "properties": {"threads": {"type": "integer", "minimum": 1}}
+            },
+            "outputs": [{"name": "sorted", "kind": "file", "capture": "stdout"}]
+        });
+        let plain_tool = serde_json::json!({
+            "id": "plain",
+            "version": "1",
+            "title": "Plain",
+            "inputs": [{"name": "lines", "kind": "file"}],
+            "outputs": [{"name": "out", "kind": "file"}]
+        });
+        let catalog = [container_tool, plain_tool];
+
+        let valid = "\
+uwe_version: \"1\"
+name: sort_run
+inputs:
+  lines:
+    type: file
+steps:
+  run:
+    tool: sorter
+    version: \"1\"
+    in:
+      lines: lines
+    parameters:
+      threads: 2
+    extra_args:
+      - \"-u\"
+outputs:
+  sorted: run/sorted
+";
+        let lowered = lower_composed(valid, &catalog, dir.path());
+        let errors: Vec<_> = lowered
+            .diagnostics
+            .iter()
+            .filter(|item| item.severity == Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        let wir = lowered.wir_json.expect("lowers container command tool");
+        let task = &wir["graphs"][0]["ops"][0]["kind"]["task"];
+        assert_eq!(task["replaces_entrypoint"], serde_json::json!(true));
+        assert!(
+            task["command"]
+                .as_array()
+                .is_some_and(|words| words.iter().any(|word| word == "-u")),
+            "extra_args must reach task command: {task}"
+        );
+
+        let rejected = "\
+uwe_version: \"1\"
+name: bad_extra
+inputs:
+  lines:
+    type: file
+steps:
+  run:
+    tool: plain
+    version: \"1\"
+    in:
+      lines: lines
+    extra_args:
+      - \"-u\"
+outputs:
+  out: run/out
+";
+        let failed = lower_composed(rejected, &catalog, dir.path());
+        assert!(failed.wir_json.is_none());
+        let diag = failed
+            .diagnostics
+            .iter()
+            .find(|item| item.severity == Severity::Error)
+            .expect("extra_args diagnostic");
+        assert_eq!(diag.pointer.node.as_deref(), Some("run"));
+        assert_eq!(diag.pointer.field.as_deref(), Some("extra_args"));
+        assert_eq!(diag.pointer.line, Some(12));
+
+        let malformed = "\
+uwe_version: \"1\"
+name: bad_shape
+steps:
+  run:
+    tool: sorter
+    version: \"1\"
+    extra_args: \"-u\"
+";
+        let bad_parse = lower_composed(malformed, &catalog, dir.path());
+        assert!(bad_parse.wir_json.is_none());
+        let parse_diag = bad_parse
+            .diagnostics
+            .iter()
+            .find(|item| item.severity == Severity::Error)
+            .expect("malformed extra_args diagnostic");
+        assert_eq!(parse_diag.pointer.node.as_deref(), Some("run"));
+        assert_eq!(parse_diag.pointer.field.as_deref(), Some("extra_args"));
+        assert_eq!(parse_diag.pointer.line, Some(7));
     }
 }

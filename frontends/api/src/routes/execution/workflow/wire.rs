@@ -386,6 +386,10 @@ pub struct ToolSummary {
     pub outputs: Vec<Value>,
     #[schema(value_type = Option<Object>)]
     pub parameters: Option<Value>,
+    /// Container command template and parameter bindings, when the tool defines one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub command: Option<Value>,
     pub operations: Vec<String>,
 }
 
@@ -711,6 +715,7 @@ impl ToolSummary {
             _ => Curation::Unchecked,
         };
         let parameters = &definition["parameters"];
+        let command = &definition["command"];
         Self {
             tool_id: text("id").unwrap_or_default(),
             version: text("version").unwrap_or_default(),
@@ -724,6 +729,7 @@ impl ToolSummary {
             inputs: list("inputs"),
             outputs: list("outputs"),
             parameters: (!parameters.is_null()).then(|| parameters.clone()),
+            command: command.is_object().then(|| command.clone()),
             operations,
         }
     }

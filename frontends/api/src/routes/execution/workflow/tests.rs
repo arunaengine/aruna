@@ -377,10 +377,61 @@ async fn serves_tool_catalog() {
         (status, created["tool_id"].as_str()),
         (StatusCode::CREATED, Some("shout"))
     );
+    assert!(
+        created.get("command").is_none(),
+        "tool without command omits command field: {created}"
+    );
     let (status, _) = node
         .call(&node.owner, "POST", "/compute/tools", Some(tool))
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
+
+    let cmd_def = json!({
+        "id": "sorter",
+        "version": "1",
+        "title": "Sorter",
+        "source": {"kind": "container", "address": "oci://sorter", "revision": "1"},
+        "image": {"name": "alpine:3.20"},
+        "command": {
+            "base": ["sort"],
+            "bindings": {"threads": {"prefix": "--parallel", "position": 1}}
+        },
+        "inputs": [{"name": "lines", "kind": "file", "binding": {"position": 2}}],
+        "outputs": [{"name": "sorted", "kind": "file", "capture": "stdout"}]
+    });
+    let (status, cmd_created) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/tools",
+            Some(json!({"group_id": group, "definition": cmd_def})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{cmd_created}");
+    assert_eq!(cmd_created["language"], "container");
+    assert_eq!(cmd_created["command"]["base"], json!(["sort"]));
+    assert_eq!(cmd_created["inputs"][0]["binding"]["position"], 2);
+    assert_eq!(cmd_created["outputs"][0]["capture"], "stdout");
+    let (status, cmd_detail) = node
+        .call(&node.owner, "GET", "/compute/tools/sorter/versions/1", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cmd_detail}");
+    assert_eq!(cmd_detail["command"]["base"], json!(["sort"]));
+    assert_eq!(cmd_detail["definition"]["command"]["base"], json!(["sort"]));
+    let openapi = serde_json::to_value(crate::routes::rest_openapi()).unwrap();
+    assert!(
+        openapi["components"]["schemas"]["ToolSummary"]["properties"]["command"].is_object(),
+        "ToolSummary OpenAPI schema must document command"
+    );
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "DELETE",
+            "/compute/tools/sorter/versions/1",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     let (_, first) = node
         .call(&node.owner, "GET", "/compute/tools?limit=1", None)
