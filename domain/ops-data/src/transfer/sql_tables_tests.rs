@@ -171,3 +171,28 @@ fn odd_sources_refused() {
         Err(AdmitTablesError::Bucket(ReadableError::Locked))
     );
 }
+
+#[test]
+fn many_tables_iterate() {
+    // Resolved Iceberg tables need no read, so a long run of them is taken in one turn without
+    // nesting calls; a bucket the caller read already is not read again.
+    let auth = AuthContext::new(UserId::local(Ulid(5), realm()), realm());
+    let node = iroh::SecretKey::from_bytes(&[2; 32]).public();
+    let iceberg = |n: usize| TableInput::Iceberg {
+        input: IcebergInput {
+            bucket: "data".to_string(),
+            metadata_location: format!("s3://data/{n}.json"),
+            snapshot_id: None,
+        },
+        root: format!("_tables/ns/t{n}/u/"),
+    };
+    let tables = (0..100_000)
+        .map(|n| (format!("t{n:06}"), iceberg(n)))
+        .collect();
+    let mut admit =
+        AdmitTablesOperation::new(&auth, (realm(), node), "data", tables).with_scope((info(), 9));
+    let Ok(Next::Done(admitted)) = admit.first() else {
+        panic!("every table is admitted without a read");
+    };
+    assert_eq!((admitted.tables.len(), admitted.incarnation), (100_000, 9));
+}

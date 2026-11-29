@@ -75,6 +75,13 @@ enum Step {
     Allow,
 }
 
+/// The table being admitted: its name and its files so far.
+#[derive(Debug, PartialEq)]
+struct Admitting {
+    alias: String,
+    files: Vec<InputFile>,
+}
+
 /// Admits every table in name order; a prefix lists all its pages before any file is allowed.
 #[derive(Debug, PartialEq)]
 pub struct AdmitTablesOperation {
@@ -82,8 +89,8 @@ pub struct AdmitTablesOperation {
     ids: (RealmId, NodeId),
     bucket: String,
     pending: VecDeque<(String, TableInput)>,
-    /// The table being admitted, its files and the files still to authorize.
-    current: Option<(String, Vec<InputFile>)>,
+    current: Option<Admitting>,
+    /// The files of the current table still to authorize.
     unchecked: VecDeque<String>,
     prefix: Option<(String, FileFormat)>,
     scope: Option<(BucketInfo, u128)>,
@@ -155,37 +162,41 @@ impl AdmitTablesOperation {
         self
     }
 
-    /// Starts the next table, or answers once every table is admitted.
+    /// Takes the resolved Iceberg tables in turn and starts the next table that needs a read,
+    /// or answers once every table is admitted.
     fn next_table(&mut self) -> Turn {
-        let Some((alias, input)) = self.pending.pop_front() else {
-            let (info, incarnation) = self.scope.take().ok_or(IoError::Unfinished)?;
-            return Ok(Next::Done(AdmittedTables {
-                info,
-                incarnation,
-                tables: std::mem::take(&mut self.tables),
-                keys: std::mem::take(&mut self.keys),
-            }));
-        };
-        match input {
-            TableInput::Iceberg { input, root } => {
-                self.keys.push(ReadReach::Folder(root));
-                self.tables.push(InputTable {
-                    alias,
-                    files: Vec::new(),
-                    iceberg: Some(input),
-                });
-                self.next_table()
-            }
-            TableInput::Key { key, version_id } => {
-                let file = input_file(&self.bucket, &key, version_id)?;
-                self.current = Some((alias, vec![file]));
-                self.unchecked = VecDeque::from([key]);
-                self.allow_next()
-            }
-            TableInput::Prefix { prefix, format } => {
-                self.current = Some((alias, Vec::new()));
-                self.prefix = Some((prefix, format));
-                self.list(None)
+        loop {
+            let Some((alias, input)) = self.pending.pop_front() else {
+                let (info, incarnation) = self.scope.take().ok_or(IoError::Unfinished)?;
+                return Ok(Next::Done(AdmittedTables {
+                    info,
+                    incarnation,
+                    tables: std::mem::take(&mut self.tables),
+                    keys: std::mem::take(&mut self.keys),
+                }));
+            };
+            match input {
+                TableInput::Iceberg { input, root } => {
+                    self.keys.push(ReadReach::Folder(root));
+                    self.tables.push(InputTable {
+                        alias,
+                        files: Vec::new(),
+                        iceberg: Some(input),
+                    });
+                }
+                TableInput::Key { key, version_id } => {
+                    let file = input_file(&self.bucket, &key, version_id)?;
+                    let files = vec![file];
+                    self.current = Some(Admitting { alias, files });
+                    self.unchecked = VecDeque::from([key]);
+                    return self.allow_next();
+                }
+                TableInput::Prefix { prefix, format } => {
+                    let files = Vec::new();
+                    self.current = Some(Admitting { alias, files });
+                    self.prefix = Some((prefix, format));
+                    return self.list(None);
+                }
             }
         }
     }
@@ -208,7 +219,7 @@ impl AdmitTablesOperation {
     /// Takes one listed page; once the last is in, the files take one compression.
     fn listed(&mut self, page: ListBucketResult) -> Turn {
         let (prefix, format) = self.prefix.clone().ok_or(IoError::Unfinished)?;
-        let (_, files) = self.current.as_mut().ok_or(IoError::Unfinished)?;
+        let files = &mut self.current.as_mut().ok_or(IoError::Unfinished)?.files;
         for object in page.objects {
             let key = object.head.key.clone();
             let compression = match FileFormat::of_key(&key) {
@@ -243,7 +254,7 @@ impl AdmitTablesOperation {
     /// Authorizes the caller's read of the next file of the table, then takes the table.
     fn allow_next(&mut self) -> Turn {
         let Some(key) = self.unchecked.pop_front() else {
-            let (alias, files) = self.current.take().ok_or(IoError::Unfinished)?;
+            let Admitting { alias, files } = self.current.take().ok_or(IoError::Unfinished)?;
             let reach = files.iter().map(|file| ReadReach::File(file.key.clone()));
             self.keys.extend(reach);
             self.tables.push(InputTable {
