@@ -307,5 +307,3 @@ impl Operation for ReadChangeOperation {
 
 #[cfg(test)]
 mod tests;
-
-pub(crate) use super::stage_key;
