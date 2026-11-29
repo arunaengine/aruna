@@ -89,7 +89,7 @@ use crate::mount::placeholder::{
     cloud_root_id, delete_store_path, load_deletes, load_rebinds, load_refreshes, load_uploads,
     object_key, plan_chunks, prepare_placeholders, rebind_store_path, refresh_stage_path,
     refresh_store_path, relative_to_root as relative_path, save_deletes, save_rebinds,
-    save_refreshes, save_uploads, unix_to_filetime, upload_store_path,
+    save_refreshes, save_uploads, unix_to_filetime, upload_stage_path, upload_store_path,
 };
 use crate::mount::s3_store::{
     CloudBackend, CopyOutcome, DeleteMatch, DirState, ObjectHead, ObjectMeta, PutPrecondition,
@@ -431,7 +431,6 @@ impl Drop for HandleGuard {
 }
 
 struct LocalSnapshot {
-    file: NamedTempFile,
     file_id: i64,
     usn: i64,
     size: u64,
@@ -3865,84 +3864,190 @@ enum InFlightCheck {
     Retry,
 }
 
-async fn reconcile_inflight_upload(
+struct InFlightSpec<'a> {
+    entry_key: &'a str,
+    local_path: &'a Path,
+    key: &'a str,
+    file_id: i64,
+    base_etag: Option<&'a str>,
+    expected_etag: &'a str,
+    size: u64,
+    stage_path: Option<&'a Path>,
+}
+
+fn finish_upload_entry(
     state: &ProviderState,
     entry_key: &str,
-    local_path: &Path,
-    key: &str,
     file_id: i64,
-    inflight: (Option<&str>, &str, u64),
+    stage_path: Option<&Path>,
+) -> bool {
+    if drop_pending_upload(state, entry_key, file_id) {
+        if let Some(path) = stage_path {
+            let _ = std::fs::remove_file(path);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn settle_committed_upload(
+    state: &ProviderState,
+    spec: &InFlightSpec<'_>,
+    etag: String,
 ) -> InFlightCheck {
-    let (base_etag, expected_etag, size) = inflight;
-    match state.backend.head_meta(key).await {
+    if record_pending_upload(
+        state,
+        spec.entry_key,
+        PendingUpload {
+            path: spec.local_path.to_path_buf(),
+            key: spec.key.to_string(),
+            file_id: spec.file_id,
+            phase: UploadPhase::Committed { etag: etag.clone() },
+        },
+    ) && let Some(path) = spec.stage_path
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    let already_placeholder = match inspect_placeholder(spec.local_path) {
+        Ok(PlaceholderKind::Missing) => {
+            let _ = finish_upload_entry(state, spec.entry_key, spec.file_id, spec.stage_path);
+            return InFlightCheck::Synced;
+        }
+        Ok(PlaceholderKind::Regular) => false,
+        Ok(PlaceholderKind::InSync(_) | PlaceholderKind::Dirty(_)) => true,
+        Err(_) => return InFlightCheck::Retry,
+    };
+    let Ok(identity) = (FileIdentity {
+        is_dir: false,
+        key: spec.key.to_string(),
+        etag: Some(etag.clone()),
+    })
+    .encode() else {
+        return InFlightCheck::Retry;
+    };
+    if let Ok(snapshot) = capture_snapshot(spec.local_path, None)
+        && snapshot.file_id == spec.file_id
+        && snapshot.md5_etag == etag
+        && snapshot.size == spec.size
+        && mark_synced_unchanged(spec.local_path, &snapshot, &identity, already_placeholder)
+    {
+        record_regular_ancestors(state, spec.local_path);
+        return if finish_upload_entry(state, spec.entry_key, spec.file_id, spec.stage_path) {
+            InFlightCheck::Synced
+        } else {
+            InFlightCheck::Retry
+        };
+    }
+    let _ = advance_dirty_tag(
+        spec.local_path,
+        spec.file_id,
+        &identity,
+        already_placeholder,
+    );
+    record_regular_ancestors(state, spec.local_path);
+    InFlightCheck::Continue(Some(etag))
+}
+
+async fn resolve_upload_conflict(state: &ProviderState, spec: &InFlightSpec<'_>) -> InFlightCheck {
+    match state.backend.head_meta(spec.key).await {
         Err(error) => {
-            eprintln!("warning: Cloud Files in-flight upload probe failed for '{key}': {error}");
+            eprintln!(
+                "warning: Cloud Files conflict probe failed for '{}': {error}",
+                spec.key
+            );
             InFlightCheck::Retry
         }
         Ok(ObjectMeta::Strong {
             etag,
             size: remote_size,
-        }) if etag == expected_etag && remote_size == size => {
-            let _ = record_pending_upload(
-                state,
-                entry_key,
-                PendingUpload {
-                    path: local_path.to_path_buf(),
-                    key: key.to_string(),
-                    file_id,
-                    phase: UploadPhase::Committed { etag: etag.clone() },
-                },
-            );
-            let already_placeholder = match inspect_placeholder(local_path) {
-                Ok(PlaceholderKind::Missing) => {
-                    let _ = drop_pending_upload(state, entry_key, file_id);
-                    return InFlightCheck::Synced;
-                }
-                Ok(PlaceholderKind::Regular) => false,
-                Ok(PlaceholderKind::InSync(_) | PlaceholderKind::Dirty(_)) => true,
-                Err(_) => return InFlightCheck::Retry,
-            };
-            let Ok(identity) = (FileIdentity {
-                is_dir: false,
-                key: key.to_string(),
-                etag: Some(etag.clone()),
-            })
-            .encode() else {
-                return InFlightCheck::Retry;
-            };
-            if let Ok(snapshot) = capture_snapshot(local_path)
-                && snapshot.file_id == file_id
-                && snapshot.md5_etag == etag
-                && snapshot.size == size
-                && mark_synced_unchanged(local_path, &snapshot, &identity, already_placeholder)
-            {
-                record_regular_ancestors(state, local_path);
-                return if drop_pending_upload(state, entry_key, file_id) {
-                    InFlightCheck::Synced
-                } else {
-                    InFlightCheck::Retry
-                };
-            }
-            let _ = advance_dirty_tag(local_path, file_id, &identity, already_placeholder);
-            record_regular_ancestors(state, local_path);
-            InFlightCheck::Continue(Some(etag))
-        }
-        Ok(ObjectMeta::Missing) if base_etag.is_none() => {
-            let _ = drop_pending_upload(state, entry_key, file_id);
-            InFlightCheck::Continue(None)
-        }
-        Ok(ObjectMeta::Strong { etag, .. }) if base_etag == Some(etag.as_str()) => {
-            let _ = drop_pending_upload(state, entry_key, file_id);
-            InFlightCheck::Continue(None)
+        }) if etag == spec.expected_etag && remote_size == spec.size => {
+            settle_committed_upload(state, spec, etag)
         }
         Ok(_) => {
-            let _ = drop_pending_upload(state, entry_key, file_id);
+            let _ = finish_upload_entry(state, spec.entry_key, spec.file_id, spec.stage_path);
             eprintln!(
-                "warning: Cloud Files upload conflict for '{key}' (remote changed before uncertain PUT resolved)"
+                "warning: Cloud Files upload conflict for '{}' (remote changed concurrently)",
+                spec.key
             );
             InFlightCheck::Retry
         }
     }
+}
+
+async fn replay_inflight_stage(
+    state: &ProviderState,
+    spec: &InFlightSpec<'_>,
+    stage_path: &Path,
+) -> InFlightCheck {
+    let condition = match spec.base_etag {
+        Some(etag) => PutPrecondition::IfMatch(etag.to_string()),
+        None => PutPrecondition::IfNoneMatch,
+    };
+    match state
+        .backend
+        .upload_file(spec.key, stage_path, condition)
+        .await
+    {
+        UploadOutcome::Uploaded(etag) => settle_committed_upload(state, spec, etag),
+        UploadOutcome::Conflict(_) => resolve_upload_conflict(state, spec).await,
+        UploadOutcome::Failed(error) => {
+            eprintln!(
+                "warning: Cloud Files staged upload retry failed for '{}': {error}",
+                spec.key
+            );
+            InFlightCheck::Retry
+        }
+    }
+}
+
+async fn reconcile_inflight_upload(
+    state: &ProviderState,
+    spec: &InFlightSpec<'_>,
+) -> InFlightCheck {
+    let meta = match state.backend.head_meta(spec.key).await {
+        Ok(meta) => meta,
+        Err(error) => {
+            eprintln!(
+                "warning: Cloud Files in-flight upload probe failed for '{}': {error}",
+                spec.key
+            );
+            return InFlightCheck::Retry;
+        }
+    };
+    let base_unchanged = match meta {
+        ObjectMeta::Strong {
+            etag,
+            size: remote_size,
+        } if etag == spec.expected_etag && remote_size == spec.size => {
+            return settle_committed_upload(state, spec, etag);
+        }
+        ObjectMeta::Missing => spec.base_etag.is_none(),
+        ObjectMeta::Strong { etag, .. } => spec.base_etag == Some(etag.as_str()),
+        ObjectMeta::Other => false,
+    };
+    if base_unchanged {
+        if let Some(stage_path) = spec.stage_path
+            && std::fs::metadata(stage_path).is_ok_and(|meta| meta.len() == spec.size)
+        {
+            return replay_inflight_stage(state, spec, stage_path).await;
+        }
+        if let Ok(snapshot) = capture_snapshot(spec.local_path, None)
+            && snapshot.file_id == spec.file_id
+            && snapshot.md5_etag == spec.expected_etag
+            && snapshot.size == spec.size
+        {
+            let _ = finish_upload_entry(state, spec.entry_key, spec.file_id, spec.stage_path);
+            return InFlightCheck::Continue(None);
+        }
+        return InFlightCheck::Retry;
+    }
+    let _ = finish_upload_entry(state, spec.entry_key, spec.file_id, spec.stage_path);
+    eprintln!(
+        "warning: Cloud Files upload conflict for '{}' (remote changed before uncertain PUT resolved)",
+        spec.key
+    );
+    InFlightCheck::Retry
 }
 
 /// Uploads one dirty local file from a consistent non-write-shared snapshot under a per-path lock,
@@ -3959,14 +4064,18 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
     let metadata = match std::fs::symlink_metadata(local_path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let stale_id = state
+            let stale = state
                 .pending_uploads
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get(&entry_key)
-                .map(|entry| entry.file_id);
-            if let Some(stale_id) = stale_id {
-                let _ = drop_pending_upload(state, &entry_key, stale_id);
+                .cloned();
+            if let Some(entry) = stale {
+                let stage = match &entry.phase {
+                    UploadPhase::InFlight { stage_path, .. } => stage_path.as_deref(),
+                    UploadPhase::Committed { .. } => None,
+                };
+                let _ = finish_upload_entry(state, &entry_key, entry.file_id, stage);
             }
             return true;
         }
@@ -4011,23 +4120,31 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
                 base_etag,
                 expected_etag,
                 size,
-            } => match reconcile_inflight_upload(
-                state,
-                &entry_key,
-                local_path,
-                &key,
-                current_id,
-                (base_etag.as_deref(), &expected_etag, size),
-            )
-            .await
-            {
-                InFlightCheck::Continue(etag) => etag,
-                InFlightCheck::Synced => return true,
-                InFlightCheck::Retry => return false,
-            },
+                stage_path,
+            } => {
+                let spec = InFlightSpec {
+                    entry_key: &entry_key,
+                    local_path,
+                    key: &key,
+                    file_id: current_id,
+                    base_etag: base_etag.as_deref(),
+                    expected_etag: &expected_etag,
+                    size,
+                    stage_path: stage_path.as_deref(),
+                };
+                match reconcile_inflight_upload(state, &spec).await {
+                    InFlightCheck::Continue(etag) => etag,
+                    InFlightCheck::Synced => return true,
+                    InFlightCheck::Retry => return false,
+                }
+            }
         },
         Some(entry) => {
-            let _ = drop_pending_upload(state, &entry_key, entry.file_id);
+            let stage = match &entry.phase {
+                UploadPhase::InFlight { stage_path, .. } => stage_path.as_deref(),
+                UploadPhase::Committed { .. } => None,
+            };
+            let _ = finish_upload_entry(state, &entry_key, entry.file_id, stage);
             None
         }
         None => None,
@@ -4091,22 +4208,25 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
             return false;
         }
     };
-    let snapshot = match capture_snapshot(local_path) {
+    let stage_path = upload_stage_path(&state.state_dir, &state.root_id, &entry_key);
+    let snapshot = match capture_snapshot(local_path, Some(&stage_path)) {
         Ok(snapshot) => snapshot,
         Err(error) => {
+            let _ = std::fs::remove_file(&stage_path);
             eprintln!("warning: Cloud Files snapshot deferred for '{key}': {error}");
             return false;
         }
     };
     if snapshot.file_id != current_id {
+        let _ = std::fs::remove_file(&stage_path);
         return false;
     }
     let base_etag = match &condition {
         PutPrecondition::IfNoneMatch => None,
         PutPrecondition::IfMatch(etag) => Some(etag.clone()),
     };
-    // Persist the snapshot MD5 ETag and precondition before sending so an uncertain network drop
-    // can reconcile whether S3 committed before retrying.
+    // Persist the staged snapshot, MD5 ETag and precondition before sending so an uncertain
+    // network drop can settle this exact attempt under its original guard before newer saves.
     if !record_pending_upload(
         state,
         &entry_key,
@@ -4115,33 +4235,44 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
             key: key.clone(),
             file_id: snapshot.file_id,
             phase: UploadPhase::InFlight {
-                base_etag,
+                base_etag: base_etag.clone(),
                 expected_etag: snapshot.md5_etag.clone(),
                 size: snapshot.size,
+                stage_path: Some(stage_path.clone()),
             },
         },
     ) {
+        let _ = std::fs::remove_file(&stage_path);
         return false;
     }
     let new_etag = match state
         .backend
-        .upload_file(&key, snapshot.file.path(), condition)
+        .upload_file(&key, &stage_path, condition)
         .await
     {
         UploadOutcome::Uploaded(etag) => etag,
-        UploadOutcome::Conflict(error) => {
-            let _ = drop_pending_upload(state, &entry_key, snapshot.file_id);
-            eprintln!(
-                "warning: Cloud Files upload conflict for '{key}' (remote changed concurrently): {error}"
+        UploadOutcome::Conflict(_) => {
+            let spec = InFlightSpec {
+                entry_key: &entry_key,
+                local_path,
+                key: &key,
+                file_id: snapshot.file_id,
+                base_etag: base_etag.as_deref(),
+                expected_etag: &snapshot.md5_etag,
+                size: snapshot.size,
+                stage_path: Some(&stage_path),
+            };
+            return matches!(
+                resolve_upload_conflict(state, &spec).await,
+                InFlightCheck::Synced
             );
-            return false;
         }
         UploadOutcome::Failed(error) => {
             eprintln!("warning: Cloud Files upload failed for '{key}': {error}");
             return false;
         }
     };
-    let _ = record_pending_upload(
+    if record_pending_upload(
         state,
         &entry_key,
         PendingUpload {
@@ -4152,7 +4283,9 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
                 etag: new_etag.clone(),
             },
         },
-    );
+    ) {
+        let _ = std::fs::remove_file(&stage_path);
+    }
     let Ok(identity) = (FileIdentity {
         is_dir: false,
         key: key.clone(),
@@ -4163,18 +4296,21 @@ async fn sync_plain_file(state: &ProviderState, local_path: &Path) -> bool {
     };
     if mark_synced_unchanged(local_path, &snapshot, &identity, already_placeholder) {
         record_regular_ancestors(state, local_path);
-        return drop_pending_upload(state, &entry_key, snapshot.file_id);
+        return finish_upload_entry(state, &entry_key, snapshot.file_id, Some(&stage_path));
     }
     // A second save landed while the PUT was in flight: advance the placeholder's ETag without
     // marking it in-sync so the retry uploads the newer local bytes under `If-Match(new_etag)`.
     if advance_dirty_tag(local_path, snapshot.file_id, &identity, already_placeholder) {
         record_regular_ancestors(state, local_path);
-        let _ = drop_pending_upload(state, &entry_key, snapshot.file_id);
+        let _ = finish_upload_entry(state, &entry_key, snapshot.file_id, Some(&stage_path));
     }
     false
 }
 
-fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
+fn capture_snapshot(
+    local_path: &Path,
+    stage_dest: Option<&Path>,
+) -> std::io::Result<LocalSnapshot> {
     let mut source = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
@@ -4185,7 +4321,14 @@ fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
     let usn = read_file_usn(handle);
     let metadata = source.metadata()?;
     let modified = metadata.modified().ok();
-    let mut file = NamedTempFile::new()?;
+    let mut staged = match stage_dest {
+        Some(dest) => {
+            let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            Some((NamedTempFile::new_in(parent)?, dest))
+        }
+        None => None,
+    };
     let mut hasher = md5::Context::new();
     let mut buffer = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -4195,13 +4338,18 @@ fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
             break;
         }
         hasher.consume(&buffer[..read]);
-        file.as_file_mut().write_all(&buffer[..read])?;
+        if let Some((temp, _)) = staged.as_mut() {
+            temp.as_file_mut().write_all(&buffer[..read])?;
+        }
         size = size.saturating_add(read as u64);
     }
-    file.as_file_mut().flush()?;
+    if let Some((mut temp, dest)) = staged {
+        temp.as_file_mut().flush()?;
+        temp.as_file().sync_all()?;
+        temp.persist(dest).map_err(|error| error.error)?;
+    }
     let md5_etag = format!("\"{:x}\"", hasher.finalize());
     Ok(LocalSnapshot {
-        file,
         file_id,
         usn,
         size,

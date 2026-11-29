@@ -401,6 +401,8 @@ pub enum UploadPhase {
         base_etag: Option<String>,
         expected_etag: String,
         size: u64,
+        #[serde(default)]
+        stage_path: Option<PathBuf>,
     },
     /// Server confirmed commit with `etag`; local placeholder identity still needs updating.
     Committed { etag: String },
@@ -470,12 +472,21 @@ pub fn refresh_store_path(state_dir: &Path, root_id: &[u8]) -> PathBuf {
 
 /// Returns the durable staged replacement file path under `state_dir` for one pinned refresh.
 pub fn refresh_stage_path(state_dir: &Path, root_id: &[u8], entry_key: &str) -> PathBuf {
+    stage_file_path(state_dir, root_id, "refresh", entry_key)
+}
+
+/// Returns the durable staged snapshot file path under `state_dir` for one in-flight upload.
+pub fn upload_stage_path(state_dir: &Path, root_id: &[u8], entry_key: &str) -> PathBuf {
+    stage_file_path(state_dir, root_id, "upload", entry_key)
+}
+
+fn stage_file_path(state_dir: &Path, root_id: &[u8], kind: &str, entry_key: &str) -> PathBuf {
     let mut hasher = blake3::Hasher::new();
     hasher.update(root_id);
     hasher.update(&[0]);
     hasher.update(entry_key.as_bytes());
     let hex = hasher.finalize().to_hex();
-    state_dir.join(format!("refresh-{}.part", &hex[..32]))
+    state_dir.join(format!("{kind}-{}.part", &hex[..32]))
 }
 
 /// Loads persisted rename rebinds and marks them completed since prior OS IRPs end on exit.
@@ -888,6 +899,7 @@ mod tests {
 
         let up_store = upload_store_path(dir.path(), &root_a);
         assert!(load_uploads(&up_store).unwrap().is_empty());
+        let up_stage = upload_stage_path(dir.path(), &root_a, r"c:\aruna\data\edit.csv");
         let mut up_map = HashMap::new();
         up_map.insert(
             r"c:\aruna\data\edit.csv".to_string(),
@@ -899,6 +911,7 @@ mod tests {
                     base_etag: Some("\"e1\"".to_string()),
                     expected_etag: "\"e2\"".to_string(),
                     size: 128,
+                    stage_path: Some(up_stage.clone()),
                 },
             },
         );
@@ -912,6 +925,7 @@ mod tests {
                 base_etag: Some("\"e1\"".to_string()),
                 expected_etag: "\"e2\"".to_string(),
                 size: 128,
+                stage_path: Some(up_stage),
             }
         );
         save_uploads(&up_store, &HashMap::new()).unwrap();
