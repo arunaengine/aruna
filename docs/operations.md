@@ -99,7 +99,8 @@ You can mix both kinds in the same list.
 - **Compute.** `ARUNA_COMPUTE_EXECUTOR` defaults to `none`. The `docker` executor requires the
   host Docker socket and an S3 address reachable from job containers.
 - **Native mounts.** Built-in SMB 3.1.1 and NFSv4.1 servers stay disabled while
-  `ARUNA_VFS_SMB_LISTEN_ADDR` and `ARUNA_VFS_NFS_LISTEN_ADDR` are unset. See
+  `ARUNA_VFS_SMB_LISTEN_ADDR`, `ARUNA_VFS_SMB_TUNNEL`, and `ARUNA_VFS_NFS_LISTEN_ADDR` are unset
+  or disabled. See
   [Native filesystem mounts (SMB and NFS)](#native-filesystem-mounts-smb-and-nfs) and the
   [production deployment guide](deployment.md#native-filesystem-mounts-smb-and-nfs).
 - **Applets.** Disabled while `APPLETS_DOMAIN` is unset. See
@@ -424,11 +425,18 @@ standard SMB 3.1.1 or NFSv4.1 shares.
   effect immediately, including on mounts that are already open.
 - Only ordinary local buckets on this node are served.
 
-### SMB 3.1.1
+### SMB 3.1.1 (direct and HTTPS tunnel)
 
-- Connect to `//<node-host>/<bucket>` with a local S3 access key as username and its secret key as
-  password.
-- Job input views are served read-only at `//<node-host>/in-<job-id>` (lowercase job ID).
+- **Direct LAN or VPN.** Clients connect to `//<node-host>/<bucket>` with a local S3 access key as
+  username and its secret key as password.
+- **HTTPS tunnel.** Set `ARUNA_VFS_SMB_TUNNEL=enabled` for public internet mounts without opening TCP
+  port `445`. `aruna-cli mount` opens an authenticated binary WebSocket to
+  `GET /api/v1/data/vfs/smb/tunnel` (preflight `HEAD /api/v1/data/vfs/smb/tunnel`) backed by the
+  same embedded SMB 3.1.1 server, per-peer connection limits, and live revocation bridge.
+- **Windows Cloud Files.** On Windows 10 and Windows 11, `aruna-cli mount --driver cloud-files`
+  exposes a native Windows Cloud Files sync root backed directly by S3.
+- **Job input views.** Captured job inputs are served read-only at `//<node-host>/in-<job-id>`
+  (lowercase job ID).
 
 ### NFSv4.1 hosts and mounts
 

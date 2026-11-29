@@ -54,8 +54,9 @@ Aruna is built for research groups, data stewards, institutes, consortia, and co
 - **Web portal**: browse files, edit datasets, manage access, and follow runs in the browser.
 - **S3 interface**: every node speaks [S3](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html),
   so standard S3 tools and workflow engines work without changes.
-- **Network folders**: mount buckets, folders, and job workspaces over SMB 3.1.1 (macOS, Windows,
-  Linux) or NFSv4.1 over TLS.
+- **Network folders**: mount buckets, folders, and job workspaces over SMB 3.1.1 (direct LAN or
+  VPN, or tunneled over HTTPS via `aruna-cli mount`), Windows Cloud Files (`aruna-cli mount` on
+  Windows 10/11), or NFSv4.1 over TLS.
 - **Flexible storage**: use local disks, your own S3 storage, or local and NFS folders imported in
   place.
 - **Encrypted buckets**: store new files encrypted while keeping keys with the people you choose.
@@ -249,8 +250,8 @@ the [releases page](https://github.com/arunaengine/aruna/releases).
 
 ### Sign in
 
-Create a token in the portal under **Settings > API sessions**, then sign in against your node's
-API URL:
+Create a Bearer token in the portal under **Settings > Access > Sign-ins**, then sign in against
+your node's API URL:
 
 ```bash
 aruna-cli login --api https://node.example --token <TOKEN>
