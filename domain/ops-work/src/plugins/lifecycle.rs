@@ -377,6 +377,13 @@ impl UpdateInstall {
         next.version = plugin.version;
         next.digest = plugin.digest;
         next.settings = settings;
+        if missing.is_empty() {
+            next.requested_by = None;
+            next.requested_at_ms = None;
+        } else {
+            next.requested_by = Some(self.caller.actor.user_id);
+            next.requested_at_ms = Some(self.caller.now_ms);
+        }
         let before = pick_version(&config, &current.plugin, Some(&current.digest))?;
         let before = read_manifest(&before)?;
         widen(&mut next, &current, (&before, &manifest), &self.caller);
@@ -474,6 +481,8 @@ impl SetPaused {
         if next.state == InstallState::Active {
             next.active_since_ms = Some(self.caller.now_ms);
             next.activated_by = Some(self.caller.actor.node_id);
+            next.requested_by = None;
+            next.requested_at_ms = None;
         }
         next.revision += 1;
         Ok(next)
@@ -605,6 +614,8 @@ impl Operation for RemoveInstall {
                 }
                 let mut next = current.clone();
                 next.state = InstallState::Removing;
+                next.requested_by = None;
+                next.requested_at_ms = None;
                 next.revision += 1;
                 let write = self.caller.write(Some(current.revision), &next, None);
                 self.phase = RemovePhase::Marked(Box::new(next));

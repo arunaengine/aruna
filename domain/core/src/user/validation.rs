@@ -24,6 +24,8 @@ pub const MERGED_INTO_ATTRIBUTE: &str = "aruna-engine.org/merged-into";
 pub const MERGED_PREFIX: &str = "aruna-engine.org/merged.";
 /// Hex BLAKE3 of the lowercased email the issuer marked verified at registration.
 pub const EMAIL_HASH_ATTRIBUTE: &str = "aruna-engine.org/email-hash";
+/// Standard user-editable email attribute populated from OIDC claims on first sign-in.
+pub const EMAIL_ATTRIBUTE: &str = "email";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UserAttributeError {

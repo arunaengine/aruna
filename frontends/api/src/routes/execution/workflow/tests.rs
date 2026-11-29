@@ -309,13 +309,38 @@ async fn refuses_bad_imports() {
     foreign["upload"]["files"][0]["content"] = json!("not base64!");
     let (status, _) = node.create(foreign).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let bad_git = json!({"group_id": node.group_id.to_string(), "name": "git",
+        "git": {"url": "http://example.org/flows.git", "revision": "main"}});
+    let (status, _) = node.create(bad_git).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     let git = json!({"group_id": node.group_id.to_string(), "name": "git",
         "git": {"url": "https://example.org/flows.git", "revision": "main"}});
-    let (status, refused) = node.create(git).await;
-    assert_eq!(
-        (status, refused["code"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("not_supported"))
-    );
+    let (status, _) = node.create(git).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let validate_git = json!({"language": "nextflow",
+        "git": {"url": "https://example.org/flows.git", "revision": "main"}});
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/workflows/validate",
+            Some(validate_git),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let conflict = json!({"language": "nextflow",
+        "git": {"url": "https://example.org/flows.git"},
+        "files": [{"path": "main.nf", "content": "workflow {}\n"}],
+        "entrypoint": "main.nf"});
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/workflows/validate",
+            Some(conflict),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Without a workflow runtime the node has the feature off.
     let offline = self::node(None).await;
@@ -602,4 +627,114 @@ async fn drives_real_coordinator() {
         .await;
     assert_eq!(status, StatusCode::OK, "{found}");
     assert_eq!(found["suggestions"][0]["port"], "text", "{found}");
+}
+
+#[tokio::test]
+async fn serves_version_files() {
+    use base64::Engine;
+
+    let node = node(Some(Arc::new(Scripted))).await;
+    let binary = [0xffu8, 0x00, 0xfe, 0x01];
+    let encoded = base64::engine::general_purpose::STANDARD.encode(binary);
+    let body = json!({
+        "group_id": node.group_id.to_string(),
+        "name": "multi",
+        "upload": {
+            "entrypoint": "hello.cwl",
+            "files": [
+                {"path": "data.bin", "content": encoded, "encoding": "base64"},
+                {"path": "hello.cwl", "content": CWL}
+            ]
+        }
+    });
+    let (status, created) = node.create(body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["workflow_id"].as_str().unwrap();
+    let files_url = format!("/compute/workflows/{id}/versions/1/files");
+
+    let (status, listed) = node.call(&node.owner, "GET", &files_url, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["entrypoint"], "hello.cwl");
+    let items = listed["files"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["path"], "data.bin");
+    assert_eq!(items[0]["encoding"], "base64");
+    assert_eq!(items[0]["content"], encoded);
+    assert_eq!(items[0]["size_bytes"], 4);
+    assert_eq!(items[1]["path"], "hello.cwl");
+    assert_eq!(items[1]["encoding"], "utf8");
+    assert_eq!(items[1]["content"], CWL);
+    assert_eq!(items[1]["size_bytes"], CWL.len() as u64);
+
+    let (status, single) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=hello.cwl"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(single["files"].as_array().unwrap().len(), 1);
+    assert_eq!(single["files"][0]["path"], "hello.cwl");
+
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=missing.cwl"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("{files_url}?path=../escape"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = node.call(&node.stranger, "GET", &files_url, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn serves_edam_formats() {
+    let node = node(None).await;
+    let (status, page) = node
+        .call(&node.owner, "GET", "/compute/edam/formats?limit=2", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["total"], 633);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(cursor, items[1]["id"].as_str().unwrap());
+
+    let (status, next) = node
+        .call(
+            &node.owner,
+            "GET",
+            &format!("/compute/edam/formats?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert_eq!(next["total"], 633);
+    assert!(next["items"][0]["id"].as_str().unwrap() > cursor.as_str());
+
+    let (status, searched) = node
+        .call(&node.owner, "GET", "/compute/edam/formats?q=fastq", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{searched}");
+    let found = searched["items"].as_array().unwrap();
+    assert!(found.iter().any(|item| {
+        item["id"] == "format_1930"
+            && item["uri"] == "http://edamontology.org/format_1930"
+            && item["label"] == "FASTQ"
+    }));
 }

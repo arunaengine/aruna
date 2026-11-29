@@ -21,7 +21,8 @@ use utoipa_axum::routes;
 use super::registry::created_body;
 use super::wire::{
     CreateVersionRequest, PageQuery, ToolList, ToolSummary, ValuesCheck, ValuesRequest,
-    VersionPage, WorkflowCheck, WorkflowCreated, WorkflowGraphBody, WorkflowVersionBody,
+    VersionFileBody, VersionFilesBody, VersionFilesQuery, VersionPage, WorkflowCheck,
+    WorkflowCreated, WorkflowGraphBody, WorkflowVersionBody,
 };
 use super::{catalog_error, limit, source_input, ulid, version_number};
 use crate::auth::RealmAuth;
@@ -32,6 +33,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(list_versions, create_version))
         .routes(routes!(get_version))
+        .routes(routes!(get_version_files))
         .routes(routes!(get_check))
         .routes(routes!(get_schema))
         .routes(routes!(get_graph))
@@ -112,7 +114,7 @@ pub async fn list_versions(
 - The version is checked, inspected and stored like the first one.
 
 **Errors**
-- 503 when no coordinator answers."#,
+- 503 when no coordinator answers or the Git remote is unreachable."#,
     params(("workflow_id" = String, Path, description = "Workflow id, as a 26-character ULID")),
     request_body(content = CreateVersionRequest, example = json!({
         "uwe_yaml": "uwe_version: \"1\"\nsteps:\n  first:\n    tool: reverse\n",
@@ -126,7 +128,7 @@ pub async fn list_versions(
         (status = 400, description = "An invalid source, or one of another language", body = ErrorResponse),
         (status = 403, description = "The caller sees the workflow but may not version it", body = ErrorResponse),
         (status = 404, description = "Unknown, or not visible to the caller", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -198,6 +200,79 @@ pub async fn get_version(
     );
     let view = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
     Ok(Json(view.version.into()))
+}
+
+#[utoipa::path(
+    get,
+    path = "/compute/workflows/{workflow_id}/versions/{version}/files",
+    tag = "compute/workflows",
+    summary = "Read workflow version source files",
+    description = r#"Returns the stored source files of a workflow version the caller sees.
+
+**Authentication**: realm bearer token.
+
+**Behavior**
+- Text files return `encoding: "utf8"` with raw UTF-8 text; non-UTF-8 files return `encoding: "base64"`.
+- Files are sorted by `path`. Pass `?path=<relative>` to read one file; unknown paths answer 404."#,
+    params(
+        ("workflow_id" = String, Path, description = "Workflow id, as a 26-character ULID"),
+        ("version" = String, Path, description = "Version number, from 1"),
+        VersionFilesQuery
+    ),
+    responses(
+        (status = 200, description = "Stored source files of the version", body = VersionFilesBody, example = json!({
+            "workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2",
+            "version": "1",
+            "entrypoint": "hello.cwl",
+            "files": [{
+                "path": "hello.cwl",
+                "content": "cwlVersion: v1.2\nclass: CommandLineTool\nbaseCommand: echo\n",
+                "encoding": "utf8",
+                "executable": false,
+                "size_bytes": 58
+            }]
+        })),
+        (status = 400, description = "Malformed workflow id or invalid file path", body = ErrorResponse),
+        (status = 404, description = "Unknown version, unknown file path, or not visible to the caller", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_version_files(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path((workflow_id, version)): Path<(String, String)>,
+    Query(query): Query<VersionFilesQuery>,
+) -> ServerResult<Json<VersionFilesBody>> {
+    let workflow_id = ulid(&workflow_id, "workflow_id")?;
+    let version = version_number(&version)?;
+    if let Some(path) = query.path.as_deref() {
+        aruna_workflow_contract::preflight::check_path(path)
+            .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
+    }
+    let read = GetVersionOperation::new(&auth, workflow_id, version).with_files();
+    let view = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
+    let stored = view.files.unwrap_or_default().files;
+    let files = match query.path.as_deref() {
+        Some(wanted) => {
+            let found = stored
+                .iter()
+                .find(|file| file.path == wanted)
+                .ok_or(ServerError::NotFound)?;
+            vec![VersionFileBody::from(found)]
+        }
+        None => {
+            let mut items: Vec<VersionFileBody> =
+                stored.iter().map(VersionFileBody::from).collect();
+            items.sort_by(|left, right| left.path.cmp(&right.path));
+            items
+        }
+    };
+    Ok(Json(VersionFilesBody {
+        workflow_id: view.version.workflow_id.to_string(),
+        version: view.version.version.to_string(),
+        entrypoint: view.version.entrypoint,
+        files,
+    }))
 }
 
 async fn facet(

@@ -832,6 +832,22 @@ mod tests {
         assert!(validate_quota(&QuotaConfig::default()).is_ok());
     }
 
+    #[test]
+    fn allows_zero_cap() {
+        let realm_id = RealmId::from_bytes([7; 32]);
+        let user_id = UserId::local(Ulid::from_bytes([8; 16]), realm_id);
+        let quota = QuotaConfig {
+            groups_per_user: Some(0),
+            group_cap_overrides: vec![UserCapOverride {
+                user_id,
+                max_groups: Some(0),
+            }],
+            ..QuotaConfig::default()
+        };
+        assert!(validate_quota(&quota).is_ok());
+        assert_eq!(quota.max_groups_for(&user_id), Some(0));
+    }
+
     fn quota_conflict_state(
         realm_id: RealmId,
         quota_a: QuotaConfig,

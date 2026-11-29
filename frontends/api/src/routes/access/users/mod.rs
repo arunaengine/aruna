@@ -508,10 +508,16 @@ async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) {
     }
 }
 
-async fn validate_oidc_token(
+async fn validate_oidc_provider(
     state: &Arc<ServerState>,
     token: &str,
-) -> Result<OidcIdentity, ServerError> {
+) -> Result<
+    (
+        aruna_core::structs::identity::realm::OidcProviderConfig,
+        OidcIdentity,
+    ),
+    ServerError,
+> {
     let validator = state
         .oidc_validator()
         .map_err(|_| ServerError::Unauthorized)?;
@@ -526,7 +532,16 @@ async fn validate_oidc_token(
         .validate(&provider, token)
         .await
         .map_err(|_| ServerError::Unauthorized)?;
-    Ok(oidc_identity)
+    Ok((provider, oidc_identity))
+}
+
+async fn validate_oidc_token(
+    state: &Arc<ServerState>,
+    token: &str,
+) -> Result<OidcIdentity, ServerError> {
+    validate_oidc_provider(state, token)
+        .await
+        .map(|(_, identity)| identity)
 }
 
 async fn register_admin(
@@ -581,6 +596,7 @@ async fn register_admin(
             name,
             user_id,
             email_hash: None,
+            email: oidc_identity.email,
             create_new: false,
         }),
         &state.get_ctx(),
@@ -609,7 +625,8 @@ initial realm administrator role.
 - The onboarding secret must have been issued for this realm with the initial administrator purpose
   and is consumed single-use.
 - The registered user is always the subject of the presented token, never a user id chosen by the
-  caller, and the display name comes from the token.
+  caller, and the display name and initial `email` attribute come from the token (or, when
+  `access_token` is supplied and claims are absent, from the provider's `userinfo_endpoint`).
 - A management node resolves the subject and every other node relays the call to one, so a device
   never creates a user of its own. The user document reaches the other realm nodes through
   document sync, so it may not be visible elsewhere immediately.
@@ -681,13 +698,21 @@ async fn register_user(
         return Err(ServerError::Forbidden);
     }
     let token = bearer_token(&headers).ok_or(ServerError::Unauthorized)?;
-    let oidc_identity = validate_oidc_token(&state, token).await?;
+    let (provider, mut oidc_identity) = validate_oidc_provider(&state, token).await?;
+    if let Some(access_token) = request.access_token.as_deref()
+        && let Ok(validator) = state.oidc_validator()
+    {
+        oidc_identity = validator
+            .enrich_from_userinfo(&provider, oidc_identity, access_token)
+            .await;
+    }
 
     let user_id = UserId::local(Ulid::generate(), state.get_realm_id());
     let name = oidc_identity
         .display_name
         .clone()
-        .unwrap_or(user_id.to_string());
+        .or_else(|| oidc_identity.email.clone())
+        .unwrap_or_else(|| user_id.to_string());
 
     let user = match request.onboarding_secret {
         Some(onboarding_secret) => {
@@ -708,6 +733,7 @@ async fn register_user(
                     name,
                     user_id,
                     email_hash,
+                    email: oidc_identity.email,
                     create_new: request.create_new,
                 }),
                 &state.get_ctx(),

@@ -465,13 +465,59 @@ pub fn task_spec(
     })
 }
 
+/// Extracts secret-free command arguments from `spec_json`, replacing any leaked placeholders.
+fn task_command(request: &StartTask) -> Vec<String> {
+    (request.spec_json.get("arguments"))
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(|arg| {
+            let mut clean = arg.to_owned();
+            for secret in &request.secret_placeholders {
+                if !secret.placeholder.is_empty() && clean.contains(&secret.placeholder) {
+                    clean = clean.replace(&secret.placeholder, "[REDACTED]");
+                }
+            }
+            clean
+        })
+        .collect()
+}
+
+/// Resolves the container image reference named by the task.
+fn task_image(request: &StartTask) -> Option<String> {
+    request.image.clone().or_else(|| {
+        request
+            .spec_json
+            .get("image")
+            .and_then(|image| image.get("reference"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+/// Extracts a pinned `<algorithm>:<hex>` manifest digest from an image reference.
+pub(crate) fn image_digest(image: &str) -> Option<String> {
+    let (_, digest) = image.rsplit_once('@')?;
+    let (algorithm, hex) = digest.split_once(':')?;
+    let valid_algorithm = !algorithm.is_empty()
+        && algorithm
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"+._-".contains(&byte));
+    let valid_hex = !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (valid_algorithm && valid_hex).then(|| digest.to_owned())
+}
+
 /// What the run records for a task at each turn of its attempt.
-fn task_record(
+pub(crate) fn task_record(
     record: &WorkflowRunRecord,
     request: &StartTask,
     task_key: &str,
     state: RunState,
 ) -> WorkflowTaskRecord {
+    let image = task_image(request);
+    let image_digest = image.as_deref().and_then(image_digest);
+    let command = task_command(request);
     let inputs = (request.direct_inputs.iter())
         .map(|direct| {
             let target = resolve(record, &direct.address).ok();
@@ -509,6 +555,9 @@ fn task_record(
         finished_at_ms: None,
         exit_code: None,
         error: None,
+        command,
+        image,
+        image_digest,
         inputs,
         outputs: Vec::new(),
         stdout_tail: Vec::new(),

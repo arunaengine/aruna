@@ -8,7 +8,7 @@ use super::{decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{
     ADMIN_AUDIT_KEYSPACE, HARVEST_SOURCE_KEYSPACE, MIRROR_REPAIR_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    TASK_TIMER_KEYSPACE,
+    TASK_TIMER_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::Serialize;
@@ -35,6 +35,9 @@ pub(super) const MIRROR: Shapes = (MIRROR_REPAIR_KEYSPACE, &[&[("SyncMirrorRecor
 pub(super) const OUTBOX: Shapes = (SYNC_OUTBOX_KEYSPACE, &[&[("DocumentOutboxRecord", 9)]]);
 /// Persisted timers before `admission`: no scheduler admission, so the restored wake owns them.
 pub(super) const TIMERS: Shapes = (TASK_TIMER_KEYSPACE, &[&[("PersistedTaskTimer", 2)]]);
+/// Workflow tasks before `command`, `image` and `image_digest` (alpha.214).
+pub(super) const WORKFLOW_TASKS: Shapes =
+    (WORKFLOW_TASK_KEYSPACE, &[&[("WorkflowTaskRecord", 25)]]);
 
 /// Rows read, and rewritten at most, per transaction.
 const BATCH_ROWS: usize = 1024;

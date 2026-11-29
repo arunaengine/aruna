@@ -22,7 +22,10 @@ use aruna_workflow_contract::{PreflightKind, PreflightResult};
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::import::{GitInput, check_git, checked_files};
+use super::import::{
+    GitInput, check_git, checked_files, git_fetch_answer, git_fetch_call, git_source_files,
+    infer_entrypoint,
+};
 use super::versions::{GetVersionOperation, VersionView};
 use super::{
     Access, CatalogError, GroupAccessOperation, MAX_SOURCE_BYTES, ScanOperation, access_answer,
@@ -481,7 +484,10 @@ pub enum ExtractSource {
         entrypoint: String,
         language: StoredWorkflowLanguage,
     },
-    Git(GitInput),
+    Git {
+        git: GitInput,
+        language: Option<StoredWorkflowLanguage>,
+    },
 }
 
 /// The extracted tools and what the extraction found.
@@ -495,6 +501,7 @@ pub struct ExtractReport {
 enum ExtractStage {
     Access,
     Version,
+    Git(Option<String>, Option<StoredWorkflowLanguage>),
     Extract(WorkflowSource),
     Store(Vec<ToolRecord>),
 }
@@ -527,14 +534,14 @@ impl ExtractToolsOperation {
         &mut self,
         source: WorkflowSource,
         entrypoint: String,
-        language: StoredWorkflowLanguage,
-    ) -> Next<ExtractReport> {
+        language: Option<StoredWorkflowLanguage>,
+    ) -> Result<Next<ExtractReport>, CatalogError> {
         self.stage = ExtractStage::Extract(source.clone());
-        Next::Call(preflight_call(PreflightKind::ExtractTools {
+        Ok(Next::Call(preflight_call(PreflightKind::ExtractTools {
             source,
-            language: language.contract(),
+            language: language.and_then(StoredWorkflowLanguage::contract),
             entrypoint,
-        }))
+        })?))
     }
 
     /// The records of the definitions, each source address moved below `<id>/<version>/`.
@@ -570,7 +577,7 @@ impl Operation for ExtractToolsOperation {
     type Error = CatalogError;
 
     fn first(&mut self) -> Result<Next<ExtractReport>, CatalogError> {
-        if let Some(ExtractSource::Git(git)) = &self.source {
+        if let Some(ExtractSource::Git { git, .. }) = &self.source {
             check_git(git)?;
         }
         let check = GroupAccessOperation::new(&self.auth, [self.group_id]);
@@ -602,18 +609,27 @@ impl Operation for ExtractToolsOperation {
                         language,
                     } => {
                         let files = checked_files(files, &entrypoint)?;
-                        Ok(self.extract(WorkflowSource { files }, entrypoint, language))
+                        self.extract(WorkflowSource { files }, entrypoint, Some(language))
                     }
-                    ExtractSource::Git(git) => Err(check_git(&git).err().unwrap_or_else(|| {
-                        CatalogError::Unsupported("Git sources are not read here".into())
-                    })),
+                    ExtractSource::Git { git, language } => {
+                        check_git(&git)?;
+                        self.stage = ExtractStage::Git(git.entrypoint.clone(), language);
+                        Ok(Next::Call(git_fetch_call(&git)))
+                    }
                 }
             }
             ExtractStage::Version => {
                 let view = result.child::<VersionView, CatalogError>()??;
                 let files: WorkflowFiles = view.files.ok_or(IoError::Unfinished)?;
                 let version = view.version;
-                Ok(self.extract(files.source(), version.entrypoint, version.language))
+                self.extract(files.source(), version.entrypoint, Some(version.language))
+            }
+            ExtractStage::Git(explicit, language) => {
+                let fetched = git_fetch_answer(result)?;
+                let (_, files) = git_source_files(fetched);
+                let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
+                let files = checked_files(files, &entrypoint)?;
+                self.extract(WorkflowSource { files }, entrypoint, language)
             }
             ExtractStage::Extract(source) => {
                 let tools = match preflight_answer(result)? {
@@ -667,7 +683,7 @@ impl Operation for ExtractToolsOperation {
     fn expected_error(error: &CatalogError) -> bool {
         !matches!(
             error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_)
+            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
         )
     }
 }
@@ -772,7 +788,7 @@ impl Operation for SuggestToolsOperation {
                     formats: query.formats,
                     conditions: query.conditions,
                     limit: query.limit,
-                })))
+                })?))
             }
             SuggestStage::Suggest(catalog) => {
                 let suggestions = match preflight_answer(result)?.map_err(super::refused)? {

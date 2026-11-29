@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -17,6 +18,9 @@ use aruna_core::keyspaces::{
     WORKFLOW_KEYSPACE, WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::outbound::{
+    GitFetchError, GitFetchRequest, GitFetchResult, OutboundEffect, OutboundEvent,
+};
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::workflow::{
     StoredFile, StoredWorkflowLanguage, ToolRecord, WorkflowFiles, WorkflowInspection,
@@ -32,6 +36,7 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::list::{
     ListBucketError, ListBucketInput, ListBucketOperation, ListBucketResult, ListContinuationToken,
 };
+use aruna_ops_data::s3::object::pages::listing_path;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_workflow_contract::preflight::{
@@ -51,6 +56,18 @@ use super::{
 pub const COMPOSED_ENTRY: &str = "workflow.uwe.yaml";
 /// The entry file of a wir document, and of the wir a composed workflow lowers to.
 pub const WIR_ENTRY: &str = "workflow.wir.json";
+/// Maximum regular files read from a Git repository tree.
+pub(crate) const MAX_GIT_FILES: usize = 1024;
+/// Total deadline for one outbound Git Smart HTTP fetch.
+pub(crate) const GIT_FETCH_DEADLINE: Duration = Duration::from_secs(60);
+/// Standard workflow entrypoints checked when a multi-file source omits `entrypoint`.
+const STANDARD_ENTRYPOINTS: &[&str] = &[
+    "main.nf",
+    "Snakefile",
+    "workflow/Snakefile",
+    COMPOSED_ENTRY,
+    WIR_ENTRY,
+];
 
 /// Where the files of a new version come from.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,27 +138,99 @@ pub struct Prepared {
 pub fn check_git(git: &GitInput) -> Result<(), CatalogError> {
     let url = url::Url::parse(&git.url)
         .map_err(|error| CatalogError::Invalid(format!("the Git URL: {error}")))?;
-    if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty() {
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(CatalogError::Invalid(
             "the Git URL must be an https address without credentials".into(),
         ));
     }
     let named = |text: &Option<String>| {
         (text.as_deref()).is_none_or(|text| {
-            !text.is_empty() && !text.starts_with('-') && !text.chars().any(char::is_whitespace)
+            !text.is_empty()
+                && !text.starts_with('-')
+                && !text.contains("..")
+                && !text
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
         })
     };
     if !named(&git.revision) {
         return Err(CatalogError::Invalid("the Git revision is no name".into()));
     }
-    if let Some(path) = git.path.as_deref().or(git.entrypoint.as_deref()) {
+    if let Some(path) = git.path.as_deref() {
         check_path(path).map_err(|error| CatalogError::Invalid(error.to_string()))?;
     }
-    Err(CatalogError::Unsupported(
-        "Git imports need a staging job that fetches the repository; this node does not run \
-         one yet, so import the files from a bucket or upload them"
-            .into(),
+    if let Some(entrypoint) = git.entrypoint.as_deref() {
+        check_path(entrypoint).map_err(|error| CatalogError::Invalid(error.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Picks an explicit entrypoint, the only file, or a unique standard entrypoint among `files`.
+pub(crate) fn infer_entrypoint(
+    explicit: Option<&str>,
+    files: &[SourceFile],
+) -> Result<String, CatalogError> {
+    if let Some(entry) = explicit {
+        return Ok(entry.to_owned());
+    }
+    if let [only] = files {
+        return Ok(only.path.clone());
+    }
+    let mut matched = STANDARD_ENTRYPOINTS
+        .iter()
+        .copied()
+        .filter(|candidate| files.iter().any(|file| file.path == *candidate));
+    if let (Some(found), None) = (matched.next(), matched.next()) {
+        return Ok(found.to_owned());
+    }
+    Err(CatalogError::Invalid(
+        "name the entry file of a workflow with several files".into(),
     ))
+}
+
+/// One outbound fetch of a public HTTPS Git repository through the egress screen.
+pub(crate) fn git_fetch_call(git: &GitInput) -> IoCall {
+    let request = GitFetchRequest {
+        url: git.url.clone(),
+        revision: git.revision.clone(),
+        path: git.path.clone(),
+        max_files: MAX_GIT_FILES,
+        max_bytes: MAX_SOURCE_BYTES,
+        deadline: GIT_FETCH_DEADLINE,
+    };
+    IoCall::Effect(Box::new(Effect::Outbound(OutboundEffect::GitFetch(
+        Box::new(request),
+    ))))
+}
+
+/// Maps the answer to [`git_fetch_call`] into catalog errors.
+pub(crate) fn git_fetch_answer(result: IoResult) -> Result<GitFetchResult, CatalogError> {
+    let answer = match result.event()? {
+        Event::Outbound(OutboundEvent::GitFetched { result }) => result,
+        _ => return Err(super::unexpected("OutboundEvent::GitFetched")),
+    };
+    answer.map_err(|error| match error {
+        GitFetchError::Invalid(message) | GitFetchError::Blocked(message) => {
+            CatalogError::Invalid(message)
+        }
+        GitFetchError::Unavailable(message) => CatalogError::Unavailable(message),
+    })
+}
+
+/// Converts a fetched Git repository tree into workflow source files and its commit SHA.
+pub(crate) fn git_source_files(fetched: GitFetchResult) -> (String, Vec<SourceFile>) {
+    let files = (fetched.files.into_iter())
+        .map(|file| SourceFile {
+            path: file.path,
+            content: file.content,
+            executable: file.executable,
+        })
+        .collect();
+    (fetched.commit, files)
 }
 
 /// Checks paths, the entry file and the size of an uploaded source.
@@ -235,6 +324,7 @@ pub fn catalog_tools(tools: &[ToolRecord]) -> Result<(Vec<Value>, WorkflowSource
 enum PrepareStage {
     Tools,
     Objects,
+    Git(Option<String>),
     Lower,
     Check,
     Inspect,
@@ -294,31 +384,35 @@ impl PrepareVersionOperation {
         }
     }
 
-    fn check(&mut self, files: Vec<SourceFile>, entrypoint: String) -> Next<Prepared> {
+    fn check(
+        &mut self,
+        files: Vec<SourceFile>,
+        entrypoint: String,
+    ) -> Result<Next<Prepared>, CatalogError> {
         self.prepared.files = files.into_iter().map(StoredFile::from).collect();
         self.prepared.entrypoint = entrypoint;
         self.stage = PrepareStage::Check;
-        Next::Call(preflight_call(PreflightKind::Check {
+        Ok(Next::Call(preflight_call(PreflightKind::Check {
             source: self.source(),
             language: self
                 .prepared
                 .language
                 .and_then(StoredWorkflowLanguage::contract),
             entrypoint: self.prepared.entrypoint.clone(),
-        }))
+        })?))
     }
 
     fn inspect(
         &mut self,
         language: Option<StoredWorkflowLanguage>,
         entrypoint: &str,
-    ) -> Next<Prepared> {
+    ) -> Result<Next<Prepared>, CatalogError> {
         self.stage = PrepareStage::Inspect;
-        Next::Call(preflight_call(PreflightKind::Inspect {
+        Ok(Next::Call(preflight_call(PreflightKind::Inspect {
             source: self.source(),
             language: language.and_then(StoredWorkflowLanguage::contract),
             entrypoint: entrypoint.to_owned(),
-        }))
+        })?))
     }
 
     /// Asks this node's backend for the images, or finishes when there are none.
@@ -395,6 +489,9 @@ impl PrepareVersionOperation {
                 self.check_known(vec![text_file(WIR_ENTRY, text)], WIR_ENTRY.into())
             }
             SourceInput::Objects(objects) => {
+                if self.prepared.language == Some(StoredWorkflowLanguage::Uwe) {
+                    return Err(language_mismatch());
+                }
                 if objects.node_id.is_some_and(|node| node != self.node_id) {
                     return Err(CatalogError::Invalid(
                         "the bucket is read on the node that holds it; send the import there"
@@ -405,9 +502,14 @@ impl PrepareVersionOperation {
                 let read = ObjectFilesOperation::new(&self.auth, self.node_id, objects);
                 Ok(Next::Call(IoCall::child(read)))
             }
-            SourceInput::Git(git) => Err(check_git(&git).err().unwrap_or_else(|| {
-                CatalogError::Unsupported("Git sources are not read here".into())
-            })),
+            SourceInput::Git(git) => {
+                if self.prepared.language == Some(StoredWorkflowLanguage::Uwe) {
+                    return Err(language_mismatch());
+                }
+                check_git(&git)?;
+                self.stage = PrepareStage::Git(git.entrypoint.clone());
+                Ok(Next::Call(git_fetch_call(&git)))
+            }
         }
     }
 
@@ -420,7 +522,7 @@ impl PrepareVersionOperation {
         if self.prepared.language == Some(StoredWorkflowLanguage::Uwe) {
             return Err(language_mismatch());
         }
-        Ok(self.check(files, entrypoint))
+        self.check(files, entrypoint)
     }
 }
 
@@ -454,12 +556,20 @@ impl Operation for PrepareVersionOperation {
                     uwe_yaml: self.prepared.uwe_yaml.clone().unwrap_or_default(),
                     catalog_tools,
                     tool_files,
-                })))
+                })?))
             }
             PrepareStage::Objects => {
                 let (files, entrypoint) =
                     result.child::<(Vec<SourceFile>, String), CatalogError>()??;
                 let files = checked_files(files, &entrypoint)?;
+                self.check_known(files, entrypoint)
+            }
+            PrepareStage::Git(explicit) => {
+                let fetched = git_fetch_answer(result)?;
+                let (commit, files) = git_source_files(fetched);
+                let entrypoint = infer_entrypoint(explicit.as_deref(), &files)?;
+                let files = checked_files(files, &entrypoint)?;
+                self.prepared.commit = Some(commit);
                 self.check_known(files, entrypoint)
             }
             PrepareStage::Lower => {
@@ -479,7 +589,7 @@ impl Operation for PrepareVersionOperation {
                 self.prepared
                     .files
                     .push(text_file(WIR_ENTRY, to_text(&wir)?).into());
-                Ok(self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY))
+                self.inspect(Some(StoredWorkflowLanguage::Wir), WIR_ENTRY)
             }
             PrepareStage::Check => {
                 let (runnable, report_json, images) =
@@ -497,7 +607,7 @@ impl Operation for PrepareVersionOperation {
                 self.prepared.language = self.prepared.language.or(detected);
                 self.unpinned = images;
                 let entrypoint = self.prepared.entrypoint.clone();
-                Ok(self.inspect(self.prepared.language, &entrypoint))
+                self.inspect(self.prepared.language, &entrypoint)
             }
             PrepareStage::Inspect => {
                 match preflight_answer(result)? {
@@ -555,6 +665,7 @@ fn compute_answer(result: IoResult) -> Result<ComputeAnswer, CatalogError> {
 #[derive(Debug, PartialEq)]
 enum ObjectStage {
     Bucket,
+    ListAllowed,
     List,
     Allowed,
     Get,
@@ -570,6 +681,7 @@ pub struct ObjectFilesOperation {
     input: ObjectsInput,
     group_id: Option<GroupId>,
     keys: Vec<String>,
+    next_token: Option<ListContinuationToken>,
     files: Vec<SourceFile>,
     read_bytes: u64,
     stage: ObjectStage,
@@ -583,6 +695,7 @@ impl ObjectFilesOperation {
             input,
             group_id: None,
             keys: Vec::new(),
+            next_token: None,
             files: Vec::new(),
             read_bytes: 0,
             stage: ObjectStage::Bucket,
@@ -595,11 +708,13 @@ impl ObjectFilesOperation {
     ) -> Result<Next<ObjectFiles>, CatalogError> {
         self.stage = ObjectStage::List;
         let group_id = self.group_id.ok_or(IoError::Unfinished)?;
+        let room = (MAX_GIT_FILES + 1).saturating_sub(self.files.len());
+        let page_size = room.clamp(1, ListBucketOperation::DEFAULT_MAX_KEYS);
         let list = ListBucketOperation::new(ListBucketInput {
             bucket: self.input.bucket.clone(),
             group_id,
             continuation_token: token,
-            max_keys: Some(ListBucketOperation::DEFAULT_MAX_KEYS),
+            max_keys: Some(page_size),
             prefix: self.input.prefix.clone(),
             delimiter: None,
             start_after: None,
@@ -607,18 +722,18 @@ impl ObjectFilesOperation {
         Ok(Next::Call(IoCall::child(list)))
     }
 
-    /// Checks READ on the next key, or ends with the files read.
+    /// Checks READ on the next key, continues to the next page, or ends with the files read.
     fn next_key(&mut self) -> Result<Next<ObjectFiles>, CatalogError> {
         let Some(key) = self.keys.last() else {
-            let entrypoint = match (&self.input.entrypoint, self.files.as_slice()) {
-                (Some(entry), _) => entry.clone(),
-                (None, [only]) => only.path.clone(),
-                (None, _) => {
-                    return Err(CatalogError::Invalid(
-                        "name the entry file of a workflow with several files".into(),
-                    ));
-                }
-            };
+            if let Some(token) = self.next_token.take() {
+                return self.list(Some(token));
+            }
+            if self.files.is_empty() {
+                return Err(CatalogError::Invalid(
+                    "no object holds a workflow file".into(),
+                ));
+            }
+            let entrypoint = infer_entrypoint(self.input.entrypoint.as_deref(), &self.files)?;
             return Ok(Next::Done((std::mem::take(&mut self.files), entrypoint)));
         };
         let group_id = self.group_id.ok_or(IoError::Unfinished)?;
@@ -671,25 +786,48 @@ impl Operation for ObjectFilesOperation {
                 };
                 self.group_id = Some(info.group_id);
                 if self.input.keys.is_empty() {
-                    return self.list(None);
+                    let ids = (self.auth.realm_id, info.group_id, self.node_id);
+                    let path = listing_path(ids, &self.input.bucket, self.input.prefix.as_deref());
+                    self.stage = ObjectStage::ListAllowed;
+                    let check = AuthorizeOperation::new(
+                        self.auth.realm_id,
+                        &self.auth,
+                        &path,
+                        &Permission::READ,
+                        PolicyRequestExtras::rest(),
+                    );
+                    return Ok(Next::Call(IoCall::child(check)));
+                }
+                if self.input.keys.len() > MAX_GIT_FILES {
+                    return Err(CatalogError::Invalid(format!(
+                        "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
+                    )));
                 }
                 self.keys = self.input.keys.iter().rev().cloned().collect();
                 self.next_key()
             }
+            ObjectStage::ListAllowed => match result.child::<(), AuthorizeError>()? {
+                Ok(()) => self.list(None),
+                Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => {
+                    Err(CatalogError::Forbidden)
+                }
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
             ObjectStage::List => {
                 let listed = result.child::<ListBucketResult, ListBucketError>()?;
                 let listed = listed.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                self.keys
-                    .extend(listed.objects.into_iter().map(|object| object.head.key));
-                if let Some(token) = listed.continuation_token {
-                    return self.list(Some(token));
+                if self.files.len() + listed.objects.len() > MAX_GIT_FILES {
+                    return Err(CatalogError::Invalid(format!(
+                        "the bucket source exceeds the limit of {MAX_GIT_FILES} files"
+                    )));
                 }
-                if self.keys.is_empty() {
-                    return Err(CatalogError::Invalid(
-                        "no object holds a workflow file".into(),
-                    ));
-                }
-                self.keys.reverse();
+                self.next_token = listed.continuation_token;
+                self.keys = listed
+                    .objects
+                    .into_iter()
+                    .map(|object| object.head.key)
+                    .rev()
+                    .collect();
                 self.next_key()
             }
             ObjectStage::Allowed => {
@@ -1025,7 +1163,7 @@ impl Operation for CreateWorkflowOperation {
     fn expected_error(error: &CatalogError) -> bool {
         !matches!(
             error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_)
+            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
         )
     }
 }
@@ -1109,7 +1247,7 @@ impl Operation for AddVersionOperation {
     fn expected_error(error: &CatalogError) -> bool {
         !matches!(
             error,
-            CatalogError::Storage(_) | CatalogError::Coordinator(_)
+            CatalogError::Storage(_) | CatalogError::Coordinator(_) | CatalogError::Unavailable(_)
         )
     }
 }

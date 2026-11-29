@@ -1,5 +1,5 @@
-//! Rewrites realm configs and queued install writes whose plugin installs predate `activated_by`
-//! and `widened` (alpha.184) or `secrets` (alpha.188); a relayed queued write stops the migration.
+//! Rewrites realm configs and queued install writes whose plugin installs predate later fields
+//! (alpha.184, alpha.188 and alpha.214); a relayed queued write stops the migration.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -20,8 +20,15 @@ use super::session_refs::{self, Layout};
 use super::{Rewrites, decode_error, row_note};
 use crate::explorer::ExplorerError;
 
-/// Installs inside queued publishes: alpha.188 stored 20 fields, alpha.184 stored 18.
-const INSTALL_LAYOUTS: [Layout; 2] = [&[("PluginInstall", 20)], &[("PluginInstall", 18)]];
+/// Installs inside queued publishes: 10-field outbox records with 21-, 20- or 18-field installs,
+/// and 9-field outbox records (missing `incarnation`) with 20- or 18-field installs.
+const INSTALL_LAYOUTS: [Layout; 5] = [
+    &[("PluginInstall", 21)],
+    &[("PluginInstall", 20)],
+    &[("PluginInstall", 18)],
+    &[("DocumentOutboxRecord", 9), ("PluginInstall", 20)],
+    &[("DocumentOutboxRecord", 9), ("PluginInstall", 18)],
+];
 
 /// An install as alpha.184 stored it.
 #[derive(Deserialize)]
@@ -125,14 +132,34 @@ impl From<StoredInstall> for PluginInstall {
             activated_by: None,
             widened: None,
             secrets: BTreeMap::new(),
+            requested_by: None,
+            requested_at_ms: None,
         }
     }
 }
 
-/// The config re-encoded with its stored installs in the current shape, or `None` when no split
-/// of the row reads as the fields before the install list and a list of stored installs.
+/// The config re-encoded with its stored installs in the current shape, or `None` when no known
+/// earlier install layout decodes the row.
 pub(super) fn upgraded(value: &[u8]) -> Option<Vec<u8>> {
-    upgraded_from::<CoveredInstall>(value).or_else(|| upgraded_from::<StoredInstall>(value))
+    upgraded_alpha214(value)
+        .or_else(|| upgraded_from::<CoveredInstall>(value))
+        .or_else(|| upgraded_from::<StoredInstall>(value))
+}
+
+/// Decodes an alpha.214 config (21-field installs with `secrets`, plus trailing feature policy).
+fn upgraded_alpha214(value: &[u8]) -> Option<Vec<u8>> {
+    const LAYOUT: Layout = &[("PluginInstall", 21)];
+    let config = session_refs::decode::<RealmConfigDocument>(value, LAYOUT)
+        .or_else(|_| {
+            // Also handle a pre-feature-policy row whose installs already carried `secrets`.
+            let with_policy = [value, &[0u8][..]].concat();
+            session_refs::decode::<RealmConfigDocument>(&with_policy, LAYOUT)
+        })
+        .ok()?;
+    if config.installs.is_empty() {
+        return None;
+    }
+    postcard::to_allocvec(&config).ok()
 }
 
 fn upgraded_from<T: DeserializeOwned + Into<PluginInstall>>(value: &[u8]) -> Option<Vec<u8>> {
@@ -365,8 +392,8 @@ mod tests {
         );
         let current = postcard::to_allocvec(&record).unwrap();
         let encoded = postcard::to_allocvec(&install).unwrap();
-        // The empty `secrets` map is the install's last byte.
-        let old = super::super::tests::strip(&current, &encoded, 1);
+        // Empty `secrets` map and absent update requester fields are the last three bytes.
+        let old = super::super::tests::strip(&current, &encoded, 3);
         (record, old)
     }
 
@@ -403,5 +430,232 @@ mod tests {
         assert!(matches!(refused, Err(ExplorerError::Refused(_))));
         let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
         assert_eq!(rows[b"relayed".as_slice()], relayed);
+    }
+
+    #[test]
+    fn keeps_alpha214_installs() {
+        use aruna_core::plugin_installs::SecretBinding;
+        use aruna_core::structs::identity::features::{Feature, FeatureMode};
+
+        let realm_id = RealmId::from_bytes([1u8; 32]);
+        let node = iroh::SecretKey::from_bytes(&[5u8; 32]).public();
+        let widened = Widening {
+            at_ms: 9,
+            by: node,
+            extends: 1,
+        };
+        let binding = SecretBinding::parse("group:catalog-key").unwrap();
+        let secrets = BTreeMap::from([("catalog_key".to_string(), binding.clone())]);
+        let features = BTreeMap::from([(Feature::Workflows, FeatureMode::ForcedOff)]);
+        let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
+        config.features = features.clone();
+        let empty_bytes = postcard::to_allocvec(&config).unwrap();
+        let features_bytes = postcard::to_allocvec(&features).unwrap();
+        // Strip trailing empty `installs` byte (0) and `features`, then insert alpha.214 installs.
+        let prefix_len = empty_bytes.len() - features_bytes.len() - 1;
+        let alpha214_installs =
+            vec![(old_install(1, realm_id), Some(node), Some(widened), secrets)];
+        let old = [
+            &empty_bytes[..prefix_len],
+            &postcard::to_allocvec(&alpha214_installs).unwrap(),
+            &features_bytes,
+        ]
+        .concat();
+        assert!(RealmConfigDocument::from_bytes(&old).is_err());
+
+        let migrated = RealmConfigDocument::from_bytes(&upgraded(&old).unwrap()).unwrap();
+        assert_eq!(migrated.features, features);
+        assert_eq!(migrated.installs.len(), 1);
+        let first = &migrated.installs[0];
+        assert_eq!(first.secrets.get("catalog_key"), Some(&binding));
+        assert_eq!(
+            (first.activated_by, first.widened),
+            (Some(node), Some(widened))
+        );
+        assert_eq!((first.requested_by, first.requested_at_ms), (None, None));
+    }
+
+    #[test]
+    fn rewrites_alpha214_queued() {
+        use super::super::migrate_output;
+        use super::super::tests::{read, write};
+        use aruna_core::admin_documents::{
+            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
+        };
+        use aruna_core::document::DocumentTarget;
+        use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+        use aruna_core::plugin_installs::SecretBinding;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::placement::record::PlacementRef;
+        use aruna_ops_identity::sync::outbox::record::new_identified_record;
+
+        let make = |origin_signature: Option<iroh::Signature>| {
+            let realm_id = RealmId::from_bytes([6; 32]);
+            let origin = iroh::SecretKey::from_bytes(&[2; 32]).public();
+            let stored = postcard::to_allocvec(&old_install(7, realm_id)).unwrap();
+            let mut install: PluginInstall = postcard::from_bytes::<StoredInstall>(&stored)
+                .unwrap()
+                .into();
+            install.secrets.insert(
+                "api_key".into(),
+                SecretBinding::parse("group:api-key").unwrap(),
+            );
+            let event = AdminDocumentEvent {
+                event_id: Ulid::from(2),
+                target: AdminDocumentTarget::RealmConfig { realm_id },
+                origin_node_id: origin,
+                origin_seq: 1,
+                observed: AdminDocumentClock::default(),
+                actor: Actor {
+                    node_id: origin,
+                    user_id: UserId::nil(realm_id),
+                    realm_id,
+                },
+                op: AdminDocumentOperation::ConfigInstallSet {
+                    install_id: install.install_id,
+                    install: Some(Box::new(install.clone())),
+                },
+            };
+            let record = new_identified_record(
+                Ulid::generate(),
+                origin,
+                DocumentTarget::RealmConfig { realm_id },
+                Vec::new(),
+                DocumentOutboxEvent::AdminOperation {
+                    event: Box::new(event),
+                    origin_signature,
+                },
+                PlacementRef::NIL,
+                false,
+            );
+            let current = postcard::to_allocvec(&record).unwrap();
+            let encoded = postcard::to_allocvec(&install).unwrap();
+            // Alpha.214 kept `secrets` and lacked only the two trailing requester `None` bytes.
+            let old = super::super::tests::strip(&current, &encoded, 2);
+            (record, old)
+        };
+
+        let (record, old) = make(None);
+        assert!(postcard::from_bytes::<DocumentOutboxRecord>(&old).is_err());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        write(&path, SYNC_OUTBOX_KEYSPACE, vec![(b"alpha214", old)]);
+        let output = migrate_output(database).unwrap();
+        assert_eq!(output.outbox_installs_rewritten, 1);
+        assert!(output.unknown_rows.is_empty(), "{:?}", output.unknown_rows);
+        let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
+        let migrated: DocumentOutboxRecord =
+            postcard::from_bytes(&rows[b"alpha214".as_slice()]).unwrap();
+        assert_eq!(migrated, record);
+        assert_eq!(
+            migrate_output(database).unwrap().outbox_installs_rewritten,
+            0
+        );
+
+        // Verify the CLI entrypoint exits cleanly on the first run for a local queued write.
+        let cli_temp = tempfile::tempdir().unwrap();
+        let cli_path = cli_temp.path().join("db");
+        let (_, cli_old) = make(None);
+        write(&cli_path, SYNC_OUTBOX_KEYSPACE, vec![(b"cli214", cli_old)]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(super::super::migrate(
+                cli_path.to_str().unwrap().to_string(),
+                None,
+            ))
+            .unwrap();
+
+        let signature = iroh::SecretKey::from_bytes(&[2; 32]).sign(b"alpha214");
+        let (_, relayed) = make(Some(signature));
+        write(
+            &path,
+            SYNC_OUTBOX_KEYSPACE,
+            vec![(b"relayed214", relayed.clone())],
+        );
+        assert!(matches!(
+            migrate_output(database),
+            Err(ExplorerError::Refused(_))
+        ));
+        let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
+        assert_eq!(rows[b"relayed214".as_slice()], relayed);
+    }
+
+    #[test]
+    fn rewrites_old_outbox() {
+        use super::super::migrate_output;
+        use super::super::tests::{read, strip, write};
+        use aruna_core::admin_documents::{
+            AdminDocumentClock, AdminDocumentEvent, AdminDocumentTarget,
+        };
+        use aruna_core::document::DocumentTarget;
+        use aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
+        use aruna_core::structs::identity::auth::Actor;
+        use aruna_core::structs::placement::record::PlacementRef;
+        use aruna_ops_identity::sync::outbox::record::new_identified_record;
+
+        let realm_id = RealmId::from_bytes([8; 32]);
+        let origin = iroh::SecretKey::from_bytes(&[3; 32]).public();
+        let stored = postcard::to_allocvec(&old_install(9, realm_id)).unwrap();
+        let install: PluginInstall = postcard::from_bytes::<StoredInstall>(&stored)
+            .unwrap()
+            .into();
+        let event = AdminDocumentEvent {
+            event_id: Ulid::from(3),
+            target: AdminDocumentTarget::RealmConfig { realm_id },
+            origin_node_id: origin,
+            origin_seq: 1,
+            observed: AdminDocumentClock::default(),
+            actor: Actor {
+                node_id: origin,
+                user_id: UserId::nil(realm_id),
+                realm_id,
+            },
+            op: AdminDocumentOperation::ConfigInstallSet {
+                install_id: install.install_id,
+                install: Some(Box::new(install.clone())),
+            },
+        };
+        let record = new_identified_record(
+            Ulid::generate(),
+            origin,
+            DocumentTarget::RealmConfig { realm_id },
+            Vec::new(),
+            DocumentOutboxEvent::AdminOperation {
+                event: Box::new(event),
+                origin_signature: None,
+            },
+            PlacementRef::NIL,
+            false,
+        );
+        let current = postcard::to_allocvec(&record).unwrap();
+        let encoded = postcard::to_allocvec(&install).unwrap();
+        // Strip 3 bytes for alpha.188 (20 fields) and 5 for alpha.184 (18 fields), plus the
+        // trailing `incarnation: None` byte for a 9-field `DocumentOutboxRecord`.
+        let mut old_20 = strip(&current, &encoded, 3);
+        old_20.pop();
+        let mut old_18 = strip(&current, &encoded, 5);
+        old_18.pop();
+        assert!(postcard::from_bytes::<DocumentOutboxRecord>(&old_20).is_err());
+        assert!(postcard::from_bytes::<DocumentOutboxRecord>(&old_18).is_err());
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        let database = path.to_str().unwrap();
+        write(
+            &path,
+            SYNC_OUTBOX_KEYSPACE,
+            vec![(b"outbox20", old_20), (b"outbox18", old_18)],
+        );
+        let output = migrate_output(database).unwrap();
+        assert_eq!(output.outbox_installs_rewritten, 2);
+        assert!(output.unknown_rows.is_empty(), "{:?}", output.unknown_rows);
+        let rows = read(&path, SYNC_OUTBOX_KEYSPACE);
+        for key in [b"outbox20".as_slice(), b"outbox18".as_slice()] {
+            let migrated: DocumentOutboxRecord = postcard::from_bytes(&rows[key]).unwrap();
+            assert_eq!(migrated, record);
+        }
     }
 }

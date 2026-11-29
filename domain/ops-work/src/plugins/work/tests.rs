@@ -884,6 +884,8 @@ pub(crate) fn sample_install(install_id: Ulid) -> PluginInstall {
         activated_by: Some(node),
         widened: None,
         secrets: Default::default(),
+        requested_by: None,
+        requested_at_ms: None,
     }
 }
 

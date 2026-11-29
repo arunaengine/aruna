@@ -185,3 +185,58 @@ fn limit_is_conflict() {
         }))
     );
 }
+
+#[test]
+fn zero_cap_applied() {
+    let mut realm_config = config();
+    realm_config.quota.groups_per_user = Some(0);
+    let user_id = UserId::local(Ulid::from_bytes([5; 16]), realm());
+    let auth = AuthContext::new(user_id, realm());
+
+    let mut member = ApplyGroupOperation::new(Some((node(1), realm())), node(2), create_message());
+    member.stage = ApplyStage::Admin(realm_config.clone(), auth.clone());
+    let denied = Err::<(), _>(AuthorizeError::PermissionDenied);
+    let Next::Call(IoCall::Child(child)) = member
+        .next(IoResult::Child(ChildOutcome::new(denied)))
+        .unwrap()
+    else {
+        panic!("expected create child operation");
+    };
+    let expected_member = IoCall::child(CreateGroupOperation::new(CreateGroupConfig {
+        actor: Actor {
+            node_id: node(1),
+            user_id,
+            realm_id: realm(),
+        },
+        display_name: "Group".to_string(),
+        owner_cap: Some(0),
+    }));
+    assert_eq!(IoCall::Child(child), expected_member);
+    let blocked = Err::<CreatedGroup, _>(CreateGroupError::GroupLimitReached { limit: 0 });
+    assert_eq!(
+        member.next(IoResult::Child(ChildOutcome::new(blocked))),
+        Ok(Next::Done(MetadataTransportMessage::GroupCreateConflict {
+            reason: "owned group limit reached (0)".to_string(),
+        }))
+    );
+
+    let mut admin = ApplyGroupOperation::new(Some((node(1), realm())), node(2), create_message());
+    admin.stage = ApplyStage::Admin(realm_config, auth);
+    let allowed = Ok::<(), AuthorizeError>(());
+    let Next::Call(IoCall::Child(child)) = admin
+        .next(IoResult::Child(ChildOutcome::new(allowed)))
+        .unwrap()
+    else {
+        panic!("expected uncapped create child for realm admin");
+    };
+    let expected_admin = IoCall::child(CreateGroupOperation::new(CreateGroupConfig {
+        actor: Actor {
+            node_id: node(1),
+            user_id,
+            realm_id: realm(),
+        },
+        display_name: "Group".to_string(),
+        owner_cap: None,
+    }));
+    assert_eq!(IoCall::Child(child), expected_admin);
+}

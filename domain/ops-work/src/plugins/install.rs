@@ -601,6 +601,10 @@ impl SettleInstall {
             next.active_since_ms = Some(self.caller.now_ms);
             next.activated_by = Some(self.caller.actor.node_id);
         }
+        if next.state != InstallState::Blocked {
+            next.requested_by = None;
+            next.requested_at_ms = None;
+        }
         next.failed = None;
         next.prerequisites = prerequisites;
         next.revision += 1;
@@ -959,6 +963,8 @@ pub(crate) fn new_record(
         activated_by: None,
         widened: None,
         secrets: prepared.secrets.clone(),
+        requested_by: None,
+        requested_at_ms: None,
     }
 }
 

@@ -754,6 +754,10 @@ pub(crate) mod tests {
         ("GET", "/compute/workflows/{workflow_id}/versions/{version}"),
         (
             "GET",
+            "/compute/workflows/{workflow_id}/versions/{version}/files",
+        ),
+        (
+            "GET",
             "/compute/workflows/{workflow_id}/versions/{version}/check",
         ),
         (
@@ -779,6 +783,7 @@ pub(crate) mod tests {
         ("DELETE", "/compute/tools/{tool_id}/versions/{version}"),
         ("POST", "/compute/tools/extract"),
         ("POST", "/compute/tools/suggest"),
+        ("GET", "/compute/edam/formats"),
         ("GET", "/compute/workflow-runs"),
         ("POST", "/compute/workflow-runs"),
         ("POST", "/compute/workflow-runs/plan"),

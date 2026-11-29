@@ -569,7 +569,7 @@ async fn serves_run_reports() {
 // The `task` event and the task route give the same fields, so the portal merges them alike.
 #[test]
 fn event_matches_route() {
-    let task = aruna_ops_work::workflows::runs::run::changed_task(
+    let mut task = aruna_ops_work::workflows::runs::run::changed_task(
         ulid::Ulid::from_bytes([1; 16]),
         &aruna_workflow_contract::message::TaskChange {
             task_id: 4,
@@ -585,10 +585,16 @@ fn event_matches_route() {
             error: None,
         },
     );
+    task.command = vec!["echo".into(), "Hola".into()];
+    task.image = Some("debian:stable-slim@sha256:0123456789abcdef".into());
+    task.image_digest = Some("sha256:0123456789abcdef".into());
     let mut event = task_json(&task);
     event.as_object_mut().unwrap().remove("run_id");
     let route = serde_json::to_value(WorkflowTaskBody::from(&task)).unwrap();
     assert_eq!(event, route);
+    assert_eq!(route["command"], json!(["echo", "Hola"]));
+    assert_eq!(route["image"], "debian:stable-slim@sha256:0123456789abcdef");
+    assert_eq!(route["image_digest"], "sha256:0123456789abcdef");
 }
 
 /// The keys of a JSON object, in order.

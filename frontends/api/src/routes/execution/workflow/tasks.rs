@@ -62,6 +62,9 @@ pub(super) fn task_id(text: &str) -> Result<u64, ServerError> {
             "finished_at": "2026-11-24T08:00:09+00:00", "exit_code": 0, "index": null,
             "mode": "compute_to_data", "staged_bytes": null, "cpu_seconds": null,
             "max_rss_bytes": null, "cache_key": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "command": ["echo", "Hola"],
+            "image": "debian:stable-slim@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "inputs": [], "outputs": [{"name": "said.txt", "bucket": "results",
                 "key": "hello/.uwe/runs/01K8W2A0000000000000000000/tasks/run-1-1/work/said.txt",
                 "version_id": null, "node_id": null, "size": null, "digest": null}]
@@ -127,6 +130,9 @@ pub async fn list_tasks(
             "finished_at": "2026-11-24T08:00:09+00:00", "exit_code": 0, "index": null,
             "mode": "compute_to_data", "staged_bytes": null, "cpu_seconds": null,
             "max_rss_bytes": null, "cache_key": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "command": ["echo", "Hola"],
+            "image": "debian:stable-slim@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "image_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "inputs": [], "outputs": [{"name": "said.txt", "bucket": "results",
                 "key": "hello/.uwe/runs/01K8W2A0000000000000000000/tasks/run-1-1/work/said.txt",
                 "version_id": null, "node_id": null, "size": null, "digest": null}]

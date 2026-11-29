@@ -110,6 +110,7 @@ pub(crate) fn map_catalog(error: CatalogError) -> AutoError {
         }
         CatalogError::Conflict(message) => AutoError::Conflict(message),
         CatalogError::Capacity(message) => AutoError::Capacity(message),
+        CatalogError::Unavailable(message) => AutoError::Unavailable(message),
         CatalogError::Coordinator(WorkflowError::Refused(reason)) => {
             AutoError::Invalid(reason.to_string())
         }

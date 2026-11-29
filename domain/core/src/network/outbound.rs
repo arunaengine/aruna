@@ -48,6 +48,45 @@ pub enum OutboundEffect {
     CheckAddress(String),
     /// Reads the TXT values and addresses DNS publishes for a custom domain check.
     Dns(Box<DnsQuery>),
+    /// Fetches workflow source files from a public HTTPS Git repository through the egress screen.
+    GitFetch(Box<GitFetchRequest>),
+}
+
+/// Request to fetch source files from a public HTTPS Git repository over Smart HTTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFetchRequest {
+    pub url: String,
+    pub revision: Option<String>,
+    pub path: Option<String>,
+    pub max_files: usize,
+    pub max_bytes: u64,
+    pub deadline: Duration,
+}
+
+/// One regular file extracted from a fetched Git tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFetchedFile {
+    pub path: String,
+    pub content: Vec<u8>,
+    pub executable: bool,
+}
+
+/// Fetched commit identifier and extracted regular files from a Git repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFetchResult {
+    pub commit: String,
+    pub files: Vec<GitFetchedFile>,
+}
+
+/// Failure modes for an egress-screened Git Smart HTTP fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum GitFetchError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("egress screen refused Git fetch: {0}")]
+    Blocked(String),
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// One DNS read: the TXT values of `txt` and the A and AAAA addresses of each of `hosts`.
@@ -126,6 +165,10 @@ pub enum OutboundEvent {
     /// The answer to an [`OutboundEffect::Dns`]; an error means nothing could be asked.
     DnsAnswered {
         result: Result<DnsAnswer, OutboundError>,
+    },
+    /// The answer to an [`OutboundEffect::GitFetch`].
+    GitFetched {
+        result: Result<GitFetchResult, GitFetchError>,
     },
 }
 

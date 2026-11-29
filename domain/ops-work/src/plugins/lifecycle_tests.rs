@@ -64,6 +64,10 @@ async fn later_changes() {
         .await
         .unwrap();
     assert_eq!((updated.state, missing), (InstallState::Active, Vec::new()));
+    assert_eq!(
+        (updated.requested_by, updated.requested_at_ms),
+        (None, None)
+    );
     assert_eq!(updated.receiver, installed.receiver);
     assert_eq!(updated.grants["write"], vec![format!("{meta}/runs/**")]);
     let approved = set_grants(ctx, actor, &auth, id, &BTreeMap::new())
@@ -118,12 +122,18 @@ async fn keeps_pause() {
         (updated.state, updated.paused),
         (InstallState::Blocked, true)
     );
+    assert_eq!(updated.requested_by, Some(actor.user_id));
+    assert!(updated.requested_at_ms.is_some());
     let approved = set_grants(ctx, actor, &auth, id, &BTreeMap::new())
         .await
         .unwrap();
     assert_eq!(
         (approved.state, approved.paused),
         (InstallState::Paused, true)
+    );
+    assert_eq!(
+        (approved.requested_by, approved.requested_at_ms),
+        (None, None)
     );
     let resumed = resume_install(ctx, actor, &auth, id).await.unwrap();
     assert_eq!(
@@ -604,6 +614,34 @@ mod operations {
             error: "no".into(),
         };
         assert_eq!(remove.next(failed), Err(step));
+    }
+
+    #[test]
+    fn remove_clears_requester() {
+        let mut blocked = fixtures::install();
+        blocked.state = InstallState::Blocked;
+        blocked.requested_by = Some(blocked.granted_by);
+        blocked.requested_at_ms = Some(4_200);
+        let mut remove = RemoveInstall::new(fixtures::caller(), blocked.install_id);
+        remove.first().unwrap();
+        assert!(is_child(&remove.next(loaded(&blocked))));
+        let RemovePhase::Marked(marked) = &remove.phase else {
+            panic!("marking removing stores the cleared install before teardown");
+        };
+        assert_eq!(marked.state, InstallState::Removing);
+        assert_eq!((marked.requested_by, marked.requested_at_ms), (None, None));
+        assert!(is_child(&remove.next(write_done())));
+        assert!(is_child(
+            &remove.next(child_result(Ok::<(), AccountError>(())))
+        ));
+        assert!(is_child(
+            &remove.next(child_result(Ok::<(), RulesFailure>(())))
+        ));
+        let Ok(Next::Done(gone)) = remove.next(write_done()) else {
+            panic!("the delete ends the removal");
+        };
+        assert_eq!(gone.state, InstallState::Removing);
+        assert_eq!((gone.requested_by, gone.requested_at_ms), (None, None));
     }
 }
 

@@ -1269,6 +1269,8 @@ mod tests {
             activated_by: Some(node_id),
             widened: None,
             secrets: Default::default(),
+            requested_by: None,
+            requested_at_ms: None,
         });
         let row = config.to_bytes(&actor).unwrap();
         write_doc(
@@ -1350,6 +1352,8 @@ mod tests {
             activated_by: Some(node_id),
             widened: None,
             secrets: Default::default(),
+            requested_by: None,
+            requested_at_ms: None,
         };
         let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
         // This node runs the install, so it serves the list itself.

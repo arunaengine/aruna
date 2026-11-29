@@ -181,7 +181,9 @@ management node serves the call and every other node relays it to one.
   `grace_factor_percent` scales it into the hard ceiling a write is refused at, while
   `warn_threshold_percent` only decides when a group is reported as warning.
 - Per-group overrides replace these values for one group, and per-user overrides cap how many
-  groups a user may hold.
+  groups a user may hold. Setting `max_groups_per_user` (or a per-user `max_groups` override) to
+  `0` disables self-service group creation for non-admin users while leaving realm admins exempt;
+  a per-user override takes precedence over the realm-wide default.
 - `max_devices_per_user` caps how many devices one user may enroll, counting unclaimed enrollment
   secrets as well as enrolled devices; null leaves device enrollment uncapped.
 - `device_requests_per_minute` and `device_concurrent_pulls` bound what one enrolled device may ask

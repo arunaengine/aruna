@@ -107,6 +107,9 @@ pub fn task_json(task: &WorkflowTaskRecord) -> Value {
         "cpu_seconds": task.cpu_seconds,
         "max_rss_bytes": task.max_rss_bytes,
         "cache_key": task.cache_key,
+        "command": task.command,
+        "image": task.image,
+        "image_digest": task.image_digest,
         "inputs": task.inputs.iter().map(file_json).collect::<Vec<_>>(),
         "outputs": task.outputs.iter().map(file_json).collect::<Vec<_>>(),
     })

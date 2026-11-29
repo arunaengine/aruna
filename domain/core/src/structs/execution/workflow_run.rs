@@ -588,6 +588,9 @@ pub struct WorkflowTaskRecord {
     pub outputs: Vec<RunFile>,
     pub stdout_tail: Vec<u8>,
     pub stderr_tail: Vec<u8>,
+    pub command: Vec<String>,
+    pub image: Option<String>,
+    pub image_digest: Option<String>,
 }
 
 /// One row of a run's event stream, replayed after a sequence.

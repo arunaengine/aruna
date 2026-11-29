@@ -1279,7 +1279,8 @@ impl Event {
                     ConnectionAnswered,
                     SmtpChecked,
                     AddressChecked,
-                    DnsAnswered
+                    DnsAnswered,
+                    GitFetched
                 }
             ),
         }

@@ -276,7 +276,7 @@ impl PlanRunOperation {
             language,
             entrypoint,
             values,
-        })))
+        })?))
     }
 
     fn simulate(&mut self) -> PlanNext {
@@ -289,7 +289,7 @@ impl PlanRunOperation {
             entrypoint,
             inputs,
             params: Map::new(),
-        })))
+        })?))
     }
 
     /// Reads the simulated graph and queues one preview per distinct set of pinned inputs.
@@ -624,7 +624,7 @@ impl Operation for PlanRunOperation {
                     uwe_yaml,
                     catalog_tools,
                     tool_files,
-                })))
+                })?))
             }
             PlanStep::Lower => {
                 let lowering = match preflight_answer(result)?.map_err(refused)? {

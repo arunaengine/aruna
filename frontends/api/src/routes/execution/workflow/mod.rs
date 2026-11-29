@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub mod edam;
 pub mod events;
 pub mod plan;
 pub mod registry;
@@ -25,7 +26,7 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::error::ServerError;
 use crate::server::state::ServerState;
-use wire::{GitSourceBody, WorkflowSourceBody};
+use wire::{GitSourceBody, ObjectsSourceBody, WorkflowSourceBody};
 
 /// Items of a page when the caller names no limit.
 const DEFAULT_LIMIT: usize = 50;
@@ -36,6 +37,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     registry::router()
         .merge(versions::router())
         .merge(tools::router())
+        .merge(edam::router())
         .merge(plan::router())
         .merge(runs::router())
         .merge(tasks::router())
@@ -67,6 +69,7 @@ fn catalog_error(error: CatalogError) -> ServerError {
         CatalogError::Conflict(message) | CatalogError::Capacity(message) => {
             ServerError::Conflict(message)
         }
+        CatalogError::Unavailable(message) => ServerError::ServiceUnavailableReason(message),
         CatalogError::Coordinator(WorkflowError::Refused(refusal)) => {
             ServerError::BadRequestReason(refusal.to_string())
         }
@@ -86,6 +89,23 @@ fn git_input(git: GitSourceBody) -> GitInput {
     }
 }
 
+fn objects_input(objects: ObjectsSourceBody) -> Result<ObjectsInput, ServerError> {
+    let node_id = match objects.node_id.as_deref() {
+        Some(node) => Some(
+            node.parse()
+                .map_err(|_| ServerError::BadRequestReason("node_id is no node id".into()))?,
+        ),
+        None => None,
+    };
+    Ok(ObjectsInput {
+        bucket: objects.bucket,
+        prefix: objects.prefix,
+        keys: objects.keys,
+        node_id,
+        entrypoint: objects.entrypoint,
+    })
+}
+
 /// The domain source of a request body, with file contents decoded.
 pub(crate) fn source_input(source: WorkflowSourceBody) -> Result<SourceInput, ServerError> {
     Ok(match source {
@@ -96,22 +116,7 @@ pub(crate) fn source_input(source: WorkflowSourceBody) -> Result<SourceInput, Se
                 .collect::<Result<_, _>>()?,
             entrypoint: upload.entrypoint,
         },
-        WorkflowSourceBody::Objects(objects) => {
-            let node_id =
-                match objects.node_id.as_deref() {
-                    Some(node) => Some(node.parse().map_err(|_| {
-                        ServerError::BadRequestReason("node_id is no node id".into())
-                    })?),
-                    None => None,
-                };
-            SourceInput::Objects(ObjectsInput {
-                bucket: objects.bucket,
-                prefix: objects.prefix,
-                keys: objects.keys,
-                node_id,
-                entrypoint: objects.entrypoint,
-            })
-        }
+        WorkflowSourceBody::Objects(objects) => SourceInput::Objects(objects_input(objects)?),
         WorkflowSourceBody::Git(git) => SourceInput::Git(git_input(git)),
     })
 }

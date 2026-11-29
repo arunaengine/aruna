@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::workflow::{
-    StoredWorkflowLanguage, ToolCuration, WorkflowVersionRecord, WorkflowVisibility,
+    StoredFile, StoredWorkflowLanguage, ToolCuration, WorkflowVersionRecord, WorkflowVisibility,
 };
 use aruna_ops_work::workflows::reads::WorkflowView;
 use aruna_ops_work::workflows::tools::{ToolView, tool_language};
@@ -255,6 +255,32 @@ pub struct PageQuery {
     pub limit: Option<usize>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct VersionFilesQuery {
+    /// Return only the single file at this relative path inside the version.
+    pub path: Option<String>,
+}
+
+/// One stored source file of a workflow version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VersionFileBody {
+    pub path: String,
+    pub content: String,
+    pub encoding: FileEncoding,
+    pub executable: bool,
+    pub size_bytes: u64,
+}
+
+/// Stored source files of a workflow version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct VersionFilesBody {
+    pub workflow_id: String,
+    pub version: String,
+    pub entrypoint: String,
+    pub files: Vec<VersionFileBody>,
+}
+
 /// `input`, `step`, `subworkflow` or `output`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -324,6 +350,12 @@ pub struct ValidateRequest {
     #[serde(default)]
     pub files: Vec<SourceFileBody>,
     pub entrypoint: Option<String>,
+    /// Public HTTPS Git repository to fetch through the egress screen and check.
+    #[serde(default)]
+    pub git: Option<GitSourceBody>,
+    /// Bucket objects on this node to read under the caller's READ and check.
+    #[serde(default)]
+    pub objects: Option<ObjectsSourceBody>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
@@ -715,6 +747,26 @@ impl From<&ToolView> for ToolDetail {
         Self {
             summary: ToolSummary::from(tool),
             definition: tool.definition.clone(),
+        }
+    }
+}
+
+impl From<&StoredFile> for VersionFileBody {
+    fn from(file: &StoredFile) -> Self {
+        let size_bytes = file.content.len() as u64;
+        let (content, encoding) = match std::str::from_utf8(&file.content) {
+            Ok(text) => (text.to_owned(), FileEncoding::Utf8),
+            Err(_) => (
+                base64::engine::general_purpose::STANDARD.encode(&file.content),
+                FileEncoding::Base64,
+            ),
+        };
+        Self {
+            path: file.path.clone(),
+            content,
+            encoding,
+            executable: file.executable,
+            size_bytes,
         }
     }
 }

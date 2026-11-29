@@ -36,6 +36,7 @@ use ulid::Ulid;
 const HTTP_TIMEOUT_SECS: u64 = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 2;
 const CACHE_TTL_SECS: u64 = 300;
+const USERINFO_MAX_BYTES: usize = 64 * 1024;
 /// An unknown key id refetches the provider keys at most this often after any provider call,
 /// failed or not, so forged ids or an outage cannot turn every request into provider calls.
 const REFRESH_COOLDOWN_SECS: u64 = 30;
@@ -43,6 +44,7 @@ const REFRESH_COOLDOWN_SECS: u64 = 30;
 #[derive(Debug)]
 pub struct OidcValidator {
     client: reqwest::Client,
+    userinfo_client: reqwest::Client,
     provider_metadata_cache: RwLock<HashMap<String, CachedProviderMetadata>>,
     /// Per discovery URL, the end of its last failed provider call. Holding the slot runs the
     /// only call.
@@ -53,6 +55,7 @@ pub struct OidcValidator {
 struct CachedProviderMetadata {
     issuer: String,
     jwks: Value,
+    userinfo_endpoint: Option<String>,
     fetched_at: Instant,
 }
 
@@ -63,6 +66,9 @@ pub struct OidcIdentity {
     pub display_name: Option<String>,
     /// Verified provider login time; `None` when the provider did not send it.
     pub auth_time: Option<u64>,
+    /// Email address reported by the provider, regardless of verification flag.
+    #[serde(default)]
+    pub email: Option<String>,
     /// The email address, only when the provider marks it verified.
     #[serde(default)]
     pub verified_email: Option<String>,
@@ -84,6 +90,25 @@ impl OidcTokenSelector {
 struct OidcDiscoveryDocument {
     issuer: String,
     jwks_uri: String,
+    #[serde(default)]
+    userinfo_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UserinfoClaims {
+    sub: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    preferred_username: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    given_name: Option<String>,
+    #[serde(default)]
+    family_name: Option<String>,
+    #[serde(default)]
+    email_verified: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -126,6 +151,11 @@ impl OidcValidator {
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .build()?,
+            userinfo_client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+                .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             provider_metadata_cache: RwLock::new(HashMap::new()),
             refresh_slots: Mutex::new(HashMap::new()),
@@ -187,6 +217,7 @@ impl OidcValidator {
         Ok(CachedProviderMetadata {
             issuer: discovery.issuer,
             jwks,
+            userinfo_endpoint: discovery.userinfo_endpoint,
             fetched_at: Instant::now(),
         })
     }
@@ -314,20 +345,113 @@ impl OidcValidator {
         let _ = claims.exp;
         let _ = claims.nbf;
         let display_name = oidc_display_name(&claims);
-        let verified = claims
-            .email_verified
-            .as_ref()
-            .is_some_and(|value| value.as_bool() == Some(true) || value.as_str() == Some("true"));
+        let verified = email_verified(claims.email_verified.as_ref());
+        let email = trimmed_non_empty(claims.email.as_deref());
 
         Ok(OidcIdentity {
             issuer: claims.iss,
             subject_id: claims.sub,
             display_name,
             auth_time: claims.auth_time,
-            verified_email: claims
-                .email
-                .filter(|email| verified && !email.trim().is_empty()),
+            verified_email: email.clone().filter(|_| verified),
+            email,
         })
+    }
+
+    /// Fills missing display name or email claims from the provider's `userinfo_endpoint`.
+    /// Any network, redirect, size, parse, or subject-mismatch error degrades silently.
+    pub async fn enrich_from_userinfo(
+        &self,
+        provider: &OidcProviderConfig,
+        mut identity: OidcIdentity,
+        access_token: &str,
+    ) -> OidcIdentity {
+        if access_token.trim().is_empty()
+            || (identity.display_name.is_some()
+                && identity.email.is_some()
+                && identity.verified_email.is_some())
+        {
+            return identity;
+        }
+        let Ok(metadata) = self.get_provider_metadata(provider, None).await else {
+            return identity;
+        };
+        let Some(endpoint) = metadata.userinfo_endpoint.as_deref() else {
+            return identity;
+        };
+        let Some(url) = allowed_userinfo_url(endpoint, &provider.discovery_url) else {
+            tracing::debug!(issuer = %provider.issuer, "Skipping disallowed OIDC userinfo endpoint");
+            return identity;
+        };
+        let Ok(mut response) = self
+            .userinfo_client
+            .get(url)
+            .bearer_auth(access_token)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+        else {
+            tracing::debug!(issuer = %provider.issuer, "OIDC userinfo request failed");
+            return identity;
+        };
+        if !response.status().is_success() {
+            tracing::debug!(
+                issuer = %provider.issuer,
+                status = response.status().as_u16(),
+                "OIDC userinfo returned non-success status"
+            );
+            return identity;
+        }
+        let mut body = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if body.len() + chunk.len() > USERINFO_MAX_BYTES {
+                        tracing::debug!(
+                            issuer = %provider.issuer,
+                            "OIDC userinfo body exceeded cap"
+                        );
+                        return identity;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tracing::debug!(
+                        issuer = %provider.issuer,
+                        "OIDC userinfo body read failed"
+                    );
+                    return identity;
+                }
+            }
+        }
+        let Ok(claims) = serde_json::from_slice::<UserinfoClaims>(&body) else {
+            tracing::debug!(issuer = %provider.issuer, "OIDC userinfo JSON decode failed");
+            return identity;
+        };
+        if claims.sub != identity.subject_id {
+            tracing::debug!(issuer = %provider.issuer, "OIDC userinfo subject mismatch");
+            return identity;
+        }
+        let userinfo_email = trimmed_non_empty(claims.email.as_deref());
+        if identity.verified_email.is_none() && email_verified(claims.email_verified.as_ref()) {
+            identity.verified_email = userinfo_email.clone();
+            if userinfo_email.is_some() {
+                identity.email = userinfo_email.clone();
+            }
+        }
+        if identity.email.is_none() {
+            identity.email = userinfo_email;
+        }
+        if identity.display_name.is_none() {
+            identity.display_name = profile_display_name(
+                claims.name.as_deref(),
+                claims.preferred_username.as_deref(),
+                claims.given_name.as_deref(),
+                claims.family_name.as_deref(),
+            );
+        }
+        identity
     }
 }
 
@@ -354,39 +478,73 @@ fn validate_authorized_party(
     Ok(())
 }
 
-fn oidc_display_name(claims: &OidcClaims) -> Option<String> {
-    claims
-        .name
-        .as_ref()
-        .filter(|value| !value.trim().is_empty())
-        .cloned()
-        .or_else(|| {
-            claims
-                .preferred_username
-                .as_ref()
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-        })
-        .or_else(|| {
-            match (
-                claims.given_name.as_deref().map(str::trim),
-                claims.family_name.as_deref().map(str::trim),
-            ) {
+fn trimmed_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn email_verified(value: Option<&Value>) -> bool {
+    value.is_some_and(|flag| flag.as_bool() == Some(true) || flag.as_str() == Some("true"))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|address| address.is_loopback())
+}
+
+pub(crate) fn allowed_userinfo_url(endpoint: &str, discovery_url: &str) -> Option<reqwest::Url> {
+    let endpoint_url = reqwest::Url::parse(endpoint).ok()?;
+    let discovery = reqwest::Url::parse(discovery_url).ok()?;
+    if !endpoint_url.username().is_empty() || endpoint_url.password().is_some() {
+        return None;
+    }
+    let endpoint_host = endpoint_url.host_str()?;
+    match endpoint_url.scheme() {
+        "https" => Some(endpoint_url),
+        "http" => {
+            let discovery_host = discovery.host_str()?;
+            let local = discovery.scheme() == "http"
+                && is_loopback_host(discovery_host)
+                && is_loopback_host(endpoint_host);
+            local.then_some(endpoint_url)
+        }
+        _ => None,
+    }
+}
+
+fn profile_display_name(
+    name: Option<&str>,
+    preferred_username: Option<&str>,
+    given_name: Option<&str>,
+    family_name: Option<&str>,
+) -> Option<String> {
+    trimmed_non_empty(name)
+        .or_else(|| trimmed_non_empty(preferred_username))
+        .or_else(
+            || match (given_name.map(str::trim), family_name.map(str::trim)) {
                 (Some(given), Some(family)) if !given.is_empty() && !family.is_empty() => {
                     Some(format!("{given} {family}"))
                 }
                 (Some(given), _) if !given.is_empty() => Some(given.to_string()),
                 (_, Some(family)) if !family.is_empty() => Some(family.to_string()),
                 _ => None,
-            }
-        })
-        .or_else(|| {
-            claims
-                .email
-                .as_ref()
-                .filter(|value| !value.trim().is_empty())
-                .cloned()
-        })
+            },
+        )
+}
+
+fn oidc_display_name(claims: &OidcClaims) -> Option<String> {
+    profile_display_name(
+        claims.name.as_deref(),
+        claims.preferred_username.as_deref(),
+        claims.given_name.as_deref(),
+        claims.family_name.as_deref(),
+    )
 }
 
 fn oidc_algorithm_supported(algorithm: Algorithm) -> bool {

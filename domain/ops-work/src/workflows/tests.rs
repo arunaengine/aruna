@@ -802,6 +802,8 @@ async fn validates_drafts() {
         uwe_yaml: Some(COMPOSED.into()),
         files: Vec::new(),
         entrypoint: None,
+        git: None,
+        objects: None,
     };
     let report = drive(
         ValidateDraftOperation::new(&fixture.alice, composed.clone()),
@@ -827,6 +829,8 @@ async fn validates_drafts() {
             executable: false,
         }],
         entrypoint: Some("hello.cwl".into()),
+        git: None,
+        objects: None,
     };
     let report = drive(
         ValidateDraftOperation::new(&fixture.alice, files),
@@ -1046,18 +1050,21 @@ async fn extracts_tools() {
     .await
     .unwrap();
     assert_eq!(listed.total, 1);
-    let git = ExtractSource::Git(GitInput {
-        url: "https://example.org/flows.git".into(),
-        revision: Some("main".into()),
-        path: None,
-        entrypoint: Some("main.nf".into()),
-    });
-    let unsupported = drive(
+    let git = ExtractSource::Git {
+        git: GitInput {
+            url: "https://example.org/flows.git".into(),
+            revision: Some("main".into()),
+            path: None,
+            entrypoint: Some("main.nf".into()),
+        },
+        language: None,
+    };
+    let unavailable = drive(
         ExtractToolsOperation::new(&fixture.alice, fixture.group_a, git, false),
         &fixture.context,
     )
     .await;
-    assert!(matches!(unsupported, Err(CatalogError::Unsupported(_))));
+    assert!(matches!(unavailable, Err(CatalogError::Unavailable(_))));
 }
 
 #[tokio::test]
@@ -1081,15 +1088,15 @@ async fn refuses_foreign_sources() {
         matches!(insecure, Err(CatalogError::Invalid(_))),
         "{insecure:?}"
     );
-    let unsupported = fixture
+    let unavailable = fixture
         .create(
             &fixture.alice,
             new_workflow(fixture.group_a, "git", git("https://example.org/x.git")),
         )
         .await;
     assert!(
-        matches!(unsupported, Err(CatalogError::Unsupported(_))),
-        "{unsupported:?}"
+        matches!(unavailable, Err(CatalogError::Unavailable(_))),
+        "{unavailable:?}"
     );
     let objects = |node_id| {
         SourceInput::Objects(ObjectsInput {
@@ -1118,4 +1125,560 @@ async fn refuses_foreign_sources() {
         )
         .await;
     assert_eq!(missing, Err(CatalogError::NotFound));
+}
+
+#[test]
+fn prepares_git_source() {
+    use super::import::{PrepareVersionOperation, check_git};
+    use aruna_core::calls::{IoCall, IoResult, Next};
+    use aruna_core::compute::effect::ComputeAnswer;
+    use aruna_core::effects::Effect;
+    use aruna_core::operation::Operation;
+    use aruna_core::outbound::{
+        GitFetchError, GitFetchResult, GitFetchedFile, OutboundEffect, OutboundEvent,
+    };
+
+    let auth = AuthContext::new(
+        UserId::local(Ulid::from_parts(1, 2), RealmId::from_bytes([1u8; 32])),
+        RealmId::from_bytes([1u8; 32]),
+    );
+    let node_id = aruna_ops_identity::testing::node(2);
+    let group_id = Ulid::from_parts(1, 9);
+    let git = GitInput {
+        url: "https://example.org/flows.git".into(),
+        revision: Some("v1.0".into()),
+        path: Some("pipelines".into()),
+        entrypoint: None,
+    };
+    let mut prepare = PrepareVersionOperation::new(
+        (&auth, node_id),
+        group_id,
+        None,
+        SourceInput::Git(git.clone()),
+    );
+    let Next::Call(IoCall::Effect(effect)) = prepare.first().unwrap() else {
+        panic!("expected outbound git fetch effect");
+    };
+    let Effect::Outbound(OutboundEffect::GitFetch(request)) = *effect else {
+        panic!("expected GitFetch effect");
+    };
+    assert_eq!(request.url, "https://example.org/flows.git");
+    assert_eq!(request.revision.as_deref(), Some("v1.0"));
+    assert_eq!(request.path.as_deref(), Some("pipelines"));
+
+    let commit = "11".repeat(20);
+    let fetched = GitFetchResult {
+        commit: commit.clone(),
+        files: vec![
+            GitFetchedFile {
+                path: "lib/helper.nf".into(),
+                content: b"def hi() {}\n".to_vec(),
+                executable: false,
+            },
+            GitFetchedFile {
+                path: "main.nf".into(),
+                content: b"workflow {}\n".to_vec(),
+                executable: false,
+            },
+        ],
+    };
+    let event = Event::Outbound(OutboundEvent::GitFetched {
+        result: Ok(fetched),
+    });
+    let Next::Call(IoCall::Effect(effect)) =
+        prepare.next(IoResult::Event(Box::new(event))).unwrap()
+    else {
+        panic!("expected preflight check");
+    };
+    let Effect::Workflow(workflow) = *effect else {
+        panic!("expected workflow preflight");
+    };
+    let WorkflowEffect::Preflight(PreflightKind::Check { entrypoint, .. }) = *workflow else {
+        panic!("expected PreflightKind::Check");
+    };
+    assert_eq!(entrypoint, "main.nf");
+
+    let checked = Event::Workflow(Box::new(WorkflowAnswer::Preflight(Ok(
+        PreflightResult::Check {
+            runnable: true,
+            report_json: json!({"language": "nextflow", "parts": [], "problems": [], "notes": []}),
+            images: Vec::new(),
+        },
+    ))));
+    assert!(matches!(
+        prepare.next(IoResult::Event(Box::new(checked))),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    let inspected = Event::Workflow(Box::new(WorkflowAnswer::Preflight(Ok(
+        PreflightResult::Inspect {
+            form_json: json!({"schema": {}}),
+            graph: WorkflowGraph::default(),
+        },
+    ))));
+    let Next::Done(prepared) = prepare.next(IoResult::Event(Box::new(inspected))).unwrap() else {
+        panic!("expected Prepared after empty image list");
+    };
+    assert_eq!(prepared.commit.as_deref(), Some(commit.as_str()));
+    assert_eq!(prepared.entrypoint, "main.nf");
+    assert_eq!(prepared.language, Some(StoredWorkflowLanguage::Nextflow));
+    assert_eq!(prepared.files.len(), 2);
+
+    // Blocked and unavailable answers map to Invalid and Unavailable respectively.
+    let mut blocked = PrepareVersionOperation::new(
+        (&auth, node_id),
+        group_id,
+        None,
+        SourceInput::Git(git.clone()),
+    );
+    blocked.first().unwrap();
+    let refused = Event::Outbound(OutboundEvent::GitFetched {
+        result: Err(GitFetchError::Blocked("private address".into())),
+    });
+    assert!(matches!(
+        blocked.next(IoResult::Event(Box::new(refused))),
+        Err(CatalogError::Invalid(_))
+    ));
+    let mut missing_pass = git;
+    missing_pass.url = "https://:secret@example.org/flows.git".into();
+    assert!(matches!(
+        check_git(&missing_pass),
+        Err(CatalogError::Invalid(_))
+    ));
+    let _ = ComputeAnswer::Selected(None);
+}
+
+#[test]
+fn validates_remote_drafts() {
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::effects::Effect;
+    use aruna_core::operation::Operation;
+    use aruna_core::outbound::{GitFetchResult, GitFetchedFile, OutboundEffect, OutboundEvent};
+
+    let auth = AuthContext::new(
+        UserId::local(Ulid::from_parts(1, 2), RealmId::from_bytes([1u8; 32])),
+        RealmId::from_bytes([1u8; 32]),
+    );
+    let node_id = aruna_ops_identity::testing::node(2);
+    let git_draft = Draft {
+        language: StoredWorkflowLanguage::Nextflow,
+        group_id: None,
+        uwe_yaml: None,
+        files: Vec::new(),
+        entrypoint: None,
+        git: Some(GitInput {
+            url: "https://example.org/flows.git".into(),
+            revision: Some("main".into()),
+            path: None,
+            entrypoint: None,
+        }),
+        objects: None,
+    };
+    let mut validate = ValidateDraftOperation::new(&auth, git_draft.clone()).with_node(node_id);
+    let Next::Call(IoCall::Effect(effect)) = validate.first().unwrap() else {
+        panic!("expected outbound git fetch");
+    };
+    assert!(matches!(
+        *effect,
+        Effect::Outbound(OutboundEffect::GitFetch(_))
+    ));
+    let fetched = Event::Outbound(OutboundEvent::GitFetched {
+        result: Ok(GitFetchResult {
+            commit: "aa".repeat(20),
+            files: vec![GitFetchedFile {
+                path: "main.nf".into(),
+                content: b"workflow {}\n".to_vec(),
+                executable: false,
+            }],
+        }),
+    });
+    let Next::Call(IoCall::Effect(effect)) =
+        validate.next(IoResult::Event(Box::new(fetched))).unwrap()
+    else {
+        panic!("expected preflight check");
+    };
+    assert!(matches!(*effect, Effect::Workflow(_)));
+    let checked = Event::Workflow(Box::new(WorkflowAnswer::Preflight(Ok(
+        PreflightResult::Check {
+            runnable: true,
+            report_json: json!({"parts": [], "problems": [], "notes": []}),
+            images: Vec::new(),
+        },
+    ))));
+    validate.next(IoResult::Event(Box::new(checked))).unwrap();
+    let inspected = Event::Workflow(Box::new(WorkflowAnswer::Preflight(Ok(
+        PreflightResult::Inspect {
+            form_json: json!({"schema": {}}),
+            graph: WorkflowGraph::default(),
+        },
+    ))));
+    let Next::Done(report) = validate.next(IoResult::Event(Box::new(inspected))).unwrap() else {
+        panic!("expected DraftReport");
+    };
+    assert!(report.check.ok);
+
+    // Conflicting sources and foreign-node bucket objects are rejected before I/O.
+    let mut conflict = git_draft;
+    conflict.files.push(SourceFile {
+        path: "main.nf".into(),
+        content: b"workflow {}\n".to_vec(),
+        executable: false,
+    });
+    assert!(matches!(
+        ValidateDraftOperation::new(&auth, conflict).first(),
+        Err(CatalogError::Invalid(_))
+    ));
+
+    let objects_draft = Draft {
+        language: StoredWorkflowLanguage::Cwl,
+        group_id: None,
+        uwe_yaml: None,
+        files: Vec::new(),
+        entrypoint: Some("hello.cwl".into()),
+        git: None,
+        objects: Some(ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: None,
+        }),
+    };
+    let mut check_objects =
+        ValidateDraftOperation::new(&auth, objects_draft.clone()).with_node(node_id);
+    assert!(matches!(
+        check_objects.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let read_files = IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>((
+        vec![SourceFile {
+            path: "hello.cwl".into(),
+            content: CWL.as_bytes().to_vec(),
+            executable: false,
+        }],
+        "hello.cwl".to_string(),
+    ))));
+    assert!(matches!(
+        check_objects.next(read_files),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+
+    let other_node = aruna_ops_identity::testing::node(9);
+    assert!(matches!(
+        ValidateDraftOperation::new(&auth, objects_draft)
+            .with_node(other_node)
+            .first(),
+        Err(CatalogError::Invalid(_))
+    ));
+}
+
+#[test]
+fn extracts_git_tools() {
+    use super::Access;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::effects::Effect;
+    use aruna_core::operation::Operation;
+    use aruna_core::outbound::{GitFetchResult, GitFetchedFile, OutboundEffect, OutboundEvent};
+    use std::collections::BTreeMap;
+
+    let auth = AuthContext::new(
+        UserId::local(Ulid::from_parts(1, 2), RealmId::from_bytes([1u8; 32])),
+        RealmId::from_bytes([1u8; 32]),
+    );
+    let group_id = Ulid::from_parts(1, 9);
+    let source = ExtractSource::Git {
+        git: GitInput {
+            url: "https://example.org/tools.git".into(),
+            revision: Some("main".into()),
+            path: None,
+            entrypoint: None,
+        },
+        language: Some(StoredWorkflowLanguage::Nextflow),
+    };
+    let mut extract = ExtractToolsOperation::new(&auth, group_id, source, false);
+    assert!(matches!(extract.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let access = BTreeMap::from([(
+        group_id,
+        Access {
+            read: true,
+            write: true,
+        },
+    )]);
+    let Next::Call(IoCall::Effect(effect)) = extract
+        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+            access,
+        ))))
+        .unwrap()
+    else {
+        panic!("expected outbound git fetch");
+    };
+    assert!(matches!(
+        *effect,
+        Effect::Outbound(OutboundEffect::GitFetch(_))
+    ));
+    let fetched = Event::Outbound(OutboundEvent::GitFetched {
+        result: Ok(GitFetchResult {
+            commit: "bb".repeat(20),
+            files: vec![
+                GitFetchedFile {
+                    path: "main.nf".into(),
+                    content: b"workflow {}\n".to_vec(),
+                    executable: false,
+                },
+                GitFetchedFile {
+                    path: "modules/a.nf".into(),
+                    content: b"process A {}\n".to_vec(),
+                    executable: false,
+                },
+            ],
+        }),
+    });
+    let Next::Call(IoCall::Effect(effect)) =
+        extract.next(IoResult::Event(Box::new(fetched))).unwrap()
+    else {
+        panic!("expected PreflightKind::ExtractTools");
+    };
+    let Effect::Workflow(workflow) = *effect else {
+        panic!("expected workflow effect");
+    };
+    let WorkflowEffect::Preflight(PreflightKind::ExtractTools {
+        entrypoint,
+        language,
+        ..
+    }) = *workflow
+    else {
+        panic!("expected ExtractTools preflight");
+    };
+    assert_eq!(entrypoint, "main.nf");
+    assert_eq!(language, StoredWorkflowLanguage::Nextflow.contract());
+    let extracted = Event::Workflow(Box::new(WorkflowAnswer::Preflight(Ok(
+        PreflightResult::ExtractTools {
+            tools: vec![reverse_tool("main.nf")],
+        },
+    ))));
+    let Next::Done(report) = extract.next(IoResult::Event(Box::new(extracted))).unwrap() else {
+        panic!("expected ExtractReport");
+    };
+    assert_eq!(report.tools.len(), 1);
+    assert_eq!(report.tools[0].record.files[0].path, "reverse/1/main.nf");
+}
+
+#[test]
+fn object_files_checks() {
+    use super::import::{MAX_GIT_FILES, ObjectFilesOperation};
+    use aruna_core::bucket_read::GetBucketError;
+    use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
+    use aruna_core::operation::Operation;
+    use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo};
+    use aruna_ops_data::s3::object::list::{
+        ListBucketError, ListBucketResult, ListContinuationToken, ListedObject,
+    };
+    use aruna_ops_identity::auth::error::AuthorizeError;
+    use std::time::UNIX_EPOCH;
+
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    let node_id = aruna_ops_identity::testing::node(1);
+    let group_id = Ulid::from_parts(1, 9);
+    let info = BucketInfo {
+        group_id,
+        created_at: UNIX_EPOCH,
+        created_by: auth.user_id,
+        cors_configuration: None,
+        storage_routing: Vec::new(),
+        placement_policies: Vec::new(),
+        placement_policy_generation: 0,
+        compression: Default::default(),
+        distribution: None,
+    };
+    let listed_object = |index: usize| ListedObject {
+        head: BlobHeadKey {
+            bucket: "flows".into(),
+            key: format!("v1/file-{index}.nf"),
+        },
+        version_id: Ulid::from_parts(1, index as u128),
+        location: None,
+        source_metadata: None,
+        referenced: false,
+        kind: None,
+        source_path: None,
+        connector_id: None,
+        origin_node_id: None,
+        last_refresh: None,
+        version_created_at: None,
+        link: None,
+    };
+
+    // 1. Listing permission is enforced before any ListBucketOperation runs.
+    let mut denied = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: None,
+        },
+    );
+    assert!(matches!(denied.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let Next::Call(IoCall::Child(_)) = denied
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone()))))
+        .unwrap()
+    else {
+        panic!("expected listing AuthorizeOperation child");
+    };
+    assert_eq!(
+        denied.next(IoResult::Child(ChildOutcome::new(
+            Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
+        ))),
+        Err(CatalogError::Forbidden)
+    );
+
+    // 2. Listing processes page 1 keys before requesting page 2 (denied key stops immediately).
+    let mut single_page = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: Some("file-0.nf".into()),
+        },
+    );
+    assert!(matches!(
+        single_page.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone())))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(
+            Ok::<(), AuthorizeError>(())
+        ))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let page_one = ListBucketResult {
+        objects: vec![listed_object(0)],
+        common_prefixes: Vec::new(),
+        continuation_token: Some(ListContinuationToken {
+            last_key: b"k".to_vec(),
+            last_common_prefix: None,
+        }),
+    };
+    assert!(matches!(
+        single_page.next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(page_one)))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert_eq!(
+        single_page.next(IoResult::Child(ChildOutcome::new(
+            Err::<(), AuthorizeError>(AuthorizeError::PermissionDenied)
+        ))),
+        Err(CatalogError::Forbidden)
+    );
+
+    // 3. Listing exceeding MAX_GIT_FILES fails immediately without scanning further pages.
+    let mut paged = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: Some("v1/".into()),
+            keys: Vec::new(),
+            node_id: Some(node_id),
+            entrypoint: Some("main.nf".into()),
+        },
+    );
+    assert!(matches!(paged.first(), Ok(Next::Call(IoCall::Child(_)))));
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info.clone())))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(
+            Ok::<(), AuthorizeError>(())
+        ))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let too_many: Vec<ListedObject> = (0..=MAX_GIT_FILES).map(listed_object).collect();
+    let over_cap = ListBucketResult {
+        objects: too_many,
+        common_prefixes: Vec::new(),
+        continuation_token: Some(ListContinuationToken {
+            last_key: b"k".to_vec(),
+            last_common_prefix: None,
+        }),
+    };
+    assert!(matches!(
+        paged.next(IoResult::Child(ChildOutcome::new(Ok::<
+            ListBucketResult,
+            ListBucketError,
+        >(over_cap)))),
+        Err(CatalogError::Invalid(_))
+    ));
+
+    // 4. Explicit keys exceeding the file limit fail immediately after bucket lookup.
+    let mut many_keys = ObjectFilesOperation::new(
+        &auth,
+        node_id,
+        ObjectsInput {
+            bucket: "flows".into(),
+            prefix: None,
+            keys: (0..=MAX_GIT_FILES).map(|i| format!("f{i}.nf")).collect(),
+            node_id: Some(node_id),
+            entrypoint: Some("f0.nf".into()),
+        },
+    );
+    assert!(matches!(
+        many_keys.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        many_keys.next(IoResult::Child(ChildOutcome::new(Ok::<
+            BucketInfo,
+            GetBucketError,
+        >(info)))),
+        Err(CatalogError::Invalid(_))
+    ));
+}
+
+#[test]
+fn oversized_preflight_invalid() {
+    use aruna_core::operation::Operation;
+    let realm_id = RealmId::from_bytes([1u8; 32]);
+    let auth = AuthContext::new(UserId::local(Ulid::from_parts(1, 2), realm_id), realm_id);
+    // 7 MiB raw expands past the 8 MiB JSON/base64 preflight frame limit.
+    let huge = SourceFile {
+        path: "hello.cwl".into(),
+        content: vec![b'x'; 7 * 1024 * 1024],
+        executable: false,
+    };
+    let draft = Draft {
+        language: StoredWorkflowLanguage::Cwl,
+        group_id: None,
+        uwe_yaml: None,
+        files: vec![huge],
+        entrypoint: Some("hello.cwl".into()),
+        git: None,
+        objects: None,
+    };
+    let result = ValidateDraftOperation::new(&auth, draft).first();
+    assert!(
+        matches!(result, Err(CatalogError::Invalid(_))),
+        "{result:?}"
+    );
 }

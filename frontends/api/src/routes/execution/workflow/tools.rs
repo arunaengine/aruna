@@ -243,8 +243,8 @@ pub async fn delete_tool(
 - A workflow the coordinator cannot read answers 200 with no tools and the reason.
 
 **Errors**
-- 400 for a Git source, which this node cannot fetch yet.
-- 503 when no coordinator answers."#,
+- 400 for malformed ids, invalid files, or an invalid or egress-blocked Git source.
+- 503 when no coordinator answers or the Git remote is unreachable."#,
     request_body(content = ExtractRequest, example = json!({
         "group_id": "01JABCDEF0123456789ABCDEFG",
         "source": {"workflow": {"workflow_id": "01K8W1B3D5F7H9KMQ1S3V5X7Z2", "version": "1"}},
@@ -258,10 +258,10 @@ pub async fn delete_tool(
                 "outputs": [{"name": "reversed", "kind": "file"}], "parameters": null, "operations": []}],
             "diagnostics": [{"severity": "info", "message": "one tool found"}]
         })),
-        (status = 400, description = "A malformed id, invalid files or a Git source", body = ErrorResponse),
+        (status = 400, description = "A malformed id, invalid files, or an invalid or egress-blocked Git source", body = ErrorResponse),
         (status = 403, description = "No READ, or for `save` no WRITE, on the group's workflows", body = ErrorResponse),
         (status = 404, description = "The workflow version is unknown or not visible", body = ErrorResponse),
-        (status = 503, description = "No workflow coordinator answered", body = ErrorResponse)
+        (status = 503, description = "No workflow coordinator answered, or the Git remote is unreachable", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -286,7 +286,10 @@ pub async fn extract_tools(
             entrypoint,
             language: language.into(),
         },
-        ExtractSourceBody::Git { git, .. } => ExtractSource::Git(git_input(git)),
+        ExtractSourceBody::Git { git, language } => ExtractSource::Git {
+            git: git_input(git),
+            language: language.map(Into::into),
+        },
     };
     let extract = ExtractToolsOperation::new(&auth, group_id, source, request.save);
     let report = drive(extract, &state.get_ctx())

@@ -473,7 +473,7 @@ impl Operation for PrepareRunOperation {
                     uwe_yaml,
                     catalog_tools,
                     tool_files,
-                })))
+                })?))
             }
             PrepareStep::Lower(view) => match preflight_answer(result)? {
                 Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
@@ -1055,6 +1055,9 @@ pub fn changed_task(run_id: Ulid, change: &TaskChange) -> WorkflowTaskRecord {
         finished_at_ms: change.ended_ms.and_then(millis),
         exit_code: change.exit_code,
         error: change.error.clone(),
+        command: Vec::new(),
+        image: None,
+        image_digest: None,
         inputs: Vec::new(),
         outputs: Vec::new(),
         stdout_tail: Vec::new(),

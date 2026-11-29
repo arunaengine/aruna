@@ -183,6 +183,11 @@ fn gateway_failed(method: MemberMethod, status: u16) -> bool {
     method == MemberMethod::Get && matches!(status, 502..=504)
 }
 
+/// Routes whose relayed body carries credentials that must never cross a redirect.
+fn no_redirect_route(route: &str) -> bool {
+    route == "/access/users/register"
+}
+
 /// Whether a node-local enrollment miss may be tried on the next target.
 fn may_try_response(route: &str, status: u16) -> bool {
     matches!(
@@ -299,7 +304,7 @@ impl ManagementRelayOperation {
             headers: self.call.headers.clone(),
             body: self.call.body.clone(),
             limit: Some(RELAY_TIMEOUT),
-            no_redirect: false,
+            no_redirect: no_redirect_route(self.call.route),
         };
         self.current = target;
         Ok(Next::Call(call.fetch()))
@@ -307,6 +312,15 @@ impl ManagementRelayOperation {
 
     fn answered(&mut self, body: MemberBody) -> RelayTurn {
         let (route, method) = (self.call.route, self.call.method);
+        if no_redirect_route(route) && (300..400).contains(&body.status) {
+            warn!(
+                route,
+                status = body.status,
+                "Management relay target redirected a non-redirecting route"
+            );
+            self.mark(true);
+            return self.finish(RelayEnd::Failed);
+        }
         self.mark(gateway_failed(MemberMethod::Get, body.status));
         if may_try_response(route, body.status) || gateway_failed(method, body.status) {
             self.kept = Some(body);

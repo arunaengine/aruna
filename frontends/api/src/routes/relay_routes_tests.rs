@@ -411,3 +411,63 @@ async fn device_lists_names() {
     let coordinates = device.coordinates.unwrap();
     assert_eq!((coordinates.lat, coordinates.lon), (50.5, 8.6));
 }
+
+#[tokio::test]
+async fn registration_refuses_redirect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let sink_hit = Arc::new(AtomicBool::new(false));
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_flag = sink_hit.clone();
+    let sink_handle = tokio::spawn(async move {
+        if sink_listener.accept().await.is_ok() {
+            sink_flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let redirect_target = format!("http://{sink_addr}/steal");
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redirect_url = format!("http://{}", redirect_listener.local_addr().unwrap());
+    let location = redirect_target.clone();
+    let redirect_app = Router::new().fallback(move || {
+        let location = location.clone();
+        async move {
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, location)],
+            )
+        }
+    });
+    let redirect_handle = tokio::spawn(async move {
+        axum::serve(redirect_listener, redirect_app.into_make_service())
+            .await
+            .unwrap();
+    });
+
+    let fixture = setup(vec![redirect_url]).await;
+    let app = Router::new()
+        .route(
+            "/access/users/register",
+            post(|| async { StatusCode::IM_A_TEAPOT }),
+        )
+        .layer(from_fn_with_state(fixture.state.clone(), relay_middleware))
+        .with_state(fixture.state.clone());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/access/users/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{\"access_token\":\"secret-token\"}"))
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let parsed: crate::error::ErrorResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed.code.as_deref(), Some("relay_failed"));
+    assert!(
+        !sink_hit.load(Ordering::SeqCst),
+        "redirect sink must never receive registration body"
+    );
+    redirect_handle.abort();
+    sink_handle.abort();
+}
