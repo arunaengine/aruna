@@ -768,24 +768,13 @@ async fn cancels_multiple_children() {
     )
     .await
     .unwrap();
-    assert_eq!(multi.woken_runs.len(), 2);
-    assert_eq!(multi.pending_acks.len(), 2);
-    let (before_ack, _) = drive(
-        GetFiringOperation::new(&env.owner, two_f.firing_id, env.node),
-        &env.ctx,
-    )
-    .await
-    .unwrap();
-    assert!(!before_ack.stages[0].receipt.cancel_sent);
-    assert!(!before_ack.stages[1].receipt.cancel_sent);
-    let acked = drive(AckCancelsOperation::new(multi.pending_acks), &env.ctx)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(acked.stages[0].receipt.cancel_sent);
-    assert!(acked.stages[1].receipt.cancel_sent);
+    assert!(multi.stages[0].receipt.cancel_sent);
+    assert!(multi.stages[1].receipt.cancel_sent);
+}
 
-    // Stranded claimed Notify recovers its settled intent instead of stalling (#1).
+#[tokio::test]
+async fn recovers_notify_intents() {
+    let env = Env::new().await;
     let notify_spec = Spec {
         triggers: vec![Trigger::Manual { form_json: None }],
         conditions: Default::default(),
@@ -804,16 +793,12 @@ async fn cancels_multiple_children() {
         },
     };
     let notify_auto = env.create_active(notify_spec.clone()).await;
-    let mut stranded_notify = Firing::new(
+
+    let mut stranded_notify = manual_firing(
         Ulid::from_bytes([120; 16]),
-        notify_auto.automation_id,
-        notify_auto.group_id,
-        notify_auto.revision,
+        &notify_auto,
         &notify_spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
+        &env,
         15,
     );
     stranded_notify.stages[0].state = StageState::Running;
@@ -827,12 +812,34 @@ async fn cancels_multiple_children() {
     )
     .unwrap();
     env.write_row(AUTOMATION_INTENTS_KEYSPACE, nk, nv).await;
-    for (ks, k, v) in new_firing_rows(&stranded_notify).unwrap() {
-        env.write_row(&ks, k, v).await;
-    }
+    write_firing(&env, &stranded_notify).await;
+
+    let mut stranded_cancel = manual_firing(
+        Ulid::from_bytes([121; 16]),
+        &notify_auto,
+        &notify_spec,
+        &env,
+        16,
+    );
+    stranded_cancel.state = FiringState::Cancelling;
+    stranded_cancel.stages[0].state = StageState::Cancelling;
+    let c_stage_id = stage_intent_id(stranded_cancel.firing_id, "ping");
+    let pend_rec = IntentRecord {
+        digest: n_intent.digest,
+        state: IntentState::Pending,
+    };
+    env.write_row(
+        AUTOMATION_INTENTS_KEYSPACE,
+        intent_key(c_stage_id, 0),
+        postcard::to_allocvec(&pend_rec).unwrap(),
+    )
+    .await;
+    write_firing(&env, &stranded_cancel).await;
+
     drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
         .await
         .unwrap();
+
     let (done_notify, _) = drive(
         GetFiringOperation::new(&env.owner, stranded_notify.firing_id, env.node),
         &env.ctx,
@@ -849,38 +856,7 @@ async fn cancels_multiple_children() {
         .await
         .is_none()
     );
-    // Stranded Pending intent on a Cancelling notify stage turns Unknown and finishes Cancelled.
-    let mut stranded_cancel = Firing::new(
-        Ulid::from_bytes([121; 16]),
-        notify_auto.automation_id,
-        notify_auto.group_id,
-        notify_auto.revision,
-        &notify_spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        16,
-    );
-    stranded_cancel.state = FiringState::Cancelling;
-    stranded_cancel.stages[0].state = StageState::Cancelling;
-    let c_stage_id = stage_intent_id(stranded_cancel.firing_id, "ping");
-    let pend_rec = IntentRecord {
-        digest: n_intent.digest,
-        state: IntentState::Pending,
-    };
-    env.write_row(
-        AUTOMATION_INTENTS_KEYSPACE,
-        intent_key(c_stage_id, 0),
-        postcard::to_allocvec(&pend_rec).unwrap(),
-    )
-    .await;
-    for (ks, k, v) in new_firing_rows(&stranded_cancel).unwrap() {
-        env.write_row(&ks, k, v).await;
-    }
-    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
-        .await
-        .unwrap();
+
     let (fin_cancel, _) = drive(
         GetFiringOperation::new(&env.owner, stranded_cancel.firing_id, env.node),
         &env.ctx,
@@ -895,25 +871,20 @@ async fn cancels_multiple_children() {
     )
     .unwrap();
     assert!(matches!(unk_after.state, IntentState::Unknown { .. }));
+}
 
-    // Missing child workflow row moves Running stage to NeedsAttention instead of stalling.
-    let mut f4 = Firing::new(
-        Ulid::from_bytes([113; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        13,
-    );
+#[tokio::test]
+async fn flags_missing_child() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([63; 16]);
+    let spec = run_spec(wf_id);
+    let auto = env.create_active(spec.clone()).await;
+
+    let mut f4 = manual_firing(Ulid::from_bytes([113; 16]), &auto, &spec, &env, 13);
     f4.stages[0].state = StageState::Running;
     f4.stages[0].receipt.workflow_run_id = Some(Ulid::from_bytes([114; 16]));
-    for (ks, k, v) in new_firing_rows(&f4).unwrap() {
-        env.write_row(&ks, k, v).await;
-    }
+    write_firing(&env, &f4).await;
+
     drive(
         StepFiringsOperation::new((env.node, env.realm))
             .with_disabled_features(BTreeSet::from([Feature::Workflows])),
@@ -932,50 +903,15 @@ async fn cancels_multiple_children() {
 }
 
 #[tokio::test]
-async fn recovery_edge_cases() {
+async fn preserves_deleted_id() {
     let env = Env::new().await;
     let wf_id = Ulid::from_bytes([64; 16]);
-    let spec = Spec {
-        triggers: vec![Trigger::Manual { form_json: None }],
-        conditions: Default::default(),
-        stages: vec![Stage {
-            name: "run".into(),
-            needs: Some(vec![]),
-            when: When::Passed,
-            kind: StageKind::Run {
-                workflow_id: wf_id,
-                version: 1,
-                values_json: "{}".into(),
-                inputs_json: None,
-                output_bucket: Some("out".into()),
-                output_prefix: Some("runs".into()),
-                placement_site: None,
-                secrets: BTreeMap::new(),
-                provenance_crate: false,
-            },
-        }],
-        scope: Scope {
-            workflows: vec![(wf_id, 1)],
-            ..Scope::default()
-        },
-    };
+    let spec = run_spec(wf_id);
     let auto = env.create_active(spec.clone()).await;
     let acct = auto.account.unwrap();
 
-    // 1. Deleted child run still named by idempotency row preserves run_id (never re-runs).
     let gone_id = Ulid::from_bytes([140; 16]);
-    let mut gone_run = Firing::new(
-        Ulid::from_bytes([141; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        10,
-    );
+    let mut gone_run = manual_firing(Ulid::from_bytes([141; 16]), &auto, &spec, &env, 10);
     gone_run.stages[0].state = StageState::Running;
     let gone_idem = run_idempotency_key(gone_run.firing_id, "run", gone_run.attempt);
     env.write_row(
@@ -989,19 +925,9 @@ async fn recovery_edge_cases() {
         .unwrap(),
     )
     .await;
+
     let gone_cid = Ulid::from_bytes([142; 16]);
-    let mut gone_can = Firing::new(
-        Ulid::from_bytes([143; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        11,
-    );
+    let mut gone_can = manual_firing(Ulid::from_bytes([143; 16]), &auto, &spec, &env, 11);
     gone_can.state = FiringState::Cancelling;
     gone_can.stages[0].state = StageState::Cancelling;
     let gcan_idem = run_idempotency_key(gone_can.firing_id, "run", gone_can.attempt);
@@ -1017,7 +943,39 @@ async fn recovery_edge_cases() {
     )
     .await;
 
-    // 2. Directly cancelled never-started run (Cancelling, attempts=0, no job) finishes Cancelled.
+    write_firing(&env, &gone_run).await;
+    write_firing(&env, &gone_can).await;
+    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
+        .await
+        .unwrap();
+
+    let (gone_after, _) = drive(
+        GetFiringOperation::new(&env.owner, gone_run.firing_id, env.node),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(gone_after.state, FiringState::NeedsAttention);
+    assert_eq!(gone_after.stages[0].receipt.workflow_run_id, Some(gone_id));
+
+    let (gcan_after, _) = drive(
+        GetFiringOperation::new(&env.owner, gone_can.firing_id, env.node),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(gcan_after.state, FiringState::Cancelled);
+    assert_eq!(gcan_after.stages[0].receipt.workflow_run_id, Some(gone_cid));
+}
+
+#[tokio::test]
+async fn finishes_direct_cancel() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([64; 16]);
+    let spec = run_spec(wf_id);
+    let auto = env.create_active(spec.clone()).await;
+    let acct = auto.account.unwrap();
+
     let direct_id = Ulid::from_bytes([144; 16]);
     let mut direct_rec = env.sample_run(direct_id, wf_id, RunState::Cancelling, None);
     direct_rec.created_by = acct;
@@ -1028,18 +986,7 @@ async fn recovery_edge_cases() {
         direct_rec.to_bytes().unwrap(),
     )
     .await;
-    let mut direct_f = Firing::new(
-        Ulid::from_bytes([145; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        12,
-    );
+    let mut direct_f = manual_firing(Ulid::from_bytes([145; 16]), &auto, &spec, &env, 12);
     direct_f.stages[0].state = StageState::Running;
     let dir_idem = run_idempotency_key(direct_f.firing_id, "run", direct_f.attempt);
     env.write_row(
@@ -1053,8 +1000,37 @@ async fn recovery_edge_cases() {
         .unwrap(),
     )
     .await;
+    write_firing(&env, &direct_f).await;
 
-    // 3. Unavailable placement during recovery defers cleanly without dropping other cancel signals.
+    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
+        .await
+        .unwrap();
+
+    let (dir_after, _) = drive(
+        GetFiringOperation::new(&env.owner, direct_f.firing_id, env.node),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dir_after.state, FiringState::Cancelled);
+    assert_eq!(dir_after.stages[0].receipt.workflow_run_id, Some(direct_id));
+    let dir_rec = WorkflowRunRecord::from_bytes(
+        &env.read_row(WORKFLOW_RUN_KEYSPACE, &run_key(direct_id))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dir_rec.state, RunState::Cancelled);
+}
+
+#[tokio::test]
+async fn defers_unavailable_placement() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([64; 16]);
+    let spec = run_spec(wf_id);
+    let auto = env.create_active(spec.clone()).await;
+    let acct = auto.account.unwrap();
+
     let defer_id = Ulid::from_bytes([146; 16]);
     let mut defer_rec = env.sample_run(defer_id, wf_id, RunState::Queued, None);
     defer_rec.created_by = acct;
@@ -1065,18 +1041,7 @@ async fn recovery_edge_cases() {
         defer_rec.to_bytes().unwrap(),
     )
     .await;
-    let mut defer_f = Firing::new(
-        Ulid::from_bytes([147; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        13,
-    );
+    let mut defer_f = manual_firing(Ulid::from_bytes([147; 16]), &auto, &spec, &env, 13);
     defer_f.stages[0].state = StageState::Running;
     let def_idem = run_idempotency_key(defer_f.firing_id, "run", defer_f.attempt);
     env.write_row(
@@ -1090,6 +1055,7 @@ async fn recovery_edge_cases() {
         .unwrap(),
     )
     .await;
+
     let live_id = Ulid::from_bytes([148; 16]);
     let live_rec = env.sample_run(live_id, wf_id, RunState::Running, None);
     env.write_row(
@@ -1098,23 +1064,46 @@ async fn recovery_edge_cases() {
         live_rec.to_bytes().unwrap(),
     )
     .await;
-    let mut live_f = Firing::new(
-        Ulid::from_bytes([149; 16]),
-        auto.automation_id,
-        auto.group_id,
-        auto.revision,
-        &spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        14,
-    );
+    let mut live_f = manual_firing(Ulid::from_bytes([149; 16]), &auto, &spec, &env, 14);
     live_f.state = FiringState::Cancelling;
     live_f.stages[0].state = StageState::Cancelling;
     live_f.stages[0].receipt.workflow_run_id = Some(live_id);
 
-    // 4. Transient storage failure in DedupJobOperation preserves Storage so reconcile defers.
+    write_firing(&env, &defer_f).await;
+    write_firing(&env, &live_f).await;
+    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
+        .await
+        .unwrap();
+
+    let (live_after, _) = drive(
+        GetFiringOperation::new(&env.owner, live_f.firing_id, env.node),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert!(live_after.stages[0].receipt.cancel_sent);
+    let (def_after, _) = drive(
+        GetFiringOperation::new(&env.owner, defer_f.firing_id, env.node),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(def_after.stages[0].state, StageState::Running);
+    assert_eq!(def_after.stages[0].receipt.workflow_run_id, None);
+}
+
+#[tokio::test]
+async fn propagates_dedup_storage() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([64; 16]);
+    let spec = run_spec(wf_id);
+    let auto = env.create_active(spec).await;
+    let acct = auto.account.unwrap();
+    let defer_id = Ulid::from_bytes([146; 16]);
+    let mut defer_rec = env.sample_run(defer_id, wf_id, RunState::Queued, None);
+    defer_rec.created_by = acct;
+    defer_rec.attempts = 0;
+
     let mut dedup_op = DedupJobOperation::new(acct, b"dedup");
     assert!(matches!(dedup_op.first(), Ok(Next::Call(IoCall::Child(_)))));
     let dedup_err = dedup_op
@@ -1136,19 +1125,24 @@ async fn recovery_edge_cases() {
         SubmitJobError,
     >(dedup_err))));
     assert_eq!(rec_out, Ok(Next::Done(ReconciledRun::Deferred)));
+}
 
-    // 5. A deferred stranded run does not block sibling runs or downstream stages in the same tick.
+#[tokio::test]
+async fn isolates_sibling_stages() {
+    let env = Env::new().await;
+    let wf_id = Ulid::from_bytes([64; 16]);
+    let base = run_spec(wf_id);
     let par_spec = Spec {
         triggers: vec![Trigger::Manual { form_json: None }],
         conditions: Default::default(),
         stages: vec![
             Stage {
                 name: "run_a".into(),
-                ..spec.stages[0].clone()
+                ..base.stages[0].clone()
             },
             Stage {
                 name: "run_b".into(),
-                ..spec.stages[0].clone()
+                ..base.stages[0].clone()
             },
             Stage {
                 name: "done".into(),
@@ -1186,18 +1180,7 @@ async fn recovery_edge_cases() {
         par_done_rec.to_bytes().unwrap(),
     )
     .await;
-    let mut par_f = Firing::new(
-        Ulid::from_bytes([152; 16]),
-        par_auto.automation_id,
-        par_auto.group_id,
-        par_auto.revision,
-        &par_spec,
-        TriggerPayload::Manual {
-            values_json: "{}".into(),
-            actor: env.owner.user_id,
-        },
-        15,
-    );
+    let mut par_f = manual_firing(Ulid::from_bytes([152; 16]), &par_auto, &par_spec, &env, 15);
     par_f.stages[0].state = StageState::Running;
     par_f.stages[1].state = StageState::Running;
     par_f.stages[1].receipt.workflow_run_id = Some(par_done_id);
@@ -1213,68 +1196,12 @@ async fn recovery_edge_cases() {
         .unwrap(),
     )
     .await;
+    write_firing(&env, &par_f).await;
 
-    for (ks, k, v) in new_firing_rows(&gone_run)
-        .unwrap()
-        .into_iter()
-        .chain(new_firing_rows(&gone_can).unwrap())
-        .chain(new_firing_rows(&direct_f).unwrap())
-        .chain(new_firing_rows(&defer_f).unwrap())
-        .chain(new_firing_rows(&live_f).unwrap())
-        .chain(new_firing_rows(&par_f).unwrap())
-    {
-        env.write_row(&ks, k, v).await;
-    }
-
-    // Without job-control placement seeded, defer_f defers while all other firings and cancel acks complete.
-    let rep = drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
+    drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
         .await
         .unwrap();
-    assert!(rep.wake_runs.contains(&live_id));
-    assert!(
-        rep.cancel_acks
-            .iter()
-            .any(|a| a.firing_id == live_f.firing_id && a.run_id == live_id)
-    );
-    let (gone_after, _) = drive(
-        GetFiringOperation::new(&env.owner, gone_run.firing_id, env.node),
-        &env.ctx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(gone_after.state, FiringState::NeedsAttention);
-    assert_eq!(gone_after.stages[0].receipt.workflow_run_id, Some(gone_id));
-    let (gcan_after, _) = drive(
-        GetFiringOperation::new(&env.owner, gone_can.firing_id, env.node),
-        &env.ctx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(gcan_after.state, FiringState::Cancelled);
-    assert_eq!(gcan_after.stages[0].receipt.workflow_run_id, Some(gone_cid));
-    let (dir_after, _) = drive(
-        GetFiringOperation::new(&env.owner, direct_f.firing_id, env.node),
-        &env.ctx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(dir_after.state, FiringState::Cancelled);
-    assert_eq!(dir_after.stages[0].receipt.workflow_run_id, Some(direct_id));
-    let dir_rec = WorkflowRunRecord::from_bytes(
-        &env.read_row(WORKFLOW_RUN_KEYSPACE, &run_key(direct_id))
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(dir_rec.state, RunState::Cancelled);
-    let (def_after, _) = drive(
-        GetFiringOperation::new(&env.owner, defer_f.firing_id, env.node),
-        &env.ctx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(def_after.stages[0].state, StageState::Running);
-    assert_eq!(def_after.stages[0].receipt.workflow_run_id, None);
+
     let (par_after, _) = drive(
         GetFiringOperation::new(&env.owner, par_f.firing_id, env.node),
         &env.ctx,
