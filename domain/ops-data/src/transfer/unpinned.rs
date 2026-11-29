@@ -1,5 +1,5 @@
 //! Permanently deletes chosen object versions that no release pins, a bounded batch at a time,
-//! for table GC and query result expiry.
+//! for table collection and query result expiry.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

@@ -240,8 +240,13 @@ pub(super) async fn submit(
             let error = job_error(error);
             // A refusal for good leaves no spec behind, so a retry with the same prefix works.
             if error.status_code().is_client_error() {
-                let spec_file = (bucket.as_str(), key.as_str());
-                remove_spec(state, auth, (&info, spec_file), stored_version).await;
+                let spec = SpecVersion {
+                    info: &info,
+                    bucket: bucket.as_str(),
+                    key: key.as_str(),
+                    version_id: stored_version,
+                };
+                remove_spec(state, auth, spec).await;
             }
             return Err(error);
         }
@@ -307,27 +312,28 @@ fn job_spec(
     }
 }
 
-/// Deletes exactly the stored spec version of a refused job; best effort.
-async fn remove_spec(
-    state: &ServerState,
-    auth: &AuthContext,
-    (info, (bucket, key)): (
-        &aruna_core::structs::storage::blob::BucketInfo,
-        (&str, &str),
-    ),
+/// The stored spec version of one job, in its workspace.
+struct SpecVersion<'a> {
+    info: &'a aruna_core::structs::storage::blob::BucketInfo,
+    bucket: &'a str,
+    key: &'a str,
     version_id: Ulid,
-) {
+}
+
+/// Deletes exactly the stored spec version of a refused job; best effort.
+async fn remove_spec(state: &ServerState, auth: &AuthContext, spec: SpecVersion<'_>) {
     let delete = DeleteObjectOperation::new(DeleteObjectInput {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        version_id: Some(version_id),
-        group_id: info.group_id,
+        bucket: spec.bucket.to_string(),
+        key: spec.key.to_string(),
+        version_id: Some(spec.version_id),
+        group_id: spec.info.group_id,
         realm_id: state.get_realm_id(),
         node_id: state.get_node_id(),
         deleted_by: auth.user_id,
     })
     .with_restrictions(auth.path_restrictions.clone());
     if let Err(error) = aruna_runner::driver::drive(delete, state.get_ctx().as_ref()).await {
+        let (bucket, key) = (spec.bucket, spec.key);
         tracing::warn!(%bucket, %key, %error, "A refused job's spec file stays");
     }
 }
