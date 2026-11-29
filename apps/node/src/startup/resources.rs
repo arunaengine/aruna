@@ -646,6 +646,7 @@ async fn fill(
     initialize_net_holder(
         driver_ctx.clone(),
         config.rocrate_limits.clone(),
+        config.disabled_features.clone(),
         acquired.jobs_runtime.clone(),
         &acquired.shutdown,
     );

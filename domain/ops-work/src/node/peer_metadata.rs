@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::offer::BackendLimits;
@@ -15,6 +15,7 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::input::{CapturedInput, InputSelection};
 use aruna_core::structs::execution::job::pages::InputPage;
 use aruna_core::structs::execution::workflow_run::WorkflowRunAuth;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
 use ulid::Ulid;
@@ -49,6 +50,8 @@ pub struct MetadataNode {
     pub heartbeats: BTreeMap<NodeId, HeldHeartbeat>,
     /// The execution id a launch offer starts with, drawn by the shell.
     pub execution_id: Ulid,
+    /// The features this node's operator turned off.
+    pub disabled: BTreeSet<Feature>,
 }
 
 /// The costly parts of [`MetadataNode`] a request reads.
@@ -164,7 +167,8 @@ impl MetadataPeerOperation {
                 let heartbeats = std::mem::take(&mut self.node.heartbeats);
                 let node = ingress_node(serving, heartbeats, now_ms);
                 let admit =
-                    AdmitForwardedOperation::new(peer, auth_token, submission_id, *request, node);
+                    AdmitForwardedOperation::new(peer, auth_token, submission_id, *request, node)
+                        .with_disabled(self.node.disabled.clone());
                 self.ask(Asked::Submission, admit)
             }
             Message::QueryLaunchClosure { launch } => {

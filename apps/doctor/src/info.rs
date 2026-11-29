@@ -373,6 +373,7 @@ mod tests {
         initialize_net_holder(
             context.clone(),
             aruna_core::structs::execution::job::input::RoCrateLimits::default(),
+            Default::default(),
             jobs_runtime.clone(),
             &shutdown,
         );

@@ -373,3 +373,20 @@ pub(super) fn forwarded_request_fits(request: &SubmissionRequest, ingress: NodeI
         && (job_request::workspace_of(spec).0 != WorkspaceMode::Existing
             || spec.workspace_outputs.is_empty())
 }
+
+/// The workspace and every bucket an S3 output lands in, each once: the buckets a run writes.
+pub(crate) fn written_buckets(
+    spec: &ExecutionSpec,
+    workspace: Option<&str>,
+) -> std::collections::VecDeque<String> {
+    let mut buckets: std::collections::VecDeque<String> =
+        workspace.map(str::to_string).into_iter().collect();
+    for output in &spec.file_outputs {
+        if let OutputDestination::S3 { bucket, .. } = &output.destination
+            && !buckets.contains(bucket)
+        {
+            buckets.push_back(bucket.clone());
+        }
+    }
+    buckets
+}

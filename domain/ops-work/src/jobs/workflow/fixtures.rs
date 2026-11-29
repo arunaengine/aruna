@@ -187,7 +187,7 @@ pub(super) fn scope_of(spec: ExecutionSpec) -> Arc<AttemptScope> {
 }
 
 /// The test spec as an ingest into table `lab.runs` of bucket `tables`.
-pub(super) fn table_spec() -> ExecutionSpec {
+pub(crate) fn table_spec() -> ExecutionSpec {
     use aruna_core::structs::storage::table_job::{TableJob, TableJobKind};
     let job = TableJob {
         kind: TableJobKind::Ingest,

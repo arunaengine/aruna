@@ -1604,7 +1604,13 @@ pub async fn spawn_node_with(
     let shutdown = Shutdown::new();
     let incoming = if hold_shutdown {
         let limits = RoCrateLimits::default();
-        initialize_net_holder(context.clone(), limits, JobsRuntime::new(), &shutdown);
+        initialize_net_holder(
+            context.clone(),
+            limits,
+            Default::default(),
+            JobsRuntime::new(),
+            &shutdown,
+        );
         None
     } else {
         initialize_incoming_fixture(context.clone())
@@ -2002,7 +2008,13 @@ pub async fn spawn_replica_with(
     let shutdown = Shutdown::new();
     let incoming = if holder {
         let limits = RoCrateLimits::default();
-        initialize_net_holder(context.clone(), limits, jobs_runtime.clone(), &shutdown);
+        initialize_net_holder(
+            context.clone(),
+            limits,
+            Default::default(),
+            jobs_runtime.clone(),
+            &shutdown,
+        );
         None
     } else {
         initialize_incoming_fixture(context.clone())

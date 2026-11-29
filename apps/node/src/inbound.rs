@@ -15,6 +15,7 @@ use aruna_core::document_apply::reconcile::ReconcileTopicsOperation;
 use aruna_core::id::NodeId;
 use aruna_core::metadata::protocol::INBOUND_FRAME_BYTES;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::task::TaskKey;
 use aruna_core::telemetry::{QUEUE_LAG_INTERVAL, duration_ms, record_elapsed_ms};
@@ -55,6 +56,8 @@ struct OperationsInboundHandler {
     context: Arc<DriverContext>,
     document_sync_reconcile: Arc<DocumentReconcileCoalescer>,
     rocrate_limits: RoCrateLimits,
+    /// The features this node's operator turned off, which forwarded admissions honor too.
+    disabled: BTreeSet<Feature>,
     /// The payload bytes of the metadata requests in flight on this node, and the peer audit
     /// pages it serves at once; one more audit page answers unavailable.
     limits: PeerLimits,
@@ -170,12 +173,14 @@ impl OperationsInboundHandler {
             } else {
                 Ulid::nil()
             },
+            disabled: self.disabled.clone(),
         }
     }
 
     fn new(
         context: Arc<DriverContext>,
         rocrate_limits: RoCrateLimits,
+        disabled: BTreeSet<Feature>,
         jobs_runtime: Arc<JobsRuntime>,
         shutdown: Shutdown,
     ) -> Self {
@@ -185,6 +190,7 @@ impl OperationsInboundHandler {
             context,
             document_sync_reconcile,
             rocrate_limits,
+            disabled,
             limits: PeerLimits {
                 frame_budget: Arc::new(Semaphore::new(INBOUND_FRAME_BYTES)),
                 audit_slots: Arc::new(Semaphore::new(AUDIT_INBOUND_LIMIT)),
@@ -496,6 +502,7 @@ pub fn initialize_incoming_fixture(context: Arc<DriverContext>) -> Option<Incomi
     let handler = install_inbound_handler(
         context,
         RoCrateLimits::default(),
+        BTreeSet::new(),
         jobs_runtime.clone(),
         &shutdown,
     )?;
@@ -507,18 +514,21 @@ pub fn initialize_incoming_fixture(context: Arc<DriverContext>) -> Option<Incomi
     })
 }
 
+/// Installs the node's peer handler; `disabled` are the features its operator turned off.
 pub fn initialize_net_holder(
     context: Arc<DriverContext>,
     rocrate_limits: RoCrateLimits,
+    disabled: BTreeSet<Feature>,
     jobs_runtime: Arc<JobsRuntime>,
     shutdown: &Shutdown,
 ) {
-    install_inbound_handler(context, rocrate_limits, jobs_runtime, shutdown);
+    install_inbound_handler(context, rocrate_limits, disabled, jobs_runtime, shutdown);
 }
 
 fn install_inbound_handler(
     context: Arc<DriverContext>,
     rocrate_limits: RoCrateLimits,
+    disabled: BTreeSet<Feature>,
     jobs_runtime: Arc<JobsRuntime>,
     shutdown: &Shutdown,
 ) -> Option<Arc<OperationsInboundHandler>> {
@@ -530,6 +540,7 @@ fn install_inbound_handler(
     let inbound_handler = Arc::new(OperationsInboundHandler::new(
         context.clone(),
         rocrate_limits,
+        disabled,
         jobs_runtime,
         shutdown.clone(),
     ));
@@ -943,6 +954,7 @@ mod tests {
                 query_handle: None,
             }),
             RoCrateLimits::default(),
+            BTreeSet::new(),
             JobsRuntime::new(),
             Shutdown::new(),
         );
@@ -1154,6 +1166,7 @@ mod tests {
                     query_handle: None,
                 }),
                 RoCrateLimits::default(),
+                BTreeSet::new(),
                 JobsRuntime::new(),
                 Shutdown::new(),
             );

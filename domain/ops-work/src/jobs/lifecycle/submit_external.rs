@@ -11,7 +11,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::input::{ExecutionSpec, OutputDestination};
+use aruna_core::structs::execution::job::input::ExecutionSpec;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
 use aruna_core::structs::execution::job::pages::PageManifest;
 use aruna_core::structs::execution::workflow_run::PrecapturedInput;
@@ -29,7 +29,9 @@ use super::forward::ForwardSubmissionOperation;
 use super::input_walk::InputCaller;
 use super::plan::missing_label;
 use super::resolve_inputs::{ResolveInputsOperation, ResolveScope, ResolvedInputs};
-use super::submission_rules::{caller_of, family_view, is_device, pin_outputs, reference_shape};
+use super::submission_rules::{
+    caller_of, family_view, is_device, pin_outputs, reference_shape, written_buckets,
+};
 use crate::jobs::records::pages::{PageReadError, StoreEntriesOperation};
 use crate::jobs::records::verify::FamilyView;
 use crate::jobs::submit::execution::validate_execution;
@@ -243,7 +245,8 @@ impl SubmitExternalOperation {
         if !resolve(&config, &self.disabled, Feature::Runs, Some(&group)).on {
             return Err(SubmitJobError::RunsOff);
         }
-        let written = written_buckets(&self.submission);
+        let submission = &self.submission;
+        let written = written_buckets(&submission.spec, submission.workspace_bucket.as_deref());
         self.guard(config, written)
     }
 
@@ -400,19 +403,6 @@ impl Operation for SubmitExternalOperation {
             }
         }
     }
-}
-
-/// The workspace and every bucket an S3 output lands in, each once.
-fn written_buckets(submission: &ExternalSubmission) -> VecDeque<String> {
-    let mut buckets: VecDeque<String> = submission.workspace_bucket.clone().into_iter().collect();
-    for output in &submission.spec.file_outputs {
-        if let OutputDestination::S3 { bucket, .. } = &output.destination
-            && !buckets.contains(bucket)
-        {
-            buckets.push_back(bucket.clone());
-        }
-    }
-    buckets
 }
 
 #[cfg(test)]

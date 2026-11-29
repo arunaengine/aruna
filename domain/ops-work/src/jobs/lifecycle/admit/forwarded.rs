@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::{BTreeSet, VecDeque};
+
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::events::PeerAuthRefusal;
 use aruna_core::id::NodeId;
@@ -15,14 +17,16 @@ use aruna_core::structs::execution::job::family::SubmissionId;
 use aruna_core::structs::execution::job::input::{plugin_tag, tagged};
 use aruna_core::structs::execution::job::pages::{InputPage, PageManifest, spec_entries};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::{Feature, resolve};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
+use aruna_ops_data::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use tracing::warn;
 
 use super::super::resolve_inputs::{ResolveInputsOperation, ResolvedInputs};
 use super::super::submission_rules::{
-    forwarded_request_fits, is_device, peer_refusal, pin_outputs, refusal_of,
+    forwarded_request_fits, is_device, peer_refusal, pin_outputs, refusal_of, written_buckets,
 };
 use super::super::submit_external::IngressNode;
 use super::here::{AcceptedSubmission, placement_failure};
@@ -128,6 +132,10 @@ enum ForwardedStep {
     Screen(Box<RealmConfigDocument>),
     /// A plugin task's grants checked again on the inputs its pages brought.
     Rescreen(Box<RealmConfigDocument>),
+    Guard(
+        Box<(RealmConfigDocument, RequestIdentity)>,
+        VecDeque<String>,
+    ),
     Store(Box<(RealmConfigDocument, RequestIdentity)>),
     Admit,
 }
@@ -140,6 +148,8 @@ pub struct AdmitForwardedOperation {
     submission_id: SubmissionId,
     request: SubmissionRequest,
     node: Option<IngressNode>,
+    /// The features this node's operator turned off.
+    disabled: BTreeSet<Feature>,
     ids: IdMint,
     step: ForwardedStep,
 }
@@ -160,9 +170,16 @@ impl AdmitForwardedOperation {
             submission_id,
             request,
             node,
+            disabled: BTreeSet::new(),
             ids: IdMint::default(),
             step: ForwardedStep::Token,
         }
+    }
+
+    /// Refuses the run where this node's operator turned runs off, as the realm policy does.
+    pub fn with_disabled(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled = disabled;
+        self
     }
 
     fn node(&self) -> Result<&IngressNode, SubmissionRefusal> {
@@ -198,6 +215,16 @@ impl AdmitForwardedOperation {
             && !config
                 .node_kind(&self.peer)
                 .is_some_and(|kind| kind.is_sync_eligible())
+        {
+            return Err(SubmissionRefusal::Unauthorized);
+        }
+        // Only a realm server forwards a table job, and only one pinned to its table's node.
+        let spec = &self.request.spec;
+        let server = config
+            .node_kind(&self.peer)
+            .is_some_and(|kind| kind.is_sync_eligible());
+        if spec.table_job.is_some()
+            && (is_device(&config, self.peer) || !server || spec.target_node_id.is_none())
         {
             return Err(SubmissionRefusal::Unauthorized);
         }
@@ -306,12 +333,32 @@ impl AdmitForwardedOperation {
         if !view.holds(self.node()?.local) {
             return Err(SubmissionRefusal::NotHolder);
         }
+        // The holder decides the run, its outputs resolved: runs off or a table bucket refuse it.
+        let spec = &self.request.spec;
+        if !resolve(&config, &self.disabled, Feature::Runs, Some(&spec.group_id)).on {
+            return Err(refused(SubmitJobError::RunsOff));
+        }
+        let (_, workspace) = aruna_core::job_request::workspace_of(spec);
+        let written = written_buckets(spec, workspace.as_deref());
+        self.guard(Box::new((config, identity)), written)
+    }
+
+    /// Checks one written bucket per turn, then stores the request's input entries.
+    fn guard(
+        &mut self,
+        state: Box<(RealmConfigDocument, RequestIdentity)>,
+        mut buckets: VecDeque<String>,
+    ) -> ForwardedNext {
+        if let Some(bucket) = buckets.pop_front() {
+            self.step = ForwardedStep::Guard(state, buckets);
+            return Ok(Next::Call(IoCall::child(BucketGuardOperation::new(bucket))));
+        }
         let store = StoreEntriesOperation::request(
-            identity.submission_id,
+            state.1.submission_id,
             &self.request.spec.inputs,
             &self.request.captured_inputs,
         );
-        self.step = ForwardedStep::Store(Box::new((config, identity)));
+        self.step = ForwardedStep::Store(state);
         Ok(Next::Call(IoCall::child(store)))
     }
 
@@ -338,6 +385,12 @@ impl AdmitForwardedOperation {
         let admit = admit.map_err(|error| admission_refusal(error, plugin_task))?;
         self.step = ForwardedStep::Admit;
         Ok(Next::Call(IoCall::child(admit)))
+    }
+}
+
+fn refused(error: SubmitJobError) -> SubmissionRefusal {
+    SubmissionRefusal::Invalid {
+        reason: error.to_string(),
     }
 }
 
@@ -418,6 +471,16 @@ impl Operation for AdmitForwardedOperation {
                 let resolved = resolved.map_err(|error| refusal_of(placement_failure(error)))?;
                 self.device_resolved(*config, resolved)
             }
+            ForwardedStep::Guard(state, buckets) => match result.child::<(), BucketGuardError>()? {
+                // Offered directories keep the write rules of their own paths.
+                Ok(()) | Err(BucketGuardError::ReadOnly(_)) => self.guard(state, buckets),
+                Err(BucketGuardError::TableBucket(bucket)) => {
+                    Err(refused(SubmitJobError::TableBucket(bucket)))
+                }
+                Err(BucketGuardError::Storage(_) | BucketGuardError::Conversion(_)) => {
+                    Err(SubmissionRefusal::Unavailable)
+                }
+            },
             ForwardedStep::Store(state) => {
                 let stored = result.child::<Option<PageManifest>, PageReadError>()?;
                 let manifest = stored.map_err(|_| SubmissionRefusal::Unavailable)?;
@@ -599,5 +662,48 @@ mod tests {
         };
         let rows = IoResult::Values(vec![None; reads.len()]);
         assert_eq!(check.next(rows), Ok(Next::Done(false)));
+    }
+
+    // A table job only comes from a realm server, pinned to its table's node.
+    #[test]
+    fn table_jobs_trusted() {
+        let config = Family::new([4; 32]).config;
+        let mut plain = operation(Some(local_ingress()));
+        calls_child(plain.configured(&auth(user()), config.clone()));
+        let mut table = operation(Some(local_ingress()));
+        table.request.spec.table_job = crate::jobs::workflow::fixtures::table_spec().table_job;
+        assert_eq!(
+            table.configured(&auth(user()), config),
+            Err(SubmissionRefusal::Unauthorized)
+        );
+    }
+
+    // A holder whose operator turned runs off refuses the run once it decides it.
+    #[test]
+    fn runs_off_refused() {
+        let mut config = Family::new([4; 32]).config;
+        config.seed_job_control(node(1), 0);
+        let mut admit = operation(Some(local_ingress()));
+        admit.disabled = BTreeSet::from([Feature::Runs]);
+        let reason = SubmitJobError::RunsOff.to_string();
+        assert_eq!(
+            admit.check_request(config, node(2)),
+            Err(SubmissionRefusal::Invalid { reason })
+        );
+    }
+
+    // A run that writes a table bucket is refused before its inputs are stored.
+    #[test]
+    fn table_writes_refused() {
+        let config = Family::new([4; 32]).config;
+        let identity = request().identity().unwrap();
+        let mut admit = operation(Some(local_ingress()));
+        admit.step = ForwardedStep::Guard(Box::new((config, identity)), VecDeque::new());
+        let refused = BucketGuardError::TableBucket("lake".to_string());
+        let reason = SubmitJobError::TableBucket("lake".to_string()).to_string();
+        assert_eq!(
+            admit.next(child(Err::<(), _>(refused))),
+            Err(SubmissionRefusal::Invalid { reason })
+        );
     }
 }
