@@ -18,7 +18,7 @@ use ulid::Ulid;
 
 use super::admit::{AdmitFiringOp, AdmitOutcome};
 use super::firing_reads::decode_ulid;
-use super::{AutoError, schedule_due_page};
+use super::{AutomationError, schedule_due_page};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TimerReport {
@@ -109,7 +109,7 @@ impl TickTimersOperation {
 
 impl Operation for TickTimersOperation {
     type Output = TimerReport;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -119,19 +119,19 @@ impl Operation for TickTimersOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<TimerReport>, AutoError> {
+    fn first(&mut self) -> Result<Next<TimerReport>, AutomationError> {
         self.step = TimerStep::Config;
         Ok(Next::Call(IoCall::child(GetConfigOperation::new(
             self.realm_id,
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<TimerReport>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<TimerReport>, AutomationError> {
         match std::mem::replace(&mut self.step, TimerStep::Config) {
             TimerStep::Config => {
                 let config = result
                     .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| AutoError::Storage(error.to_string()))?;
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
                 self.config = Some(config);
                 self.step = TimerStep::Index;
                 Ok(Next::Call(schedule_due_page(None)))
@@ -165,7 +165,7 @@ impl Operation for TickTimersOperation {
                 automation_id,
                 previous_at_ms,
             } => {
-                let firing = match result.child::<AdmitOutcome, AutoError>()? {
+                let firing = match result.child::<AdmitOutcome, AutomationError>()? {
                     Ok(AdmitOutcome::Created(firing)) => {
                         self.report.fired += 1;
                         firing
@@ -174,7 +174,7 @@ impl Operation for TickTimersOperation {
                         self.report.skipped += 1;
                         firing
                     }
-                    Ok(_) | Err(AutoError::Conflict(_)) | Err(AutoError::NotFound) => {
+                    Ok(_) | Err(AutomationError::Conflict(_)) | Err(AutomationError::NotFound) => {
                         return Ok(self.next_entry());
                     }
                     Err(error) => return Err(error),
