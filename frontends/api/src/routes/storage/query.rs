@@ -9,20 +9,20 @@ use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::query::{
-    ColumnInfo, FileCompression, FileFormat, FileReport, GrantOwner, InputFile, InputTable,
-    QueryError, QueryGrant, QueryOutput, QueryTask, ReadReach, ReadScope, ResultFormat,
-    ResultIntent, ResultScope, ResultTarget, RowGroupInfo, WorkClass,
+    ColumnInfo, FileCompression, FileFormat, FileReport, GrantOwner, InputFile, QueryError,
+    QueryGrant, QueryOutput, QueryTask, ReadReach, ReadScope, ResultFormat, ResultScope,
+    ResultTarget, RowGroupInfo, WorkClass,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
-use aruna_core::structs::storage::encryption::EncryptionMode;
-use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
-use aruna_ops_data::s3::bucket::metadata::ReadIncarnationOperation;
-use aruna_ops_data::s3::bucket::write_guard::BucketGuardOperation;
-use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
-use aruna_ops_data::transfer::result_expiry::OpenIntentOperation;
+use aruna_ops_data::s3::bucket::write_guard::BucketGuardError;
+use aruna_ops_data::transfer::readable::{ReadableBucketOperation, ReadableError};
 use aruna_ops_data::transfer::run_query::{RunQueryError, RunQueryOperation};
+use aruna_ops_data::transfer::sql_tables::{AdmitTablesError, AdmitTablesOperation, TableInput};
+use aruna_ops_data::transfer::stored_result::{
+    ResultRequest, ResultScopeError, ResultScopeOperation,
+};
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
@@ -39,19 +39,15 @@ use aruna_ops_identity::auth::error::token_grant;
 
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::lookup::bucket_info;
 use crate::routes::iceberg::sql_input;
 use crate::server::state::ServerState;
 
 /// Encoded inline bytes a SQL answer holds unless the request asks for less.
 pub const INLINE_MAX_BYTES: u64 = 4 << 20;
-/// How long a materialized result under the default prefix lives unless the request says.
-const DEFAULT_RESULT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// The deadline of interactive work; a result must outlive it so no upload races its expiry.
 const INTERACTIVE_DEADLINE: Duration = Duration::from_secs(30);
 /// Table reads and job plans run in maintenance slots, which allow this long.
 const READING_DEADLINE: Duration = Duration::from_secs(300);
-const RESULT_PREFIX: &str = "_query_results/";
 const SAMPLE_ROWS: u64 = 50;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -570,58 +566,59 @@ pub(crate) async fn answer_admitted(
     }
 }
 
-/// The tables of one bucket a statement may read, each file authorized for the caller, and the
-/// files and table roots a worker grant must cover.
-pub(crate) struct AdmittedTables {
-    pub info: BucketInfo,
-    pub incarnation: u128,
-    pub tables: Vec<InputTable>,
-    pub keys: Vec<ReadReach>,
-}
+pub(crate) use aruna_ops_data::transfer::sql_tables::AdmittedTables;
 
+/// Admits the tables of `bucket` a statement names: Iceberg tables through the catalog, keys
+/// and prefixes listed and authorized for the caller by the domain admission.
 pub(crate) async fn admit_tables(
     state: &ServerState,
     auth: &AuthContext,
     bucket: &str,
     sources: &BTreeMap<String, TableSource>,
 ) -> ServerResult<AdmittedTables> {
-    let (info, incarnation) = readable_bucket(state, bucket).await?;
-    let mut tables = Vec::with_capacity(sources.len());
-    let mut keys = Vec::new();
+    let mut inputs = BTreeMap::new();
     for (alias, source) in sources {
-        if let TableSource::Table {
-            table,
-            snapshot_id,
-            release,
-        } = source
-        {
-            let source = (table.as_str(), *snapshot_id, release.as_deref());
-            let (input, root) = sql_input(state, auth, bucket, source).await?;
-            keys.push(ReadReach::Folder(root));
-            tables.push(InputTable {
-                alias: alias.clone(),
-                files: Vec::new(),
-                iceberg: Some(input),
-            });
-            continue;
-        }
-        let files = resolve(state, &info, bucket, source).await?;
-        for file in &files {
-            authorize_read(state, auth, &info, bucket, &file.key).await?;
-            keys.push(ReadReach::File(file.key.clone()));
-        }
-        tables.push(InputTable {
-            alias: alias.clone(),
-            files,
-            iceberg: None,
-        });
+        let input = match source {
+            TableSource::Table {
+                table,
+                snapshot_id,
+                release,
+            } => {
+                let source = (table.as_str(), *snapshot_id, release.as_deref());
+                let (input, root) = sql_input(state, auth, bucket, source).await?;
+                TableInput::Iceberg { input, root }
+            }
+            TableSource::Key { key, version_id } => TableInput::Key {
+                key: key.clone(),
+                version_id: version_id.clone(),
+            },
+            TableSource::Prefix { prefix, format } => TableInput::Prefix {
+                prefix: prefix.clone(),
+                format: file_format(*format),
+            },
+        };
+        inputs.insert(alias.clone(), input);
     }
-    Ok(AdmittedTables {
-        info,
-        incarnation,
-        tables,
-        keys,
-    })
+    let ids = (state.get_realm_id(), state.get_node_id());
+    let admit = AdmitTablesOperation::new(auth, ids, bucket, inputs);
+    drive(admit, state.get_ctx().as_ref())
+        .await
+        .map_err(|error| match error {
+            AdmitTablesError::Bucket(error) => readable_error(error),
+            AdmitTablesError::Invalid(reason) => ServerError::BadRequestReason(reason),
+            AdmitTablesError::Authorize(error) => error.into(),
+            AdmitTablesError::Storage(reason) => ServerError::InternalError(reason.into()),
+        })
+}
+
+fn file_format(format: SourceFormat) -> FileFormat {
+    match format {
+        SourceFormat::Parquet => FileFormat::Parquet,
+        SourceFormat::ArrowIpc => FileFormat::ArrowIpc,
+        SourceFormat::Csv => FileFormat::Csv,
+        SourceFormat::Tsv => FileFormat::Tsv,
+        SourceFormat::JsonLines => FileFormat::JsonLines,
+    }
 }
 
 /// The files and folders of one bucket a job plan reads, with the bucket's identity.
@@ -665,39 +662,25 @@ pub(crate) async fn readable_bucket(
     state: &ServerState,
     bucket: &str,
 ) -> ServerResult<(BucketInfo, u128)> {
-    let info = bucket_info(state, bucket).await?;
-    let context = state.get_ctx();
-    let incarnation = drive(ReadIncarnationOperation::new(bucket), context.as_ref());
-    let incarnation = incarnation
+    let read = ReadableBucketOperation::new(bucket);
+    drive(read, state.get_ctx().as_ref())
         .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let mode = drive(ReadModeOperation::new(bucket), state.get_ctx().as_ref()).await;
-    match mode.map_err(|error| ServerError::InternalError(error.into()))? {
-        EncryptionMode::VaultLocked => Err(ServerError::Refused(
-            StatusCode::FORBIDDEN,
-            "bucket_locked",
-            "server-side SQL and inspection do not read vault locked buckets".to_string(),
-        )),
-        _ => Ok((info, incarnation)),
+        .map_err(readable_error)
+}
+
+fn readable_error(error: ReadableError) -> ServerError {
+    match error {
+        ReadableError::NotFound => ServerError::NotFound,
+        ReadableError::Locked => {
+            ServerError::Refused(StatusCode::FORBIDDEN, "bucket_locked", error.to_string())
+        }
+        ReadableError::Storage(reason) => ServerError::InternalError(reason.into()),
     }
 }
 
 fn input_file(bucket: &str, key: &str, version_id: Option<String>) -> ServerResult<InputFile> {
-    crate::s3::util::validate_object_key(key)
-        .map_err(|_| ServerError::BadRequestReason("the key is not a valid object key".into()))?;
-    let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
-        ServerError::BadRequestReason(format!(
-            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv or .jsonl, \
-             text optionally .gz or .zst"
-        ))
-    })?;
-    Ok(InputFile {
-        bucket: bucket.to_string(),
-        key: key.to_string(),
-        version_id,
-        format,
-        compression,
-    })
+    let file = aruna_ops_data::transfer::sql_tables::input_file(bucket, key, version_id);
+    file.map_err(|error| ServerError::BadRequestReason(error.to_string()))
 }
 
 pub(crate) async fn authorize_read(
@@ -715,82 +698,6 @@ pub(crate) async fn authorize_read(
         key,
     );
     ensure_permission(state, auth, path, Permission::READ).await
-}
-
-/// The files of one table: a key as it is, or every object below a prefix, all listed before
-/// any is read; a prefix's objects take the named format and their own compression.
-pub(crate) async fn resolve(
-    state: &ServerState,
-    info: &BucketInfo,
-    bucket: &str,
-    source: &TableSource,
-) -> ServerResult<Vec<InputFile>> {
-    let (prefix, format) = match source {
-        TableSource::Key { key, version_id } => {
-            return Ok(vec![input_file(bucket, key, version_id.clone())?]);
-        }
-        TableSource::Prefix { prefix, format } => (prefix, *format),
-        TableSource::Table { .. } => {
-            return Err(ServerError::BadRequestReason(
-                "an Iceberg table is read through its catalog".into(),
-            ));
-        }
-    };
-    let format = match format {
-        SourceFormat::Parquet => FileFormat::Parquet,
-        SourceFormat::ArrowIpc => FileFormat::ArrowIpc,
-        SourceFormat::Csv => FileFormat::Csv,
-        SourceFormat::Tsv => FileFormat::Tsv,
-        SourceFormat::JsonLines => FileFormat::JsonLines,
-    };
-    let mut files = Vec::new();
-    let mut continuation = None;
-    loop {
-        let listing = drive(
-            ListBucketOperation::new(ListBucketInput {
-                bucket: bucket.to_string(),
-                group_id: info.group_id,
-                continuation_token: continuation.take(),
-                max_keys: None,
-                prefix: Some(prefix.clone()),
-                delimiter: None,
-                start_after: None,
-            }),
-            state.get_ctx().as_ref(),
-        )
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-        for object in listing.objects {
-            let key = object.head.key.clone();
-            let compression = match FileFormat::of_key(&key) {
-                Some((found, compression)) if found == format => compression,
-                _ => FileCompression::None,
-            };
-            files.push(InputFile {
-                bucket: bucket.to_string(),
-                key,
-                version_id: None,
-                format,
-                compression,
-            });
-        }
-        match listing.continuation_token {
-            Some(token) => continuation = Some(token),
-            None => break,
-        }
-    }
-    if files.is_empty() {
-        return Err(ServerError::BadRequestReason(format!(
-            "no object is below `{prefix}`"
-        )));
-    }
-    let first = files[0].compression;
-    if files.iter().any(|file| file.compression != first) {
-        return Err(ServerError::BadRequestReason(format!(
-            "the objects below `{prefix}` mix compressions; name one kind per table"
-        )));
-    }
-    Ok(files)
 }
 
 /// The token the caller's request validated; a worker request rechecks it each time.
@@ -845,19 +752,6 @@ pub(crate) fn reading_grant(
     }
 }
 
-/// A result's empty-head and expiry fences hold only on this node, so a distributed bucket,
-/// whose keys other members may coordinate, takes no result.
-fn undistributed(info: &BucketInfo) -> ServerResult<()> {
-    match info.distribution {
-        None => Ok(()),
-        Some(_) => Err(ServerError::Refused(
-            StatusCode::CONFLICT,
-            "distributed_bucket",
-            "query results are stored in buckets that are not distributed".to_string(),
-        )),
-    }
-}
-
 /// Checks the result target and opens its expiry intent before any worker runs.
 async fn result_scope(
     state: &ServerState,
@@ -865,86 +759,45 @@ async fn result_scope(
     output: &SqlOutput,
     query_id: Ulid,
 ) -> ServerResult<(ResultScope, ResultTarget, Option<u64>)> {
-    let (info, incarnation) = readable_bucket(state, &output.bucket).await?;
-    undistributed(&info)?;
-    // An offered directory or a synced folder is read-only to every writer.
-    drive(
-        BucketGuardOperation::new(output.bucket.as_str()),
-        state.get_ctx().as_ref(),
-    )
-    .await
-    .map_err(|_| ServerError::Forbidden)?;
-    let extension = match output.format {
-        StoredFormat::Parquet => "parquet",
-        StoredFormat::Csv => "csv",
-        StoredFormat::ArrowIpc => "arrow",
-    };
-    let default_key = output.key.is_none();
-    let key =
-        (output.key.clone()).unwrap_or_else(|| format!("{RESULT_PREFIX}{query_id}.{extension}"));
-    crate::s3::util::validate_object_key(&key).map_err(|_| {
-        ServerError::BadRequestReason("the result key is not a valid object key".into())
-    })?;
-    let path = object_permission_path(
-        state.get_realm_id(),
-        info.group_id,
-        state.get_node_id(),
-        &output.bucket,
-        &key,
-    );
-    ensure_permission(state, auth, path, Permission::WRITE).await?;
-    let ttl = match output.expires_in_seconds {
-        Some(seconds) => seconds.map(Duration::from_secs),
-        None => default_key.then_some(DEFAULT_RESULT_TTL),
-    };
-    let floor = INTERACTIVE_DEADLINE + Duration::from_secs(60);
-    if ttl.is_some_and(|ttl| ttl < floor) {
-        return Err(ServerError::BadRequestReason(format!(
-            "a result must live at least {} seconds",
-            floor.as_secs()
-        )));
-    }
     let format = match output.format {
         StoredFormat::Parquet => ResultFormat::Parquet,
         StoredFormat::Csv => ResultFormat::Csv,
         StoredFormat::ArrowIpc => ResultFormat::ArrowIpc,
     };
-    let mut scope = ResultScope {
-        group_id: info.group_id,
+    let floor = INTERACTIVE_DEADLINE + Duration::from_secs(60);
+    let request = ResultRequest {
         bucket: output.bucket.clone(),
-        incarnation,
-        key: key.clone(),
-        query_id,
-        intent: None,
-    };
-    let mut expires_at_ms = None;
-    if let Some(ttl) = ttl {
-        let due = unix_timestamp_millis() + ttl.as_millis() as u64;
-        let intent = ResultIntent {
-            state: aruna_core::query::IntentState::Open,
-            group_id: info.group_id,
-            bucket: output.bucket.clone(),
-            key: key.clone(),
-            query_id,
-        };
-        let open = OpenIntentOperation::new(due, intent.clone());
-        let intent_key = open.key().to_vec();
-        drive(open, state.get_ctx().as_ref())
-            .await
-            .map_err(|error| ServerError::InternalError(error.into()))?;
-        scope.intent = Some(
-            intent
-                .fence(intent_key)
-                .map_err(|error| ServerError::InternalError(error.into()))?,
-        );
-        expires_at_ms = Some(due);
-    }
-    let target = ResultTarget {
-        bucket: output.bucket.clone(),
-        key,
+        key: output.key.clone(),
         format,
+        expires_in_secs: output.expires_in_seconds,
+        query_id,
+        min_ttl_ms: floor.as_millis() as u64,
     };
-    Ok((scope, target, expires_at_ms))
+    let ids = (state.get_realm_id(), state.get_node_id());
+    let scope = ResultScopeOperation::new(auth, ids, request);
+    let place = drive(scope, state.get_ctx().as_ref()).await;
+    let place = place.map_err(scope_error)?;
+    Ok((place.scope, place.target, place.expires_at_ms))
+}
+
+/// A refused result target as the query routes answer it.
+fn scope_error(error: ResultScopeError) -> ServerError {
+    match error {
+        ResultScopeError::Bucket(error) => readable_error(error),
+        ResultScopeError::Distributed => ServerError::Refused(
+            StatusCode::CONFLICT,
+            "distributed_bucket",
+            error.to_string(),
+        ),
+        ResultScopeError::Guard(BucketGuardError::ReadOnly(_)) => ServerError::Forbidden,
+        ResultScopeError::Guard(BucketGuardError::TableBucket(_)) => {
+            ServerError::Refused(StatusCode::CONFLICT, "table_bucket", error.to_string())
+        }
+        ResultScopeError::Guard(error) => ServerError::InternalError(error.into()),
+        ResultScopeError::Invalid(reason) => ServerError::BadRequestReason(reason),
+        ResultScopeError::Authorize(error) => error.into(),
+        ResultScopeError::Storage(reason) => ServerError::InternalError(reason.into()),
+    }
 }
 
 async fn run(state: &ServerState, grant: QueryGrant, task: QueryTask) -> ServerResult<QueryOutput> {
