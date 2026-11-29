@@ -218,13 +218,14 @@ impl AdmitForwardedOperation {
         {
             return Err(SubmissionRefusal::Unauthorized);
         }
-        // Only a realm server forwards a table job, and only one pinned to its table's node.
+        // Only a realm server forwards a table job, and only one pinned to that server, the node
+        // of its table.
         let spec = &self.request.spec;
         let server = config
             .node_kind(&self.peer)
             .is_some_and(|kind| kind.is_sync_eligible());
         if spec.table_job.is_some()
-            && (is_device(&config, self.peer) || !server || spec.target_node_id.is_none())
+            && (is_device(&config, self.peer) || !server || spec.target_node_id != Some(self.peer))
         {
             return Err(SubmissionRefusal::Unauthorized);
         }
@@ -664,18 +665,24 @@ mod tests {
         assert_eq!(check.next(rows), Ok(Next::Done(false)));
     }
 
-    // A table job only comes from a realm server, pinned to its table's node.
+    // A table job only comes from the realm server it is pinned to, the node of its table.
     #[test]
     fn table_jobs_trusted() {
         let config = Family::new([4; 32]).config;
         let mut plain = operation(Some(local_ingress()));
         calls_child(plain.configured(&auth(user()), config.clone()));
-        let mut table = operation(Some(local_ingress()));
-        table.request.spec.table_job = crate::jobs::workflow::fixtures::table_spec().table_job;
-        assert_eq!(
-            table.configured(&auth(user()), config),
-            Err(SubmissionRefusal::Unauthorized)
-        );
+        let table = |target: Option<NodeId>| {
+            let mut admit = operation(Some(local_ingress()));
+            let spec = crate::jobs::workflow::fixtures::table_spec();
+            admit.request.spec.table_job = spec.table_job;
+            admit.request.spec.target_node_id = target;
+            admit
+        };
+        for target in [None, Some(node(3))] {
+            let turn = table(target).configured(&auth(user()), config.clone());
+            assert_eq!(turn, Err(SubmissionRefusal::Unauthorized));
+        }
+        calls_child(table(Some(node(2))).configured(&auth(user()), config));
     }
 
     // A holder whose operator turned runs off refuses the run once it decides it.
