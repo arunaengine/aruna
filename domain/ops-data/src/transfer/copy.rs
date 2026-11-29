@@ -150,6 +150,7 @@ fn sealed_error(error: SealedCopyError) -> CopyObjectError {
         SealedCopyError::Distribution(error) => put(PutObjectError::Distribution(error)),
         SealedCopyError::Usage(error) => put(PutObjectError::UsageUpdateError(error)),
         SealedCopyError::NoSuchVersion => CopyObjectError::Get(GetObjectError::NoSuchVersion),
+        SealedCopyError::PreconditionFailed => CopyObjectError::PreconditionFailed,
         SealedCopyError::Blob(error) => put(PutObjectError::BlobWriteFailed(error)),
         error => put(PutObjectError::WriteFailed(error.to_string())),
     }
@@ -172,15 +173,11 @@ fn head_error(error: HeadObjectError) -> CopyObjectError {
     })
 }
 
-fn normalize_etag(etag: &str) -> &str {
-    etag.trim_matches('"')
-}
-
 fn etag_matches(expected: &str, actual: Option<&str>, source_exists: bool) -> bool {
-    if expected == "*" {
-        return source_exists;
+    if !source_exists {
+        return false;
     }
-    actual.is_some_and(|actual| normalize_etag(actual) == normalize_etag(expected))
+    aruna_core::structs::storage::backend_import::ObjectIfMatch::parse_raw(expected).matches(actual)
 }
 
 pub fn evaluate_source_conditions(
@@ -351,6 +348,7 @@ pub struct CopyObjectOperation {
     progress: Option<PulledBytes>,
     token: Option<TokenRead>,
     allow_downgrade: bool,
+    create_only: bool,
     stamp: CopyStamp,
     step: CopyStep,
 }
@@ -364,6 +362,7 @@ impl CopyObjectOperation {
             progress: None,
             token: None,
             allow_downgrade: false,
+            create_only: false,
             stamp: CopyStamp {
                 version: None,
                 fresh: Ulid::nil(),
@@ -376,6 +375,12 @@ impl CopyObjectOperation {
     /// Permits copying from an encrypted source bucket into an unencrypted destination bucket.
     pub fn allow_downgrade(mut self, allow: bool) -> Self {
         self.allow_downgrade = allow;
+        self
+    }
+
+    /// Refuses the copy with `PreconditionFailed` when the destination already has a live head.
+    pub fn with_create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
         self
     }
 
@@ -450,8 +455,14 @@ impl CopyObjectOperation {
         // A record-only version of a distributed bucket is read through a holder, never kept.
         let record_only = (head.source_binding.as_ref()).is_some_and(record_only);
         if head.location.is_none() && input.references == CopyReferences::Preserve && !record_only {
-            let keep =
-                KeepReferenceOperation::new(input, head, modified, stamp, self.allow_downgrade);
+            let keep = KeepReferenceOperation::new(
+                input,
+                head,
+                modified,
+                stamp,
+                self.allow_downgrade,
+                self.create_only,
+            );
             return Ok(Next::Call(IoCall::child(keep)));
         }
         // A sealed source in the same bucket is aliased, never read, so it copies while locked.
@@ -462,16 +473,30 @@ impl CopyObjectOperation {
                 && stamp.version.is_none()
         });
         if let Some(location) = sealed {
-            let alias = AliasSealedOperation::new(input, head, location, modified, stamp.now_ms)?;
+            let alias = AliasSealedOperation::new(
+                input,
+                head,
+                location,
+                modified,
+                stamp.now_ms,
+                self.create_only,
+            )?;
             return Ok(Next::Call(IoCall::child(alias)));
         }
+        // Pin materialized sources to the exact version HEAD checked; unmaterialized references
+        // stay unversioned so auto-advance still works, with conditions re-checked on the read.
+        let pinned_version = input
+            .source_version_id
+            .or_else(|| head.location.as_ref().and(head.version_id));
         let bytes = CopyBytesOperation {
             input,
             routing: self.routing.clone(),
             progress: self.progress.take(),
             token: self.token.take(),
             allow_downgrade: self.allow_downgrade,
+            create_only: self.create_only,
             dest_encrypted: false,
+            pinned_version,
             modified,
             stamp,
             source: None,
@@ -559,7 +584,9 @@ struct CopyBytesOperation {
     progress: Option<PulledBytes>,
     token: Option<TokenRead>,
     allow_downgrade: bool,
+    create_only: bool,
     dest_encrypted: bool,
+    pinned_version: Option<Ulid>,
     modified: Option<SystemTime>,
     stamp: CopyStamp,
     source: Option<GetObjectResult>,
@@ -658,6 +685,9 @@ impl CopyBytesOperation {
         if let Some(gate) = self.gate.take() {
             put = put.with_gate(gate);
         }
+        if self.create_only {
+            put = put.create_only();
+        }
         self.step = BytesStep::Put;
         Ok(Next::Call(IoCall::child(put)))
     }
@@ -704,7 +734,7 @@ impl Operation for CopyBytesOperation {
                 let source = GetObjectInput {
                     bucket: input.source_bucket.clone(),
                     key: input.source_key.clone(),
-                    version_id: input.source_version_id,
+                    version_id: self.pinned_version,
                     range: None,
                     group_id: input.source_group_id,
                     user_identity: input.source_auth_context.user_id,
@@ -718,6 +748,19 @@ impl Operation for CopyBytesOperation {
             }
             BytesStep::Source => {
                 let source = result.child::<GetObjectResult, GetObjectError>()??;
+                let etag = source_etag(source.location.as_ref(), source.source_metadata.as_ref())
+                    .or_else(|| source.info.etag.clone());
+                let modified = source_modified(
+                    source.info.version_created_at,
+                    source.location.as_ref(),
+                    source.source_metadata.as_ref(),
+                );
+                evaluate_source_conditions(
+                    &self.input.conditions,
+                    etag.as_deref(),
+                    modified,
+                    true,
+                )?;
                 self.source_version = source.version_id;
                 self.source = Some(source);
                 let input = &self.input;
@@ -778,6 +821,7 @@ impl AliasSealedOperation {
         location: BackendLocation,
         modified: Option<SystemTime>,
         now_ms: u64,
+        create_only: bool,
     ) -> Result<Self, CopyObjectError> {
         let source_version_id = head
             .version_id
@@ -797,7 +841,8 @@ impl AliasSealedOperation {
             node_id: input.node_id,
             quota_ceiling: input.quota_ceiling,
             job_id: input.job_id,
-        });
+        })
+        .with_create_only(create_only);
         Ok(Self {
             realm_id: input.realm_id,
             now_ms,
@@ -914,6 +959,7 @@ struct KeepReferenceOperation {
     modified: Option<SystemTime>,
     stamp: CopyStamp,
     allow_downgrade: bool,
+    create_only: bool,
     metadata: Option<SourceMetadata>,
     source_version_id: Option<Ulid>,
     admitting: bool,
@@ -926,6 +972,7 @@ impl KeepReferenceOperation {
         modified: Option<SystemTime>,
         stamp: CopyStamp,
         allow_downgrade: bool,
+        create_only: bool,
     ) -> Self {
         Self {
             input: Some(input),
@@ -934,6 +981,7 @@ impl KeepReferenceOperation {
             modified,
             stamp,
             allow_downgrade,
+            create_only,
             metadata: None,
             admitting: false,
         }
@@ -968,7 +1016,8 @@ impl KeepReferenceOperation {
             job_id: input.job_id,
         };
         let now = UNIX_EPOCH + Duration::from_millis(self.stamp.now_ms);
-        let write = WriteReferenceOperation::new(write, now, self.stamp.fresh);
+        let write = WriteReferenceOperation::new(write, now, self.stamp.fresh)
+            .with_create_only(self.create_only);
         Ok(Next::Call(IoCall::child(write)))
     }
 }

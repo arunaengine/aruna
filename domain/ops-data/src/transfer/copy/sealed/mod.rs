@@ -95,6 +95,8 @@ pub enum SealedCopyError {
     NotFinished,
     #[error("usage counters are being rebuilt; retry later")]
     UsageRebuilding,
+    #[error("destination already exists")]
+    PreconditionFailed,
 }
 
 impl From<IoError> for SealedCopyError {
@@ -146,6 +148,7 @@ enum Step {
     ReadSource,
     ReadLiveness,
     WriteHead,
+    DeleteWatch,
     WriteIndex,
     WriteVersion,
     WriteOwner,
@@ -213,6 +216,10 @@ pub struct SealedCopyOperation {
     /// Written instead of an envelope while the bucket is locked.
     pending: Option<PendingCopy>,
     envelope_bytes: u64,
+    watch_present: bool,
+    head_written: bool,
+    rolled_back: bool,
+    create_only: bool,
 }
 
 impl SealedCopyOperation {
@@ -241,11 +248,20 @@ impl SealedCopyOperation {
             envelope: None,
             pending: None,
             envelope_bytes: 0,
+            watch_present: false,
+            head_written: false,
+            rolled_back: false,
+            create_only: false,
         }
     }
 
     pub fn with_gate(mut self, context: GateContext) -> Self {
         self.gate_context = Some(context);
+        self
+    }
+
+    pub fn with_create_only(mut self, create_only: bool) -> Self {
+        self.create_only = create_only;
         self
     }
 
@@ -461,7 +477,7 @@ impl SealedCopyOperation {
         )
     }
 
-    /// Reads the exact source version and the destination head in the transaction.
+    /// Reads the exact source version, the destination head and its VFS watch key.
     fn read_source(&mut self) -> Turn {
         let source = VersionKey::new(
             &self.input.bucket,
@@ -476,13 +492,15 @@ impl SealedCopyOperation {
                 source.to_bytes()?.into(),
             ),
             (BLOB_HEAD_KEYSPACE.to_string(), head.to_bytes()?.into()),
+            crate::s3::watch_entry(&self.input.bucket, &self.input.dest_key)?,
         ])))
     }
 
     /// The new version keeps the source's content state, known or pending, on the same archive.
     fn source_read(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let [source, head] =
-            <[_; 2]>::try_from(values).map_err(|_| SealedCopyError::InvalidState)?;
+        let [source, head, watch] =
+            <[_; 3]>::try_from(values).map_err(|_| SealedCopyError::InvalidState)?;
+        self.watch_present = watch.is_some();
         let source = source.ok_or(SealedCopyError::NoSuchVersion)?;
         let source = BlobVersion::from_bytes(source.as_ref())?;
         if source.placement_policies
@@ -549,6 +567,9 @@ impl SealedCopyOperation {
             .map(|value| BlobVersion::from_bytes(value.as_ref()))
             .transpose()?;
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
+        if self.create_only && self.was_live {
+            return Err(SealedCopyError::PreconditionFailed);
+        }
         self.released_bytes = head
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.dest_key))
             .unwrap_or(0);
@@ -561,9 +582,23 @@ impl SealedCopyOperation {
         let pointer = CurrentVersionPointer::next_live_inherit(existing, self.version_id, life_id)?;
         let pointer = stamp_head(pointer, self.binding.as_ref(), self.epoch);
         self.head = Some(pointer.clone());
+        self.head_written = true;
         self.step = Step::WriteHead;
         let write = write_head_effect(&self.alias_context(), pointer)?;
         Ok(Next::Call(write.into()))
+    }
+
+    fn head_written(&mut self) -> Turn {
+        if self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(
+                &self.input.bucket,
+                &self.input.dest_key,
+            )?];
+            self.step = Step::DeleteWatch;
+            return Ok(Next::Call(IoCall::Delete(delete)));
+        }
+        self.write_index()
     }
 
     /// A known content hash gets its path index; a pending archive has none yet.
@@ -760,9 +795,15 @@ impl SealedCopyOperation {
     }
 
     fn copied(&self) -> Turn {
-        Ok(Next::Done(SealedCopyResult {
-            version_id: self.version_id,
-        }))
+        let calls = crate::s3::observe_heads(&self.input.bucket, vec![self.input.dest_key.clone()])
+            .into_iter()
+            .collect();
+        Ok(Next::Then {
+            output: SealedCopyResult {
+                version_id: self.version_id,
+            },
+            calls,
+        })
     }
 
     fn start_usage(&mut self) -> Turn {
@@ -819,6 +860,10 @@ impl Operation for SealedCopyOperation {
             Step::ReadLiveness => self.liveness_read(result.value()?),
             Step::WriteHead => {
                 written(result)?;
+                self.head_written()
+            }
+            Step::DeleteWatch => {
+                result.done()?;
                 self.write_index()
             }
             Step::WriteIndex => {
@@ -855,6 +900,19 @@ impl Operation for SealedCopyOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.dest_key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

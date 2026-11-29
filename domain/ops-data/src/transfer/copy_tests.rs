@@ -169,12 +169,90 @@ fn unbound_reference_fails() {
         fresh: Ulid::from_bytes([5; 16]),
         now_ms: 1,
     };
-    let mut keep = KeepReferenceOperation::new(input, step_head(), None, stamp, false);
+    let mut keep = KeepReferenceOperation::new(input, step_head(), None, stamp, false, false);
     assert!(matches!(keep.first(), Ok(Next::Call(IoCall::Child(_)))));
     let answer = keep.next(child::<(), CopyObjectError>(Ok(())));
     assert_eq!(
         answer,
         Err(CopyObjectError::Get(GetObjectError::GetObjectFailed))
+    );
+}
+
+#[test]
+fn pins_head_version() {
+    let head_version = Ulid::from_bytes([9; 16]);
+    let mut head = step_head();
+    head.version_id = Some(head_version);
+    head.source_metadata = Some(SourceMetadata {
+        content_length: 4,
+        content_type: None,
+        etag: Some("\"v1\"".to_string()),
+        last_modified: None,
+        source_version: None,
+        digests: Default::default(),
+    });
+    let mut copy = step_copy(CopySourceConditions {
+        if_match: Some("\"v1\"".to_string()),
+        ..Default::default()
+    });
+    copy.first().unwrap();
+    copy.next(child::<(), PurgeFenceError>(Ok(()))).unwrap();
+    // Describing the unversioned source hands a CopyBytesOperation child pinned to head.version_id.
+    let turn = copy.next(child::<_, HeadObjectError>(Ok(head))).unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+
+    // CopyBytesOperation also enforces source If-Match against the actual GetObjectResult.
+    let mut bytes = CopyBytesOperation {
+        input: step_input(CopySourceConditions {
+            if_match: Some("\"v1\"".to_string()),
+            ..Default::default()
+        }),
+        routing: NodeRouting::default(),
+        progress: None,
+        token: None,
+        allow_downgrade: false,
+        create_only: false,
+        dest_encrypted: false,
+        pinned_version: Some(head_version),
+        modified: None,
+        stamp: CopyStamp {
+            version: None,
+            fresh: Ulid::from_bytes([5; 16]),
+            now_ms: 1,
+        },
+        source: None,
+        snapshot: None,
+        gate: None,
+        source_version: None,
+        step: BytesStep::Source,
+    };
+    let stale_read = GetObjectResult {
+        blob: aruna_core::stream::BackendStream::empty(),
+        location: None,
+        metadata: HashMap::new(),
+        info: aruna_core::structs::storage::object_read::ObjectInfo {
+            size: 4,
+            version_created_at: None,
+            etag: Some("\"v2\"".to_string()),
+            checksum_type:
+                aruna_core::structs::storage::multipart::MultipartChecksumType::FullObject,
+            hashes: HashMap::new(),
+            composite_hashes: HashMap::new(),
+            part_count: None,
+        },
+        source_metadata: None,
+        source_binding: None,
+        last_refresh: None,
+        version_id: Some(Ulid::from_bytes([10; 16])),
+        resolved_version_id: None,
+        resolved_range: None,
+        source_policies: Vec::new(),
+        served_source: None,
+        reference_bound: true,
+    };
+    assert_eq!(
+        bytes.next(child::<_, GetObjectError>(Ok(stale_read))),
+        Err(CopyObjectError::PreconditionFailed)
     );
 }
 
