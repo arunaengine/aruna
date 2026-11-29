@@ -446,6 +446,64 @@ pub async fn run_sync_root(
 ) -> Result<(), CliError> {
     Err(CliError::usage("sync root setup pending"))
 }
+async fn run_retry_loop(
+    state: Arc<ProviderState>,
+    receiver: &mut mpsc::UnboundedReceiver<PathBuf>,
+    shutdown: CancellationToken,
+) -> HashSet<PathBuf> {
+    let mut pending: HashSet<PathBuf> = HashSet::new();
+    let mut refresh = tokio::time::interval(REMOTE_REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    refresh.tick().await;
+    loop {
+        if pending.is_empty() {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                item = receiver.recv() => match item {
+                    Some(path) => {
+                        pending.insert(path);
+                    }
+                    None => break,
+                },
+                _ = refresh.tick() => {
+                    run_periodic_sync(&state, &mut pending).await;
+                    if pending.is_empty() {
+                        continue;
+                    }
+                }
+            }
+        }
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(RETRY_DELAY) => {}
+            _ = refresh.tick() => {
+                run_periodic_sync(&state, &mut pending).await;
+            }
+        }
+        while let Ok(path) = receiver.try_recv() {
+            pending.insert(path);
+        }
+        pending = flush_pending(&state, pending).await;
+    }
+    while let Ok(path) = receiver.try_recv() {
+        pending.insert(path);
+    }
+    flush_pending(&state, pending).await
+}
+
+async fn run_periodic_sync(state: &ProviderState, pending: &mut HashSet<PathBuf>) {
+    replay_pending_refreshes(state).await;
+    pending.extend(pending_rebind_paths(state));
+    pending.extend(pending_delete_paths(state));
+    pending.extend(pending_upload_paths(state));
+    if !state.backend.is_read_only() {
+        let (dirty, dirs, _) = scan_dirty_files(&state.sync_root);
+        record_populated_dirs(state, dirs);
+        pending.extend(dirty);
+    }
+    refresh_populated_dirs(state).await;
+}
+
 fn start_dir_watcher(root: PathBuf, sender: mpsc::UnboundedSender<PathBuf>) -> Option<DirWatcher> {
     let wide = encode_wide(root.as_os_str());
     let handle = match unsafe {
@@ -1415,6 +1473,14 @@ fn remove_stale_dir(state: &ProviderState, dir_path: &Path) -> bool {
     true
 }
 
+async fn flush_pending(state: &ProviderState, pending: HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let mut remaining = HashSet::new();
+    for path in pending {
+        remaining.extend(sync_local_file(state, &path).await);
+    }
+    remaining
+}
+
 fn pending_rebind_paths(state: &ProviderState) -> Vec<PathBuf> {
     state
         .pending_renames
@@ -1641,6 +1707,183 @@ fn build_placeholder_info(
         Result: HRESULT(0),
         CreateUsn: 0,
     }
+}
+
+unsafe extern "system" fn on_fetch_placeholders(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        let dir_path = full_path(info_ref);
+        let relative_folder = relative_dir(state, info_ref);
+
+        let entries = match state
+            .runtime
+            .block_on(state.backend.list_dir(&relative_folder))
+        {
+            Ok(list) => list,
+            Err(error) => {
+                eprintln!("warning: Cloud Files listing failed for '{relative_folder}': {error}");
+                complete_placeholders(info_ref, &mut [], STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                return;
+            }
+        };
+
+        // Always transfer the full directory listing before disabling on-demand population so
+        // single-name lookups never hide sibling entries.
+        let prepared = prepare_placeholders(entries, "*");
+        let wide_names: Vec<Vec<u16>> = prepared
+            .iter()
+            .map(|item| encode_wide(item.entry.name.as_ref()))
+            .collect();
+        let mut placeholders: Vec<CF_PLACEHOLDER_CREATE_INFO> = prepared
+            .iter()
+            .zip(wide_names.iter())
+            .map(|(item, wide_name)| {
+                build_placeholder_info(item, wide_name, state.backend.is_read_only())
+            })
+            .collect();
+
+        if complete_placeholders(info_ref, &mut placeholders, STATUS_SUCCESS) {
+            record_populated_dirs(state, std::iter::once(dir_path));
+        }
+    });
+}
+
+unsafe extern "system" fn on_fetch_data(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        let fetch = (*params).Anonymous.FetchData;
+        let offset = fetch.RequiredFileOffset.max(0) as u64;
+        let length = fetch.RequiredLength.max(0) as u64;
+        let file_size = info_ref.FileSize.max(0) as u64;
+        let transfer_key = info_ref.TransferKey;
+
+        let identity = match decode_identity(info_ref) {
+            Ok(id) if !id.is_dir => id,
+            _ => {
+                let _ = transfer_chunk(
+                    info_ref,
+                    &[],
+                    offset,
+                    length,
+                    STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                );
+                return;
+            }
+        };
+        let local_path = full_path(info_ref);
+        let matches_path = relative_to_root(&state.sync_root, &local_path)
+            .is_some_and(|rel| binding_matches(&identity, state.backend.prefix(), &rel));
+        if !matches_path {
+            let _ = transfer_chunk(
+                info_ref,
+                &[],
+                offset,
+                length,
+                STATUS_CLOUD_FILE_METADATA_CORRUPT,
+            );
+            return;
+        }
+
+        let chunks = plan_chunks(offset, length, file_size, HYDRATION_CHUNK);
+        if chunks.is_empty() {
+            let _ = transfer_chunk(info_ref, &[], offset, 0, STATUS_SUCCESS);
+            return;
+        }
+
+        let end = offset.saturating_add(length).min(file_size);
+        let total: i64 = chunks.iter().map(|chunk| chunk.length as i64).sum();
+        let mut completed: i64 = 0;
+        let Some(pinned_etag) = identity.etag.as_deref() else {
+            let _ = transfer_chunk(
+                info_ref,
+                &[],
+                offset,
+                end.saturating_sub(offset),
+                STATUS_CLOUD_FILE_METADATA_CORRUPT,
+            );
+            return;
+        };
+
+        for chunk in chunks {
+            let remaining = end.saturating_sub(chunk.offset);
+            if is_cancelled(state, transfer_key) {
+                clear_cancelled(state, transfer_key);
+                let _ = transfer_chunk(
+                    info_ref,
+                    &[],
+                    chunk.offset,
+                    remaining,
+                    STATUS_CLOUD_FILE_REQUEST_CANCELED,
+                );
+                return;
+            }
+            let data = match state.runtime.block_on(state.backend.fetch_range(
+                &identity.key,
+                pinned_etag,
+                chunk,
+            )) {
+                Ok(bytes) if bytes.len() as u64 == chunk.length => bytes,
+                Ok(_) => {
+                    let _ = transfer_chunk(
+                        info_ref,
+                        &[],
+                        chunk.offset,
+                        remaining,
+                        STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                    );
+                    return;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: Cloud Files hydration failed for '{}': {error}",
+                        identity.key
+                    );
+                    let _ = transfer_chunk(
+                        info_ref,
+                        &[],
+                        chunk.offset,
+                        remaining,
+                        STATUS_CLOUD_FILE_UNSUCCESSFUL,
+                    );
+                    return;
+                }
+            };
+            if !transfer_chunk(info_ref, &data, chunk.offset, chunk.length, STATUS_SUCCESS) {
+                clear_cancelled(state, transfer_key);
+                return;
+            }
+            completed += data.len() as i64;
+            let _ =
+                CfReportProviderProgress(info_ref.ConnectionKey, transfer_key, total, completed);
+        }
+        clear_cancelled(state, transfer_key);
+    });
+}
+
+unsafe extern "system" fn on_cancel_fetch(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        if let Ok(mut guard) = state.cancelled.lock() {
+            guard.insert((*info).TransferKey);
+        }
+    });
 }
 
 fn pending_delete_paths(state: &ProviderState) -> Vec<PathBuf> {
@@ -2460,6 +2703,65 @@ async fn reconcile_source(state: &ProviderState, key: &str, rebind: &PendingRebi
             RebindState::Retry
         }
     }
+}
+
+unsafe extern "system" fn on_close_file(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        if state.backend.is_read_only() {
+            return;
+        }
+        if (*params)
+            .Anonymous
+            .CloseCompletion
+            .Flags
+            .contains(CF_CALLBACK_CLOSE_COMPLETION_FLAG_DELETED)
+        {
+            return;
+        }
+        let local_path = full_path(info_ref);
+        for failed in state.runtime.block_on(sync_local_file(state, &local_path)) {
+            let _ = state.retry_sender.send(failed);
+        }
+    });
+}
+
+/// Reconciles any pending rename or delete journal for `local_path`, then uploads dirty bytes.
+/// Returns any local paths that still need a later retry.
+async fn sync_local_file(state: &ProviderState, local_path: &Path) -> Vec<PathBuf> {
+    let mut failed = Vec::new();
+    if let Some(delete_key) = find_delete_path(state, local_path) {
+        let _lock = path_lock(state, local_path).lock_owned().await;
+        if !reconcile_delete(state, &delete_key).await {
+            return vec![local_path.to_path_buf()];
+        }
+    }
+    if let Some((rebind_key, source_path, target_path)) = find_rebind_path(state, local_path) {
+        let _locks = lock_paths(state, &source_path, &target_path).await;
+        match reconcile_rebind(state, &rebind_key).await {
+            RebindState::Retry => return vec![local_path.to_path_buf()],
+            RebindState::Done { dirty } => {
+                drop(_locks);
+                if let Some(dirty_path) = dirty
+                    && path_key(&dirty_path) != path_key(local_path)
+                    && !state.backend.is_read_only()
+                    && !sync_plain_file(state, &dirty_path).await
+                {
+                    failed.push(dirty_path);
+                }
+            }
+        }
+    }
+    if !sync_plain_file(state, local_path).await {
+        failed.push(local_path.to_path_buf());
+    }
+    failed
 }
 
 fn pending_upload_paths(state: &ProviderState) -> Vec<PathBuf> {
