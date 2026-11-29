@@ -373,8 +373,343 @@ impl CloudBackend {
         Ok(collected.into_bytes().to_vec())
     }
 
+    /// Uploads a local snapshot file to `key` under a conditional guard (`If-None-Match: *` for
+    /// new files or `If-Match: <etag>` for updates) so concurrent remote edits are never clobbered.
+    pub async fn upload_file(
+        &self,
+        key: &str,
+        local_path: &Path,
+        condition: PutPrecondition,
+    ) -> UploadOutcome {
+        if self.read_only {
+            return UploadOutcome::Failed(CliError::usage("mount is read-only"));
+        }
+        if let PutPrecondition::IfMatch(ref etag) = condition
+            && !is_strong_etag(etag)
+        {
+            return UploadOutcome::Failed(CliError::usage(format!(
+                "conditional upload of {key} requires a strong ETag"
+            )));
+        }
+        let body = match ByteStream::from_path(local_path).await {
+            Ok(body) => body,
+            Err(error) => return UploadOutcome::Failed(CliError::Io(std::io::Error::other(error))),
+        };
+        let client = match self.client().await {
+            Ok(client) => client,
+            Err(error) => return UploadOutcome::Failed(error),
+        };
+        let mut request = client.put_object().bucket(&self.bucket).key(key).body(body);
+        request = match condition {
+            PutPrecondition::IfNoneMatch => request.if_none_match("*"),
+            PutPrecondition::IfMatch(etag) => request.if_match(etag),
+        };
+        match request
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new()
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+            )
+            .send()
+            .await
+        {
+            Ok(output) => match output
+                .e_tag()
+                .filter(|etag| is_strong_etag(etag))
+                .map(str::to_string)
+            {
+                Some(etag) => UploadOutcome::Uploaded(etag),
+                None => UploadOutcome::Failed(CliError::S3(format!(
+                    "upload of {key} returned no strong ETag"
+                ))),
+            },
+            Err(error) => {
+                let status = error.raw_response().map(|raw| raw.status().as_u16());
+                let mapped = s3_error(error);
+                if status == Some(412) {
+                    UploadOutcome::Conflict(mapped)
+                } else {
+                    UploadOutcome::Failed(mapped)
+                }
+            }
+        }
+    }
+
+    /// Deletes one object in S3 unconditionally.
+    pub async fn delete_object(&self, key: &str) -> Result<(), CliError> {
+        if self.read_only {
+            return Err(CliError::usage("mount is read-only"));
+        }
+        let client = self.client().await?;
+        client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(())
+    }
+
+    /// Deletes `key` only while its current live ETag still matches `expected_etag`.
+    pub async fn delete_if_match(&self, key: &str, expected_etag: &str) -> Result<(), CliError> {
+        if self.read_only {
+            return Err(CliError::usage("mount is read-only"));
+        }
+        if !is_strong_etag(expected_etag) {
+            return Err(CliError::usage(format!(
+                "conditional delete of {key} requires a strong ETag"
+            )));
+        }
+        let client = self.client().await?;
+        client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(expected_etag)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        Ok(())
+    }
+
+    /// Inspects whether `prefix` is empty and captures the exact strong ETag and head version ID
+    /// of any folder marker present at `prefix` without mutating S3.
+    pub async fn inspect_empty_dir(&self, prefix: &str) -> Result<DirState, CliError> {
+        let client = self.client().await?;
+        let page = client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(2)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        let mut has_marker = false;
+        for object in page.contents() {
+            let Some(key) = object.key() else {
+                continue;
+            };
+            if key == prefix {
+                has_marker = true;
+            } else {
+                return Ok(DirState::NonEmpty);
+            }
+        }
+        if !has_marker {
+            return Ok(DirState::EmptyNoMarker);
+        }
+        self.head_marker(prefix).await
+    }
+
+    async fn head_marker(&self, prefix: &str) -> Result<DirState, CliError> {
+        let client = self.client().await?;
+        match client
+            .head_object()
+            .bucket(&self.bucket)
+            .key(prefix)
+            .send()
+            .await
+        {
+            Ok(head) => {
+                let etag = head
+                    .e_tag()
+                    .filter(|etag| is_strong_etag(etag))
+                    .map(str::to_string);
+                let version_id = head
+                    .version_id()
+                    .filter(|id| !id.is_empty() && *id != "null")
+                    .map(str::to_string);
+                match (etag, version_id) {
+                    (Some(etag), Some(version_id)) => {
+                        Ok(DirState::EmptyWithMarker { etag, version_id })
+                    }
+                    _ => Ok(DirState::EmptyWeakMarker),
+                }
+            }
+            Err(error)
+                if error
+                    .as_service_error()
+                    .is_some_and(|err| err.is_not_found())
+                    || error.raw_response().map(|raw| raw.status().as_u16()) == Some(404) =>
+            {
+                Ok(DirState::EmptyNoMarker)
+            }
+            Err(error) => Err(s3_error(error)),
+        }
+    }
+
+    /// Deletes an empty folder marker at `prefix` only while no children exist and the marker's
+    /// live ETag and head version ID both still match; never issues an unconditional delete.
+    pub async fn delete_dir_matched(
+        &self,
+        prefix: &str,
+        expected_etag: &str,
+        expected_version: &str,
+    ) -> Result<DeleteMatch, CliError> {
+        if self.read_only {
+            return Err(CliError::usage("mount is read-only"));
+        }
+        if !is_strong_etag(expected_etag) || expected_version.is_empty() {
+            return Err(CliError::usage(format!(
+                "conditional folder delete of {prefix} requires a strong ETag and version ID"
+            )));
+        }
+        let client = self.client().await?;
+        let page = client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(prefix)
+            .max_keys(2)
+            .send()
+            .await
+            .map_err(s3_error)?;
+        for object in page.contents() {
+            if object.key().is_some_and(|key| key != prefix) {
+                return Ok(DeleteMatch::Mismatch);
+            }
+        }
+        self.delete_guarded(prefix, expected_etag, Some(expected_version))
+            .await
+    }
+
+    /// Deletes `key` only while its live ETag matches `expected_etag`, classifying 404 and 412.
+    pub async fn delete_matched(
+        &self,
+        key: &str,
+        expected_etag: &str,
+    ) -> Result<DeleteMatch, CliError> {
+        self.delete_guarded(key, expected_etag, None).await
+    }
+
+    async fn delete_guarded(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        expected_version: Option<&str>,
+    ) -> Result<DeleteMatch, CliError> {
+        if self.read_only {
+            return Err(CliError::usage("mount is read-only"));
+        }
+        if !is_strong_etag(expected_etag) {
+            return Err(CliError::usage(format!(
+                "conditional delete of {key} requires a strong ETag"
+            )));
+        }
+        let client = self.client().await?;
+        let req = client
+            .delete_object()
+            .bucket(&self.bucket)
+            .key(key)
+            .if_match(expected_etag);
+        let outcome = if let Some(version) = expected_version {
+            let version = version.to_string();
+            req.customize()
+                .mutate_request(move |http_req| {
+                    http_req
+                        .headers_mut()
+                        .insert(HEAD_VERSION_HEADER, version.clone());
+                })
+                .send()
+                .await
+        } else {
+            req.send().await
+        };
+        match outcome {
+            Ok(_) => Ok(DeleteMatch::Deleted),
+            Err(error) => match error.raw_response().map(|raw| raw.status().as_u16()) {
+                Some(404) => Ok(DeleteMatch::Missing),
+                Some(412) => Ok(DeleteMatch::Mismatch),
+                _ => Err(s3_error(error)),
+            },
+        }
+    }
+
+    /// Copies `old_key` (matching `expected_etag`) to `new_key` only when `new_key` is absent.
+    pub async fn copy_create(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        expected_etag: &str,
+    ) -> CopyOutcome {
+        if self.read_only {
+            return CopyOutcome::Refused(CliError::usage("mount is read-only"));
+        }
+        if !is_strong_etag(expected_etag) {
+            return CopyOutcome::Refused(CliError::usage(format!(
+                "rename of {old_key} requires a strong source ETag"
+            )));
+        }
+        if old_key == new_key {
+            return CopyOutcome::Created(expected_etag.to_string());
+        }
+        let client = match self.client().await {
+            Ok(client) => client,
+            Err(error) => return CopyOutcome::Uncertain(error),
+        };
+        match client
+            .copy_object()
+            .bucket(&self.bucket)
+            .key(new_key)
+            .copy_source(encode_copy_source(&self.bucket, old_key))
+            .copy_source_if_match(expected_etag)
+            .if_none_match("*")
+            .customize()
+            .config_override(
+                aws_sdk_s3::config::Builder::new()
+                    .retry_config(aws_sdk_s3::config::retry::RetryConfig::disabled()),
+            )
+            .send()
+            .await
+        {
+            Ok(output) => match output
+                .copy_object_result()
+                .and_then(|result| result.e_tag())
+                .filter(|etag| is_strong_etag(etag))
+                .map(str::to_string)
+            {
+                Some(etag) => CopyOutcome::Created(etag),
+                None => CopyOutcome::Uncertain(CliError::S3(format!(
+                    "copy to {new_key} returned no strong ETag"
+                ))),
+            },
+            Err(error) => {
+                let status = error.raw_response().map(|raw| raw.status().as_u16());
+                let mapped = s3_error(error);
+                if status.is_some_and(|code| (400..500).contains(&code)) {
+                    CopyOutcome::Refused(mapped)
+                } else {
+                    CopyOutcome::Uncertain(mapped)
+                }
+            }
+        }
+    }
+
+    /// Renames one object via destination-fenced `CopyObject` followed by ETag-fenced
+    /// `DeleteObject`, so neither a concurrent destination nor source write is clobbered.
+    pub async fn rename_object(
+        &self,
+        old_key: &str,
+        new_key: &str,
+        expected_etag: &str,
+    ) -> Result<String, CliError> {
+        let new_etag = match self.copy_create(old_key, new_key, expected_etag).await {
+            CopyOutcome::Created(etag) => etag,
+            CopyOutcome::Refused(error) | CopyOutcome::Uncertain(error) => return Err(error),
+        };
+        if old_key != new_key {
+            self.delete_if_match(old_key, expected_etag).await?;
+        }
+        Ok(new_etag)
+    }
+
+    /// Revokes any owned S3 session on unmount.
+    pub async fn close(self) {
+        self.source.into_inner().close().await;
+    }
 }
 
+/// Extracts the immediate single-component child name below `prefix`.
 pub fn child_name(full_key: &str, prefix: &str) -> Option<String> {
     let rest = full_key.strip_prefix(prefix)?;
     let trimmed = rest.trim_end_matches('/');
@@ -395,3 +730,23 @@ pub fn encode_copy_source(bucket: &str, key: &str) -> String {
     format!("{bucket}/{encoded_key}")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_child_names() {
+        assert_eq!(child_name("raw/a.txt", "raw/").as_deref(), Some("a.txt"));
+        assert_eq!(child_name("raw/sub/", "raw/").as_deref(), Some("sub"));
+        assert_eq!(child_name("raw/", "raw/"), None);
+        assert_eq!(child_name("raw/sub/deep.txt", "raw/"), None);
+    }
+
+    #[test]
+    fn encodes_copy_sources() {
+        assert_eq!(
+            encode_copy_source("lab-data", "raw/run 1/file+2.csv"),
+            "lab%2Ddata/raw/run%201/file%2B2%2Ecsv"
+        );
+    }
+}
