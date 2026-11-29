@@ -46,7 +46,7 @@ use aruna_ops_data::s3::session::touch::{TouchS3Config, TouchS3Operation};
 use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 use aruna_ops_data::transfer::admit_query::{AdmitQueryError, AdmitQueryOperation, QueryRequest};
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
-use aruna_ops_identity::auth::error::AuthorizeError;
+use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_work::jobs::workflow::input_view::view_job;
 use aruna_runner::driver::{DriverContext, drive, drive_retry};
@@ -421,12 +421,15 @@ fn is_listing_operation(operation_name: &str) -> bool {
 }
 
 /// Maps an authorization failure to an S3 error, keeping RBAC and policy denials
-/// indistinguishable and control-plane failures fail-closed. Exhausted
-/// transaction-cleanup capacity is retryable, so it stays a `SlowDown`.
+/// indistinguishable and control-plane failures fail-closed. Exhausted transaction-cleanup
+/// capacity and unreadable policy state may clear, so they answer as retryable.
 pub(super) fn map_authorize_error(error: AuthorizeError) -> s3s::S3Error {
     match error {
         AuthorizeError::Storage(StorageError::CleanupCapacity) => {
             s3_error!(SlowDown, "Reduce your request rate")
+        }
+        AuthorizeError::Policy(PolicyEnforcementError::Unavailable(_)) => {
+            s3_error!(ServiceUnavailable, "Policy state is unavailable")
         }
         AuthorizeError::CheckFailed(_) | AuthorizeError::Storage(_) => {
             s3_error!(InternalError, "Failed to check permissions")
@@ -1292,6 +1295,19 @@ fn query_context(built: AuthContext, grant: Option<&QueryGrant>) -> S3Result<Aut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_outages_retryable() {
+        // A policy that denies reads like any denial; unreadable policy state may clear.
+        let code = |error| map_authorize_error(error).code().as_str().to_string();
+        let down = AuthorizeError::Policy(PolicyEnforcementError::Unavailable("down".into()));
+        assert_eq!(code(down), "ServiceUnavailable");
+        let denied = AuthorizeError::Policy(PolicyEnforcementError::Denied {
+            name: "closed".into(),
+            reason: "no".into(),
+        });
+        assert_eq!(code(denied), "AccessDenied");
+    }
 
     #[test]
     fn queries_keep_session() {

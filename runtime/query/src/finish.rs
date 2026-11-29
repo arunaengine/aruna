@@ -306,6 +306,12 @@ mod tests {
         };
         let error = ParquetError::External(Box::new(missing));
         assert!(matches!(footer_error("a", error), QueryError::Refused(_)));
+        let denied = object_store::Error::PermissionDenied {
+            path: "data/a.parquet".into(),
+            source: "a policy denies it".into(),
+        };
+        let error = ParquetError::External(Box::new(denied));
+        assert!(matches!(footer_error("a", error), QueryError::Refused(_)));
         let broken = ParquetError::General("bad magic".into());
         assert!(matches!(footer_error("a", broken), QueryError::Refused(_)));
     }

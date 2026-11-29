@@ -13,7 +13,7 @@ use aruna_core::query::{
 use futures::TryStreamExt;
 use object_store::ObjectStore;
 
-use crate::catalog::{open_table, table_files};
+use crate::catalog::{open_table, read_error, table_files};
 use crate::job::{JOB_PROTOCOL, JobSource, JobSpec, JobTable, JobTask, StagedInput};
 use crate::wire::WireTask;
 
@@ -193,8 +193,13 @@ async fn scan_plan(
     let base = table.metadata().current_snapshot_id();
     let base = base.ok_or_else(|| refused("the table has no snapshot to compact"))?;
     let scan = table.scan().snapshot_id(base).build().map_err(broken)?;
-    let tasks = scan.plan_files().await.map_err(broken)?.try_collect().await;
-    let tasks: Vec<_> = tasks.map_err(broken)?;
+    let tasks = scan
+        .plan_files()
+        .await
+        .map_err(read_error)?
+        .try_collect()
+        .await;
+    let tasks: Vec<_> = tasks.map_err(read_error)?;
     if tasks.is_empty() {
         return Err(refused("the table has no data files to compact"));
     }

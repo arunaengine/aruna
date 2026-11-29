@@ -53,12 +53,17 @@ fn broken(error: impl std::fmt::Display) -> QueryError {
 }
 
 /// Whether `error` came from an object store request that may succeed later: any store error
-/// but a missing object.
+/// but a missing object or a confirmed denial.
 pub(crate) fn store_outage(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
         if let Some(store) = error.downcast_ref::<object_store::Error>() {
-            return !matches!(store, object_store::Error::NotFound { .. });
+            return !matches!(
+                store,
+                object_store::Error::NotFound { .. }
+                    | object_store::Error::PermissionDenied { .. }
+                    | object_store::Error::Unauthenticated { .. }
+            );
         }
         current = error.source();
     }
@@ -314,6 +319,12 @@ mod tests {
             source: "gone".into(),
         };
         let read = crate::storage::store_error(missing);
+        assert!(matches!(read_error(read), QueryError::Failed(_)));
+        let denied = object_store::Error::PermissionDenied {
+            path: "metadata/1.json".into(),
+            source: "a policy denies it".into(),
+        };
+        let read = crate::storage::store_error(denied);
         assert!(matches!(read_error(read), QueryError::Failed(_)));
         let parse = iceberg::Error::new(iceberg::ErrorKind::DataInvalid, "not avro");
         assert!(matches!(read_error(parse), QueryError::Failed(_)));
