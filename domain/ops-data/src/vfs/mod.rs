@@ -6,6 +6,7 @@
 pub mod hosts;
 pub mod mounts;
 pub mod stages;
+pub mod closes;
 pub mod handles;
 pub mod io;
 pub mod mutate;
