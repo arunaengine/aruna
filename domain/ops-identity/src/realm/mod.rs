@@ -10,6 +10,7 @@ pub mod claim_admin;
 mod commit_retry;
 pub mod create_realm;
 pub mod ensure_config;
+pub mod feature_gate;
 pub mod get_nodes;
 pub mod load_config;
 pub mod mutate_placement;

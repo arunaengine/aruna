@@ -180,6 +180,8 @@ struct Interfaces {
     shutdown_token: CancellationToken,
     // Present only on a user node: the owner's local wipe latch.
     device_wipe: Option<Arc<DeviceWipe>>,
+    // Present when ARUNA_VFS_SMB_TUNNEL is enabled on this node.
+    smb_tunnel: Option<Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>>,
 }
 
 /// Outbound assistant provider connections. The client is built once with its
@@ -294,6 +296,13 @@ impl ServerState {
             .net_handle
             .as_ref()
             .map_or_else(Default::default, |net| net.download_gauge().clone());
+        let driver_ctx = if driver_ctx.jobs_runtime.is_none() {
+            let mut ctx = (*driver_ctx).clone();
+            ctx.jobs_runtime = Some(jobs_runtime.clone());
+            Arc::new(ctx)
+        } else {
+            driver_ctx
+        };
         let state = Self {
             driver_ctx,
             jobs_runtime,
@@ -320,6 +329,7 @@ impl ServerState {
                 management_urls: Arc::new(RwLock::new(ManagementUrlCache::default())),
                 shutdown_token: CancellationToken::new(),
                 device_wipe: None,
+                smb_tunnel: None,
             },
             assistant: AssistantConnections {
                 proxy_enabled: true,
@@ -356,6 +366,18 @@ impl ServerState {
 
     pub fn device_wipe(&self) -> Option<&Arc<DeviceWipe>> {
         self.interfaces.device_wipe.as_ref()
+    }
+
+    pub fn with_smb_tunnel(
+        mut self,
+        tunnel: Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>,
+    ) -> Self {
+        self.interfaces.smb_tunnel = Some(tunnel);
+        self
+    }
+
+    pub fn smb_tunnel(&self) -> Option<&Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>> {
+        self.interfaces.smb_tunnel.as_ref()
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {

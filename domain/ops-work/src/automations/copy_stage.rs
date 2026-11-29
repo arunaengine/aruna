@@ -34,7 +34,7 @@ use byteview::ByteView;
 use ulid::Ulid;
 
 use super::limits::CountUsageOperation;
-use super::{AutoError, allowed, authorize_path, automation_auth_for};
+use super::{AutomationError, allowed, authorize_path, automation_auth_for};
 use crate::plugins::intents::{Begun, begin_in, row_key_in, settled_row_in, unknown_row_in};
 use crate::plugins::rows::{StoreError, delete_call};
 
@@ -183,7 +183,7 @@ impl CopyStageOp {
         firing: Firing,
         stage_idx: usize,
         local: (NodeId, RealmId),
-    ) -> Result<Self, AutoError> {
+    ) -> Result<Self, AutomationError> {
         let (stage_name, from_stage, file, dest_bucket, dest_template, allow_downgrade) =
             match firing.spec.stages.get(stage_idx) {
                 Some(stage) => match &stage.kind {
@@ -201,9 +201,9 @@ impl CopyStageOp {
                         dest_template.clone(),
                         *allow_downgrade,
                     ),
-                    _ => return Err(AutoError::Invalid("stage is not a copy stage".into())),
+                    _ => return Err(AutomationError::Invalid("stage is not a copy stage".into())),
                 },
-                None => return Err(AutoError::Invalid("missing copy stage".into())),
+                None => return Err(AutomationError::Invalid("missing copy stage".into())),
             };
         let done = firing.stages[stage_idx].receipt.copied.len();
         let item = collect_sources(&firing, &from_stage, file.as_deref())
@@ -247,7 +247,7 @@ impl CopyStageOp {
 
 impl Operation for CopyStageOp {
     type Output = StageOutcome;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -257,12 +257,12 @@ impl Operation for CopyStageOp {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<StageOutcome>, AutoError> {
+    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
         let Some(item) = &self.item else {
             return Ok(Next::Done(StageOutcome::CopiedAll));
         };
         let auth = automation_auth_for(&self.auto, &self.spec, self.local.1)
-            .ok_or_else(|| AutoError::Conflict("automation has no active account".into()))?;
+            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
         self.auth = Some(auth);
         let intent = call_intent(
             item.ordinal,
@@ -279,13 +279,13 @@ impl Operation for CopyStageOp {
         Ok(Next::Call(IoCall::child(begin)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
         let item = self.item.clone().ok_or(IoError::Unfinished)?;
         let intent = self.intent.clone().ok_or(IoError::Unfinished)?;
         match std::mem::replace(&mut self.step, CopyStep::Begin) {
             CopyStep::Begin => match result
                 .child::<Begun, StoreError>()?
-                .map_err(|e| AutoError::Storage(e.detail()))?
+                .map_err(|e| AutomationError::Storage(e.detail()))?
             {
                 Begun::Fresh => {
                     let read = GetBucketOperation::new(item.src_bucket);
@@ -294,7 +294,7 @@ impl Operation for CopyStageOp {
                 }
                 Begun::Settled(reply) => {
                     let copied: CopiedFile = serde_json::from_str(&reply)
-                        .map_err(|err| AutoError::Storage(err.to_string()))?;
+                        .map_err(|err| AutomationError::Storage(err.to_string()))?;
                     Ok(Next::Done(StageOutcome::Progress(copied)))
                 }
                 Begun::Changed => Ok(Next::Done(StageOutcome::NeedsAttention(
@@ -436,7 +436,7 @@ impl Operation for CopyStageOp {
                 )))
             }
             CopyStep::Count(dest_key, bytes) => {
-                if let Err(err) = result.child::<(), AutoError>()? {
+                if let Err(err) = result.child::<(), AutomationError>()? {
                     return Ok(self.drop_intent(&intent, err.to_string()));
                 }
                 let dest_info = self.dest_info.as_ref().ok_or(IoError::Unfinished)?;
@@ -451,7 +451,7 @@ impl Operation for CopyStageOp {
                     bytes,
                 };
                 let encoded = postcard::to_allocvec(&planned)
-                    .map_err(|err| AutoError::Storage(err.to_string()))?;
+                    .map_err(|err| AutomationError::Storage(err.to_string()))?;
                 let plan_row = (
                     AUTOMATION_RUNS_KEYSPACE.to_string(),
                     copy_plan_key(self.stage_id, item.ordinal),
@@ -503,10 +503,10 @@ impl Operation for CopyStageOp {
                         bytes: res.size.max(planned.bytes),
                     };
                     let reply = serde_json::to_string(&copied)
-                        .map_err(|e| AutoError::Storage(e.to_string()))?;
+                        .map_err(|e| AutomationError::Storage(e.to_string()))?;
                     let row =
                         settled_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &intent, reply)
-                            .map_err(|e| AutoError::Storage(e.detail()))?;
+                            .map_err(|e| AutomationError::Storage(e.detail()))?;
                     self.step = CopyStep::Settle(Box::new(copied));
                     Ok(Next::Call(IoCall::Write(vec![row])))
                 }
@@ -529,7 +529,7 @@ impl Operation for CopyStageOp {
                     let msg = err.to_string();
                     let row =
                         unknown_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &intent, &msg)
-                            .map_err(|e| AutoError::Storage(e.detail()))?;
+                            .map_err(|e| AutomationError::Storage(e.detail()))?;
                     self.step = CopyStep::MarkUnknown(msg, planned);
                     Ok(Next::Call(IoCall::Write(vec![row])))
                 }

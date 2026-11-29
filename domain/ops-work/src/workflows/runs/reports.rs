@@ -992,3 +992,7 @@ fn escape(text: &str) -> String {
     .replace('"', "&quot;")
     .replace('\'', "&#39;")
 }
+
+#[cfg(test)]
+#[path = "reports_tests.rs"]
+mod tests;

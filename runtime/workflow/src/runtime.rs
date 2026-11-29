@@ -152,6 +152,7 @@ impl WorkflowHost for WorkflowRuntime {
                     .await;
                 WorkflowAnswer::Closed(closed.or(Ok(())))
             }
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }

@@ -119,6 +119,7 @@ mod test {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         let realm_id = RealmId([3u8; 32]);
@@ -291,6 +292,7 @@ mod test {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         let realm_id = RealmId([0u8; 32]);

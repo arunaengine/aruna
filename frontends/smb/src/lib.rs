@@ -32,4 +32,4 @@ pub use backend::{
     WriteRequest,
 };
 pub use ntlm::MicPolicy;
-pub use server::{SmbConfig, SmbServer, SmbServerError, SmbServerHandle};
+pub use server::{SmbConfig, SmbServer, SmbServerError, SmbServerHandle, SmbTunnel, TunnelError};

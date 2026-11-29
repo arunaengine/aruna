@@ -323,6 +323,7 @@ async fn setup_bucket(realm_id: RealmId, owner: UserId) -> (TempDir, Arc<ServerS
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             }),
             realm_id,
             node_id(),

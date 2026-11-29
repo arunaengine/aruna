@@ -10,8 +10,8 @@ use aruna_core::keyspaces::{
     IMPORTED_OBJECT_KEYSPACE,
 };
 use aruna_core::structs::storage::backend_import::{
-    ImportedObject, PlainPath, WriteIntent, import_key, intent_key, object_key, tagged_path,
-    version_key,
+    ImportedObject, PlainPath, WriteIntent, WritePrecondition, import_key, intent_key, object_key,
+    tagged_path, version_key,
 };
 use aruna_core::structs::storage::blob::ResolvedBackend;
 use aruna_core::structs::storage::distribution::hint::mint_version;
@@ -69,7 +69,6 @@ impl PutObjectOperation {
     /// A same-name write first looks at the path; no lock is held.
     pub(super) fn start_plain(&mut self, target: PlainTarget, resolved: ResolvedBackend) -> Turn {
         self.adopted = true;
-        let (same_name, path) = (target.same_name, target.path.clone());
         let owner = owner_call(&target);
         self.plain = Some(PlainWrite {
             // Only a record proves a mapped path the key's own.
@@ -79,8 +78,86 @@ impl PutObjectOperation {
             version: None,
             etag: None,
         });
-        if !same_name {
+        if self.create_only || self.if_match.is_some() {
+            let request = &self.config.request;
+            let key = BlobHeadKey::new(&request.bucket, &request.key).to_bytes()?;
+            return self.call(
+                PutObjectState::CheckCreateHead,
+                read_row(BLOB_HEAD_KEYSPACE, key),
+            );
+        }
+        self.continue_plain()
+    }
+
+    pub(super) fn create_head_read(&mut self, value: Option<Value>) -> Turn {
+        let Some(bytes) = value else {
+            if self.if_match.is_some() {
+                return Err(PutObjectError::PreconditionFailed);
+            }
+            return self.continue_plain();
+        };
+        let pointer = CurrentVersionPointer::from_bytes(bytes.as_ref())?;
+        let key = self.version_key(pointer.version_id).to_bytes()?;
+        self.call(
+            PutObjectState::CheckCreateLiveness,
+            read_row(BLOB_VERSIONS_KEYSPACE, key),
+        )
+    }
+
+    pub(super) fn create_liveness_read(&mut self, value: Option<Value>) -> Turn {
+        let head = value.and_then(|bytes| BlobVersion::from_bytes(bytes.as_ref()).ok());
+        let live = head.as_ref().is_some_and(|version| !version.is_deleted());
+        if self.create_only && live {
+            return Err(PutObjectError::ObjectExists);
+        }
+        if let Some(expected) = self.if_match.as_ref() {
+            if !live || matches!(expected, DeleteIfMatch::Weak) {
+                return Err(PutObjectError::PreconditionFailed);
+            }
+            if matches!(expected, DeleteIfMatch::Strong(_)) {
+                if let Some(location_key) = head.as_ref().and_then(BlobVersion::location_key) {
+                    let read = read_row(BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes());
+                    return self.call(PutObjectState::CheckCreateLocation, read);
+                }
+                let ref_etag = match head.as_ref().map(|version| &version.state) {
+                    Some(BlobVersionState::Reference {
+                        cached_metadata, ..
+                    }) => cached_metadata.etag.as_deref(),
+                    _ => None,
+                };
+                if !expected.matches(ref_etag) {
+                    return Err(PutObjectError::PreconditionFailed);
+                }
+            }
+        }
+        self.continue_plain()
+    }
+
+    pub(super) fn create_location_read(&mut self, value: Option<Value>) -> Turn {
+        let actual = value
+            .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
+            .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+        if let Some(expected) = self.if_match.as_ref()
+            && !expected.matches(actual.as_deref())
+        {
+            return Err(PutObjectError::PreconditionFailed);
+        }
+        self.continue_plain()
+    }
+
+    fn continue_plain(&mut self) -> Turn {
+        let plain = self
+            .plain
+            .as_ref()
+            .ok_or(PutObjectError::InvalidOperationState)?;
+        let (same_name, path) = (plain.target.same_name, plain.target.path.clone());
+        let folder_create = self.create_only && path.ends_with('/');
+        let owner = owner_call(&plain.target);
+        if !same_name && !folder_create {
             return self.write_plain(path, false);
+        }
+        if folder_create {
+            return self.stat_plain();
         }
         match owner {
             Some(read) => self.call(PutObjectState::ReadPlainOwner, read),
@@ -112,8 +189,15 @@ impl PutObjectOperation {
         };
         match event.into_blob() {
             Ok(BlobEvent::PlainStat { exists, version }) => {
-                let (path, replaces) = (&plain.target.path, version.is_some() && plain.owned);
-                let (path, if_not_exists) = same_name_path(path, id, exists, replaces);
+                if self.create_only && exists {
+                    return Err(PutObjectError::ObjectExists);
+                }
+                if self.create_only && plain.target.path.ends_with('/') {
+                    return self.write_plain(plain.target.path.clone(), true);
+                }
+                let replaces = !self.create_only && version.is_some() && plain.owned;
+                let (path, if_not_exists) =
+                    same_name_path(&plain.target.path, id, exists, replaces);
                 self.write_plain(path, if_not_exists)
             }
             Ok(BlobEvent::Error(error)) => Err(PutObjectError::BlobWriteFailed(error)),
@@ -130,6 +214,9 @@ impl PutObjectOperation {
         let intent = self.plain_intent();
         let import_id = plain.target.import_id;
         let keys = intent_keys(import_id, &path, ulid, if_not_exists);
+        let exact = self.create_only
+            && (plain.target.same_name || path.ends_with('/'))
+            && path == plain.target.path;
         let write = Effect::blob(BlobEffect::WritePlain {
             resolved: plain.resolved.clone(),
             plain: PlainPath {
@@ -137,7 +224,7 @@ impl PutObjectOperation {
                 ulid,
                 version_id: ulid,
                 if_not_exists,
-                exact: false,
+                exact,
             },
             created_by: self.config.user_id,
             blob,
@@ -169,7 +256,68 @@ impl PutObjectOperation {
             created_by: self.config.user_id,
             written: None,
             mover: None,
+            condition: WritePrecondition {
+                create_only: self.create_only,
+                if_match: self.if_match.clone(),
+            },
+            refused: false,
         })
+    }
+
+    /// Marks the written intent refused on disk once foreground publication rejects the write's
+    /// precondition so backend import recovery never promotes or resurrects a refused write.
+    pub(super) fn mark_refused_intent(
+        &mut self,
+        error: PutObjectError,
+    ) -> Result<Turn, PutObjectError> {
+        if self.written_intent.is_empty() {
+            return Err(error);
+        }
+        let (Some(mut intent), Some(rule), Some(plain)) =
+            (self.plain_intent(), self.rule_fence(), self.plain.as_ref())
+        else {
+            return Err(error);
+        };
+        intent.written = self
+            .get_written_location()
+            .and_then(|written| written.get_blake3())
+            .and_then(|hash| hash.try_into().ok());
+        intent.refused = true;
+        let mut keys = self.written_intent.clone();
+        if let Some(written) = self.get_written_location() {
+            let written_key = intent_key(
+                plain.target.import_id,
+                &written.backend_path,
+                intent.version_id,
+            );
+            if !keys.contains(&written_key) {
+                keys.push(written_key);
+            }
+        }
+        let rows = match intent_rows(&keys, &intent) {
+            Ok(rows) => rows,
+            Err(conv) => return Ok(Err(conv.into())),
+        };
+        self.refused_error = Some(error);
+        let fence = IoCall::child(FencedWrite::new(rule, rows));
+        Ok(self.call(PutObjectState::MarkRefusedIntent, fence))
+    }
+
+    pub(super) fn refused_intent_written(&mut self, result: IoResult) -> Turn {
+        match result.child::<Fenced, StorageError>()? {
+            Ok(Fenced::Written) => self.call(PutObjectState::SyncRefusedIntent, IoCall::Sync),
+            Ok(Fenced::RuleGone) => {
+                self.state = PutObjectState::Error;
+                Err(self
+                    .refused_error
+                    .take()
+                    .unwrap_or(PutObjectError::PreconditionFailed))
+            }
+            Err(error) => {
+                self.state = PutObjectState::Error;
+                Err(error.into())
+            }
+        }
     }
 
     /// Records the hash of the written bytes in the intent of the path they reached. A lost
@@ -227,7 +375,11 @@ impl PutObjectOperation {
     /// write fails as taken once the intents are gone for good.
     pub(super) fn drop_intent(&mut self) -> Turn {
         if self.written_intent.is_empty() {
-            return Err(PutObjectError::BlobWriteFailed(BlobError::PathTaken));
+            return Err(if self.create_only {
+                PutObjectError::ObjectExists
+            } else {
+                PutObjectError::BlobWriteFailed(BlobError::PathTaken)
+            });
         }
         let space = IMPORT_INTENT_KEYSPACE.to_string();
         let deletes = (self.written_intent.iter()).map(|key| (space.clone(), key.clone()));
@@ -416,9 +568,10 @@ impl PutObjectOperation {
         let expected = guards.iter().map(|(_, _, value)| value);
         if seen.len() != guards.len() || !seen.iter().eq(expected) {
             // Another rule recorded the written path, so the file there is its own.
-            return Err(match self.import_rows.is_some() {
-                true => PutObjectError::HeadChanged,
-                false => PutObjectError::BlobWriteFailed(BlobError::PathTaken),
+            return Err(match (self.import_rows.is_some(), self.create_only) {
+                (true, _) => PutObjectError::HeadChanged,
+                (false, true) => PutObjectError::ObjectExists,
+                (false, false) => PutObjectError::BlobWriteFailed(BlobError::PathTaken),
             });
         }
         self.rule_exists = Some(rule.is_some());
@@ -1006,7 +1159,7 @@ mod tests {
             let mut operation = operation(DEFAULT_PATTERN).with_expected_head(expected);
             operation.output = Some(written_at("raw/a.csv".to_string(), Ulid::from_parts(5, 5)));
             operation.state = PutObjectState::ReadObjectLookup;
-            operation.next(row(found))
+            operation.next(IoResult::Values(vec![found.map(Into::into), None]))
         };
 
         assert_eq!(
@@ -1127,6 +1280,139 @@ mod tests {
         let plain = plain_write(&turn);
         assert_eq!(plain.path, format!("raw/x/one.csv~{id}"));
         assert!(plain.if_not_exists);
+    }
+
+    #[test]
+    fn guards_plain_create() {
+        // An occupied exact path on a versioned backend is refused before any backend write.
+        let mut occupied = operation("{dir}{name}").create_only();
+        let turn = begin(&mut occupied);
+        assert_eq!(read_spaces(&turn), [BLOB_HEAD_KEYSPACE]);
+        let turn = occupied.next(row(None));
+        assert_eq!(read_spaces(&turn), [IMPORTED_OBJECT_KEYSPACE]);
+        let owner =
+            ImportedObject::written(Ulid::from_parts(8, 8), "in/x/one.csv".to_string(), 3, None)
+                .to_bytes()
+                .unwrap();
+        occupied.next(row(Some(owner))).unwrap();
+        assert_eq!(
+            occupied.next(stat(true, Some("v1"))).err(),
+            Some(PutObjectError::ObjectExists)
+        );
+
+        // A free exact path uses if_not_exists + exact so concurrent creation fails as ObjectExists.
+        let mut free = operation("{dir}{name}").create_only();
+        begin(&mut free).unwrap();
+        free.next(row(None)).unwrap();
+        free.next(row(None)).unwrap();
+        free.next(stat(false, None)).unwrap();
+        let turn = past_intent(&mut free);
+        let plain = plain_write(&turn);
+        assert_eq!(plain.path, "raw/x/one.csv");
+        assert!(plain.if_not_exists);
+        assert!(plain.exact);
+    }
+
+    #[test]
+    fn recognizes_imported_create() {
+        // When a concurrent import registered this create_only write's own version between
+        // physical write and publication, publication recognizes its own verified bytes instead
+        // of returning a false HTTP 412 ObjectExists.
+        let mut own = operation("{dir}{name}").create_only();
+        begin(&mut own).unwrap();
+        let id = own.version_id.unwrap();
+        let loc = written_at("raw/x/one.csv".to_string(), id);
+        own.written_location = Some(loc.clone());
+        own.output = Some(loc);
+        own.new_blob = true;
+        own.existing_pointer = Some(CurrentVersionPointer::new(id));
+        let stored = BlobVersion::materialized(
+            [7u8; 32],
+            BackendRef::Group(backend_id()),
+            EncodingClass::Raw,
+            SystemTime::UNIX_EPOCH,
+            UserId::default(),
+            None,
+        )
+        .to_bytes()
+        .unwrap();
+        // Liveness sees the live head, defers create_only refusal for listed writes to ReadHistory.
+        let turn = own.liveness_read(Some(Value::from(stored.clone())));
+        assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+        let turn = own.next(row(Some(stored.clone())));
+        assert!(matches!(turn, Ok(Next::Then { .. })), "{turn:?}");
+
+        // A competing live head whose version differs from our own still fails with ObjectExists.
+        let mut competing = operation("{dir}{name}").create_only();
+        begin(&mut competing).unwrap();
+        let id = competing.version_id.unwrap();
+        let loc = written_at("raw/x/one.csv".to_string(), id);
+        competing.written_location = Some(loc.clone());
+        competing.output = Some(loc);
+        competing.new_blob = true;
+        competing.existing_pointer = Some(CurrentVersionPointer::new(Ulid::from_parts(99, 99)));
+        let turn = competing.liveness_read(Some(Value::from(stored)));
+        assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+        assert_eq!(
+            competing.next(row(None)).err(),
+            Some(PutObjectError::ObjectExists)
+        );
+    }
+
+    #[test]
+    fn enforces_put_match() {
+        // Pre-plain If-Match rejects an absent head before touching the backend.
+        let mut missing =
+            operation("{dir}{name}").with_if_match(DeleteIfMatch::Strong("deadbeef".into()));
+        let turn = begin(&mut missing);
+        assert_eq!(read_spaces(&turn), [BLOB_HEAD_KEYSPACE]);
+        assert_eq!(
+            missing.next(row(None)).err(),
+            Some(PutObjectError::PreconditionFailed)
+        );
+
+        // In-transaction If-Match rejects mismatched MD5 and accepts matching MD5.
+        let mut loc = written_at("raw/x/one.csv".to_string(), Ulid::from_parts(5, 5));
+        loc.hashes
+            .insert(HASH_MD5.to_string(), vec![0xaa, 0xbb, 0xcc]);
+        let version = BlobVersion::materialized(
+            [7u8; 32],
+            BackendRef::Group(backend_id()),
+            EncodingClass::Raw,
+            SystemTime::UNIX_EPOCH,
+            UserId::default(),
+            None,
+        )
+        .to_bytes()
+        .unwrap();
+
+        let mut bad =
+            operation("{dir}{name}").with_if_match(DeleteIfMatch::Strong("112233".into()));
+        begin(&mut bad).unwrap();
+        let id = bad.version_id.unwrap();
+        bad.output = Some(written_at("raw/x/one.csv".to_string(), id));
+        bad.existing_pointer = Some(CurrentVersionPointer::new(Ulid::from_parts(5, 5)));
+        let turn = bad.liveness_read(Some(Value::from(version.clone())));
+        assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+        let turn = bad.next(row(Some(loc.to_bytes().unwrap())));
+        assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+        assert_eq!(
+            bad.next(row(None)).err(),
+            Some(PutObjectError::PreconditionFailed)
+        );
+
+        let mut good =
+            operation("{dir}{name}").with_if_match(DeleteIfMatch::Strong("aabbcc".into()));
+        begin(&mut good).unwrap();
+        let id = good.version_id.unwrap();
+        good.output = Some(written_at("raw/x/one.csv".to_string(), id));
+        good.existing_pointer = Some(CurrentVersionPointer::new(Ulid::from_parts(5, 5)));
+        let turn = good.liveness_read(Some(Value::from(version)));
+        assert_eq!(read_spaces(&turn), [BLOB_LOCATIONS_KEYSPACE]);
+        let turn = good.next(row(Some(loc.to_bytes().unwrap())));
+        assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
+        let turn = good.next(row(None));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
     }
 
     #[test]
@@ -1369,5 +1655,59 @@ mod tests {
         operation.next(row(Some(Vec::new()))).unwrap();
         assert_eq!(operation.state, PutObjectState::CheckHashLookup);
         assert!(operation.dedup_release(Ulid::from_bytes([9; 16])).is_none());
+    }
+
+    #[test]
+    fn marks_refused_intent() {
+        let mut operation = operation(DEFAULT_PATTERN).with_if_match(
+            aruna_core::structs::storage::backend_import::ObjectIfMatch::Strong("e1".to_string()),
+        );
+        let id = Ulid::from_parts(9, 1);
+        operation.version_id = Some(id);
+        let resolved = ResolvedBackend::new(BackendRef::Group(backend_id()), None);
+        let target = operation.plain_target(&resolved).unwrap();
+        let path = target.path.clone();
+        operation.plain = Some(PlainWrite {
+            target,
+            resolved,
+            version: None,
+            etag: None,
+            owned: false,
+        });
+        let intent = operation.plain_intent().unwrap();
+        assert_eq!(
+            intent.condition,
+            WritePrecondition {
+                create_only: false,
+                if_match: Some(
+                    aruna_core::structs::storage::backend_import::ObjectIfMatch::Strong(
+                        "e1".to_string()
+                    )
+                ),
+            }
+        );
+        assert!(!intent.refused);
+
+        let mut written = written_at(path.clone(), id);
+        written
+            .hashes
+            .insert(HASH_BLAKE3.to_string(), vec![7u8; 32]);
+        operation.written_location = Some(written);
+        operation.written_intent = vec![intent_key(Ulid::from_bytes([4u8; 16]), &path, id)];
+        operation.state = PutObjectState::Publish;
+
+        let refused = IoResult::Child(ChildOutcome::new(Err::<PutObjectResult, PutObjectError>(
+            PutObjectError::PreconditionFailed,
+        )));
+        let turn = operation.next(refused);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(operation.state, PutObjectState::MarkRefusedIntent);
+
+        let turn = operation.next(fenced(Ok(Fenced::Written)));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
+        assert_eq!(operation.state, PutObjectState::SyncRefusedIntent);
+
+        let turn = operation.next(IoResult::Done);
+        assert_eq!(turn.err(), Some(PutObjectError::PreconditionFailed));
     }
 }

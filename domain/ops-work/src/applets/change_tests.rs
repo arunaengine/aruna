@@ -199,6 +199,29 @@ async fn create_claims_host() {
         aruna_runner::testing::test_context(aruna_storage::storage::memory::MemoryStorage::open());
     let (realm, group) = (RealmId([5; 32]), Ulid::from_bytes([10; 16]));
     let owner = aruna_runner::testing::seed_access(&context, (realm, group, node()), "/none").await;
+    let mut config =
+        aruna_core::structs::identity::realm::RealmConfigDocument::new(realm, Vec::new(), 1);
+    config.features.insert(
+        aruna_core::structs::identity::features::Feature::Applets,
+        aruna_core::structs::identity::features::FeatureMode::Scoped {
+            default: true,
+            groups: Default::default(),
+        },
+    );
+    let actor = aruna_core::structs::identity::auth::Actor {
+        node_id: node(),
+        user_id: owner.user_id,
+        realm_id: realm,
+    };
+    let _ = context
+        .storage_handle
+        .send_storage_effect(aruna_core::effects::StorageEffect::Write {
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key: realm.as_bytes().to_vec().into(),
+            value: config.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        })
+        .await;
     let hosting = Hosting {
         node: node(),
         applet_domain: "apps.example.org".into(),

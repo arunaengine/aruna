@@ -343,3 +343,7 @@ impl Operation for StoreCacheOperation {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "cache_tests.rs"]
+mod tests;

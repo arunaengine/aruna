@@ -616,6 +616,7 @@ async fn encryption_retires_compression() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let mut record = CompressionMigration::new(ZSTD, 1);
     record.failed = 2;
@@ -1082,6 +1083,8 @@ async fn settles_before_abort() {
         created_by: Default::default(),
         written: Some([1; 32]),
         mover: Some(7),
+        condition: Default::default(),
+        refused: false,
     };
     let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
         key_space: key_space.to_string(),

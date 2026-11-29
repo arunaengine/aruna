@@ -607,6 +607,8 @@ pub enum JobEffect {
     },
     /// Ends the archive; answered by `JobEvent::ZipClosed`.
     ZipClose(ZipWork),
+    /// Signals the local cancel token of a running job; answered by `JobEvent::CancelRequested`.
+    RequestCancel { job_id: JobId },
 }
 
 /// One stored archive to inspect.
@@ -760,6 +762,10 @@ pub enum JobEvent {
         result: Result<u64, ZipFailure>,
     },
     ZipClosed(Result<(), String>),
+    /// Whether `job_id` was running locally when its cancel token was signalled.
+    CancelRequested {
+        signalled: bool,
+    },
 }
 
 /// In-memory progress with a persisted snapshot taken on flush and lease renew.

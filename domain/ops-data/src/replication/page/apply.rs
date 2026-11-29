@@ -25,6 +25,7 @@ enum ApplyState {
     /// Reads the versions the replaced heads name.
     ReadPrevious,
     WriteRows,
+    DeleteWatches,
     UpdateUsage,
 }
 
@@ -53,6 +54,10 @@ pub struct PageApplyOperation {
     plans: Vec<Plan>,
     usage: Option<UsageCounterUpdate>,
     answer: Option<PageAnswer>,
+    watch_deletes: Vec<(aruna_core::types::KeySpace, Key)>,
+    changed_heads: Vec<String>,
+    heads_written: bool,
+    rolled_back: bool,
 }
 
 impl PageApplyOperation {
@@ -67,6 +72,10 @@ impl PageApplyOperation {
             plans: Vec::new(),
             usage: None,
             answer: None,
+            watch_deletes: Vec::new(),
+            changed_heads: Vec::new(),
+            heads_written: false,
+            rolled_back: false,
         }
     }
 
@@ -102,8 +111,19 @@ impl PageApplyOperation {
             .with_inventories(rows.inventory);
         self.usage = Some(usage);
         self.answer = Some(rows.answer);
+        self.watch_deletes = rows.deletes;
+        self.changed_heads = rows.changed_heads;
+        self.heads_written = !self.changed_heads.is_empty();
         self.state = ApplyState::WriteRows;
         Ok(Next::Call(IoCall::Write(rows.writes)))
+    }
+
+    fn start_usage(&mut self) -> Step {
+        self.state = ApplyState::UpdateUsage;
+        let usage = self.usage.as_mut().ok_or(PageError::NotFinished)?;
+        Ok(Next::Call(
+            usage.start_calls(self.ids.mint(self.now_ms)).into_call(),
+        ))
     }
 
     fn usage_step(&mut self, result: IoResult) -> Step {
@@ -112,10 +132,12 @@ impl PageApplyOperation {
             return Ok(Next::Call(call.into_call()));
         }
         let answer = self.answer.take().ok_or(PageError::NotFinished)?;
-        let publish = IoCall::Effect(Box::new(schedule_snapshot_publish()));
+        let mut calls = vec![IoCall::Effect(Box::new(schedule_snapshot_publish()))];
+        let keys = std::mem::take(&mut self.changed_heads);
+        calls.extend(crate::s3::observe_heads(&self.input.page.bucket, keys));
         Ok(Next::Then {
             output: answer,
-            calls: vec![publish],
+            calls,
         })
     }
 }
@@ -150,11 +172,16 @@ impl Operation for PageApplyOperation {
             }
             ApplyState::WriteRows => {
                 result.done()?;
-                self.state = ApplyState::UpdateUsage;
-                let usage = self.usage.as_mut().ok_or(PageError::NotFinished)?;
-                Ok(Next::Call(
-                    usage.start_calls(self.ids.mint(self.now_ms)).into_call(),
-                ))
+                let deletes = std::mem::take(&mut self.watch_deletes);
+                if !deletes.is_empty() {
+                    self.state = ApplyState::DeleteWatches;
+                    return Ok(Next::Call(IoCall::Delete(deletes)));
+                }
+                self.start_usage()
+            }
+            ApplyState::DeleteWatches => {
+                result.done()?;
+                self.start_usage()
             }
             ApplyState::UpdateUsage => self.usage_step(result),
         }
@@ -162,6 +189,20 @@ impl Operation for PageApplyOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.heads_written && !self.rolled_back {
+            let keys = std::mem::take(&mut self.changed_heads);
+            return crate::s3::observe_heads(&self.input.page.bucket, keys)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

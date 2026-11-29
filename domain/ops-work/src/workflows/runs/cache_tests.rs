@@ -21,17 +21,17 @@ use aruna_workflow_contract::preflight::RunLogEntry;
 use serde_json::json;
 use ulid::Ulid;
 
-use super::cache::{
+use super::super::control::{Follow, FollowRunOperation};
+use super::super::events::{ReadEventsOperation, task_json};
+use super::super::log::AppendLogOperation;
+use super::super::reads::GetTaskOperation;
+use super::super::run::{FinishRunOperation, Prepared};
+use super::super::tasks::{RunTaskOperation, task_key_of};
+use super::super::tests::{Runs, runs, sample_run, start_task};
+use super::{
     CacheEntry, CacheHit, LookupCacheOperation, StoreCacheOperation, deterministic, namespaces,
     task_scope,
 };
-use super::control::{Follow, FollowRunOperation};
-use super::events::{ReadEventsOperation, task_json};
-use super::log::AppendLogOperation;
-use super::reads::GetTaskOperation;
-use super::run::{FinishRunOperation, Prepared};
-use super::tasks::{RunTaskOperation, task_key_of};
-use super::tests::{Runs, runs, sample_run, start_task};
 use crate::workflows::CatalogError;
 use crate::workflows::tests::write;
 
@@ -285,7 +285,7 @@ async fn hides_foreign_producer() {
     let stored = drive(read, context).await.unwrap();
     assert!(stored.cached && stored.child_job_id.is_none());
     let step = drive(
-        super::RunAccessOperation::new(
+        super::super::RunAccessOperation::new(
             &runs.fixture.alice,
             run.run_id,
             crate::workflows::Need::Read,
@@ -341,9 +341,9 @@ async fn follows_lineage() {
         .await
         .unwrap();
     drive(
-        super::ChangeRunOperation::new(
+        super::super::ChangeRunOperation::new(
             first.run_id,
-            vec![super::RunChange::Tools(vec![(
+            vec![super::super::RunChange::Tools(vec![(
                 "reverse".into(),
                 "1".into(),
             )])],
@@ -383,10 +383,10 @@ async fn follows_lineage() {
         created_by: first.created_by,
         created_at_ms: 1,
     };
-    let pinned = super::run::filter_tools(&resumed, vec![tool("1"), tool("2")]);
+    let pinned = super::super::run::filter_tools(&resumed, vec![tool("1"), tool("2")]);
     assert_eq!(pinned.len(), 1);
     assert_eq!(pinned[0].version, "1");
-    let unpinned = super::run::filter_tools(&repeated, vec![tool("1"), tool("2")]);
+    let unpinned = super::super::run::filter_tools(&repeated, vec![tool("1"), tool("2")]);
     assert_eq!(unpinned.len(), 2);
 
     assert!(matches!(runs.prepare(&resumed).await, Prepared::Ready(_)));
@@ -463,10 +463,10 @@ async fn hides_denied_listing() {
         },
     ]);
     let listed = drive(
-        super::data::ReadDataOperation::new(
+        super::super::data::ReadDataOperation::new(
             record.clone(),
             node,
-            super::data::DataCall::List {
+            super::super::data::DataCall::List {
                 address: "aruna://reads/dir/".into(),
             },
         ),
@@ -496,10 +496,10 @@ async fn hides_denied_listing() {
     use aruna_core::calls::{ChildOutcome, IoCall, IoResult, Next};
     use aruna_core::operation::Operation;
     use aruna_ops_identity::auth::error::{AuthorizeError, PolicyEnforcementError};
-    let mut op = super::data::ReadDataOperation::new(
+    let mut op = super::super::data::ReadDataOperation::new(
         record,
         node,
-        super::data::DataCall::List {
+        super::super::data::DataCall::List {
             address: "aruna://reads/dir/".into(),
         },
     );

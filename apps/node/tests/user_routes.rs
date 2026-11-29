@@ -220,6 +220,7 @@ async fn spawn_node(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let incoming = initialize_incoming_fixture(driver_ctx.clone());
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();

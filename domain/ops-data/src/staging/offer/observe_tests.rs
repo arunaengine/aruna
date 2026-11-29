@@ -36,8 +36,12 @@ fn row(bytes: Vec<u8>) -> IoResult {
     IoResult::Values(vec![Some(ByteView::from(bytes))])
 }
 
-fn absent() -> IoResult {
-    IoResult::Values(vec![None])
+fn head_row(bytes: Vec<u8>) -> IoResult {
+    IoResult::Values(vec![Some(ByteView::from(bytes)), None])
+}
+
+fn head_absent() -> IoResult {
+    IoResult::Values(vec![None, None])
 }
 
 fn pointer() -> CurrentVersionPointer {
@@ -65,7 +69,7 @@ fn observed(entry: &SourceEntry) -> BlobVersion {
 fn unchanged_keeps_version() {
     let mut observe = ObserveFileOperation::new(scope(), &entry());
     observe.first().unwrap();
-    let head = row(pointer().to_bytes().unwrap());
+    let head = head_row(pointer().to_bytes().unwrap());
     assert!(matches!(
         observe.next(head),
         Ok(Next::Call(IoCall::Read(_)))
@@ -79,7 +83,7 @@ fn unchanged_keeps_version() {
 fn new_file_writes() {
     let mut observe = ObserveFileOperation::new(scope(), &entry());
     observe.first().unwrap();
-    assert!(matches!(observe.next(absent()), Ok(Next::Call(_))));
+    assert!(matches!(observe.next(head_absent()), Ok(Next::Call(_))));
     assert!(observe.version_id.is_some());
     assert!(observe.change.is_some());
 }
@@ -89,7 +93,7 @@ fn new_file_writes() {
 fn write_error_fails() {
     let mut observe = ObserveFileOperation::new(scope(), &entry());
     observe.first().unwrap();
-    observe.next(absent()).unwrap();
+    observe.next(head_absent()).unwrap();
     let error = StorageError::WriteError("full".to_string());
     let failed = Event::Storage(StorageEvent::Error {
         error: error.clone(),
@@ -103,10 +107,12 @@ fn write_error_fails() {
 fn tombstone_needs_live() {
     let mut missing = TombstoneOperation::new(scope(), "a.txt".to_string());
     missing.first().unwrap();
-    assert_eq!(missing.next(absent()), Ok(Next::Done(false)));
+    assert_eq!(missing.next(head_absent()), Ok(Next::Done(false)));
     let mut deleted = TombstoneOperation::new(scope(), "a.txt".to_string());
     deleted.first().unwrap();
-    deleted.next(row(pointer().to_bytes().unwrap())).unwrap();
+    deleted
+        .next(head_row(pointer().to_bytes().unwrap()))
+        .unwrap();
     let marker = BlobVersion::deleted(SystemTime::UNIX_EPOCH, scope().user_id);
     let answer = deleted.next(row(marker.to_bytes().unwrap()));
     assert_eq!(answer, Ok(Next::Done(false)));
@@ -117,7 +123,7 @@ fn tombstone_needs_live() {
 fn tombstone_marks_live() {
     let mut live = TombstoneOperation::new(scope(), "a.txt".to_string());
     live.first().unwrap();
-    live.next(row(pointer().to_bytes().unwrap())).unwrap();
+    live.next(head_row(pointer().to_bytes().unwrap())).unwrap();
     let version = row(observed(&entry()).to_bytes().unwrap());
     assert!(matches!(live.next(version), Ok(Next::Call(_))));
     assert!(live.change.is_some());

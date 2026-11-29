@@ -567,6 +567,60 @@ impl RemovalMark {
     }
 }
 
+/// Typed S3 `If-Match` precondition using RFC 9110 strong ETag comparison.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ObjectIfMatch {
+    /// Matches any existing non-deleted object (`If-Match: *`).
+    Any,
+    /// Matches only a strong ETag equal to this unquoted tag value (`If-Match: "tag"`).
+    Strong(String),
+    /// Weak ETag (`If-Match: W/"tag"`): never satisfies RFC 9110 strong comparison.
+    Weak,
+}
+
+impl ObjectIfMatch {
+    /// Parses a raw header value (`*`, `"tag"`, `tag`, or `W/"tag"`) into a typed precondition.
+    pub fn parse_raw(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed == "*" {
+            Self::Any
+        } else if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+            Self::Weak
+        } else {
+            Self::Strong(trimmed.trim_matches('"').to_string())
+        }
+    }
+
+    /// Strong RFC 9110 comparison against a live object's optional ETag string.
+    pub fn matches(&self, actual: Option<&str>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Weak => false,
+            Self::Strong(expected) => actual.is_some_and(|got| {
+                let trimmed = got.trim();
+                !trimmed.starts_with("W/")
+                    && !trimmed.starts_with("w/")
+                    && trimmed.trim_matches('"') == expected.trim_matches('"')
+            }),
+        }
+    }
+}
+
+/// Conditional write preconditions carried from foreground S3 PUT into durable write intents so
+/// backend import recovery enforces the same guard and never publishes a refused write.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WritePrecondition {
+    pub create_only: bool,
+    pub if_match: Option<ObjectIfMatch>,
+}
+
+impl WritePrecondition {
+    /// Returns true when the write carried either `If-None-Match: *` or `If-Match`.
+    pub fn is_conditional(&self) -> bool {
+        self.create_only || self.if_match.is_some()
+    }
+}
+
 /// The identity a write to an import folder gets, stored before its bytes reach the path. It
 /// outlives a version that never commits, so a later import registers the file as that version.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -581,6 +635,10 @@ pub struct WriteIntent {
     /// The start of the storage move that wrote the file, which owns the intent; an upload's
     /// intent has none.
     pub mover: Option<u64>,
+    /// Original conditional write guard enforced if recovery attempts to register this version.
+    pub condition: WritePrecondition,
+    /// Set once foreground publication definitively refused this conditional write (HTTP 412).
+    pub refused: bool,
 }
 
 impl WriteIntent {

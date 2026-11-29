@@ -110,6 +110,7 @@ impl WorkflowHost for RunHost {
                 self.closed.lock().unwrap().push(session);
                 WorkflowAnswer::Closed(Ok(()))
             }
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }
@@ -570,7 +571,14 @@ async fn recovers_from_log() {
 
     let last = InterruptRunOperation::new(record.run_id, true, "channel closed");
     let ended = drive(last, context).await;
-    assert_eq!(ended, Ok(Interrupted::Ended(RunState::Failed)));
+    assert_eq!(ended, Ok(Interrupted::Exhausted));
+    let after = drive(
+        RunSnapshotOperation::new(&runs.fixture.alice, record.run_id),
+        context,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.record.state, RunState::Unknown);
 }
 
 // Cancel ends a run whose job never started, refuses an ended run, and delete waits for the end.
@@ -591,8 +599,7 @@ async fn cancels_and_deletes() {
 
     let cancel = CancelRunOperation::new(&alice, queued.run_id, serving);
     let cancelled = drive(cancel, context).await.unwrap();
-    assert_eq!(cancelled.record.state, RunState::Cancelled);
-    assert!(cancelled.running.is_empty());
+    assert_eq!(cancelled.state, RunState::Cancelled);
     let again = CancelRunOperation::new(&alice, queued.run_id, serving);
     assert!(matches!(
         drive(again, context).await,
@@ -623,8 +630,39 @@ async fn cancels_children() {
     let cancel = CancelRunOperation::new(&runs.fixture.alice, record.run_id, runs.serving());
     let cancelled = drive(cancel, context).await.unwrap();
     assert!(matches!(
-        cancelled.record.state,
+        cancelled.state,
         RunState::Cancelling | RunState::Cancelled
+    ));
+}
+
+// Unknown, missing, and exhausted workflow runs never collapse into permanent Failed outcomes.
+#[test]
+fn undecided_outcomes_preserved() {
+    use super::recover::interrupt_outcome;
+    use super::run::{ended_outcome, prepared_outcome};
+    use aruna_core::jobs::JobRunOutcome;
+
+    let run_id = Ulid::from_bytes([9; 16]);
+    assert!(matches!(
+        ended_outcome(run_id, RunState::Unknown, None),
+        JobRunOutcome::Undecided(_)
+    ));
+    assert!(matches!(
+        ended_outcome(run_id, RunState::Running, None),
+        JobRunOutcome::Undecided(_)
+    ));
+    assert!(matches!(
+        prepared_outcome(run_id, Prepared::Missing),
+        Err(JobRunOutcome::Undecided(_))
+    ));
+    assert!(matches!(
+        interrupt_outcome(run_id, Ok(Interrupted::Exhausted), "lost".into()),
+        JobRunOutcome::Undecided(_)
+    ));
+    assert!(matches!(
+        ended_outcome(run_id, RunState::Failed, Some("task failed".into())),
+        JobRunOutcome::Failed(err)
+            if err.kind == aruna_core::structs::execution::job::local::JobErrorKind::Permanent
     ));
 }
 
@@ -1612,7 +1650,8 @@ async fn stages_empty_directories() {
     assert!(task_spec(&record, &missing_addr, "k").is_err());
 }
 
-// Deleting a run lets the same idempotency key be reused for a fresh run instead of failing NotFound.
+// Deleting a run lets the same idempotency key be reused for a fresh run instead of failing
+// NotFound.
 #[tokio::test]
 async fn reuses_deleted_idempotency() {
     let runs = runs().await;
@@ -2901,6 +2940,7 @@ async fn enforces_run_limits() {
         firing_id: Ulid::from_bytes([77; 16]),
         stage: "run".into(),
         applet_id: Some(app_id),
+        visitor: None,
         outside_input: true,
         depth: 0,
     });
@@ -2924,7 +2964,7 @@ async fn enforces_run_limits() {
     .await;
     assert_eq!(denied, Err(CatalogError::Forbidden));
 
-    // When the automation run has a group-only applet and outside_input=false, follow preserves applet_id.
+    // With a group-only applet and outside_input=false, follow preserves applet_id.
     ended.automation.as_mut().unwrap().outside_input = false;
     aruna_runner::testing::write_value(
         &runs.fixture.context.storage_handle,
@@ -2949,6 +2989,7 @@ async fn enforces_run_limits() {
         Some(aruna_core::structs::execution::workflow_run::AppletOrigin {
             applet_id: app_id,
             outside_input: false,
+            visitor: None,
         })
     );
     assert_eq!(repeated.cache_scope, CacheScope::Run);

@@ -20,8 +20,10 @@ use aruna_core::user::id::UserId;
 use aruna_core::workflow::WorkflowError;
 use ulid::Ulid;
 
-use super::change::{AutoChange, DraftAutoInput, apply_change, draft_automation, validate_name};
-use super::{AutoError, auto_rows, plan_schedule_sync};
+use super::change::{
+    AutomationChange, DraftAutoInput, apply_change, draft_automation, validate_name,
+};
+use super::{AutomationError, auto_rows, plan_schedule_sync};
 use crate::workflows::CatalogError;
 use crate::workflows::import::{Created, Prepared, SourceInput, version_write_rows};
 
@@ -101,21 +103,24 @@ pub(crate) struct CommitBundleInput {
     pub now_ms: u64,
 }
 
-pub(crate) fn map_catalog(error: CatalogError) -> AutoError {
+pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
     match error {
-        CatalogError::NotFound => AutoError::NotFound,
-        CatalogError::Forbidden => AutoError::Forbidden,
+        CatalogError::NotFound => AutomationError::NotFound,
+        CatalogError::Forbidden => AutomationError::Forbidden,
+        CatalogError::FeatureOff(feature, resolved) => {
+            AutomationError::FeatureOff(feature, resolved)
+        }
         CatalogError::Invalid(message) | CatalogError::Unsupported(message) => {
-            AutoError::Invalid(message)
+            AutomationError::Invalid(message)
         }
-        CatalogError::Conflict(message) => AutoError::Conflict(message),
-        CatalogError::Capacity(message) => AutoError::Capacity(message),
-        CatalogError::Unavailable(message) => AutoError::Unavailable(message),
+        CatalogError::Conflict(message) => AutomationError::Conflict(message),
+        CatalogError::Capacity(message) => AutomationError::Capacity(message),
+        CatalogError::Unavailable(message) => AutomationError::Unavailable(message),
         CatalogError::Coordinator(WorkflowError::Refused(reason)) => {
-            AutoError::Invalid(reason.to_string())
+            AutomationError::Invalid(reason.to_string())
         }
-        CatalogError::Coordinator(error) => AutoError::Unavailable(error.to_string()),
-        CatalogError::Storage(message) => AutoError::Storage(message),
+        CatalogError::Coordinator(error) => AutomationError::Unavailable(error.to_string()),
+        CatalogError::Storage(message) => AutomationError::Storage(message),
     }
 }
 
@@ -194,7 +199,7 @@ impl CommitBundleOperation {
         mut workflow: WorkflowRecord,
         existing_automation: Option<Automation>,
         cursor: Option<ScheduleCursor>,
-    ) -> Result<Next<SavedBundle>, AutoError> {
+    ) -> Result<Next<SavedBundle>, AutomationError> {
         let has_prepared = self.input.prepared.is_some();
         let target_version = if has_prepared {
             workflow.version_count + 1
@@ -204,7 +209,7 @@ impl CommitBundleOperation {
         if let Some(name) = &self.input.workflow.name {
             let trimmed = name.trim();
             if trimmed.is_empty() {
-                return Err(AutoError::Invalid("a workflow needs a name".into()));
+                return Err(AutomationError::Invalid("a workflow needs a name".into()));
             }
             workflow.name = trimmed.to_string();
         }
@@ -227,14 +232,14 @@ impl CommitBundleOperation {
                 self.input.automation.pin_version && has_prepared,
             );
         }
-        validate_spec(&spec).map_err(AutoError::Invalid)?;
+        validate_spec(&spec).map_err(AutomationError::Invalid)?;
         validate_scope(
             &spec,
             self.input.realm_id,
             self.input.group_id,
             self.input.local,
         )
-        .map_err(AutoError::Invalid)?;
+        .map_err(AutomationError::Invalid)?;
 
         let mode = if existing_automation
             .as_ref()
@@ -252,13 +257,13 @@ impl CommitBundleOperation {
                     .expected_revision
                     .is_some_and(|expected| expected != automation.revision)
                 {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "automation changed meanwhile; read again".into(),
                     ));
                 }
                 apply_change(
                     &mut automation,
-                    AutoChange::Update {
+                    AutomationChange::Update {
                         name: self.input.automation.name.clone(),
                         description: self.input.automation.description.clone(),
                         spec: Some(spec),
@@ -340,7 +345,7 @@ impl CommitBundleOperation {
 
 impl Operation for CommitBundleOperation {
     type Output = SavedBundle;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -350,7 +355,7 @@ impl Operation for CommitBundleOperation {
         self.input.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<SavedBundle>, AutoError> {
+    fn first(&mut self) -> Result<Next<SavedBundle>, AutomationError> {
         let workflow_id = self.input.workflow_target.id();
         let automation_id = self.input.automation_target.id();
         self.step = CommitStep::Read;
@@ -365,7 +370,7 @@ impl Operation for CommitBundleOperation {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<SavedBundle>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<SavedBundle>, AutomationError> {
         let workflow_id = self.input.workflow_target.id();
         let automation_id = self.input.automation_target.id();
         match std::mem::replace(&mut self.step, CommitStep::Read) {
@@ -379,7 +384,7 @@ impl Operation for CommitBundleOperation {
                         let language = prepared_language
                             .or(self.input.workflow.language)
                             .ok_or_else(|| {
-                                AutoError::Invalid(
+                                AutomationError::Invalid(
                                     "the language of the workflow is not known".into(),
                                 )
                             })?;
@@ -390,7 +395,9 @@ impl Operation for CommitBundleOperation {
                             .as_deref()
                             .map(str::trim)
                             .filter(|text| !text.is_empty())
-                            .ok_or_else(|| AutoError::Invalid("a workflow needs a name".into()))?;
+                            .ok_or_else(|| {
+                                AutomationError::Invalid("a workflow needs a name".into())
+                            })?;
                         WorkflowRecord {
                             workflow_id,
                             group_id: self.input.group_id,
@@ -409,7 +416,7 @@ impl Operation for CommitBundleOperation {
                     (Some(bytes), SaveTarget::Update(_)) => {
                         let record = WorkflowRecord::from_bytes(bytes)?;
                         if record.group_id != self.input.group_id {
-                            return Err(AutoError::Invalid(
+                            return Err(AutomationError::Invalid(
                                 "workflow belongs to a different group".into(),
                             ));
                         }
@@ -417,7 +424,7 @@ impl Operation for CommitBundleOperation {
                             .automation_id
                             .is_some_and(|existing| existing != automation_id)
                         {
-                            return Err(AutoError::Conflict(
+                            return Err(AutomationError::Conflict(
                                 "workflow is already linked to another automation".into(),
                             ));
                         }
@@ -425,7 +432,7 @@ impl Operation for CommitBundleOperation {
                             self.input.prepared.as_ref().and_then(|item| item.language)
                             && prepared_language != record.language
                         {
-                            return Err(AutoError::Invalid(format!(
+                            return Err(AutomationError::Invalid(format!(
                                 "the files are {}, the workflow is {}",
                                 prepared_language.as_str(),
                                 record.language.as_str()
@@ -433,9 +440,9 @@ impl Operation for CommitBundleOperation {
                         }
                         record
                     }
-                    (None, SaveTarget::Update(_)) => return Err(AutoError::NotFound),
+                    (None, SaveTarget::Update(_)) => return Err(AutomationError::NotFound),
                     (Some(_), SaveTarget::Create(_)) => {
-                        return Err(AutoError::Conflict("the workflow exists".into()));
+                        return Err(AutomationError::Conflict("the workflow exists".into()));
                     }
                 };
                 let (existing_automation, cursor) = match self.input.automation_target {
@@ -444,13 +451,13 @@ impl Operation for CommitBundleOperation {
                         let bytes = values
                             .get(1)
                             .and_then(Option::as_deref)
-                            .ok_or(AutoError::NotFound)?;
+                            .ok_or(AutomationError::NotFound)?;
                         let automation = Automation::from_bytes(bytes)?;
                         if automation.lifecycle == Lifecycle::Removed {
-                            return Err(AutoError::NotFound);
+                            return Err(AutomationError::NotFound);
                         }
                         if automation.group_id != self.input.group_id {
-                            return Err(AutoError::Invalid(
+                            return Err(AutomationError::Invalid(
                                 "automation belongs to a different group".into(),
                             ));
                         }
@@ -458,7 +465,7 @@ impl Operation for CommitBundleOperation {
                             .workflow_id
                             .is_some_and(|existing| existing != workflow_id)
                         {
-                            return Err(AutoError::Conflict(
+                            return Err(AutomationError::Conflict(
                                 "automation is already linked to another workflow".into(),
                             ));
                         }
@@ -490,7 +497,7 @@ impl Operation for CommitBundleOperation {
                 cursor,
             } => {
                 if result.value()?.is_some() {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "the workflow version already exists".into(),
                     ));
                 }
@@ -511,8 +518,8 @@ impl Operation for CommitBundleOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 

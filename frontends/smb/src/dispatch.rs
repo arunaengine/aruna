@@ -234,7 +234,16 @@ impl<B: SmbBackend> Connection<B> {
     pub(crate) async fn close_all(&self, opens: Vec<(Scope, u64)>) {
         for (scope, handle) in opens {
             if let Err(error) = self.backend.close(&scope, handle).await {
-                tracing::debug!(%error, "SMB cleanup close failed");
+                if self.backend.holds_handle(&scope, handle) {
+                    tracing::warn!(
+                        %error,
+                        handle,
+                        "SMB cleanup close handoff failed; transferring handle to backend retry queue"
+                    );
+                    self.backend.adopt_orphan(scope, handle);
+                } else {
+                    tracing::debug!(%error, "SMB cleanup close failed");
+                }
             }
         }
     }
@@ -253,7 +262,7 @@ impl<B: SmbBackend> Connection<B> {
             .filter(|share| !share.contains('\\'))
             .ok_or(status::BAD_NETWORK_NAME)?;
         let target = ShareTarget::route(share).ok_or(status::BAD_NETWORK_NAME)?;
-        let grant = self
+        let mut grant = self
             .backend
             .connect_tree(&credential, &target)
             .await
@@ -261,6 +270,9 @@ impl<B: SmbBackend> Connection<B> {
                 crate::backend::BackendError::NotFound => status::BAD_NETWORK_NAME,
                 other => other.status(),
             })?;
+        if self.force_read_only {
+            grant.read_only = true;
+        }
         let maximal = access::allowed_mask(
             Rights {
                 read: true,
@@ -488,18 +500,25 @@ impl<B: SmbBackend> Connection<B> {
         } else {
             request.file_id
         };
-        let (scope, handle, read_only) = {
+        let open_entry = {
             let mut state = self.state.lock();
             state.credential(context.session_id)?;
             state.open(context.session_id, context.tree_id, file_id)?;
-            let open = state
+            state
                 .opens
                 .remove(&file_id.volatile)
-                .ok_or(status::FILE_CLOSED)?;
-            (open.scope, open.handle, open.read_only)
+                .ok_or(status::FILE_CLOSED)?
         };
+        let (scope, handle, read_only) = (
+            open_entry.scope.clone(),
+            open_entry.handle,
+            open_entry.read_only,
+        );
         let admitted = self.authorize(context.session_id).await;
         let closed = self.backend.close(&scope, handle).await;
+        if closed.is_err() && self.backend.holds_handle(&scope, handle) {
+            self.state.lock().opens.insert(file_id.volatile, open_entry);
+        }
         admitted?;
         let info = closed.map_err(backend_status)?;
         let times = file_times(&info, info::attributes(&info, read_only));

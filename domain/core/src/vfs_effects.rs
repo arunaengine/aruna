@@ -400,6 +400,12 @@ pub enum VfsEffect {
         offset: u64,
         length: u32,
     },
+    /// Opens a sealed live or retained checkpoint file as a bounded pull-driven byte stream.
+    OpenCheckpoint {
+        stage_id: Ulid,
+        generation: u64,
+        expected_size: u64,
+    },
     /// Removes a checkpoint file no stage row names any more; a generation an instance reads or
     /// claims is a `Conflict`.
     RemoveCheckpoint { stage_id: Ulid, generation: u64 },
@@ -445,12 +451,15 @@ pub enum VfsEffect {
         mount_id: Option<Ulid>,
         access_key: Option<String>,
     },
+    /// Tells the file server change counter about committed or outcome-unknown head mutations.
+    ObserveHeads { bucket: String, keys: Vec<String> },
 }
 
 /// Answers `Effect::Vfs`; never persisted.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum VfsEvent {
     Done,
+    CheckpointStream(crate::stream::ByteStream),
     PermitAcquired {
         permit_id: Ulid,
     },

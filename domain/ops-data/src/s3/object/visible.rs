@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::cursor;
-use aruna_core::keyspaces::BLOB_HEAD_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
@@ -95,7 +95,6 @@ pub enum SnapshotWitness {
 impl SnapshotWitness {
     /// The head row, then the watch key when a token is checked.
     fn reads(&self, bucket: &str) -> Option<Vec<(String, Key)>> {
-        let space = || BLOB_HEAD_KEYSPACE.to_string();
         let (key, token) = match self {
             Self::Head { key, .. } => (key, None),
             Self::StagedPredecessor {
@@ -103,10 +102,10 @@ impl SnapshotWitness {
             } => (key, *watch_token),
         };
         let head = BlobHeadKey::new(bucket, key.as_str()).to_bytes().ok()?;
-        let mut reads = vec![(space(), Key::from(head))];
+        let mut reads = vec![(BLOB_HEAD_KEYSPACE.to_string(), Key::from(head))];
         if token.is_some() {
             let watch = VfsWatchKey::new(bucket, key.as_str()).to_bytes().ok()?;
-            reads.push((space(), Key::from(watch)));
+            reads.push((VFS_WATCH_KEYSPACE.to_string(), Key::from(watch)));
         }
         Some(reads)
     }

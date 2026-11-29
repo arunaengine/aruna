@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    BucketScope, DetachReason, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind,
-    LiveHandle, NfsMountBinding, NfsMountTarget, NfsStageRecord, ReceiptChange, RetireReason,
-    StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow, VfsKey,
-    VfsReceipt, VfsRecord, VfsRecordError, VfsWatchKey, decode_handle_id, decode_token,
+    BucketScope, DetachReason, DirectoryWitness, EnrolledHostRecord, FileIdentity, HandleIdentity,
+    HandleKind, LiveHandle, NfsMountBinding, NfsMountTarget, NfsStageRecord, ReceiptChange,
+    RetireReason, StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow,
+    VfsKey, VfsReceipt, VfsRecord, VfsRecordError, VfsWatchKey, decode_handle_id, decode_token,
     encode_handle_id, encode_token, folder_contains,
 };
+use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::blob::{BackendRef, BlobHeadKey};
 use crate::user::id::UserId;
 use ulid::Ulid;
@@ -248,11 +249,8 @@ fn watch_keys_disjoint() {
     let watch = VfsWatchKey::new("lab", "team/a");
     let bytes = watch.to_bytes().unwrap();
     assert_eq!(bytes, [&[0u8][..], b"lab", &[0u8], b"team/a"].concat());
-    assert!(VfsWatchKey::is_watch_key(&bytes));
     assert_eq!(VfsWatchKey::from_bytes(&bytes).unwrap(), watch);
     let head = BlobHeadKey::new("lab", "team/a").to_bytes().unwrap();
-    assert!(!VfsWatchKey::is_watch_key(&head));
-    assert!(!VfsWatchKey::is_watch_key(&[]));
     assert_eq!(
         VfsWatchKey::of_head(&BlobHeadKey::new("lab", "team/a")),
         watch
@@ -267,4 +265,46 @@ fn watch_keys_disjoint() {
     assert!(!other.starts_with(&prefix));
     assert_eq!(decode_token(&encode_token(id(7))).unwrap(), id(7));
     assert!(decode_token(&[1, 2, 3]).is_err());
+}
+
+#[test]
+fn host_admits_bindings() {
+    let realm = RealmId::from_bytes([1u8; 32]);
+    let owner = UserId::new(id(1), realm);
+    let other = UserId::new(id(2), realm);
+    let host_id = id(10);
+    let make_binding = |mount_owner, mount_host| NfsMountBinding {
+        mount_id: id(11),
+        host_id: mount_host,
+        owner: mount_owner,
+        group_id: id(12),
+        access_key: "AK".to_string(),
+        target: NfsMountTarget::Bucket {
+            bucket: "lab".to_string(),
+            bucket_incarnation: 1,
+        },
+        read_only: false,
+        allowed_networks: vec![],
+        display_uid: 1000,
+        display_gid: 1000,
+        mode: 0o755,
+        created_at_ms: 1,
+        revoked_at_ms: None,
+    };
+    let mut host = EnrolledHostRecord {
+        host_id,
+        owner,
+        fingerprints: vec![],
+        allowed_networks: vec![],
+        worker_pool: false,
+        created_at_ms: 1,
+        revoked_at_ms: None,
+    };
+    assert!(host.admits(&make_binding(owner, host_id)));
+    assert!(!host.admits(&make_binding(other, host_id)));
+    assert!(!host.admits(&make_binding(owner, id(99))));
+    host.worker_pool = true;
+    assert!(host.admits(&make_binding(other, host_id)));
+    host.revoked_at_ms = Some(2);
+    assert!(!host.admits(&make_binding(owner, host_id)));
 }

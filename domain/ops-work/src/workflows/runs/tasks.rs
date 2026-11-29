@@ -1826,14 +1826,6 @@ enum StopStep {
     LocalCancel(String, Vec<WorkflowTaskRecord>),
 }
 
-/// Outcome of stopping child tasks: the coordinator RPC answer plus any local in-process job IDs
-/// the caller must signal via `JobsRuntime::request_cancel`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct StoppedTasks {
-    pub result: HostRpcResult,
-    pub running: Vec<JobId>,
-}
-
 /// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, or all
 /// of them for `StopOrphans`. Local device runs cancel owned jobs; realm runs cancel families.
 #[derive(Debug, PartialEq)]
@@ -1848,7 +1840,7 @@ pub struct StopTasksOperation {
     step: StopStep,
 }
 
-type StopNext = Result<Next<StoppedTasks>, CatalogError>;
+type StopNext = Result<Next<HostRpcResult>, CatalogError>;
 
 impl StopTasksOperation {
     /// Stops the attempt `name`, or every running child when `name` is `None`.
@@ -1872,7 +1864,11 @@ impl StopTasksOperation {
     fn cancel_next(&mut self, mut tasks: Vec<WorkflowTaskRecord>) -> StopNext {
         let Some(task) = tasks.pop() else {
             let stopped = std::mem::take(&mut self.stopped);
-            let running = std::mem::take(&mut self.running);
+            let calls: Vec<IoCall> = self
+                .running
+                .drain(..)
+                .map(super::run::cancel_job_call)
+                .collect();
             let result = match self.name.take() {
                 Some(_) if self.failed => HostRpcResult::Failed(ContractError::internal(
                     "the child task could not be cancelled",
@@ -1880,7 +1876,13 @@ impl StopTasksOperation {
                 Some(name) => HostRpcResult::TaskCancelled { name },
                 None => HostRpcResult::StopOrphans { stopped },
             };
-            return Ok(Next::Done(StoppedTasks { result, running }));
+            if calls.is_empty() {
+                return Ok(Next::Done(result));
+            }
+            return Ok(Next::Then {
+                output: result,
+                calls,
+            });
         };
         let Some(job_id) = task.child_job_id else {
             return self.cancel_next(tasks);
@@ -1903,7 +1905,7 @@ impl StopTasksOperation {
 }
 
 impl Operation for StopTasksOperation {
-    type Output = StoppedTasks;
+    type Output = HostRpcResult;
     type Error = CatalogError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -1967,5 +1969,5 @@ impl Operation for StopTasksOperation {
 }
 
 #[cfg(test)]
-#[path = "place_tests.rs"]
-mod place_tests;
+#[path = "tasks_tests.rs"]
+mod tasks_tests;

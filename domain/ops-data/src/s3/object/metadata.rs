@@ -344,6 +344,7 @@ mod tests {
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             },
             bucket: "bucket".to_string(),
             key: "key".to_string(),

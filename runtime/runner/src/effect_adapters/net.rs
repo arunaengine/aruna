@@ -295,6 +295,7 @@ async fn granted_read(
         head: read.head,
         range: read.range,
         disallow_encrypted: read.disallow_encrypted,
+        require_bound: false,
     };
     let (response, stream) = send_request(net, holder, request).await?;
     match response {
@@ -333,6 +334,7 @@ async fn delegated_read(
         head: read.head,
         range: read.range,
         disallow_encrypted: false,
+        require_bound: read.require_bound,
     };
     let (response, stream) = send_request(net, holder, request).await?;
     let (metadata, group_id) = match response {

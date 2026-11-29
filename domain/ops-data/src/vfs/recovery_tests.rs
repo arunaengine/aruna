@@ -9,9 +9,10 @@ use super::{TOMBSTONE_RETENTION_MS, VfsError, state_key};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::operation::Operation;
 use aruna_core::structs::storage::vfs::{
-    CookiePosition, EnrolledHostRecord, NfsMountBinding, NfsMountTarget, NfsStageRecord,
-    QuotaRetry, RECEIPT_TAG, ReceiptChange, RetireReason, StageBase, StageDisposition, StageOwner,
-    StageScope, VfsBootState, VfsHandleRow, VfsKey, VfsReceipt, VfsRecord,
+    CookiePosition, EnrolledHostRecord, FileIdentity, HandleIdentity, NfsMountBinding,
+    NfsMountTarget, NfsStageRecord, QuotaRetry, RECEIPT_TAG, ReceiptChange, RetireReason,
+    StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow, VfsKey,
+    VfsReceipt, VfsRecord,
 };
 use aruna_core::types::{Key, Value};
 use aruna_core::vfs_effects::{DiskStage, VfsEffect, VfsEvent};
@@ -265,23 +266,97 @@ fn cold_start_order() {
     };
     assert_eq!(asked(&turn), configure);
     let Ok(Next::Call(IoCall::Page { prefix, .. })) = operation.next(vfs(VfsEvent::Done)) else {
-        panic!("receipts are settled first");
+        panic!("pending closes are scanned before receipts");
+    };
+    assert_eq!(
+        prefix.as_ref(),
+        [aruna_core::structs::storage::vfs::CLOSE_TAG].as_slice()
+    );
+    let pending_attempt = id(34);
+    let close_record = aruna_core::structs::storage::vfs::PendingCloseRecord {
+        scope: scope(),
+        open_id: id(32),
+        instance_id: 1,
+        boot_generation: 4,
+        identity: HandleIdentity::File(FileIdentity::Unpublished {
+            token: id(33),
+            predecessor: None,
+        }),
+        key: "pending.txt".into(),
+        kind: aruna_core::structs::storage::vfs::HandleKind::File,
+        access_key: "AKTEST".into(),
+        write: true,
+        delete_on_close: false,
+        delete_pending: false,
+        disposition_owner: None,
+        version_id: None,
+        owner_user: user(),
+        auth: aruna_core::structs::identity::auth::AuthContext::new(user(), context().realm_id),
+        group_id: id(3),
+        sealed_checkpoint: Some(aruna_core::structs::storage::vfs::SealedClose {
+            stage_id: id(31),
+            generation: 1,
+            logical_size: 7,
+            base: StageBase::Unpublished {
+                token: id(33),
+                predecessor: None,
+            },
+            handle_id: None,
+        }),
+        prior_publish: Some(aruna_core::structs::storage::vfs::PublishAttempt {
+            attempt_id: pending_attempt,
+            key: "pending.txt".into(),
+            logical_size: 7,
+            expected_edit: None,
+        }),
+        attempts: 0,
+        next_at_ms: 0,
+        generation: 0,
+        lease_until_ms: 0,
+    };
+    let close_key = Key::from(VfsKey::PendingClose(scope(), id(32)).to_bytes().unwrap());
+    let Ok(Next::Call(IoCall::Page { prefix, .. })) = operation.next(IoResult::Page {
+        rows: vec![(close_key, row(&close_record).unwrap())],
+        next: None,
+    }) else {
+        panic!("receipts follow pending closes");
     };
     assert_eq!(prefix.as_ref(), [RECEIPT_TAG].as_slice());
+    // A receipt owned by an active pending close stays intact for RetryCloseOperation.
+    let owned_receipt = VfsReceipt {
+        attempt_id: pending_attempt,
+        scope: scope(),
+        created_at_ms: 1,
+        change: ReceiptChange::FilePublish {
+            key: "pending.txt".into(),
+            version_id: id(35),
+            life_id: id(36),
+            handle_id: None,
+            stage_id: Some(id(31)),
+        },
+    };
+    let owned_key = Key::from(VfsKey::Receipt(pending_attempt).to_bytes().unwrap());
     let turn = operation.next(IoResult::Page {
-        rows: Vec::new(),
+        rows: vec![(owned_key, row(&owned_receipt).unwrap())],
         next: None,
     });
     assert_eq!(asked(&turn), VfsEffect::ScanStages);
-    // One referenced checkpoint is missing and one file on disk is named by no row.
+    // One referenced checkpoint is missing, one is protected by a pending SMB close, and one
+    // file on disk is named by no row.
     let orphan = DiskStage {
         stage_id: id(30),
         generation: 1,
         bytes: 3,
         corrupt: false,
     };
+    let protected = DiskStage {
+        stage_id: id(31),
+        generation: 1,
+        bytes: 7,
+        corrupt: false,
+    };
     let turn = operation.next(vfs(VfsEvent::StageInventory {
-        files: vec![orphan],
+        files: vec![orphan, protected],
     }));
     assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
     let key = Key::from(VfsKey::LiveStage(scope(), 4).to_bytes().unwrap());
@@ -295,6 +370,7 @@ fn cold_start_order() {
     let Ok(Next::Done(report)) = operation.next(vfs(VfsEvent::Done)) else {
         panic!("expected the report");
     };
+    assert_eq!(report.receipts, 0);
     assert_eq!(report.corrupt, vec![id(12)]);
     assert_eq!(report.orphans, vec![(id(30), 1)]);
     assert_ne!(boot_verifier(5), boot_verifier(6));
@@ -399,6 +475,11 @@ fn finished_receipts_settle() {
     let turn = operation.next(IoResult::Page { rows, next: None });
     assert!(matches!(asked(&turn), VfsEffect::ActiveAttempts { .. }));
     let turn = operation.next(vfs(VfsEvent::Attempts { ids: Vec::new() }));
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+    let turn = operation.next(IoResult::Page {
+        rows: Vec::new(),
+        next: None,
+    });
     assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
     let settled = ReceiptOutcome::Applied {
         life_id: None,
@@ -514,11 +595,19 @@ fn heading(record: &NfsStageRecord) -> ColdStartOperation {
     operation.next(IoResult::Done).unwrap();
     operation.next(IoResult::Done).unwrap();
     operation.next(vfs(VfsEvent::Done)).unwrap();
-    let empty = IoResult::Page {
-        rows: Vec::new(),
-        next: None,
-    };
-    operation.next(empty).unwrap();
+    // Empty pending closes page, then empty receipts page.
+    operation
+        .next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        })
+        .unwrap();
+    operation
+        .next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        })
+        .unwrap();
     let file = DiskStage {
         stage_id: record.stage_id,
         generation: record.generation,
@@ -668,4 +757,116 @@ fn pool_host_restores() {
             false => retained_report(&mut operation, turn),
         }
     }
+}
+
+#[test]
+fn sweep_keeps_pending() {
+    let attempt_id = id(51);
+    let token = id(52);
+    let pending = aruna_core::structs::storage::vfs::PendingCloseRecord {
+        scope: scope(),
+        open_id: id(50),
+        instance_id: 1,
+        boot_generation: 4,
+        identity: HandleIdentity::File(FileIdentity::Unpublished {
+            token,
+            predecessor: None,
+        }),
+        key: "p/pending".into(),
+        kind: aruna_core::structs::storage::vfs::HandleKind::File,
+        access_key: "KEY1".into(),
+        write: true,
+        delete_on_close: false,
+        delete_pending: false,
+        disposition_owner: None,
+        version_id: None,
+        owner_user: user(),
+        auth: aruna_core::structs::identity::auth::AuthContext::new(user(), context().realm_id),
+        group_id: id(3),
+        sealed_checkpoint: Some(aruna_core::structs::storage::vfs::SealedClose {
+            stage_id: id(53),
+            generation: 1,
+            logical_size: 4,
+            base: StageBase::Unpublished {
+                token,
+                predecessor: None,
+            },
+            handle_id: None,
+        }),
+        prior_publish: Some(aruna_core::structs::storage::vfs::PublishAttempt {
+            attempt_id,
+            key: "p/pending".into(),
+            logical_size: 4,
+            expected_edit: None,
+        }),
+        attempts: 0,
+        next_at_ms: 0,
+        generation: 0,
+        lease_until_ms: 0,
+    };
+    let close_key = Key::from(VfsKey::PendingClose(scope(), id(50)).to_bytes().unwrap());
+    let receipt = VfsReceipt {
+        attempt_id,
+        scope: scope(),
+        created_at_ms: 1,
+        change: ReceiptChange::FilePublish {
+            key: "p/pending".into(),
+            version_id: id(54),
+            life_id: id(55),
+            handle_id: None,
+            stage_id: Some(id(53)),
+        },
+    };
+    let receipt_key = Key::from(VfsKey::Receipt(attempt_id).to_bytes().unwrap());
+    let mut op = SweepTombstonesOperation::new(100, None);
+    op.first().unwrap();
+    // State page finds the receipt, asks ActiveAttempts, then checks CLOSE_TAG and skips it.
+    op.next(IoResult::Page {
+        rows: vec![(receipt_key, row(&receipt).unwrap())],
+        next: None,
+    })
+    .unwrap();
+    op.next(vfs(VfsEvent::Attempts { ids: Vec::new() }))
+        .unwrap();
+    let turn = op
+        .next(IoResult::Page {
+            rows: vec![(close_key.clone(), row(&pending).unwrap())],
+            next: None,
+        })
+        .unwrap();
+    // Receipt was preserved (skipped straight to empty Delete, never called VfsReceiptOperation).
+    assert!(matches!(turn, Next::Call(IoCall::Delete(ref d)) if d.is_empty()));
+    // Token pass: watch token held by the pending close is NOT deleted.
+    assert!(matches!(
+        op.next(IoResult::Done),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    let watch = aruna_core::structs::storage::vfs::VfsWatchKey::new("bucket", "p/pending");
+    let watch_key = Key::from(watch.to_bytes().unwrap());
+    let watch_val = Value::from(aruna_core::structs::storage::vfs::encode_token(token).to_vec());
+    assert!(matches!(
+        op.next(IoResult::Page {
+            rows: vec![(watch_key, watch_val)],
+            next: None,
+        }),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    let creation = Value::from(7u128.to_be_bytes().to_vec());
+    assert!(matches!(
+        op.next(IoResult::Values(vec![Some(creation)])),
+        Ok(Next::Call(IoCall::Effect(_)))
+    ));
+    // No live instance holds the token, so sweep checks CLOSE_TAG for the bucket scope.
+    assert!(matches!(
+        op.next(vfs(VfsEvent::Instance(None))),
+        Ok(Next::Call(IoCall::Page { .. }))
+    ));
+    // Matching pending close keeps the token alive and finishes without deleting it.
+    let Ok(Next::Done(outcome)) = op.next(IoResult::Page {
+        rows: vec![(close_key, row(&pending).unwrap())],
+        next: None,
+    }) else {
+        panic!("expected sweep to finish without deleting pending close watch token");
+    };
+    assert_eq!(outcome.removed, 0);
 }

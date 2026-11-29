@@ -113,6 +113,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let group_id = ulid::Ulid::generate();
 

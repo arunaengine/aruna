@@ -24,7 +24,7 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::storage::backend_import::{
     BackendImport, BackendImportCheckpoint, BackendImportSpec, ExternalObject, ImportedObject,
-    PathIdentity, WriteIntent, object_key, version_key,
+    PathIdentity, WriteIntent, WritePrecondition, object_key, version_key,
 };
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobVersion, BucketInfo, ensure_confined_path,
@@ -213,16 +213,24 @@ struct Identity {
     version_id: Ulid,
     /// The intent that names it, and who wrote the file.
     intent: Option<(Key, UserId)>,
+    /// Original conditional write guard recorded by the foreground write, if any.
+    condition: WritePrecondition,
+    /// True once foreground publication definitively refused this conditional write.
+    refused: bool,
 }
 
 /// One stored intent of a write to the file's path, and whether its version committed.
 type Claim = (Key, WriteIntent, bool);
 
-/// Whether a write to the rule's backend holds an intent for the path; its empty file there
-/// is the reservation of a write still in progress, not a file to register.
+/// Whether a write to the rule's backend holds an active intent for the path; its empty file
+/// there is the reservation of a write still in progress, not a file to register.
 fn reserved(rule: &BackendImport, intents: Option<&Vec<(Key, WriteIntent)>>) -> bool {
     let backend = BackendRef::Group(rule.backend_id);
-    intents.is_some_and(|intents| intents.iter().any(|(_, intent)| intent.backend == backend))
+    intents.is_some_and(|intents| {
+        intents
+            .iter()
+            .any(|(_, intent)| intent.backend == backend && !intent.refused)
+    })
 }
 
 /// Prefers the one write whose version never committed; else the path itself. Several open
@@ -245,13 +253,26 @@ fn choose_identity(
     };
     let open: Vec<&Claim> = claims.iter().filter(|(.., committed)| !committed).collect();
     let open_proven: Vec<&Claim> = open.iter().copied().filter(proven).collect();
+    // Refused intents only claim their own proved bytes and never block newer unrelated writes.
+    let open_active: Vec<&Claim> = open
+        .iter()
+        .copied()
+        .filter(|(_, intent, _)| !intent.refused)
+        .collect();
     let done = claims.iter().filter(|(.., committed)| *committed);
     let done: Vec<&Claim> = done.filter(proven).collect();
-    let chosen = match (open.as_slice(), open_proven.as_slice(), done.as_slice()) {
+    let chosen = match (
+        open_active.as_slice(),
+        open_proven.as_slice(),
+        done.as_slice(),
+    ) {
         (_, [one], _) => Some(*one),
+        (_, many, _) if many.len() > 1 && many.iter().all(|(_, intent, _)| intent.refused) => {
+            Some(many[0])
+        }
         ([], _, [one]) => Some(*one),
         ([], _, []) => None,
-        (_, [], _) if !open.is_empty() => {
+        (_, [], _) if !open_active.is_empty() => {
             return Err(item(
                 "an unfinished write claims this file, but no record shows it wrote these bytes",
             ));
@@ -263,6 +284,8 @@ fn choose_identity(
             key: intent.key.clone(),
             version_id: intent.version_id,
             intent: Some((key.clone(), intent.created_by)),
+            condition: intent.condition.clone(),
+            refused: intent.refused,
         }));
     }
     // A name alone gives the version id; the discovery rules place it like any found file.
@@ -280,6 +303,8 @@ fn choose_identity(
             key,
             version_id,
             intent: None,
+            condition: WritePrecondition::default(),
+            refused: false,
         })),
     }
 }
@@ -543,6 +568,8 @@ fn discovered_copy(rule: &BackendImport, mut location: BackendLocation) -> Backe
 struct Fence {
     head: Option<Ulid>,
     keep_head: bool,
+    /// Original conditional write guard enforced inside the import transaction, if any.
+    condition: WritePrecondition,
     guards: Vec<(String, Key, Option<Value>)>,
     /// The write intents the version makes obsolete, deleted in its transaction.
     retired: Vec<Key>,
@@ -598,6 +625,7 @@ fn put_failure(error: PutObjectError) -> ItemError {
         PutObjectError::QuotaExceeded { .. }
         | PutObjectError::HistoryDeleted
         | PutObjectError::ObjectExists
+        | PutObjectError::PreconditionFailed
         | PutObjectError::MissingHash(_)
         | PutObjectError::RoutingFailed(_)
         | PutObjectError::PolicyError(_)
@@ -685,6 +713,12 @@ fn put_operation(
     .with_rule_scan(RuleScan::new(run.rule.clone(), sharing(run)));
     if fence.keep_head {
         operation = operation.keep_head();
+    }
+    if fence.condition.create_only {
+        operation = operation.create_only();
+    }
+    if let Some(if_match) = fence.condition.if_match {
+        operation = operation.with_if_match(if_match);
     }
     for key in fence.retired {
         operation = operation.with_retired_intent(key);

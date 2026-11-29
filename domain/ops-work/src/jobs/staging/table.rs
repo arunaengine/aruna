@@ -1437,6 +1437,7 @@ fn lasting_put(error: &PutObjectError) -> bool {
         | Put::Unmapped
         | Put::PolicyError(_)
         | Put::ObjectExists
+        | Put::PreconditionFailed
         | Put::ConversionError(_) => true,
         Put::QuotaGateError(error) => match error {
             QuotaGateError::ConversionError(_) => true,

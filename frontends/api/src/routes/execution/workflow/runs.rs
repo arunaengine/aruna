@@ -10,7 +10,6 @@ use aruna_core::secrets::SecretName;
 use aruna_core::structs::execution::workflow_run::{
     RunOutput, RunState, WorkflowRunRecord, WorkflowSecretBinding, WorkflowSecretScope,
 };
-use aruna_core::structs::identity::features::Feature;
 use aruna_ops_work::workflows::runs::admit::{PinnedInput, RunRequest, StartRunOperation};
 use aruna_ops_work::workflows::runs::cancel::{CancelRunOperation, DeleteRunOperation};
 use aruna_ops_work::workflows::runs::control::{Follow, FollowRunOperation};
@@ -270,9 +269,10 @@ pub async fn start_run(
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let token = crate::jobs::forwarded_job_auth(bearer)?;
     let request = run_request(&state, request, idempotency_key(&headers)?)?;
-    crate::features::require(&state, Feature::Workflows, Some(request.group_id)).await?;
     let node = (state.get_node_id(), state.get_realm_id());
-    let start = StartRunOperation::new(&auth, node, request).with_token(token);
+    let start = StartRunOperation::new(&auth, node, request)
+        .with_token(token)
+        .with_disabled_features(state.disabled_features());
     let admitted = drive(start, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
@@ -564,17 +564,7 @@ pub(super) async fn cancel(
 ) -> ServerResult<WorkflowRunRecord> {
     let node = (state.get_node_id(), state.get_realm_id());
     let cancel = CancelRunOperation::new(auth, run_id, node);
-    let cancelled = drive(cancel, &state.get_ctx())
-        .await
-        .map_err(catalog_error)?;
-    let runtime = state.jobs_runtime();
-    for job_id in cancelled.running {
-        runtime.request_cancel(job_id);
-    }
-    if let Some(registry) = state.get_ctx().compute_handle.as_ref() {
-        registry.wake_run(cancelled.record.run_id.to_string());
-    }
-    Ok(cancelled.record)
+    drive(cancel, &state.get_ctx()).await.map_err(catalog_error)
 }
 
 #[utoipa::path(
@@ -687,12 +677,10 @@ async fn follow(
     how: Follow,
 ) -> ServerResult<(StatusCode, Json<WorkflowRunBody>)> {
     let run = run_id(run)?;
-    let read = RunSnapshotOperation::new(auth, run);
-    let snapshot = drive(read, &state.get_ctx()).await.map_err(catalog_error)?;
-    let group = Some(snapshot.record.group_id);
-    crate::features::require(state, Feature::Workflows, group).await?;
     let node = (state.get_node_id(), state.get_realm_id());
-    let follow = FollowRunOperation::new(auth, node, run, how).with_token(token);
+    let follow = FollowRunOperation::new(auth, node, run, how)
+        .with_token(token)
+        .with_disabled_features(state.disabled_features());
     let record = drive(follow, &state.get_ctx())
         .await
         .map_err(catalog_error)?;

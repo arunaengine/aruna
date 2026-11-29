@@ -34,6 +34,10 @@ impl Api {
         self.base.as_str()
     }
 
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     /// The same caller on another node's API base.
     pub fn with_base(&self, base: &str, node_id: &str) -> Result<Self, CliError> {
         Ok(Self {

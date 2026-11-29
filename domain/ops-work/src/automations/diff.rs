@@ -16,7 +16,7 @@ use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::AuthContext;
 use ulid::Ulid;
 
-use super::{AutoAccessOperation, AutoError, Need, autos_page};
+use super::{AutomationAccessOperation, AutomationError, Need, autos_page};
 use crate::applets::AppletError;
 use crate::applets::backends::{SandboxOperation, Sandboxing, public_ready};
 use crate::applets::reads::{GroupAppletsOperation, LoadAppletOperation};
@@ -151,7 +151,7 @@ impl DiffAutoOperation {
         }
     }
 
-    fn after_peers(&mut self) -> Result<Next<AutoDiffResult>, AutoError> {
+    fn after_peers(&mut self) -> Result<Next<AutoDiffResult>, AutomationError> {
         if self.has_wildcard {
             let group_id = self.auto.as_ref().ok_or(IoError::Unfinished)?.group_id;
             self.step = DiffStep::GroupApplets;
@@ -174,18 +174,18 @@ impl DiffAutoOperation {
 
 impl Operation for DiffAutoOperation {
     type Output = AutoDiffResult;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<AutoDiffResult>, AutoError> {
+    fn first(&mut self) -> Result<Next<AutoDiffResult>, AutomationError> {
         self.step = DiffStep::Access;
-        let access = AutoAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<AutoDiffResult>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<AutoDiffResult>, AutomationError> {
         match self.step {
             DiffStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 let next_spec = self.next_spec(&auto).0.clone();
                 self.collect_applets(&next_spec);
                 self.auto = Some(auto);
@@ -219,7 +219,7 @@ impl Operation for DiffAutoOperation {
                 let (auto_id, group_id) = (auto.automation_id, auto.group_id);
                 let applets = result
                     .child::<Vec<Applet>, AppletError>()?
-                    .map_err(|error| AutoError::Storage(error.to_string()))?;
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
                 for applet in applets {
                     if applet.group_id == group_id
                         && applet.lifecycle != AppletLifecycle::TakenDown
@@ -239,7 +239,7 @@ impl Operation for DiffAutoOperation {
                 let group_id = self.auto.as_ref().ok_or(IoError::Unfinished)?.group_id;
                 let loaded = result
                     .child::<Option<Applet>, AppletError>()?
-                    .map_err(|error| AutoError::Storage(error.to_string()))?;
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
                 if let Some(applet) = loaded
                     && applet.group_id == group_id
                 {
@@ -273,7 +273,7 @@ impl Operation for DiffAutoOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }

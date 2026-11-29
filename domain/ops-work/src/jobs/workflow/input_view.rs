@@ -39,6 +39,10 @@ use aruna_ops_data::s3::object::get::{
 use aruna_ops_data::s3::object::read_access::{SourceReadError, SourceReadOperation};
 use aruna_ops_data::s3::object::visible::SCAN_BUDGET;
 use aruna_ops_data::staging::granted_read::GrantedReadOperation;
+use aruna_ops_data::vfs::path::{JobEntry, JobNodeKind, JobTree, JobTreeItem, marker_key};
+
+use crate::jobs::store::mutation_error::JobMutationError;
+use crate::jobs::store::row_calls::read_job_record;
 
 /// Keys one listing page returns at most, as S3 does.
 pub const MAX_VIEW_KEYS: usize = 1000;
@@ -57,6 +61,8 @@ pub enum ViewError {
     Locked,
     #[error("the input needs its object key")]
     KeyRequired,
+    #[error("the captured inputs do not form a unique directory tree")]
+    AmbiguousTree,
 }
 
 impl From<IoError> for ViewError {
@@ -538,6 +544,202 @@ fn read_error(error: GetObjectError) -> ViewError {
         | GetObjectError::Abe(AbeError::Pending) => ViewError::Locked,
         GetObjectError::Abe(AbeError::Required) => ViewError::KeyRequired,
         other => ViewError::Unavailable(other.to_string()),
+    }
+}
+
+/// Whether a view check serves only copies stored on this node or may reach remote holders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewLocality {
+    /// Only locally materialized copies on this node show; remote or granted inputs stay hidden.
+    LocalOnly,
+    /// Local, managed remote and granted copies are all checked at their source.
+    AnyNode,
+}
+
+/// Neutral file-tree entries built from captured view entries before any visibility filter.
+pub fn tree_entries(entries: &[ViewEntry]) -> Vec<JobEntry> {
+    entries
+        .iter()
+        .map(|view| JobEntry {
+            path: view.key.clone(),
+            identity: format!(
+                "{}@{}",
+                view.captured.destination_key, view.captured.version_id
+            ),
+            size: view.captured.bytes,
+        })
+        .collect()
+}
+
+/// One request's view of a nonterminal run: its live record, captured entries, creator context
+/// and optional deterministic directory tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedView {
+    pub record: JobRecord,
+    pub entries: Vec<ViewEntry>,
+    pub tree: Option<JobTree>,
+    pub creator: AuthContext,
+}
+
+impl LoadedView {
+    pub fn entry(&self, path: &str) -> Option<&ViewEntry> {
+        self.entries.iter().find(|entry| entry.key == path)
+    }
+
+    pub fn item_entry(&self, item: &JobTreeItem) -> Option<&ViewEntry> {
+        let captured = self.tree.as_ref()?.entry(item)?;
+        self.entry(&captured.path)
+    }
+}
+
+/// Loads one nonterminal run's input view, optionally building its deterministic directory tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadViewOperation {
+    job_id: JobId,
+    serving_realm: Option<RealmId>,
+    build_tree: bool,
+}
+
+impl LoadViewOperation {
+    pub fn new(job_id: JobId, serving_realm: Option<RealmId>) -> Self {
+        Self {
+            job_id,
+            serving_realm,
+            build_tree: false,
+        }
+    }
+
+    /// Also constructs the POSIX directory tree; an ambiguous capture fails with `AmbiguousTree`.
+    pub fn with_tree(mut self) -> Self {
+        self.build_tree = true;
+        self
+    }
+}
+
+impl Operation for LoadViewOperation {
+    type Output = LoadedView;
+    type Error = ViewError;
+
+    fn first(&mut self) -> Result<Next<LoadedView>, ViewError> {
+        Ok(Next::Call(IoCall::child(read_job_record(self.job_id))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<LoadedView>, ViewError> {
+        let record = result
+            .child::<Option<JobRecord>, JobMutationError>()?
+            .map_err(|error| ViewError::Unavailable(error.to_string()))?
+            .ok_or(ViewError::NotFound)?;
+        let entries = view_entries(&record)?;
+        let tree = match self.build_tree {
+            true => {
+                let built = JobTree::build(&tree_entries(&entries))
+                    .map_err(|_| ViewError::AmbiguousTree)?;
+                Some(built)
+            }
+            false => None,
+        };
+        let realm = self.serving_realm.unwrap_or(record.created_by.realm_id);
+        let creator = creator(&record, realm);
+        Ok(Next::Done(LoadedView {
+            record,
+            entries,
+            tree,
+            creator,
+        }))
+    }
+}
+
+/// Checks whether the run's creator may currently see one entry or any entry beneath a directory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShowNodeOperation {
+    auth: AuthContext,
+    local: NodeId,
+    locality: ViewLocality,
+    candidates: Vec<ViewEntry>,
+    index: usize,
+}
+
+impl ShowNodeOperation {
+    /// Checks visibility of a single captured entry.
+    pub fn entry(
+        auth: AuthContext,
+        entry: ViewEntry,
+        local: NodeId,
+        locality: ViewLocality,
+    ) -> Self {
+        Self {
+            auth,
+            local,
+            locality,
+            candidates: vec![entry],
+            index: 0,
+        }
+    }
+
+    /// Checks visibility of a tree file or directory node (true if any entry under it shows).
+    pub fn node(
+        auth: AuthContext,
+        entries: &[ViewEntry],
+        node: &JobTreeItem,
+        local: NodeId,
+        locality: ViewLocality,
+    ) -> Self {
+        let candidates = match node.kind {
+            JobNodeKind::File => entries
+                .iter()
+                .find(|entry| entry.key == node.path)
+                .cloned()
+                .into_iter()
+                .collect(),
+            JobNodeKind::Directory => {
+                let below = marker_key(&node.path);
+                entries
+                    .iter()
+                    .filter(|entry| node.path.is_empty() || entry.key.starts_with(&below))
+                    .cloned()
+                    .collect()
+            }
+        };
+        Self {
+            auth,
+            local,
+            locality,
+            candidates,
+            index: 0,
+        }
+    }
+
+    fn advance(&mut self) -> Result<Next<bool>, ViewError> {
+        while let Some(entry) = self.candidates.get(self.index).cloned() {
+            self.index += 1;
+            let head = ViewEntryOperation::head(self.auth.clone(), entry, self.local);
+            let call = match self.locality {
+                ViewLocality::LocalOnly => match head.local_only() {
+                    Some(head) => head,
+                    None => continue,
+                },
+                ViewLocality::AnyNode => head,
+            };
+            return Ok(Next::Call(IoCall::child(call)));
+        }
+        Ok(Next::Done(false))
+    }
+}
+
+impl Operation for ShowNodeOperation {
+    type Output = bool;
+    type Error = ViewError;
+
+    fn first(&mut self) -> Result<Next<bool>, ViewError> {
+        self.advance()
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, ViewError> {
+        match result.child::<Option<ByteStream>, ViewError>()? {
+            Ok(_) => Ok(Next::Done(true)),
+            Err(ViewError::NotFound | ViewError::Denied) => self.advance(),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1276,5 +1478,45 @@ mod tests {
         };
         assert!(!local_materialized(&reference, holder_node()));
         assert!(local(reference).local_only().is_none());
+    }
+
+    #[test]
+    fn show_node_locality() {
+        // LocalOnly skips remote copies and keeps searching a directory for a local match.
+        let mut remote = entry("dir/a");
+        remote.captured.source_node_id = other_node();
+        let local = entry("dir/b");
+        let list = vec![remote, local.clone()];
+        let tree = JobTree::build(&tree_entries(&list)).unwrap();
+        let dir = tree
+            .lookup(aruna_ops_data::vfs::path::JOB_ROOT, "dir")
+            .unwrap();
+        let mut op =
+            ShowNodeOperation::node(viewer(), &list, dir, holder_node(), ViewLocality::LocalOnly);
+        let expected = ViewEntryOperation::head(viewer(), local, holder_node());
+        assert_eq!(op.first(), Ok(Next::Call(IoCall::child(expected))));
+        let ok = entry_reply(Ok::<Option<ByteStream>, ViewError>(None));
+        assert_eq!(op.next(ok), Ok(Next::Done(true)));
+
+        let mut hidden =
+            ShowNodeOperation::entry(viewer(), entry("a"), other_node(), ViewLocality::LocalOnly);
+        assert_eq!(hidden.first(), Ok(Next::Done(false)));
+
+        let mut remote_any =
+            ShowNodeOperation::entry(viewer(), entry("a"), other_node(), ViewLocality::AnyNode);
+        assert!(matches!(
+            remote_any.first(),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let denied = entry_reply(Err::<Option<ByteStream>, _>(ViewError::Denied));
+        assert_eq!(remote_any.next(denied), Ok(Next::Done(false)));
+    }
+
+    #[test]
+    fn load_view_checks() {
+        let mut load = LoadViewOperation::new(JobId::from_bytes([1; 16]), None).with_tree();
+        assert!(matches!(load.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let missing = entry_reply(Ok::<Option<JobRecord>, JobMutationError>(None));
+        assert_eq!(load.next(missing), Err(ViewError::NotFound));
     }
 }

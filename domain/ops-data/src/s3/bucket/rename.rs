@@ -177,6 +177,8 @@ impl Scan {
 struct Found {
     head: Option<Value>,
     target_head: bool,
+    from_watch: bool,
+    target_watch: bool,
     target_versions: bool,
     versions: Vec<(VersionKey, Value)>,
     copies: Vec<(Key, ManagedCopyRecord)>,
@@ -220,6 +222,9 @@ pub struct RenameKeysOperation {
     row_reads: Option<Vec<(usize, usize, String)>>,
     truncated: bool,
     writes: Vec<(String, Key, Value)>,
+    changed_heads: Vec<String>,
+    heads_mutated: bool,
+    rolled_back: bool,
     plan: Option<RenamePlan>,
     now_ms: u64,
     ids: IdMint,
@@ -241,6 +246,9 @@ impl RenameKeysOperation {
             row_reads: None,
             truncated: false,
             writes: Vec::new(),
+            changed_heads: Vec::new(),
+            heads_mutated: false,
+            rolled_back: false,
             plan: None,
             now_ms: 0,
             ids: IdMint::default(),
@@ -680,25 +688,31 @@ impl RenameKeysOperation {
 
     fn read_heads(&mut self) -> RenameTurn {
         let bucket = &self.input.bucket;
-        let reads = self
-            .items
-            .iter()
-            .flat_map(|item| [&item.from, &item.to])
-            .map(|key| BlobHeadKey::new(bucket.clone(), key.clone()).to_bytes())
-            .map(|head| head.map(|head| (BLOB_HEAD_KEYSPACE.to_string(), Key::from(head))))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut reads = Vec::with_capacity(self.items.len() * 4);
+        for item in &self.items {
+            let from_head = BlobHeadKey::new(bucket.clone(), item.from.clone()).to_bytes()?;
+            let to_head = BlobHeadKey::new(bucket.clone(), item.to.clone()).to_bytes()?;
+            reads.push((BLOB_HEAD_KEYSPACE.to_string(), Key::from(from_head)));
+            reads.push((BLOB_HEAD_KEYSPACE.to_string(), Key::from(to_head)));
+            reads.push(crate::s3::watch_entry(bucket, &item.from)?);
+            reads.push(crate::s3::watch_entry(bucket, &item.to)?);
+        }
         self.call(RenameState::Heads, IoCall::Read(reads))
     }
 
     fn heads_read(&mut self, values: Vec<Option<Value>>) -> RenameTurn {
-        if values.len() != self.items.len() * 2 {
+        if values.len() != self.items.len() * 4 {
             return Err(RenameError::Unexpected("Heads"));
         }
         let mut values = values.into_iter();
-        while let (Some(head), Some(target)) = (values.next(), values.next()) {
+        while let (Some(head), Some(target), Some(from_watch), Some(target_watch)) =
+            (values.next(), values.next(), values.next(), values.next())
+        {
             self.found.push(Found {
                 head,
                 target_head: target.is_some(),
+                from_watch: from_watch.is_some(),
+                target_watch: target_watch.is_some(),
                 ..Found::default()
             });
         }
@@ -823,6 +837,7 @@ impl RenameKeysOperation {
         self.plan = Some(plan);
         let (deletes, writes) = self.moves()?;
         self.writes = writes;
+        self.heads_mutated = !self.changed_heads.is_empty();
         self.call(RenameState::Delete, IoCall::Delete(deletes))
     }
 
@@ -835,6 +850,14 @@ impl RenameKeysOperation {
                 let old = BlobHeadKey::new(bucket.clone(), item.from.clone()).to_bytes()?;
                 let new = BlobHeadKey::new(bucket.clone(), item.to.clone()).to_bytes()?;
                 deletes.push((BLOB_HEAD_KEYSPACE.to_string(), old.into()));
+                if found.from_watch {
+                    deletes.push(crate::s3::watch_entry(bucket, &item.from)?);
+                }
+                if found.target_watch {
+                    deletes.push(crate::s3::watch_entry(bucket, &item.to)?);
+                }
+                self.changed_heads.push(item.from.clone());
+                self.changed_heads.push(item.to.clone());
                 // A moved object starts a new local life at its new name; a marker has none.
                 let pointer = CurrentVersionPointer::from_bytes(head)?;
                 let life_id = pointer.life_id.map(|_| self.ids.mint(self.now_ms));
@@ -998,8 +1021,15 @@ impl Operation for RenameKeysOperation {
             }
             RenameState::Write => {
                 result.done()?;
-                let plan = self.plan.take();
-                plan.map(Next::Done).ok_or(RenameError::Unexpected("Write"))
+                let plan = self.plan.take().ok_or(RenameError::Unexpected("Write"))?;
+                let keys = std::mem::take(&mut self.changed_heads);
+                if let Some(observe) = crate::s3::observe_heads(&self.input.bucket, keys) {
+                    return Ok(Next::Then {
+                        output: plan,
+                        calls: vec![observe],
+                    });
+                }
+                Ok(Next::Done(plan))
             }
         }
     }
@@ -1010,6 +1040,20 @@ impl Operation for RenameKeysOperation {
             true => TransactionMode::Write,
             false => TransactionMode::ReadSnapshot,
         }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.heads_mutated && !self.rolled_back {
+            let keys = std::mem::take(&mut self.changed_heads);
+            return crate::s3::observe_heads(&self.input.bucket, keys)
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

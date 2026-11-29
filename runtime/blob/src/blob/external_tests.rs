@@ -784,6 +784,48 @@ async fn imports_local_folder() {
 }
 
 #[tokio::test]
+async fn creates_subfolder_exclusively() {
+    use super::stream_from_bytes;
+    let context = setup_two_backends().await;
+    let share = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(share.path().join("raw")).unwrap();
+    let (handler, backend) = folder_backend(&context.blob_handle.handler, share.path(), true);
+    let resolved = ResolvedBackend::new(backend.clone(), None);
+
+    let event = handler
+        .write_plain(
+            resolved.clone(),
+            create_only("fresh/"),
+            test_user_id(),
+            stream_from_bytes(b""),
+        )
+        .await;
+    assert!(matches!(event, BlobEvent::PlainWritten { .. }), "{event:?}");
+    // Folder lands inside the configured group subfolder `raw/`, never at the share root.
+    assert!(share.path().join("raw/fresh").is_dir());
+    assert!(!share.path().join("fresh").exists());
+
+    let dup = handler
+        .write_plain(
+            resolved,
+            create_only("fresh/"),
+            test_user_id(),
+            stream_from_bytes(b""),
+        )
+        .await;
+    assert_eq!(dup, BlobEvent::Error(BlobError::PathTaken));
+
+    let stat = handler.stat_plain(backend, "fresh/".to_string()).await;
+    assert!(matches!(
+        stat,
+        BlobEvent::PlainStat {
+            exists: true,
+            version: None
+        }
+    ));
+}
+
+#[tokio::test]
 async fn refuses_unwritable_folder() {
     use super::stream_from_bytes;
     let context = setup_two_backends().await;

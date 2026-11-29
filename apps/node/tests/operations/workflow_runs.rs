@@ -98,6 +98,7 @@ impl WorkflowHost for ScriptedHost {
             WorkflowEffect::Send { .. } => WorkflowAnswer::Sent(Ok(())),
             WorkflowEffect::Receive { .. } => WorkflowAnswer::Received(Ok(None)),
             WorkflowEffect::Close { .. } => WorkflowAnswer::Closed(Ok(())),
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }
@@ -363,8 +364,8 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
         &ctx,
     )
     .await?;
-    let HostRpcResult::Delivered { location } = delivery.result else {
-        return Err(format!("expected delivery result, got {:?}", delivery.result).into());
+    let HostRpcResult::Delivered { location } = delivery else {
+        return Err(format!("expected delivery result, got {:?}", delivery).into());
     };
     let out_ver = location
         .split_once("?version=")

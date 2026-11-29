@@ -1,4 +1,4 @@
-//! Publishes finished local device runs — single execution jobs and workflow runs — to a realm
+//! Publishes finished local device runs (single execution jobs and workflow runs) to a realm
 //! bucket and delegates their RO-Crate write and local crate reads.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0

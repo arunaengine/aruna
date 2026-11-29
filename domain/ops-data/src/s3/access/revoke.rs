@@ -401,6 +401,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         // Access keys are validated as strictly alphanumeric.
@@ -479,6 +480,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let user_access = UserAccess {
             access_key: "tokenkey".to_string(),

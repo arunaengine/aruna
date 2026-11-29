@@ -749,6 +749,8 @@ fn claim(rule: &BackendImport, key: &str, committed: bool) -> Claim {
         created_by: Default::default(),
         written: Some(HASH),
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     let stored = intent_key(rule.import_id, "raw/a.csv", intent.version_id);
     (stored, intent, committed)
@@ -829,6 +831,8 @@ fn chooses_identity() {
         key: "x/a.csv".to_string(),
         version_id: id,
         intent: None,
+        condition: Default::default(),
+        refused: false,
     };
     assert_eq!(decoded, Some(expected));
     // After a switch to suffix names the replaced pattern still reads the file.

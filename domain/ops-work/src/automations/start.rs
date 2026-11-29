@@ -21,7 +21,7 @@ use ulid::Ulid;
 #[cfg(test)]
 pub(crate) use super::admit::new_firing_rows;
 pub(crate) use super::admit::{AdmitFiringOp, AdmitOutcome, parse_replay};
-use super::{AutoAccessOperation, AutoError, Need, check_features};
+use super::{AutomationAccessOperation, AutomationError, Need, check_features};
 
 /// Parses a `DataUploaded` source event into `(bucket, version_id, key)`.
 pub(crate) fn parse_upload(event: &SourceEvent) -> Option<(String, Ulid, String)> {
@@ -85,7 +85,7 @@ impl StartManualOperation {
 
 impl Operation for StartManualOperation {
     type Output = ManualStart;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -95,16 +95,16 @@ impl Operation for StartManualOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<ManualStart>, AutoError> {
+    fn first(&mut self) -> Result<Next<ManualStart>, AutomationError> {
         self.step = ManualStep::Access;
-        let access = AutoAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<ManualStart>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<ManualStart>, AutomationError> {
         match std::mem::replace(&mut self.step, ManualStep::Admit) {
             ManualStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 self.step = ManualStep::Config(Box::new(auto));
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.auth.realm_id,
@@ -130,7 +130,7 @@ impl Operation for StartManualOperation {
                     &auto.automation_id.to_bytes(),
                 )))
             }
-            ManualStep::Admit => match result.child::<AdmitOutcome, AutoError>()?? {
+            ManualStep::Admit => match result.child::<AdmitOutcome, AutomationError>()?? {
                 AdmitOutcome::Created(firing) | AdmitOutcome::Existing(firing) => {
                     Ok(Next::Done(ManualStart::Started(firing)))
                 }
@@ -142,8 +142,8 @@ impl Operation for StartManualOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -201,7 +201,7 @@ impl StartEventsOperation {
         self
     }
 
-    fn next_item(&mut self) -> Result<Next<Vec<Firing>>, AutoError> {
+    fn next_item(&mut self) -> Result<Next<Vec<Firing>>, AutomationError> {
         let Some(item) = self.pending.pop() else {
             return Ok(Next::Done(std::mem::take(&mut self.started)));
         };
@@ -231,7 +231,7 @@ impl StartEventsOperation {
 
 impl Operation for StartEventsOperation {
     type Output = Vec<Firing>;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -241,19 +241,21 @@ impl Operation for StartEventsOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<Vec<Firing>>, AutoError> {
+    fn first(&mut self) -> Result<Next<Vec<Firing>>, AutomationError> {
         if self.event_ids.is_empty() {
-            return Err(AutoError::Invalid("select at least one event_id".into()));
+            return Err(AutomationError::Invalid(
+                "select at least one event_id".into(),
+            ));
         }
         self.step = ReplayStep::Access;
-        let access = AutoAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<Firing>>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Vec<Firing>>, AutomationError> {
         match std::mem::replace(&mut self.step, ReplayStep::Admit) {
             ReplayStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 self.step = ReplayStep::Config(Box::new(auto));
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.auth.realm_id,
@@ -293,7 +295,7 @@ impl Operation for StartEventsOperation {
                     }
                 }
                 if self.pending.is_empty() {
-                    return Err(AutoError::NotFound);
+                    return Err(AutomationError::NotFound);
                 }
                 self.pending.reverse();
                 self.next_item()
@@ -305,19 +307,19 @@ impl Operation for StartEventsOperation {
                 self.next_item()
             }
             ReplayStep::Admit => {
-                match result.child::<AdmitOutcome, AutoError>()?? {
+                match result.child::<AdmitOutcome, AutomationError>()?? {
                     AdmitOutcome::Created(firing)
                     | AdmitOutcome::Existing(firing)
                     | AdmitOutcome::Skipped(firing) => {
                         self.started.push(firing);
                     }
                     AdmitOutcome::Unmatched => {
-                        return Err(AutoError::Conflict(
+                        return Err(AutomationError::Conflict(
                             "kept event no longer matches this automation's triggers".into(),
                         ));
                     }
                     AdmitOutcome::ChainDepth => {
-                        return Err(AutoError::Conflict(
+                        return Err(AutomationError::Conflict(
                             "kept event exceeds max_chain_depth".into(),
                         ));
                     }
@@ -328,7 +330,7 @@ impl Operation for StartEventsOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }

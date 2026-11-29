@@ -1182,9 +1182,7 @@ async fn initialize_context(
     vfs_stage: Option<PathBuf>,
 ) -> TestResult<(Arc<DriverContext>, Option<IncomingFixture>)> {
     storage_handle.open_vault(vault);
-    let vfs_handle = vfs_stage
-        .map(|stage_dir| open_vfs(stage_dir, &storage_handle))
-        .transpose()?;
+    let vfs_handle = vfs_stage.map(open_vfs).transpose()?;
     let task_handle = TaskHandle::new();
     let graph_handle = if let Some(config) = full_storage_config {
         config.ensure_directories()?;
@@ -1223,6 +1221,7 @@ async fn initialize_context(
         compute_handle: compute,
         outbound_handle: None,
         vfs_handle,
+        jobs_runtime: None,
     });
     // As at startup, the file servers recover their durable state before any task runs.
     if context.vfs_handle.is_some() {
@@ -1243,16 +1242,13 @@ async fn initialize_context(
     Ok((context, incoming))
 }
 
-/// Opens the file server state in `stage_dir` and has storage report every head change to it.
-fn open_vfs(stage_dir: PathBuf, storage_handle: &StorageHandle) -> TestResult<VfsHandle> {
+/// Opens the file server state in `stage_dir`.
+fn open_vfs(stage_dir: PathBuf) -> TestResult<VfsHandle> {
     let vfs = VfsHandle::open(VfsConfig {
         stage_dir,
         node_stage_bytes: 1 << 30,
         group_stage_bytes: 1 << 28,
     })?;
-    if !storage_handle.install_head_observer(Arc::new(vfs.clone())) {
-        return Err(std::io::Error::other("a head change observer is already installed").into());
-    }
     Ok(vfs)
 }
 

@@ -3,13 +3,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
-use aruna_core::applet::record::{Access, Applet, StartGrant};
+use aruna_core::applet::record::{
+    Access, Applet, StartGrant, visitor_run_id, visitor_run_key, visitor_run_prefix,
+};
 use aruna_core::applet::usage::{caps, run_limits};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
-use aruna_core::keyspaces::WORKFLOW_RUN_KEYSPACE;
+use aruna_core::keyspaces::{APPLETS_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::permission_path::{escape_permission_path, pattern_overlaps_subtree};
 use aruna_core::structs::execution::workflow::workflow_permission_path;
@@ -17,15 +19,16 @@ use aruna_core::structs::execution::workflow_run::{
     AppletOrigin, RunOutput, WorkflowRunRecord, run_key,
 };
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
 use aruna_core::types::Key;
 use serde_json::Value;
 use ulid::Ulid;
 
-use super::AppletError;
 use super::intake::{Visit, applet_auth};
 use super::visits::CountVisitOperation;
+use super::{AppletError, feature_answer, feature_call};
 use crate::workflows::CatalogError;
 use crate::workflows::runs::admit::{AdmittedRun, PinnedInput, RunRequest, StartRunOperation};
 
@@ -190,58 +193,121 @@ impl Operation for VisitorRunOperation {
     }
 }
 
-/// Lists workflow runs belonging to `visit` on `applet`, newest first, hiding other destinations.
+/// One page of workflow runs belonging to an applet visitor, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisitorRunsPage {
+    pub runs: Vec<WorkflowRunRecord>,
+    pub next_cursor: Option<Ulid>,
+}
+
+#[derive(Debug, PartialEq)]
+enum VisitorRunsStep {
+    Scan,
+    Load(Option<Key>),
+}
+
+/// Lists workflow runs belonging to `visit` on `applet` via the per-visitor index, newest first.
 #[derive(Debug, PartialEq)]
 pub struct VisitorRunsOperation {
     applet: Applet,
     visit: Visit,
+    prefix: Key,
+    after: Option<Key>,
     limit: usize,
     found: Vec<WorkflowRunRecord>,
+    step: VisitorRunsStep,
 }
 
 impl VisitorRunsOperation {
-    pub fn new(applet: &Applet, visit: Visit, limit: usize) -> Self {
+    pub fn new(applet: &Applet, visit: Visit, cursor: Option<Ulid>, limit: usize) -> Self {
+        let prefix = visitor_run_prefix(applet.applet_id, &visit.pseudonym);
+        let after = cursor.map(|id| visitor_run_key(applet.applet_id, &visit.pseudonym, id));
         Self {
             applet: applet.clone(),
             visit,
+            prefix,
+            after,
             limit: limit.clamp(1, 200),
             found: Vec::new(),
+            step: VisitorRunsStep::Scan,
         }
     }
 
-    fn page(after: Option<Key>) -> Next<Vec<WorkflowRunRecord>> {
+    fn scan_page(&mut self, after: Option<Key>) -> Next<VisitorRunsPage> {
+        let need = self
+            .limit
+            .saturating_sub(self.found.len())
+            .saturating_add(1);
+        self.step = VisitorRunsStep::Scan;
         Next::Call(IoCall::Page {
-            space: WORKFLOW_RUN_KEYSPACE.to_string(),
-            prefix: Key::from(Vec::new()),
+            space: APPLETS_KEYSPACE.to_string(),
+            prefix: self.prefix.clone(),
             after,
-            limit: 256,
+            limit: need.clamp(1, 256),
         })
     }
 }
 
 impl Operation for VisitorRunsOperation {
-    type Output = Vec<WorkflowRunRecord>;
+    type Output = VisitorRunsPage;
     type Error = AppletError;
 
-    fn first(&mut self) -> Result<Next<Vec<WorkflowRunRecord>>, AppletError> {
-        Ok(Self::page(None))
+    fn first(&mut self) -> Result<Next<VisitorRunsPage>, AppletError> {
+        let after = self.after.take();
+        Ok(self.scan_page(after))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Vec<WorkflowRunRecord>>, AppletError> {
-        let (rows, next) = result.page()?;
-        for (_, value) in rows {
-            let record = WorkflowRunRecord::from_bytes(&value)?;
-            if visitor_run(&self.applet, &self.visit, &record) {
-                self.found.push(record);
+    fn next(&mut self, result: IoResult) -> Result<Next<VisitorRunsPage>, AppletError> {
+        match std::mem::replace(&mut self.step, VisitorRunsStep::Scan) {
+            VisitorRunsStep::Scan => {
+                let (rows, more) = result.page()?;
+                let reads: Vec<_> = rows
+                    .into_iter()
+                    .filter_map(|(key, _)| visitor_run_id(&self.prefix, &key))
+                    .map(|run_id| (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(run_id)))
+                    .collect();
+                if reads.is_empty() {
+                    return match more {
+                        Some(after) => Ok(self.scan_page(Some(after))),
+                        None => Ok(Next::Done(VisitorRunsPage {
+                            runs: std::mem::take(&mut self.found),
+                            next_cursor: None,
+                        })),
+                    };
+                }
+                self.step = VisitorRunsStep::Load(more);
+                Ok(Next::Call(IoCall::Read(reads)))
+            }
+            VisitorRunsStep::Load(more) => {
+                let mut extra_valid = false;
+                for value in result.values()?.into_iter().flatten() {
+                    let record = WorkflowRunRecord::from_bytes(&value)?;
+                    if !visitor_run(&self.applet, &self.visit, &record) {
+                        continue;
+                    }
+                    if self.found.len() < self.limit {
+                        self.found.push(record);
+                    } else {
+                        extra_valid = true;
+                        break;
+                    }
+                }
+                if self.found.len() >= self.limit {
+                    let runs = std::mem::take(&mut self.found);
+                    let next_cursor = (extra_valid || more.is_some())
+                        .then(|| runs.last().map(|r| r.run_id))
+                        .flatten();
+                    return Ok(Next::Done(VisitorRunsPage { runs, next_cursor }));
+                }
+                match more {
+                    Some(after) => Ok(self.scan_page(Some(after))),
+                    None => Ok(Next::Done(VisitorRunsPage {
+                        runs: std::mem::take(&mut self.found),
+                        next_cursor: None,
+                    })),
+                }
             }
         }
-        if let Some(after) = next {
-            return Ok(Self::page(Some(after)));
-        }
-        let mut items = std::mem::take(&mut self.found);
-        items.sort_by_key(|record| Reverse(record.run_id));
-        items.truncate(self.limit);
-        Ok(Next::Done(items))
     }
 }
 
@@ -249,6 +315,7 @@ pub(crate) fn catalog_error(error: CatalogError) -> AppletError {
     match error {
         CatalogError::NotFound => AppletError::NotFound,
         CatalogError::Forbidden => AppletError::Forbidden,
+        CatalogError::FeatureOff(feature, resolved) => AppletError::FeatureOff(feature, resolved),
         CatalogError::Invalid(reason) | CatalogError::Unsupported(reason) => {
             AppletError::Invalid(reason)
         }
@@ -259,13 +326,22 @@ pub(crate) fn catalog_error(error: CatalogError) -> AppletError {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum VisitRunStep {
+    Feature,
+    Count,
+    Start,
+}
+
 /// Counts the start against the visitor's caps, then admits the run as the applet's account.
 #[derive(Debug, PartialEq)]
 pub struct VisitRunOperation {
     applet: Applet,
     visit: Visit,
     node: (NodeId, RealmId),
+    disabled_features: BTreeSet<Feature>,
     request: Option<RunRequest>,
+    step: VisitRunStep,
 }
 
 impl VisitRunOperation {
@@ -279,8 +355,15 @@ impl VisitRunOperation {
             applet: applet.clone(),
             visit,
             node,
+            disabled_features: BTreeSet::new(),
             request: Some(request),
+            step: VisitRunStep::Feature,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
     /// Narrows the applet account to this visitor's submission folder plus disjoint reference paths
     /// so file-valued workflow parameters cannot read another visitor's uploads.
@@ -336,31 +419,49 @@ impl Operation for VisitRunOperation {
 
     fn first(&mut self) -> Result<Next<AdmittedRun>, AppletError> {
         self.visitor_auth()?;
-        let caps = caps(&self.applet, self.visit.guest);
-        let id = self.applet.applet_id;
-        let count = CountVisitOperation::new(id, &self.visit.pseudonym, caps);
-        Ok(Next::Call(IoCall::child(count)))
+        self.step = VisitRunStep::Feature;
+        Ok(Next::Call(feature_call(
+            self.node.1,
+            self.applet.group_id,
+            &self.disabled_features,
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<AdmittedRun>, AppletError> {
-        let Some(request) = self.request.take() else {
-            let admitted = result.child::<AdmittedRun, CatalogError>()?;
-            return admitted.map(Next::Done).map_err(catalog_error);
-        };
-        result.child::<(), AppletError>()??;
-        let auth = self.visitor_auth()?;
-        let limits = run_limits(&self.applet, self.visit.guest);
-        let outside_input = self.visit.guest
-            || self.applet.access == Access::Public
-            || self.applet.guests.is_some();
-        let origin = AppletOrigin {
-            applet_id: self.applet.applet_id,
-            outside_input,
-        };
-        let start = StartRunOperation::new(&auth, self.node, request)
-            .with_limits(limits)
-            .with_applet(origin);
-        Ok(Next::Call(IoCall::child(start)))
+        match self.step {
+            VisitRunStep::Feature => {
+                feature_answer(result)?;
+                let caps = caps(&self.applet, self.visit.guest);
+                let id = self.applet.applet_id;
+                let count = CountVisitOperation::new(id, &self.visit.pseudonym, caps);
+                self.step = VisitRunStep::Count;
+                Ok(Next::Call(IoCall::child(count)))
+            }
+            VisitRunStep::Count => {
+                result.child::<(), AppletError>()??;
+                let request = self.request.take().ok_or(AppletError::Forbidden)?;
+                let auth = self.visitor_auth()?;
+                let limits = run_limits(&self.applet, self.visit.guest);
+                let outside_input = self.visit.guest
+                    || self.applet.access == Access::Public
+                    || self.applet.guests.is_some();
+                let origin = AppletOrigin {
+                    applet_id: self.applet.applet_id,
+                    outside_input,
+                    visitor: Some(self.visit.pseudonym.clone()),
+                };
+                let start = StartRunOperation::new(&auth, self.node, request)
+                    .with_limits(limits)
+                    .with_applet(origin)
+                    .with_disabled_features(self.disabled_features.clone());
+                self.step = VisitRunStep::Start;
+                Ok(Next::Call(IoCall::child(start)))
+            }
+            VisitRunStep::Start => {
+                let admitted = result.child::<AdmittedRun, CatalogError>()?;
+                admitted.map(Next::Done).map_err(catalog_error)
+            }
+        }
     }
 
     fn expected_error(error: &AppletError) -> bool {
@@ -547,5 +648,102 @@ mod tests {
             write_pat.pattern.ends_with("/uploads/team [[]1[]]/ab/**"),
             "{write_pat:?}"
         );
+    }
+
+    #[test]
+    fn visitor_runs_paginate() {
+        let mut app = applet();
+        let realm = RealmId::from_bytes([7; 32]);
+        let account = aruna_core::user::id::UserId::local(Ulid::from_bytes([9; 16]), realm);
+        app.account = Some(account);
+        app.grants.submissions = Some(Folder {
+            bucket: "uploads".into(),
+            prefix: "bakta/".into(),
+        });
+        let visit = Visit {
+            pseudonym: "ab".into(),
+            guest: false,
+        };
+        let make = |id: Ulid, prefix: &str| WorkflowRunRecord {
+            run_id: id,
+            realm_id: realm,
+            group_id: app.group_id,
+            workflow_id: Ulid::from_bytes([2; 16]),
+            workflow_name: "w".into(),
+            version: 1,
+            lineage: id,
+            state: aruna_core::structs::execution::workflow_run::RunState::Succeeded,
+            node_id: app.host_node,
+            created_by: account,
+            created_at_ms: 1,
+            started_at_ms: None,
+            finished_at_ms: Some(2),
+            error: None,
+            values_json: "{}".into(),
+            inputs_json: None,
+            output: Some(RunOutput {
+                bucket: "uploads".into(),
+                prefix: prefix.into(),
+                node_id: Some(app.host_node),
+                dataset_json: None,
+            }),
+            outputs: Vec::new(),
+            provenance_crate: false,
+            provenance_document_id: None,
+            provenance_status: None,
+            last_event_seq: 0,
+            local_only: false,
+            origin: None,
+            parent_job_id: None,
+            claim_token_digest: None,
+            attempts: 0,
+            steps: Vec::new(),
+            resumes_run_id: None,
+            repeats_run_id: None,
+            cache_scope: aruna_core::structs::execution::workflow_run::CacheScope::Run,
+            placement_site: None,
+            protected: false,
+            secrets: Default::default(),
+            path_restrictions: None,
+            captured_remote: Vec::new(),
+            directory_pins: Vec::new(),
+            directory_roots: Vec::new(),
+            used_tools: Vec::new(),
+            limits: None,
+            automation: None,
+            applet: Some(AppletOrigin {
+                applet_id: app.applet_id,
+                outside_input: false,
+                visitor: Some("ab".into()),
+            }),
+        };
+        let r1 = Ulid::from_parts(10, 1);
+        let r2 = Ulid::from_parts(20, 2);
+        let foreign = Ulid::from_parts(30, 3);
+        let mut op = VisitorRunsOperation::new(&app, visit, None, 1);
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Page { .. }))));
+        let rows = vec![
+            (
+                visitor_run_key(app.applet_id, "ab", foreign),
+                Vec::new().into(),
+            ),
+            (visitor_run_key(app.applet_id, "ab", r2), Vec::new().into()),
+            (visitor_run_key(app.applet_id, "ab", r1), Vec::new().into()),
+        ];
+        assert!(matches!(
+            op.next(IoResult::Page { rows, next: None }),
+            Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 3
+        ));
+        let loaded = vec![
+            Some(make(foreign, "bakta/other/runs").to_bytes().unwrap().into()),
+            Some(make(r2, "bakta/ab/runs").to_bytes().unwrap().into()),
+            Some(make(r1, "bakta/ab/runs").to_bytes().unwrap().into()),
+        ];
+        let Next::Done(page) = op.next(IoResult::Values(loaded)).unwrap() else {
+            panic!("expected done");
+        };
+        assert_eq!(page.runs.len(), 1);
+        assert_eq!(page.runs[0].run_id, r2);
+        assert_eq!(page.next_cursor, Some(r2));
     }
 }

@@ -59,12 +59,6 @@ pub(super) fn binding_allows(binding: &NfsMountBinding, peer: IpAddr) -> bool {
     binding.allowed_networks.is_empty() || network_allows(&binding.allowed_networks, peer)
 }
 
-/// A binding serves only its own host. A worker pool host also mounts the per-attempt bindings
-/// of other owners; any other host only its owner's.
-pub(super) fn owner_allows(binding: &NfsMountBinding, host: &EnrolledHostRecord) -> bool {
-    binding.host_id == host.host_id && (binding.owner == host.owner || host.worker_pool)
-}
-
 /// The handle incarnation of a job input view, fixed by its job id.
 pub(super) fn view_incarnation(job_id: JobId) -> u128 {
     u128::from_be_bytes(job_id.to_bytes())
@@ -163,7 +157,7 @@ impl ArunaNfsBackend {
             .await
             .map_err(|error| vfs_status(&error))?
             .ok_or(NfsStat4::Stale)?;
-        if binding.host_id != host.host_id || !owner_allows(&binding, &record) {
+        if !record.admits(&binding) {
             return Err(NfsStat4::Stale);
         }
         if !binding_allows(&binding, peer) {
@@ -216,8 +210,7 @@ impl ArunaNfsBackend {
             Err(error) => return lapsed(&error),
         };
         Ok(binding.is_some_and(|binding| {
-            owner_allows(&binding, &record)
-                && binding.host_id == caller.host.host_id
+            record.admits(&binding)
                 && binding_allows(&binding, caller.peer)
                 && binding.access_key == saved.access_key
         }))

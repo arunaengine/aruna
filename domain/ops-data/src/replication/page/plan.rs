@@ -136,11 +136,14 @@ pub(super) struct PageGuards {
     pub search: bool,
     pub existing: Vec<Option<BlobVersion>>,
     pub heads: Vec<Option<CurrentVersionPointer>>,
+    pub watches: Vec<bool>,
 }
 
 /// The rows of the records a page stores, their usage change and the answer.
 pub(super) struct PageRows {
     pub writes: Vec<(KeySpace, Key, Value)>,
+    pub deletes: Vec<(KeySpace, Key)>,
+    pub changed_heads: Vec<String>,
     pub delta: UsageDelta,
     pub inventory: Vec<InventoryChange>,
     pub written: u64,
@@ -214,6 +217,7 @@ pub(super) fn guard_reads(page: &ReferencePage) -> Result<Vec<(KeySpace, Key)>, 
             version.to_bytes()?.into(),
         ));
         reads.push((BLOB_HEAD_KEYSPACE.to_string(), head.to_bytes()?.into()));
+        reads.push(crate::s3::watch_entry(&page.bucket, &manifest.key)?);
     }
     Ok(reads)
 }
@@ -224,7 +228,7 @@ pub(super) fn check_guards(
     publisher: NodeId,
     values: Vec<(Key, Option<Value>)>,
 ) -> Result<PageGuards, PageError> {
-    if values.len() != GUARD_READS + 2 * page.manifests.len() {
+    if values.len() != GUARD_READS + 3 * page.manifests.len() {
         return Err(StorageError::ReadError("short page guard read".to_string()).into());
     }
     let mut values = values.into_iter().map(|(_, value)| value);
@@ -267,6 +271,7 @@ pub(super) fn check_guards(
     }
     let mut existing = Vec::with_capacity(page.manifests.len());
     let mut heads = Vec::with_capacity(page.manifests.len());
+    let mut watches = Vec::with_capacity(page.manifests.len());
     for _ in &page.manifests {
         existing.push(next().map(|v| BlobVersion::from_bytes(&v)).transpose()?);
         heads.push(
@@ -274,6 +279,7 @@ pub(super) fn check_guards(
                 .map(|v| CurrentVersionPointer::from_bytes(&v))
                 .transpose()?,
         );
+        watches.push(next().is_some());
     }
     Ok(PageGuards {
         group_id: bucket.group_id,
@@ -282,6 +288,7 @@ pub(super) fn check_guards(
         search: snapshot.config.settings.search_index,
         existing,
         heads,
+        watches,
     })
 }
 
@@ -352,6 +359,8 @@ pub(super) fn page_rows(
     let mut previous = previous.into_iter();
     let mut rows = PageRows {
         writes: Vec::new(),
+        deletes: Vec::new(),
+        changed_heads: Vec::new(),
         delta: UsageDelta::default(),
         inventory: Vec::new(),
         written: 0,
@@ -363,7 +372,7 @@ pub(super) fn page_rows(
     let (mut applied, mut single) = (0u32, Vec::new());
     let mut roots = BTreeMap::new();
     let records = page.manifests.iter().zip(items).zip(plans);
-    for (((manifest, item), plan), stored) in records.zip(&guards.heads) {
+    for (index, (((manifest, item), plan), stored)) in records.zip(&guards.heads).enumerate() {
         let (install, replaced) = match plan {
             Plan::Single => {
                 single.push(manifest.version_id);
@@ -421,6 +430,11 @@ pub(super) fn page_rows(
                 head.into(),
                 pointer.to_bytes()?.into(),
             ));
+            rows.changed_heads.push(key.clone());
+            if guards.watches.get(index).copied().unwrap_or(false) {
+                rows.deletes
+                    .push(crate::s3::watch_entry(&page.bucket, key)?);
+            }
         }
         // A member keeps the receipt of a pulled version, so a later coordinator answers replays.
         if let Some(receipt) = tagged_receipt((&page.bucket, key), &manifest.metadata, false) {

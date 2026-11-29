@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,9 +14,9 @@ use aruna_core::id::NodeId;
 use aruna_core::node::facts::NodeFacts;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::routing::NodeRouting;
-use aruna_core::structs::storage::vfs::BucketScope;
 use aruna_core::task::TaskKey;
 use aruna_ops_identity::sync::outbox::batches::OutboxLimits;
 use aruna_ops_identity::sync::outbox::cleanup::Publication;
@@ -34,6 +34,9 @@ use crate::vfs::{STAGE_RETENTION_MS, TOMBSTONE_RETENTION_MS};
 pub struct TimerMemory {
     pub attempts: u32,
     pub cursor: Option<Vec<u8>>,
+    /// Secondary cursor for timers that sweep two keyspaces (such as workflow cache pruning and
+    /// automation match sweeps).
+    pub cache_cursor: Option<Vec<u8>>,
     /// A count the timer advances on every run, such as a heartbeat sequence.
     pub sequence: u64,
     /// Where the replication drain's bootstrap work goes on.
@@ -61,8 +64,6 @@ pub enum TimerHandoff {
         claimed: Vec<JobRecord>,
         lost_attempts: Vec<JobRecord>,
     },
-    /// The file server sweep found these writerless checkpoints due for a quota retry.
-    RetryVfsStages(Vec<(BucketScope, u64)>),
 }
 
 /// Retry steps after which a timer's retry ladder stops doubling.
@@ -149,6 +150,8 @@ pub struct TimerInput {
     pub tombstone_retention_ms: u64,
     /// How long a retained file server checkpoint stays recoverable.
     pub stage_retention_ms: u64,
+    /// Features turned off in this node's local configuration.
+    pub disabled_features: BTreeSet<Feature>,
 }
 
 /// Which costly inputs a timer reads; the shell builds only these, since most runs never look
@@ -182,6 +185,8 @@ pub fn timer_needs(key: &TaskKey) -> TimerNeeds {
             | TaskKey::DrainMaterializationQueue
             | TaskKey::MaintainRanges
             | TaskKey::DrainReclaimQueue
+            | TaskKey::SweepNfsTombstones
+            | TaskKey::DrainVfsCloses
     );
     TimerNeeds {
         facts: matches!(
@@ -219,6 +224,7 @@ impl TimerInput {
             external_slots: 0,
             tombstone_retention_ms: TOMBSTONE_RETENTION_MS,
             stage_retention_ms: STAGE_RETENTION_MS,
+            disabled_features: BTreeSet::new(),
         }
     }
 }

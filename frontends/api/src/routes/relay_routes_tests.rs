@@ -57,6 +57,7 @@ async fn setup(installed: Vec<String>) -> Fixture {
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             }),
             realm_id,
             node_id,

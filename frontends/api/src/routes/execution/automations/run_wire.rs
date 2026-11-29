@@ -194,6 +194,7 @@ impl TriggerEventBody {
                 applet_id,
                 outside_input,
                 depth,
+                ..
             } => Self::RunFinished {
                 workflow_id: workflow_id.to_string(),
                 run_id: run_id.to_string(),

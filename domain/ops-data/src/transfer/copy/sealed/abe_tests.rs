@@ -220,6 +220,7 @@ async fn run<O: Operation>(
                 }
                 child.finalize()
             }
+            Effect::Vfs(_) => Event::Vfs(Box::new(aruna_core::vfs_effects::VfsEvent::Done)),
             effect => panic!("unexpected effect {effect:?}"),
         };
         effects.extend(operation.step(event));

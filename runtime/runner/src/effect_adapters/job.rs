@@ -163,6 +163,13 @@ pub(super) async fn dispatch_job(
             JobEvent::ZipCounted { zip, result }
         }
         JobEffect::ZipClose(zip) => JobEvent::ZipClosed(archive::zip_close(zip).await),
+        JobEffect::RequestCancel { job_id } => {
+            let signalled = context
+                .jobs_runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.request_cancel(job_id));
+            JobEvent::CancelRequested { signalled }
+        }
     })
 }
 
@@ -309,5 +316,29 @@ mod tests {
         let pause = JobEffect::Pause(std::time::Duration::ZERO);
         let event = dispatch_job(pause, &context, 0, None).await;
         assert_eq!(event, Event::Job(JobEvent::Paused { stopped: false }));
+    }
+
+    #[tokio::test]
+    async fn signals_cancel_token() {
+        let storage = aruna_storage::storage::memory::MemoryStorage::open();
+        let mut context = crate::testing::test_context(storage);
+        let job_id = aruna_core::structs::execution::job::identity::JobId::from_bytes([0x6B; 16]);
+        let effect = JobEffect::RequestCancel { job_id };
+        let event = dispatch_job(effect, &context, 0, None).await;
+        assert_eq!(
+            event,
+            Event::Job(JobEvent::CancelRequested { signalled: false })
+        );
+        let runtime = crate::jobs::runtime::JobsRuntime::new();
+        runtime.register_test_execution(
+            job_id,
+            aruna_core::structs::execution::job::identity::JobExecutionClass::InProcess,
+        );
+        context.jobs_runtime = Some(runtime);
+        let event = dispatch_job(JobEffect::RequestCancel { job_id }, &context, 0, None).await;
+        assert_eq!(
+            event,
+            Event::Job(JobEvent::CancelRequested { signalled: true })
+        );
     }
 }

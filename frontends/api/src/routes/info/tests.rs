@@ -428,6 +428,7 @@ async fn usage_counts_documents() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let state = Arc::new(
         ServerState::new(
@@ -587,6 +588,7 @@ async fn setup_management_state() -> (Arc<ServerState>, RealmId, UserId, TempDir
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let realm_signing_key = generate_signing_key();

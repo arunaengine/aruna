@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 
-use aruna_ops_work::automations::change::{AutoChange, CreateAutoOperation, NewAuto};
-use aruna_ops_work::automations::lifecycle::ChangeAutoOperation;
+use aruna_ops_work::automations::change::{
+    AutomationChange, CreateAutomationOperation, NewAutomation,
+};
+use aruna_ops_work::automations::lifecycle::ChangeAutomationOperation;
 use aruna_ops_work::automations::reads::ListAutosOperation;
-use aruna_ops_work::automations::{AutoAccessOperation, Need};
+use aruna_ops_work::automations::{AutomationAccessOperation, Need};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -116,14 +118,14 @@ pub async fn create_automation(
         .map(|id| param_id(id, "workflow_id"))
         .transpose()?;
     let spec = body.spec.to_domain()?;
-    let input = NewAuto {
+    let input = NewAutomation {
         group_id,
         name: body.name,
         description: body.description,
         spec,
         workflow_id,
     };
-    let operation = CreateAutoOperation::new(&auth, state.get_node_id(), input)
+    let operation = CreateAutomationOperation::new(&auth, state.get_node_id(), input)
         .with_disabled_features(state.disabled_features());
     let auto = drive(operation, &state.get_ctx())
         .await
@@ -155,7 +157,7 @@ pub async fn get_automation(
     Path(id): Path<String>,
 ) -> ServerResult<Json<AutomationBody>> {
     let id = path_id(&id)?;
-    let op = AutoAccessOperation::new(&auth, id, state.get_node_id(), Need::Read);
+    let op = AutomationAccessOperation::new(&auth, id, state.get_node_id(), Need::Read);
     let auto = drive(op, &state.get_ctx()).await.map_err(auto_error)?;
     Ok(Json(AutomationBody::from_domain(&auto)))
 }
@@ -200,13 +202,13 @@ pub async fn update_automation(
                 .transpose()
         })
         .transpose()?;
-    let change = AutoChange::Update {
+    let change = AutomationChange::Update {
         name: body.name,
         description: body.description,
         spec,
         workflow_id,
     };
-    let operation = ChangeAutoOperation::new(
+    let operation = ChangeAutomationOperation::new(
         &auth,
         (id, Some(body.expected_revision)),
         change,
@@ -241,7 +243,12 @@ pub async fn delete_automation(
     Path(id): Path<String>,
 ) -> ServerResult<StatusCode> {
     let id = path_id(&id)?;
-    let op = ChangeAutoOperation::new(&auth, (id, None), AutoChange::Delete, state.get_node_id());
+    let op = ChangeAutomationOperation::new(
+        &auth,
+        (id, None),
+        AutomationChange::Delete,
+        state.get_node_id(),
+    );
     drive(op, &state.get_ctx()).await.map_err(auto_error)?;
     Ok(StatusCode::NO_CONTENT)
 }

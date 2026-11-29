@@ -133,7 +133,8 @@ pub async fn add_domain(
         nonce,
     };
     let key = (record.applet_id, None);
-    let write = ChangeAppletOperation::new(&auth, key, change, state.get_node_id());
+    let write = ChangeAppletOperation::new(&auth, key, change, state.get_node_id())
+        .with_disabled_features(state.disabled_features());
     let applet = drive(write, &state.get_ctx()).await.map_err(applet_error)?;
     Ok((StatusCode::CREATED, Json(domain_of(&applet, &host)?)))
 }
@@ -168,7 +169,8 @@ pub async fn remove_domain(
         host: domain.trim().trim_end_matches('.').to_ascii_lowercase(),
     };
     let key = (applet_id(&id)?, None);
-    let write = ChangeAppletOperation::new(&auth, key, change, state.get_node_id());
+    let write = ChangeAppletOperation::new(&auth, key, change, state.get_node_id())
+        .with_disabled_features(state.disabled_features());
     drive(write, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -209,7 +211,8 @@ pub async fn verify_domain(
     Path((id, domain)): Path<(String, String)>,
 ) -> ServerResult<Json<DomainBody>> {
     let host = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-    let check = VerifyDomainOperation::new(Some(&auth), (applet_id(&id)?, &host));
+    let check = VerifyDomainOperation::new(Some(&auth), (applet_id(&id)?, &host))
+        .with_disabled_features(state.disabled_features());
     let applet = drive(check, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(Json(domain_of(&applet, &host)?))
 }

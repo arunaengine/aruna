@@ -11,7 +11,6 @@ pub mod preflight;
 pub mod settings;
 
 pub use frame::{FrameError, decode_frame_len, decode_message, encode_frame, encode_message};
-pub use frame::{read_frame, write_frame};
 pub use host::{HostRpcRequest, HostRpcResult};
 pub use message::{CoordinatorMode, CoordinatorToHost, HostToCoordinator, LiveWorkflowEvent};
 pub use preflight::{PreflightKind, PreflightResult};

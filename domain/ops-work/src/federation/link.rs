@@ -534,6 +534,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         for seed in [2, 3] {
             let user = User {

@@ -11,13 +11,13 @@ use aruna_core::structs::execution::job::local::workspace_credential_id;
 use aruna_core::structs::storage::vfs::{EnrolledHostRecord, FileIdentity, StageScope};
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::{ByteRange, ReadLockCheck, VfsFailure};
-use aruna_ops_data::vfs::admin::{EnrollInput, HostChange};
 use aruna_ops_data::vfs::handles::{ListNext, ListResume};
 use aruna_ops_data::vfs::{EnrollHostOperation, RevokeHostOperation, RotateHostOperation};
+use aruna_ops_data::vfs::{EnrollInput, HostChange};
 use aruna_runner::driver::drive;
 use aruna_runner::testing::{memory_context, write_value};
 
-use super::admit::{host_allows, owner_allows};
+use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
 use super::writes::{covers, lock_check, owner_number, replay_reads, stage_owner};
 use super::*;
@@ -181,6 +181,7 @@ fn view_errors_map() {
         (ViewError::Locked, NfsStat4::Access),
         (ViewError::KeyRequired, NfsStat4::Access),
         (ViewError::Unavailable("down".into()), NfsStat4::Io),
+        (ViewError::AmbiguousTree, NfsStat4::Io),
     ];
     for (error, status) in cases {
         assert_eq!(view_status(&error), status, "{error:?}");
@@ -528,12 +529,12 @@ fn worker_pool_mounts() {
     let plain = host_record(&["10.1.0.0/16"], None);
     let mut pool = plain.clone();
     pool.worker_pool = true;
-    assert!(owner_allows(&tenant, &pool));
-    assert!(!owner_allows(&tenant, &plain));
-    assert!(owner_allows(&bucket_binding(), &plain));
+    assert!(pool.admits(&tenant));
+    assert!(!plain.admits(&tenant));
+    assert!(plain.admits(&bucket_binding()));
     let mut elsewhere = tenant.clone();
     elsewhere.host_id = Ulid::from_parts(3, 2);
-    assert!(!owner_allows(&elsewhere, &pool));
+    assert!(!pool.admits(&elsewhere));
 }
 
 // A replayed READ is admitted again only on the exact bytes it served: a missing source or one

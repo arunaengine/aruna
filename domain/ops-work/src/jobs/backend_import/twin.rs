@@ -151,6 +151,7 @@ impl RegisterTwinOperation {
         let fence = Fence {
             head: self.head,
             keep_head,
+            condition: Default::default(),
             guards: shared_guards(&run, &object.key),
             retired: Vec::new(),
             trail: None,

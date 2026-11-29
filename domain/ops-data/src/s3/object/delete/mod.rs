@@ -25,6 +25,7 @@ use aruna_core::keyspaces::{
 use aruna_core::managed_copy::{COPY_PAGE_LIMIT, ManagedCopyError, version_scope};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::{PrefixPages, read_row};
+use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{
@@ -71,8 +72,11 @@ pub enum DeleteObjectState {
     ReadAllVersions,
     ReadCurrentLookup,
     ReadLivenessVersion,
+    ReadLivenessLocation,
     /// Writes or deletes the head pointer, with the new head's path index.
     WriteHead,
+    /// Deletes a present VFS watch key after its head changed.
+    DeleteWatch,
     DeletePathIndex,
     DeleteTargetVersion,
     ReadEnvelopeVersion,
@@ -171,6 +175,8 @@ pub enum DeleteObjectError {
     VersionChanged,
     #[error("a guarded row changed before the delete committed")]
     FenceTaken,
+    #[error("object ETag did not match If-Match precondition")]
+    PreconditionFailed,
 }
 
 impl From<IoError> for DeleteObjectError {
@@ -180,6 +186,9 @@ impl From<IoError> for DeleteObjectError {
 }
 
 type Turn = Result<Next<DeleteObjectResult>, DeleteObjectError>;
+
+/// Typed S3 `If-Match` precondition evaluated inside [`DeleteObjectOperation`].
+pub use aruna_core::structs::storage::backend_import::ObjectIfMatch as DeleteIfMatch;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteObjectInput {
@@ -234,6 +243,8 @@ pub struct DeleteObjectOperation {
     expected_head: Option<Ulid>,
     /// The head's life the delete expects, `None` for no live object; another life refuses it.
     expected_life: Option<Option<Ulid>>,
+    /// S3 `If-Match` precondition on the deleted object's ETag (or `*` for existence).
+    expected_etag: Option<DeleteIfMatch>,
     /// The bucket incarnation the delete is made in, read in its transaction for the trail.
     incarnation: Option<u128>,
     row_fence: Option<RowFence>,
@@ -249,6 +260,9 @@ pub struct DeleteObjectOperation {
     purge: Option<DistributionBinding>,
     /// A range purge also takes the version out of the set's inventory and range counters.
     inventory: bool,
+    watch_present: bool,
+    head_mutated: bool,
+    rolled_back: bool,
 }
 
 impl DeleteObjectOperation {
@@ -281,6 +295,7 @@ impl DeleteObjectOperation {
             expected: None,
             expected_head: None,
             expected_life: None,
+            expected_etag: None,
             incarnation: None,
             row_fence: None,
             set_hint: None,
@@ -289,6 +304,9 @@ impl DeleteObjectOperation {
             marker_epoch: OriginalEpoch::default(),
             purge: None,
             inventory: false,
+            watch_present: false,
+            head_mutated: false,
+            rolled_back: false,
         }
     }
 
@@ -309,6 +327,13 @@ impl DeleteObjectOperation {
     /// Writes the delete marker only while `version_id` is the head, read in its transaction.
     pub fn with_head(mut self, version_id: Ulid) -> Self {
         self.expected_head = Some(version_id);
+        self
+    }
+
+    /// Applies the delete only while the target object's ETag satisfies `etag`, checked inside
+    /// the delete transaction for both unversioned and explicit-version deletes.
+    pub fn with_if_match(mut self, etag: DeleteIfMatch) -> Self {
+        self.expected_etag = Some(etag);
         self
     }
 
@@ -393,9 +418,14 @@ impl DeleteObjectOperation {
         let context = self.alias_context();
         let head = context.head_key().to_bytes()?;
         self.head_transition_next = Some(next);
+        self.head_mutated = true;
         let hash = self.pending_hash.take();
         let Some(pointer) = self.pending_new_pointer.take() else {
-            let delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())];
+            let mut delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())];
+            if self.watch_present {
+                delete.push(crate::s3::watch_entry(&self.input.bucket, &self.input.key)?);
+                self.watch_present = false;
+            }
             return self.call(DeleteObjectState::WriteHead, IoCall::Delete(delete));
         };
         let mut writes = vec![(
@@ -417,6 +447,11 @@ impl DeleteObjectOperation {
     }
 
     fn head_written(&mut self) -> Turn {
+        if self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(&self.input.bucket, &self.input.key)?];
+            return self.call(DeleteObjectState::DeleteWatch, IoCall::Delete(delete));
+        }
         match self.head_transition_next.take() {
             Some(HeadTransitionContinuation::DeleteTargetVersion) => self.delete_target_version(),
             Some(HeadTransitionContinuation::WriteDeletedVersion) => self.write_deleted_version(),
@@ -487,6 +522,22 @@ impl DeleteObjectOperation {
         if (self.expected.as_ref()).is_some_and(|expected| *expected != version) {
             return Err(DeleteObjectError::VersionChanged);
         }
+        if let Some(expected) = self.expected_etag.as_ref() {
+            if version.is_deleted() || matches!(expected, DeleteIfMatch::Weak) {
+                return Err(DeleteObjectError::PreconditionFailed);
+            }
+            if matches!(expected, DeleteIfMatch::Strong(_)) && version.location_key().is_none() {
+                let ref_etag = match &version.state {
+                    BlobVersionState::Reference {
+                        cached_metadata, ..
+                    } => cached_metadata.etag.as_deref(),
+                    _ => None,
+                };
+                if !expected.matches(ref_etag) {
+                    return Err(DeleteObjectError::PreconditionFailed);
+                }
+            }
+        }
         let location_key = version.location_key();
         let summary = VersionSummary::from_blob_version(&self.version_key(version_id), &version);
         self.target_size = summary.logical_size;
@@ -507,6 +558,16 @@ impl DeleteObjectOperation {
 
     fn target_location_read(&mut self, value: Option<Value>) -> Turn {
         let location = value.and_then(|value| BackendLocation::from_bytes(value.as_ref()).ok());
+        if let Some(expected) = self.expected_etag.as_ref()
+            && matches!(expected, DeleteIfMatch::Strong(_))
+        {
+            let actual = location
+                .as_ref()
+                .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+            if !expected.matches(actual.as_deref()) {
+                return Err(DeleteObjectError::PreconditionFailed);
+            }
+        }
         self.target_size = location.as_ref().map(|location| location.blob_size);
         if let Some(location) =
             location.filter(|location| matches!(location.format.layout, StoredLayout::Pithos(_)))
@@ -565,13 +626,17 @@ impl DeleteObjectOperation {
     fn read_current_lookup(&mut self, version_id: Ulid) -> Turn {
         self.pending_version_id = Some(version_id);
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
-        self.call(
-            DeleteObjectState::ReadCurrentLookup,
-            read_row(BLOB_HEAD_KEYSPACE, key),
-        )
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
+        ];
+        self.call(DeleteObjectState::ReadCurrentLookup, IoCall::Read(reads))
     }
 
-    fn current_lookup_read(&mut self, value: Option<Value>) -> Turn {
+    fn current_lookup_read(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let [value, watch] = <[Option<Value>; 2]>::try_from(values)
+            .map_err(|_| DeleteObjectError::InvalidOperationState)?;
+        self.watch_present = watch.is_some();
         let existing = value
             .as_ref()
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
@@ -607,6 +672,9 @@ impl DeleteObjectOperation {
                 read_row(BLOB_VERSIONS_KEYSPACE, key),
             );
         }
+        if self.expected_etag.is_some() {
+            return Err(DeleteObjectError::PreconditionFailed);
+        }
         self.live_before_marker = false;
         self.write_tombstone_pointer(version_id, existing.as_ref())
     }
@@ -615,8 +683,48 @@ impl DeleteObjectOperation {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.live_before_marker = head.as_ref().is_some_and(|version| !version.is_deleted());
         self.released_bytes = head
+            .as_ref()
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.key))
             .unwrap_or(0);
+        if let Some(expected) = self.expected_etag.as_ref() {
+            if !self.live_before_marker {
+                return Err(DeleteObjectError::PreconditionFailed);
+            }
+            match expected {
+                DeleteIfMatch::Any => {}
+                DeleteIfMatch::Weak => return Err(DeleteObjectError::PreconditionFailed),
+                DeleteIfMatch::Strong(_) => {
+                    if let Some(location_key) = head.as_ref().and_then(BlobVersion::location_key) {
+                        let read = read_row(BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes());
+                        return self.call(DeleteObjectState::ReadLivenessLocation, read);
+                    }
+                    let ref_etag = match head.as_ref().map(|version| &version.state) {
+                        Some(BlobVersionState::Reference {
+                            cached_metadata, ..
+                        }) => cached_metadata.etag.as_deref(),
+                        _ => None,
+                    };
+                    if !expected.matches(ref_etag) {
+                        return Err(DeleteObjectError::PreconditionFailed);
+                    }
+                }
+            }
+        }
+        let version_id = self.version_id;
+        let version_id = version_id.ok_or(DeleteObjectError::InvalidOperationState)?;
+        let existing = self.existing_pointer.clone();
+        self.write_tombstone_pointer(version_id, existing.as_ref())
+    }
+
+    fn liveness_location_read(&mut self, value: Option<Value>) -> Turn {
+        let actual = value
+            .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
+            .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+        if let Some(expected) = self.expected_etag.as_ref()
+            && !expected.matches(actual.as_deref())
+        {
+            return Err(DeleteObjectError::PreconditionFailed);
+        }
         let version_id = self.version_id;
         let version_id = version_id.ok_or(DeleteObjectError::InvalidOperationState)?;
         let existing = self.existing_pointer.clone();
@@ -1088,10 +1196,14 @@ impl DeleteObjectOperation {
             },
             (None, None) => return Err(DeleteObjectError::InvalidOperationState),
         };
-        Ok(Next::Then {
-            output,
-            calls: vec![schedule_snapshot_publish().into()],
-        })
+        let mut calls = vec![schedule_snapshot_publish().into()];
+        if self.head_mutated {
+            calls.extend(crate::s3::observe_heads(
+                &self.input.bucket,
+                vec![self.input.key.clone()],
+            ));
+        }
+        Ok(Next::Then { output, calls })
     }
 }
 
@@ -1116,9 +1228,10 @@ impl Operation for DeleteObjectOperation {
             DeleteObjectState::ReadTargetVersion => self.target_version_read(result.value()?),
             DeleteObjectState::ReadTargetLocation => self.target_location_read(result.value()?),
             DeleteObjectState::ReadAllVersions => self.versions_read(result.page()?),
-            DeleteObjectState::ReadCurrentLookup => self.current_lookup_read(result.value()?),
+            DeleteObjectState::ReadCurrentLookup => self.current_lookup_read(result.values()?),
             DeleteObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
-            DeleteObjectState::WriteHead => {
+            DeleteObjectState::ReadLivenessLocation => self.liveness_location_read(result.value()?),
+            DeleteObjectState::WriteHead | DeleteObjectState::DeleteWatch => {
                 result.done()?;
                 self.head_written()
             }
@@ -1181,6 +1294,19 @@ impl Operation for DeleteObjectOperation {
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_mutated && !self.rolled_back {
+            return crate::s3::observe_heads(&self.input.bucket, vec![self.input.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {

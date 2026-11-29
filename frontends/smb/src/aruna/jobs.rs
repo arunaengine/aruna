@@ -4,15 +4,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::execution::job::identity::JobId;
-use aruna_core::structs::execution::job::local::JobRecord;
-use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::vfs_effects::VfsProtocol;
 use aruna_ops_data::vfs::path::{JOB_ROOT, Resolved, marker_key, representable, resolve_name};
 use aruna_ops_data::vfs::{JobEntry, JobNodeKind, JobTree, JobTreeItem};
-use aruna_ops_work::jobs::store::row_calls::read_job_record;
 use aruna_ops_work::jobs::workflow::input_view::{
-    MAX_VIEW_KEYS, ViewEntry, ViewEntryOperation, ViewError, ViewFrom, ViewLister, creator,
-    view_bucket, view_entries, view_job,
+    LoadViewOperation, LoadedView, MAX_VIEW_KEYS, ShowNodeOperation, ViewEntry, ViewEntryOperation,
+    ViewFrom, ViewLister, ViewLocality, view_bucket, view_job,
 };
 use aruna_runner::driver::drive;
 use bytes::{Bytes, BytesMut};
@@ -35,16 +32,15 @@ const AFTER_MARK: char = 'a';
 const HIDDEN_MARK: char = 'h';
 const PENDING_MARK: char = 'p';
 
-/// One request's reading of a run: its record, captured entries and their tree.
+/// One request's reading of a run: its loaded view and deterministic tree.
 struct View {
-    record: JobRecord,
-    entries: Vec<ViewEntry>,
+    loaded: LoadedView,
     tree: JobTree,
 }
 
 impl View {
     fn entry(&self, path: &str) -> Option<&ViewEntry> {
-        self.entries.iter().find(|entry| entry.key == path)
+        self.loaded.entry(path)
     }
 
     /// The tree node of a share-relative path: the exact spelling first, then one fold.
@@ -71,19 +67,6 @@ impl View {
         }
         Some(node)
     }
-}
-
-/// The tree entries of a run, built before any caller's visibility filter.
-fn tree_entries(entries: &[ViewEntry]) -> Vec<JobEntry> {
-    let entry = |view: &ViewEntry| JobEntry {
-        path: view.key.clone(),
-        identity: format!(
-            "{}@{}",
-            view.captured.destination_key, view.captured.version_id
-        ),
-        size: view.captured.bytes,
-    };
-    entries.iter().map(entry).collect()
 }
 
 fn job_kind(kind: JobNodeKind) -> ObjectKind {
@@ -133,55 +116,38 @@ impl ArunaSmbBackend {
         if view_job(&credential.access_key, &view_bucket(job_id)) != Some(job_id) {
             return Err(BackendError::Denied);
         }
-        let record = drive(read_job_record(job_id), &self.driver)
-            .await
-            .map_err(|error| BackendError::Internal(error.to_string()))?
-            .ok_or(BackendError::NotFound)?;
-        let entries = view_entries(&record).map_err(|_| BackendError::NotFound)?;
-        // An ambiguous capture refuses the whole view rather than picking one of its readings.
-        let tree = JobTree::build(&tree_entries(&entries)).map_err(|_| BackendError::Denied)?;
-        Ok(View {
-            record,
-            entries,
-            tree,
-        })
-    }
-
-    fn view_auth(&self, record: &JobRecord) -> AuthContext {
-        creator(
-            record,
-            self.driver.serving_realm(record.created_by.realm_id),
+        let serving_realm = self.driver.node_and_realm().map(|(_, realm)| realm);
+        let mut loaded = drive(
+            LoadViewOperation::new(job_id, serving_realm).with_tree(),
+            &self.driver,
         )
+        .await
+        .map_err(view_failure)?;
+        let tree = loaded.tree.take().ok_or(BackendError::Denied)?;
+        Ok(View { loaded, tree })
     }
 
     /// Whether the run's creator may still read `entry` here; another node's copy is not served.
-    async fn shows(&self, auth: &AuthContext, entry: &ViewEntry) -> Result<bool, BackendError> {
-        let head = ViewEntryOperation::head(auth.clone(), entry.clone(), self.node_id);
-        let Some(head) = head.local_only() else {
-            return Ok(false);
-        };
-        match drive(head, &self.driver).await {
-            Ok(_) => Ok(true),
-            Err(ViewError::NotFound | ViewError::Denied) => Ok(false),
-            Err(error) => Err(view_failure(error)),
-        }
+    async fn shows(&self, view: &View, entry: &ViewEntry) -> Result<bool, BackendError> {
+        let op = ShowNodeOperation::entry(
+            view.loaded.creator.clone(),
+            entry.clone(),
+            self.node_id,
+            ViewLocality::LocalOnly,
+        );
+        drive(op, &self.driver).await.map_err(view_failure)
     }
 
     /// A file shows when its entry shows; a directory once any file below it shows.
     async fn node_shows(&self, view: &View, node: &JobTreeItem) -> Result<bool, BackendError> {
-        let auth = self.view_auth(&view.record);
-        if node.kind == JobNodeKind::File {
-            let entry = view.entry(&node.path).ok_or(BackendError::NotFound)?;
-            return self.shows(&auth, entry).await;
-        }
-        let below = marker_key(&node.path);
-        for entry in &view.entries {
-            let inside = node.path.is_empty() || entry.key.starts_with(&below);
-            if inside && self.shows(&auth, entry).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let op = ShowNodeOperation::node(
+            view.loaded.creator.clone(),
+            &view.loaded.entries,
+            node,
+            self.node_id,
+            ViewLocality::LocalOnly,
+        );
+        drive(op, &self.driver).await.map_err(view_failure)
     }
 
     pub(super) async fn connect_view(
@@ -191,7 +157,12 @@ impl ArunaSmbBackend {
     ) -> Result<TreeGrant, BackendError> {
         let view = self.view(credential, job).await?;
         self.admit_live(credential).await?;
-        let total: u64 = view.entries.iter().map(|entry| entry.captured.bytes).sum();
+        let total: u64 = view
+            .loaded
+            .entries
+            .iter()
+            .map(|entry| entry.captured.bytes)
+            .sum();
         Ok(TreeGrant {
             read_only: true,
             capacity: total,
@@ -266,7 +237,7 @@ impl ArunaSmbBackend {
     }
 
     fn entry_info(&self, view: &View, open: &ViewOpen) -> Result<FileInfo, BackendError> {
-        let created = view.record.created_at_ms;
+        let created = view.loaded.record.created_at_ms;
         match open.kind {
             ObjectKind::Directory => Ok(file_info(ObjectKind::Directory, 0, created, false)),
             ObjectKind::File => {
@@ -305,7 +276,7 @@ impl ArunaSmbBackend {
         if offset >= end {
             return Ok(Bytes::new());
         }
-        let auth = self.view_auth(&view.record);
+        let auth = view.loaded.creator.clone();
         let read = ViewEntryOperation::read(auth, entry.clone(), self.node_id, Some(offset..end));
         let read = read.local_only().ok_or(BackendError::Unsupported)?;
         let stream = drive(read, &self.driver).await.map_err(view_failure)?;
@@ -334,24 +305,27 @@ impl ArunaSmbBackend {
             return Err(BackendError::NotDirectory);
         }
         let view = self.view(&scope.credential, open.job).await?;
-        let auth = self.view_auth(&view.record);
         let prefix = match open.path.is_empty() {
             true => String::new(),
             false => marker_key(&open.path),
         };
         let from = cursor.as_deref().map(view_resume).transpose()?;
         let slice = (prefix.as_str(), Some("/"));
-        let mut lister = ViewLister::new(&view.entries, slice, from, MAX_VIEW_KEYS);
+        let mut lister = ViewLister::new(&view.loaded.entries, slice, from, MAX_VIEW_KEYS);
         while let Some(candidate) = lister.candidate() {
-            let shown = self.shows(&auth, candidate).await?;
+            let shown = self.shows(&view, candidate).await?;
             lister.answer(shown);
         }
         let listing = lister.finish();
         let at_root = open.path.is_empty();
-        let created = view.record.created_at_ms;
+        let created = view.loaded.record.created_at_ms;
         let mut entries = Vec::new();
         for index in listing.objects {
-            let entry = view.entries.get(index).ok_or(BackendError::NotFound)?;
+            let entry = view
+                .loaded
+                .entries
+                .get(index)
+                .ok_or(BackendError::NotFound)?;
             let Some(name) = entry.key.strip_prefix(&prefix) else {
                 continue;
             };

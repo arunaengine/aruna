@@ -1806,6 +1806,8 @@ mod step_tests {
             created_by: Default::default(),
             written: None,
             mover: None,
+            condition: Default::default(),
+            refused: false,
         };
         let import = Ulid::from_bytes([2; 16]);
         let mut abandon = AbandonOperation::new(vec![1], intent, import, "p".to_string());

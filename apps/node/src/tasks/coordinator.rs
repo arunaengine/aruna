@@ -5,27 +5,23 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::id::NodeId;
 use aruna_core::jobs::JobRunOutcome;
-use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
-use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord, WorkflowRunSpec};
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowRunSpec};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_ops_work::jobs::lifecycle::submit_external::IngressNode;
 use aruna_ops_work::jobs::node_inputs::ingress_node;
-use aruna_ops_work::workflows::runs::provenance::WriteProvenanceOperation;
-use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, Interrupted};
+use aruna_ops_work::workflows::runs::recover::{InterruptRunOperation, interrupt_outcome};
 use aruna_ops_work::workflows::runs::replica::ReplicateLogOperation;
 use aruna_ops_work::workflows::runs::run::{
-    AnswerCallOperation, ApplyEventOperation, CallNode, Chunk, FinishRunOperation, Inbound,
-    OpenUploadOperation, PrepareRunOperation, Prepared, SessionOperation, Uploads, claim_digest,
-    inbound,
+    AnswerCallOperation, ApplyEventOperation, CANCEL_GRACE, CallNode, Chunk, FinalizeRunOperation,
+    FinishRunOperation, Inbound, OpenUploadOperation, PrepareRunOperation, REPLICATE_EVERY,
+    SessionOperation, Uploads, claim_digest, finish_outcome, inbound, prepared_outcome,
 };
 use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_runner::jobs::context::JobContext;
-use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_workflow_contract::host::HostRpcResult;
 use aruna_workflow_contract::message::{CoordinatorToHost, HostToCoordinator, RunFinishedPayload};
 use tokio::sync::{Mutex, mpsc};
@@ -33,20 +29,12 @@ use tokio::task::JoinSet;
 use tracing::warn;
 use ulid::Ulid;
 
-/// How long a cancelled run's coordinator may take to stop its tasks and report.
-const CANCEL_GRACE: Duration = Duration::from_secs(60);
 /// Frames read ahead of the session loop.
 const FRAME_QUEUE: usize = 64;
-/// How often a running run sends its new log pages to the holders of its group's records.
-const REPLICATE_EVERY: Duration = Duration::from_secs(60);
 
 /// Runs one attempt of `spec`'s run on this node until the run ends, the job is cancelled or
 /// the node shuts down.
-pub(crate) async fn run_workflow(
-    ctx: &JobContext,
-    spec: &WorkflowRunSpec,
-    runtime: Option<Arc<JobsRuntime>>,
-) -> JobRunOutcome {
+pub(crate) async fn run_workflow(ctx: &JobContext, spec: &WorkflowRunSpec) -> JobRunOutcome {
     let claim = claim_digest(ctx.claim_token);
     let prepare = PrepareRunOperation::new(spec, ctx.owner_node_id, claim);
     let prepared = tokio::select! {
@@ -54,23 +42,19 @@ pub(crate) async fn run_workflow(
         () = ctx.shutdown.cancelled() => return JobRunOutcome::Interrupted,
         prepared = drive(prepare, &ctx.driver) => prepared,
     };
-    wake(&ctx.driver, spec.run_id);
     let gate = Arc::new(Mutex::new(()));
     let outcome = match prepared {
-        Ok(Prepared::Ready(record)) => {
-            Session::new(ctx, spec, *record, runtime, gate.clone())
-                .run()
-                .await
-        }
-        Ok(Prepared::Ended(state)) => ended(spec.run_id, state, None),
-        // The run waits for the next attempt, or fails on the last one, never stays planning.
+        Ok(prepared) => match prepared_outcome(spec.run_id, prepared) {
+            Ok(record) => Session::new(ctx, spec, record, gate.clone()).run().await,
+            Err(outcome) => outcome,
+        },
+        // The run waits for the next attempt, or becomes unknown on the last one.
         Err(error) => Session::interrupt(ctx, spec.run_id, error.to_string()).await,
     };
     if !matches!(outcome, JobRunOutcome::Interrupted) {
-        write_crate(ctx, spec).await;
         let _guard = gate.lock().await;
         let local = (ctx.owner_node_id, spec.realm_id);
-        replicate(ctx.driver.clone(), spec.run_id, local, Arc::default()).await;
+        let _ = drive(FinalizeRunOperation::new(spec.run_id, local), &ctx.driver).await;
     }
     outcome
 }
@@ -87,36 +71,6 @@ async fn replicate(
     match drive(send, &driver).await {
         Ok(pages) => sent.store(pages, Ordering::Relaxed),
         Err(error) => warn!(%error, run = %run_id, "the run log was not copied"),
-    }
-}
-
-/// Writes the crate of a run that ended, once; a run that goes on is left alone. A failed
-/// publication is recorded on the run, so this only warns.
-async fn write_crate(ctx: &JobContext, spec: &WorkflowRunSpec) {
-    let write = WriteProvenanceOperation::new(spec.run_id, (ctx.owner_node_id, spec.realm_id));
-    if let Err(error) = drive(write, &ctx.driver).await {
-        warn!(%error, run = %spec.run_id, "the run crate was not written");
-    }
-}
-
-/// Tells the run's event streams that it stored new events.
-fn wake(driver: &DriverContext, run_id: Ulid) {
-    if let Some(registry) = driver.compute_handle.as_ref() {
-        registry.wake_run(run_id.to_string());
-    }
-}
-
-/// The job outcome of a run that ended in `state`.
-fn ended(run_id: Ulid, state: RunState, error: Option<String>) -> JobRunOutcome {
-    match state {
-        RunState::Succeeded => JobRunOutcome::Succeeded(JobResultPayload::WorkflowRun {
-            run_id,
-            state: state.as_str().to_owned(),
-        }),
-        RunState::Cancelled => JobRunOutcome::Cancelled,
-        _ => JobRunOutcome::Failed(JobError::permanent(
-            error.unwrap_or_else(|| format!("the run ended as {}", state.as_str())),
-        )),
     }
 }
 
@@ -142,13 +96,12 @@ async fn read_frames(
 /// One open coordinator session of a run.
 struct Session<'a> {
     ctx: &'a JobContext,
-    realm_id: aruna_core::structs::identity::realm::RealmId,
+    realm_id: RealmId,
     run: WorkflowRunRecord,
     uploads: Uploads,
     calls: JoinSet<()>,
     /// The log pages the holders of the run group's records got so far.
     sent: Arc<AtomicU32>,
-    runtime: Option<Arc<JobsRuntime>>,
     /// Serializes periodic and terminal log replication passes so older snapshots cannot overtake.
     replicate_gate: Arc<Mutex<()>>,
 }
@@ -158,7 +111,6 @@ impl<'a> Session<'a> {
         ctx: &'a JobContext,
         spec: &WorkflowRunSpec,
         run: WorkflowRunRecord,
-        runtime: Option<Arc<JobsRuntime>>,
         replicate_gate: Arc<Mutex<()>>,
     ) -> Self {
         Self {
@@ -168,7 +120,6 @@ impl<'a> Session<'a> {
             uploads: Uploads::default(),
             calls: JoinSet::new(),
             sent: Arc::default(),
-            runtime,
             replicate_gate,
         }
     }
@@ -194,8 +145,8 @@ impl<'a> Session<'a> {
                     self.cancel().await;
                 }
                 () = grace => {
-                    let reason = "the coordinator did not stop in time".to_owned();
-                    break self.finish(RunState::Cancelled, Some(reason)).await;
+                    let finish = FinishRunOperation::cancel_timed_out(self.run.run_id);
+                    break self.record_end(finish, None).await;
                 }
                 frame = frames.recv() => match frame {
                     Some(Ok(frame)) => {
@@ -254,20 +205,11 @@ impl<'a> Session<'a> {
     /// Answers a call beside the others; each sends its own answer when it is done.
     fn spawn(&mut self, answer: AnswerCallOperation) {
         let driver = self.ctx.driver.clone();
-        let runtime = self.runtime.clone();
         let run_id = self.run.run_id;
         self.calls.spawn(async move {
-            match drive(answer, &driver).await {
-                Ok(outcome) => {
-                    if let Some(runtime) = &runtime {
-                        for job_id in outcome.running {
-                            runtime.request_cancel(job_id);
-                        }
-                    }
-                }
-                Err(error) => warn!(%error, run = %run_id, "a coordinator call was not answered"),
+            if let Err(error) = drive(answer, &driver).await {
+                warn!(%error, run = %run_id, "a coordinator call was not answered");
             }
-            wake(&driver, run_id);
         });
     }
 
@@ -318,12 +260,8 @@ impl<'a> Session<'a> {
             },
             Inbound::Event(event) => {
                 let apply = ApplyEventOperation::new(self.run.run_id, &event);
-                match drive(apply, &self.ctx.driver).await {
-                    Ok(Some(_)) => wake(&self.ctx.driver, self.run.run_id),
-                    Ok(None) => {}
-                    Err(error) => {
-                        warn!(%error, run = %self.run.run_id, "a live event was not stored")
-                    }
+                if let Err(error) = drive(apply, &self.ctx.driver).await {
+                    warn!(%error, run = %self.run.run_id, "a live event was not stored");
                 }
             }
             Inbound::Finished(finished) => return Some(self.finished(finished).await),
@@ -339,23 +277,13 @@ impl<'a> Session<'a> {
         self.record_end(finish, finished.error).await
     }
 
-    async fn finish(&mut self, state: RunState, error: Option<String>) -> JobRunOutcome {
-        let finish = FinishRunOperation::new(self.run.run_id, state, error.clone());
-        self.record_end(finish, error).await
-    }
-
     async fn record_end(
         &mut self,
         finish: FinishRunOperation,
         error: Option<String>,
     ) -> JobRunOutcome {
-        let run_id = self.run.run_id;
-        let outcome = match drive(finish, &self.ctx.driver).await {
-            Ok(record) => ended(run_id, record.state, record.error.or(error)),
-            Err(error) => JobRunOutcome::Failed(JobError::retryable(error.to_string())),
-        };
-        wake(&self.ctx.driver, run_id);
-        outcome
+        let result = drive(finish, &self.ctx.driver).await;
+        finish_outcome(self.run.run_id, result, error)
     }
 
     /// Asks the coordinator to stop the run; a coordinator that cannot be told ends it here.
@@ -375,15 +303,11 @@ impl<'a> Session<'a> {
         JobRunOutcome::Interrupted
     }
 
-    /// The coordinator broke off: another attempt replays the run, or the last one fails it.
+    /// The coordinator broke off: another attempt replays the run, or the last one leaves it
+    /// unknown without a verdict.
     async fn interrupt(ctx: &JobContext, run_id: Ulid, reason: String) -> JobRunOutcome {
         let interrupt = InterruptRunOperation::new(run_id, ctx.final_attempt, reason.clone());
-        let outcome = match drive(interrupt, &ctx.driver).await {
-            Ok(Interrupted::Retry) => JobRunOutcome::Failed(JobError::retryable(reason)),
-            Ok(Interrupted::Ended(state)) => ended(run_id, state, Some(reason)),
-            Err(error) => JobRunOutcome::Failed(JobError::retryable(error.to_string())),
-        };
-        wake(&ctx.driver, run_id);
-        outcome
+        let result = drive(interrupt, &ctx.driver).await;
+        interrupt_outcome(run_id, result, reason)
     }
 }

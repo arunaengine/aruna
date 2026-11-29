@@ -95,6 +95,7 @@ pub fn node_context(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     }
 }
 

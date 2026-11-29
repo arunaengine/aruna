@@ -3,19 +3,27 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::time::Duration;
+
 use aruna_core::automation::keys::{KEPT_ROW, REPLAY_ROW, SEEN_ROW, USAGE_ROW, record_prefix};
 use aruna_core::automation::record::{Automation, KeptEvent};
 use aruna_core::automation::usage::{count_u64, counter_ended};
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::AUTOMATIONS_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::types::Key;
+use tracing::{debug, warn};
 
-use super::AutoError;
+use super::AutomationError;
 use super::identity::SyncIdentityOperation;
 use super::start::parse_replay;
+use crate::applets::AppletError;
+use crate::applets::upkeep::{UpkeepOperation as AppletUpkeep, UpkeepReport as AppletUpkeepReport};
+
+/// How often a node keeps its hosted applets and automation records.
+pub const UPKEEP_INTERVAL: Duration = Duration::from_secs(300);
 
 const RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
@@ -105,13 +113,13 @@ impl AutoUpkeepOperation {
 
 impl Operation for AutoUpkeepOperation {
     type Output = UpkeepReport;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<UpkeepReport>, AutoError> {
+    fn first(&mut self) -> Result<Next<UpkeepReport>, AutomationError> {
         Ok(Self::page(Key::from(vec![USAGE_ROW]), None))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<UpkeepReport>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<UpkeepReport>, AutomationError> {
         let cutoff = self.now_ms.saturating_sub(RETENTION_MS);
         match std::mem::replace(&mut self.phase, UpkeepPhase::Sync) {
             UpkeepPhase::Counters(_) => {
@@ -206,10 +214,69 @@ impl Operation for AutoUpkeepOperation {
                 }
             }
             UpkeepPhase::Sync => {
-                if result.child::<Automation, AutoError>()?.is_ok() {
+                if result.child::<Automation, AutomationError>()?.is_ok() {
                     self.report.repaired += 1;
                 }
                 Ok(self.next_repair())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerStep {
+    Applets,
+    Automations,
+}
+
+/// Runs hosted applet upkeep followed by automation upkeep for the `RunAppletUpkeep` timer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpkeepTimerOperation {
+    local: (NodeId, RealmId),
+    now_ms: u64,
+    step: TimerStep,
+}
+
+impl UpkeepTimerOperation {
+    pub fn new(local: (NodeId, RealmId), now_ms: u64) -> Self {
+        Self {
+            local,
+            now_ms,
+            step: TimerStep::Applets,
+        }
+    }
+}
+
+impl Operation for UpkeepTimerOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<()>, IoError> {
+        self.step = TimerStep::Applets;
+        Ok(Next::Call(IoCall::child(AppletUpkeep::new(
+            self.local,
+            self.now_ms,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
+        match std::mem::replace(&mut self.step, TimerStep::Automations) {
+            TimerStep::Applets => {
+                match result.child::<AppletUpkeepReport, AppletError>()? {
+                    Ok(report) => debug!(?report, "Kept the hosted applets"),
+                    Err(error) => warn!(%error, "Applet upkeep failed"),
+                }
+                Ok(Next::Call(IoCall::child(AutoUpkeepOperation::new(
+                    self.local,
+                    self.now_ms,
+                ))))
+            }
+            TimerStep::Automations => {
+                match result.child::<UpkeepReport, AutomationError>()? {
+                    Ok(report) => debug!(?report, "Pruned automation records and kept events"),
+                    Err(error) => warn!(%error, "Automation upkeep failed"),
+                }
+                Ok(Next::Done(()))
             }
         }
     }

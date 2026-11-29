@@ -16,15 +16,17 @@ use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     BLOB_HEAD_KEYSPACE, BUCKET_CREATION_KEYSPACE, NFS_STATE_KEYSPACE, S3_BUCKET_KEYSPACE,
+    VFS_WATCH_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::vfs::{
-    BucketScope, CookiePosition, DetachReason, DirectoryWitness, EnrolledHostRecord, FileIdentity,
-    HandleIdentity, NfsMountBinding, NfsMountTarget, NfsStageRecord, RECEIPT_TAG, ReceiptChange,
-    STAGE_TAG, StageBase, StageDisposition, VfsBootState, VfsHandleRow, VfsKey, VfsReceipt,
-    VfsWatchKey, decode_handle_id,
+    BucketScope, CLOSE_TAG, CookiePosition, DetachReason, DirectoryWitness, EnrolledHostRecord,
+    FileIdentity, HandleIdentity, NfsMountBinding, NfsMountTarget, NfsStageRecord,
+    PendingCloseRecord, RECEIPT_TAG, ReceiptChange, STAGE_TAG, SealedClose, StageBase,
+    StageDisposition, VfsBootState, VfsHandleRow, VfsKey, VfsReceipt, VfsWatchKey,
+    decode_handle_id, decode_token,
 };
 use aruna_core::types::{Key, Value};
 use aruna_core::vfs_effects::{
@@ -439,6 +441,7 @@ enum ColdStep {
     Written,
     Synced,
     Configured,
+    Closes,
     Receipts,
     Receipt,
     Inventory,
@@ -455,14 +458,15 @@ enum ColdStep {
 
 type ColdTurn = Result<Next<ColdStart>, VfsError>;
 
-/// Recovers the durable file server state before serving: a new synced boot generation and
-/// write verifier, every receipt settled from durable rows, every stage row checked against
-/// the checkpoint inventory and restored, retained or surfaced, then orphan files collected.
+/// Recovers durable file server state before serving: advances boot generation, protects pending
+/// SMB close receipts and checkpoints, settles other receipts, restores stages and cleans orphans.
 #[derive(Debug, PartialEq)]
 pub struct ColdStartOperation {
     step: ColdStep,
     report: ColdStart,
     cursor: Option<Key>,
+    pending_attempts: BTreeSet<Ulid>,
+    pending_sealed: Vec<SealedClose>,
     receipts: VecDeque<VfsReceipt>,
     files: BTreeMap<(Ulid, u64), DiskStage>,
     referenced: BTreeSet<(Ulid, u64)>,
@@ -490,6 +494,8 @@ impl ColdStartOperation {
             step: ColdStep::Boot,
             report: ColdStart::default(),
             cursor: None,
+            pending_attempts: BTreeSet::new(),
+            pending_sealed: Vec::new(),
             receipts: VecDeque::new(),
             files: BTreeMap::new(),
             referenced: BTreeSet::new(),
@@ -529,10 +535,35 @@ impl ColdStartOperation {
         self.call(ColdStep::Written, IoCall::Write(vec![write]))
     }
 
+    /// Scans durable pending SMB closes before receipts and orphan sweeps so any in-flight
+    /// close keeps both its publication receipt and its sealed checkpoint across restart.
+    fn closes_read(&mut self, result: IoResult) -> ColdTurn {
+        let (rows, next) = result.page()?;
+        for (_, value) in &rows {
+            let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(value)) else {
+                continue;
+            };
+            if let Some(prior) = record.prior_publish {
+                self.pending_attempts.insert(prior.attempt_id);
+            }
+            if let Some(sealed) = record.sealed_checkpoint {
+                self.pending_sealed.push(sealed);
+            }
+        }
+        self.cursor = next;
+        if self.cursor.is_some() {
+            return self.page(ColdStep::Closes, CLOSE_TAG);
+        }
+        self.cursor = None;
+        self.page(ColdStep::Receipts, RECEIPT_TAG)
+    }
+
     fn receipts_read(&mut self, result: IoResult) -> ColdTurn {
         let (rows, next) = result.page()?;
         for (_, value) in &rows {
-            if let Some(receipt) = record_of::<VfsReceipt>(Some(value))? {
+            if let Some(receipt) = record_of::<VfsReceipt>(Some(value))?
+                && !self.pending_attempts.contains(&receipt.attempt_id)
+            {
                 self.receipts.push_back(receipt);
             }
         }
@@ -572,6 +603,13 @@ impl ColdStartOperation {
             .into_iter()
             .map(|file| ((file.stage_id, file.generation), file))
             .collect();
+        for sealed in std::mem::take(&mut self.pending_sealed) {
+            self.referenced.insert((sealed.stage_id, sealed.generation));
+            let file = self.files.get(&(sealed.stage_id, sealed.generation));
+            if file.is_none_or(|file| file.corrupt || file.bytes != sealed.logical_size) {
+                self.report.corrupt.push(sealed.stage_id);
+            }
+        }
         self.cursor = None;
         self.page(ColdStep::Stages, STAGE_TAG)
     }
@@ -721,10 +759,7 @@ impl ColdStartOperation {
         let [row] = aruna_core::rows::values::<1>(result)?;
         let host = record_of::<EnrolledHostRecord>(row.as_ref())?;
         let binding = self.binding.take().ok_or(VfsError::Conflict)?;
-        // A trusted worker pool host serves mounts of other owners too.
-        let live = host.is_some_and(|host| {
-            host.revoked_at_ms.is_none() && (binding.owner == host.owner || host.worker_pool)
-        });
+        let live = host.is_some_and(|host| host.admits(&binding));
         if !live {
             return self.retain_current();
         }
@@ -881,8 +916,9 @@ impl Operation for ColdStartOperation {
             ColdStep::Configured => {
                 vfs_event(result)?;
                 self.cursor = None;
-                self.page(ColdStep::Receipts, RECEIPT_TAG)
+                self.page(ColdStep::Closes, CLOSE_TAG)
             }
+            ColdStep::Closes => self.closes_read(result),
             ColdStep::Receipts => self.receipts_read(result),
             ColdStep::Receipt => {
                 result.child::<ReceiptOutcome, VfsError>()??;
@@ -942,12 +978,14 @@ const TOKEN_PASS: u8 = 1;
 enum SweepStep {
     StatePage,
     Attempts,
+    PendingCloses,
     Receipt,
     Checkpoint,
     Delete,
     TokenPage,
     TokenRows,
     TokenInstance,
+    TokenCloses,
     TokenDelete,
 }
 
@@ -970,6 +1008,7 @@ pub struct SweepTombstonesOperation {
     stages: VecDeque<(Key, NfsStageRecord)>,
     scopes: VecDeque<BucketScope>,
     active: BTreeSet<Ulid>,
+    close_cursor: Option<Key>,
     tokens: VecDeque<(VfsWatchKey, Value)>,
     token: Option<(VfsWatchKey, Value, BucketScope)>,
     next: Option<Vec<u8>>,
@@ -989,6 +1028,7 @@ impl SweepTombstonesOperation {
             stages: VecDeque::new(),
             scopes: VecDeque::new(),
             active: BTreeSet::new(),
+            close_cursor: None,
             tokens: VecDeque::new(),
             token: None,
             next: None,
@@ -1063,7 +1103,7 @@ impl SweepTombstonesOperation {
         self.next_scope()
     }
 
-    /// Receipts of attempts an active runner still owns are left to that runner.
+    /// Receipts of attempts an active runner or durable pending close still owns are left alone.
     fn next_scope(&mut self) -> SweepTurn {
         if let Some(scope) = self.scopes.pop_front() {
             return self.call(
@@ -1071,6 +1111,37 @@ impl SweepTombstonesOperation {
                 vfs_call(VfsEffect::ActiveAttempts { scope }),
             );
         }
+        let has_unclaimed = self
+            .receipts
+            .iter()
+            .any(|receipt| !self.active.contains(&receipt.attempt_id));
+        if has_unclaimed {
+            self.close_cursor = None;
+            return self.call(
+                SweepStep::PendingCloses,
+                super::state_page(vec![CLOSE_TAG], None, STATE_PAGE),
+            );
+        }
+        self.next_receipt()
+    }
+
+    fn pending_closes_read(&mut self, result: IoResult) -> SweepTurn {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            if let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(&value))
+                && let Some(prior) = record.prior_publish
+            {
+                self.active.insert(prior.attempt_id);
+            }
+        }
+        if let Some(after) = next {
+            self.close_cursor = Some(after.clone());
+            return self.call(
+                SweepStep::PendingCloses,
+                super::state_page(vec![CLOSE_TAG], Some(after), STATE_PAGE),
+            );
+        }
+        self.close_cursor = None;
         self.next_receipt()
     }
 
@@ -1116,7 +1187,7 @@ impl SweepTombstonesOperation {
 
     fn token_page(&mut self, after: Option<Key>) -> SweepTurn {
         let call = IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: VFS_WATCH_KEYSPACE.to_string(),
             prefix: vec![aruna_core::structs::storage::vfs::WATCH_TAG].into(),
             after,
             limit: STATE_PAGE,
@@ -1159,7 +1230,7 @@ impl SweepTombstonesOperation {
         self.call(SweepStep::TokenInstance, vfs_call(lookup))
     }
 
-    /// No live instance holds the token: it is removed only while it still reads the same.
+    /// No live instance holds the token: check pending closes before removing it.
     fn token_instance(&mut self, result: IoResult) -> SweepTurn {
         let (watch, value, scope) = self.token.take().ok_or(VfsError::Conflict)?;
         // Any answer but a definite absence keeps the token for a later sweep.
@@ -1167,7 +1238,52 @@ impl SweepTombstonesOperation {
         if held {
             return self.next_token();
         }
-        let space = BLOB_HEAD_KEYSPACE.to_string();
+        let prefix = VfsKey::scope_prefix(CLOSE_TAG, &scope)?;
+        self.token = Some((watch, value, scope));
+        self.close_cursor = None;
+        self.call(
+            SweepStep::TokenCloses,
+            super::state_page(prefix, None, STATE_PAGE),
+        )
+    }
+
+    /// Preserves a watch token while any durable pending close still publishes that unpublished
+    /// name; removes it only while its value and reverse name row still match.
+    fn token_closes_read(&mut self, result: IoResult) -> SweepTurn {
+        let (rows, next) = result.page()?;
+        let (watch, value, scope) = self.token.take().ok_or(VfsError::Conflict)?;
+        let expected = decode_token(value.as_ref()).ok();
+        let held = rows.iter().any(|(_, raw)| {
+            let Ok(Some(record)) = record_of::<PendingCloseRecord>(Some(raw)) else {
+                return false;
+            };
+            if record.key != watch.key {
+                return false;
+            }
+            let sealed_match = record.sealed_checkpoint.as_ref().is_some_and(|sealed| {
+                matches!(sealed.base, StageBase::Unpublished { token, .. } if Some(token) == expected)
+            });
+            let id_match = matches!(
+                record.identity,
+                HandleIdentity::File(FileIdentity::Unpublished { token, .. }) if Some(token) == expected
+            );
+            sealed_match || id_match
+        });
+        if held {
+            self.close_cursor = None;
+            return self.next_token();
+        }
+        if let Some(after) = next {
+            let prefix = VfsKey::scope_prefix(CLOSE_TAG, &scope)?;
+            self.token = Some((watch, value, scope));
+            self.close_cursor = Some(after.clone());
+            return self.call(
+                SweepStep::TokenCloses,
+                super::state_page(prefix, Some(after), STATE_PAGE),
+            );
+        }
+        self.close_cursor = None;
+        let space = VFS_WATCH_KEYSPACE.to_string();
         let row = Key::from(watch.to_bytes()?);
         let mut plan = MovePlan::default();
         plan.guards.push((space.clone(), row.clone(), Some(value)));
@@ -1221,6 +1337,7 @@ impl Operation for SweepTombstonesOperation {
                 }
                 self.next_scope()
             }
+            SweepStep::PendingCloses => self.pending_closes_read(result),
             SweepStep::Receipt => {
                 // A receipt that cannot be settled now stays for the next sweep.
                 let _settled = result.child::<ReceiptOutcome, VfsError>()?;
@@ -1242,6 +1359,7 @@ impl Operation for SweepTombstonesOperation {
             SweepStep::TokenPage => self.tokens_read(result),
             SweepStep::TokenRows => self.token_rows(result),
             SweepStep::TokenInstance => self.token_instance(result),
+            SweepStep::TokenCloses => self.token_closes_read(result),
             SweepStep::TokenDelete => {
                 // A token that changed meanwhile is simply kept.
                 if result.child::<(), VfsError>()?.is_ok() {

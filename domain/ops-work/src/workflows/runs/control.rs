@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::record::{Access, Applet, applet_key};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect};
@@ -15,6 +17,7 @@ use aruna_core::structs::execution::workflow_run::{
     AppletOrigin, CacheScope, WorkflowRunRecord, WorkflowSecretScope,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use serde_json::Value;
 use ulid::Ulid;
@@ -45,6 +48,7 @@ pub struct FollowRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
     node: (NodeId, RealmId),
+    disabled_features: BTreeSet<Feature>,
     source: Ulid,
     follow: Follow,
     step: FollowStep,
@@ -66,10 +70,16 @@ impl FollowRunOperation {
             auth: auth.clone(),
             token: None,
             node,
+            disabled_features: BTreeSet::new(),
             source,
             follow,
             step: FollowStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     /// Supplies the caller's bearer token for resolving remote pinned inputs on repeat or resume.
@@ -226,7 +236,8 @@ impl FollowRunOperation {
         }
         let mut start = StartRunOperation::new(&self.auth, self.node, request)
             .in_lineage(lineage)
-            .with_token(self.token.clone());
+            .with_token(self.token.clone())
+            .with_disabled_features(self.disabled_features.clone());
         let mut directory_pins = Vec::new();
         for mut pin in source.directory_pins.clone() {
             if source.node_id != self.node.0 {
@@ -384,11 +395,22 @@ impl Operation for FollowRunOperation {
                     self.step = FollowStep::Sandbox(source, Some(applet_id));
                     return Ok(Next::Call(compute_call(ComputeEffect::Offers)));
                 }
+                let visitor = source
+                    .applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+                    .or_else(|| {
+                        source
+                            .automation
+                            .as_ref()
+                            .and_then(|origin| origin.visitor.clone())
+                    });
                 self.launch(
                     &source,
                     Some(AppletOrigin {
                         applet_id,
                         outside_input: false,
+                        visitor,
                     }),
                     false,
                 )
@@ -406,9 +428,20 @@ impl Operation for FollowRunOperation {
                 if !ready {
                     return Err(CatalogError::Forbidden);
                 }
+                let visitor = source
+                    .applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+                    .or_else(|| {
+                        source
+                            .automation
+                            .as_ref()
+                            .and_then(|origin| origin.visitor.clone())
+                    });
                 let origin = applet_id.map(|id| AppletOrigin {
                     applet_id: id,
                     outside_input: true,
+                    visitor,
                 });
                 self.launch(&source, origin, true)
             }
@@ -424,6 +457,7 @@ impl Operation for FollowRunOperation {
             error,
             CatalogError::NotFound
                 | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
                 | CatalogError::Conflict(_)
                 | CatalogError::Invalid(_)
         )

@@ -700,3 +700,26 @@ async fn create_name_rules() {
     assert_eq!(created.status(), status::SUCCESS);
     assert_eq!(backend.data("dir/new.txt"), Some(Vec::new()));
 }
+
+#[tokio::test]
+async fn close_failure_retains() {
+    let (mut client, _harness, backend) = logged_in().await;
+    backend.put("a.txt", ObjectKind::File, b"abc");
+    let first = open(&mut client, "a.txt", FILE_READ_DATA).await;
+    let second = open(&mut client, "a.txt", FILE_READ_DATA).await;
+
+    // Explicit CLOSE that fails while the backend still holds the handle retains the FileId.
+    backend.state.lock().fail_close = true;
+    let failed = client.close(first).await;
+    assert_eq!(failed.status(), status::INTERNAL_ERROR);
+    backend.state.lock().fail_close = false;
+    let retried = client.close(first).await;
+    assert_eq!(retried.status(), status::SUCCESS);
+
+    // Tree disconnect when close fails transfers the retained handle via adopt_orphan.
+    backend.state.lock().fail_close = true;
+    let disc = client.call(Command::TreeDisconnect, &[4, 0, 0, 0]).await;
+    assert_eq!(disc.status(), status::SUCCESS);
+    assert_eq!(backend.state.lock().adopted.len(), 1);
+    let _ = second;
+}

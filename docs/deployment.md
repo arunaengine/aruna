@@ -142,7 +142,7 @@ If your institution delegates a single subdomain such as `rdm.example.org`, a cl
 | REST API, Swagger UI, Git, MCP | `3000` | Reverse proxy only | TCP | Do not publish directly if using Native HTTPS. |
 | S3 API | `1337` | Reverse proxy / compute only | TCP | Do not publish directly if using Native HTTPS. |
 | Web portal | `3003` | Reverse proxy only | TCP | Can stay `127.0.0.1:3003` under Native HTTPS. |
-| Embedded SMB 3.1.1 (optional) | `445` | LAN / VPN only (`445:445`) | TCP | Off unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. Restrict to trusted institutional networks or VPN. |
+| Embedded SMB 3.1.1 (optional) | `445` | LAN / VPN only (`445:445`) | TCP | Off unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. For public access without opening port 445, use `ARUNA_VFS_SMB_TUNNEL=enabled` over HTTPS (`443`). |
 | Embedded NFSv4.1 over TLS (optional) | `2049` | LAN / VPN / cluster (`2049:2049`) | TCP | Off unless `ARUNA_VFS_NFS_LISTEN_ADDR` is set. Requires TLS certificates and enrolled client hosts. |
 | Health probes and Prometheus metrics | `3002` | **Loopback only** (`127.0.0.1:3002`) | TCP | **Unauthenticated.** Never expose to the public network. |
 
@@ -711,8 +711,15 @@ An Aruna node can serve local buckets, folder prefixes and compute job workspace
 network folders over **SMB 3.1.1** and **NFSv4.1**. Both servers are built into the node binary and
 stay off until you configure their listen addresses.
 
-- **Use SMB 3.1.1** for researchers mounting buckets on macOS, Windows and Linux workstations. Users
-  authenticate directly with an Aruna S3 access key and secret key issued on this node.
+- **Use the SMB HTTPS tunnel (`ARUNA_VFS_SMB_TUNNEL=enabled`)** when researchers mount buckets over
+  the public internet without a VPN or open TCP port 445. `aruna-cli mount` opens an authenticated
+  WebSocket stream to `GET /api/v1/data/vfs/smb/tunnel` over HTTPS (port 443) and exposes a local
+  loopback SMB 3.1.1 endpoint on `127.0.0.1` for macOS, Linux and Windows 11 24H2+. On Windows 10
+  (and Windows 11 builds older than 24H2), `aruna-cli mount` automatically uses the native Windows
+  Cloud Files API (`--driver cloud-files`) over S3 with no admin privileges or port restrictions.
+- **Use direct SMB 3.1.1 (`ARUNA_VFS_SMB_LISTEN_ADDR`)** on trusted campus networks or VPNs where
+  workstations connect directly to port 445 without `aruna-cli`. Users authenticate with an Aruna
+  S3 access key and secret key issued on this node.
 - **Use NFSv4.1 over mTLS** for Linux servers, HPC login or compute nodes and Kubernetes worker
   pools. Each client machine is enrolled once with its client certificate and allowed CIDRs, then
   bound to specific buckets, folders or read-only job input views.
@@ -722,8 +729,12 @@ stay off until you configure their listen addresses.
 Add the settings you need to `/srv/aruna/config/aruna.env`:
 
 ```bash
-# Enable SMB 3.1.1 for desktop and workstation mounts
-ARUNA_VFS_SMB_LISTEN_ADDR=0.0.0.0:445
+# Public-safe SMB 3.1.1 over authenticated HTTPS WebSocket (/api/v1/data/vfs/smb/tunnel)
+# Works standalone without opening port 445, or alongside ARUNA_VFS_SMB_LISTEN_ADDR
+ARUNA_VFS_SMB_TUNNEL=enabled
+
+# Optional direct SMB 3.1.1 listener (LAN / VPN only)
+# ARUNA_VFS_SMB_LISTEN_ADDR=0.0.0.0:445
 
 # Enable NFSv4.1 over TLS (certificate and key are required on non-loopback addresses)
 ARUNA_VFS_NFS_LISTEN_ADDR=0.0.0.0:2049
@@ -757,8 +768,12 @@ you place it outside `/data`:
 Security and storage notes:
 
 - **Do not expose ports 445 or 2049 to the open internet.** Even though SMB 3.1.1 uses encryption
-  and signing and NFSv4.1 requires mTLS plus CIDR allowlists, keep both ports behind campus
-  firewalls or a VPN.
+  and signing and NFSv4.1 requires mTLS plus CIDR allowlists, keep direct ports 445 and 2049 behind
+  campus firewalls or a VPN. For internet-facing workstation mounts, enable
+  `ARUNA_VFS_SMB_TUNNEL=enabled` instead so traffic rides over HTTPS port 443 behind your existing
+  TLS and bearer-token authentication. If you terminate TLS in Nginx or Caddy in front of the REST
+  API, forward HTTP/1.1 WebSocket `Upgrade` and `Connection` headers on
+  `/api/v1/data/vfs/smb/tunnel` with an appropriate idle read timeout.
 - **TLS is enforced for NFS.** The node refuses to start NFS without `ARUNA_VFS_NFS_CERTIFICATE_PATH`
   and `ARUNA_VFS_NFS_KEY_PATH`. `ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT=enabled` is accepted only on
   loopback addresses (`127.0.0.1` or `::1`) for local development.
@@ -771,7 +786,26 @@ Security and storage notes:
 
 ### Connecting clients
 
-#### SMB 3.1.1 (macOS, Windows and Linux)
+#### Public workstation mounts via `aruna-cli mount` (no VPN, no port 445)
+
+With `ARUNA_VFS_SMB_TUNNEL=enabled` on the node, signed-in users can mount a bucket locally on any
+desktop OS with no administrator privileges:
+
+```bash
+# macOS, Linux, Windows 11 24H2+: opens a loopback SMB 3.1.1 tunnel over HTTPS
+# Windows 10 and older Windows 11 builds: automatically uses Windows Cloud Files over S3
+aruna-cli mount my-bucket
+
+# Optional explicit mountpoint, read-only mode, or driver override:
+aruna-cli mount my-bucket ~/Aruna/my-bucket --read-only
+aruna-cli mount my-bucket Z: --driver smb                # Windows 11 24H2+
+aruna-cli mount my-bucket C:\Users\me\Aruna\my-bucket --driver cloud-files
+```
+
+When `--access-key` and `--secret-key` are omitted, `aruna-cli mount` mints an ephemeral credential
+or S3 session automatically and revokes it on Ctrl+C.
+
+#### Direct SMB 3.1.1 (LAN / VPN)
 
 Create a local S3 access key in the portal (or REST API) on the target node, then mount a bucket
 with the access key as username and secret key as password:

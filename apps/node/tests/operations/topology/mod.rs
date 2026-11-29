@@ -1049,6 +1049,7 @@ pub async fn spawn_node(realm_id: RealmId, kind: RealmNodeKind) -> TestResult<Te
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let incoming = initialize_incoming_fixture(context.clone());
@@ -1595,6 +1596,7 @@ pub async fn spawn_node_with(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let shutdown = Shutdown::new();
@@ -1982,6 +1984,7 @@ pub async fn spawn_replica_with(
         }
         false => None,
     };
+    let jobs_runtime = JobsRuntime::new();
     let context = Arc::new(DriverContext {
         storage_handle: storage,
         net_handle: Some(net.clone()),
@@ -1991,8 +1994,8 @@ pub async fn spawn_replica_with(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: Some(jobs_runtime.clone()),
     });
-    let jobs_runtime = JobsRuntime::new();
     let shutdown = Shutdown::new();
     let incoming = if holder {
         let limits = RoCrateLimits::default();

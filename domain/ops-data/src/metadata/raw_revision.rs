@@ -643,6 +643,7 @@ pub(crate) mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let mut writes = [&base, &late, &latest]
             .into_iter()

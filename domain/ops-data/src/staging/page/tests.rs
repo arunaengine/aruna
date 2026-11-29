@@ -190,8 +190,14 @@ fn guard_values(fence: Option<Value>, record: &JobRecord) -> Vec<Option<Value>> 
     ]
 }
 
+fn guards_for(fence: Option<Value>, record: &JobRecord, entries: usize) -> IoResult {
+    let mut values = guard_values(fence, record);
+    values.extend(std::iter::repeat_n(None, entries));
+    IoResult::Values(values)
+}
+
 fn guards(fence: Option<Value>, record: &JobRecord) -> IoResult {
-    IoResult::Values(guard_values(fence, record))
+    guards_for(fence, record, 1)
 }
 
 fn range_page(next: Option<Key>) -> IoResult {
@@ -268,8 +274,10 @@ fn run_to_writes(
     let Ok(Next::Call(IoCall::Read(reads))) = operation.first() else {
         panic!("expected the guard reads");
     };
-    assert_eq!(reads.len(), GUARD_READS);
-    operation.next(guards(None, &record(token()))).unwrap();
+    assert_eq!(reads.len(), GUARD_READS + heads.len());
+    operation
+        .next(guards_for(None, &record(token()), heads.len()))
+        .unwrap();
     answer_heads(operation, heads);
     operation.next(relationships(1)).unwrap();
     let mut call = called(operation.next(no_secret()));
@@ -343,8 +351,8 @@ fn page_registers_atomically() {
         (2, 2, 6)
     );
     let (result, wakes) = after_usage(&mut operation);
-    let [publish, drain] = wakes.as_slice() else {
-        panic!("expected two wake-ups, got {wakes:?}");
+    let [publish, drain, observe] = wakes.as_slice() else {
+        panic!("expected three wake-ups, got {wakes:?}");
     };
     assert!(matches!(
         publish,
@@ -359,6 +367,17 @@ fn page_registers_atomically() {
             key: TaskKey::DrainReplicationQueue,
             ..
         }))
+    ));
+    assert!(matches!(
+        observe,
+        IoCall::Effect(effect) if matches!(
+            &**effect,
+            Effect::Vfs(vfs) if matches!(
+                &**vfs,
+                aruna_core::vfs_effects::VfsEffect::ObserveHeads { bucket, keys }
+                    if bucket == "imports" && keys.len() == 2
+            )
+        )
     ));
     assert_eq!(
         (result.registered, result.unchanged, result.kept),
@@ -409,11 +428,14 @@ fn replay_counts_once() {
 
 /// Prepares the rows of `entries` in a read snapshot where no key has a head yet.
 fn prepare(entries: Vec<PageEntry>) -> PreparedRows {
+    let count = entries.len();
     let heads = entries.iter().map(|_| None).collect();
     let mut operation = PreparePageOperation::new(input(entries));
     assert_eq!(operation.transaction(), TransactionMode::ReadSnapshot);
     operation.first().unwrap();
-    operation.next(guards(None, &record(token()))).unwrap();
+    operation
+        .next(guards_for(None, &record(token()), count))
+        .unwrap();
     answer_heads(&mut operation.0, heads);
     operation.next(relationships(1)).unwrap();
     // The snapshot ends without a write.
@@ -558,7 +580,7 @@ fn interval_proves_absence() {
     let mut operation = PageImportOperation::new(input(vec![entry("b"), entry("a")]));
     operation.first().unwrap();
 
-    let call = called(operation.next(guards(None, &record(token()))));
+    let call = called(operation.next(guards_for(None, &record(token()), 2)));
 
     let key = |name| Key::from(BlobHeadKey::new("imports", name).to_bytes().unwrap());
     let IoCall::Effect(read) = call else {
@@ -587,7 +609,9 @@ fn interval_proves_absence() {
 fn obligations_need_downstream() {
     let mut operation = PageImportOperation::new(input(vec![entry("a"), entry("b")]));
     operation.first().unwrap();
-    operation.next(guards(None, &record(token()))).unwrap();
+    operation
+        .next(guards_for(None, &record(token()), 2))
+        .unwrap();
     let call = answer_heads(&mut operation, vec![None, None]);
     assert!(matches!(call, IoCall::Page { limit: 1, .. }));
     operation.next(relationships(0)).unwrap();
@@ -847,6 +871,7 @@ fn guards_carry_hint() {
         value(bound.to_bytes().unwrap()),
         value(connector().to_bytes().unwrap()),
         claim(&record(token())),
+        None,
     ];
     let input = input(vec![entry("a")]);
     let guards = crate::staging::page::rows::check_guards(&input, values).unwrap();
@@ -1178,6 +1203,7 @@ async fn exchange(
         Effect::Task(
             TaskEffect::ShortenTimer { key, after } | TaskEffect::ResetTimer { key, after },
         ) => Event::Task(TaskEvent::TimerScheduled { key, after }),
+        Effect::Vfs(_) => Event::Vfs(Box::new(aruna_core::vfs_effects::VfsEvent::Done)),
         other => panic!("unexpected effect: {other:?}"),
     }
 }
@@ -1307,10 +1333,11 @@ fn mirror_connector_rechecked() {
         ..input(vec![entry("a")])
     };
     let reads = crate::staging::page::rows::guard_reads(&input).unwrap();
-    assert_eq!(reads.len(), GUARD_READS + 1);
+    assert_eq!(reads.len(), GUARD_READS + 2);
     let values = |found: Option<&SourceConnector>| {
         let mut values = guard_values(None, &record(token()));
         values.push(found.map(|connector| connector.to_bytes().unwrap().into()));
+        values.push(None);
         values
     };
     let check = crate::staging::page::rows::check_guards;

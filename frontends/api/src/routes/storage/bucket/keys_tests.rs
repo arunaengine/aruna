@@ -73,6 +73,7 @@ async fn fixture() -> Fixture {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let owner = UserId::local(Ulid::generate(), realm_id);
     let actor = Actor {

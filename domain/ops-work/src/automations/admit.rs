@@ -24,12 +24,14 @@ use ulid::Ulid;
 
 use super::firing_reads::decode_ulid;
 use super::{
-    ACTIVE_RETRY_SECONDS, AutoError, ScheduleSync, active_page, clear_schedule_rows, firing_row,
-    pinned_retry_after, plan_cursor_transition,
+    ACTIVE_RETRY_SECONDS, AutomationError, ScheduleSync, active_page, clear_schedule_rows,
+    firing_row, pinned_retry_after, plan_cursor_transition,
 };
 
 /// Writes a newly created firing along with its active-set (when active) and firing-id index rows.
-pub(crate) fn new_firing_rows(firing: &Firing) -> Result<Vec<(KeySpace, Key, Value)>, AutoError> {
+pub(crate) fn new_firing_rows(
+    firing: &Firing,
+) -> Result<Vec<(KeySpace, Key, Value)>, AutomationError> {
     let auto_bytes = ByteView::from(firing.automation_id.to_bytes().to_vec());
     let mut rows = vec![
         firing_row(firing)?,
@@ -232,9 +234,9 @@ pub(crate) struct AdmitFiringOp {
     step: AdmitStep,
 }
 
-fn require_active(auto: &Automation) -> Result<(), AutoError> {
+fn require_active(auto: &Automation) -> Result<(), AutomationError> {
     if auto.lifecycle != Lifecycle::Active {
-        return Err(AutoError::Conflict(
+        return Err(AutomationError::Conflict(
             "automation must be active to start".into(),
         ));
     }
@@ -330,7 +332,7 @@ impl AdmitFiringOp {
     fn finish_write(
         firing: Option<Box<Firing>>,
         outcome: WriteOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutoError> {
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
         match (outcome, firing) {
             (WriteOutcome::Created, Some(record)) => Ok(Next::Done(AdmitOutcome::Created(*record))),
             (WriteOutcome::Skipped, Some(record)) => Ok(Next::Done(AdmitOutcome::Skipped(*record))),
@@ -348,7 +350,7 @@ impl AdmitFiringOp {
         &mut self,
         sync: ScheduleSync,
         idle: IdleOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutoError> {
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
         if !sync.writes.is_empty() {
             self.step = AdmitStep::Write {
                 firing: None,
@@ -373,7 +375,7 @@ impl AdmitFiringOp {
         reason: String,
         checks: Vec<ConditionCheck>,
         schedule_sync: Option<ScheduleSync>,
-    ) -> Result<Next<AdmitOutcome>, AutoError> {
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
         let firing = Firing::skipped(SkippedFiring {
             firing_id: self.firing_id,
             automation_id: auto.automation_id,
@@ -414,7 +416,7 @@ impl AdmitFiringOp {
 
 impl Operation for AdmitFiringOp {
     type Output = AdmitOutcome;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -424,7 +426,7 @@ impl Operation for AdmitFiringOp {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutoError> {
+    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutomationError> {
         self.step = AdmitStep::Read;
         let (hour_key, day_key) = self.rate_keys.clone();
         let mut reads = vec![
@@ -466,7 +468,7 @@ impl Operation for AdmitFiringOp {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
         match std::mem::replace(&mut self.step, AdmitStep::Read) {
             AdmitStep::Read => {
                 let values = result.values()?;
@@ -478,7 +480,7 @@ impl Operation for AdmitFiringOp {
                         let sync = clear_schedule_rows(self.auto_id, &cursor);
                         return self.apply_idle_sync(sync, IdleOutcome::Unmatched);
                     }
-                    return Err(AutoError::NotFound);
+                    return Err(AutomationError::NotFound);
                 };
                 let auto = Automation::from_bytes(auto_bytes)?;
                 if let AdmitSource::Replay { .. } = &self.source
@@ -552,7 +554,7 @@ impl Operation for AdmitFiringOp {
                     AdmitSource::Manual => {
                         require_active(&auto)?;
                         if !matches_trigger(&auto, &self.payload, None, None) {
-                            return Err(AutoError::Invalid(
+                            return Err(AutomationError::Invalid(
                                 "automation has no manual trigger".into(),
                             ));
                         }
@@ -586,7 +588,7 @@ impl Operation for AdmitFiringOp {
                         let kept_bytes = values
                             .get(4)
                             .and_then(Option::as_deref)
-                            .ok_or(AutoError::NotFound)?;
+                            .ok_or(AutomationError::NotFound)?;
                         let kept = KeptEvent::from_bytes(kept_bytes)?;
                         self.payload = kept.payload;
                         let applet = values
@@ -601,7 +603,7 @@ impl Operation for AdmitFiringOp {
                         if is_outside_submission(&self.payload, applet.as_ref())
                             && !auto.spec.scope.allow_outside_input
                         {
-                            return Err(AutoError::Conflict(
+                            return Err(AutomationError::Conflict(
                                 "outside input from public or guest applets is not approved on this automation".into(),
                             ));
                         }
@@ -610,7 +612,7 @@ impl Operation for AdmitFiringOp {
                 self.evaluate_and_check(auto, values, None)
             }
             AdmitStep::LoadExisting => {
-                let bytes = result.value()?.ok_or(AutoError::NotFound)?;
+                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
                 let firing = Firing::from_bytes(&bytes)?;
                 Ok(Next::Done(AdmitOutcome::Existing(firing)))
             }
@@ -654,7 +656,7 @@ impl Operation for AdmitFiringOp {
                         checks.push(limit_check(ConditionCheckKind::ActiveLimit, text, why));
                         return self.write_skipped(&auto, reason, checks, schedule_sync);
                     }
-                    return Err(AutoError::limited(
+                    return Err(AutomationError::limited(
                         "max_active_firings limit reached",
                         ACTIVE_RETRY_SECONDS,
                     ));
@@ -731,8 +733,8 @@ impl Operation for AdmitFiringOp {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -742,7 +744,7 @@ impl AdmitFiringOp {
         auto: Automation,
         values: Vec<Option<Value>>,
         schedule_sync: Option<ScheduleSync>,
-    ) -> Result<Next<AdmitOutcome>, AutoError> {
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
         let evaluation = evaluate_conditions(&auto.spec.conditions, self.now_ms, &self.payload);
         if !evaluation.ok {
             let reason = evaluation
@@ -795,7 +797,7 @@ impl AdmitFiringOp {
                 retry_after =
                     retry_after.max(pinned_retry_after(Window::Day, self.window_ms, self.now_ms));
             }
-            return Err(AutoError::limited(
+            return Err(AutomationError::limited(
                 "automation rate or byte cap reached",
                 retry_after,
             ));

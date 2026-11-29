@@ -525,6 +525,7 @@ pub async fn test_get_object() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let operation = GetObjectOperation::new(GetObjectInput {
         bucket,
@@ -625,6 +626,7 @@ async fn routed_missing_blob() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let read = drive(
@@ -795,6 +797,7 @@ pub async fn hash_mismatch_rejected() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let operation = GetObjectOperation::new(GetObjectInput {
         bucket,
@@ -861,6 +864,7 @@ async fn bound_connector_used() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let bucket = "s3test".to_string();
@@ -1045,6 +1049,7 @@ async fn drift_creates_successor() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let version_id = Ulid::generate();
@@ -1285,12 +1290,13 @@ fn drifted_operation() -> GetObjectOperation {
 }
 
 fn head_read(value: Ulid) -> Event {
-    Event::Storage(StorageEvent::ReadResult {
-        key: BlobHeadKey::new("s3test", "range.txt")
-            .to_bytes()
-            .unwrap()
-            .into(),
-        value: Some(CurrentVersionPointer::new(value).to_bytes().unwrap().into()),
+    let key = BlobHeadKey::new("s3test", "range.txt")
+        .to_bytes()
+        .unwrap()
+        .into();
+    let pointer = Some(CurrentVersionPointer::new(value).to_bytes().unwrap().into());
+    Event::Storage(StorageEvent::BatchReadResult {
+        values: vec![(key, pointer), (Vec::new().into(), None)],
     })
 }
 
@@ -2102,6 +2108,7 @@ async fn historical_drift_fails() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let version_id = Ulid::generate();

@@ -265,6 +265,8 @@ async fn hides_unmapped_failures() {
         created_by: test.auth.user_id,
         written: None,
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     let key = aruna_core::structs::storage::backend_import::intent_key(
         rule.import_id,

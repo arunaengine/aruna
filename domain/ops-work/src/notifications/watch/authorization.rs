@@ -136,6 +136,7 @@ mod tests {
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             },
         )
     }
@@ -286,6 +287,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         assert_eq!(

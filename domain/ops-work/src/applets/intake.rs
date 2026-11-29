@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::record::{
     Access, Applet, Folder, SubmissionFile, SubmissionReceipt, submission_key,
 };
@@ -14,6 +16,7 @@ use aruna_core::keyspaces::APPLETS_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
 use aruna_ops_data::git::GitError;
@@ -25,7 +28,7 @@ use byteview::ByteView;
 
 use super::release::{git_error, put_named};
 use super::visits::CountVisitOperation;
-use super::{AppletError, allowed, authorize_path};
+use super::{AppletError, allowed, authorize_path, feature_answer, feature_call};
 
 /// Who hands something in: a visitor or guest by its pseudonym.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +66,7 @@ pub fn intake_key(folder: &Folder, pseudonym: &str, now_ms: u64, name: &str) -> 
 
 #[derive(Debug, PartialEq)]
 enum IntakeStep {
+    Feature,
     Count,
     Verify(Box<SubmissionFile>),
     Bucket,
@@ -76,6 +80,7 @@ enum IntakeStep {
 #[derive(Debug, PartialEq)]
 pub struct IntakeOperation {
     node: GitNode,
+    disabled_features: BTreeSet<Feature>,
     applet: Applet,
     visit: Visit,
     name: String,
@@ -97,6 +102,7 @@ impl IntakeOperation {
     ) -> Self {
         Self {
             node: node.clone(),
+            disabled_features: BTreeSet::new(),
             applet: applet.clone(),
             visit,
             name: name.to_string(),
@@ -106,8 +112,13 @@ impl IntakeOperation {
             auth: None,
             key: String::new(),
             now_ms: 0,
-            step: IntakeStep::Count,
+            step: IntakeStep::Feature,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     /// Marks this intake as a form submission with optional visitor upload references to verify,
@@ -181,13 +192,24 @@ impl Operation for IntakeOperation {
                 "a hand-in holds at most {max} bytes"
             )));
         }
-        let caps = caps(&self.applet, self.visit.guest);
-        let count = CountVisitOperation::new(self.applet.applet_id, &self.visit.pseudonym, caps);
-        Ok(Next::Call(IoCall::child(count)))
+        self.step = IntakeStep::Feature;
+        Ok(Next::Call(feature_call(
+            realm_id,
+            self.applet.group_id,
+            &self.disabled_features,
+        )))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<StoredObject>, AppletError> {
         match std::mem::replace(&mut self.step, IntakeStep::Put) {
+            IntakeStep::Feature => {
+                feature_answer(result)?;
+                let caps = caps(&self.applet, self.visit.guest);
+                let count =
+                    CountVisitOperation::new(self.applet.applet_id, &self.visit.pseudonym, caps);
+                self.step = IntakeStep::Count;
+                Ok(Next::Call(IoCall::child(count)))
+            }
             IntakeStep::Count => {
                 result.child::<(), AppletError>()??;
                 self.next_verify()

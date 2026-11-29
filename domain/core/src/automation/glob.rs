@@ -84,20 +84,10 @@ pub fn expand_copy(
 
 /// Formats UTC calendar date `YYYY-MM-DD` from Unix epoch milliseconds.
 pub fn format_date(ms: u64) -> String {
-    let days = (ms / 86_400_000) as i64;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let mut year = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!("{year:04}-{month:02}-{day:02}")
+    let millis = i64::try_from(ms).unwrap_or(i64::MAX);
+    chrono::DateTime::from_timestamp_millis(millis)
+        .map(|dt| dt.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| "1970-01-01".to_string())
 }
 
 #[cfg(test)]
@@ -109,8 +99,13 @@ mod tests {
         assert!(glob_match("*.fastq.gz", "sample_1.fastq.gz"));
         assert!(!glob_match("*.fastq.gz", "sample_1.bam"));
         assert!(glob_match("run-?.csv", "run-7.csv"));
+        assert!(glob_match("run-?.csv", "run-é.csv"));
+        assert!(!glob_match("run-?.csv", "run-éx.csv"));
         assert!(!glob_match("run-?.csv", "run-77.csv"));
         assert!(glob_match("a*b*c", "axxxbyyyc"));
+        assert!(glob_match("sample[1]{a}.txt", "sample[1]{a}.txt"));
+        assert!(!glob_match("sample[1].txt", "sample1.txt"));
+        assert!(glob_match("a\\b*.txt", "a\\b_c.txt"));
     }
 
     #[test]

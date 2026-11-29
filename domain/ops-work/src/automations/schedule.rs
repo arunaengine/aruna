@@ -13,7 +13,6 @@ use aruna_core::keyspaces::{
     AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE, AUTOMATIONS_KEYSPACE,
     RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
 };
-use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::workflow_run::{
     RunKeyRecord, RunState, WorkflowRunRecord, run_key, run_key_row,
 };
@@ -24,16 +23,16 @@ use ulid::Ulid;
 
 use super::copy_stage::{CopyStageOp, StageOutcome, stage_intent_id};
 use super::dataset_stage::DatasetStageOp;
+use super::firing_commit::{FiringCommitOperation, FiringDelta, PollDelta};
 use super::firing_reads::decode_ulid;
-use super::firing_tx::{FiringDelta, FiringTxOp, PollDelta};
 use super::notify_stage::NotifyStageOp;
 use super::run_stage::{StartStageRun, run_idempotency_key};
-use super::{AutoError, automation_auth_for};
+use super::{AutomationError, automation_auth_for};
 use crate::plugins::intents::{IntentRecord, IntentState, intent_key};
 use crate::plugins::rows::{decode, encode, row};
 use crate::workflows::CatalogError;
 use crate::workflows::runs::admit::{ReconcileRunOperation, ReconciledRun};
-use crate::workflows::runs::cancel::{CancelRunOperation, CancelledRun};
+use crate::workflows::runs::cancel::CancelRunOperation;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum StageWork {
@@ -66,14 +65,6 @@ pub(crate) enum RecoveryStep {
 pub(crate) enum ReconcileAction {
     Commit(FiringDelta, bool),
     Defer,
-}
-
-pub(crate) enum CancelRetryOutcome {
-    Ack {
-        running: Vec<JobId>,
-        woken: Option<Ulid>,
-    },
-    RecordError(FiringDelta),
 }
 
 #[derive(Debug, PartialEq)]
@@ -246,7 +237,7 @@ pub(crate) fn build_poll_deltas(
     values: Vec<Option<Value>>,
     active_runs: &mut BTreeMap<Ulid, usize>,
     auto_id: Ulid,
-) -> Result<Vec<PollDelta>, AutoError> {
+) -> Result<Vec<PollDelta>, AutomationError> {
     let mut deltas = Vec::new();
     for ((idx, run_id), bytes) in polling.into_iter().zip(values) {
         let delta = match bytes {
@@ -356,7 +347,7 @@ pub(crate) fn resolve_claim_recovery(
     local: (NodeId, RealmId),
     result: IoResult,
     track: &mut RunTrack,
-) -> Result<RecoveryStep, AutoError> {
+) -> Result<RecoveryStep, AutomationError> {
     let bytes = result.value()?;
     match claim {
         ClaimRecovery::RunIdem { idx, idem_row, .. } => {
@@ -370,7 +361,7 @@ pub(crate) fn resolve_claim_recovery(
             if let Some(count) = track.active_runs.get_mut(&firing.automation_id) {
                 *count = count.saturating_sub(1);
             }
-            Ok(RecoveryStep::Commit(firing_tx_call(
+            Ok(RecoveryStep::Commit(firing_commit_call(
                 firing,
                 FiringDelta::ReleaseStage(idx),
             )))
@@ -381,13 +372,13 @@ pub(crate) fn resolve_claim_recovery(
             is_dataset,
         } => {
             let Some(raw) = bytes else {
-                return Ok(RecoveryStep::Commit(firing_tx_call(
+                return Ok(RecoveryStep::Commit(firing_commit_call(
                     firing,
                     FiringDelta::ReleaseStage(idx),
                 )));
             };
             let mut rec =
-                decode::<IntentRecord>(&raw).map_err(|e| AutoError::Storage(e.detail()))?;
+                decode::<IntentRecord>(&raw).map_err(|e| AutomationError::Storage(e.detail()))?;
             let cancelling = firing.state == FiringState::Cancelling
                 || firing.stages[idx].state == StageState::Cancelling;
             match rec.state {
@@ -397,12 +388,14 @@ pub(crate) fn resolve_claim_recovery(
                             .split_whitespace()
                             .next()
                             .and_then(|s| Ulid::from_string(s).ok())
-                            .ok_or_else(|| AutoError::Storage("invalid dataset receipt".into()))?;
+                            .ok_or_else(|| {
+                                AutomationError::Storage("invalid dataset receipt".into())
+                            })?;
                         StageOutcome::Dataset(doc_id)
                     } else {
                         StageOutcome::Notified(reply.parse::<u32>().unwrap_or(0))
                     };
-                    Ok(RecoveryStep::Commit(firing_tx_call(
+                    Ok(RecoveryStep::Commit(firing_commit_call(
                         firing,
                         FiringDelta::StageOutcome { idx, outcome },
                     )))
@@ -412,7 +405,7 @@ pub(crate) fn resolve_claim_recovery(
                     rec.state = IntentState::Unknown {
                         reason: msg.clone(),
                     };
-                    let encoded = encode(&rec).map_err(|e| AutoError::Storage(e.detail()))?;
+                    let encoded = encode(&rec).map_err(|e| AutomationError::Storage(e.detail()))?;
                     let extra = vec![row(
                         AUTOMATION_INTENTS_KEYSPACE,
                         intent_key(stage_id, 0),
@@ -423,7 +416,7 @@ pub(crate) fn resolve_claim_recovery(
                     } else {
                         StageOutcome::NeedsAttention(msg, None)
                     };
-                    let op = FiringTxOp::new(
+                    let op = FiringCommitOperation::new(
                         firing.automation_id,
                         firing.firing_id,
                         FiringDelta::StageOutcome { idx, outcome },
@@ -440,7 +433,7 @@ pub(crate) fn resolve_claim_recovery(
                     } else {
                         StageOutcome::NeedsAttention(reason, None)
                     };
-                    Ok(RecoveryStep::Commit(firing_tx_call(
+                    Ok(RecoveryStep::Commit(firing_commit_call(
                         firing,
                         FiringDelta::StageOutcome { idx, outcome },
                     )))
@@ -452,7 +445,7 @@ pub(crate) fn resolve_claim_recovery(
                     } else {
                         StageOutcome::NeedsAttention(msg, None)
                     };
-                    Ok(RecoveryStep::Commit(firing_tx_call(
+                    Ok(RecoveryStep::Commit(firing_commit_call(
                         firing,
                         FiringDelta::StageOutcome { idx, outcome },
                     )))
@@ -467,10 +460,10 @@ pub(crate) fn resolve_reconciled_run(
     firing: &Firing,
     result: IoResult,
     track: &mut RunTrack,
-) -> Result<ReconcileAction, AutoError> {
+) -> Result<ReconcileAction, AutomationError> {
     let reconciled = result
         .child::<ReconciledRun, CatalogError>()?
-        .map_err(|err| AutoError::Storage(err.to_string()))?;
+        .map_err(|err| AutomationError::Storage(err.to_string()))?;
     match reconciled {
         ReconciledRun::Ready { run_id, terminal } => Ok(ReconcileAction::Commit(
             FiringDelta::RunStarted {
@@ -505,26 +498,16 @@ pub(crate) fn resolve_reconciled_run(
     }
 }
 
-pub(crate) fn cancel_reply_outcome(
+pub(crate) fn cancel_reply_delta(
     idx: usize,
     run_id: Ulid,
     result: IoResult,
-) -> Result<CancelRetryOutcome, AutoError> {
-    match result.child::<CancelledRun, CatalogError>()? {
-        Ok(cancelled) => Ok(CancelRetryOutcome::Ack {
-            running: cancelled.running,
-            woken: Some(cancelled.record.run_id),
-        }),
-        Err(CatalogError::NotFound) => Ok(CancelRetryOutcome::Ack {
-            running: Vec::new(),
-            woken: None,
-        }),
-        Err(err) => Ok(CancelRetryOutcome::RecordError(FiringDelta::CancelReply {
-            idx,
-            run_id,
-            error: Some(format!("child cancel retry failed: {err}")),
-        })),
-    }
+) -> Result<FiringDelta, AutomationError> {
+    let error = match result.child::<WorkflowRunRecord, CatalogError>()? {
+        Ok(_) | Err(CatalogError::NotFound) => None,
+        Err(err) => Some(format!("child cancel retry failed: {err}")),
+    };
+    Ok(FiringDelta::CancelReply { idx, run_id, error })
 }
 
 fn next_work(firing: &Firing, can_run: bool, used_runs: usize) -> Option<(usize, StageWork)> {
@@ -557,7 +540,7 @@ pub(crate) fn build_stage_dispatch(
     auto: Automation,
     firing: Firing,
     local: (NodeId, RealmId),
-) -> Result<DispatchPlan, AutoError> {
+) -> Result<DispatchPlan, AutomationError> {
     match work {
         StageWork::Run(idx) => match StartStageRun::new(auto, firing, idx, local) {
             Ok(op) => Ok(DispatchPlan::StartRun(idx, IoCall::child(op))),
@@ -604,8 +587,8 @@ pub(crate) fn start_run_delta(
     aid: Ulid,
     result: IoResult,
     track: &mut RunTrack,
-) -> Result<(FiringDelta, StepPhase), AutoError> {
-    match result.child::<Ulid, AutoError>()? {
+) -> Result<(FiringDelta, StepPhase), AutomationError> {
+    match result.child::<Ulid, AutomationError>()? {
         Ok(run_id) => {
             *track.active_runs.entry(aid).or_default() += 1;
             Ok((
@@ -616,7 +599,7 @@ pub(crate) fn start_run_delta(
                 StepPhase::CommitRun,
             ))
         }
-        Err(AutoError::Capacity(_)) => {
+        Err(AutomationError::Capacity(_)) => {
             track.capped.insert(aid);
             Ok((FiringDelta::ReleaseStage(idx), StepPhase::ReleaseRun))
         }
@@ -633,16 +616,16 @@ pub(crate) fn start_run_delta(
 pub(crate) fn stage_outcome_delta(
     idx: usize,
     result: IoResult,
-) -> Result<(FiringDelta, bool), AutoError> {
+) -> Result<(FiringDelta, bool), AutomationError> {
     let outcome = result
-        .child::<StageOutcome, AutoError>()?
+        .child::<StageOutcome, AutomationError>()?
         .unwrap_or_else(|err| StageOutcome::Failed(err.to_string()));
     let stop = matches!(outcome, StageOutcome::Progress(_));
     Ok((FiringDelta::StageOutcome { idx, outcome }, stop))
 }
 
-pub(crate) fn firing_tx_call(firing: &Firing, delta: FiringDelta) -> IoCall {
-    let op = FiringTxOp::new(firing.automation_id, firing.firing_id, delta);
+pub(crate) fn firing_commit_call(firing: &Firing, delta: FiringDelta) -> IoCall {
+    let op = FiringCommitOperation::new(firing.automation_id, firing.firing_id, delta);
     IoCall::retry(op, &firing.firing_id.to_bytes())
 }
 
@@ -655,7 +638,7 @@ pub(crate) fn drop_active_call(firing_id: Ulid) -> IoCall {
 
 pub(crate) fn decode_pair(
     values: Vec<Option<Value>>,
-) -> Result<Option<(Automation, Firing)>, AutoError> {
+) -> Result<Option<(Automation, Firing)>, AutomationError> {
     let (Some(auto_bytes), Some(firing_bytes)) = (
         values.first().and_then(Option::as_ref),
         values.get(1).and_then(Option::as_ref),

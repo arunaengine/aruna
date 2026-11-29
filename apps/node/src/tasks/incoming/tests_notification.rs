@@ -47,6 +47,7 @@ async fn notification_drain_holder() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     handler.run_trigger(TaskKey::DrainNotificationOutbox).await;
@@ -79,6 +80,7 @@ async fn notification_drain_unresolvable() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     handler.run_trigger(TaskKey::DrainNotificationOutbox).await;
@@ -154,6 +156,7 @@ async fn notification_delivers_holder() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let _incoming = crate::inbound::initialize_incoming_fixture(context_b.clone());
 
@@ -166,6 +169,7 @@ async fn notification_delivers_holder() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context_a, JobsRuntime::new());
     handler.run_trigger(TaskKey::DrainNotificationOutbox).await;
@@ -202,6 +206,7 @@ async fn notification_drain_warn() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     handler.run_trigger(TaskKey::DrainNotificationOutbox).await;
@@ -259,6 +264,7 @@ async fn drain_retries_queueing() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     handler.run_trigger(TaskKey::DrainNotificationOutbox).await;
@@ -374,6 +380,7 @@ async fn device_skips_holders() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());

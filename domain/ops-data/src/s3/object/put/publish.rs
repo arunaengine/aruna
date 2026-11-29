@@ -183,12 +183,18 @@ impl PutObjectOperation {
 
     pub(super) fn read_object_lookup(&mut self) -> Turn {
         let request = &self.config.request;
-        let key = BlobHeadKey::new(request.bucket.clone(), request.key.clone()).to_bytes()?;
-        let read = read_row(BLOB_HEAD_KEYSPACE, key);
-        self.call(PutObjectState::ReadObjectLookup, read)
+        let head = BlobHeadKey::new(request.bucket.clone(), request.key.clone()).to_bytes()?;
+        let reads = vec![
+            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            crate::s3::watch_entry(&request.bucket, &request.key)?,
+        ];
+        self.call(PutObjectState::ReadObjectLookup, IoCall::Read(reads))
     }
 
-    pub(super) fn object_lookup_read(&mut self, value: Option<Value>) -> Turn {
+    pub(super) fn object_lookup_read(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let [value, watch] = <[Option<Value>; 2]>::try_from(values)
+            .map_err(|_| PutObjectError::InvalidOperationState)?;
+        self.watch_present = watch.is_some();
         let existing = (value.as_ref())
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
             .transpose()?;
@@ -234,6 +240,12 @@ impl PutObjectOperation {
             let read = read_row(BLOB_VERSIONS_KEYSPACE, key);
             return self.call(PutObjectState::ReadLivenessVersion, read);
         }
+        if self.if_match.is_some() {
+            if !self.listed_write() {
+                return Err(PutObjectError::PreconditionFailed);
+            }
+            self.precondition_failed = true;
+        }
         self.write_current_lookup(None)
     }
 
@@ -243,11 +255,56 @@ impl PutObjectOperation {
         let request = &self.config.request;
         // A history write leaves the head charged as it is.
         self.released_bytes = head
+            .as_ref()
             .filter(|_| !self.keep_head)
             .and_then(|version| version.offered_size(&request.bucket, &request.key))
             .unwrap_or(0);
         if self.create_only && self.was_live {
-            return Err(PutObjectError::ObjectExists);
+            if !self.listed_write() {
+                return Err(PutObjectError::ObjectExists);
+            }
+            self.create_conflict = true;
+        }
+        if let Some(expected) = self.if_match.as_ref() {
+            if !self.was_live || matches!(expected, DeleteIfMatch::Weak) {
+                if !self.listed_write() {
+                    return Err(PutObjectError::PreconditionFailed);
+                }
+                self.precondition_failed = true;
+            } else if matches!(expected, DeleteIfMatch::Strong(_)) {
+                if let Some(location_key) = head.as_ref().and_then(BlobVersion::location_key) {
+                    let read = read_row(BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes());
+                    return self.call(PutObjectState::ReadLivenessLocation, read);
+                }
+                let ref_etag = match head.as_ref().map(|version| &version.state) {
+                    Some(BlobVersionState::Reference {
+                        cached_metadata, ..
+                    }) => cached_metadata.etag.as_deref(),
+                    _ => None,
+                };
+                if !expected.matches(ref_etag) {
+                    if !self.listed_write() {
+                        return Err(PutObjectError::PreconditionFailed);
+                    }
+                    self.precondition_failed = true;
+                }
+            }
+        }
+        let existing = self.existing_pointer.clone();
+        self.write_current_lookup(existing.as_ref())
+    }
+
+    pub(super) fn liveness_location_read(&mut self, value: Option<Value>) -> Turn {
+        let actual = value
+            .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
+            .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+        if let Some(expected) = self.if_match.as_ref()
+            && !expected.matches(actual.as_deref())
+        {
+            if !self.listed_write() {
+                return Err(PutObjectError::PreconditionFailed);
+            }
+            self.precondition_failed = true;
         }
         let existing = self.existing_pointer.clone();
         self.write_current_lookup(existing.as_ref())
@@ -301,6 +358,12 @@ impl PutObjectOperation {
 
     pub(super) fn history_read(&mut self, value: Option<Value>) -> Turn {
         let Some(value) = value else {
+            if self.create_conflict {
+                return Err(PutObjectError::ObjectExists);
+            }
+            if self.precondition_failed {
+                return Err(PutObjectError::PreconditionFailed);
+            }
             if self.keep_head {
                 return self.write_path_index();
             }
@@ -576,6 +639,13 @@ impl PutObjectOperation {
         if let Some(call) = next {
             return self.call(PutObjectState::RowFence, call);
         }
+        if !self.watches_deleted {
+            self.watches_deleted = true;
+            let deletes = self.watch_deletes()?;
+            if !deletes.is_empty() {
+                return self.call(PutObjectState::DeleteWatches, IoCall::Delete(deletes));
+            }
+        }
         if let Some(turn) = self.plain_records() {
             return turn;
         }
@@ -649,6 +719,10 @@ impl PutObjectOperation {
                 }
             }
         }
+        calls.extend(crate::s3::observe_heads(
+            &self.config.request.bucket,
+            self.changed_heads(),
+        ));
         Ok(Next::Then {
             output: PutObjectResult {
                 location,
@@ -657,6 +731,47 @@ impl PutObjectOperation {
             },
             calls,
         })
+    }
+
+    /// Keys whose heads this publish transaction wrote.
+    pub(super) fn changed_heads(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.head_pointer.is_some() {
+            keys.push(self.config.request.key.clone());
+        }
+        if self.source_written
+            && let Some(source) = self.source_delete.as_ref()
+        {
+            keys.push(source.key.clone());
+        }
+        if self.marker_output.is_some()
+            && let Some(marker) = self.parent_marker.as_ref()
+        {
+            keys.push(marker.key.clone());
+        }
+        keys
+    }
+
+    /// Present watch rows for heads this transaction actually replaced.
+    fn watch_deletes(&self) -> Result<Vec<(String, Key)>, PutObjectError> {
+        let bucket = &self.config.request.bucket;
+        let mut deletes = Vec::new();
+        if self.head_pointer.is_some() && self.watch_present {
+            deletes.push(crate::s3::watch_entry(bucket, &self.config.request.key)?);
+        }
+        if self.source_written
+            && self.source_watch
+            && let Some(source) = self.source_delete.as_ref()
+        {
+            deletes.push(crate::s3::watch_entry(bucket, &source.key)?);
+        }
+        if self.marker_output.is_some()
+            && self.marker_watch
+            && let Some(marker) = self.parent_marker.as_ref()
+        {
+            deletes.push(crate::s3::watch_entry(bucket, &marker.key)?);
+        }
+        Ok(deletes)
     }
 }
 
@@ -704,14 +819,16 @@ impl PutObjectOperation {
                 BUCKET_CREATION_KEYSPACE.to_string(),
                 bucket.as_bytes().to_vec().into(),
             ),
+            crate::s3::watch_entry(bucket, &source.key)?,
         ];
         self.call(PutObjectState::ReadSourceHead, IoCall::Read(reads))
     }
 
     /// Only the live head the caller saw may be deleted; any other refuses the whole write.
     pub(super) fn source_head_read(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let [fence, head, creation] = <[Option<Value>; 3]>::try_from(values)
+        let [fence, head, creation, watch] = <[Option<Value>; 4]>::try_from(values)
             .map_err(|_| PutObjectError::InvalidOperationState)?;
+        self.source_watch = watch.is_some();
         let source = self.source_delete.clone();
         let source = source.ok_or(PutObjectError::InvalidOperationState)?;
         let bucket = self.config.request.bucket.clone();
@@ -873,21 +990,23 @@ impl PutObjectOperation {
         let stored =
             BlobLocationKey::from_blake3(hash, written.format.encoding(), written.backend.clone())?;
         let bucket = self.config.request.bucket.clone();
-        let head = BlobHeadKey::new(bucket, marker.key.clone()).to_bytes()?;
+        let head = BlobHeadKey::new(bucket.clone(), marker.key.clone()).to_bytes()?;
         let reads = vec![
             (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
             (
                 BLOB_LOCATIONS_KEYSPACE.to_string(),
                 stored.to_bytes().into(),
             ),
+            crate::s3::watch_entry(&bucket, &marker.key)?,
         ];
         self.call(PutObjectState::ReadMarkerRows, IoCall::Read(reads))
     }
 
     /// A live marker needs nothing; otherwise the marker commits as a fresh empty object.
     pub(super) fn marker_rows_read(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let [head, stored] = <[Option<Value>; 2]>::try_from(values)
+        let [head, stored, watch] = <[Option<Value>; 3]>::try_from(values)
             .map_err(|_| PutObjectError::InvalidOperationState)?;
+        self.marker_watch = watch.is_some();
         let head = (head.as_ref())
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
             .transpose()?;

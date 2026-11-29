@@ -49,7 +49,8 @@ async fn change(
     change: AppletChange,
 ) -> ServerResult<Json<AppletBody>> {
     let operation =
-        ChangeAppletOperation::new(auth, (applet, expected), change, state.get_node_id());
+        ChangeAppletOperation::new(auth, (applet, expected), change, state.get_node_id())
+            .with_disabled_features(state.disabled_features());
     let applet = drive(operation, &state.get_ctx())
         .await
         .map_err(applet_error)?;

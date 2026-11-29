@@ -101,6 +101,7 @@ pub async fn setup_driver_context() -> StagingTestContext {
             compute_handle: None,
             outbound_handle: Some(aruna_egress::OutboundHandle::new(http, policy)),
             vfs_handle: None,
+            jobs_runtime: None,
         },
     }
 }

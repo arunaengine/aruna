@@ -263,6 +263,57 @@ impl Core {
     }
 }
 
+/// Atomically creates `path` below `root`/`folder` only while no entry already exists there,
+/// returning `BlobError::PathTaken` on `AlreadyExists`.
+pub(crate) async fn create_dir_exclusive(
+    root: String,
+    folder: String,
+    writable: bool,
+    path: String,
+) -> std::result::Result<(), aruna_core::errors::BlobError> {
+    if !writable {
+        return Err(aruna_core::errors::BlobError::WriteError(
+            "this backend is read-only".to_string(),
+        ));
+    }
+    let base = path_parts(&folder)
+        .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let core = Core {
+        root: PathBuf::from(root),
+        base,
+        writable,
+        filter: None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let parts = path_parts(&path)
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
+        let Some((leaf, parents)) = parts.split_last() else {
+            return Err(aruna_core::errors::BlobError::PathTaken);
+        };
+        let mut above = Vec::new();
+        let parent = core
+            .walk(parents, true, Some(&mut above))
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?;
+        match parent.create_dir(leaf) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(aruna_core::errors::BlobError::PathTaken);
+            }
+            Err(error) => {
+                return Err(aruna_core::errors::BlobError::WriteError(error.to_string()));
+            }
+        }
+        above.push(parent);
+        sync_folders(above.iter().rev())
+            .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))
+    })
+    .await
+    .map_err(|error| aruna_core::errors::BlobError::WriteError(error.to_string()))?
+}
+
 /// Serves a local folder. See [`LocalFsBuilder`].
 #[derive(Clone)]
 pub struct LocalFs {

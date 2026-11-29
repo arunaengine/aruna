@@ -197,6 +197,7 @@ async fn setup_pattern(pattern: &str) -> TestContext {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId::from_bytes([7u8; 32]);
     let node_id = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
@@ -458,6 +459,8 @@ async fn s3_skips_reservations() {
         created_by: context.auth.user_id,
         written: None,
         mover: None,
+        condition: Default::default(),
+        refused: false,
     };
     let path = format!("{}/raw/a.txt", context.folder);
     let row = intent_key(context.rule.import_id, &path, id);

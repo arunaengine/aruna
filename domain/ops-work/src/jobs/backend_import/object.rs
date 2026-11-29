@@ -279,6 +279,7 @@ impl ImportObjectOperation {
         let fence = Fence {
             head: self.head,
             keep_head: false,
+            condition: Default::default(),
             guards: match self.row {
                 Some(_) => Vec::new(),
                 None => shared_guards(&run, &self.object.key),

@@ -54,6 +54,7 @@ async fn concurrent_creates_succeed() -> Result<(), BoxError> {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let realm_id = RealmId([61u8; 32]);

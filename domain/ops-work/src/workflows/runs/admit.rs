@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::valid_vault_env;
@@ -11,7 +11,8 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::job_request::{self, SubmissionScope, SubmitJobError, SubmitJobResult};
 use aruna_core::keyspaces::{
-    BUCKET_ENCRYPTION_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    APPLETS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE,
+    WORKFLOW_RUN_KEYSPACE,
 };
 use aruna_core::metadata::AuthToken;
 use aruna_core::operation::{Operation, TransactionMode};
@@ -27,6 +28,7 @@ use aruna_core::structs::execution::workflow_run::{
     WorkflowSecretBinding, WorkflowSecretScope, event_key, run_key, run_key_row,
 };
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::storage::blob::object_permission_path;
 use aruna_core::structs::storage::encryption::BucketEncryption;
@@ -51,7 +53,9 @@ use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller
 use crate::jobs::submit::SubmitJobSpec;
 use crate::jobs::submit::local::{DedupJobOperation, SubmitLocalOperation};
 use crate::workflows::versions::{GetVersionOperation, VersionView};
-use crate::workflows::{CatalogError, GroupAccessOperation, access_answer};
+use crate::workflows::{
+    CatalogError, GroupAccessOperation, access_answer, feature_answer, feature_call,
+};
 
 /// One pinned input object of a request, by the input name it fills.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +237,7 @@ struct DirScan {
 #[derive(Debug, PartialEq)]
 enum AdmitStep {
     Group,
+    Feature,
     Version,
     Key(Box<VersionView>),
     Existing(Box<VersionView>, [u8; 32]),
@@ -259,6 +264,7 @@ pub struct StartRunOperation {
     auth: AuthContext,
     token: Option<AuthToken>,
     node: (NodeId, RealmId),
+    disabled_features: BTreeSet<Feature>,
     request: RunRequest,
     lineage: Lineage,
     limits: Option<RunLimits>,
@@ -314,6 +320,7 @@ impl StartRunOperation {
             auth: auth.clone(),
             token: None,
             node,
+            disabled_features: BTreeSet::new(),
             pending,
             value_heads,
             value_dirs,
@@ -341,6 +348,11 @@ impl StartRunOperation {
     /// Supplies the caller's bearer token for resolving remote pinned inputs at admission.
     pub fn with_token(mut self, token: Option<AuthToken>) -> Self {
         self.token = token;
+        self
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
         self
     }
 
@@ -672,7 +684,7 @@ impl StartRunOperation {
             used_tools: self.lineage.used_tools.clone(),
             limits: self.limits,
             automation: self.automation.clone(),
-            applet: self.applet,
+            applet: self.applet.clone(),
         };
         let key = request.idempotency_key.as_ref().map(|key| {
             let row = self.key_row(key);
@@ -948,6 +960,15 @@ impl Operation for StartRunOperation {
                     (true, false) => return Err(CatalogError::Forbidden),
                     (false, false) => return Err(CatalogError::NotFound),
                 }
+                self.step = AdmitStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.node.1,
+                    self.request.group_id,
+                    &self.disabled_features,
+                )))
+            }
+            AdmitStep::Feature => {
+                feature_answer(result)?;
                 self.step = AdmitStep::Version;
                 let read = GetVersionOperation::new(
                     &self.auth,
@@ -1225,6 +1246,9 @@ impl Operation for StartRunOperation {
                         (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(record.run_id)),
                         (RUN_EVENT_KEYSPACE.to_string(), event_key(record.run_id, 1)),
                     ];
+                    if let Some(index_key) = record.visitor_index_key() {
+                        drops.push((APPLETS_KEYSPACE.to_string(), index_key));
+                    }
                     if let Some(key) = self.request.idempotency_key.as_deref() {
                         drops.push((RUN_IDEMPOTENCY_KEYSPACE.to_string(), self.key_row(key)));
                     }
@@ -1264,6 +1288,7 @@ impl Operation for StartRunOperation {
             error,
             CatalogError::NotFound
                 | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
                 | CatalogError::Invalid(_)
                 | CatalogError::Conflict(_)
                 | CatalogError::Capacity(_)
@@ -1296,6 +1321,13 @@ impl RecordRunOperation {
         let payload = events::run_json(&self.record);
         events::push(&mut self.record, "run", payload, &mut writes)?;
         writes.push(super::run_row(&self.record)?);
+        if let Some(index_key) = self.record.visitor_index_key() {
+            writes.push((
+                APPLETS_KEYSPACE.to_string(),
+                index_key,
+                ByteView::from(Vec::new()),
+            ));
+        }
         if let Some((row, digest)) = &self.key {
             let known = RunKeyRecord {
                 run_id: self.record.run_id,
@@ -1516,6 +1548,9 @@ impl Operation for ReconcileRunOperation {
                             (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(record.run_id)),
                             (RUN_EVENT_KEYSPACE.to_string(), event_key(record.run_id, 1)),
                         ];
+                        if let Some(index_key) = record.visitor_index_key() {
+                            drops.push((APPLETS_KEYSPACE.to_string(), index_key));
+                        }
                         if let Some(key) = self.idempotency_row.take() {
                             drops.push((RUN_IDEMPOTENCY_KEYSPACE.to_string(), key));
                         }

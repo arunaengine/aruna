@@ -35,6 +35,7 @@ const TIMEOUT_EXEMPT_ROUTES: &[&str] = &[
     "/git/{repository}/info/lfs/objects/{oid}",
     "/git/{repository}/{service}",
     "/shares/visit/uploads",
+    "/data/vfs/smb/tunnel",
 ];
 
 #[derive(Clone, Debug)]
@@ -229,6 +230,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let state = Arc::new(
             ServerState::new(
@@ -292,6 +294,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let state = Arc::new(
             ServerState::new(

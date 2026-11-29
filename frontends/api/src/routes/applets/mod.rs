@@ -56,6 +56,7 @@ pub(crate) fn applet_error(error: AppletError) -> ServerError {
     match error {
         AppletError::NotFound => ServerError::NotFound,
         AppletError::Forbidden => ServerError::Forbidden,
+        AppletError::FeatureOff(feature, resolved) => ServerError::FeatureOff(feature, resolved),
         AppletError::Invalid(reason) => ServerError::BadRequestReason(reason),
         AppletError::Conflict(reason) => ServerError::Conflict(reason),
         AppletError::Limited(reason) => ServerError::Refused(

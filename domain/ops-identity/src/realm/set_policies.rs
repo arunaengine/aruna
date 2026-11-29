@@ -447,6 +447,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let realm_id = RealmId([21u8; 32]);
         let actor = actor(realm_id);

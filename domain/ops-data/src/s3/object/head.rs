@@ -105,6 +105,33 @@ pub struct HeadObjectResult {
     pub source_binding: Option<VersionSourceBinding>,
 }
 
+impl HeadObjectResult {
+    /// Evaluates a strong S3 `If-Match` precondition against this head result (with optional
+    /// remote read info for versions held on another node).
+    pub fn matches_if_match(
+        &self,
+        condition: &aruna_core::structs::storage::backend_import::ObjectIfMatch,
+        remote_info: Option<&aruna_core::structs::storage::object_read::ObjectInfo>,
+    ) -> bool {
+        if let Some(etag) = remote_info.and_then(|info| info.etag.as_deref()) {
+            return condition.matches(Some(etag));
+        }
+        if let Some(md5) = self
+            .location
+            .as_ref()
+            .and_then(|loc| loc.hashes.get(aruna_core::structs::checksum::HASH_MD5))
+            .map(hex::encode)
+        {
+            return condition.matches(Some(md5.as_str()));
+        }
+        let ref_etag = self
+            .source_metadata
+            .as_ref()
+            .and_then(|meta| meta.etag.as_deref());
+        condition.matches(ref_etag)
+    }
+}
+
 type HeadTurn = Result<Next<HeadObjectResult>, HeadObjectError>;
 
 /// Reads the version in one snapshot in a child; a reference to another Aruna node then asks
@@ -408,6 +435,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         let location = location_with_hash();
@@ -524,6 +552,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         let location = location_with_hash();
@@ -706,6 +735,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
 
         let version_id = Ulid::generate();

@@ -33,10 +33,10 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use byteview::ByteView;
 use ulid::Ulid;
 
-use super::change::{AutoChange, WriteAutoOperation};
+use super::change::{AutomationChange, WriteAutoOperation};
 use super::copy_stage::source_length;
 use super::start::{AdmitFiringOp, AdmitOutcome, parse_upload};
-use super::{AutoError, autos_page};
+use super::{AutomationError, autos_page};
 use crate::plugins::journal::{JournalRow, journal_page};
 use crate::plugins::rows::StoreError;
 
@@ -230,7 +230,7 @@ impl MatchEventsOperation {
         }
     }
 
-    fn next_match(&mut self) -> Result<Next<MatchReport>, AutoError> {
+    fn next_match(&mut self) -> Result<Next<MatchReport>, AutomationError> {
         if let Some(pending) = self.matches.pop() {
             let key = seen_key(
                 self.autos[pending.automation_index].automation_id,
@@ -262,7 +262,7 @@ impl MatchEventsOperation {
         self.next_row()
     }
 
-    fn next_row(&mut self) -> Result<Next<MatchReport>, AutoError> {
+    fn next_row(&mut self) -> Result<Next<MatchReport>, AutomationError> {
         let Some((row_key, event)) = self.rows.pop() else {
             return Ok(Next::Done(std::mem::take(&mut self.report)));
         };
@@ -285,7 +285,7 @@ impl MatchEventsOperation {
         event: SourceEvent,
         payload: TriggerPayload,
         reason: &str,
-    ) -> Result<Next<MatchReport>, AutoError> {
+    ) -> Result<Next<MatchReport>, AutomationError> {
         let auto_id = self.autos[automation_index].automation_id;
         let event_id = self.ids.mint(self.now_ms);
         let seen = seen_key(auto_id, &event.source);
@@ -319,13 +319,13 @@ impl MatchEventsOperation {
         automation_index: usize,
         event: SourceEvent,
         payload: TriggerPayload,
-    ) -> Result<Next<MatchReport>, AutoError> {
+    ) -> Result<Next<MatchReport>, AutomationError> {
         let auto = &self.autos[automation_index];
         if auto.lifecycle == Lifecycle::Active {
             let actor = auto.approved_by.unwrap_or(auto.created_by);
             let pause = WriteAutoOperation::node(
                 auto.automation_id,
-                AutoChange::Pause(PauseReason::ChainDepth),
+                AutomationChange::Pause(PauseReason::ChainDepth),
                 actor,
                 self.realm_id,
             );
@@ -347,7 +347,7 @@ impl MatchEventsOperation {
         automation_index: usize,
         event: SourceEvent,
         payload: TriggerPayload,
-    ) -> Result<Next<MatchReport>, AutoError> {
+    ) -> Result<Next<MatchReport>, AutomationError> {
         let auto = &self.autos[automation_index];
         if auto.lifecycle != Lifecycle::Active {
             return self.write_kept(automation_index, event, payload, auto.lifecycle.as_str());
@@ -381,7 +381,7 @@ impl MatchEventsOperation {
 
 impl Operation for MatchEventsOperation {
     type Output = MatchReport;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -391,7 +391,7 @@ impl Operation for MatchEventsOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<MatchReport>, AutoError> {
+    fn first(&mut self) -> Result<Next<MatchReport>, AutomationError> {
         if self.end_key.is_some() {
             self.step = MatchStep::Journal;
             return Ok(Next::Call(IoCall::child(journal_page(
@@ -410,7 +410,7 @@ impl Operation for MatchEventsOperation {
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<MatchReport>, AutomationError> {
         match std::mem::replace(&mut self.step, MatchStep::Write) {
             MatchStep::LastKey => {
                 let (rows, _) = result.page()?;
@@ -428,7 +428,7 @@ impl Operation for MatchEventsOperation {
             MatchStep::Journal => {
                 let (mut rows, next) = result
                     .child::<(Vec<JournalRow>, Option<Vec<u8>>), StoreError>()?
-                    .map_err(|error| AutoError::Storage(error.detail()))?;
+                    .map_err(|error| AutomationError::Storage(error.detail()))?;
                 self.report.next_cursor = next.and_then(|after| {
                     let end_key = self.end_key.as_ref()?;
                     (after.as_slice() < end_key.as_slice()).then(|| MatchCursor {
@@ -450,7 +450,7 @@ impl Operation for MatchEventsOperation {
             MatchStep::Config => {
                 let config = result
                     .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| AutoError::Storage(error.to_string()))?;
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
                 self.config = Some(config);
                 self.step = MatchStep::Autos;
                 Ok(Next::Call(autos_page(None)))
@@ -656,12 +656,22 @@ impl Operation for MatchEventsOperation {
                             .applet
                             .as_ref()
                             .is_some_and(|origin| origin.outside_input);
+                    let run_visitor = run
+                        .automation
+                        .as_ref()
+                        .and_then(|origin| origin.visitor.clone())
+                        .or_else(|| {
+                            run.applet
+                                .as_ref()
+                                .and_then(|origin| origin.visitor.clone())
+                        });
                     let payload = TriggerPayload::RunFinished {
                         workflow_id: run.workflow_id,
                         run_id: run.run_id,
                         status,
                         outputs: run.outputs,
                         applet_id: run_applet,
+                        visitor: run_visitor,
                         outside_input,
                         depth,
                     };
@@ -674,7 +684,7 @@ impl Operation for MatchEventsOperation {
                 event,
                 payload,
             } => {
-                if let Ok(updated) = result.child::<Automation, AutoError>()? {
+                if let Ok(updated) = result.child::<Automation, AutomationError>()? {
                     self.autos[automation_index] = updated;
                     self.report.paused += 1;
                 }
@@ -684,7 +694,7 @@ impl Operation for MatchEventsOperation {
                 automation_index,
                 event,
                 payload,
-            } => match result.child::<AdmitOutcome, AutoError>()? {
+            } => match result.child::<AdmitOutcome, AutomationError>()? {
                 Ok(AdmitOutcome::Created(_)) => {
                     self.report.fired += 1;
                     self.next_match()
@@ -699,7 +709,7 @@ impl Operation for MatchEventsOperation {
                 Ok(
                     AdmitOutcome::AlreadySeen | AdmitOutcome::Existing(_) | AdmitOutcome::Unmatched,
                 ) => self.next_match(),
-                Err(AutoError::Limited { reason, .. }) => {
+                Err(AutomationError::Limited { reason, .. }) => {
                     let kept_reason = if reason.contains("active") {
                         "max_active_firings"
                     } else {
@@ -707,10 +717,10 @@ impl Operation for MatchEventsOperation {
                     };
                     self.write_kept(automation_index, *event, *payload, kept_reason)
                 }
-                Err(AutoError::Conflict(_)) => {
+                Err(AutomationError::Conflict(_)) => {
                     self.write_kept(automation_index, *event, *payload, "paused")
                 }
-                Err(AutoError::NotFound) => self.next_match(),
+                Err(AutomationError::NotFound) => self.next_match(),
                 Err(error) => Err(error),
             },
             MatchStep::Write => {
@@ -784,6 +794,7 @@ mod tests {
             status: RunStatus::Succeeded,
             outputs: vec![],
             applet_id: None,
+            visitor: None,
             outside_input: false,
             depth: 3,
         };
@@ -795,9 +806,9 @@ mod tests {
             payload: Box::new(payload),
         };
         let next = operation
-            .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-                AdmitOutcome::ChainDepth,
-            ))))
+            .next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(AdmitOutcome::ChainDepth),
+            )))
             .unwrap();
         assert!(matches!(next, Next::Call(IoCall::Child(_))));
         assert!(matches!(
@@ -811,9 +822,9 @@ mod tests {
         paused.lifecycle = Lifecycle::Paused;
         paused.pause_reason = Some(PauseReason::ChainDepth);
         let write = operation
-            .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-                paused,
-            ))))
+            .next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(paused),
+            )))
             .unwrap();
         assert_eq!(operation.report.paused, 1);
         assert_eq!(operation.report.kept, 1);
@@ -939,7 +950,7 @@ mod tests {
         >(
             GetConfigError::StorageError(StorageError::CommitFailed),
         ))));
-        assert!(matches!(config_error, Err(AutoError::Storage(_))));
+        assert!(matches!(config_error, Err(AutomationError::Storage(_))));
 
         // Unavailable uploads stay pending while healthy rows proceed one bounded sweep page.
         for head_error in [
@@ -1021,9 +1032,9 @@ mod tests {
                 .unwrap();
             assert!(matches!(admit_second, Next::Call(IoCall::Child(_))));
             let drop_second = turn_one
-                .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-                    created(81),
-                ))))
+                .next(IoResult::Child(ChildOutcome::new(
+                    Ok::<_, AutomationError>(created(81)),
+                )))
                 .unwrap();
             assert!(matches!(
                 drop_second,
@@ -1094,9 +1105,9 @@ mod tests {
                 .unwrap();
             assert!(matches!(admit_third, Next::Call(IoCall::Child(_))));
             let drop_third = turn_two
-                .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-                    created(82),
-                ))))
+                .next(IoResult::Child(ChildOutcome::new(
+                    Ok::<_, AutomationError>(created(82)),
+                )))
                 .unwrap();
             assert!(matches!(
                 drop_third,
@@ -1154,7 +1165,7 @@ mod tests {
             let drop_first = ref_op
                 .next(IoResult::Child(ChildOutcome::new(Ok::<
                     AdmitOutcome,
-                    AutoError,
+                    AutomationError,
                 >(
                     AdmitOutcome::AlreadySeen,
                 ))))

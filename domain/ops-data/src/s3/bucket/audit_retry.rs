@@ -414,6 +414,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let record = BucketAuditRecord {
             event_id: ulid::Ulid::from_parts(5, 1),
@@ -491,6 +492,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         // The timer's run is stopped after a growing number of steps, as a crash would stop it,
         // and the last run completes.

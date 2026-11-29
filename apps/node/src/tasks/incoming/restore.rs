@@ -221,22 +221,25 @@ pub async fn install_task_queues(
         jobs_runtime,
         rocrate_limits,
         retention,
+        BTreeSet::new(),
     )
     .await
 }
 
 /// [`install_task_queues`] with the file server tombstone and retained checkpoint retention, in
-/// milliseconds, that the node settings configure.
+/// milliseconds, and node-local disabled features that the node settings configure.
 pub async fn install_with_retention(
     context: Arc<DriverContext>,
     task_handle: TaskHandle,
     jobs_runtime: Arc<JobsRuntime>,
     rocrate_limits: RoCrateLimits,
     retention: (u64, u64),
+    disabled_features: BTreeSet<Feature>,
 ) -> TaskQueues {
     let handler = OperationsTaskHandler::new(context.clone(), jobs_runtime)
         .with_rocrate_limits(rocrate_limits)
-        .with_vfs_retention(retention.0, retention.1);
+        .with_vfs_retention(retention.0, retention.1)
+        .with_disabled_features(disabled_features);
     install_task_handler(context, task_handle, handler, true).await
 }
 
@@ -419,10 +422,30 @@ impl TaskQueues {
         handler
             .reschedule_timer(TaskKey::DrainCaptures, Duration::ZERO)
             .await;
-        // The file server sweep re-arms itself while handles, cookies or receipts remain.
+        // Applet/automation upkeep, workflow run pruning, and automation ticks run as timers.
+        handler
+            .reschedule_timer(
+                TaskKey::RunAppletUpkeep,
+                aruna_ops_work::automations::upkeep::UPKEEP_INTERVAL,
+            )
+            .await;
+        handler
+            .reschedule_timer(
+                TaskKey::PruneWorkflowRuns,
+                aruna_ops_work::workflows::runs::prune::PRUNE_INTERVAL,
+            )
+            .await;
+        handler
+            .reschedule_timer(TaskKey::TickAutomations, Duration::ZERO)
+            .await;
+        // The file server sweep re-arms itself while handles, cookies or receipts remain,
+        // and any durable pending SMB closes resume draining after restart.
         if context.vfs_handle.is_some() {
             handler
                 .reschedule_timer(TaskKey::SweepNfsTombstones, Duration::ZERO)
+                .await;
+            handler
+                .reschedule_timer(TaskKey::DrainVfsCloses, Duration::ZERO)
                 .await;
         }
         if context.blob_handle.is_some() {
@@ -599,6 +622,7 @@ mod stop_tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let queues = install_task_queues(
             context,

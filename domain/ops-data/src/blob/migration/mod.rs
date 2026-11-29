@@ -794,6 +794,8 @@ impl MigrateVersionOperation {
             created_by,
             written: source.and_then(|hash| hash.try_into().ok()),
             mover: self.mover,
+            condition: Default::default(),
+            refused: false,
         }
     }
 

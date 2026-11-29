@@ -48,6 +48,8 @@ pub enum LinkError {
     Denied,
     #[error("the link target is not found")]
     NotFound,
+    #[error("the link target lacks a byte-bound validator")]
+    PreconditionFailed,
     #[error("the link target is unavailable: {0}")]
     Unavailable(String),
     #[error("the link request is invalid: {0}")]
@@ -95,6 +97,7 @@ fn staging_error(error: StagingSourceError) -> LinkError {
     match error {
         StagingSourceError::AccessDenied => LinkError::Denied,
         StagingSourceError::NotFound => LinkError::NotFound,
+        StagingSourceError::ConditionFailed => LinkError::PreconditionFailed,
         other => LinkError::Unavailable(other.to_string()),
     }
 }
@@ -274,6 +277,7 @@ pub struct ReadTargetOperation {
     target: LinkTarget,
     node: LinkNode,
     range: Option<Range<u64>>,
+    require_bound: bool,
     now_ms: u64,
     step: ReadTargetStep,
 }
@@ -290,9 +294,16 @@ impl ReadTargetOperation {
             target: target.clone(),
             node,
             range,
+            require_bound: false,
             now_ms: 0,
             step: ReadTargetStep::Authorize,
         }
+    }
+
+    /// Requires byte-identity proof on the target read (rejecting unvalidated references).
+    pub fn require_bound(mut self, required: bool) -> Self {
+        self.require_bound = required;
+        self
     }
 
     fn read(&mut self) -> LinkTurn<ByteStream> {
@@ -300,7 +311,8 @@ impl ReadTargetOperation {
         let range = self.range.take();
         if arn.node_id != self.node.local {
             let caller = delegation(&self.caller, arn.node_id, self.now_ms / 1000);
-            let read = delegated_read(self.node.ids, caller, arn, range, false);
+            let read = delegated_read(self.node.ids, caller, arn, range, false)
+                .require_bound(self.require_bound);
             self.step = ReadTargetStep::Remote;
             return Ok(Next::Call(IoCall::child(read)));
         }
@@ -343,7 +355,11 @@ impl Operation for ReadTargetOperation {
             }
             ReadTargetStep::Local => {
                 let read = result.child::<GetObjectResult, GetObjectError>()?;
-                Ok(Next::Done(read.map_err(unavailable)?.blob))
+                let read = read.map_err(unavailable)?;
+                if self.require_bound && !read.reference_byte_bound() {
+                    return Err(LinkError::PreconditionFailed);
+                }
+                Ok(Next::Done(read.blob))
             }
             ReadTargetStep::Remote => {
                 let read = result.child::<DelegatedBody, StagingSourceError>()?;
@@ -576,6 +592,7 @@ pub fn delegated_read(
         arn: arn.clone(),
         range,
         head,
+        require_bound: false,
     }
 }
 
@@ -586,8 +603,16 @@ pub struct DelegatedReadOperation {
     arn: VersionedObjectArn,
     range: Option<Range<u64>>,
     head: bool,
+    require_bound: bool,
     now_ms: u64,
     mint: IdMint,
+}
+
+impl DelegatedReadOperation {
+    pub fn require_bound(mut self, required: bool) -> Self {
+        self.require_bound = required;
+        self
+    }
 }
 
 impl Operation for DelegatedReadOperation {
@@ -633,6 +658,7 @@ impl Operation for DelegatedReadOperation {
             version_id: arn.version,
             head: self.head,
             range,
+            require_bound: self.require_bound,
         };
         let effect = Effect::Net(NetEffect::DelegatedRead(Box::new(read)));
         Ok(Next::Call(IoCall::from(effect)))
@@ -811,5 +837,67 @@ mod tests {
         read.first().unwrap();
         let answer = read.next(outcome::<()>(Err(LinkError::Denied)));
         assert_eq!(answer, Err(LinkError::Denied));
+    }
+
+    #[test]
+    fn unbound_link_refused() {
+        use aruna_core::structs::storage::multipart::MultipartChecksumType;
+        use aruna_core::structs::storage::object_read::ObjectInfo;
+        let (caller, target, node) = step_target();
+        let mut read = ReadTargetOperation::new(&caller, &target, node, None).require_bound(true);
+        read.first().unwrap();
+        assert!(matches!(
+            read.next(outcome(Ok(()))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let unbound = GetObjectResult {
+            blob: aruna_core::stream::BackendStream::empty(),
+            location: None,
+            metadata: Default::default(),
+            info: ObjectInfo {
+                size: 4,
+                version_created_at: None,
+                etag: None,
+                checksum_type: MultipartChecksumType::FullObject,
+                hashes: Default::default(),
+                composite_hashes: Default::default(),
+                part_count: None,
+            },
+            source_metadata: Some(SourceMetadata {
+                content_length: 4,
+                content_type: None,
+                etag: None,
+                last_modified: None,
+                source_version: None,
+                digests: Default::default(),
+            }),
+            source_binding: None,
+            last_refresh: None,
+            version_id: Some(target.arn.version),
+            resolved_version_id: Some(target.arn.version),
+            resolved_range: None,
+            source_policies: Vec::new(),
+            served_source: None,
+            reference_bound: false,
+        };
+        let local_err = read.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(Ok::<
+            GetObjectResult,
+            GetObjectError,
+        >(
+            unbound,
+        ))));
+        assert_eq!(local_err, Err(LinkError::PreconditionFailed));
+
+        // Remote delegated rejection maps ConditionFailed -> LinkError::PreconditionFailed.
+        let mut remote_target = target;
+        remote_target.arn.node_id = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let mut remote =
+            ReadTargetOperation::new(&caller, &remote_target, node, None).require_bound(true);
+        remote.first().unwrap();
+        remote.next(outcome(Ok(()))).unwrap();
+        let remote_err = remote.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(
+            Err::<DelegatedBody, StagingSourceError>(StagingSourceError::ConditionFailed),
+        )));
+        assert_eq!(remote_err, Err(LinkError::PreconditionFailed));
     }
 }

@@ -4,12 +4,11 @@
 
 use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_core::structs::identity::features::{Feature, resolve};
-use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::GroupId;
 use aruna_ops_data::metadata::profile::rules::PROFILE_DOCUMENT_PREFIX;
 use aruna_ops_data::s3::object::member::rest::API_PREFIX;
-use aruna_ops_identity::document_repository::GetConfigOperation;
+use aruna_ops_identity::realm::feature_gate::{FeatureGateError, RequireFeatureOperation};
 use aruna_runner::driver::drive;
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::Method;
@@ -100,16 +99,30 @@ pub(crate) async fn require(
     feature: Feature,
     group: Option<GroupId>,
 ) -> ServerResult<()> {
-    let config = realm_config(state).await?;
-    let resolved = resolve(&config, &state.disabled_features(), feature, group.as_ref());
-    match resolved.on {
-        true => Ok(()),
-        false => Err(ServerError::FeatureOff(feature, resolved)),
-    }
+    let op = RequireFeatureOperation::new(
+        state.get_realm_id(),
+        group,
+        feature,
+        state.disabled_features(),
+    );
+    drive(op, &state.get_ctx())
+        .await
+        .map_err(|error| match error {
+            FeatureGateError::FeatureOff(feature, resolved) => {
+                ServerError::FeatureOff(feature, resolved)
+            }
+            FeatureGateError::PolicyUnavailable(_) => ServerError::ServiceUnavailableReason(
+                "the realm feature policy cannot be read".to_string(),
+            ),
+        })
 }
 
-async fn realm_config(state: &ServerState) -> ServerResult<RealmConfigDocument> {
-    let read = GetConfigOperation::new(state.get_realm_id());
+#[cfg(test)]
+async fn realm_config(
+    state: &ServerState,
+) -> ServerResult<aruna_core::structs::identity::realm::RealmConfigDocument> {
+    let read =
+        aruna_ops_identity::document_repository::GetConfigOperation::new(state.get_realm_id());
     drive(read, &state.get_ctx()).await.map_err(|_| {
         ServerError::ServiceUnavailableReason("the realm feature policy cannot be read".to_string())
     })
@@ -244,7 +257,7 @@ pub(crate) async fn profile_create(
 mod tests {
     use super::*;
     use crate::tests::realms::admin_state;
-    use aruna_core::structs::identity::features::FeatureMode;
+    use aruna_core::structs::identity::features::{FeatureMode, resolve};
     use axum::body::to_bytes;
     use axum::http::StatusCode;
 

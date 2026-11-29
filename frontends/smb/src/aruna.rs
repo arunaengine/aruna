@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod admission;
-mod bodies;
 mod files;
 mod jobs;
 mod names;
@@ -13,24 +12,23 @@ mod writes;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use aruna_core::backoff::capped_backoff;
 use aruna_core::credential_encryption::CredentialEncryptionKey;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::structs::storage::vfs::{
-    BucketScope, HandleIdentity, HandleKind, NfsMountTarget, StageOwner,
-};
+use aruna_core::structs::storage::vfs::{HandleIdentity, HandleKind, NfsMountTarget, StageOwner};
 use aruna_core::vfs_effects::{VfsFailure, VfsProtocol};
-use aruna_ops_data::s3::object::put::PutObjectConfig;
 use aruna_ops_data::vfs::{VfsAccessContext, VfsError};
 use aruna_ops_work::jobs::workflow::input_view::ViewError;
 use aruna_runner::driver::DriverContext;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use tokio::sync::broadcast;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::{Notify, broadcast};
+use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use crate::backend::{
@@ -75,31 +73,6 @@ struct FileOpen {
     opened_ms: u64,
 }
 
-/// One transiently failed close whose pending delete the backend finishes on its own.
-struct PendingDelete {
-    open: FileOpen,
-    /// The parent marker write of the first close without its body, copied for each retry;
-    /// locked since the write's body type is not shared between threads.
-    marker: Mutex<Option<PutObjectConfig>>,
-    /// Lets one retry run at a time, in the background or before a refused open.
-    gate: tokio::sync::Mutex<()>,
-    /// The publication attempt a retry settles before it starts another write.
-    publish: Mutex<Option<PublishRetry>>,
-}
-
-/// One publication attempt whose uncertain outcome must be settled before another write.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PublishRetry {
-    attempt_id: Ulid,
-    /// The key the attempt published to, which a rename while open may have changed.
-    key: String,
-    logical_size: u64,
-    expected_edit: Option<u64>,
-}
-
-/// Transiently failed closes by bucket scope and open.
-type PendingMap = Mutex<HashMap<(BucketScope, Ulid), Arc<PendingDelete>>>;
-
 /// One open of the share root directory, which exists even when the bucket is empty.
 #[derive(Clone, Debug)]
 struct RootOpen {
@@ -125,6 +98,9 @@ enum Entry {
     Job(ViewOpen),
 }
 
+const ORPHAN_RETRY_MIN: Duration = Duration::from_millis(100);
+const ORPHAN_RETRY_MAX: Duration = Duration::from_secs(5);
+
 /// Serves SMB through Aruna operations only. Every call admits the credential again; an open
 /// handle, a share connection or a cached name never carries authority.
 pub struct ArunaSmbBackend {
@@ -137,10 +113,18 @@ pub struct ArunaSmbBackend {
     shares: Mutex<HashMap<(String, String), u128>>,
     opens: Mutex<HashMap<u64, Entry>>,
     next_handle: AtomicU64,
-    /// Closes whose SMB handle is gone but whose instance may still hold a pending delete.
-    pending: Arc<PendingMap>,
-    /// Ends the background retries of `pending` when the backend is dropped.
-    stop: CancellationToken,
+    /// Handles whose cleanup close failed handoff during disconnect or logoff.
+    orphans: Mutex<HashMap<u64, Scope>>,
+    orphan_wake: Arc<Notify>,
+    orphan_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ArunaSmbBackend {
+    fn drop(&mut self) {
+        if let Some(task) = self.orphan_task.get_mut().take() {
+            task.abort();
+        }
+    }
 }
 
 impl ArunaSmbBackend {
@@ -155,9 +139,70 @@ impl ArunaSmbBackend {
             shares: Mutex::new(HashMap::new()),
             opens: Mutex::new(HashMap::new()),
             next_handle: AtomicU64::new(1),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            stop: CancellationToken::new(),
+            orphans: Mutex::new(HashMap::new()),
+            orphan_wake: Arc::new(Notify::new()),
+            orphan_task: Mutex::new(None),
         }
+    }
+
+    /// Retries every orphaned handle once, retiring each entry once close or durable handoff
+    /// releases handle ownership. Returns the number of handles still waiting.
+    pub(crate) async fn retry_orphans(&self) -> usize {
+        let batch: Vec<(u64, Scope)> = self
+            .orphans
+            .lock()
+            .iter()
+            .map(|(handle, scope)| (*handle, scope.clone()))
+            .collect();
+        for (handle, scope) in batch {
+            if !self.holds_handle(&scope, handle) {
+                self.orphans.lock().remove(&handle);
+                continue;
+            }
+            let _ = self.close(&scope, handle).await;
+            if !self.holds_handle(&scope, handle) {
+                self.orphans.lock().remove(&handle);
+            }
+        }
+        self.orphans.lock().len()
+    }
+
+    fn ensure_orphan_worker(self: &Arc<Self>) {
+        let mut slot = self.orphan_task.lock();
+        if slot.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let wake = Arc::clone(&self.orphan_wake);
+        *slot = Some(runtime.spawn(async move {
+            let mut attempts = 0u32;
+            loop {
+                let Some(backend) = weak.upgrade() else {
+                    break;
+                };
+                let before = backend.orphans.lock().len();
+                let remaining = backend.retry_orphans().await;
+                drop(backend);
+                if remaining == 0 {
+                    attempts = 0;
+                    wake.notified().await;
+                } else {
+                    if remaining < before {
+                        attempts = 0;
+                    }
+                    let delay = capped_backoff(ORPHAN_RETRY_MIN, ORPHAN_RETRY_MAX, attempts, 0);
+                    tokio::select! {
+                        _ = wake.notified() => { attempts = 0; }
+                        _ = tokio::time::sleep(delay) => {
+                            attempts = attempts.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     /// Ends every session of `access_key`; the node bridges file server revocations here.
@@ -225,12 +270,6 @@ impl ArunaSmbBackend {
     }
 }
 
-impl Drop for ArunaSmbBackend {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-
 /// Who asks through which share of the realm and node `node`, at this moment.
 fn share_context(
     node: (RealmId, NodeId),
@@ -288,7 +327,10 @@ pub(crate) fn vfs_failure(error: VfsError) -> BackendError {
 pub(crate) fn view_failure(error: ViewError) -> BackendError {
     match error {
         ViewError::NotFound | ViewError::MissingVersion => BackendError::NotFound,
-        ViewError::Denied | ViewError::Locked | ViewError::KeyRequired => BackendError::Denied,
+        ViewError::Denied
+        | ViewError::Locked
+        | ViewError::KeyRequired
+        | ViewError::AmbiguousTree => BackendError::Denied,
         ViewError::Unavailable(reason) => BackendError::Internal(reason),
     }
 }
@@ -361,11 +403,34 @@ impl SmbBackend for ArunaSmbBackend {
 
     async fn close(&self, scope: &Scope, handle: u64) -> Result<FileInfo, BackendError> {
         let entry = self.entry(scope, handle)?;
-        self.opens.lock().remove(&handle);
         match entry {
-            Entry::Bucket(open) => self.close_file(*open).await,
-            Entry::Root(open) => Ok(file_info(ObjectKind::Directory, 0, open.opened_ms, false)),
-            Entry::Job(open) => self.view_info(scope, &open).await,
+            Entry::Bucket(open) => {
+                let outcome = self.close_file(*open).await;
+                if outcome.releases_handle() {
+                    self.opens.lock().remove(&handle);
+                }
+                outcome.into_result()
+            }
+            Entry::Root(open) => {
+                self.opens.lock().remove(&handle);
+                Ok(file_info(ObjectKind::Directory, 0, open.opened_ms, false))
+            }
+            Entry::Job(open) => {
+                self.opens.lock().remove(&handle);
+                self.view_info(scope, &open).await
+            }
+        }
+    }
+
+    fn holds_handle(&self, scope: &Scope, handle: u64) -> bool {
+        self.entry(scope, handle).is_ok()
+    }
+
+    fn adopt_orphan(self: &Arc<Self>, scope: Scope, handle: u64) {
+        if self.holds_handle(&scope, handle) {
+            self.orphans.lock().insert(handle, scope);
+            self.ensure_orphan_worker();
+            self.orphan_wake.notify_one();
         }
     }
 

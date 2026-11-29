@@ -29,7 +29,7 @@ use aruna_runner::jobs::runtime::JobsRuntime;
 pub(crate) async fn dispatch_payload(
     ctx: &JobContext,
     payload: &JobPayload,
-    runtime: Option<std::sync::Arc<JobsRuntime>>,
+    _runtime: Option<std::sync::Arc<JobsRuntime>>,
 ) -> JobRunOutcome {
     // Each payload is boxed, so this future and every future that holds it stay small.
     match payload {
@@ -119,7 +119,7 @@ pub(crate) async fn dispatch_payload(
             Box::pin(run_delivery(ctx, drive(job, &ctx.driver))).await
         }
         JobPayload::PluginWork(spec) => Box::pin(run_plugin_work(ctx, spec)).await,
-        JobPayload::WorkflowRun(spec) => Box::pin(run_workflow(ctx, spec, runtime)).await,
+        JobPayload::WorkflowRun(spec) => Box::pin(run_workflow(ctx, spec)).await,
         // Guard: an execution job must run through the external attempt path.
         JobPayload::Execution(_) => JobRunOutcome::Failed(JobError::permanent(
             "execution payload dispatched through the in-process seam",

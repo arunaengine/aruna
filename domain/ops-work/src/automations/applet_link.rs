@@ -16,7 +16,7 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use ulid::Ulid;
 
-use super::{APPLET_RETRY_SECONDS, AutoError, check_features};
+use super::{APPLET_RETRY_SECONDS, AutomationError, check_features};
 use crate::applets::{AppletAccessOperation, AppletError, Need as AppletNeed, record_rows};
 
 /// Target applet and optional optimistic revision for [`LinkAppletOperation`].
@@ -33,17 +33,20 @@ enum LinkStep {
     Write,
 }
 
-fn map_applet(error: AppletError) -> AutoError {
+fn map_applet(error: AppletError) -> AutomationError {
     match error {
-        AppletError::NotFound => AutoError::NotFound,
-        AppletError::Forbidden => AutoError::Forbidden,
-        AppletError::Invalid(reason) => AutoError::Invalid(reason),
-        AppletError::Conflict(reason) => AutoError::Conflict(reason),
-        AppletError::Limited(reason) => AutoError::limited(reason, APPLET_RETRY_SECONDS),
-        AppletError::Elsewhere(node) => AutoError::Conflict(format!(
+        AppletError::NotFound => AutomationError::NotFound,
+        AppletError::Forbidden => AutomationError::Forbidden,
+        AppletError::FeatureOff(feature, resolved) => {
+            AutomationError::FeatureOff(feature, resolved)
+        }
+        AppletError::Invalid(reason) => AutomationError::Invalid(reason),
+        AppletError::Conflict(reason) => AutomationError::Conflict(reason),
+        AppletError::Limited(reason) => AutomationError::limited(reason, APPLET_RETRY_SECONDS),
+        AppletError::Elsewhere(node) => AutomationError::Conflict(format!(
             "the applet is hosted on node {node}; send changes there"
         )),
-        AppletError::Storage(reason) => AutoError::Storage(reason),
+        AppletError::Storage(reason) => AutomationError::Storage(reason),
     }
 }
 
@@ -70,13 +73,13 @@ impl WriteLinkOperation {
 
 impl Operation for WriteLinkOperation {
     type Output = Applet;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
     }
 
-    fn first(&mut self) -> Result<Next<Applet>, AutoError> {
+    fn first(&mut self) -> Result<Next<Applet>, AutomationError> {
         let mut reads = Vec::with_capacity(self.automation_ids.len() + 1);
         reads.push((
             APPLETS_KEYSPACE.to_string(),
@@ -88,18 +91,18 @@ impl Operation for WriteLinkOperation {
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutomationError> {
         if let Some(applet) = self.updated.take() {
             result.done()?;
             return Ok(Next::Done(*applet));
         }
         let values = result.values()?;
         let Some(applet_bytes) = values.first().and_then(Option::as_deref) else {
-            return Err(AutoError::NotFound);
+            return Err(AutomationError::NotFound);
         };
         let mut applet = Applet::from_bytes(applet_bytes)?;
         if applet.host_node != self.local {
-            return Err(AutoError::Conflict(format!(
+            return Err(AutomationError::Conflict(format!(
                 "the applet is hosted on node {}; send changes there",
                 applet.host_node
             )));
@@ -109,24 +112,24 @@ impl Operation for WriteLinkOperation {
             .expected_revision
             .is_some_and(|expected| expected != applet.revision)
         {
-            return Err(AutoError::Conflict(
+            return Err(AutomationError::Conflict(
                 "the applet changed meanwhile; read it again".into(),
             ));
         }
         if applet.lifecycle == AppletLifecycle::TakenDown {
-            return Err(AutoError::Conflict("the applet is taken down".into()));
+            return Err(AutomationError::Conflict("the applet is taken down".into()));
         }
         let applet_outside = applet.access == Access::Public || applet.guests.is_some();
         for (index, automation_id) in self.automation_ids.iter().enumerate() {
             let Some(bytes) = values.get(index + 1).and_then(Option::as_deref) else {
-                return Err(AutoError::NotFound);
+                return Err(AutomationError::NotFound);
             };
             let automation = Automation::from_bytes(bytes)?;
             if automation.lifecycle == Lifecycle::Removed {
-                return Err(AutoError::NotFound);
+                return Err(AutomationError::NotFound);
             }
             if automation.group_id != applet.group_id {
-                return Err(AutoError::Invalid(format!(
+                return Err(AutomationError::Invalid(format!(
                     "automation `{automation_id}` belongs to a different group"
                 )));
             }
@@ -139,7 +142,7 @@ impl Operation for WriteLinkOperation {
                 && automation.approved_by.is_some()
                 && !automation.spec.scope.allow_outside_input
             {
-                return Err(AutoError::Conflict(format!(
+                return Err(AutomationError::Conflict(format!(
                     "automation `{automation_id}` is not approved for outside input; approve scope.allow_outside_input first"
                 )));
             }
@@ -151,8 +154,8 @@ impl Operation for WriteLinkOperation {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -201,21 +204,21 @@ impl LinkAppletOperation {
 
 impl Operation for LinkAppletOperation {
     type Output = Applet;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Applet>, AutoError> {
+    fn first(&mut self) -> Result<Next<Applet>, AutomationError> {
         let access =
             AppletAccessOperation::new(&self.auth, self.target.applet_id, AppletNeed::Write);
         self.step = LinkStep::Access;
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AutomationError> {
         match std::mem::replace(&mut self.step, LinkStep::Write) {
             LinkStep::Access => {
                 let applet = result.child::<Applet, AppletError>()?.map_err(map_applet)?;
                 if applet.host_node != self.local {
-                    return Err(AutoError::Conflict(format!(
+                    return Err(AutomationError::Conflict(format!(
                         "the applet is hosted on node {}; send changes there",
                         applet.host_node
                     )));
@@ -235,14 +238,14 @@ impl Operation for LinkAppletOperation {
                 Ok(self.write_links())
             }
             LinkStep::Write => {
-                let updated = result.child::<Applet, AutoError>()??;
+                let updated = result.child::<Applet, AutomationError>()??;
                 Ok(Next::Done(updated))
             }
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 

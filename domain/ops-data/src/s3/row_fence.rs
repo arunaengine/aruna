@@ -122,15 +122,15 @@ impl RowFence {
         })
     }
 
-    /// Whether every row of one range page is excluded, a watch key or not live. A row that
-    /// does not decode counts as live, so the range fails closed.
+    /// Whether every row of one range page is excluded or not live. A row that does not
+    /// decode counts as live, so the range fails closed.
     fn page_free(&self, rows: &[(Key, Value)]) -> bool {
         let exclude = self
             .ranges
             .get(self.range)
             .and_then(|range| range.exclude_key.as_ref());
         rows.iter().all(|(key, value)| {
-            let skipped = Some(key) == exclude || key.as_ref().first() == Some(&0);
+            let skipped = Some(key) == exclude;
             let head = CurrentVersionPointer::from_bytes(value.as_ref());
             skipped || head.is_ok_and(|head| head.life_id.is_none())
         })
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn range_skips_markers() {
-        // Delete markers, watch keys and the excluded key are no live child; pages continue.
+        // Delete markers and the excluded key are no live child; pages continue.
         let mut fence = ranged(Some(b"b/d/"));
         fence.check_guards();
         let rows = vec![head_row(b"b/d/", Some(2)), head_row(b"b/d/gone", None)];
@@ -376,9 +376,8 @@ mod tests {
             panic!("the next page follows");
         };
         assert_eq!(after, Some(next));
-        let watch = (Key::from(vec![0, b'b']), Value::from(vec![1]));
         let page = IoResult::Page {
-            rows: vec![watch],
+            rows: vec![head_row(b"b/d/old", None)],
             next: None,
         };
         assert_eq!(fence.answer_call(page), Ok(()));

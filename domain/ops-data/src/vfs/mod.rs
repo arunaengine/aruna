@@ -3,25 +3,31 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-pub mod admin;
+pub mod closes;
 pub mod handles;
+pub mod hosts;
 pub mod io;
+pub mod mounts;
 pub mod mutate;
 pub mod path;
 pub mod policy;
 pub mod publish;
 pub mod recovery;
+pub mod retry;
+pub mod stages;
 
-pub use admin::{
-    BucketScopeOperation, CheckpointChunk, CreateMountOperation, DeleteMountOperation,
-    DeleteStageOperation, EnrollHostOperation, FindHostOperation, GetHostOperation,
-    GetMountOperation, GetStageOperation, ListHostsOperation, ListMountsOperation,
-    ListStagesOperation, LiveStageOperation, LookupHostOperation, LookupMountOperation,
-    LoopbackHostOperation, PublishStageOperation, ReadCheckpointOperation, RevokeHostOperation,
-    RevokeMountsOperation, RotateHostOperation,
+pub use closes::{
+    CLOSE_RETRY_MAX, CLOSE_RETRY_MIN, DrainClosesOperation, DrainClosesOutcome,
+    EnqueueCloseOperation, RetryCloseOperation, RetryCloseOutcome, SettlePublishOperation,
+    close_retry_delay, close_retry_done, completion_input, is_transient_close, owns_publish,
 };
 pub use handles::{
     AllocateHandleOperation, ResolveHandleOperation, RetireHandleOperation, VfsListOperation,
+};
+pub use hosts::{
+    AdminPage, EnrollHostOperation, EnrollInput, FindHostOperation, GetHostOperation, HostChange,
+    ListHostsOperation, LookupHostOperation, LoopbackHostOperation, RevokeHostOperation,
+    RotateHostOperation, valid_network,
 };
 pub use io::{
     ChangeSnapshot, DetachInstanceOperation, DispositionInput, InstanceTarget,
@@ -29,17 +35,26 @@ pub use io::{
     VfsDispositionOperation, VfsLockOperation, VfsOpenOperation, VfsReadOperation,
     VfsTruncateOperation, VfsWriteOperation,
 };
+pub use mounts::{
+    BucketScopeOperation, CreateMountOperation, DeleteMountOperation, GetMountOperation,
+    ListMountsOperation, LookupMountOperation, MountInput, RevokeMountsOperation,
+};
 pub use mutate::{VfsMkdirOperation, VfsRemoveOperation, VfsRenameOperation};
 pub use path::{JobEntry, JobNodeKind, JobTree, JobTreeItem};
 pub use policy::{AuthorizeVfsOperation, VfsAccessContext, stage_scope, vfs_policy_extras};
 pub use publish::{QuotaStageOperation, VfsCloseOperation, VfsPublishOperation};
 pub use recovery::{ColdStartOperation, SweepTombstonesOperation, VfsReceiptOperation};
+pub use retry::{RetryStageOperation, RetryStageOutcome, SweepVfsOperation};
+pub use stages::{
+    DeleteStageOperation, GetStageOperation, ListStagesOperation, LiveStageOperation,
+    PublishStageInput, PublishStageOperation, PublishedStage, StageAdmin,
+};
 
 use aruna_core::calls::{IoCall, IoError, IoResult};
 use aruna_core::effects::Effect;
 use aruna_core::errors::ConversionError;
 use aruna_core::events::Event;
-use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE};
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE, VFS_WATCH_KEYSPACE};
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
 use aruna_core::structs::storage::vfs::{
     VfsKey, VfsRecord, VfsRecordError, VfsWatchKey, decode_token, encode_token,
@@ -229,10 +244,9 @@ pub(crate) fn watch_key(bucket: &str, key: &str) -> VfsResult<Key> {
 
 /// The head and watch key rows of one exact name, in this order.
 pub(crate) fn name_reads(bucket: &str, key: &str) -> VfsResult<Vec<(KeySpace, Key)>> {
-    let space = || BLOB_HEAD_KEYSPACE.to_string();
     Ok(vec![
-        (space(), head_key(bucket, key)?),
-        (space(), watch_key(bucket, key)?),
+        (BLOB_HEAD_KEYSPACE.to_string(), head_key(bucket, key)?),
+        (VFS_WATCH_KEYSPACE.to_string(), watch_key(bucket, key)?),
     ])
 }
 
@@ -250,7 +264,7 @@ pub(crate) fn token_of(value: Option<&Value>) -> VfsResult<Option<Ulid>> {
 pub(crate) fn watch_row(bucket: &str, key: &str, token: Ulid) -> VfsResult<(KeySpace, Key, Value)> {
     let value = Value::from(encode_token(token).to_vec());
     Ok((
-        BLOB_HEAD_KEYSPACE.to_string(),
+        VFS_WATCH_KEYSPACE.to_string(),
         watch_key(bucket, key)?,
         value,
     ))
@@ -259,6 +273,28 @@ pub(crate) fn watch_row(bucket: &str, key: &str, token: Ulid) -> VfsResult<(KeyS
 /// The live life of a head, `None` for an absent head or a delete marker.
 pub(crate) fn live_life(head: Option<&CurrentVersionPointer>) -> Option<Ulid> {
     head.and_then(|head| head.life_id)
+}
+
+/// Revokes live VFS grants matching `host_id` or `mount_id`.
+pub(crate) fn revoke_call(host_id: Option<Ulid>, mount_id: Option<Ulid>) -> IoCall {
+    vfs_call(VfsEffect::RevokeGrant {
+        host_id,
+        mount_id,
+        access_key: None,
+    })
+}
+
+/// The row key of a stage: live by handle, retained by stage id.
+pub(crate) fn stage_key(
+    scope: &aruna_core::structs::storage::vfs::BucketScope,
+    record: &aruna_core::structs::storage::vfs::NfsStageRecord,
+) -> VfsKey {
+    match record.disposition {
+        aruna_core::structs::storage::vfs::StageDisposition::Retained { .. } => {
+            VfsKey::RetainedStage(scope.clone(), record.stage_id)
+        }
+        _ => VfsKey::LiveStage(scope.clone(), record.handle_id),
+    }
 }
 
 #[cfg(test)]
@@ -276,7 +312,3 @@ mod change_tests;
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
-
-#[cfg(test)]
-#[path = "admin_tests.rs"]
-mod admin_tests;

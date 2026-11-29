@@ -356,6 +356,7 @@ mod tests {
         .await
         .unwrap();
         let task_handle = TaskHandle::new();
+        let jobs_runtime = aruna_runner::jobs::runtime::JobsRuntime::new();
         let context = Arc::new(DriverContext {
             storage_handle,
             net_handle: Some(net.clone()),
@@ -365,8 +366,8 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: Some(jobs_runtime.clone()),
         });
-        let jobs_runtime = aruna_runner::jobs::runtime::JobsRuntime::new();
         let shutdown = aruna_scheduler::shutdown::Shutdown::new();
         initialize_net_holder(
             context.clone(),

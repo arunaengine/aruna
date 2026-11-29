@@ -130,7 +130,7 @@ pub(super) fn copy_part_response(result: PartCopyResult) -> S3Response<UploadPar
     })
 }
 
-fn etag_condition_value(condition: &ETagCondition) -> String {
+pub(super) fn etag_condition_value(condition: &ETagCondition) -> String {
     match condition {
         ETagCondition::Any => "*".to_string(),
         ETagCondition::ETag(etag) => etag.value().to_string(),

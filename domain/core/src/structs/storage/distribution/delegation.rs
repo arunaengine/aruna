@@ -23,6 +23,8 @@ use crate::user::id::UserId;
 pub const DELEGATION_HEADER: &str = "x-aruna-delegation";
 /// Marks a read sent to a copy because the coordinator could not answer; the answer is stale.
 pub const COPY_READ_HEADER: &str = "x-aruna-copy-read";
+/// Guards an unversioned S3 delete marker so it commits only while this exact head version leads.
+pub const HEAD_VERSION_HEADER: &str = "x-aruna-if-match-version-id";
 /// The longest a delegation may be valid.
 pub const MAX_VALID_SECS: u64 = 30;
 /// Clock difference between nodes a delegation tolerates at its start.
@@ -268,6 +270,7 @@ pub const PASSED_HEADERS: &[&str] = &[
     "x-amz-tagging-directive",
     "x-amz-acl",
     "x-amz-checksum-mode",
+    HEAD_VERSION_HEADER,
 ];
 
 /// Whether a header carries request semantics a delegation must bind; `accept` selects a

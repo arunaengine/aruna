@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::keyspaces::WORKFLOW_TOOL_KEYSPACE;
@@ -13,6 +13,7 @@ use aruna_core::structs::execution::workflow::{
     tool_version_prefix,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{GroupId, Key};
 use aruna_core::workflow::WorkflowError;
 use aruna_workflow_contract::preflight::{
@@ -29,7 +30,8 @@ use super::import::{
 use super::versions::{GetVersionOperation, VersionView};
 use super::{
     Access, CatalogError, GroupAccessOperation, MAX_SOURCE_BYTES, ScanOperation, access_answer,
-    diagnostic, from_text, page_of, preflight_answer, preflight_call, scan_answer, to_text,
+    diagnostic, feature_answer, feature_call, from_text, page_of, preflight_answer, preflight_call,
+    scan_answer, to_text,
 };
 
 /// A stored tool with its definition read.
@@ -269,14 +271,23 @@ impl Operation for StoreToolsOperation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum CreateToolStep {
+    Access,
+    Feature,
+    Store,
+}
+
 /// Adds a tool definition to the catalog of a group the caller may write.
 #[derive(Debug, PartialEq)]
 pub struct CreateToolOperation {
     auth: AuthContext,
     group_id: GroupId,
+    disabled_features: BTreeSet<Feature>,
     definition: Value,
     record: Option<ToolRecord>,
     now_ms: u64,
+    step: CreateToolStep,
 }
 
 impl CreateToolOperation {
@@ -284,10 +295,17 @@ impl CreateToolOperation {
         Self {
             auth: auth.clone(),
             group_id,
+            disabled_features: BTreeSet::new(),
             definition,
             record: None,
             now_ms: 0,
+            step: CreateToolStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 }
 
@@ -302,26 +320,41 @@ impl Operation for CreateToolOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<ToolView>, CatalogError> {
-        if let Some(record) = self.record.take() {
-            result.child::<(), CatalogError>()??;
-            return Ok(Next::Done(ToolView::of(record)?));
+        match self.step {
+            CreateToolStep::Access => {
+                let access: Access = access_answer(result)?
+                    .get(&self.group_id)
+                    .copied()
+                    .unwrap_or_default();
+                if !access.write {
+                    return Err(CatalogError::Forbidden);
+                }
+                self.step = CreateToolStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    self.group_id,
+                    &self.disabled_features,
+                )))
+            }
+            CreateToolStep::Feature => {
+                feature_answer(result)?;
+                let stamp = (self.auth.user_id, self.now_ms);
+                let record = record_of(self.group_id, &self.definition, Vec::new(), stamp)?;
+                self.record = Some(record.clone());
+                let store = StoreToolsOperation {
+                    records: vec![record],
+                    replace: false,
+                    written: false,
+                };
+                self.step = CreateToolStep::Store;
+                Ok(Next::Call(IoCall::child(store)))
+            }
+            CreateToolStep::Store => {
+                result.child::<(), CatalogError>()??;
+                let record = self.record.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(ToolView::of(record)?))
+            }
         }
-        let access: Access = access_answer(result)?
-            .get(&self.group_id)
-            .copied()
-            .unwrap_or_default();
-        if !access.write {
-            return Err(CatalogError::Forbidden);
-        }
-        let stamp = (self.auth.user_id, self.now_ms);
-        let record = record_of(self.group_id, &self.definition, Vec::new(), stamp)?;
-        self.record = Some(record.clone());
-        let store = StoreToolsOperation {
-            records: vec![record],
-            replace: false,
-            written: false,
-        };
-        Ok(Next::Call(IoCall::child(store)))
     }
 
     fn stamp(&mut self, now_ms: u64) {
@@ -331,7 +364,10 @@ impl Operation for CreateToolOperation {
     fn expected_error(error: &CatalogError) -> bool {
         matches!(
             error,
-            CatalogError::Forbidden | CatalogError::Conflict(_) | CatalogError::Invalid(_)
+            CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
+                | CatalogError::Conflict(_)
+                | CatalogError::Invalid(_)
         )
     }
 }
@@ -500,6 +536,7 @@ pub struct ExtractReport {
 #[derive(Debug, PartialEq)]
 enum ExtractStage {
     Access,
+    Feature,
     Version,
     Git(Option<String>, Option<StoredWorkflowLanguage>),
     Extract(WorkflowSource),
@@ -512,6 +549,7 @@ enum ExtractStage {
 pub struct ExtractToolsOperation {
     auth: AuthContext,
     group_id: GroupId,
+    disabled_features: BTreeSet<Feature>,
     source: Option<ExtractSource>,
     save: bool,
     now_ms: u64,
@@ -523,11 +561,17 @@ impl ExtractToolsOperation {
         Self {
             auth: auth.clone(),
             group_id,
+            disabled_features: BTreeSet::new(),
             source: Some(source),
             save,
             now_ms: 0,
             stage: ExtractStage::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     fn extract(
@@ -594,6 +638,15 @@ impl Operation for ExtractToolsOperation {
                 if !access.read || (self.save && !access.write) {
                     return Err(CatalogError::Forbidden);
                 }
+                self.stage = ExtractStage::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    self.group_id,
+                    &self.disabled_features,
+                )))
+            }
+            ExtractStage::Feature => {
+                feature_answer(result)?;
                 match self.source.take().ok_or(IoError::Unfinished)? {
                     ExtractSource::Workflow {
                         workflow_id,

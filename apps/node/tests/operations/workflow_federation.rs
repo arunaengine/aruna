@@ -125,6 +125,7 @@ impl WorkflowHost for PlanHost {
             }
             WorkflowEffect::Receive { .. } => WorkflowAnswer::Received(Ok(None)),
             WorkflowEffect::Close { .. } => WorkflowAnswer::Closed(Ok(())),
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }

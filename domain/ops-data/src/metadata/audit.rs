@@ -1295,6 +1295,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let realm_id = RealmId([8u8; 32]);
         let group_id = Ulid::from_bytes([9u8; 16]);
@@ -1472,6 +1473,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let realm_id = RealmId([9u8; 32]);
         let group_id = Ulid::from_bytes([3u8; 16]);

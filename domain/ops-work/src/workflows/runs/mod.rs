@@ -26,14 +26,6 @@ pub mod tasks;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-#[path = "cache_tests.rs"]
-mod cache_tests;
-
-#[cfg(test)]
-#[path = "report_tests.rs"]
-mod report_tests;
-
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE};

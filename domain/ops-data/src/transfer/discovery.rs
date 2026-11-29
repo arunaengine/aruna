@@ -859,6 +859,8 @@ mod tests {
                 created_by: Default::default(),
                 written: None,
                 mover: None,
+                condition: Default::default(),
+                refused: false,
             };
             (Key::from(Vec::new()), intent)
         };

@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::manifest::{
     LOCKFILE, ManifestFile, SOURCE_MAP, VersionManifest, content_type, lockfile_packages,
 };
@@ -14,6 +16,7 @@ use aruna_core::git::{GitNode, StoredObject};
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::local::OutputObject;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_ops_data::git::GitError;
 use aruna_ops_data::git::objects::EnsureBucketOperation;
@@ -23,7 +26,7 @@ use ulid::Ulid;
 use super::build::build_prefix;
 use super::change::{AppletChange, WriteChangeOperation};
 use super::release::{git_error, pinned, put_held};
-use super::{AppletAccessOperation, AppletError, Need};
+use super::{AppletAccessOperation, AppletError, Need, feature_answer, feature_call};
 
 /// What happens to one draft.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +105,7 @@ pub fn draft_manifest(
 #[derive(Debug, PartialEq)]
 enum DraftStep {
     Access,
+    Feature,
     Bucket,
     Manifest,
     Record,
@@ -112,6 +116,7 @@ enum DraftStep {
 pub struct DraftOperation {
     node: GitNode,
     auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     build_id: Ulid,
     action: Option<DraftAction>,
@@ -131,6 +136,7 @@ impl DraftOperation {
         Self {
             node: node.clone(),
             auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
             applet_id,
             build_id,
             action: Some(action),
@@ -140,6 +146,26 @@ impl DraftOperation {
             now_ms: 0,
             step: DraftStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
+    }
+
+    fn proceed(&mut self, applet: Applet) -> Result<Next<Applet>, AppletError> {
+        if let Some(change) = self.plan(&applet)? {
+            return Ok(self.record(change));
+        }
+        let ensure = EnsureBucketOperation::named(
+            held_bucket(applet.group_id, applet.host_node),
+            applet.group_id,
+            self.auth.user_id,
+            self.now_ms,
+        );
+        self.applet = Some(applet);
+        self.step = DraftStep::Bucket;
+        Ok(Next::Call(IoCall::child(ensure)))
     }
 
     /// The manifest to write and its key, or the change when nothing is written first.
@@ -229,18 +255,22 @@ impl Operation for DraftOperation {
                 if Some(applet.host_node) != self.node.node() {
                     return Err(AppletError::Elsewhere(applet.host_node));
                 }
-                if let Some(change) = self.plan(&applet)? {
-                    return Ok(self.record(change));
+                if !matches!(self.action, Some(DraftAction::Fail(_))) {
+                    let group_id = applet.group_id;
+                    self.applet = Some(applet);
+                    self.step = DraftStep::Feature;
+                    return Ok(Next::Call(feature_call(
+                        self.auth.realm_id,
+                        group_id,
+                        &self.disabled_features,
+                    )));
                 }
-                let ensure = EnsureBucketOperation::named(
-                    held_bucket(applet.group_id, applet.host_node),
-                    applet.group_id,
-                    self.auth.user_id,
-                    self.now_ms,
-                );
-                self.applet = Some(applet);
-                self.step = DraftStep::Bucket;
-                Ok(Next::Call(IoCall::child(ensure)))
+                self.proceed(applet)
+            }
+            DraftStep::Feature => {
+                feature_answer(result)?;
+                let applet = self.applet.take().ok_or(IoError::Unfinished)?;
+                self.proceed(applet)
             }
             DraftStep::Bucket => {
                 let bucket = result.child::<BucketInfo, GitError>()?.map_err(git_error)?;

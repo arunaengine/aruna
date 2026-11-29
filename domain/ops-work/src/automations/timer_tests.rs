@@ -25,14 +25,14 @@ use ulid::Ulid;
 
 use super::{TickTimersOperation, TimerReport};
 use crate::automations::admit::{AdmitFiringOp, AdmitOutcome};
-use crate::automations::change::AutoChange;
+use crate::automations::change::AutomationChange;
 use crate::automations::firing_reads::{ListEventsOperation, ListFiringsOperation};
 use crate::automations::flow_tests::Env;
-use crate::automations::lifecycle::ChangeAutoOperation;
+use crate::automations::lifecycle::ChangeAutomationOperation;
 use crate::automations::matcher::MatchEventsOperation;
 use crate::automations::reads::LoadAutoOperation;
 use crate::automations::start::{ManualStart, StartEventsOperation, StartManualOperation};
-use crate::automations::{AutoError, schedule_cursor_row, schedule_due_row};
+use crate::automations::{AutomationError, schedule_cursor_row, schedule_due_row};
 
 fn utc_clock(ms: u64) -> ClockTime {
     let total_minutes = (ms / 60_000) % 1440;
@@ -175,9 +175,9 @@ fn steps_timer_phases() {
         now_ms: tick_now,
     });
     let second_admit = active
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            AdmitOutcome::Skipped(missed),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(AdmitOutcome::Skipped(missed)),
+        )))
         .unwrap();
     assert!(matches!(second_admit, Next::Call(IoCall::Child(_))));
 
@@ -191,9 +191,9 @@ fn steps_timer_phases() {
         tick_now,
     );
     let finished = active
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-            AdmitOutcome::Created(live),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(AdmitOutcome::Created(live)),
+        )))
         .unwrap();
     assert_eq!(
         finished,
@@ -223,9 +223,9 @@ fn steps_timer_phases() {
     let handled = conflict
         .next(IoResult::Child(ChildOutcome::new(Err::<
             AdmitOutcome,
-            AutoError,
+            AutomationError,
         >(
-            AutoError::NotFound
+            AutomationError::NotFound,
         ))))
         .unwrap();
     assert_eq!(
@@ -371,7 +371,7 @@ fn steps_admit_phases() {
     ]));
     assert!(matches!(
         expired_limit,
-        Err(AutoError::Limited { retry_after: 1, .. })
+        Err(AutomationError::Limited { retry_after: 1, .. })
     ));
 
     let mid_morning = utc_midnight + 10 * 3_600_000 + 30 * 60_000;
@@ -393,7 +393,7 @@ fn steps_admit_phases() {
     ]));
     assert!(matches!(
         both_err,
-        Err(AutoError::Limited {
+        Err(AutomationError::Limited {
             retry_after: 48_600,
             ..
         })
@@ -417,7 +417,7 @@ fn steps_admit_phases() {
     ]));
     assert!(matches!(
         hour_err,
-        Err(AutoError::Limited {
+        Err(AutomationError::Limited {
             retry_after: 1_800,
             ..
         })
@@ -565,10 +565,10 @@ async fn fires_and_skips() {
     let (space, key, value) = schedule_cursor_row(auto_id, &preserve_cursor).unwrap();
     env.write_row(&space, key, value).await;
     let approved_again = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto_id, Some(active.revision)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             env.node,
         ),
         &env.ctx,
@@ -586,10 +586,10 @@ async fn fires_and_skips() {
 
     // Pausing removes the schedule cursor row; resuming seeds it at now without backfill.
     let paused = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto_id, Some(approved_again.revision)),
-            AutoChange::Pause(PauseReason::Owner),
+            AutomationChange::Pause(PauseReason::Owner),
             env.node,
         ),
         &env.ctx,
@@ -602,10 +602,10 @@ async fn fires_and_skips() {
             .is_none()
     );
     let resumed = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (auto_id, Some(paused.revision)),
-            AutoChange::Resume,
+            AutomationChange::Resume,
             env.node,
         ),
         &env.ctx,
@@ -700,6 +700,7 @@ async fn enforces_condition_guards() {
         firing_id: Ulid::from_bytes([63; 16]),
         stage: "run".into(),
         applet_id: None,
+        visitor: None,
         outside_input: false,
         depth: 1,
     };
@@ -806,10 +807,10 @@ async fn enforces_condition_guards() {
         pattern: None,
     }];
     let updated = drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (file_auto.automation_id, Some(file_auto.revision)),
-            AutoChange::Update {
+            AutomationChange::Update {
                 name: None,
                 description: None,
                 spec: Some(narrowed),
@@ -822,10 +823,10 @@ async fn enforces_condition_guards() {
     .await
     .unwrap();
     drive(
-        ChangeAutoOperation::new(
+        ChangeAutomationOperation::new(
             &env.owner,
             (updated.automation_id, Some(updated.revision)),
-            AutoChange::Approve,
+            AutomationChange::Approve,
             env.node,
         ),
         &env.ctx,
@@ -837,7 +838,7 @@ async fn enforces_condition_guards() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(refused_replay, Err(AutoError::Conflict(_))));
+    assert!(matches!(refused_replay, Err(AutomationError::Conflict(_))));
     assert!(
         env.read_row(
             AUTOMATIONS_KEYSPACE,

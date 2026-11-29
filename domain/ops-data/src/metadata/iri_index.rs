@@ -1134,6 +1134,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let (found, matches) = lookup_iri_references(&context, "p", OBJECT, 8)
             .await

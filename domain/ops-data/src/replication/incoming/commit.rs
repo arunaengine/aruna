@@ -192,7 +192,14 @@ impl IncomingVersionOperation {
             Ok(key) => key,
             Err(err) => return self.fail(err.into()),
         };
-        self.read(state, BLOB_HEAD_KEYSPACE, key)
+        let watch = match crate::s3::watch_entry(&self.manifest.bucket, &self.manifest.key) {
+            Ok(row) => row,
+            Err(err) => return self.fail(err.into()),
+        };
+        self.reads(
+            state,
+            vec![(BLOB_HEAD_KEYSPACE.to_string(), key.into()), watch],
+        )
     }
 
     pub(super) fn read_current(&mut self, version_id: Ulid) -> Turn {
@@ -222,7 +229,11 @@ impl IncomingVersionOperation {
         }
     }
 
-    pub(super) fn accept_named_head(&mut self, value: Option<Value>) -> Turn {
+    pub(super) fn accept_named_head(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let Ok([value, watch]) = <[Option<Value>; 2]>::try_from(values) else {
+            return self.fail(ReplicationError::ReplicationFailed.into());
+        };
+        self.watch_present = watch.is_some();
         let head = value.as_deref().map(CurrentVersionPointer::from_bytes);
         match head.transpose() {
             Ok(head) => {
@@ -246,11 +257,25 @@ impl IncomingVersionOperation {
             .and_then(|key| Ok((key, head.with_life(life_id).to_bytes()?)));
         match row {
             Ok((key, value)) => {
+                self.head_written = true;
                 let row = (BLOB_HEAD_KEYSPACE.to_string(), key.into(), value.into());
                 self.write(IncomingVersionState::ApplyHeadTransition, vec![row])
             }
             Err(error) => self.fail(error.into()),
         }
+    }
+
+    pub(super) fn head_transition_applied(&mut self) -> Turn {
+        if self.watch_present {
+            self.watch_present = false;
+            match crate::s3::watch_entry(&self.manifest.bucket, &self.manifest.key) {
+                Ok(row) => {
+                    return self.call(IncomingVersionState::DeleteWatch, IoCall::Delete(vec![row]));
+                }
+                Err(error) => return self.fail(error.into()),
+            }
+        }
+        self.write_version()
     }
 
     /// Sets the local life of the pending head: a live successor of a live head keeps it, a
@@ -625,7 +650,17 @@ impl IncomingVersionOperation {
 
     /// The apply's outcome; the runner commits its transaction with it.
     pub(super) fn finish_apply(&mut self) -> Turn {
-        Ok(Next::Done(self.result(true)))
+        let output = self.result(true);
+        if self.head_written
+            && let Some(observe) =
+                crate::s3::observe_heads(&self.manifest.bucket, vec![self.manifest.key.clone()])
+        {
+            return Ok(Next::Then {
+                output,
+                calls: vec![observe],
+            });
+        }
+        Ok(Next::Done(output))
     }
 
     pub(super) fn usage_delta(&self) -> Result<UsageDelta, IncomingVersionError> {
@@ -886,7 +921,11 @@ impl IncomingVersionOperation {
         self.write_blob_location()
     }
 
-    pub(super) fn accept_object_lookup(&mut self, value: Option<Value>) -> Turn {
+    pub(super) fn accept_object_lookup(&mut self, values: Vec<Option<Value>>) -> Turn {
+        let Ok([value, watch]) = <[Option<Value>; 2]>::try_from(values) else {
+            return self.fail(ReplicationError::ReplicationFailed.into());
+        };
+        self.watch_present = watch.is_some();
         let existing_pointer = value
             .as_ref()
             .and_then(|value| CurrentVersionPointer::from_bytes(value.as_ref()).ok());

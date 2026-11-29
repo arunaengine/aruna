@@ -141,6 +141,8 @@ impl SubmissionReceipt {
 
 /// Row prefix of stored applet submission receipts in `APPLETS_KEYSPACE`.
 pub const SUBMISSION_ROW: u8 = 4;
+/// Row prefix of per-visitor applet run index entries in `APPLETS_KEYSPACE`.
+pub const VISITOR_RUN_ROW: u8 = 5;
 
 /// Key of one applet submission receipt in `APPLETS_KEYSPACE`.
 pub fn submission_key(applet_id: Ulid, version_id: Ulid) -> Key {
@@ -149,6 +151,30 @@ pub fn submission_key(applet_id: Ulid, version_id: Ulid) -> Key {
     row.extend_from_slice(&applet_id.to_bytes());
     row.extend_from_slice(&version_id.to_bytes());
     Key::from(row)
+}
+
+/// Prefix covering all runs started by `visitor` under `applet_id`, newest first.
+pub fn visitor_run_prefix(applet_id: Ulid, visitor: &str) -> Key {
+    let mut row = Vec::with_capacity(18 + visitor.len());
+    row.push(VISITOR_RUN_ROW);
+    row.extend_from_slice(&applet_id.to_bytes());
+    row.extend_from_slice(visitor.as_bytes());
+    row.push(0);
+    Key::from(row)
+}
+
+/// Index key of one run under `applet_id` and `visitor`, ordered newest-first.
+pub fn visitor_run_key(applet_id: Ulid, visitor: &str, run_id: Ulid) -> Key {
+    let mut row = visitor_run_prefix(applet_id, visitor).to_vec();
+    row.extend_from_slice(&(!run_id.0).to_be_bytes());
+    Key::from(row)
+}
+
+/// Extracts the run id from a key returned by scanning [`visitor_run_prefix`].
+pub fn visitor_run_id(prefix: &[u8], key: &[u8]) -> Option<Ulid> {
+    let tail = key.strip_prefix(prefix)?;
+    let bytes: [u8; 16] = tail.try_into().ok()?;
+    Some(Ulid(!u128::from_be_bytes(bytes)))
 }
 
 /// A folder of the group: a bucket and a key prefix.

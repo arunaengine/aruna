@@ -105,6 +105,7 @@ pub async fn setup_on(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let group_id = Ulid::generate();
     let user_id = UserId::local(Ulid::generate(), realm_id());

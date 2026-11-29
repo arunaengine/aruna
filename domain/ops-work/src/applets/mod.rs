@@ -18,6 +18,8 @@ pub mod runs;
 pub mod upkeep;
 pub mod visits;
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::hosts::{HostRow, host_key};
 use aruna_core::applet::record::{Applet, applet_key, group_key, held_bucket};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -27,11 +29,13 @@ use aruna_core::keyspaces::{APPLET_HOSTS_KEYSPACE, APPLETS_KEYSPACE};
 use aruna_core::operation::Operation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::{Feature, Resolved};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{bucket_permission_path, group_permission_path};
-use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
+use aruna_ops_identity::realm::feature_gate::{FeatureGateError, RequireFeatureOperation};
 use byteview::ByteView;
 use thiserror::Error;
 use ulid::Ulid;
@@ -43,6 +47,8 @@ pub enum AppletError {
     NotFound,
     #[error("permission denied")]
     Forbidden,
+    #[error("feature `{0:?}` is disabled")]
+    FeatureOff(Feature, Resolved),
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -67,6 +73,32 @@ impl From<ConversionError> for AppletError {
     fn from(error: ConversionError) -> Self {
         Self::Storage(error.to_string())
     }
+}
+
+impl From<FeatureGateError> for AppletError {
+    fn from(error: FeatureGateError) -> Self {
+        match error {
+            FeatureGateError::FeatureOff(feature, resolved) => Self::FeatureOff(feature, resolved),
+            FeatureGateError::PolicyUnavailable(reason) => Self::Storage(reason),
+        }
+    }
+}
+
+pub(crate) fn feature_call(
+    realm_id: RealmId,
+    group_id: GroupId,
+    disabled_features: &BTreeSet<Feature>,
+) -> IoCall {
+    IoCall::child(RequireFeatureOperation::new(
+        realm_id,
+        Some(group_id),
+        Feature::Applets,
+        disabled_features.clone(),
+    ))
+}
+
+pub(crate) fn feature_answer(result: IoResult) -> Result<(), AppletError> {
+    result.child::<(), FeatureGateError>()?.map_err(Into::into)
 }
 
 /// What a caller needs on an applet's group to act on it.

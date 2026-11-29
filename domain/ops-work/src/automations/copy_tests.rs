@@ -27,7 +27,7 @@ use aruna_ops_identity::document_repository::GetConfigError;
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
-use super::AutoError;
+use super::AutomationError;
 use super::control::ResolveStageOperation;
 use super::copy_stage::{CopyStageOp, StageOutcome, call_intent, stage_intent_id};
 use super::flow_tests::Env;
@@ -242,9 +242,9 @@ async fn copy_stage_checks() {
         .unwrap();
     assert!(matches!(count_call, Next::Call(IoCall::Child(_))));
     let over = op2
-        .next(IoResult::Child(ChildOutcome::new(Err::<(), AutoError>(
-            AutoError::limited("cap", 60),
-        ))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Err::<(), AutomationError>(AutomationError::limited("cap", 60)),
+        )))
         .unwrap();
     assert!(matches!(over, Next::Call(IoCall::Delete(_))));
     let failed = op2.next(IoResult::Done).unwrap();
@@ -284,7 +284,9 @@ async fn copy_stage_checks() {
     ))))
     .unwrap();
     let plan_write = op3
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(()))))
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<_, AutomationError>(()),
+        )))
         .unwrap();
     let Next::Call(IoCall::Write(rows)) = plan_write else {
         panic!("expected copy plan write: {plan_write:?}");
@@ -292,7 +294,7 @@ async fn copy_stage_checks() {
     let planned: CopiedFile = postcard::from_bytes(&rows[0].2).unwrap();
     assert_eq!(SetHint::of_version(planned.dest_version), dist.hint());
 
-    // Resolving file 1 of 2 as done fails when the destination object is missing (#4).
+    // Resolving file 1 of 2 as done fails when the destination object is missing.
     let stage_id = stage_intent_id(firing.firing_id, "copy");
     let intent = call_intent(
         0,
@@ -329,7 +331,7 @@ async fn copy_stage_checks() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(missing_dest, Err(AutoError::Conflict(_))));
+    assert!(matches!(missing_dest, Err(AutomationError::Conflict(_))));
     let still_open: IntentRecord = postcard::from_bytes(
         &env.read_row(AUTOMATION_INTENTS_KEYSPACE, &intent_key(stage_id, 0))
             .await
@@ -343,7 +345,8 @@ async fn copy_stage_checks() {
             .is_some()
     );
 
-    // Verified HeadObjectResult with matching dest_version commits intent, plan drop and firing atomically.
+    // Verified HeadObjectResult with matching dest_version commits intent, plan drop and firing
+    // atomically.
     let mut verified_head = ref_head(100);
     verified_head.version_id = Some(planned.dest_version);
     verified_head.resolved_version_id = Some(planned.dest_version);
@@ -356,14 +359,13 @@ async fn copy_stage_checks() {
         env.node,
     );
     rop.first().unwrap();
-    rop.next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>((
-        firing.clone(),
-        auto.clone(),
-    )))))
+    rop.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, AutomationError>((firing.clone(), auto.clone())),
+    )))
     .unwrap();
-    rop.next(IoResult::Child(ChildOutcome::new(Ok::<_, AutoError>(
-        auto.clone(),
-    ))))
+    rop.next(IoResult::Child(ChildOutcome::new(
+        Ok::<_, AutomationError>(auto.clone()),
+    )))
     .unwrap();
     rop.next(IoResult::Child(ChildOutcome::new(Ok::<
         _,
@@ -384,7 +386,7 @@ async fn copy_stage_checks() {
         .unwrap();
     assert!(matches!(commit_call, Next::Call(IoCall::Child(_))));
 
-    // Cancelling a firing with NeedsAttention copy blocks resolution and keeps intent untouched (#5).
+    // Cancelling a firing with NeedsAttention copy blocks resolution and keeps intent untouched.
     let cancelled = drive(
         super::control::CancelFiringOperation::new(
             &env.owner,
@@ -395,7 +397,7 @@ async fn copy_stage_checks() {
     )
     .await
     .unwrap();
-    assert_eq!(cancelled.firing.state, FiringState::Cancelled);
+    assert_eq!(cancelled.state, FiringState::Cancelled);
     let after_cancel = drive(
         ResolveStageOperation::new(
             &env.owner,
@@ -408,7 +410,7 @@ async fn copy_stage_checks() {
         &env.ctx,
     )
     .await;
-    assert!(matches!(after_cancel, Err(AutoError::Conflict(_))));
+    assert!(matches!(after_cancel, Err(AutomationError::Conflict(_))));
     assert!(
         env.read_row(
             AUTOMATION_RUNS_KEYSPACE,

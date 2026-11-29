@@ -70,6 +70,7 @@ enum MintState {
     /// Reads a distributed bucket's record: only the key's coordinator advances it.
     ReadRecord,
     WriteRows,
+    DeleteWatch,
     UpdateUsage,
 }
 
@@ -86,6 +87,9 @@ pub struct MintSuccessorOperation {
     /// The rows read and the binding whose record decides the successor's epoch.
     pending: Option<(Vec<Option<Value>>, DistributionBinding)>,
     usage: Option<UsageCounterUpdate>,
+    watch_present: bool,
+    head_written: bool,
+    rolled_back: bool,
 }
 
 impl MintSuccessorOperation {
@@ -103,6 +107,9 @@ impl MintSuccessorOperation {
             state: MintState::ReadRows,
             pending: None,
             usage: None,
+            watch_present: false,
+            head_written: false,
+            rolled_back: false,
         }
     }
 
@@ -110,6 +117,7 @@ impl MintSuccessorOperation {
         let Some(writes) = self.successor_rows(values, epoch)? else {
             return Ok(Next::Done(false));
         };
+        self.head_written = true;
         self.state = MintState::WriteRows;
         Ok(Next::Call(IoCall::Write(writes)))
     }
@@ -127,6 +135,7 @@ impl MintSuccessorOperation {
                 PURGE_FENCE_KEYSPACE.to_string(),
                 fence_key(&self.refresh.bucket),
             ),
+            crate::s3::watch_entry(&self.refresh.bucket, &self.refresh.key)?,
         ];
         self.state = MintState::ReadRows;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -244,6 +253,7 @@ impl MintSuccessorOperation {
     }
 
     fn rows_read(&mut self, values: Vec<Option<Value>>) -> MintTurn {
+        self.watch_present = values.get(3).and_then(Option::as_ref).is_some();
         let bucket = (values.get(1).and_then(Option::as_ref))
             .map(|value| BucketInfo::from_bytes(value.as_ref()))
             .transpose()?;
@@ -258,14 +268,33 @@ impl MintSuccessorOperation {
     }
 
     fn rows_written(&mut self) -> MintTurn {
+        if self.watch_present {
+            self.watch_present = false;
+            let delete = vec![crate::s3::watch_entry(
+                &self.refresh.bucket,
+                &self.refresh.key,
+            )?];
+            self.state = MintState::DeleteWatch;
+            return Ok(Next::Call(IoCall::Delete(delete)));
+        }
         match self.usage.as_mut().filter(|usage| !usage.is_noop()) {
             Some(usage) => {
                 let call = usage.start_calls(self.ids.mint(self.now_ms)).into_call();
                 self.state = MintState::UpdateUsage;
                 Ok(Next::Call(call))
             }
-            None => Ok(Next::Done(true)),
+            None => self.committed(),
         }
+    }
+
+    fn committed(&self) -> MintTurn {
+        let calls = crate::s3::observe_heads(&self.refresh.bucket, vec![self.refresh.key.clone()])
+            .into_iter()
+            .collect();
+        Ok(Next::Then {
+            output: true,
+            calls,
+        })
     }
 }
 
@@ -295,22 +324,35 @@ impl Operation for MintSuccessorOperation {
                 let epoch = record_epoch(&binding, &self.refresh.key, event)?;
                 self.write_successor(values, epoch)
             }
-            MintState::WriteRows => {
+            MintState::WriteRows | MintState::DeleteWatch => {
                 result.done()?;
                 self.rows_written()
             }
             MintState::UpdateUsage => {
                 let usage = self.usage.as_mut().ok_or(IoError::Unfinished)?;
-                Ok(match usage.step_calls(result)? {
-                    Some(call) => Next::Call(call.into_call()),
-                    None => Next::Done(true),
-                })
+                match usage.step_calls(result)? {
+                    Some(call) => Ok(Next::Call(call.into_call())),
+                    None => self.committed(),
+                }
             }
         }
     }
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.head_written && !self.rolled_back {
+            return crate::s3::observe_heads(&self.refresh.bucket, vec![self.refresh.key.clone()])
+                .into_iter()
+                .collect();
+        }
+        Vec::new()
     }
 
     fn stamp(&mut self, now_ms: u64) {
@@ -456,5 +498,63 @@ mod tests {
         ]);
 
         assert_eq!(operation.next(values), Ok(Next::Done(false)));
+    }
+
+    // A present VFS watch row is deleted inside the transaction and observed after commit,
+    // while an unknown-commit abort observes heads and a confirmed rollback suppresses it.
+    #[test]
+    fn watch_delete_observes() {
+        let version_id = Ulid::from_bytes([2; 16]);
+        let mut operation = mint(version_id);
+        operation.first().unwrap();
+        let head = CurrentVersionPointer::new(version_id);
+        let values = IoResult::Values(vec![
+            Some(head.to_bytes().unwrap().into()),
+            Some(bucket().to_bytes().unwrap().into()),
+            None,
+            Some(Value::from(Vec::new())),
+        ]);
+        assert!(matches!(
+            operation.next(values),
+            Ok(Next::Call(IoCall::Write(_)))
+        ));
+        let delete = operation.next(IoResult::Done).unwrap();
+        assert_eq!(
+            delete,
+            Next::Call(IoCall::Delete(vec![
+                crate::s3::watch_entry("bucket", "key").unwrap()
+            ]))
+        );
+        assert!(matches!(
+            operation.next(IoResult::Done),
+            Ok(Next::Call(IoCall::AddUsage { .. }))
+        ));
+        assert!(matches!(
+            operation.next(IoResult::Done),
+            Ok(Next::Call(IoCall::Write(_)))
+        ));
+        let Next::Then { output, calls } = operation.next(IoResult::Done).unwrap() else {
+            panic!("expected ObserveHeads in Next::Then");
+        };
+        assert!(output);
+        assert_eq!(
+            calls,
+            crate::s3::observe_heads("bucket", vec!["key".to_string()])
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+
+        let mut aborted = mint(version_id);
+        aborted.first().unwrap();
+        let values = IoResult::Values(vec![
+            Some(head.to_bytes().unwrap().into()),
+            Some(bucket().to_bytes().unwrap().into()),
+            None,
+            None,
+        ]);
+        aborted.next(values).unwrap();
+        assert_eq!(aborted.abort().len(), 1);
+        aborted.rolled_back();
+        assert!(aborted.abort().is_empty());
     }
 }

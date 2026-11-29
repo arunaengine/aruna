@@ -106,6 +106,8 @@ pub struct DriverContext {
     pub outbound_handle: Option<aruna_egress::OutboundHandle>,
     /// Embedded SMB and NFS server state; `None` on nodes that serve no file shares.
     pub vfs_handle: Option<aruna_vfs::VfsHandle>,
+    /// Local job runtime for signalling cancel tokens; `None` without a job runtime.
+    pub jobs_runtime: Option<std::sync::Arc<crate::jobs::runtime::JobsRuntime>>,
 }
 
 impl DriverContext {
@@ -120,6 +122,7 @@ impl DriverContext {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         }
     }
 
@@ -326,6 +329,7 @@ impl std::fmt::Debug for DriverContext {
             .field("compute_handle", &self.compute_handle.is_some())
             .field("outbound_handle", &self.outbound_handle.is_some())
             .field("vfs_handle", &self.vfs_handle.is_some())
+            .field("jobs_runtime", &self.jobs_runtime.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1516,6 +1520,71 @@ async fn retry_machine<P: Operation>(
             AfterConflict::Fail => return Err(error),
         }
     }
+}
+
+/// Chunks a body producer reads ahead of the consumer.
+const BODY_READ_AHEAD: usize = 2;
+
+struct BodyFeed<E> {
+    receiver: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, E>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl<E> Drop for BodyFeed<E> {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Streams up to `size` bytes by calling `read(offset, length)` in chunks of at most
+/// `chunk_bytes`, starting lazily on first poll and aborting the producer on drop.
+/// Returning `Ok(None)` or an empty chunk ends the stream cleanly.
+pub fn chunked_body<E, R, F>(size: u64, chunk_bytes: u64, read: R) -> aruna_core::stream::ByteStream
+where
+    E: std::error::Error + Send + Sync + 'static,
+    R: FnMut(u64, u32) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Option<bytes::Bytes>, E>> + Send + 'static,
+{
+    if size == 0 {
+        return aruna_core::stream::BackendStream::empty();
+    }
+    let step = chunk_bytes.max(1);
+    let mut pending = Some(read);
+    let mut active: Option<BodyFeed<E>> = None;
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        if active.is_none()
+            && let Some(mut read) = pending.take()
+        {
+            let (tx, rx) = tokio::sync::mpsc::channel(BODY_READ_AHEAD);
+            let task = tokio::spawn(async move {
+                let mut offset = 0u64;
+                while offset < size {
+                    let length = (size - offset).min(step);
+                    let length = u32::try_from(length).unwrap_or(u32::MAX);
+                    match read(offset, length).await {
+                        Ok(Some(chunk)) if !chunk.is_empty() => {
+                            let got = chunk.len() as u64;
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                return;
+                            }
+                            offset = offset.saturating_add(got);
+                        }
+                        Ok(_) => return,
+                        Err(error) => {
+                            let _ = tx.send(Err(error)).await;
+                            return;
+                        }
+                    }
+                }
+            });
+            active = Some(BodyFeed { receiver: rx, task });
+        }
+        match active.as_mut() {
+            Some(feed) => feed.receiver.poll_recv(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    });
+    aruna_core::stream::BackendStream::new(stream)
 }
 
 #[cfg(test)]

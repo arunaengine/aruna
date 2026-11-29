@@ -6,8 +6,8 @@
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
-    WORKFLOW_TASK_KEYSPACE,
+    APPLETS_KEYSPACE, RUN_EVENT_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_CRATE_KEYSPACE,
+    WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::structs::execution::job::identity::JobId;
@@ -20,6 +20,7 @@ use aruna_core::types::KeySpace;
 use tracing::warn;
 use ulid::Ulid;
 
+use super::run::{cancel_job_call, wake_call};
 use super::{
     RunAccessOperation, RunChange, RunTasksOperation, access_of, change_call, changed,
     creator_auth, tasks_answer,
@@ -32,13 +33,6 @@ use crate::workflows::{CatalogError, Need};
 
 /// Rows one delete page removes.
 const DELETE_ROWS: usize = 256;
-
-/// A cancelled run and the in-process attempts of this node the caller must signal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CancelledRun {
-    pub record: WorkflowRunRecord,
-    pub running: Vec<JobId>,
-}
 
 #[derive(Debug, PartialEq)]
 enum CancelStep {
@@ -63,7 +57,7 @@ pub struct CancelRunOperation {
     step: CancelStep,
 }
 
-type CancelNext = Result<Next<CancelledRun>, CatalogError>;
+type CancelNext = Result<Next<WorkflowRunRecord>, CatalogError>;
 
 impl CancelRunOperation {
     pub fn new(auth: &AuthContext, run_id: Ulid, serving: (NodeId, RealmId)) -> Self {
@@ -86,10 +80,12 @@ impl CancelRunOperation {
 
     fn next_child(&mut self, record: Box<WorkflowRunRecord>, mut jobs: Vec<JobId>) -> CancelNext {
         let Some(job_id) = jobs.pop() else {
-            return Ok(Next::Done(CancelledRun {
-                record: *record,
-                running: std::mem::take(&mut self.running),
-            }));
+            let mut calls: Vec<IoCall> = self.running.drain(..).map(cancel_job_call).collect();
+            calls.push(wake_call(self.run_id));
+            return Ok(Next::Then {
+                output: *record,
+                calls,
+            });
         };
         if record.local_only {
             let cancel = CancelOwnedOperation::new(record.created_by, job_id, self.now_ms);
@@ -109,7 +105,7 @@ impl CancelRunOperation {
 }
 
 impl Operation for CancelRunOperation {
-    type Output = CancelledRun;
+    type Output = WorkflowRunRecord;
     type Error = CatalogError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -270,10 +266,11 @@ impl Operation for DeleteRunOperation {
                     record.state.as_str()
                 )));
             }
-            return Ok(Next::Call(IoCall::Delete(vec![(
-                WORKFLOW_RUN_KEYSPACE.to_string(),
-                run_key(self.run_id),
-            )])));
+            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE.to_string(), run_key(self.run_id))];
+            if let Some(index_key) = record.visitor_index_key() {
+                deletes.push((APPLETS_KEYSPACE.to_string(), index_key));
+            }
+            return Ok(Next::Call(IoCall::Delete(deletes)));
         }
         match result {
             IoResult::Done => Ok(self.page()),

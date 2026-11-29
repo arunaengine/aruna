@@ -20,7 +20,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::run_stage::{parse_inputs_with, render_json_with, trigger_vars};
-use super::{AutoAccessOperation, AutoError, Need};
+use super::{AutomationAccessOperation, AutomationError, Need};
 use crate::applets::AppletError;
 use crate::applets::backends::{SandboxOperation, Sandboxing, public_ready};
 use crate::applets::reads::{GroupAppletsOperation, LoadAppletOperation};
@@ -37,7 +37,7 @@ pub struct CopyPreview {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutoCheckReport {
+pub struct AutomationCheckReport {
     pub ok: bool,
     pub diagnostics: Vec<String>,
     pub outside_input: bool,
@@ -83,7 +83,7 @@ fn sample_u64(sample: Option<&Value>, key: &str) -> Option<u64> {
     sample.and_then(|v| v.get(key)).and_then(Value::as_u64)
 }
 
-fn sample_files(sample: Option<&Value>) -> Result<Vec<SubmissionFile>, AutoError> {
+fn sample_files(sample: Option<&Value>) -> Result<Vec<SubmissionFile>, AutomationError> {
     let Some(raw) = sample.and_then(|v| v.get("files")) else {
         return Ok(Vec::new());
     };
@@ -91,14 +91,14 @@ fn sample_files(sample: Option<&Value>) -> Result<Vec<SubmissionFile>, AutoError
         return Ok(Vec::new());
     }
     let Some(items) = raw.as_array() else {
-        return Err(AutoError::Invalid(
+        return Err(AutomationError::Invalid(
             "sample files must be a JSON array".into(),
         ));
     };
     let mut files = Vec::with_capacity(items.len());
     for item in items {
         let Some(obj) = item.as_object() else {
-            return Err(AutoError::Invalid(
+            return Err(AutomationError::Invalid(
                 "sample file entry must be a JSON object".into(),
             ));
         };
@@ -106,24 +106,28 @@ fn sample_files(sample: Option<&Value>) -> Result<Vec<SubmissionFile>, AutoError
             .get("name")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AutoError::Invalid("sample file missing name".into()))?;
+            .ok_or_else(|| AutomationError::Invalid("sample file missing name".into()))?;
         let bucket = obj
             .get("bucket")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AutoError::Invalid(format!("sample file `{name}` missing bucket")))?;
+            .ok_or_else(|| {
+                AutomationError::Invalid(format!("sample file `{name}` missing bucket"))
+            })?;
         let key = obj
             .get("key")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AutoError::Invalid(format!("sample file `{name}` missing key")))?;
+            .ok_or_else(|| AutomationError::Invalid(format!("sample file `{name}` missing key")))?;
         let version_id = match obj.get("version_id") {
             None | Some(Value::Null) => Ulid::nil(),
             Some(Value::String(text)) => Ulid::from_string(text).map_err(|_| {
-                AutoError::Invalid(format!("sample file `{name}` has invalid ULID version_id"))
+                AutomationError::Invalid(format!(
+                    "sample file `{name}` has invalid ULID version_id"
+                ))
             })?,
             Some(_) => {
-                return Err(AutoError::Invalid(format!(
+                return Err(AutomationError::Invalid(format!(
                     "sample file `{name}` version_id must be a string"
                 )));
             }
@@ -142,7 +146,7 @@ fn sample_trigger(
     trigger: &Trigger,
     sample: Option<&Value>,
     actor: UserId,
-) -> Result<TriggerPayload, AutoError> {
+) -> Result<TriggerPayload, AutomationError> {
     Ok(match trigger {
         Trigger::Manual { .. } => TriggerPayload::Manual {
             values_json: sample.map(Value::to_string).unwrap_or_else(|| "{}".into()),
@@ -185,6 +189,7 @@ fn sample_trigger(
                 status: st,
                 outputs: Vec::new(),
                 applet_id: *applet_id,
+                visitor: None,
                 outside_input: false,
                 depth: 1,
             }
@@ -254,7 +259,7 @@ pub(crate) fn render_trigger_stage(
     sample: Option<&Value>,
     actor: UserId,
     local: NodeId,
-) -> Result<(Value, bool), AutoError> {
+) -> Result<(Value, bool), AutomationError> {
     let payload = sample_trigger(trigger, sample, actor)?;
     let mut vars = trigger_vars(&payload);
     seed_stage_vars(spec, &mut vars);
@@ -265,7 +270,7 @@ pub(crate) fn render_trigger_stage(
     }
     let values = render_json_with(raw_values, &vars)?;
     if !values.is_object() {
-        return Err(AutoError::Invalid(
+        return Err(AutomationError::Invalid(
             "run values_json must render to a JSON object".into(),
         ));
     }
@@ -275,7 +280,7 @@ pub(crate) fn render_trigger_stage(
     };
     let (_, rendered_inputs) = parse_inputs_with(raw_inputs, &vars, files, local)?;
     let merged = merge_run_inputs(local, &values.to_string(), rendered_inputs.as_deref())
-        .map_err(|err| AutoError::Invalid(err.to_string()))?;
+        .map_err(|err| AutomationError::Invalid(err.to_string()))?;
     Ok((merged, no_files))
 }
 
@@ -431,7 +436,7 @@ impl CheckAutoOperation {
         }
     }
 
-    fn next_step(&mut self) -> Next<AutoCheckReport> {
+    fn next_step(&mut self) -> Next<AutomationCheckReport> {
         if let Some(applet_id) = self.applet_ids.last().copied() {
             self.step = CheckStep::Applets;
             return Next::Call(IoCall::child(LoadAppletOperation::new(applet_id)));
@@ -447,7 +452,7 @@ impl CheckAutoOperation {
             return Next::Call(IoCall::child(op));
         }
         let ok = self.diagnostics.is_empty();
-        Next::Done(AutoCheckReport {
+        Next::Done(AutomationCheckReport {
             ok,
             diagnostics: std::mem::take(&mut self.diagnostics),
             outside_input: self.outside_input,
@@ -459,22 +464,22 @@ impl CheckAutoOperation {
 }
 
 impl Operation for CheckAutoOperation {
-    type Output = AutoCheckReport;
-    type Error = AutoError;
+    type Output = AutomationCheckReport;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<AutoCheckReport>, AutoError> {
-        let access = AutoAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
+    fn first(&mut self) -> Result<Next<AutomationCheckReport>, AutomationError> {
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Read);
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<AutoCheckReport>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<AutomationCheckReport>, AutomationError> {
         match std::mem::replace(&mut self.step, CheckStep::Backends) {
             CheckStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 self.prepare(&auto);
                 let group_id = auto.group_id;
                 self.auto = Some(auto);
@@ -495,7 +500,7 @@ impl Operation for CheckAutoOperation {
                 let (auto_id, group_id) = (auto.automation_id, auto.group_id);
                 let applets = result
                     .child::<Vec<Applet>, AppletError>()?
-                    .map_err(|error| AutoError::Storage(error.to_string()))?;
+                    .map_err(|error| AutomationError::Storage(error.to_string()))?;
                 for applet in applets {
                     if applet.group_id == group_id
                         && applet.lifecycle != AppletLifecycle::TakenDown
@@ -527,7 +532,7 @@ impl Operation for CheckAutoOperation {
                     Ok(_) => self
                         .diagnostics
                         .push(format!("referenced applet `{applet_id}` not found")),
-                    Err(error) => return Err(AutoError::Storage(error.to_string())),
+                    Err(error) => return Err(AutomationError::Storage(error.to_string())),
                 }
                 if self.applet_ids.is_empty() {
                     self.step = CheckStep::Backends;
@@ -581,7 +586,7 @@ impl Operation for CheckAutoOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }

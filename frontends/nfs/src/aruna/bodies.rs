@@ -4,89 +4,43 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::sync::Arc;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::stream::{BackendStream, ByteStream};
 use aruna_core::structs::storage::vfs::{NfsMountBinding, NfsMountTarget};
-use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput};
+use aruna_ops_data::s3::object::put::{
+    PreparePutError, PreparePutInput, PreparePutOperation, PutObjectConfig,
+};
 use aruna_ops_data::vfs::io::{ReadInput, VfsReadOperation};
 use aruna_ops_data::vfs::{CHUNK_BYTES, VfsError};
-use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
-use aruna_runner::driver::{DriverContext, drive, node_routing};
+use aruna_runner::driver::{DriverContext, chunked_body, drive, node_routing};
 use bytes::Bytes;
-use tokio::sync::mpsc;
 
 use super::ArunaNfsBackend;
 use crate::types::NfsStat4;
 
-/// Chunks a body producer reads ahead of the writer that consumes them.
-const READ_AHEAD: usize = 2;
-
-/// Reads one file image chunk by chunk; each chunk is admitted and read on its own.
-struct ChunkReader {
-    context: Arc<DriverContext>,
-    read: ReadInput,
-    size: u64,
-}
-
-impl ChunkReader {
-    async fn run(mut self, sender: mpsc::Sender<Result<Bytes, VfsError>>) {
-        let mut offset = 0;
-        while offset < self.size {
-            let length = (self.size - offset).min(CHUNK_BYTES);
-            self.read.offset = offset;
-            self.read.length = u32::try_from(length).unwrap_or(u32::MAX);
-            let read = VfsReadOperation::new(self.read.clone());
-            let chunk = match drive(read, &self.context).await {
-                Ok(chunk) => chunk,
-                Err(error) => {
-                    let _ = sender.send(Err(error)).await;
-                    return;
-                }
-            };
-            let short = (chunk.data.len() as u64) < length;
-            offset += chunk.data.len() as u64;
-            if chunk.data.is_empty() || sender.send(Ok(chunk.data.into())).await.is_err() {
-                return;
-            }
-            if short || chunk.eof {
-                return;
-            }
-        }
-    }
-}
-
-/// The reader before the writer first polls, then the chunks it sends.
-enum Feed {
-    Waiting(Option<Box<ChunkReader>>),
-    Reading(mpsc::Receiver<Result<Bytes, VfsError>>),
-}
-
 /// The bytes of `read`'s file image up to `size`, read in chunks of at most [`CHUNK_BYTES`]
 /// only once the write consumes them, so no image is ever held in memory as a whole.
 pub(super) fn image_body(context: Arc<DriverContext>, read: ReadInput, size: u64) -> ByteStream {
-    let reader = Box::new(ChunkReader {
-        context,
-        read,
-        size,
-    });
-    let mut feed = Feed::Waiting(Some(reader));
-    let stream = futures_util::stream::poll_fn(move |task| {
-        if let Feed::Waiting(reader) = &mut feed {
-            let (sender, receiver) = mpsc::channel(READ_AHEAD);
-            if let Some(reader) = reader.take() {
-                tokio::spawn(reader.run(sender));
+    let eof = Arc::new(AtomicBool::new(false));
+    chunked_body::<VfsError, _, _>(size, CHUNK_BYTES, move |offset, length| {
+        let (context, mut read, eof) = (context.clone(), read.clone(), eof.clone());
+        async move {
+            if eof.load(Ordering::Relaxed) {
+                return Ok(None);
             }
-            feed = Feed::Reading(receiver);
+            read.offset = offset;
+            read.length = length;
+            let chunk = drive(VfsReadOperation::new(read), &context).await?;
+            if (chunk.data.len() as u32) < length || chunk.eof {
+                eof.store(true, Ordering::Relaxed);
+            }
+            if chunk.data.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(Bytes::from(chunk.data)))
         }
-        match &mut feed {
-            Feed::Reading(receiver) => receiver.poll_recv(task),
-            Feed::Waiting(_) => Poll::Ready(None),
-        }
-    });
-    BackendStream::new(stream)
+    })
 }
 
 /// The bucket of a bucket or folder binding.
@@ -110,39 +64,24 @@ impl ArunaNfsBackend {
         (size, exists): (u64, bool),
     ) -> Result<PutObjectConfig, NfsStat4> {
         let bucket = bucket_name(binding)?;
-        let info = drive(GetBucketOperation::new(bucket.to_string()), &self.context)
-            .await
-            .map_err(|error| match error {
-                GetBucketError::NotFound => NfsStat4::Stale,
-                _ => NfsStat4::Delay,
-            })?;
-        let realm = drive(GetConfigOperation::new(self.realm_id), &self.context)
-            .await
-            .map_err(|_| NfsStat4::Delay)?;
-        let rules = BucketRules::of(&info);
-        let routing = SnapshotOperation::new(&node_routing(&self.context), info.group_id, rules);
-        let routing = drive(routing, &self.context)
-            .await
-            .map_err(|_| NfsStat4::Delay)?;
-        Ok(PutObjectConfig {
-            user_id: binding.owner,
-            group_id: info.group_id,
+        let prepare = PreparePutOperation::new(PreparePutInput {
             realm_id: self.realm_id,
             node_id: self.node_id,
-            request: PutObjectInput {
-                bucket: bucket.to_string(),
-                key: key.to_string(),
-                content_length: Some(size),
-                body: Some(body),
-            },
-            expected_checksums: Vec::new(),
-            checksum_type: None,
+            user_id: binding.owner,
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            content_length: size,
             exists,
-            version_source: None,
             preassigned_version_id: None,
-            quota_ceiling: realm.quota.effective_group_ceiling(&info.group_id),
-            routing,
-        })
+            routing: node_routing(&self.context),
+        });
+        let prepared = drive(prepare, &self.context)
+            .await
+            .map_err(|error| match error {
+                PreparePutError::BucketNotFound => NfsStat4::Stale,
+                PreparePutError::Unavailable(_) => NfsStat4::Delay,
+            })?;
+        Ok(prepared.into_config(Some(body)))
     }
 
     /// The zero-length write of a directory marker `d/`.

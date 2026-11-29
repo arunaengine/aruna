@@ -122,6 +122,9 @@ impl RecoverOperation {
         else {
             return Ok(Next::Done(None));
         };
+        if identity.refused {
+            return Ok(Next::Done(Some(Outcome::Ignored)));
+        }
         ensure_confined_path(Path::new(&identity.key)).map_err(|error| item(error.to_string()))?;
         // A name alone proves no owner where several rules read the folder.
         if identity.intent.is_none()
@@ -263,6 +266,11 @@ impl RecoverOperation {
     /// The version is absent: retires the write's intents with it, unless an alias stays.
     fn with_head(&mut self, head: Option<Ulid>) -> Turn {
         let identity = self.identity()?;
+        if identity.condition.is_conditional()
+            && head.is_some_and(|head| head > identity.version_id)
+        {
+            return Ok(Next::Done(Some(Outcome::Ignored)));
+        }
         if identity.intent.is_some() && self.alias().is_none() {
             let intents = StoredIntentsOperation::new(
                 self.run.rule.import_id,
@@ -291,11 +299,14 @@ impl RecoverOperation {
         if self.row.is_none() {
             guards.extend(shared_guards(&run, &self.object.key));
         }
-        // Older history joins below a head; a newer file becomes the head.
-        let keep_head = head.is_some_and(|head| head > version_id);
+        // Older history joins below a head; a newer file becomes the head. A conditional write
+        // never joins history behind another head and must satisfy its original guard.
+        let keep_head =
+            !identity.condition.is_conditional() && head.is_some_and(|head| head > version_id);
         let fence = Fence {
             head,
             keep_head,
+            condition: identity.condition.clone(),
             guards,
             retired,
             trail: Some(version_id),
@@ -326,6 +337,14 @@ impl RecoverOperation {
             // Another write or recovery came first; the next run looks again.
             Err(PutObjectError::HeadChanged | PutObjectError::VersionExists) => {
                 return Ok(Next::Done(Some(Outcome::Skipped)));
+            }
+            // The conditional write's original guard no longer holds; never publish it.
+            Err(PutObjectError::ObjectExists | PutObjectError::PreconditionFailed)
+                if self
+                    .identity()
+                    .is_ok_and(|id| id.condition.is_conditional()) =>
+            {
+                return Ok(Next::Done(Some(Outcome::Ignored)));
             }
             Err(error) if moved_away(&error) => return Ok(Next::Done(Some(Outcome::Ignored))),
             Err(error) => return Err(put_failure(error)),

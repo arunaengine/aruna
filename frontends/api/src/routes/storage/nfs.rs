@@ -7,8 +7,6 @@ use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::bucket_read::GetBucketOperation;
-use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::checksum::Hasher;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -18,34 +16,25 @@ use aruna_core::structs::storage::vfs::{
 };
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::VfsProtocol;
-use aruna_ops_data::replication::live_queue::{CompletePutInput, CompletePutOperation};
 use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
-use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput};
-use aruna_ops_data::vfs::admin::{
-    AdminPage, EnrollInput, HostChange, MountInput, PublishStageInput, StageAdmin,
-};
 use aruna_ops_data::vfs::{
-    BucketScopeOperation, CHUNK_BYTES, CreateMountOperation, DeleteMountOperation,
-    DeleteStageOperation, EnrollHostOperation, GetHostOperation, GetMountOperation,
-    GetStageOperation, ListHostsOperation, ListMountsOperation, ListStagesOperation,
-    PublishStageOperation, ReadCheckpointOperation, RevokeHostOperation, RotateHostOperation,
-    STATE_PAGE, VfsAccessContext, VfsError,
+    AdminPage, BucketScopeOperation, CreateMountOperation, DeleteMountOperation,
+    DeleteStageOperation, EnrollHostOperation, EnrollInput, GetHostOperation, GetMountOperation,
+    HostChange, ListHostsOperation, ListMountsOperation, ListStagesOperation, MountInput,
+    PublishStageInput, PublishStageOperation, RevokeHostOperation, RotateHostOperation, STATE_PAGE,
+    StageAdmin, VfsAccessContext, VfsError,
 };
-use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
 use aruna_ops_work::jobs::workflow::input_view::{view_bucket, view_entries, view_job};
 use aruna_runner::driver::{drive, drive_retry, node_routing};
 use axum::extract::{Path, Query, State};
 use axum::{Json, http::StatusCode};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use bytes::Bytes;
 use ed25519_dalek::pkcs8::DecodePublicKey;
 use ed25519_dalek::{Signature, VerifyingKey};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, SubjectPublicKeyInfoDer};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::mpsc::Sender;
 use ulid::Ulid;
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -848,46 +837,6 @@ pub async fn list_stages(
     Ok(Json(StagePage { items, next_cursor }))
 }
 
-/// Reads the checkpoint chunk by chunk into `sender` until `size` bytes or the first failure.
-async fn feed_checkpoint(
-    state: Arc<ServerState>,
-    (stage_id, generation, size): (Ulid, u64, u64),
-    sender: Sender<Result<Bytes, std::io::Error>>,
-) {
-    let mut offset = 0;
-    while offset < size {
-        let length = u32::try_from((size - offset).min(CHUNK_BYTES)).unwrap_or(u32::MAX);
-        let read = ReadCheckpointOperation::new(stage_id, generation, offset, length);
-        let chunk = match drive(read, &state.get_ctx()).await {
-            Ok(chunk) if chunk.data.is_empty() => {
-                Err(std::io::Error::other("the checkpoint ended early"))
-            }
-            Ok(chunk) => Ok(chunk.data),
-            Err(error) => Err(std::io::Error::other(error.to_string())),
-        };
-        let failed = chunk.is_err();
-        if let Ok(data) = &chunk {
-            offset += data.len() as u64;
-        }
-        if sender.send(chunk.map(Bytes::from)).await.is_err() || failed {
-            return;
-        }
-    }
-}
-
-/// The checkpoint image as a body; at most two chunks wait in memory.
-fn checkpoint_body(
-    state: Arc<ServerState>,
-    stage: &NfsStageRecord,
-) -> BackendStream<Result<Bytes, StreamError>> {
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
-    let image = (stage.stage_id, stage.generation, stage.logical_size);
-    tokio::spawn(feed_checkpoint(state, image, sender));
-    BackendStream::new(futures_util::stream::poll_fn(move |context| {
-        receiver.poll_recv(context)
-    }))
-}
-
 #[utoipa::path(post, path = "/data/buckets/{bucket}/nfs/stages/{stage_id}/publish", tag = "data/nfs",
     summary = "Publish a retained NFS stage",
     description = r#"Publishes a retained stage as a new object version and removes the retained row.
@@ -927,20 +876,7 @@ pub async fn publish_stage(
     let expected_head = request.expected_head.as_deref().map(parse_id).transpose()?;
     let expected_life = request.expected_life.as_deref().map(parse_id).transpose()?;
     let admin = stage_admin(&state, &auth, &bucket, request.access_key).await?;
-    let read = GetStageOperation::new(admin.clone(), stage_id);
-    let stage = drive(read, &state.get_ctx()).await.map_err(nfs_refusal)?;
-    if stage.generation != request.generation {
-        return Err(nfs_refusal(VfsError::Conflict));
-    }
-    let key = request
-        .destination_key
-        .clone()
-        .unwrap_or_else(|| stage.key.clone());
-    let body = checkpoint_body(state.clone(), &stage);
-    let mut put =
-        publish_config(&state, &auth, (&bucket, &key), (body, stage.logical_size)).await?;
-    put.exists = expected_head.is_some();
-    let group_id = put.group_id;
+    let context = state.get_ctx();
     let input = PublishStageInput {
         admin,
         stage_id,
@@ -948,67 +884,15 @@ pub async fn publish_stage(
         expected_head,
         expected_life,
         destination: request.destination_key,
+        routing: node_routing(&context),
     };
-    let operation = PublishStageOperation::new(input, put);
-    let version_id = drive(operation, &state.get_ctx())
+    let published = drive(PublishStageOperation::new(input), &context)
         .await
         .map_err(nfs_refusal)?;
-    let complete = CompletePutOperation::new(CompletePutInput {
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        auth: auth.clone(),
-        group_id,
-        bucket: bucket.clone(),
-        key: key.clone(),
-        version_id,
-        size_bytes: stage.logical_size,
-    });
-    // Replication is queued like after every write; a failed queue entry is retried later.
-    drive(complete, &state.get_ctx()).await.ok();
     Ok(Json(StagePublished {
-        version_id: version_id.to_string(),
-        key,
+        version_id: published.version_id.to_string(),
+        key: published.key,
     }))
-}
-
-/// The ordinary write of a published stage: quota ceiling and routing of the bucket's group.
-async fn publish_config(
-    state: &ServerState,
-    auth: &AuthContext,
-    (bucket, key): (&str, &str),
-    (body, size): (BackendStream<Result<Bytes, StreamError>>, u64),
-) -> ServerResult<PutObjectConfig> {
-    let context = state.get_ctx();
-    let info = drive(GetBucketOperation::new(bucket.to_string()), &context)
-        .await
-        .map_err(|_| ServerError::NotFound)?;
-    let realm = drive(GetConfigOperation::new(state.get_realm_id()), &context)
-        .await
-        .map_err(|_| ServerError::ServiceUnavailable)?;
-    let rules = BucketRules::of(&info);
-    let snapshot = SnapshotOperation::new(&node_routing(&context), info.group_id, rules);
-    let routing = drive(snapshot, &context)
-        .await
-        .map_err(|_| ServerError::ServiceUnavailable)?;
-    Ok(PutObjectConfig {
-        user_id: auth.user_id,
-        group_id: info.group_id,
-        realm_id: state.get_realm_id(),
-        node_id: state.get_node_id(),
-        request: PutObjectInput {
-            bucket: bucket.to_string(),
-            key: key.to_string(),
-            content_length: Some(size),
-            body: Some(body),
-        },
-        expected_checksums: Vec::new(),
-        checksum_type: None,
-        exists: false,
-        version_source: None,
-        preassigned_version_id: None,
-        quota_ceiling: realm.quota.effective_group_ceiling(&info.group_id),
-        routing,
-    })
 }
 
 #[utoipa::path(delete, path = "/data/buckets/{bucket}/nfs/stages/{stage_id}", tag = "data/nfs",

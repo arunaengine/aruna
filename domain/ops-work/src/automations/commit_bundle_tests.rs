@@ -22,7 +22,7 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::{CommitBundleInput, CommitBundleOperation, SaveAutomation, SaveTarget, SaveWorkflow};
-use crate::automations::AutoError;
+use crate::automations::AutomationError;
 use crate::workflows::import::Prepared;
 
 fn prepared_wir() -> Prepared {
@@ -164,7 +164,7 @@ fn rejects_bundle_conflicts() {
     let result = conflict_op.next(IoResult::Values(vec![Some(
         workflow_conflict.to_bytes().unwrap().into(),
     )]));
-    assert!(matches!(result, Err(AutoError::Conflict(_))));
+    assert!(matches!(result, Err(AutomationError::Conflict(_))));
 
     // Existing automation linked to another workflow also conflicts.
     let both_existing = sample_input(
@@ -203,7 +203,7 @@ fn rejects_bundle_conflicts() {
         Some(foreign_link_auto.to_bytes().unwrap().into()),
         None,
     ]));
-    assert!(matches!(error, Err(AutoError::Conflict(_))));
+    assert!(matches!(error, Err(AutomationError::Conflict(_))));
 
     // Existing version collision at CheckVersion conflicts cleanly.
     foreign_link_auto.workflow_id = Some(workflow_id);
@@ -218,7 +218,7 @@ fn rejects_bundle_conflicts() {
         .unwrap();
     assert!(matches!(check, Next::Call(IoCall::Read(_))));
     let collision = version_collision.next(IoResult::Values(vec![Some(vec![1].into())]));
-    assert!(matches!(collision, Err(AutoError::Conflict(_))));
+    assert!(matches!(collision, Err(AutomationError::Conflict(_))));
 }
 
 #[test]

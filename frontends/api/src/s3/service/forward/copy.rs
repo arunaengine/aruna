@@ -156,6 +156,7 @@ impl ArunaS3Service {
         target: (String, String),
         read: MemberBody,
         metadata: Option<HashMap<String, String>>,
+        create_only: bool,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let version = header(&read, "x-amz-version-id");
         let length = (read
@@ -176,6 +177,9 @@ impl ArunaS3Service {
             origin,
         };
         let mut headers = copy_headers(&metadata, length);
+        if create_only {
+            headers.push(("if-none-match".to_string(), "*".to_string()));
+        }
         headers.extend(context_header(&context)?);
         self.send_copy(user, forward, target, (headers, read.stream), version)
             .await
@@ -234,7 +238,7 @@ impl ArunaS3Service {
         forward: &Forward,
         (bucket, key): (String, String),
         source: CopySource<'_>,
-        metadata: Option<HashMap<String, String>>,
+        (metadata, create_only): (Option<HashMap<String, String>>, bool),
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (name, key_of) = (source.name.clone(), source.key.clone());
@@ -242,6 +246,9 @@ impl ArunaS3Service {
         let read = self.read_copy(source, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let mut headers = copy_headers(metadata.as_ref().unwrap_or(&read.metadata), read.info.size);
+        if create_only {
+            headers.push(("if-none-match".to_string(), "*".to_string()));
+        }
         let context = CopyContext {
             policies: read.source_policies.clone(),
             origin: version.and_then(|id| {

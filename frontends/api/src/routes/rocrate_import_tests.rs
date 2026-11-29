@@ -493,6 +493,7 @@ async fn plain_state(limits: RoCrateLimits) -> (TempDir, Arc<ServerState>, UserI
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let state = Arc::new(
         ServerState::new(
@@ -583,6 +584,7 @@ async fn blob_state(limits: RoCrateLimits) -> (TempDir, TempDir, Arc<ServerState
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let state = Arc::new(
         ServerState::new(

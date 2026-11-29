@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::hosts::{HostKind, HostRow, host_key};
 use aruna_core::applet::notices::{Notice, notice_key};
 use aruna_core::applet::record::{
@@ -14,13 +16,15 @@ use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{APPLET_HOSTS_KEYSPACE, APPLETS_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::types::{Key, KeySpace, RoleId, Value};
 use aruna_core::user::id::UserId;
 use ulid::Ulid;
 
 use super::identity::SyncIdentityOperation;
 use super::{
-    AppletAccessOperation, AppletError, Need, applet_answer, host_row, read_applet, record_rows,
+    AppletAccessOperation, AppletError, Need, applet_answer, feature_answer, feature_call,
+    host_row, read_applet, record_rows,
 };
 
 /// One change of an applet record.
@@ -127,6 +131,24 @@ impl AppletChange {
         matches!(
             self,
             Self::Approve { .. } | Self::Pause | Self::Resume | Self::TakeDown { .. }
+        )
+    }
+
+    /// Whether the change requires the `applets` feature to be enabled; cleanup stays open.
+    pub fn requires_feature(&self) -> bool {
+        matches!(
+            self,
+            Self::RequestApproval { .. }
+                | Self::Approve { .. }
+                | Self::Rollback { .. }
+                | Self::Resume
+                | Self::Embedding { enabled: true, .. }
+                | Self::Guests(Some(_))
+                | Self::AddDomain { .. }
+                | Self::AddVersion(_)
+                | Self::StartBuild { .. }
+                | Self::CaptureDraft { .. }
+                | Self::KeepDraft { .. }
         )
     }
 }
@@ -317,6 +339,7 @@ fn add_version(applet: &mut Applet, entry: VersionRef) -> Result<(), AppletError
 #[derive(Debug, PartialEq)]
 enum ChangeStep {
     Access,
+    Feature,
     Write,
     Identity,
 }
@@ -326,6 +349,7 @@ enum ChangeStep {
 #[derive(Debug, PartialEq)]
 pub struct ChangeAppletOperation {
     auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     change: Option<AppletChange>,
     expected: Option<u64>,
@@ -344,6 +368,7 @@ impl ChangeAppletOperation {
     ) -> Self {
         Self {
             auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
             applet_id,
             identity: change.moves_identity(),
             change: Some(change),
@@ -351,6 +376,28 @@ impl ChangeAppletOperation {
             local,
             step: ChangeStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
+    }
+
+    fn write_call(&mut self) -> Result<Next<Applet>, AppletError> {
+        let write = WriteChangeOperation {
+            applet_id: self.applet_id,
+            expected: self.expected,
+            change: self.change.take().ok_or(AppletError::NotFound)?,
+            actor: self.auth.user_id,
+            now_ms: 0,
+            record: None,
+            deletes: Vec::new(),
+            writes: Vec::new(),
+            checking: false,
+        };
+        let seed = self.applet_id.to_bytes();
+        self.step = ChangeStep::Write;
+        Ok(Next::Call(IoCall::retry(write, &seed)))
     }
 }
 
@@ -371,19 +418,23 @@ impl Operation for ChangeAppletOperation {
                 if applet.host_node != self.local {
                     return Err(AppletError::Elsewhere(applet.host_node));
                 }
-                let write = WriteChangeOperation {
-                    applet_id: self.applet_id,
-                    expected: self.expected,
-                    change: self.change.take().ok_or(AppletError::NotFound)?,
-                    actor: self.auth.user_id,
-                    now_ms: 0,
-                    record: None,
-                    deletes: Vec::new(),
-                    writes: Vec::new(),
-                    checking: false,
-                };
-                let seed = self.applet_id.to_bytes();
-                Ok(Next::Call(IoCall::retry(write, &seed)))
+                if self
+                    .change
+                    .as_ref()
+                    .is_some_and(AppletChange::requires_feature)
+                {
+                    self.step = ChangeStep::Feature;
+                    return Ok(Next::Call(feature_call(
+                        self.auth.realm_id,
+                        applet.group_id,
+                        &self.disabled_features,
+                    )));
+                }
+                self.write_call()
+            }
+            ChangeStep::Feature => {
+                feature_answer(result)?;
+                self.write_call()
             }
             ChangeStep::Write => {
                 let applet = result.child::<Applet, AppletError>()??;

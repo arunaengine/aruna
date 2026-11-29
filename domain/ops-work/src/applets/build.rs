@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aruna_core::applet::manifest::MAX_SITE_BYTES;
 use aruna_core::applet::record::{Applet, Lifecycle, held_bucket};
@@ -16,6 +16,7 @@ use aruna_core::structs::execution::job::input::{
     OutputSelection,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_ops_data::git::GitError;
 use aruna_ops_data::git::commit::{Tree, read_tree};
@@ -24,7 +25,7 @@ use bytes::Bytes;
 use ulid::Ulid;
 
 use super::release::{git_error, put_held};
-use super::{AppletAccessOperation, AppletError, Need};
+use super::{AppletAccessOperation, AppletError, Need, feature_answer, feature_call};
 use crate::jobs::workflow::prepare::STAGING_TAG_KEY;
 
 /// The builder reads its sources here.
@@ -51,6 +52,7 @@ pub struct Staged {
 #[derive(Debug, PartialEq)]
 enum StageStep {
     Access,
+    Feature,
     Tree,
     Bucket,
     File,
@@ -62,6 +64,7 @@ enum StageStep {
 pub struct StageOperation {
     node: GitNode,
     auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     build_id: Ulid,
     max: usize,
@@ -87,6 +90,7 @@ impl StageOperation {
         Self {
             node: node.clone(),
             auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
             applet_id,
             build_id,
             max,
@@ -100,6 +104,11 @@ impl StageOperation {
             now_ms: 0,
             step: StageStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     fn applet(&self) -> Result<&Applet, AppletError> {
@@ -160,7 +169,18 @@ impl Operation for StageOperation {
                         self.max
                     )));
                 }
-                let repository = (applet.repository)
+                let group_id = applet.group_id;
+                self.applet = Some(applet);
+                self.step = StageStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    group_id,
+                    &self.disabled_features,
+                )))
+            }
+            StageStep::Feature => {
+                feature_answer(result)?;
+                let repository = (self.applet()?.repository)
                     .ok_or_else(|| AppletError::Invalid("the applet has no repository".into()))?;
                 let (revision, root) = &self.source;
                 let read = read_tree(
@@ -170,7 +190,6 @@ impl Operation for StageOperation {
                     root,
                     Some(MAX_SITE_BYTES),
                 );
-                self.applet = Some(applet);
                 self.step = StageStep::Tree;
                 Ok(Next::Call(IoCall::child(read)))
             }

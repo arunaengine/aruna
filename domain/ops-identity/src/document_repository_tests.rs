@@ -136,6 +136,7 @@ pub async fn test_get_group() {
         graph_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
         task_handle: Some(task_handle),
         compute_handle: None,
     };

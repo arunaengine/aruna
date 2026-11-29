@@ -625,6 +625,8 @@ pub const SHARE_NAME_KEYSPACE: &str = "share_upload_names";
 /// Node-local state of the embedded file servers: boot and id counters, hosts, mounts, handles,
 /// cookies, stages and transaction receipts. Never replicated; S3 requests never write it.
 pub const NFS_STATE_KEYSPACE: &str = "nfs_state";
+/// Node-local watch tokens for unpublished file server names, cleared atomically by head writes.
+pub const VFS_WATCH_KEYSPACE: &str = "vfs_watches";
 
 /// Workflows of the registry by workflow id, with their group, visibility and version count.
 pub const WORKFLOW_KEYSPACE: &str = "workflows";
@@ -981,6 +983,7 @@ pub const KEYSPACE_CATALOG: &[&str] = &[
     WORKFLOW_CACHE_KEYSPACE,
     WORKFLOW_CRATE_KEYSPACE,
     NFS_STATE_KEYSPACE,
+    VFS_WATCH_KEYSPACE,
     AUTOMATIONS_KEYSPACE,
     AUTOMATION_RUNS_KEYSPACE,
     AUTOMATION_INTENTS_KEYSPACE,

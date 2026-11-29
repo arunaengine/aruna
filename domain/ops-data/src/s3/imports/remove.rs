@@ -795,6 +795,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let import_id = Ulid::from_parts(2, 2);
         let mut writes = record_writes(&deleting()).unwrap();
@@ -858,6 +859,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let import_id = Ulid::from_parts(2, 2);
         let intent = |mover| WriteIntent {
@@ -867,6 +869,8 @@ mod tests {
             created_by: Default::default(),
             written: None,
             mover,
+            condition: Default::default(),
+            refused: false,
         };
         let (moved, uploaded) = (intent(Some(7)), intent(None));
         let moved_key = intent_key(import_id, "raw/a.csv~X", moved.version_id);

@@ -196,6 +196,7 @@ async fn drain_keeps_timer() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     }))
     .await;
 
@@ -246,6 +247,7 @@ async fn outbox_sync_retry() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let record = aruna_ops_identity::sync::outbox::record::new_identified_record(
@@ -297,6 +299,7 @@ async fn retained_outbox_timer() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let record = aruna_ops_identity::sync::outbox::record::new_identified_record(
@@ -391,6 +394,7 @@ async fn refused_cleanup_kept() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -470,6 +474,7 @@ async fn applied_retry_kept() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -510,6 +515,7 @@ async fn refused_rearm_kept() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -544,6 +550,7 @@ fn refusing_handler() -> (tempfile::TempDir, OperationsTaskHandler, TaskHandle) 
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     (temp_dir, handler, task_handle)
@@ -596,6 +603,7 @@ async fn renewal_keeps_prompt() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let key = TaskKey::PublishRegistration;
@@ -631,6 +639,7 @@ async fn stopped_prompt_restored() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let key = TaskKey::PublishRegistration;
@@ -687,6 +696,7 @@ async fn timer_change_waits() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let key = TaskKey::RefreshBlobHolders;
@@ -745,6 +755,7 @@ async fn drain_reconcile_wakes() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -858,6 +869,7 @@ async fn drain_reconcile_summary() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -952,6 +964,7 @@ async fn drain_reconcile_config() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
 
@@ -1033,6 +1046,7 @@ async fn placement_storage_rearms() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     let before_ms = unix_timestamp_millis();

@@ -1378,6 +1378,7 @@ fn extracts_git_tools() {
     use aruna_core::effects::Effect;
     use aruna_core::operation::Operation;
     use aruna_core::outbound::{GitFetchResult, GitFetchedFile, OutboundEffect, OutboundEvent};
+    use aruna_ops_identity::realm::feature_gate::FeatureGateError;
     use std::collections::BTreeMap;
 
     let auth = AuthContext::new(
@@ -1403,10 +1404,16 @@ fn extracts_git_tools() {
             write: true,
         },
     )]);
-    let Next::Call(IoCall::Effect(effect)) = extract
-        .next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
+    assert!(matches!(
+        extract.next(IoResult::Child(ChildOutcome::new(Ok::<_, CatalogError>(
             access,
-        ))))
+        )))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let Next::Call(IoCall::Effect(effect)) = extract
+        .next(IoResult::Child(ChildOutcome::new(
+            Ok::<(), FeatureGateError>(()),
+        )))
         .unwrap()
     else {
         panic!("expected outbound git fetch");

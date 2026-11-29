@@ -98,6 +98,7 @@ fn parser_service(realm_id: RealmId, node_id: NodeId) -> (TempDir, ArunaS3Servic
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     (
         storage_dir,
@@ -226,8 +227,8 @@ fn reference_fields_present() {
 
     let fields =
         service.build_response_fields(None, None, None, Some(&bare), Some(refreshed), None);
-    let ETag::Strong(derived) = fields.e_tag.clone().expect("an etag is derived") else {
-        panic!("a derived etag is strong");
+    let ETag::Weak(derived) = fields.e_tag.clone().expect("an etag is derived") else {
+        panic!("a derived etag is weak");
     };
     assert_eq!(derived.len(), 32);
     assert_eq!(fields.last_modified, Some(refreshed.into()));
@@ -416,6 +417,7 @@ async fn put_survives_queue() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([40u8; 32]);
     let node_id = iroh::SecretKey::from_bytes(&[4u8; 32]).public();
@@ -533,6 +535,7 @@ async fn build_watch_context(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     (storage_dir, context, net)
 }
@@ -775,6 +778,7 @@ async fn refresh_failure_hidden() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let refresh = ReferenceRefresh {
         bucket: "bucket".to_string(),
@@ -888,6 +892,7 @@ fn setup_state() -> TestState {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = aruna_core::structs::identity::realm::RealmId([9u8; 32]);
 
@@ -2457,6 +2462,7 @@ async fn setup_copy_authorization(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([36u8; 32]);
     let node_id = NodeId::from_bytes(&[0u8; 32]).unwrap();
@@ -2645,6 +2651,7 @@ async fn source_policy_denied() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([37u8; 32]);
     let node_id = NodeId::from_bytes(&[0u8; 32]).unwrap();
@@ -2741,6 +2748,7 @@ async fn delete_uses_context() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([38u8; 32]);
     let node_id = NodeId::from_bytes(&[0u8; 32]).unwrap();
@@ -2916,6 +2924,7 @@ async fn delimiter_groups_results() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([2u8; 32]);
     let group_id = Ulid::generate();
@@ -2995,6 +3004,7 @@ async fn delimiter_paginates() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([3u8; 32]);
     let group_id = Ulid::generate();
@@ -3149,6 +3159,7 @@ async fn prefix_page_complete() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([33u8; 32]);
     let group_id = Ulid::generate();
@@ -3216,6 +3227,7 @@ async fn listing_counts_entries() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([34u8; 32]);
     let group_id = Ulid::generate();
@@ -3338,6 +3350,7 @@ async fn large_group_collapses() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([4u8; 32]);
     let group_id = Ulid::generate();
@@ -3423,6 +3436,7 @@ async fn reference_returns_metadata() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([5u8; 32]);
     let group_id = Ulid::generate();
@@ -3607,6 +3621,7 @@ async fn zero_max_honored() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([6u8; 32]);
     let group_id = Ulid::generate();
@@ -3673,6 +3688,7 @@ async fn start_after_prefixes() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([7u8; 32]);
     let group_id = Ulid::generate();
@@ -3749,6 +3765,7 @@ async fn listing_requires_access() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([8u8; 32]);
     let service =
@@ -3787,6 +3804,7 @@ async fn max_keys_validated() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([35u8; 32]);
     let group_id = Ulid::generate();
@@ -3849,6 +3867,7 @@ async fn listing_applies_encoding() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([36u8; 32]);
     let group_id = Ulid::generate();
@@ -3925,6 +3944,7 @@ async fn fetch_owner_group() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let realm_id = RealmId([37u8; 32]);
     let group_id = Ulid::generate();

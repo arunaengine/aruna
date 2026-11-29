@@ -365,7 +365,7 @@ fn fence_refuses_replay() {
     let version_id = child.version_id.unwrap();
 
     // Both transactions find the receipt free before the head moves, then record their id.
-    let turn = child.object_lookup_read(None);
+    let turn = child.object_lookup_read(vec![None, None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))));
     assert_eq!(child.state, PutObjectState::RowGuards);
     let turn = child.next(values(vec![None]));
@@ -378,7 +378,7 @@ fn fence_refuses_replay() {
 
     // The rerun reads the guard again and finds the other pull's receipt.
     let mut rerun = parent.publish_child();
-    rerun.object_lookup_read(None).unwrap();
+    rerun.object_lookup_read(vec![None, None]).unwrap();
     let winner: Value = Ulid::generate().to_bytes().to_vec().into();
     let turn = rerun.next(values(vec![Some(winner)]));
     assert_eq!(turn.err(), Some(PutObjectError::FenceTaken));
@@ -404,7 +404,7 @@ fn fence_rows_follow() {
         .with_deletes(vec![(space.clone(), watch.clone())]);
     let operation = PutObjectOperation::new(config()).with_row_fence(fence);
     let mut child = publisher(operation, hashed(test_location(UserId::default())));
-    let turn = child.object_lookup_read(None);
+    let turn = child.object_lookup_read(vec![None, None]);
     assert_eq!(written(&turn).last().unwrap().0, BLOB_HEAD_KEYSPACE);
     let turn = child.write_cleanup_row();
     assert_eq!(written(&turn)[0].1, marker);
@@ -426,7 +426,7 @@ fn life_fences_write() {
         let operation = PutObjectOperation::new(config()).with_expected_life(expected);
         let mut child = publisher(operation, hashed(test_location(UserId::default())));
         let row = head.map(|head| Value::from(head.to_bytes().unwrap()));
-        child.object_lookup_read(row).err()
+        child.object_lookup_read(vec![row, None]).err()
     };
     assert_eq!(lookup(Some(life), Some(&head)), None);
     assert_eq!(lookup(None, None), None);
@@ -457,7 +457,7 @@ fn life_names_head() {
         let mut child = publisher(operation, hashed(test_location(UserId::default())));
         child.output = child.written_location.clone();
         child.new_blob = true;
-        let turn = child.object_lookup_read(existing.clone());
+        let turn = child.object_lookup_read(vec![existing.clone(), None]);
         let turn = match existing {
             Some(_) => child.liveness_read(None),
             None => turn,
@@ -500,7 +500,7 @@ fn joint(source: SourceDelete) -> (PutObjectOperation, Turn) {
     let mut child = publisher(operation, hashed(test_location(UserId::default())));
     child.output = child.written_location.clone();
     child.new_blob = true;
-    let turn = child.object_lookup_read(None);
+    let turn = child.object_lookup_read(vec![None, None]);
     (child, turn)
 }
 
@@ -513,10 +513,16 @@ fn source_delete_joins() {
         [
             PURGE_FENCE_KEYSPACE,
             BLOB_HEAD_KEYSPACE,
-            aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE
+            aruna_core::keyspaces::BUCKET_CREATION_KEYSPACE,
+            aruna_core::keyspaces::VFS_WATCH_KEYSPACE,
         ]
     );
-    let turn = child.next(values(vec![None, Some(pointer_row(2, Some(3))), None]));
+    let turn = child.next(values(vec![
+        None,
+        Some(pointer_row(2, Some(3))),
+        None,
+        None,
+    ]));
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
     let turn = child.next(values(vec![Some(source_version())]));
     assert_eq!(written(&turn).last().unwrap().0, BLOB_HEAD_KEYSPACE);
@@ -547,7 +553,7 @@ fn source_change_aborts() {
     // Another life, another version or no live source refuses the destination too.
     let refused = |head: Option<Value>| {
         let (mut child, _) = joint(source_delete());
-        child.next(values(vec![None, head, None])).err()
+        child.next(values(vec![None, head, None, None])).err()
     };
     let changed = Some(PutObjectError::HeadChanged);
     assert_eq!(refused(Some(pointer_row(2, Some(4)))), changed);
@@ -557,7 +563,12 @@ fn source_change_aborts() {
     // A head whose version row is a marker is no live source either.
     let (mut child, _) = joint(source_delete());
     child
-        .next(values(vec![None, Some(pointer_row(2, Some(3))), None]))
+        .next(values(vec![
+            None,
+            Some(pointer_row(2, Some(3))),
+            None,
+            None,
+        ]))
         .unwrap();
     let deleted = BlobVersion::deleted(std::time::SystemTime::UNIX_EPOCH, UserId::default());
     let deleted = Some(Value::from(deleted.to_bytes().unwrap()));
@@ -576,7 +587,7 @@ fn range_guard_hosted() {
     let operation = PutObjectOperation::new(config()).with_row_fence(fence);
     let location = hashed(test_location(UserId::default()));
     let mut child = publisher(operation, location.clone());
-    let turn = child.object_lookup_read(None);
+    let turn = child.object_lookup_read(vec![None, None]);
     assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
     let live = (Key::from(b"mybucket/d/x".to_vec()), pointer_row(2, Some(3)));
     let page = IoResult::Page {
@@ -594,7 +605,7 @@ fn range_guard_hosted() {
     let mut child = publisher(operation, location);
     child.output = child.written_location.clone();
     child.new_blob = true;
-    child.object_lookup_read(None).unwrap();
+    child.object_lookup_read(vec![None, None]).unwrap();
     let marker = (Key::from(b"mybucket/d/y".to_vec()), pointer_row(2, None));
     let page = IoResult::Page {
         rows: vec![marker],
@@ -652,7 +663,7 @@ fn marker_joins_publish() {
         child
     };
     let mut created = child(&marker);
-    let turn = created.marker_rows_read(vec![Some(pointer_row(2, None)), None]);
+    let turn = created.marker_rows_read(vec![Some(pointer_row(2, None)), None, None]);
     let rows = written(&turn);
     let head = rows
         .iter()
@@ -669,7 +680,7 @@ fn marker_joins_publish() {
     let turn = created.next(IoResult::Done);
     assert!(matches!(turn, Ok(Next::Call(IoCall::AddUsage { .. }))));
     let mut kept = child(&marker);
-    let turn = kept.marker_rows_read(vec![Some(pointer_row(2, Some(4))), None]);
+    let turn = kept.marker_rows_read(vec![Some(pointer_row(2, Some(4))), None, None]);
     assert_eq!(written(&turn)[0].0, BLOB_CLEANUP_KEYSPACE);
     assert!(kept.marker_skipped);
 }
@@ -694,6 +705,35 @@ fn writes_before_commit() {
             owner: WriteOwner::Blob { blake3, .. },
         } if blake3 == [7u8; 32] && observed == location
     ));
+}
+
+#[test]
+fn watch_delete_joins() {
+    // A present watch row is deleted inside the publish transaction, committed heads emit
+    // ObserveHeads, and abort only observes when rollback is not confirmed.
+    let location = hashed(test_location(UserId::default()));
+    let mut child = publisher(PutObjectOperation::new(config()), location.clone());
+    child.output = Some(location);
+    child.new_blob = true;
+    child
+        .object_lookup_read(vec![None, Some(Value::from(Vec::new()))])
+        .unwrap();
+    let delete = child.write_cleanup_row().unwrap();
+    assert_eq!(child.state, PutObjectState::DeleteWatches);
+    assert_eq!(
+        delete,
+        Next::Call(IoCall::Delete(vec![
+            crate::s3::watch_entry("mybucket", "some-file.txt").unwrap()
+        ]))
+    );
+    let Next::Then { calls, .. } = child.finish_publish().unwrap() else {
+        panic!("expected post-commit calls");
+    };
+    let expected = crate::s3::observe_heads("mybucket", vec!["some-file.txt".to_string()]).unwrap();
+    assert!(calls.contains(&expected));
+    assert_eq!(child.abort(), vec![expected]);
+    child.rolled_back();
+    assert!(child.abort().is_empty());
 }
 
 #[test]
@@ -844,6 +884,7 @@ pub async fn test_put_object() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     // Jesus, Take the Wheel!
     let result = drive(put_operation, &context).await.unwrap();
@@ -1101,6 +1142,7 @@ pub async fn deduplicates_blob() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let data = b"hello, world!";
@@ -1286,6 +1328,7 @@ async fn setup_two_backends(temp_root: &str) -> (DriverContext, String, String) 
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         },
         hot_root,
         cold_root,
@@ -1568,6 +1611,7 @@ pub async fn overwrite_retains_index() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let realm_id = RealmId::from_bytes([1u8; 32]);
@@ -1754,6 +1798,7 @@ async fn mismatch_cleans_blob() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let data = b"hello, world!";
@@ -1817,7 +1862,7 @@ fn existing_location_kept() {
     let output = hashed(test_location(config.user_id));
     let mut child = publishing(config, output);
     child.new_blob = false;
-    let turn = child.object_lookup_read(None);
+    let turn = child.object_lookup_read(vec![None, None]);
     let spaces: Vec<_> = written(&turn)
         .iter()
         .map(|(space, ..)| space.as_str())
@@ -1859,7 +1904,7 @@ fn generation_increments() {
     let version_id = child.version_id.unwrap();
     let existing = CurrentVersionPointer::new_with_generation(Ulid::generate(), 4);
 
-    let turn = child.object_lookup_read(Some(existing.to_bytes().unwrap().into()));
+    let turn = child.object_lookup_read(vec![Some(existing.to_bytes().unwrap().into()), None]);
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
 
     let turn = child.liveness_read(None);
@@ -1929,7 +1974,7 @@ fn history_keeps_head() {
     child.new_blob = true;
     let head = CurrentVersionPointer::new_with_generation(Ulid::generate(), 4);
     child
-        .object_lookup_read(Some(head.to_bytes().unwrap().into()))
+        .object_lookup_read(vec![Some(head.to_bytes().unwrap().into()), None])
         .unwrap();
     let live = BlobVersion::materialized(
         [9; 32],
@@ -1961,7 +2006,12 @@ fn history_keeps_head() {
         logical_bytes: 7,
         ..Default::default()
     };
-    assert_eq!(deltas[0].1, expected);
+    let group_key = aruna_core::structs::storage::usage::usage_group_key(child.config.group_id);
+    let (_, group_delta) = deltas
+        .iter()
+        .find(|(key, _)| key.as_ref() == group_key.as_slice())
+        .expect("group usage delta");
+    assert_eq!(*group_delta, expected);
 
     // A version that appeared meanwhile is never overwritten.
     let turn = child.history_read(Some(live.to_bytes().unwrap().into()));
@@ -3075,6 +3125,7 @@ async fn fjall_context(root: &Path) -> DriverContext {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     }
 }
 

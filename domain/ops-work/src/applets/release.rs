@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::manifest::{
     LOCKFILE, MAX_SITE_BYTES, ManifestFile, SOURCE_MAP, VersionManifest, content_type,
     lockfile_packages,
@@ -13,6 +15,7 @@ use aruna_core::git::{GitNode, StoredObject};
 use aruna_core::operation::Operation;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_ops_data::git::GitError;
 use aruna_ops_data::git::commit::{Tree, read_tree};
@@ -22,7 +25,7 @@ use sha2::Digest;
 use ulid::Ulid;
 
 use super::change::{AppletChange, WriteChangeOperation};
-use super::{AppletAccessOperation, AppletError, Need};
+use super::{AppletAccessOperation, AppletError, Need, feature_answer, feature_call};
 
 /// Where the files of a release come from.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +42,7 @@ pub enum Source {
 #[derive(Debug, PartialEq)]
 enum ReleaseStep {
     Access,
+    Feature,
     Tree,
     Bucket,
     File,
@@ -52,6 +56,7 @@ enum ReleaseStep {
 pub struct ReleaseOperation {
     node: GitNode,
     auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     source: Option<Source>,
     applet: Option<Applet>,
@@ -70,6 +75,7 @@ impl ReleaseOperation {
         Self {
             node: node.clone(),
             auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
             applet_id,
             source: Some(source),
             applet: None,
@@ -82,6 +88,11 @@ impl ReleaseOperation {
             now_ms: 0,
             step: ReleaseStep::Access,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     fn applet(&self) -> Result<&Applet, AppletError> {
@@ -259,8 +270,18 @@ impl Operation for ReleaseOperation {
                     return Err(AppletError::Elsewhere(applet.host_node));
                 }
                 self.version = applet.next_version();
-                let repository = applet.repository;
+                let group_id = applet.group_id;
                 self.applet = Some(applet);
+                self.step = ReleaseStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    group_id,
+                    &self.disabled_features,
+                )))
+            }
+            ReleaseStep::Feature => {
+                feature_answer(result)?;
+                let repository = self.applet()?.repository;
                 match self
                     .source
                     .take()

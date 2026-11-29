@@ -10,7 +10,7 @@ Remote paths are written bucket/key or s3://bucket/key. For cp and sync, the sou
 direction: an existing local source uploads, any other source downloads. A bucket name that \
 exists on several nodes needs --node.
 
-Sign in with a token from the portal (Settings, API sessions):
+Sign in with a Bearer token from the portal (Settings, Access, Sign-ins):
   aruna-cli login --api https://node.example --token <TOKEN>
 Scripts may skip login and set ARUNA_API and ARUNA_TOKEN instead.";
 
@@ -77,6 +77,8 @@ pub enum Command {
     Cp(CopyArgs),
     /// Copy what differs between a local folder and bucket/prefix, in one direction.
     Sync(SyncArgs),
+    /// Mount a bucket locally over an HTTPS SMB tunnel, or Windows Cloud Files on Windows.
+    Mount(MountArgs),
     /// S3 credentials for other tools.
     #[command(subcommand)]
     S3(S3Command),
@@ -95,7 +97,7 @@ pub enum Command {
 
 #[derive(Debug, Args)]
 pub struct LoginArgs {
-    /// A realm token or API session token; read from standard input when omitted.
+    /// A Bearer token from Settings, Access, Sign-ins; read from standard input when omitted.
     #[arg(long, env = "ARUNA_LOGIN_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     /// The realm website for share links; defaults to the API's origin.
@@ -563,6 +565,50 @@ pub struct ShareArgs {
     pub folder: bool,
 }
 
+/// Mount backend selected for `aruna-cli mount`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum MountDriver {
+    /// Choose the best driver for this OS and mount target.
+    #[default]
+    Auto,
+    /// Local loopback SMB 3.1.1 proxy tunneled over HTTPS WebSocket.
+    Smb,
+    /// Native Windows Cloud Files sync root backed by S3 (Windows only).
+    CloudFiles,
+}
+
+#[derive(Debug, Args)]
+pub struct MountArgs {
+    /// Bucket or bucket/prefix to mount, such as data or data/raw/.
+    pub target: String,
+    /// Local mount folder, or a Windows drive letter such as Z: for SMB.
+    pub mountpoint: Option<PathBuf>,
+    /// Mount backend to run.
+    #[arg(long, value_enum, default_value_t = MountDriver::Auto)]
+    pub driver: MountDriver,
+    /// Local loopback TCP port for the SMB tunnel (0 picks a free port).
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+    /// Mount read-only, enforced server-side on the SMB tunnel and locally by Cloud Files.
+    #[arg(long)]
+    pub read_only: bool,
+    /// S3 access key for mount authentication; mints a scoped temporary key when omitted.
+    /// Automatic mounts pass credentials in-process or over private stdin/file descriptors.
+    #[arg(long, env = "ARUNA_MOUNT_ACCESS_KEY", requires = "secret_key")]
+    pub access_key: Option<String>,
+    /// S3 secret key paired with --access-key.
+    #[arg(
+        long,
+        env = "ARUNA_MOUNT_SECRET_KEY",
+        hide_env_values = true,
+        requires = "access_key"
+    )]
+    pub secret_key: Option<String>,
+    /// Start the tunnel or provider without invoking the OS mount helper.
+    #[arg(long)]
+    pub no_mount: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,5 +800,31 @@ mod tests {
                 command: Some(GroupsCommand::Members { .. })
             }
         ));
+    }
+
+    #[test]
+    fn parses_mount_options() {
+        let cli = parse(&[
+            "mount",
+            "data/raw/",
+            "Z:",
+            "--driver",
+            "cloud-files",
+            "--port",
+            "14450",
+            "--read-only",
+            "--no-mount",
+        ])
+        .unwrap();
+        let Command::Mount(args) = cli.command else {
+            panic!("expected mount");
+        };
+        assert_eq!(args.target, "data/raw/");
+        assert_eq!(args.mountpoint, Some(PathBuf::from("Z:")));
+        assert_eq!(args.driver, MountDriver::CloudFiles);
+        assert_eq!(args.port, 14450);
+        assert!(args.read_only);
+        assert!(args.no_mount);
+        assert!(parse(&["mount", "data", "--access-key", "AK1"]).is_err());
     }
 }

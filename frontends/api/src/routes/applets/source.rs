@@ -264,7 +264,8 @@ pub async fn release_version(
         revision: body.revision.unwrap_or_else(|| "main".to_string()),
         root: body.root.unwrap_or_default(),
     };
-    let release = ReleaseOperation::new(&git_node(&state), &auth, applet, source);
+    let release = ReleaseOperation::new(&git_node(&state), &auth, applet, source)
+        .with_disabled_features(state.disabled_features());
     let entry = drive(release, &state.get_ctx())
         .await
         .map_err(applet_error)?;
