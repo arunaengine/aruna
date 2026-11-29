@@ -83,8 +83,15 @@ impl Operation for ReadTableOperation {
 pub struct ListTablesOperation {
     group_id: Option<GroupId>,
     after: Option<Key>,
+    step: ListStep,
     names: Vec<String>,
     next: Option<Key>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ListStep {
+    Index,
+    Registrations,
 }
 
 fn unnamed() -> ConversionError {
@@ -109,6 +116,7 @@ impl ListTablesOperation {
         Ok(Self {
             group_id,
             after: after.map(Key::from),
+            step: ListStep::Index,
             names: Vec::new(),
             next: None,
         })
@@ -118,6 +126,11 @@ impl ListTablesOperation {
 impl Operation for ListTablesOperation {
     type Output = TablePage;
     type Error = ReadTableError;
+
+    /// The index page and the registrations it names come from one snapshot.
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
 
     fn first(&mut self) -> Result<Next<TablePage>, ReadTableError> {
         let (space, prefix) = match self.group_id {
@@ -142,7 +155,7 @@ impl Operation for ListTablesOperation {
             }
             return Ok(Next::Done((page, next.map(hex::encode))));
         };
-        if self.names.is_empty() && self.next.is_none() {
+        if self.step == ListStep::Index {
             let (rows, next) = result.page()?;
             self.next = next;
             for (key, _) in rows {
@@ -150,6 +163,7 @@ impl Operation for ListTablesOperation {
                 self.names.push(name.to_string());
             }
             if !self.names.is_empty() {
+                self.step = ListStep::Registrations;
                 let reads = (self.names.iter())
                     .map(|name| (TABLE_BUCKET_KEYSPACE.to_string(), bucket_key(name).into()));
                 return Ok(Next::Call(IoCall::Read(reads.collect())));
@@ -157,9 +171,13 @@ impl Operation for ListTablesOperation {
             let next = self.next.take();
             return Ok(Next::Done((Vec::new(), next.map(hex::encode))));
         }
-        let rows = std::mem::take(&mut self.names)
-            .into_iter()
-            .zip(result.values()?);
+        let values = result.values()?;
+        if values.len() != self.names.len() {
+            return Err(ReadTableError::Unreadable(
+                "the registration read answered another shape".into(),
+            ));
+        }
+        let rows = std::mem::take(&mut self.names).into_iter().zip(values);
         let mut page = Vec::new();
         // An index row whose registration is gone names a bucket deleted meanwhile.
         for (name, row) in rows {

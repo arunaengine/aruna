@@ -291,3 +291,23 @@ fn retirements_dropped() {
     assert_eq!(drop.first(), Ok(Next::Call(IoCall::Delete(rows))));
     assert_eq!(drop.next(IoResult::Done), Ok(Next::Done(())));
 }
+
+#[test]
+fn listings_read_snapshots() {
+    // A listing reads in one snapshot and refuses a registration read of another shape.
+    let group = ulid::Ulid(7);
+    let mut list = ListTablesOperation::new(Some(group), None).unwrap();
+    assert_eq!(list.transaction(), TransactionMode::ReadSnapshot);
+    list.first().unwrap();
+    let index = vec![
+        (group_key(group, "a"), vec![]),
+        (group_key(group, "b"), vec![]),
+    ];
+    list.next(page(index, None)).unwrap();
+    assert_eq!(list.step, ListStep::Registrations);
+    let short = list.next(IoResult::Values(vec![row(&registration())]));
+    assert!(
+        matches!(short, Err(ReadTableError::Unreadable(_))),
+        "{short:?}"
+    );
+}
