@@ -36,6 +36,7 @@ pub mod sharding;
 pub mod source_keep;
 pub mod status;
 pub mod status_view;
+pub mod stored_result;
 pub mod sweeps;
 pub mod table_sweep;
 pub mod unpinned;
