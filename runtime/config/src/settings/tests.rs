@@ -826,6 +826,7 @@ fn vfs_off_default() {
 fn vfs_keys_parse() {
     let vfs = parse(&[
         ("ARUNA_VFS_SMB_LISTEN_ADDR", "0.0.0.0:445"),
+        ("ARUNA_VFS_SMB_TUNNEL", "enabled"),
         ("ARUNA_VFS_NFS_LISTEN_ADDR", "0.0.0.0:2049"),
         ("ARUNA_VFS_NFS_CERTIFICATE_PATH", "/tls/nfs.pem"),
         ("ARUNA_VFS_NFS_KEY_PATH", "/tls/nfs.key"),
@@ -843,6 +844,7 @@ fn vfs_keys_parse() {
         vfs,
         VfsSettings {
             smb_listen_addr: Some("0.0.0.0:445".parse().unwrap()),
+            smb_tunnel: true,
             nfs_listen_addr: Some("0.0.0.0:2049".parse().unwrap()),
             nfs_certificate: Some(PathBuf::from("/tls/nfs.pem")),
             nfs_key: Some(PathBuf::from("/tls/nfs.key")),
@@ -856,6 +858,14 @@ fn vfs_keys_parse() {
             peer_connections: 6,
             principal_operations: 7,
         }
+    );
+    let tunnel_only = parse(&[("ARUNA_VFS_SMB_TUNNEL", "enabled")]).unwrap().vfs;
+    assert!(tunnel_only.enabled());
+    assert!(tunnel_only.smb_tunnel);
+    assert_eq!(tunnel_only.smb_listen_addr, None);
+    assert_eq!(
+        tunnel_only.stage_dir,
+        Some(PathBuf::from("/tmp/aruna-settings/vfs-stage"))
     );
     let staged = parse(&[
         ("ARUNA_VFS_SMB_LISTEN_ADDR", "127.0.0.1:4445"),
@@ -892,6 +902,7 @@ fn nfs_needs_tls() {
 #[test]
 fn vfs_rejects_values() {
     for (key, value) in [
+        ("ARUNA_VFS_SMB_TUNNEL", "yes"),
         ("ARUNA_VFS_NFS_CERTIFICATE_PATH", "/tls/nfs.pem"),
         ("ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT", "enabled"),
         ("ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT", "yes"),

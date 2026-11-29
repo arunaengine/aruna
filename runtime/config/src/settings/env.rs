@@ -428,7 +428,7 @@ pub(super) fn socket_env(
         .transpose()
 }
 
-pub(super) fn cleartext_env(env: &dyn SettingsEnv, key: &'static str) -> Result<bool, SetupError> {
+pub(super) fn toggle_env(env: &dyn SettingsEnv, key: &'static str) -> Result<bool, SetupError> {
     let Some(value) = optional_nonempty_env(env, key)? else {
         return Ok(false);
     };

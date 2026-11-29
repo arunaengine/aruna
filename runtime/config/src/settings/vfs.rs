@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use super::SettingsEnv;
 use super::env::{
     invalid_config_value, optional_nonempty_env, positive_u32_env, positive_u64_env, socket_env,
-    cleartext_env,
+    toggle_env,
 };
 use crate::SetupError;
 
@@ -17,6 +17,8 @@ use crate::SetupError;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VfsSettings {
     pub smb_listen_addr: Option<SocketAddr>,
+    /// Serves the embedded SMB server over the authenticated REST WebSocket tunnel.
+    pub smb_tunnel: bool,
     pub nfs_listen_addr: Option<SocketAddr>,
     pub nfs_certificate: Option<PathBuf>,
     pub nfs_key: Option<PathBuf>,
@@ -42,6 +44,7 @@ impl Default for VfsSettings {
     fn default() -> Self {
         Self {
             smb_listen_addr: None,
+            smb_tunnel: false,
             nfs_listen_addr: None,
             nfs_certificate: None,
             nfs_key: None,
@@ -59,9 +62,9 @@ impl Default for VfsSettings {
 }
 
 impl VfsSettings {
-    /// Whether either file-sharing listener is on.
+    /// Whether an SMB listener, SMB WebSocket tunnel or NFS listener is on.
     pub fn enabled(&self) -> bool {
-        self.smb_listen_addr.is_some() || self.nfs_listen_addr.is_some()
+        self.smb_listen_addr.is_some() || self.smb_tunnel || self.nfs_listen_addr.is_some()
     }
 
     /// Checks the values together: every limit is positive, a group fits in the node stage,
@@ -150,10 +153,11 @@ pub(super) fn vfs_env(
     let file = |key| Ok::<_, SetupError>(optional_nonempty_env(env, key)?.map(PathBuf::from));
     let mut vfs = VfsSettings {
         smb_listen_addr: socket_env(env, "ARUNA_VFS_SMB_LISTEN_ADDR")?,
+        smb_tunnel: toggle_env(env, "ARUNA_VFS_SMB_TUNNEL")?,
         nfs_listen_addr: socket_env(env, "ARUNA_VFS_NFS_LISTEN_ADDR")?,
         nfs_certificate: file("ARUNA_VFS_NFS_CERTIFICATE_PATH")?,
         nfs_key: file("ARUNA_VFS_NFS_KEY_PATH")?,
-        nfs_loopback_cleartext: cleartext_env(env, "ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT")?,
+        nfs_loopback_cleartext: toggle_env(env, "ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT")?,
         stage_dir: file("ARUNA_VFS_STAGE_DIR")?,
         node_stage_bytes: positive_u64_env(
             env,
