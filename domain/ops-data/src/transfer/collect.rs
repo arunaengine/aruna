@@ -211,8 +211,15 @@ enum Step {
     Ledger,
     Retired,
     Versions,
-    Purge(Option<(String, Option<ulid::Ulid>)>),
+    Purge,
     Drop,
+}
+
+/// Where a version listing goes on: after this version of this key.
+#[derive(Debug, PartialEq)]
+struct Cursor {
+    key: String,
+    version: Option<ulid::Ulid>,
 }
 
 /// Collects one table of a table bucket, also one dropped meanwhile, page by page.
@@ -228,6 +235,9 @@ pub struct CollectTableOperation {
     ledger: Ledger,
     pending: VecDeque<String>,
     report: CollectReport,
+    /// The unkept versions of the page before, purged once the next page is listed.
+    held: Vec<MembershipQuery>,
+    after: Option<Cursor>,
 }
 
 type Turn = Result<Next<CollectReport>, CollectError>;
@@ -244,6 +254,8 @@ impl CollectTableOperation {
             ledger: Ledger::default(),
             pending: VecDeque::new(),
             report: CollectReport::default(),
+            held: Vec::new(),
+            after: None,
         }
     }
 
@@ -298,25 +310,29 @@ impl CollectTableOperation {
         self.call(Step::Retired, call)
     }
 
-    fn versions(&mut self, markers: Option<(String, Option<ulid::Ulid>)>) -> Turn {
-        let (key_marker, version_id_marker) = markers.unzip();
+    fn versions(&mut self, after: Option<Cursor>) -> Turn {
+        let (key_marker, version_id_marker) = match after {
+            Some(cursor) => (Some(cursor.key), cursor.version),
+            None => (None, None),
+        };
         let list = ListVersionsOperation::new(ListVersionsInput {
             bucket: self.scope.bucket.clone(),
             prefix: Some(self.path()),
             delimiter: None,
             key_marker,
-            version_id_marker: version_id_marker.flatten(),
+            version_id_marker,
             max_keys: None,
         });
         self.call(Step::Versions, IoCall::child(list))
     }
 
-    /// Purges the old unkept versions of one page under the pointer head fence.
+    /// Holds a page's unkept versions until the page after it is listed, so no purged version
+    /// ever serves as the cursor of a listing; the held page of before is purged now.
     fn page_read(&mut self, page: ListVersionsResult) -> Turn {
         let next = (page.is_truncated)
             .then(|| {
-                page.next_key_marker
-                    .map(|key| (key, page.next_version_marker))
+                let version = page.next_version_marker;
+                page.next_key_marker.map(|key| Cursor { key, version })
             })
             .flatten();
         let pointer = self.pointer();
@@ -326,18 +342,33 @@ impl CollectTableOperation {
             protected: &self.protected,
             roots: &roots,
         };
-        let Selection {
-            candidates,
-            retained,
-        } = select(page.items, &kept, self.grace());
+        let selection = select(page.items, &kept, self.grace());
         self.ledger.roots = roots;
-        self.report.retained += retained;
-        if candidates.is_empty() {
-            return match next {
-                Some(markers) => self.versions(Some(markers)),
-                None => self.drop_matured(),
-            };
+        self.report.retained += selection.retained;
+        let held = std::mem::replace(&mut self.held, selection.candidates);
+        self.after = next;
+        match held.is_empty() {
+            true => self.go_on(),
+            false => self.purge(held),
         }
+    }
+
+    /// Lists the next page, or once none is left purges the last held page and drops the
+    /// matured ledger rows.
+    fn go_on(&mut self) -> Turn {
+        if let Some(cursor) = self.after.take() {
+            return self.versions(Some(cursor));
+        }
+        let held = std::mem::take(&mut self.held);
+        match held.is_empty() {
+            true => self.drop_matured(),
+            false => self.purge(held),
+        }
+    }
+
+    /// Purges `candidates` under the pointer head fence.
+    fn purge(&mut self, candidates: Vec<MembershipQuery>) -> Turn {
+        let pointer = self.pointer();
         let head_key = BlobHeadKey::new(&self.scope.bucket, &pointer).to_bytes();
         let head_key = head_key.map_err(|error| CollectError::Decoding(error.to_string()))?;
         let (realm_id, node_id) = self.collect.ids;
@@ -358,7 +389,7 @@ impl CollectTableOperation {
                 incarnation: self.scope.incarnation,
             }),
         });
-        self.call(Step::Purge(next), IoCall::child(purge))
+        self.call(Step::Purge, IoCall::child(purge))
     }
 
     fn purged(
@@ -472,14 +503,11 @@ impl Operation for CollectTableOperation {
                 let page = result.child::<ListVersionsResult, ListVersionsError>();
                 self.page_read(page.map_err(retry)?.map_err(retry)?)
             }
-            Step::Purge(next) => {
+            Step::Purge => {
                 let outcomes =
                     result.child::<Vec<(MembershipQuery, PurgeOutcome)>, PurgeVersionsError>();
                 self.purged(outcomes.map_err(retry)?.map_err(retry)?)?;
-                match next {
-                    Some(markers) => self.versions(Some(markers)),
-                    None => self.drop_matured(),
-                }
+                self.go_on()
             }
             Step::Drop => {
                 let dropped = result.child::<(), ReadTableError>().map_err(retry)?;

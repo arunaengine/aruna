@@ -306,6 +306,38 @@ fn pointer_outages_retry() {
     assert!(matches!(failed, Err(CollectError::Retry(_))), "{failed:?}");
 }
 
+fn page(items: Vec<ListVersionsItem>, after: Option<(&str, u8)>) -> IoResult {
+    answer::<_, ListVersionsError>(Ok(ListVersionsResult {
+        items,
+        common_prefixes: Vec::new(),
+        is_truncated: after.is_some(),
+        next_key_marker: after.map(|(key, _)| key.to_string()),
+        next_version_marker: after.map(|(_, id)| Ulid::from_bytes([id; 16])),
+    }))
+}
+
+#[test]
+fn boundary_versions_wait() {
+    // The page that ends on an old version lists the next page before it purges, so that
+    // version still marks where the listing goes on.
+    let now = 10 * HOUR;
+    let key = "_tables/ns/t/data/a.parquet";
+    let mut operation = collection();
+    listing(&mut operation);
+    let first = vec![version(key, 2, false, 5 * HOUR, now)];
+    let listed = operation.next(page(first, Some((key, 2))));
+    assert!(matches!(listed, Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(operation.step, Step::Versions);
+    let second = vec![version(key, 1, false, 5 * HOUR, now)];
+    operation.next(page(second, None)).unwrap();
+    assert_eq!(operation.step, Step::Purge);
+    assert_eq!(keys(&operation.held), [key]);
+    operation.next(purged(PurgeOutcome::Purged)).unwrap();
+    assert_eq!(operation.step, Step::Purge);
+    operation.next(purged(PurgeOutcome::Purged)).unwrap();
+    assert_eq!(operation.step, Step::Drop);
+}
+
 #[test]
 fn failed_deletes_stop() {
     // A delete that failed ends the pass at once, before the matured ledger rows go, and is
