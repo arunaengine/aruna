@@ -289,6 +289,53 @@ fn taken_reads_rules() {
     assert!(paths.contains("raw/a"));
 }
 
+// A refused write's intent takes only the path its bytes reached; one without a hash leaves
+// the path to an independent file.
+#[test]
+fn unused_intents_free() {
+    let other = SharedRule {
+        rule: rule(),
+        earlier: Vec::new(),
+        discovery: Vec::new(),
+    };
+    let import_id = other.rule.import_id;
+    let listed = [object("raw/a"), object("raw/b"), object("raw/c")];
+    let mut taken = TakenPathsOperation::new(&[other], &listed);
+    taken.first().unwrap();
+    let iter = |values| {
+        IoResult::Event(Box::new(Event::Storage(StorageEvent::IterResult {
+            values,
+            next_start_after: None,
+        })))
+    };
+    taken.next(iter(Vec::new())).unwrap();
+    let id = Ulid::from_parts(7, 7);
+    let row = |path: &str, refused: bool, written: Option<[u8; 32]>| {
+        let intent = WriteIntent {
+            key: format!("in/{path}"),
+            version_id: id,
+            backend: BackendRef::Group(rule().backend_id),
+            created_by: Default::default(),
+            written,
+            mover: None,
+            condition: Default::default(),
+            refused,
+        };
+        let key = aruna_core::structs::storage::backend_import::intent_key(import_id, path, id);
+        (key, Value::from(intent.to_bytes().unwrap()))
+    };
+    let rows = vec![
+        row("raw/a", true, None),
+        row("raw/b", true, Some([1; 32])),
+        row("raw/c", false, None),
+    ];
+    let Ok(Next::Done(paths)) = taken.next(iter(rows)) else {
+        panic!("expected the taken paths");
+    };
+    let expected: HashSet<String> = ["raw/b", "raw/c"].map(str::to_string).into();
+    assert_eq!(paths, expected);
+}
+
 // A removed rule ends the job for good; an unreadable row only retries it.
 #[test]
 fn prepare_ends_run() {

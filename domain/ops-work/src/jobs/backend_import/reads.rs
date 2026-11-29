@@ -756,7 +756,7 @@ impl Operation for TakenPathsOperation {
         let last = (self.bounds.as_ref()).map_or("", |(_, last)| last.as_str());
         let intents = TAKEN_SPACES[self.space] == IMPORT_INTENT_KEYSPACE;
         let mut past = false;
-        for (key, _) in values {
+        for (key, value) in values {
             let rest = key.get(16..).unwrap_or_default();
             // An intent key ends in a zero byte and the 16 bytes of its version id.
             let path = match intents {
@@ -767,7 +767,11 @@ impl Operation for TakenPathsOperation {
             };
             let path = std::str::from_utf8(path).unwrap_or_default();
             past |= path > last;
-            if self.wanted.contains(path) {
+            // A refused write that never reached this path holds no file there.
+            let unused = intents
+                && WriteIntent::from_bytes(value.as_ref())
+                    .is_ok_and(|intent| intent.refused && intent.written.is_none());
+            if !unused && self.wanted.contains(path) {
                 self.taken.insert(path.to_string());
             }
         }
