@@ -454,3 +454,226 @@ fn system_failure_retries() {
 fn head_decodes() {
     assert_eq!(head_of(IoResult::Values(vec![None])), Ok(None));
 }
+
+// Recovery enforces stored conditional preconditions and ignores refused conditional writes.
+#[test]
+fn skips_refused_conditional() {
+    use aruna_core::structs::storage::backend_import::{ObjectIfMatch, WritePrecondition};
+    use aruna_core::structs::storage::blob::{BackendLocation, ResolvedBackend};
+    use aruna_core::structs::storage::format::StoredFormat;
+    use aruna_ops_data::s3::object::put::{PutObjectError, PutObjectResult};
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    let hash = [9u8; 32];
+    let version_id = Ulid::from_parts(200, 1);
+    let backend = BackendRef::Group(run().rule.backend_id);
+    let resolved = ResolvedBackend::new(backend.clone(), None);
+    let make_run = |intent_row: &Key, intent: &WriteIntent| {
+        let mut import_run = run();
+        import_run.intents.insert(
+            "raw/a".to_string(),
+            vec![(intent_row.clone(), intent.clone())],
+        );
+        Arc::new(import_run)
+    };
+    let make_location = || {
+        let mut hashes = HashMap::new();
+        hashes.insert(
+            aruna_core::structs::checksum::HASH_BLAKE3.to_string(),
+            hash.to_vec(),
+        );
+        BackendLocation {
+            backend: backend.clone(),
+            storage_class: None,
+            root: String::new(),
+            storage_bucket: String::new(),
+            backend_path: "raw/a".to_string(),
+            ulid: version_id,
+            format: StoredFormat::default(),
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 4,
+            hashes,
+        }
+    };
+
+    let make_hashed = || {
+        answer(Ok::<_, BlobError>(BlobEvent::ExternalHashed {
+            location: make_location(),
+            version: None,
+            etag: None,
+        }))
+    };
+
+    // Case 1: foreground already marked the intent refused -> recovery ignores immediately.
+    let refused_intent = WriteIntent {
+        key: "in/a".to_string(),
+        version_id,
+        backend: backend.clone(),
+        created_by: Default::default(),
+        written: Some(hash),
+        mover: None,
+        condition: WritePrecondition {
+            create_only: false,
+            if_match: Some(ObjectIfMatch::Strong("old".to_string())),
+        },
+        refused: true,
+    };
+    let intent_row = Key::from(vec![1]);
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        make_run(&intent_row, &refused_intent),
+        object("raw/a"),
+        (None, None),
+        resolved.clone(),
+    );
+    assert!(matches!(recover.first(), Ok(Next::Call(IoCall::Child(_)))));
+    let turn = recover
+        .next(answer(Ok::<_, ItemError>(vec![(
+            intent_row.clone(),
+            refused_intent,
+            false,
+        )])))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    assert_eq!(
+        recover.next(make_hashed()),
+        Ok(Next::Done(Some(Outcome::Ignored)))
+    );
+
+    // Case 2: unrefused conditional intent where a competing head (with lower version_id) fails
+    // the original If-Match inside the import transaction -> recovery ignores instead of promoting.
+    let conditional_intent = WriteIntent {
+        key: "in/a".to_string(),
+        version_id,
+        backend: backend.clone(),
+        created_by: Default::default(),
+        written: Some(hash),
+        mover: None,
+        condition: WritePrecondition {
+            create_only: false,
+            if_match: Some(ObjectIfMatch::Strong("old".to_string())),
+        },
+        refused: false,
+    };
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        make_run(&intent_row, &conditional_intent),
+        object("raw/a"),
+        (None, None),
+        resolved.clone(),
+    );
+    recover.first().unwrap();
+    recover
+        .next(answer(Ok::<_, ItemError>(vec![(
+            intent_row.clone(),
+            conditional_intent.clone(),
+            false,
+        )])))
+        .unwrap();
+    // Hashed -> Exact lookup (Absent) -> Head lookup (older competing head) -> StoredIntents -> Put
+    recover.next(make_hashed()).unwrap();
+    recover.next(IoResult::Values(vec![None])).unwrap();
+    let older_head =
+        aruna_core::structs::storage::blob::CurrentVersionPointer::new(Ulid::from_parts(100, 1))
+            .to_bytes()
+            .unwrap();
+    recover
+        .next(IoResult::Values(vec![Some(older_head.into())]))
+        .unwrap();
+    let put_turn = recover
+        .next(answer(Ok::<_, ItemError>(vec![intent_row.clone()])))
+        .unwrap();
+    assert!(matches!(put_turn, Next::Call(IoCall::Child(_))));
+    let ended = recover.next(answer(Err::<PutObjectResult, PutObjectError>(
+        PutObjectError::PreconditionFailed,
+    )));
+    assert_eq!(ended, Ok(Next::Done(Some(Outcome::Ignored))));
+
+    // Case 3: conditional intent when a newer head already committed -> ignored before Put.
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        make_run(&intent_row, &conditional_intent),
+        object("raw/a"),
+        (None, None),
+        resolved,
+    );
+    recover.first().unwrap();
+    recover
+        .next(answer(Ok::<_, ItemError>(vec![(
+            intent_row,
+            conditional_intent,
+            false,
+        )])))
+        .unwrap();
+    recover.next(make_hashed()).unwrap();
+    recover.next(IoResult::Values(vec![None])).unwrap();
+    let newer_head =
+        aruna_core::structs::storage::blob::CurrentVersionPointer::new(Ulid::from_parts(300, 1))
+            .to_bytes()
+            .unwrap();
+    let ended = recover.next(IoResult::Values(vec![Some(newer_head.into())]));
+    assert_eq!(ended, Ok(Next::Done(Some(Outcome::Ignored))));
+
+    // Case 4: existing committed row and head with a refused loser intent matching backend bytes.
+    let winner_id = Ulid::from_parts(150, 1);
+    let winner_row = ImportedObject {
+        key: Some("in/a".to_string()),
+        ..ImportedObject::new(winner_id, &object("raw/a"))
+    };
+    let winner_stored = Some(winner_row.to_bytes().unwrap().into());
+    let winner_intent = WriteIntent {
+        key: "in/a".to_string(),
+        version_id: winner_id,
+        backend: backend.clone(),
+        created_by: Default::default(),
+        written: Some([0x11; 32]),
+        mover: None,
+        condition: WritePrecondition::default(),
+        refused: false,
+    };
+    let loser_intent = WriteIntent {
+        key: "in/a".to_string(),
+        version_id: Ulid::from_parts(250, 1),
+        backend: backend.clone(),
+        created_by: Default::default(),
+        written: Some(hash),
+        mover: None,
+        condition: WritePrecondition {
+            create_only: false,
+            if_match: Some(ObjectIfMatch::Strong("old".to_string())),
+        },
+        refused: true,
+    };
+    let mut run_both = run();
+    run_both.intents.insert(
+        "raw/a".to_string(),
+        vec![
+            (Key::from(vec![2]), winner_intent.clone()),
+            (Key::from(vec![3]), loser_intent.clone()),
+        ],
+    );
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        Arc::new(run_both),
+        object("raw/a"),
+        (Some(winner_row), winner_stored),
+        ResolvedBackend::new(BackendRef::Group(run().rule.backend_id), None),
+    );
+    assert!(matches!(recover.first(), Ok(Next::Call(IoCall::Child(_)))));
+    // Must hash backend bytes instead of short-circuiting through row_covers.
+    let turn = recover
+        .next(answer(Ok::<_, ItemError>(vec![
+            (Key::from(vec![2]), winner_intent, true),
+            (Key::from(vec![3]), loser_intent, false),
+        ])))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    assert_eq!(
+        recover.next(make_hashed()),
+        Ok(Next::Done(Some(Outcome::Ignored)))
+    );
+}
