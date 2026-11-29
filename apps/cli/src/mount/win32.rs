@@ -1449,6 +1449,23 @@ fn pending_rebind_entries(state: &ProviderState) -> Vec<(String, PathBuf, PathBu
         .collect()
 }
 
+async fn replay_pending_rebinds(state: &ProviderState) {
+    for (key, source_path, target_path) in pending_rebind_entries(state) {
+        let _locks = lock_paths(state, &source_path, &target_path).await;
+        match reconcile_rebind(state, &key).await {
+            RebindState::Done { dirty: None } => {}
+            RebindState::Done { dirty: Some(path) } => {
+                if !state.backend.is_read_only() {
+                    let _ = state.retry_sender.send(path);
+                }
+            }
+            RebindState::Retry => {
+                let _ = state.retry_sender.send(target_path);
+            }
+        }
+    }
+}
+
 fn scan_dirty_files(root: &Path) -> (HashSet<PathBuf>, Vec<PathBuf>, bool) {
     let mut dirty = HashSet::new();
     let mut discovered_dirs = Vec::new();
@@ -1950,6 +1967,210 @@ fn apply_path_rebind(
         return Ok(false);
     }
     update_handle_identity(handle, identity, false).map(|()| true)
+}
+
+async fn reconcile_rebind(state: &ProviderState, key: &str) -> RebindState {
+    let rebind = state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(key)
+        .cloned();
+    let Some(rebind) = rebind else {
+        return RebindState::Done { dirty: None };
+    };
+    let target_id = match probe_file_id(&rebind.target_path) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!(
+                "warning: deferred Cloud Files target probe for {}: {error}",
+                rebind.target_path.display()
+            );
+            return RebindState::Retry;
+        }
+    };
+    if target_id == Some(rebind.file_id) {
+        return reconcile_target(state, key, &rebind).await;
+    }
+    let source_id = match probe_file_id(&rebind.source_path) {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!(
+                "warning: deferred Cloud Files source probe for {}: {error}",
+                rebind.source_path.display()
+            );
+            return RebindState::Retry;
+        }
+    };
+    if source_id == Some(rebind.file_id) {
+        if !rebind.completed {
+            return RebindState::Retry;
+        }
+        return reconcile_source(state, key, &rebind).await;
+    }
+    if !rebind.completed {
+        return RebindState::Retry;
+    }
+    if remove_pending_rebind(state, key, rebind.file_id) {
+        RebindState::Done { dirty: None }
+    } else {
+        RebindState::Retry
+    }
+}
+
+async fn reconcile_target(state: &ProviderState, key: &str, rebind: &PendingRebind) -> RebindState {
+    let target_identity = match &rebind.phase {
+        RenamePhase::LocalPending { target_identity } => target_identity.clone(),
+        RenamePhase::DeletePending { target_etag } => {
+            if rebind.source_key != rebind.target_key {
+                if state.backend.is_read_only() {
+                    return RebindState::Retry;
+                }
+                if let Err(error) = state
+                    .backend
+                    .delete_matched(&rebind.source_key, &rebind.source_etag)
+                    .await
+                {
+                    eprintln!(
+                        "warning: deferred Cloud Files source cleanup for '{}': {error}",
+                        rebind.source_key
+                    );
+                    return RebindState::Retry;
+                }
+            }
+            let Ok(identity) = (FileIdentity {
+                is_dir: false,
+                key: rebind.target_key.clone(),
+                etag: Some(target_etag.clone()),
+            })
+            .encode() else {
+                return RebindState::Retry;
+            };
+            if !update_rebind_phase(
+                state,
+                key,
+                rebind.file_id,
+                RenamePhase::LocalPending {
+                    target_identity: identity.clone(),
+                },
+            ) {
+                return RebindState::Retry;
+            }
+            identity
+        }
+        RenamePhase::CopyPending => {
+            match state.backend.head_object(&rebind.target_key).await {
+                Ok(ObjectHead::Missing) => {}
+                Ok(ObjectHead::Strong(_) | ObjectHead::Other) => {
+                    eprintln!(
+                        "warning: ambiguous unowned remote target '{}' during rename replay",
+                        rebind.target_key
+                    );
+                    return RebindState::Retry;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "warning: deferred Cloud Files target head for '{}': {error}",
+                        rebind.target_key
+                    );
+                    return RebindState::Retry;
+                }
+            }
+            if state.backend.is_read_only() {
+                return RebindState::Retry;
+            }
+            let target_etag = match state
+                .backend
+                .copy_create(&rebind.source_key, &rebind.target_key, &rebind.source_etag)
+                .await
+            {
+                CopyOutcome::Created(etag) => etag,
+                CopyOutcome::Refused(error) | CopyOutcome::Uncertain(error) => {
+                    eprintln!(
+                        "warning: deferred Cloud Files target copy for '{}': {error}",
+                        rebind.target_key
+                    );
+                    return RebindState::Retry;
+                }
+            };
+            if !update_rebind_phase(
+                state,
+                key,
+                rebind.file_id,
+                RenamePhase::DeletePending {
+                    target_etag: target_etag.clone(),
+                },
+            ) {
+                if rebind.source_key != rebind.target_key {
+                    let _ = state
+                        .backend
+                        .delete_matched(&rebind.target_key, &target_etag)
+                        .await;
+                }
+                return RebindState::Retry;
+            }
+            if rebind.source_key != rebind.target_key
+                && let Err(error) = state
+                    .backend
+                    .delete_matched(&rebind.source_key, &rebind.source_etag)
+                    .await
+            {
+                eprintln!(
+                    "warning: deferred Cloud Files source delete for '{}': {error}",
+                    rebind.source_key
+                );
+                return RebindState::Retry;
+            }
+            let Ok(identity) = (FileIdentity {
+                is_dir: false,
+                key: rebind.target_key.clone(),
+                etag: Some(target_etag),
+            })
+            .encode() else {
+                return RebindState::Retry;
+            };
+            if !update_rebind_phase(
+                state,
+                key,
+                rebind.file_id,
+                RenamePhase::LocalPending {
+                    target_identity: identity.clone(),
+                },
+            ) {
+                return RebindState::Retry;
+            }
+            identity
+        }
+        RenamePhase::RollbackPending { .. } => {
+            eprintln!(
+                "warning: Cloud Files rename for '{}' rolled back remotely while local target exists",
+                rebind.target_key
+            );
+            return RebindState::Retry;
+        }
+    };
+    match apply_path_rebind(
+        &rebind.target_path,
+        rebind.file_id,
+        &target_identity,
+        rebind.preserve_in_sync,
+    ) {
+        Ok(dirty) => {
+            if !remove_pending_rebind(state, key, rebind.file_id) {
+                return RebindState::Retry;
+            }
+            RebindState::Done {
+                dirty: dirty.then(|| rebind.target_path.clone()),
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "warning: deferred Cloud Files placeholder rebind for {}: {error}",
+                rebind.target_path.display()
+            );
+            RebindState::Retry
+        }
+    }
 }
 
 fn pending_upload_paths(state: &ProviderState) -> Vec<PathBuf> {
