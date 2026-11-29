@@ -494,6 +494,10 @@ impl IntoS3Error for PutObjectError {
                 PreconditionFailed,
                 "An object exists at this key; If-None-Match: * allows only a new key"
             ),
+            PutObjectError::PreconditionFailed => s3_error!(
+                PreconditionFailed,
+                "At least one of the pre-conditions you specified did not hold"
+            ),
             err => internal_error(err),
         }
     }
@@ -786,6 +790,10 @@ impl IntoS3Error for CopyObjectError {
             CopyObjectError::Reference(MaterializeReferenceError::Head(err)) => {
                 head_source_error(err)
             }
+            CopyObjectError::Reference(MaterializeReferenceError::PreconditionFailed) => s3_error!(
+                PreconditionFailed,
+                "At least one of the preconditions you specified did not hold."
+            ),
             CopyObjectError::Reference(err) => internal_error(err),
             CopyObjectError::PreconditionFailed => s3_error!(
                 PreconditionFailed,
@@ -841,6 +849,10 @@ impl IntoS3Error for DeleteObjectError {
             DeleteObjectError::FenceTaken => s3_error!(
                 ServiceUnavailable,
                 "a release of the bucket changed during the delete; retry"
+            ),
+            DeleteObjectError::PreconditionFailed | DeleteObjectError::VersionChanged => s3_error!(
+                PreconditionFailed,
+                "At least one of the pre-conditions you specified did not hold"
             ),
             err => internal_error(err),
         }

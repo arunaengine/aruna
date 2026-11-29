@@ -30,6 +30,9 @@ pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
     match error {
         LinkError::Denied => s3_error!(AccessDenied, "The link target may not be read"),
         LinkError::NotFound => s3_error!(NoSuchKey, "The link target does not exist."),
+        LinkError::PreconditionFailed => {
+            s3_error!(PreconditionFailed, "The ETag does not match")
+        }
         LinkError::Unavailable(_) => {
             s3_error!(ServiceUnavailable, "The link target is unavailable")
         }
@@ -97,11 +100,10 @@ impl ArunaS3Service {
         let target = LinkTarget::of(binding, self.realm_id)
             .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
         let caller = self.link_caller(access, bucket).await;
-        let recorded_etag = recorded.etag.as_deref().map(|etag| etag.trim_matches('"'));
-        let held = match &if_match {
-            None | Some(ETagCondition::Any) => true,
-            Some(ETagCondition::ETag(etag)) => recorded_etag == Some(etag.value()),
-        };
+        let conditional = matches!(if_match, Some(ETagCondition::ETag(_)));
+        let held = if_match.as_ref().is_none_or(|condition| {
+            super::writes::delete_if_match(condition).matches(recorded.etag.as_deref())
+        });
         if !held {
             // Only a caller the target's GET admits learns that its ETag differs, before any
             // range is weighed: here the local check decides; elsewhere the target opens a read.
@@ -126,7 +128,8 @@ impl ArunaS3Service {
             .transpose()
             .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
         let asked = resolved.as_ref().map(|resolved| resolved.range.clone());
-        let read = ReadTargetOperation::new(&caller, &target, self.link_node(), asked);
+        let read = ReadTargetOperation::new(&caller, &target, self.link_node(), asked)
+            .require_bound(conditional);
         let blob = drive(read, &self.state).await.map_err(link_error)?;
         let length = match &resolved {
             Some(resolved) => resolved.content_length,

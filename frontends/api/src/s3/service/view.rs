@@ -5,11 +5,11 @@
 
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobRecord;
-use aruna_core::structs::identity::auth::AuthContext;
 use aruna_ops_data::s3::object::visible::is_sealed;
 use aruna_ops_work::jobs::workflow::input_view::{
-    MAX_VIEW_KEYS, ReadManifestOperation, ViewEntry, ViewEntryOperation, ViewError, ViewFrom,
-    ViewLister, creator, decode_token, encode_token, names_manifest, view_bucket, view_entries,
+    LoadViewOperation, LoadedView, MAX_VIEW_KEYS, ReadManifestOperation, ShowNodeOperation,
+    ViewEntry, ViewEntryOperation, ViewError, ViewFrom, ViewLister, ViewLocality, decode_token,
+    encode_token, names_manifest, view_bucket,
 };
 use aruna_runner::driver::drive;
 use aruna_runner::position::{open_cursor, seal_cursor};
@@ -37,7 +37,8 @@ fn view_error(error: ViewError) -> s3s::S3Error {
         ViewError::Unavailable(_)
         | ViewError::MissingVersion
         | ViewError::Locked
-        | ViewError::KeyRequired => {
+        | ViewError::KeyRequired
+        | ViewError::AmbiguousTree => {
             s3_error!(ServiceUnavailable, "The input source is unavailable")
         }
     }
@@ -52,14 +53,17 @@ fn matches(condition: Option<&ETagCondition>, entry: &ViewEntry) -> bool {
 }
 
 impl ArunaS3Service {
-    async fn view_record(&self, view: InputView) -> S3Result<(JobRecord, Vec<ViewEntry>)> {
-        let record = crate::job_service::read_job_record(&self.state, view.job_id)
-            .await
-            .map_err(|_| s3_error!(ServiceUnavailable, "The run could not be read"))?
-            .ok_or_else(|| s3_error!(NoSuchBucket, "The specified bucket does not exist."))?;
-        let entries = view_entries(&record)
-            .map_err(|_| s3_error!(NoSuchBucket, "The specified bucket does not exist."))?;
-        Ok((record, entries))
+    async fn view_record(&self, view: InputView) -> S3Result<LoadedView> {
+        let serving_realm = self.state.node_and_realm().map(|(_, realm)| realm);
+        drive(
+            LoadViewOperation::new(view.job_id, serving_realm),
+            &self.state,
+        )
+        .await
+        .map_err(|error| match error {
+            ViewError::NotFound => s3_error!(NoSuchBucket, "The specified bucket does not exist."),
+            _ => s3_error!(ServiceUnavailable, "The run could not be read"),
+        })
     }
 
     fn view_entry<'a>(
@@ -80,25 +84,19 @@ impl ArunaS3Service {
         }
     }
 
-    /// The run's creator as this node's realm knows it.
-    fn view_creator(&self, record: &JobRecord) -> AuthContext {
-        creator(record, self.state.serving_realm(record.created_by.realm_id))
-    }
-
     /// Checks the creator may still read one entry, at its source.
-    async fn head_entry(&self, record: &JobRecord, entry: &ViewEntry) -> Result<(), ViewError> {
-        let head = ViewEntryOperation::head(self.view_creator(record), entry.clone(), self.node_id);
+    async fn head_entry(&self, loaded: &LoadedView, entry: &ViewEntry) -> Result<(), ViewError> {
+        let head = ViewEntryOperation::head(loaded.creator.clone(), entry.clone(), self.node_id);
         drive(head, &self.state).await.map(|_| ())
     }
 
     /// The run's cache manifest and its ETag.
-    async fn view_manifest(
-        &self,
-        record: &JobRecord,
-        entries: &[ViewEntry],
-    ) -> S3Result<(bytes::Bytes, String)> {
-        let auth = self.view_creator(record);
-        let manifest = ReadManifestOperation::new(auth, entries.to_vec(), self.node_id);
+    async fn view_manifest(&self, loaded: &LoadedView) -> S3Result<(bytes::Bytes, String)> {
+        let manifest = ReadManifestOperation::new(
+            loaded.creator.clone(),
+            loaded.entries.clone(),
+            self.node_id,
+        );
         let body = drive(manifest, &self.state)
             .await
             .map_err(view_error)?
@@ -126,7 +124,7 @@ impl ArunaS3Service {
         view: InputView,
         input: ListObjectsV2Input,
     ) -> S3Result<S3Response<ListObjectsV2Output>> {
-        let (record, entries) = self.view_record(view).await?;
+        let loaded = self.view_record(view).await?;
         let bucket = view_bucket(view.job_id);
         let prefix = input.prefix.clone().unwrap_or_default();
         let max_keys = match input.max_keys {
@@ -149,13 +147,15 @@ impl ArunaS3Service {
         };
         // Each candidate is authorized in key order from the position, as a HEAD of it would be.
         let scope = (prefix.as_str(), input.delimiter.as_deref());
-        let mut lister = ViewLister::new(&entries, scope, from, max_keys);
+        let mut lister = ViewLister::new(&loaded.entries, scope, from, max_keys);
         while let Some(entry) = lister.candidate() {
-            let shown = match self.head_entry(&record, entry).await {
-                Ok(()) => true,
-                Err(ViewError::Denied | ViewError::NotFound) => false,
-                Err(error) => return Err(view_error(error)),
-            };
+            let show = ShowNodeOperation::entry(
+                loaded.creator.clone(),
+                entry.clone(),
+                self.node_id,
+                ViewLocality::AnyNode,
+            );
+            let shown = drive(show, &self.state).await.map_err(view_error)?;
             lister.answer(shown);
         }
         let page = lister.finish();
@@ -175,12 +175,12 @@ impl ArunaS3Service {
         };
         let mut contents = Vec::with_capacity(page.objects.len());
         for index in &page.objects {
-            let entry = &entries[*index];
+            let entry = &loaded.entries[*index];
             contents.push(Object {
                 key: Some(encode(&entry.key)),
                 size: i64::try_from(entry.captured.bytes).ok(),
                 e_tag: Some(ETag::Strong(entry.etag())),
-                last_modified: Some(Self::view_modified(&record)),
+                last_modified: Some(Self::view_modified(&loaded.record)),
                 storage_class: Some(ObjectStorageClass::from_static(
                     ObjectStorageClass::STANDARD,
                 )),
@@ -218,27 +218,27 @@ impl ArunaS3Service {
         view: InputView,
         input: HeadObjectInput,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
-        let (record, entries) = self.view_record(view).await?;
-        if names_manifest(&entries, &input.key) {
-            let (body, etag) = self.view_manifest(&record, &entries).await?;
+        let loaded = self.view_record(view).await?;
+        if names_manifest(&loaded.entries, &input.key) {
+            let (body, etag) = self.view_manifest(&loaded).await?;
             return Ok(S3Response::new(HeadObjectOutput {
                 content_length: i64::try_from(body.len()).ok(),
                 content_type: Some("application/json".to_string()),
                 e_tag: Some(ETag::Strong(etag)),
-                last_modified: Some(Self::view_modified(&record)),
+                last_modified: Some(Self::view_modified(&loaded.record)),
                 ..Default::default()
             }));
         }
-        let entry = Self::view_entry(&entries, &input.key, input.version_id.as_deref())?;
+        let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
         if !matches(input.if_match.as_ref(), entry) {
             return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
         }
-        self.head_entry(&record, entry).await.map_err(view_error)?;
+        self.head_entry(&loaded, entry).await.map_err(view_error)?;
         Ok(S3Response::new(HeadObjectOutput {
             accept_ranges: Some("bytes".to_string()),
             content_length: i64::try_from(entry.captured.bytes).ok(),
             e_tag: Some(ETag::Strong(entry.etag())),
-            last_modified: Some(Self::view_modified(&record)),
+            last_modified: Some(Self::view_modified(&loaded.record)),
             version_id: Some(entry.captured.version_id.to_string()),
             ..Default::default()
         }))
@@ -249,22 +249,22 @@ impl ArunaS3Service {
         view: InputView,
         input: GetObjectInput,
     ) -> S3Result<S3Response<GetObjectOutput>> {
-        let (record, entries) = self.view_record(view).await?;
-        if names_manifest(&entries, &input.key) {
+        let loaded = self.view_record(view).await?;
+        if names_manifest(&loaded.entries, &input.key) {
             if input.range.is_some() {
                 return Err(s3_error!(NotImplemented, "The file list is read whole"));
             }
-            let (body, etag) = self.view_manifest(&record, &entries).await?;
+            let (body, etag) = self.view_manifest(&loaded).await?;
             return Ok(S3Response::new(GetObjectOutput {
                 content_length: i64::try_from(body.len()).ok(),
                 content_type: Some("application/json".to_string()),
                 e_tag: Some(ETag::Strong(etag)),
-                last_modified: Some(Self::view_modified(&record)),
+                last_modified: Some(Self::view_modified(&loaded.record)),
                 body: Some(StreamingBlob::from(body)),
                 ..Default::default()
             }));
         }
-        let entry = Self::view_entry(&entries, &input.key, input.version_id.as_deref())?;
+        let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
         if !matches(input.if_match.as_ref(), entry) {
             return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
         }
@@ -275,12 +275,8 @@ impl ArunaS3Service {
             .transpose()
             .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
         let range = resolved.as_ref().map(|resolved| resolved.range.clone());
-        let read = ViewEntryOperation::read(
-            self.view_creator(&record),
-            entry.clone(),
-            self.node_id,
-            range,
-        );
+        let read =
+            ViewEntryOperation::read(loaded.creator.clone(), entry.clone(), self.node_id, range);
         let blob = drive(read, &self.state)
             .await
             .map_err(view_error)?
@@ -297,7 +293,7 @@ impl ArunaS3Service {
                 .as_ref()
                 .map(|resolved| resolved.content_range.clone()),
             e_tag: Some(ETag::Strong(entry.etag())),
-            last_modified: Some(Self::view_modified(&record)),
+            last_modified: Some(Self::view_modified(&loaded.record)),
             version_id: Some(entry.captured.version_id.to_string()),
             ..Default::default()
         };

@@ -227,8 +227,8 @@ fn reference_fields_present() {
 
     let fields =
         service.build_response_fields(None, None, None, Some(&bare), Some(refreshed), None);
-    let ETag::Strong(derived) = fields.e_tag.clone().expect("an etag is derived") else {
-        panic!("a derived etag is strong");
+    let ETag::Weak(derived) = fields.e_tag.clone().expect("an etag is derived") else {
+        panic!("a derived etag is weak");
     };
     assert_eq!(derived.len(), 32);
     assert_eq!(fields.last_modified, Some(refreshed.into()));

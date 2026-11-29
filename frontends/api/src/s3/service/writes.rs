@@ -22,10 +22,10 @@ use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
 use aruna_core::structs::storage::origin::VersionOrigin;
-use aruna_ops_data::s3::object::delete::DeleteObjectOperation;
 use aruna_ops_data::s3::object::delete::bulk::{
     BulkDeleteEntry, BulkDeleteInput, BulkDeleteOperation,
 };
+use aruna_ops_data::s3::object::delete::{DeleteIfMatch, DeleteObjectOperation};
 use aruna_ops_data::s3::object::member::read::{MemberPayload, MemberRequest};
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectOperation};
@@ -41,7 +41,8 @@ use aruna_runner::driver::{drive, drive_retry, node_routing};
 use s3s::dto::Error as S3DeleteError;
 use s3s::dto::{
     ChecksumType, CopyObjectInput, CopyObjectOutput, DeleteObjectInput, DeleteObjectOutput,
-    DeleteObjectsInput, DeleteObjectsOutput, MetadataDirective, PutObjectInput, PutObjectOutput,
+    DeleteObjectsInput, DeleteObjectsOutput, ETag, ETagCondition, MetadataDirective,
+    PutObjectInput, PutObjectOutput,
 };
 use s3s::{S3Request, S3Response, S3Result, s3_error};
 use tracing::{debug, error};
@@ -159,6 +160,7 @@ pub(super) async fn put_object(
     // A forwarded copy keeps its source's placement refs and origin, as a local copy does.
     let copied = forward::copy_context(&req.extensions, &req.headers)?;
     let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
+    let if_match = req.input.if_match.as_ref().map(delete_if_match);
     let routing = match bucket_info.as_ref() {
         Some(info) => {
             drive(
@@ -223,6 +225,9 @@ pub(super) async fn put_object(
     }
     if create_only {
         operation = operation.create_only();
+    }
+    if let Some(etag) = if_match {
+        operation = operation.with_if_match(etag);
     }
 
     let result = drive(operation, &adapter.state)
@@ -343,6 +348,7 @@ pub(super) async fn copy_object(
         req.input.copy_source_if_modified_since.as_ref(),
         req.input.copy_source_if_unmodified_since.as_ref(),
     )?;
+    let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let token = adapter.token_read(&req.extensions);
     // A destination another member coordinates takes the copy there.
     if let Some(forward) = adapter
@@ -380,7 +386,7 @@ pub(super) async fn copy_object(
                         &forward,
                         target,
                         source,
-                        metadata,
+                        (metadata, create_only),
                         token.as_ref(),
                     )
                     .await
@@ -401,7 +407,7 @@ pub(super) async fn copy_object(
                 });
                 let target = (dest_bucket, dest_key);
                 adapter
-                    .relay_copy(&user_access, &forward, target, read, metadata)
+                    .relay_copy(&user_access, &forward, target, read, metadata, create_only)
                     .await
             }
             CopyPath::Delegate => {
@@ -467,7 +473,8 @@ pub(super) async fn copy_object(
             },
             node_routing(&adapter.state),
         )
-        .with_token(token),
+        .with_token(token)
+        .with_create_only(create_only),
         &adapter.state,
     )
     .await
@@ -502,6 +509,9 @@ pub(super) async fn delete_object(
         s3_error!(UnexpectedContent, "Missing user context")
     })?;
     let version_id = parse_version_id(req.input.version_id)?;
+    let expected_head = parse_head_guard(&req.headers, version_id.is_some())?;
+    let if_match_header = req.input.if_match.as_ref().map(format_etag_condition);
+    let if_match = req.input.if_match.as_ref().map(delete_if_match);
     // A delete marker for a key another member coordinates is forwarded there.
     let bucket_info = req.extensions.get::<BucketInfo>();
     if version_id.is_none()
@@ -509,13 +519,24 @@ pub(super) async fn delete_object(
             .forward_target(&req.extensions, bucket_info, &req.input.key)
             .await?
     {
+        let mut headers = Vec::new();
+        if let Some(etag) = &if_match_header {
+            headers.push(("if-match".to_string(), etag.clone()));
+        }
+        if let Some(head) = expected_head {
+            headers.push((
+                aruna_core::structs::storage::distribution::delegation::HEAD_VERSION_HEADER
+                    .to_string(),
+                head.to_string(),
+            ));
+        }
         let request = MemberRequest {
             method: aruna_core::member_read::MemberMethod::Delete,
             operation: "DeleteObject",
             bucket: req.input.bucket.clone(),
             key: req.input.key.clone(),
             query: forward::passed_query(req.uri.query()),
-            headers: Vec::new(),
+            headers,
             body: MemberPayload::Empty,
         };
         let response = adapter
@@ -557,8 +578,14 @@ pub(super) async fn delete_object(
     let seed = input.key.clone().into_bytes();
     // A lost commit conflict deletes again after a backoff; nothing moves before the commit.
     let build = || {
-        let operation =
+        let mut operation =
             DeleteObjectOperation::new(input.clone()).with_restrictions(restrictions.clone());
+        if let Some(head) = expected_head {
+            operation = operation.with_head(head);
+        }
+        if let Some(etag) = &if_match {
+            operation = operation.with_if_match(etag.clone());
+        }
         match guards.is_empty() {
             true => operation,
             false => operation.with_fence(guards.clone(), Vec::new()),
@@ -577,6 +604,53 @@ pub(super) async fn delete_object(
             result,
         )
         .await
+}
+
+pub(super) fn delete_if_match(condition: &ETagCondition) -> DeleteIfMatch {
+    match condition {
+        ETagCondition::Any => DeleteIfMatch::Any,
+        ETagCondition::ETag(ETag::Strong(value)) => DeleteIfMatch::Strong(value.clone()),
+        ETagCondition::ETag(ETag::Weak(_)) => DeleteIfMatch::Weak,
+    }
+}
+
+fn parse_head_guard(
+    headers: &http::HeaderMap,
+    has_version_id: bool,
+) -> S3Result<Option<ulid::Ulid>> {
+    let header = aruna_core::structs::storage::distribution::delegation::HEAD_VERSION_HEADER;
+    let Some(raw) = headers.get(header) else {
+        return Ok(None);
+    };
+    if has_version_id {
+        return Err(s3_error!(
+            InvalidArgument,
+            "x-aruna-if-match-version-id cannot be combined with versionId"
+        ));
+    }
+    let text = raw
+        .to_str()
+        .map_err(|_| {
+            s3_error!(
+                InvalidArgument,
+                "invalid x-aruna-if-match-version-id header"
+            )
+        })?
+        .trim();
+    ulid::Ulid::from_string(text).map(Some).map_err(|_| {
+        s3_error!(
+            InvalidArgument,
+            "invalid x-aruna-if-match-version-id header"
+        )
+    })
+}
+
+fn format_etag_condition(condition: &ETagCondition) -> String {
+    match condition {
+        ETagCondition::Any => "*".to_string(),
+        ETagCondition::ETag(ETag::Strong(value)) => format!("\"{value}\""),
+        ETagCondition::ETag(ETag::Weak(value)) => format!("W/\"{value}\""),
+    }
 }
 
 #[tracing::instrument(err, skip(adapter, req))]

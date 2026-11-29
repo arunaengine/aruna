@@ -70,7 +70,8 @@ pub(super) async fn get_object(
             .await;
     }
     let requested_range = req.input.range;
-    let link_read = (requested_range, req.input.if_match.clone());
+    let if_match = req.input.if_match.clone();
+    let link_read = (requested_range, if_match.clone());
     let version_id = parse_version_id(req.input.version_id)?;
     let bucket = req.input.bucket;
     let key = req.input.key;
@@ -195,6 +196,11 @@ pub(super) async fn get_object(
         result.last_refresh,
         None,
     );
+    if let Some(condition) = if_match.as_ref().map(super::writes::delete_if_match)
+        && !result.matches_if_match(&condition)
+    {
+        return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
+    }
     let blob = if let Some(refresh) = reference_refresh {
         attach_reference_refresh(result.blob, adapter.state.clone(), refresh)
     } else {
@@ -367,6 +373,7 @@ pub(super) async fn head_object(
             || req.input.sse_customer_key_md5.is_some(),
     )?;
     let version_id = parse_version_id(req.input.version_id)?;
+    let if_match = req.input.if_match.clone();
     let bucket = req.input.bucket.clone();
     let key = req.input.key.clone();
     let bucket_info = req.extensions.get::<BucketInfo>().cloned();
@@ -467,6 +474,11 @@ pub(super) async fn head_object(
         result.last_refresh,
         result.version_created_at,
     );
+    if let Some(condition) = if_match.as_ref().map(super::writes::delete_if_match)
+        && !result.matches_if_match(&condition, remote_info.as_ref())
+    {
+        return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
+    }
     let mut output = HeadObjectOutput {
         server_side_encryption: location_sse(result.location.as_ref()),
         content_length: response_fields.content_length,
@@ -505,4 +517,41 @@ pub(super) async fn head_object(
     let mut response = S3Response::new(output);
     forward::reads::mark_stale(&mut response.headers, stale.as_slice());
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::writes::delete_if_match;
+    use crate::s3::service::reference_etag;
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+    use s3s::dto::{ETag, ETagCondition};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn weak_reference_fails() {
+        let meta = SourceMetadata {
+            content_length: 10,
+            content_type: Some("text/plain".to_string()),
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: BTreeMap::new(),
+        };
+        let tag = reference_etag(&meta);
+        assert!(matches!(tag, ETag::Weak(_)));
+        let raw = tag.value().to_string();
+        let weak_formatted = format!("W/\"{raw}\"");
+        assert!(
+            !delete_if_match(&ETagCondition::ETag(ETag::Strong(raw.clone())))
+                .matches(Some(&weak_formatted))
+        );
+        assert!(
+            !delete_if_match(&ETagCondition::ETag(ETag::Weak(raw))).matches(Some(&weak_formatted))
+        );
+        assert!(delete_if_match(&ETagCondition::Any).matches(Some(&weak_formatted)));
+        assert!(
+            delete_if_match(&ETagCondition::ETag(ETag::Strong("abc".to_string())))
+                .matches(Some("\"abc\""))
+        );
+    }
 }

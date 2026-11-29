@@ -1397,6 +1397,9 @@ fn put_server_error(error: PutObjectError) -> crate::error::ServerError {
             "name_taken",
             "another file took this name during the upload; upload again".to_string(),
         ),
+        PutObjectError::PreconditionFailed => ServerError::PreconditionFailed(
+            "object ETag did not match If-Match precondition".to_string(),
+        ),
         PutObjectError::PutObjectFailed => {
             ServerError::InternalError("object write failed".to_string().into())
         }

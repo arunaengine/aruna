@@ -78,8 +78,8 @@ const URL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 /// The ETag a reference answers with: the source's when it gave a usable one,
-/// otherwise one derived from the observation, so listings and reads agree and
-/// clients that require an ETag, such as mountpoint, keep working.
+/// otherwise a weak tag derived from the observation, so listings and reads agree
+/// without falsely claiming strong byte identity.
 pub(super) fn reference_etag(
     metadata: &aruna_core::structs::execution::source_access::SourceMetadata,
 ) -> ETag {
@@ -87,7 +87,7 @@ pub(super) fn reference_etag(
         .etag
         .as_deref()
         .and_then(|etag| ETag::from_str(etag).ok())
-        .unwrap_or_else(|| ETag::Strong(hex::encode(&metadata.observation_fingerprint()[..16])))
+        .unwrap_or_else(|| ETag::Weak(hex::encode(&metadata.observation_fingerprint()[..16])))
 }
 
 /// On expiry the record reopens and the composed blob is rolled back. The

@@ -1915,6 +1915,9 @@ impl From<MaterializeReferenceError> for ServerError {
             MaterializeReferenceError::Policy(_) => ServerError::Forbidden,
             MaterializeReferenceError::Purge(_) => ServerError::ServiceUnavailable,
             MaterializeReferenceError::Distribution(error) => ServerError::from(error),
+            MaterializeReferenceError::PreconditionFailed => {
+                ServerError::PreconditionFailed("destination object already exists".to_string())
+            }
         }
     }
 }
