@@ -459,7 +459,103 @@ fn print_smb_status(
     Ok(())
 }
 
-async fn run_cloud(_: &mut Context<'_>, _: &Api, _: &Placement, _: &RemotePath, _: &MountArgs) -> Result<(), CliError> { Err(CliError::usage("pending")) }
+async fn run_cloud(
+    context: &mut Context<'_>,
+    node_api: &Api,
+    placement: &Placement,
+    target: &RemotePath,
+    args: &MountArgs,
+) -> Result<(), CliError> {
+    let sync_root = match &args.mountpoint {
+        Some(path) if is_drive_letter(path) => {
+            return Err(CliError::usage(
+                "Windows Cloud Files mounts to a local NTFS folder, not a drive letter; pass a folder path or omit it to use ~/Aruna/<bucket>",
+            ));
+        }
+        Some(path) => path.clone(),
+        None => default_folder(&target.bucket),
+    };
+
+    validate_mount_url(node_api.base())?;
+    let source = open_source(node_api, placement, context.s3_endpoint.as_deref(), args).await?;
+    let prefix = target.folder();
+    let display_name = if prefix.is_empty() {
+        format!("Aruna ({})", target.bucket)
+    } else {
+        format!("Aruna ({}/{})", target.bucket, prefix.trim_end_matches('/'))
+    };
+
+    let output_result = print_cloud_status(
+        context,
+        &target.bucket,
+        prefix.trim_end_matches('/'),
+        &placement.node_id,
+        &sync_root,
+        args.read_only,
+    );
+    if let Err(error) = output_result {
+        source.close().await;
+        return Err(error);
+    }
+    let _ = context.out.out.flush();
+
+    let shutdown = CancellationToken::new();
+    let signal_stop = shutdown.clone();
+    let signal_task = tokio::spawn(async move {
+        wait_for_shutdown().await;
+        signal_stop.cancel();
+    });
+
+    let remote_id = cloud_remote_id(placement, &prefix);
+    let state_dir = context.config.dir.join("cloud-files");
+    let result = run_cloud_mount(
+        CloudMountConfig {
+            bucket: target.bucket.clone(),
+            prefix,
+            remote_id,
+            sync_root: PathBuf::from(&sync_root),
+            state_dir,
+            read_only: args.read_only,
+            source,
+            display_name,
+        },
+        shutdown,
+    )
+    .await;
+    signal_task.abort();
+    result
+}
+
+fn print_cloud_status(
+    context: &mut Context<'_>,
+    bucket: &str,
+    prefix: &str,
+    node_id: &str,
+    sync_root: &std::path::Path,
+    read_only: bool,
+) -> Result<(), CliError> {
+    if context.out.json {
+        context.out.json(&MountStatus {
+            driver: ResolvedDriver::CloudFiles.label(),
+            bucket,
+            prefix,
+            node_id,
+            local_addr: None,
+            share_url: None,
+            mountpoint: Some(sync_root.display().to_string()),
+            credentials_file: None,
+            read_only,
+        })?;
+    } else {
+        context.out.line(format!(
+            "Windows Cloud Files sync root ready at {} -> {bucket} (node {node_id})",
+            sync_root.display(),
+        ))?;
+        context.out.line("Press Ctrl+C to disconnect and stop.")?;
+    }
+    Ok(())
+}
+
 async fn wait_for_shutdown() {
     #[cfg(unix)]
     {
@@ -595,3 +691,142 @@ async fn cleanup_credential(node_api: &Api, credential: &MountCredential) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes_ephemeral_credentials() {
+        let bucket = RemotePath::parse("data").unwrap();
+        assert_eq!(
+            credential_scope(&bucket, false),
+            ("data/**".to_string(), "WRITE")
+        );
+        assert_eq!(
+            credential_scope(&bucket, true),
+            ("data/**".to_string(), "READ")
+        );
+        let sub = RemotePath::parse("data/raw/run1/").unwrap();
+        assert_eq!(
+            credential_scope(&sub, false),
+            ("data/raw/run1/**".to_string(), "WRITE")
+        );
+        assert_eq!(
+            credential_scope(&sub, true),
+            ("data/raw/run1/**".to_string(), "READ")
+        );
+    }
+
+    #[tokio::test]
+    async fn unmount_waits_signal() {
+        let mut attempts = 0usize;
+        let mut signals = 0usize;
+        let outcome = detach_with(
+            "/mnt/data",
+            false,
+            || {
+                attempts += 1;
+                async move {
+                    if attempts == 1 {
+                        Err(CliError::usage("busy"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            || {
+                signals += 1;
+                async {}
+            },
+        )
+        .await;
+        assert!(outcome.is_ok());
+        assert_eq!(attempts, 2);
+        assert_eq!(signals, 1);
+
+        let mut attempts = 0usize;
+        let mut signals = 0usize;
+        let forced = detach_with(
+            "/mnt/data",
+            false,
+            || {
+                attempts += 1;
+                async { Err(CliError::usage("still busy")) }
+            },
+            || {
+                signals += 1;
+                async {}
+            },
+        )
+        .await;
+        assert!(forced.is_err());
+        assert_eq!(attempts, 2);
+        assert_eq!(signals, 2);
+    }
+
+    #[tokio::test]
+    async fn detaches_before_expiry() {
+        let mut attempts = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let outcome = detach_expiring_with(
+            "/mnt/data",
+            deadline,
+            Duration::from_millis(20),
+            || {
+                attempts += 1;
+                async move {
+                    if attempts == 1 {
+                        Err(CliError::usage("busy"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            std::future::pending::<()>,
+        )
+        .await;
+        assert!(outcome.is_ok());
+        assert_eq!(attempts, 2);
+
+        let expired = Instant::now() + Duration::from_millis(30);
+        let failed = detach_expiring_with(
+            "/mnt/data",
+            expired,
+            Duration::from_millis(15),
+            || async { Err(CliError::usage("still busy")) },
+            std::future::pending::<()>,
+        )
+        .await;
+        assert!(failed.is_err());
+    }
+
+    #[test]
+    fn scopes_remote_ids() {
+        let node_a = Placement {
+            bucket: "data".to_string(),
+            node_id: "node-a".to_string(),
+            group_id: "grp-1".to_string(),
+            set_id: None,
+        };
+        let node_b = Placement {
+            node_id: "node-b".to_string(),
+            ..node_a.clone()
+        };
+        assert_ne!(
+            cloud_remote_id(&node_a, "raw/"),
+            cloud_remote_id(&node_b, "raw/")
+        );
+        let dist_a = Placement {
+            set_id: Some("set-9".to_string()),
+            ..node_a
+        };
+        let dist_b = Placement {
+            set_id: Some("set-9".to_string()),
+            ..node_b
+        };
+        assert_eq!(
+            cloud_remote_id(&dist_a, "raw/"),
+            cloud_remote_id(&dist_b, "raw/")
+        );
+    }
+}
