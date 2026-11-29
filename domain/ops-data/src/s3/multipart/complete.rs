@@ -124,6 +124,10 @@ pub enum CompleteUploadState {
     SyncDroppedIntent,
     /// Records the hash of the composed bytes in the write intent.
     WriteEvidence,
+    /// Marks the intents of a refused create-only completion refused.
+    MarkRefusedIntent,
+    /// Syncs that mark to disk before the refusal answers.
+    SyncRefusedIntent,
     /// Publishes the composed object in the finalize transaction, run as a child.
     Finalize,
     /// Waits out a lost finalize conflict before the next finalize.
@@ -1188,6 +1192,13 @@ impl CompleteUploadOperation {
             Ok(result) => return Ok(self.finished(result)),
             Err(error) => error,
         };
+        // A refused create-only completion leaves its file behind, so its intent is marked
+        // refused first, and an import never publishes the file.
+        if error == CompleteUploadError::ObjectExists
+            && let Some(turn) = self.mark_refused_intent()
+        {
+            return turn;
+        }
         self.state = CompleteUploadState::Error;
         let sealed = self.sealed();
         match &error {
@@ -1290,6 +1301,12 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::DropIntent => self.intent_dropped(result),
             CompleteUploadState::SyncDroppedIntent => self.dropped_synced(result),
             CompleteUploadState::WriteEvidence => self.evidence_written(result),
+            CompleteUploadState::MarkRefusedIntent => self.refused_intent_written(result),
+            CompleteUploadState::SyncRefusedIntent => {
+                result.done()?;
+                self.state = CompleteUploadState::Error;
+                Err(CompleteUploadError::ObjectExists)
+            }
             CompleteUploadState::Finalize => self.finalized(result),
             CompleteUploadState::FinalizeBackoff => match result {
                 IoResult::Woke => self.start_finalize(),
