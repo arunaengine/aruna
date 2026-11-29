@@ -365,19 +365,20 @@ impl CollectTableOperation {
         &mut self,
         outcomes: Vec<(MembershipQuery, PurgeOutcome)>,
     ) -> Result<(), CollectError> {
-        let mut raced = false;
-        for (_, outcome) in outcomes {
+        // A failed delete ends the pass before any ledger row goes, so the next pass retries.
+        for (query, outcome) in outcomes {
             match outcome {
                 PurgeOutcome::Purged => self.report.purged += 1,
                 PurgeOutcome::Pinned => self.report.pinned += 1,
-                PurgeOutcome::Failed(DeleteObjectError::FenceTaken) => raced = true,
-                PurgeOutcome::Failed(_) => self.report.retained += 1,
+                PurgeOutcome::Failed(DeleteObjectError::FenceTaken) => {
+                    return Err(CollectError::Raced);
+                }
+                PurgeOutcome::Failed(error) => {
+                    return Err(retry(format!("{} was not purged: {error}", query.key)));
+                }
             }
         }
-        match raced {
-            true => Err(CollectError::Raced),
-            false => Ok(()),
-        }
+        Ok(())
     }
 
     /// A matured row goes once its objects are purged; the next pass finds none of them.

@@ -307,6 +307,23 @@ fn pointer_outages_retry() {
 }
 
 #[test]
+fn failed_deletes_stop() {
+    // A delete that failed ends the pass at once, before the matured ledger rows go, and is
+    // never counted as a version that stays.
+    let mut operation = collection();
+    listing(&mut operation);
+    operation.next(listed(files())).unwrap();
+    let failed = purged(PurgeOutcome::Failed(
+        DeleteObjectError::InvalidOperationState,
+    ));
+    assert!(matches!(
+        operation.next(failed),
+        Err(CollectError::Retry(_))
+    ));
+    assert_eq!(operation.report.retained, 1);
+}
+
+#[test]
 fn endless_grace_keeps() {
     // A grace as long as time keeps every file instead of wrapping to a past deadline.
     let now = 10 * HOUR;
