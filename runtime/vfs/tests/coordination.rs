@@ -258,6 +258,74 @@ async fn delete_pending_blocks() {
 }
 
 #[tokio::test]
+async fn close_delete_sticks() {
+    let (_folder, handle) = booted().await;
+    let owner = aruna_core::structs::storage::vfs::StageOwner {
+        user: aruna_core::user::id::UserId::local(
+            Ulid::from_parts(7, 7),
+            aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]),
+        ),
+        access_key: "AKDEL".into(),
+        mount_id: Ulid::nil(),
+        scope: aruna_core::structs::storage::vfs::StageScope::User,
+    };
+    let mut first = request("a.txt", committed(), reader());
+    first.delete_on_close = true;
+    first.owner = Some(owner.clone());
+    let first_id = first.open_id;
+    let instance_id = opened(&handle, first).await;
+
+    let second = request("a.txt", committed(), reader());
+    let second_id = second.open_id;
+    let same_id = opened(&handle, second).await;
+    assert_eq!(same_id, instance_id);
+
+    // Closing the originating FILE_DELETE_ON_CLOSE open latches irrevocable delete intent.
+    let VfsEvent::Closed(closed_first) = handle
+        .execute(VfsEffect::CloseOpen {
+            scope: scope(),
+            open_id: first_id,
+            detach_unstable: false,
+        })
+        .await
+    else {
+        panic!("expected Closed for first open");
+    };
+    assert!(closed_first.delete_pending);
+    assert_eq!(closed_first.remaining_opens, 1);
+
+    // A surviving open clearing disposition must NOT cancel the closed open's delete-on-close.
+    let VfsEvent::Instance(Some(after_clear)) = handle
+        .execute(VfsEffect::SetDisposition {
+            scope: scope(),
+            instance_id,
+            open_id: second_id,
+            pending: false,
+            owner: None,
+        })
+        .await
+    else {
+        panic!("expected Instance after SetDisposition(false)");
+    };
+    assert!(after_clear.delete_pending);
+    assert_eq!(after_clear.disposition_owner, Some(owner.clone()));
+
+    let VfsEvent::Closed(closed_last) = handle
+        .execute(VfsEffect::CloseOpen {
+            scope: scope(),
+            open_id: second_id,
+            detach_unstable: false,
+        })
+        .await
+    else {
+        panic!("expected Closed for final open");
+    };
+    assert!(closed_last.delete_pending);
+    assert_eq!(closed_last.remaining_opens, 0);
+    assert_eq!(closed_last.disposition_owner, Some(owner));
+}
+
+#[tokio::test]
 async fn clear_disposition_unblocks() {
     let (_folder, handle) = booted().await;
     let first = request("a.txt", committed(), reader());

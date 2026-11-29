@@ -45,6 +45,10 @@ pub(crate) struct Instance {
     pub(crate) opens: HashMap<Ulid, Open>,
     pub(crate) locks: Vec<ByteLock>,
     pub(crate) delete_pending: bool,
+    /// Irrevocable delete intent latched when a `FILE_DELETE_ON_CLOSE` open closes.
+    pub(crate) delete_on_close: bool,
+    /// Owner from the closed `FILE_DELETE_ON_CLOSE` open, kept across disposition clears.
+    pub(crate) delete_owner: Option<StageOwner>,
     pub(crate) disposition_owner: Option<StageOwner>,
     pub(crate) detached: Option<DetachReason>,
     pub(crate) group_id: GroupId,
@@ -75,6 +79,8 @@ impl Instance {
             opens: HashMap::new(),
             locks: Vec::new(),
             delete_pending: false,
+            delete_on_close: false,
+            delete_owner: None,
             disposition_owner: None,
             detached: None,
             group_id,
@@ -413,7 +419,11 @@ impl VfsHandle {
                 instance.locks.clear();
             }
             if open.delete_on_close {
+                instance.delete_on_close = true;
                 instance.delete_pending = true;
+                if instance.delete_owner.is_none() {
+                    instance.delete_owner = open.owner.clone();
+                }
                 if instance.disposition_owner.is_none() {
                     instance.disposition_owner = open.owner;
                 }
@@ -700,6 +710,8 @@ impl VfsHandle {
             let closed = instance.opens.is_empty();
             if closed {
                 instance.delete_pending = false;
+                instance.delete_on_close = false;
+                instance.delete_owner = None;
                 instance.disposition_owner = None;
             }
             match closed {
@@ -756,11 +768,19 @@ impl VfsHandle {
             instance.delete_pending = true;
             instance.disposition_owner = owner.or(instance.disposition_owner.take());
         } else {
-            let retained =
-                (instance.opens.values()).any(|open| open.disposition || open.delete_on_close);
+            let remaining =
+                (instance.opens.values()).find(|open| open.disposition || open.delete_on_close);
+            let retained = instance.delete_on_close || remaining.is_some();
             instance.delete_pending &= retained;
             if !instance.delete_pending {
                 instance.disposition_owner = None;
+            } else {
+                let owner = remaining
+                    .and_then(|open| open.owner.clone())
+                    .or_else(|| instance.delete_owner.clone());
+                if owner.is_some() {
+                    instance.disposition_owner = owner;
+                }
             }
         }
         Ok(VfsEvent::Instance(Some(instance.summary())))
@@ -786,6 +806,8 @@ impl VfsHandle {
                 return Err(VfsFailure::Conflict);
             }
             instance.delete_pending = false;
+            instance.delete_on_close = false;
+            instance.delete_owner = None;
             instance.disposition_owner = None;
             if instance.dirty && instance.stage_id.is_none() && instance.detached.is_none() {
                 let key = instance.key.clone();

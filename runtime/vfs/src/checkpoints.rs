@@ -3,13 +3,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use aruna_core::stream::BackendStream;
 use aruna_core::structs::storage::vfs::{BucketScope, DetachReason};
 use aruna_core::types::GroupId;
 use aruna_core::vfs_effects::{ByteRange, DiskStage, RestoreRequest, VfsEvent, VfsFailure};
+use bytes::Bytes;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use ulid::Ulid;
 
 use crate::fence::WriteAdmission;
@@ -593,6 +598,101 @@ impl VfsHandle {
             change,
         })
     }
+
+    /// Opens a sealed checkpoint as a lazy bounded byte stream; dropping the stream aborts reads.
+    pub(crate) async fn open_checkpoint(
+        &self,
+        stage_id: Ulid,
+        generation: u64,
+        expected_size: u64,
+    ) -> Answer {
+        let path = self.path(&sealed_name(stage_id, generation));
+        let file = tokio::fs::File::open(&path)
+            .await
+            .map_err(|error| match error.kind() {
+                ErrorKind::NotFound => VfsFailure::NotFound,
+                _ => VfsFailure::Io(error.to_string()),
+            })?;
+        let actual = file
+            .metadata()
+            .await
+            .map_err(|error| VfsFailure::Io(error.to_string()))?
+            .len();
+        if actual < expected_size {
+            return Err(VfsFailure::Io(format!(
+                "checkpoint {stage_id}:{generation} shrank to {actual} bytes (expected {expected_size})"
+            )));
+        }
+        if expected_size == 0 {
+            return Ok(VfsEvent::CheckpointStream(BackendStream::empty()));
+        }
+        Ok(VfsEvent::CheckpointStream(checkpoint_stream(
+            file,
+            expected_size,
+        )))
+    }
+}
+
+/// Owned reader handle whose background read loop is aborted when the stream drops.
+struct StreamReader {
+    receiver: mpsc::Receiver<std::io::Result<Bytes>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn checkpoint_stream(file: tokio::fs::File, expected_size: u64) -> aruna_core::stream::ByteStream {
+    let mut pending = Some(file);
+    let mut active: Option<StreamReader> = None;
+    let stream = futures_util::stream::poll_fn(move |cx| {
+        if active.is_none()
+            && let Some(mut handle) = pending.take()
+        {
+            let (tx, rx) = mpsc::channel(2);
+            let task = tokio::spawn(async move {
+                let mut left = expected_size;
+                let mut buf = vec![0u8; COPY_CHUNK as usize];
+                while left > 0 {
+                    let want = (left as usize).min(buf.len());
+                    match handle.read(&mut buf[..want]).await {
+                        Ok(0) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    ErrorKind::UnexpectedEof,
+                                    "checkpoint ended before expected size",
+                                )))
+                                .await;
+                            return;
+                        }
+                        Ok(read) => {
+                            left -= read as u64;
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..read])))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Err(error)).await;
+                            return;
+                        }
+                    }
+                }
+            });
+            active = Some(StreamReader { receiver: rx, task });
+        }
+        match active.as_mut() {
+            Some(reader) => reader.receiver.poll_recv(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    });
+    BackendStream::new(stream)
 }
 
 /// Unlinks files that may already be gone.

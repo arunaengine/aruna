@@ -1,10 +1,11 @@
-//! Node-local records of the embedded file servers in `nfs_state`, and the watch keys of
-//! unpublished names in the head keyspace.
+//! Node-local records of the embedded file servers in `nfs_state`, and unpublished-name watch
+//! keys stored in `vfs_watches`.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::errors::ConversionError;
 use crate::structs::execution::job::identity::JobId;
+use crate::structs::identity::auth::AuthContext;
 use crate::structs::placement::policy::PlacementPolicyRef;
 use crate::structs::storage::blob::{BackendRef, BlobHeadKey};
 use crate::structs::storage::dataset_location::{DatasetLocation, LocationError};
@@ -31,6 +32,8 @@ pub const COOKIE_TAG: u8 = 0x05;
 pub const STAGE_TAG: u8 = 0x06;
 /// Transaction receipt by attempt id: `07 || attempt_id`.
 pub const RECEIPT_TAG: u8 = 0x07;
+/// Deferred SMB close retry row: `08 || bucket || 00 || incarnation || open_id`.
+pub const CLOSE_TAG: u8 = 0x08;
 /// Stage subprefix of a live checkpoint, keyed by its handle.
 pub const LIVE_STAGE: u8 = 0x00;
 /// Stage subprefix of a retained checkpoint, keyed by its stage id.
@@ -121,6 +124,7 @@ pub enum VfsKey {
     LiveStage(BucketScope, u64),
     RetainedStage(BucketScope, Ulid),
     Receipt(Ulid),
+    PendingClose(BucketScope, Ulid),
 }
 
 impl VfsKey {
@@ -144,6 +148,7 @@ impl VfsKey {
                 let prefix = Self::stage_prefix(scope, RETAINED_STAGE)?;
                 Ok([prefix, id.to_bytes().to_vec()].concat())
             }
+            Self::PendingClose(scope, id) => scoped(CLOSE_TAG, scope, &id.to_bytes()),
         }
     }
 
@@ -173,6 +178,10 @@ impl VfsKey {
                     Some((&RETAINED_STAGE, id)) => Ok(Self::RetainedStage(scope, exact_id(id)?)),
                     _ => Err(VfsRecordError::Malformed),
                 }
+            }
+            CLOSE_TAG => {
+                let (scope, rest) = BucketScope::split(rest)?;
+                Ok(Self::PendingClose(scope, exact_id(rest)?))
             }
             _ => Err(VfsRecordError::Malformed),
         }
@@ -296,6 +305,16 @@ pub struct EnrolledHostRecord {
 }
 
 impl VfsRecord for EnrolledHostRecord {}
+
+impl EnrolledHostRecord {
+    /// Whether this unrevoked host serves `binding`: bound to this host, and either owned by
+    /// the host's owner or served by a trusted worker pool.
+    pub fn admits(&self, binding: &NfsMountBinding) -> bool {
+        self.revoked_at_ms.is_none()
+            && binding.host_id == self.host_id
+            && (binding.owner == self.owner || self.worker_pool)
+    }
+}
 
 /// What a mount exports: a local bucket, a folder in one, or an immutable job input view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,7 +613,7 @@ pub struct VfsReceipt {
 
 impl VfsRecord for VfsReceipt {}
 
-/// The watch key of an unpublished name in `BLOB_HEAD_KEYSPACE`: `00 || bucket || 00 || key`.
+/// The watch key of an unpublished name in `VFS_WATCH_KEYSPACE`: `00 || bucket || 00 || key`.
 /// Its value is the binding token; every write of the real head removes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VfsWatchKey {
@@ -603,6 +622,9 @@ pub struct VfsWatchKey {
 }
 
 impl VfsWatchKey {
+    pub fn is_watch_key(raw: &[u8]) -> bool {
+        raw.first() == Some(&WATCH_TAG)
+    }
     pub fn new(bucket: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             bucket: bucket.into(),
@@ -643,11 +665,6 @@ impl VfsWatchKey {
         out.push(0);
         Ok(out)
     }
-
-    /// Whether a raw head keyspace key is a watch key rather than an ordinary head.
-    pub fn is_watch_key(raw: &[u8]) -> bool {
-        raw.first() == Some(&WATCH_TAG)
-    }
 }
 
 /// The value of a watch key: its binding token.
@@ -658,6 +675,64 @@ pub fn encode_token(token: Ulid) -> [u8; 16] {
 pub fn decode_token(raw: &[u8]) -> Result<Ulid, ConversionError> {
     Ok(Ulid::from_bytes(<[u8; 16]>::try_from(raw)?))
 }
+
+/// One in-flight publish attempt recorded before an SMB close retry commits, so the next retry
+/// settles its durable receipt before starting another write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishAttempt {
+    pub attempt_id: Ulid,
+    pub key: String,
+    pub logical_size: u64,
+    pub expected_edit: Option<u64>,
+}
+
+/// Durable checkpoint sealed before handing off an SMB close so dirty bytes survive restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedClose {
+    pub stage_id: Ulid,
+    pub generation: u64,
+    pub logical_size: u64,
+    pub base: StageBase,
+    pub handle_id: Option<u64>,
+}
+
+/// Durable retry record (`08`) for an SMB close that stayed pending or failed transiently.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCloseRecord {
+    pub scope: BucketScope,
+    pub open_id: Ulid,
+    pub instance_id: u64,
+    pub boot_generation: u64,
+    pub identity: HandleIdentity,
+    pub key: String,
+    pub kind: HandleKind,
+    pub access_key: String,
+    pub write: bool,
+    /// Irrevocable per-open `FILE_DELETE_ON_CLOSE` flag set at open creation.
+    pub delete_on_close: bool,
+    /// Cancellable instance-wide delete disposition observed on the live instance.
+    pub delete_pending: bool,
+    pub disposition_owner: Option<StageOwner>,
+    pub version_id: Option<Ulid>,
+    pub owner_user: UserId,
+    pub auth: AuthContext,
+    pub group_id: GroupId,
+    pub sealed_checkpoint: Option<SealedClose>,
+    pub prior_publish: Option<PublishAttempt>,
+    pub attempts: u32,
+    pub next_at_ms: u64,
+    pub generation: u64,
+    pub lease_until_ms: u64,
+}
+
+impl PendingCloseRecord {
+    /// True when either this open's irrevocable flag or instance disposition asks to delete.
+    pub fn wants_delete(&self) -> bool {
+        self.delete_on_close || self.delete_pending
+    }
+}
+
+impl VfsRecord for PendingCloseRecord {}
 
 /// Told after each committed change of a real head, so storage reports S3 writes to the file
 /// servers without depending on them. A call must not block the storage worker.
@@ -671,6 +746,7 @@ pub trait HeadChangeObserver: Send + Sync {
         }
     }
 }
+
 
 #[cfg(test)]
 #[path = "vfs_tests.rs"]

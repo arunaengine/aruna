@@ -58,7 +58,7 @@ tokio-rustls = { workspace = true }
 webpki-roots = { workspace = true }
 
 # REST
-axum = { workspace = true, features = ["multipart"] }
+axum = { workspace = true, features = ["multipart", "ws"] }
 byteview = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }

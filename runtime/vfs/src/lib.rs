@@ -13,7 +13,7 @@ mod stages;
 
 pub use locks::open_owner;
 
-use aruna_core::structs::storage::vfs::{BucketScope, HeadChangeObserver};
+use aruna_core::structs::storage::vfs::BucketScope;
 use aruna_core::types::GroupId;
 use aruna_core::vfs_effects::{VfsEffect, VfsEvent, VfsFailure};
 use parking_lot::Mutex;
@@ -372,6 +372,14 @@ impl VfsHandle {
                 self.read_checkpoint(stage_id, generation, offset, length)
                     .await
             }
+            VfsEffect::OpenCheckpoint {
+                stage_id,
+                generation,
+                expected_size,
+            } => {
+                self.open_checkpoint(stage_id, generation, expected_size)
+                    .await
+            }
             VfsEffect::RemoveCheckpoint {
                 stage_id,
                 generation,
@@ -410,18 +418,18 @@ impl VfsHandle {
                 let _ = self.shared.revocations.send(revocation);
                 Ok(VfsEvent::Done)
             }
+            VfsEffect::ObserveHeads { bucket, keys } => {
+                for key in &keys {
+                    self.shared.changes.observe(&bucket, key);
+                }
+                Ok(VfsEvent::Done)
+            }
         };
         answer.unwrap_or_else(VfsEvent::Failed)
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.shared.root.join(name)
-    }
-}
-
-impl HeadChangeObserver for VfsHandle {
-    fn on_head_changed(&self, bucket: &str, key: &str) {
-        self.shared.changes.observe(bucket, key);
     }
 }
 
@@ -502,4 +510,10 @@ pub(crate) fn sync_folder(folder: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn sync_folder(_: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+impl aruna_core::structs::storage::vfs::HeadChangeObserver for VfsHandle {
+    fn on_head_changed(&self, bucket: &str, key: &str) {
+        self.shared.changes.observe(bucket, key);
+    }
 }

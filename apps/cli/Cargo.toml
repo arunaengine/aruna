@@ -31,15 +31,19 @@ clap = { workspace = true }
 dirs = { workspace = true }
 # Selects the pure Rust backend that zip's deflate support needs.
 flate2 = { workspace = true }
+futures-util = { workspace = true }
 hostname = { workspace = true }
 keyring-core = { workspace = true }
 md5 = { workspace = true }
+percent-encoding = { workspace = true }
 reqwest = { workspace = true, features = ["query"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true }
 unicode-normalization = { workspace = true }
 url = { workspace = true }
 zip = { workspace = true, features = ["deflate-flate2"] }
@@ -48,6 +52,18 @@ zip = { workspace = true, features = ["deflate-flate2"] }
 apple-native-keyring-store = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_WNet",
+    "Win32_Security",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_CorrelationVector",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 windows-native-keyring-store = { workspace = true }
 
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
