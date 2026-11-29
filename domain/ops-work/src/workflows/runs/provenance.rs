@@ -338,7 +338,7 @@ fn describe_action(graph: &mut Vec<Value>, record: &WorkflowRunRecord, action: &
 }
 
 /// Adds Aruna's facts of one task to uwe's action of it: where it ran and whether its result was
-/// reused. A reused result names no producer. A task uwe did not describe gets an action of its own.
+/// reused. A reused result names no producer; an undescribed task gets an action of its own.
 fn describe_task(graph: &mut Vec<Value>, record: &WorkflowRunRecord, task: &WorkflowTaskRecord) {
     let id = format!("#task/{}", task.task_id);
     let known = graph.iter().any(|entity| entity["@id"] == id.as_str());

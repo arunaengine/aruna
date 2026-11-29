@@ -484,7 +484,8 @@ impl ReadDataOperation {
         }
     }
 
-    /// One listing page below the target, as a folder; a stat lists keys to check for a visible entry.
+    /// One listing page below the target, as a folder; a stat lists keys to check for a visible
+    /// entry.
     fn list(
         &mut self,
         target: Target,
