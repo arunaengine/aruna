@@ -16,7 +16,7 @@ use aruna_core::keyspaces::{DOCUMENT_STATE_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, CreateSecretRequest, OnboardingMode, OnboardingPurpose,
     OnboardingSecret, OnboardingSecretRecord, OnboardingSecretState, RequestedOnboardingMode,
-    issuer_proof_message, node_proof_message,
+    TransportSecret, issuer_proof_message, node_proof_message, unwrap_transport,
 };
 use aruna_core::reducer::AdminDocumentState;
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};
@@ -42,10 +42,8 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use base64::Engine;
-use crypto_box::{
-    PublicKey as TransportPublicKey, SalsaBox, SecretKey as TransportSecretKey, aead::Aead,
-};
 use ed25519_dalek::{Signer, SigningKey};
+use rand::Rng;
 use std::sync::Arc;
 use tempfile::{TempDir, tempdir};
 use ulid::Ulid;
@@ -1069,9 +1067,11 @@ async fn bootstrap_wraps_key() {
     let joiner_node_key = SigningKey::from_bytes(&[11u8; 32]);
     let joiner_node_id = iroh::SecretKey::from_bytes(&joiner_node_key.to_bytes()).public();
     let joiner_node_string = joiner_node_id.to_string();
-    let transport_secret_key = TransportSecretKey::generate(&mut crypto_box::aead::OsRng);
-    let transport_public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(transport_secret_key.public_key().as_bytes());
+    let mut raw = [0u8; 32];
+    rand::rng().fill_bytes(&mut raw);
+    let transport_secret = TransportSecret::take(&mut raw);
+    let transport_public_key =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(transport_secret.public_bytes());
     let node_signature = joiner_node_key
         .sign(&node_proof_message(
             &created.onboarding_secret,
@@ -1097,24 +1097,21 @@ async fn bootstrap_wraps_key() {
     .await
     .unwrap();
 
-    let sender_public_key = TransportPublicKey::from(
-        <[u8; 32]>::try_from(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(bootstrap.wrapping_public_key.unwrap())
-                .unwrap()
-                .as_slice(),
-        )
-        .unwrap(),
-    );
-    let cipher = SalsaBox::new(&sender_public_key, &transport_secret_key);
+    let sender_pub = <[u8; 32]>::try_from(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(bootstrap.wrapping_public_key.unwrap())
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
     let nonce_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(bootstrap.wrapped_key_nonce.unwrap())
         .unwrap();
     let ciphertext = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(bootstrap.wrapped_realm_key.unwrap())
         .unwrap();
-    let nonce = crypto_box::Nonce::from(<[u8; 24]>::try_from(nonce_bytes.as_slice()).unwrap());
-    let plaintext = cipher.decrypt(&nonce, ciphertext.as_ref()).unwrap();
+    let nonce = <[u8; 24]>::try_from(nonce_bytes.as_slice()).unwrap();
+    let plaintext = unwrap_transport(&sender_pub, &transport_secret, &nonce, &ciphertext).unwrap();
     let pem = String::from_utf8(plaintext).unwrap();
     assert!(pem.contains("BEGIN PRIVATE KEY"));
 

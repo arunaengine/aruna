@@ -53,7 +53,6 @@ irokle = { workspace = true }
 
 # The rest
 async-trait = { workspace = true }
-crypto_box = { workspace = true }
 dirs = { workspace = true }
 dotenvy = { workspace = true }
 fjall = { workspace = true }

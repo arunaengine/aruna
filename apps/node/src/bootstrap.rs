@@ -10,7 +10,7 @@ use aruna_core::handle::Handle;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::onboarding::{
-    OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingTicket,
+    OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingTicket, open_secret, seal_secret,
 };
 use aruna_core::placement::target_placement_ref;
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -26,10 +26,6 @@ use aruna_ops_work::node::api_state::{LoadStateOperation, SaveStateOperation};
 use aruna_ops_work::notifications::watch::digest::InterestOperation;
 use aruna_runner::driver::{DriverContext, drive};
 use byteview::ByteView;
-use crypto_box::{
-    SalsaBox, SecretKey as BoxSecretKey,
-    aead::{Aead, AeadCore, OsRng as CryptoOsRng},
-};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -523,12 +519,6 @@ struct EncryptedOnboardingSecret {
     ciphertext: Vec<u8>,
 }
 
-fn onboarding_secret_box(net_secret_key: &[u8; 32]) -> SalsaBox {
-    let secret = BoxSecretKey::from(*net_secret_key);
-    let public = secret.public_key();
-    SalsaBox::new(&public, &secret)
-}
-
 pub async fn ensure_onboarding_secret(
     driver_ctx: &DriverContext,
     seed_url: String,
@@ -541,10 +531,12 @@ pub async fn ensure_onboarding_secret(
         None
     });
     if let Some(encrypted) = stored {
-        let nonce = crypto_box::Nonce::from(encrypted.nonce);
-        let plaintext = onboarding_secret_box(net_secret_key)
-            .decrypt(&nonce, encrypted.ciphertext.as_ref())
-            .map_err(|_| "failed to decrypt persisted onboarding secret")?;
+        let plaintext = open_secret(
+            net_secret_key,
+            &encrypted.nonce,
+            encrypted.ciphertext.as_ref(),
+        )
+        .map_err(|_| "failed to decrypt persisted onboarding secret")?;
         return Ok(postcard::from_bytes(&plaintext)?);
     }
 
@@ -574,16 +566,11 @@ pub async fn ensure_onboarding_secret(
     .await?;
 
     let plaintext = postcard::to_allocvec(&onboarding_secret)?;
-    let nonce = SalsaBox::generate_nonce(&mut CryptoOsRng);
-    let ciphertext = onboarding_secret_box(net_secret_key)
-        .encrypt(&nonce, plaintext.as_ref())
+    let mut nonce = [0u8; 24];
+    rand::rng().fill_bytes(&mut nonce);
+    let ciphertext = seal_secret(net_secret_key, &nonce, plaintext.as_ref())
         .map_err(|_| "failed to encrypt onboarding secret")?;
-    let mut nonce_bytes = [0u8; 24];
-    nonce_bytes.copy_from_slice(nonce.as_slice());
-    let encrypted = EncryptedOnboardingSecret {
-        nonce: nonce_bytes,
-        ciphertext,
-    };
+    let encrypted = EncryptedOnboardingSecret { nonce, ciphertext };
     let saved = match SaveStateOperation::new(ONBOARDING_SECRET_KEY, &encrypted) {
         Ok(operation) => drive(operation, driver_ctx).await,
         Err(error) => Err(error),

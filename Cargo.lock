@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "aruna"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-admission",
  "aruna-api",
@@ -635,7 +635,6 @@ dependencies = [
  "byteview",
  "chrono",
  "craqle",
- "crypto_box",
  "dirs 7.0.0",
  "dotenvy",
  "ed25519-dalek",
@@ -678,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-admission"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "governor",
@@ -688,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "ahash",
  "aruna-admission",
@@ -716,7 +715,6 @@ dependencies = [
  "bytes",
  "byteview",
  "chrono",
- "crypto_box",
  "ed25519-dalek",
  "futures-core",
  "futures-util",
@@ -767,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-blob"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -820,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-cli"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "apple-native-keyring-store",
  "aruna-plugin-contract",
@@ -856,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-clock"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "nix",
@@ -866,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -898,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute-helper"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "rustix",
  "serde_json",
@@ -908,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-config"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -917,7 +915,6 @@ dependencies = [
  "base64 0.23.1",
  "byteview",
  "chrono",
- "crypto_box",
  "dotenvy",
  "ed25519-dalek",
  "flate2",
@@ -942,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-core"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -1002,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-doctor"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "ahash",
  "aruna",
@@ -1053,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-egress"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1078,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-gateway"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1099,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-kpabe"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aes-gcm 0.11.1",
  "bls12_381_plus",
@@ -1115,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-kpabe-wasm"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-kpabe",
  "blake3",
@@ -1129,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-nfs"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-admission",
  "aruna-clock",
@@ -1161,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-data"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1209,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-identity"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "aruna-p2p",
@@ -1243,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-work"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-blob",
  "aruna-compute",
@@ -1302,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-p2p"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1332,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-plugin-contract",
  "serde",
@@ -1342,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-contract"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "hex",
  "regex",
@@ -1358,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-fixture"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-plugin",
  "serde_json",
@@ -1367,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-query"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1398,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-rdf-graph"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "chrono",
@@ -1421,7 +1418,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-registry"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1452,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-runner"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1488,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-scheduler"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1502,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-smb"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -1536,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-storage"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1560,7 +1557,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-test-harness"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1592,7 +1589,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-vfs"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "bytes",
@@ -1608,7 +1605,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wasm-host"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-plugin-contract",
  "async-trait",
@@ -1638,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wire"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-core",
  "serde",
@@ -1647,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "aruna-compute",
  "aruna-core",
@@ -1663,7 +1660,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow-contract"
-version = "3.0.0-alpha.220"
+version = "3.0.0-alpha.221"
 dependencies = [
  "serde",
  "serde_json",
@@ -2952,7 +2949,7 @@ dependencies = [
  "aead 0.6.1",
  "chacha20",
  "cipher 0.5.2",
- "poly1305 0.9.1",
+ "poly1305",
  "zeroize",
 ]
 
@@ -2988,7 +2985,6 @@ checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
 dependencies = [
  "crypto-common 0.1.7",
  "inout 0.1.4",
- "zeroize",
 ]
 
 [[package]]
@@ -3626,35 +3622,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crypto_box"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16182b4f39a82ec8a6851155cc4c0cda3065bb1db33651726a29e1951de0f009"
-dependencies = [
- "aead 0.5.2",
- "crypto_secretbox",
- "curve25519-dalek 4.1.3",
- "salsa20",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "crypto_secretbox"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9d6cf87adf719ddf43a805e92c6870a531aedda35ff640442cbaf8674e141e1"
-dependencies = [
- "aead 0.5.2",
- "cipher 0.4.4",
- "generic-array",
- "poly1305 0.8.0",
- "salsa20",
- "subtle",
- "zeroize",
-]
-
-[[package]]
 name = "csv"
 version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3715,21 +3682,6 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
@@ -3738,7 +3690,7 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version",
  "serde",
@@ -4859,7 +4811,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "ed25519",
  "rand_core 0.10.1",
  "serde",
@@ -5159,12 +5111,6 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
 ]
-
-[[package]]
-name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiat-crypto"
@@ -5882,7 +5828,7 @@ checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
 dependencies = [
  "aead 0.6.1",
  "aes-gcm 0.11.1",
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "getrandom 0.4.3",
  "hkdf 0.13.0",
  "hybrid-array",
@@ -6545,7 +6491,7 @@ version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eff8f9146946feac461ef2e5fcf7b4b795eff44958ef6faa85cba3cecea62ab3"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "data-encoding",
  "data-encoding-macro",
  "derive_more",
@@ -8865,7 +8811,7 @@ checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
  "ecdsa",
  "elliptic-curve 0.14.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "primefield",
  "primeorder",
  "sha2 0.11.2",
@@ -9373,17 +9319,6 @@ name = "pointers"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79e56b9314305b1f5124f47bca4bfd5de5f1ac9f0db7cbea56b2a9ceb0cf0008"
-
-[[package]]
-name = "poly1305"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8159bd90725d2df49889a078b54f4f79e87f1f8a8444194cdca81d38f5393abf"
-dependencies = [
- "cpufeatures 0.2.17",
- "opaque-debug",
- "universal-hash 0.5.1",
-]
 
 [[package]]
 name = "poly1305"
@@ -14294,7 +14229,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
  "zeroize",
