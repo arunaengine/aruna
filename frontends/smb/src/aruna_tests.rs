@@ -12,13 +12,14 @@ use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::storage::blob::UserAccess;
 use aruna_core::structs::storage::distribution::{DistributionBinding, DistributionRevision};
 use aruna_core::structs::storage::vfs::{
-    FileIdentity, ReceiptChange, StageScope, VfsKey, VfsReceipt, VfsRecord,
+    BucketScope, FileIdentity, PendingCloseRecord, PublishAttempt, ReceiptChange, StageScope,
+    VfsKey, VfsReceipt, VfsRecord,
 };
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::InstanceSummary;
-use aruna_ops_data::vfs::CHUNK_BYTES;
 use aruna_ops_data::vfs::handles::{ListNext, ListResume};
 use aruna_ops_data::vfs::publish::{CloseOutcome, Published};
+use aruna_ops_data::vfs::{CHUNK_BYTES, close_retry_done, completion_input, owns_publish};
 use aruna_ops_work::jobs::workflow::input_view::ViewFrom;
 use aruna_storage::storage::memory::MemoryStorage;
 use futures_util::StreamExt;
@@ -123,6 +124,7 @@ fn view_errors_map() {
     assert_eq!(view_failure(ViewError::Denied), BackendError::Denied);
     assert_eq!(view_failure(ViewError::Locked), BackendError::Denied);
     assert_eq!(view_failure(ViewError::KeyRequired), BackendError::Denied);
+    assert_eq!(view_failure(ViewError::AmbiguousTree), BackendError::Denied);
     let unavailable = view_failure(ViewError::Unavailable("holder".into()));
     assert!(matches!(unavailable, BackendError::Internal(_)));
 }
@@ -370,11 +372,33 @@ async fn drain(mut body: aruna_core::stream::ByteStream) -> Vec<Result<usize, St
     items
 }
 
+async fn read_pending_row(
+    storage: &aruna_storage::storage::handle::StorageHandle,
+    scope: &BucketScope,
+    open_id: Ulid,
+) -> Option<PendingCloseRecord> {
+    let key = VfsKey::PendingClose(scope.clone(), open_id)
+        .to_bytes()
+        .expect("pending close key encodes");
+    let read = StorageEffect::Read {
+        key_space: NFS_STATE_KEYSPACE.to_string(),
+        key: key.as_slice().into(),
+        txn_id: None,
+    };
+    match storage.send_storage_effect(read).await {
+        Event::Storage(StorageEvent::ReadResult {
+            value: Some(raw), ..
+        }) => Some(PendingCloseRecord::from_bytes(raw.as_ref()).expect("pending close decodes")),
+        Event::Storage(StorageEvent::ReadResult { value: None, .. }) => None,
+        other => panic!("unexpected storage result: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn empty_body_ends() {
     let calls = Arc::new(Mutex::new(0usize));
     let seen = calls.clone();
-    let body = bodies::chunked_body(0, move |_, _| {
+    let body = writes::checked_body(0, move |_, _| {
         *seen.lock() += 1;
         async { Ok::<Bytes, VfsError>(Bytes::new()) }
     });
@@ -388,7 +412,7 @@ async fn body_crosses_chunks() {
     let size = 2 * CHUNK_BYTES + 5;
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
-    let body = bodies::chunked_body(size, move |offset, length| {
+    let body = writes::checked_body(size, move |offset, length| {
         seen.lock().push((offset, length));
         let data = vec![(offset / CHUNK_BYTES) as u8; length as usize];
         async move { Ok::<Bytes, VfsError>(Bytes::from(data)) }
@@ -403,7 +427,7 @@ async fn body_crosses_chunks() {
 async fn short_read_fails() {
     let requests = Arc::new(Mutex::new(0usize));
     let seen = requests.clone();
-    let body = bodies::chunked_body(CHUNK_BYTES + 1, move |_, length| {
+    let body = writes::checked_body(CHUNK_BYTES + 1, move |_, length| {
         *seen.lock() += 1;
         let data = vec![0; length as usize - 1];
         async move { Ok::<Bytes, VfsError>(Bytes::from(data)) }
@@ -416,7 +440,7 @@ async fn short_read_fails() {
 
 #[tokio::test]
 async fn read_error_propagates() {
-    let body = bodies::chunked_body(CHUNK_BYTES + 3, move |offset, length| {
+    let body = writes::checked_body(CHUNK_BYTES + 3, move |offset, length| {
         let item = match offset {
             0 => Ok(Bytes::from(vec![1; length as usize])),
             _ => Err(VfsError::NotFound),
@@ -428,41 +452,37 @@ async fn read_error_propagates() {
     assert_eq!(drain(body).await, vec![Ok(chunk), Err(missing)]);
 }
 
-/// A delete-on-close the file server fails transiently stays with the backend once the SMB
-/// handle is gone: retried in the background and before an open, until the backend is dropped.
-#[tokio::test(start_paused = true)]
+/// A delete-on-close the file server fails transiently is persisted in `nfs_state` once the SMB
+/// handle is gone, retried before an open and kept while the failure remains transient.
+#[tokio::test]
 async fn pending_delete_retries() {
-    let server = backend(MemoryStorage::open());
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
     let mut open = joined_open(None);
     open.delete_on_close = true;
     let scope = BucketScope::new(open.bucket.clone(), open.incarnation);
-    let key = (scope.clone(), open.open_id);
     // A node without file servers answers every close as unconfigured, which may pass later.
-    let closed = server.close_file(open.clone()).await;
+    let closed = server.close_file(open.clone()).await.into_result();
     assert!(
         matches!(closed, Err(BackendError::Internal(_))),
         "{closed:?}"
     );
-    assert!(server.pending.lock().contains_key(&key));
-    server.queue_pending(open.clone(), None, None);
-    assert_eq!(server.pending.lock().len(), 1, "one retry per failed close");
-
-    tokio::time::advance(Duration::from_secs(10)).await;
-    assert!(
-        server.pending.lock().contains_key(&key),
-        "background retries keep a close that still fails"
+    let stored = read_pending_row(&storage, &scope, open.open_id).await;
+    assert!(stored.is_some(), "the failed close is durably queued");
+    server.queue_pending(open.clone(), None).await.unwrap();
+    assert_eq!(
+        read_pending_row(&storage, &scope, open.open_id).await,
+        stored,
+        "one durable row per failed close"
     );
+
     assert!(!server.drain_pending(&scope).await);
-    assert!(server.pending.lock().contains_key(&key));
+    let retried = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("a close that still fails stays persisted");
+    assert!(retried.attempts >= 1);
     let other = BucketScope::new("other", open.incarnation);
     assert!(!server.drain_pending(&other).await);
-
-    let pending = Arc::clone(&server.pending);
-    drop(server);
-    // The background retry ends with the backend and lets go of the shared table.
-    while Arc::strong_count(&pending) > 1 {
-        tokio::task::yield_now().await;
-    }
 }
 
 /// A retried close keeps going while its own writer still owns unpublished dirty bytes or the
@@ -473,38 +493,18 @@ fn retry_keeps_unpublished() {
         version_id: Ulid::from_parts(1, 1),
         life_id: None,
     };
-    assert!(!writes::retry_done(Ok((CloseOutcome::Pending, true))));
+    assert!(!close_retry_done(Ok((CloseOutcome::Pending, true))));
     // A read-only open, a detached instance or a quota-blocked checkpoint leaves the bytes.
-    assert!(writes::retry_done(Ok((CloseOutcome::Pending, false))));
-    assert!(writes::retry_done(Ok((CloseOutcome::Closed, true))));
-    assert!(writes::retry_done(Ok((
+    assert!(close_retry_done(Ok((CloseOutcome::Pending, false))));
+    assert!(close_retry_done(Ok((CloseOutcome::Closed, true))));
+    assert!(close_retry_done(Ok((
         CloseOutcome::Published(published),
         true
     ))));
     let unavailable = VfsError::Unavailable("store offline".into());
-    assert!(!writes::retry_done(Err(unavailable)));
-    assert!(writes::retry_done(Err(VfsError::Denied)));
-    assert!(writes::retry_done(Err(VfsError::NotFound)));
-}
-
-/// A publication rebuild that fails busy or internally retries; any other failure ends it.
-#[test]
-fn prepare_errors_retry() {
-    let transient = [
-        BackendError::Internal("routing offline".into()),
-        BackendError::Busy,
-        BackendError::Sharing,
-    ];
-    for error in transient {
-        let mapped = writes::retry_prepare_error(error);
-        assert!(matches!(mapped, VfsError::Unavailable(_)), "{mapped:?}");
-        assert!(!writes::retry_done(Err(mapped)));
-    }
-    let not_found = writes::retry_prepare_error(BackendError::NotFound);
-    assert!(matches!(not_found, VfsError::NotFound), "{not_found:?}");
-    let directory = writes::retry_prepare_error(BackendError::IsDirectory);
-    assert!(matches!(directory, VfsError::IsDirectory), "{directory:?}");
-    assert!(writes::retry_done(Err(directory)));
+    assert!(!close_retry_done(Err(unavailable)));
+    assert!(close_retry_done(Err(VfsError::Denied)));
+    assert!(close_retry_done(Err(VfsError::NotFound)));
 }
 
 /// Only the last writer publishes dirty bytes at close, also over a checkpoint waiting for
@@ -517,55 +517,75 @@ fn reader_skips_publish() {
     let mut summary = renamed_instance(None, Ulid::from_parts(1, 1));
     summary.dirty = true;
     summary.writer_count = 0;
-    assert!(!writes::owns_publish(&reader, &summary));
+    assert!(!owns_publish(
+        reader.write,
+        reader.delete_on_close,
+        &summary
+    ));
     summary.writer_count = 1;
-    assert!(writes::owns_publish(&writer, &summary));
+    assert!(owns_publish(writer.write, writer.delete_on_close, &summary));
     summary.writer_count = 2;
-    assert!(!writes::owns_publish(&writer, &summary));
+    assert!(!owns_publish(
+        writer.write,
+        writer.delete_on_close,
+        &summary
+    ));
 }
 
 /// A queued close keeps the publication attempt it left until a retry settles it, and the
 /// retry settles it first and once, before a later step fails.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn publish_retry_tracked() {
-    let server = backend(MemoryStorage::open());
+    let storage = MemoryStorage::open();
+    let server = backend(storage.clone());
     let open = joined_open(None);
     let scope = BucketScope::new(open.bucket.clone(), open.incarnation);
-    let key = (scope.clone(), open.open_id);
-    let attempt = PublishRetry {
+    let attempt = PublishAttempt {
         attempt_id: Ulid::from_parts(5, 5),
         key: open.key.clone(),
         logical_size: 12,
         expected_edit: Some(3),
     };
-    server.queue_pending(open.clone(), None, Some(attempt.clone()));
-    let entry = server.pending.lock().get(&key).cloned();
-    let entry = entry.expect("the failed close is queued");
-    assert_eq!(*entry.publish.lock(), Some(attempt.clone()));
+    server
+        .queue_pending(open.clone(), Some(attempt.clone()))
+        .await
+        .unwrap();
+    let entry = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("the failed close is queued");
+    assert_eq!(entry.prior_publish, Some(attempt.clone()));
     // Another failed close of the same open never replaces the attempt still to settle.
-    let other = PublishRetry {
+    let other = PublishAttempt {
         attempt_id: Ulid::from_parts(6, 6),
         ..attempt.clone()
     };
-    server.queue_pending(open.clone(), None, Some(other));
-    assert_eq!(*entry.publish.lock(), Some(attempt));
+    server
+        .queue_pending(open.clone(), Some(other))
+        .await
+        .unwrap();
+    let preserved = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("the row stays queued");
+    assert_eq!(preserved.prior_publish, Some(attempt));
 
     // Without a receipt the attempt settles as rolled back; the instance lookup after it
-    // still fails on a node without file servers, so the close stays queued.
+    // still fails on a node without file servers, so the close stays queued with prior cleared.
     assert!(!server.drain_pending(&scope).await);
-    assert!(server.pending.lock().contains_key(&key));
-    assert_eq!(*entry.publish.lock(), None);
+    let settled = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("the close stays queued");
+    assert_eq!(settled.prior_publish, None);
 }
 
 /// A queued close whose publication committed before its sync failed settles the receipt as
 /// applied and builds the post-PUT completion of that version under the renamed key.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn applied_retry_completes() {
     let storage = MemoryStorage::open();
     let server = backend(storage.clone());
     let open = joined_open(None);
     let scope = BucketScope::new(open.bucket.clone(), open.incarnation);
-    let prior = PublishRetry {
+    let prior = PublishAttempt {
         attempt_id: Ulid::from_parts(7, 7),
         key: "moved.txt".into(),
         logical_size: 12,
@@ -589,9 +609,14 @@ async fn applied_retry_completes() {
     let row = receipt.to_bytes().expect("the receipt encodes");
     write_row(&storage, NFS_STATE_KEYSPACE, &row_key, row).await;
 
-    let complete = server
-        .close_runner()
-        .completion_input(&open, &prior, version_id);
+    server
+        .queue_pending(open.clone(), Some(prior.clone()))
+        .await
+        .unwrap();
+    let stored = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("the failed close is queued");
+    let complete = completion_input((node(), realm()), &stored, &prior, version_id);
     assert_eq!(complete.realm_id, realm());
     assert_eq!(complete.node_id, node());
     assert_eq!(complete.auth, open.auth);
@@ -601,16 +626,12 @@ async fn applied_retry_completes() {
     assert_eq!(complete.version_id, version_id);
     assert_eq!(complete.size_bytes, prior.logical_size);
 
-    server.queue_pending(open.clone(), None, Some(prior));
-    let entry = server
-        .pending
-        .lock()
-        .get(&(scope.clone(), open.open_id))
-        .cloned();
-    let entry = entry.expect("the failed close is queued");
     // The lookup after the settled receipt fails on a node without file servers.
     assert!(!server.drain_pending(&scope).await);
-    assert_eq!(*entry.publish.lock(), None);
+    let updated = read_pending_row(&storage, &scope, open.open_id)
+        .await
+        .expect("the close stays queued");
+    assert_eq!(updated.prior_publish, None);
     let read = StorageEffect::Read {
         key_space: NFS_STATE_KEYSPACE.to_string(),
         key: row_key.as_slice().into(),
@@ -624,4 +645,59 @@ async fn applied_retry_completes() {
         ),
         "the applied receipt is retired: {left:?}"
     );
+}
+
+#[tokio::test]
+async fn failed_handoff_retains() {
+    let (storage, receivers) = aruna_storage::storage::handle::StorageHandle::new();
+    drop(receivers);
+    let server = backend(storage);
+    let open = joined_open(None);
+    let scope = Scope {
+        credential: Credential {
+            access_key: open.access_key.clone(),
+            principal: open.owner.user,
+        },
+        share: crate::backend::ShareTarget::Bucket(open.bucket.clone()),
+    };
+    let handle = server.store(Entry::Bucket(Box::new(open.clone())));
+    assert!(server.holds_handle(&scope, handle));
+    // Closed storage forces EnqueueCloseOperation to fail so close must retain handle ownership.
+    let result = server.close(&scope, handle).await;
+    assert!(result.is_err());
+    assert!(
+        server.holds_handle(&scope, handle),
+        "handle ownership stays live when durable handoff fails"
+    );
+}
+
+#[tokio::test]
+async fn teardown_adopts_orphan() {
+    let (storage, receivers) = aruna_storage::storage::handle::StorageHandle::new();
+    drop(receivers);
+    let server = Arc::new(backend(storage));
+    let open = joined_open(None);
+    let scope = Scope {
+        credential: Credential {
+            access_key: open.access_key.clone(),
+            principal: open.owner.user,
+        },
+        share: crate::backend::ShareTarget::Bucket(open.bucket.clone()),
+    };
+    let handle = server.store(Entry::Bucket(Box::new(open.clone())));
+    // Simulate disconnect teardown: close fails while holding handle, then backend adopts it.
+    assert!(server.close(&scope, handle).await.is_err());
+    assert!(server.holds_handle(&scope, handle));
+    server.adopt_orphan(scope.clone(), handle);
+    assert!(server.orphans.lock().contains_key(&handle));
+    // Retry keeps the orphan queued while storage stays unavailable.
+    assert_eq!(server.retry_orphans().await, 1);
+    assert!(server.holds_handle(&scope, handle));
+
+    // When storage is reachable, orphan retry hands off durably and retires the entry.
+    let live = Arc::new(backend(MemoryStorage::open()));
+    let live_handle = live.store(Entry::Bucket(Box::new(open)));
+    live.adopt_orphan(scope.clone(), live_handle);
+    assert_eq!(live.retry_orphans().await, 0);
+    assert!(!live.holds_handle(&scope, live_handle));
 }
