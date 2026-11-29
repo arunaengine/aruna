@@ -13,8 +13,8 @@ pub mod copy_stage;
 mod copy_tests;
 pub mod dataset_stage;
 pub mod diff;
-pub mod firing_reads;
 pub mod firing_commit;
+pub mod firing_reads;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
@@ -22,9 +22,9 @@ mod guard_tests;
 pub mod identity;
 pub mod lifecycle;
 pub mod limits;
+pub mod matcher;
 #[cfg(test)]
 mod matcher_tests;
-pub mod matcher;
 pub mod notify_stage;
 pub mod reads;
 pub mod run_stage;
@@ -36,6 +36,8 @@ mod schedule;
 pub mod start;
 pub mod timer;
 pub mod upkeep;
+
+use std::collections::BTreeSet;
 
 use aruna_core::automation::firing::Firing;
 use aruna_core::automation::keys::{
@@ -60,12 +62,11 @@ use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::GetConfigError;
 use byteview::ByteView;
-use std::collections::BTreeSet;
 use thiserror::Error;
 use ulid::Ulid;
 
 #[derive(Clone, Debug, Error, PartialEq)]
-pub enum AutoError {
+pub enum AutomationError {
     #[error("automation not found")]
     NotFound,
     #[error("permission denied")]
@@ -86,7 +87,7 @@ pub enum AutoError {
     Storage(String),
 }
 
-impl AutoError {
+impl AutomationError {
     pub fn limited(reason: impl Into<String>, retry_after: u64) -> Self {
         Self::Limited {
             reason: reason.into(),
@@ -106,13 +107,13 @@ pub(crate) fn pinned_retry_after(window: Window, pinned_ms: u64, now_ms: u64) ->
     expiry_ms.saturating_sub(now_ms).div_ceil(1_000).max(1)
 }
 
-impl From<IoError> for AutoError {
+impl From<IoError> for AutomationError {
     fn from(error: IoError) -> Self {
         Self::Storage(error.to_string())
     }
 }
 
-impl From<ConversionError> for AutoError {
+impl From<ConversionError> for AutomationError {
     fn from(error: ConversionError) -> Self {
         Self::Storage(error.to_string())
     }
@@ -135,11 +136,11 @@ pub(crate) fn authorize_path(auth: &AuthContext, path: &str, permission: Permiss
     IoCall::child(check)
 }
 
-pub(crate) fn allowed(result: IoResult) -> Result<bool, AutoError> {
+pub(crate) fn allowed(result: IoResult) -> Result<bool, AutomationError> {
     match result.child::<(), AuthorizeError>()? {
         Ok(()) => Ok(true),
         Err(AuthorizeError::PermissionDenied | AuthorizeError::Policy(_)) => Ok(false),
-        Err(error) => Err(AutoError::Storage(error.to_string())),
+        Err(error) => Err(AutomationError::Storage(error.to_string())),
     }
 }
 
@@ -174,7 +175,7 @@ pub(crate) fn group_read(
     authorize_path(auth, &path, Permission::READ)
 }
 
-pub(crate) fn auto_answer(result: IoResult) -> Result<Option<Automation>, AutoError> {
+pub(crate) fn auto_answer(result: IoResult) -> Result<Option<Automation>, AutomationError> {
     Ok(result
         .value()?
         .map(|bytes| Automation::from_bytes(&bytes))
@@ -189,7 +190,7 @@ pub(crate) fn group_auto_row(auto: &Automation) -> (KeySpace, Key, Value) {
     )
 }
 
-pub(crate) fn auto_rows(auto: &Automation) -> Result<Vec<(KeySpace, Key, Value)>, AutoError> {
+pub(crate) fn auto_rows(auto: &Automation) -> Result<Vec<(KeySpace, Key, Value)>, AutomationError> {
     let mut rows = vec![crate::automation_row(auto)?];
     if auto.lifecycle != Lifecycle::Removed {
         rows.push(group_auto_row(auto));
@@ -220,11 +221,11 @@ pub(crate) fn check_feature(
     disabled: &BTreeSet<Feature>,
     feature: Feature,
     group_id: GroupId,
-) -> Result<(), AutoError> {
+) -> Result<(), AutomationError> {
     let resolved = resolve(config, disabled, feature, Some(&group_id));
     match resolved.on {
         true => Ok(()),
-        false => Err(AutoError::FeatureOff(feature, resolved)),
+        false => Err(AutomationError::FeatureOff(feature, resolved)),
     }
 }
 
@@ -234,10 +235,12 @@ pub(crate) fn check_features(
     disabled: &BTreeSet<Feature>,
     group_id: GroupId,
     features: &[Feature],
-) -> Result<(), AutoError> {
+) -> Result<(), AutomationError> {
     let config = result
         .child::<RealmConfigDocument, GetConfigError>()?
-        .map_err(|_| AutoError::Unavailable("the realm feature policy cannot be read".into()))?;
+        .map_err(|_| {
+            AutomationError::Unavailable("the realm feature policy cannot be read".into())
+        })?;
     for &feature in features {
         check_feature(&config, disabled, feature, group_id)?;
     }
@@ -259,7 +262,7 @@ pub(crate) fn schedule_due_row(
 pub(crate) fn schedule_cursor_row(
     automation_id: Ulid,
     cursor: &ScheduleCursor,
-) -> Result<(KeySpace, Key, Value), AutoError> {
+) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
         AUTOMATIONS_KEYSPACE.to_string(),
         schedule_cursor_key(automation_id),
@@ -279,7 +282,7 @@ pub(crate) fn plan_schedule_sync(
     previous: Option<&ScheduleCursor>,
     mode: CursorMode,
     now_ms: u64,
-) -> Result<ScheduleSync, AutoError> {
+) -> Result<ScheduleSync, AutomationError> {
     let next = if auto.lifecycle == Lifecycle::Active {
         ScheduleCursor::for_spec(&auto.spec, previous, mode, now_ms)
     } else {
@@ -311,7 +314,7 @@ pub(crate) fn plan_cursor_transition(
     group_id: GroupId,
     previous: Option<&ScheduleCursor>,
     next: Option<&ScheduleCursor>,
-) -> Result<ScheduleSync, AutoError> {
+) -> Result<ScheduleSync, AutomationError> {
     let mut sync = ScheduleSync::default();
     if let Some(old) = previous
         && next.map(|cursor| cursor.due_ms) != Some(old.due_ms)
@@ -344,7 +347,7 @@ pub(crate) fn plan_cursor_transition(
     Ok(sync)
 }
 
-pub(crate) fn firing_row(firing: &Firing) -> Result<(KeySpace, Key, Value), AutoError> {
+pub(crate) fn firing_row(firing: &Firing) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
         AUTOMATION_RUNS_KEYSPACE.to_string(),
         firing_key(firing.automation_id, firing.firing_id),
@@ -382,7 +385,7 @@ pub fn automation_auth_for(
 
 /// Reads an automation and checks the caller's group access (`Read` or `Write`).
 #[derive(Debug, PartialEq)]
-pub struct AutoAccessOperation {
+pub struct AutomationAccessOperation {
     auth: AuthContext,
     id: Ulid,
     local: NodeId,
@@ -390,7 +393,7 @@ pub struct AutoAccessOperation {
     record: Option<Automation>,
 }
 
-impl AutoAccessOperation {
+impl AutomationAccessOperation {
     pub fn new(auth: &AuthContext, id: Ulid, local: NodeId, need: Need) -> Self {
         Self {
             auth: auth.clone(),
@@ -402,19 +405,19 @@ impl AutoAccessOperation {
     }
 }
 
-impl Operation for AutoAccessOperation {
+impl Operation for AutomationAccessOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         Ok(Next::Call(read_auto(self.id)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         let Some(record) = self.record.take() else {
             let record = auto_answer(result)?
                 .filter(|item| item.lifecycle != Lifecycle::Removed)
-                .ok_or(AutoError::NotFound)?;
+                .ok_or(AutomationError::NotFound)?;
             let perm = match self.need {
                 Need::Read => Permission::READ,
                 Need::Write => Permission::WRITE,
@@ -425,14 +428,20 @@ impl Operation for AutoAccessOperation {
         };
         if !allowed(result)? {
             return Err(match self.need {
-                Need::Read => AutoError::NotFound,
-                Need::Write => AutoError::Forbidden,
+                Need::Read => AutomationError::NotFound,
+                Need::Write => AutomationError::Forbidden,
             });
         }
         Ok(Next::Done(record))
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        matches!(error, AutoError::NotFound | AutoError::Forbidden)
+    fn expected_error(error: &AutomationError) -> bool {
+        matches!(
+            error,
+            AutomationError::NotFound | AutomationError::Forbidden
+        )
     }
 }
+
+pub type AutoError = AutomationError;
+pub type AutoAccessOperation = AutomationAccessOperation;

@@ -17,9 +17,11 @@ use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::groups::admin_check::AdminCheckOperation;
 use ulid::Ulid;
 
-use super::change::{AutoChange, WriteAutoOperation};
+use super::change::{AutomationChange, WriteAutoOperation};
 use super::identity::SyncIdentityOperation;
-use super::{AutoAccessOperation, AutoError, Need, allowed, authorize_path, check_features};
+use super::{
+    AutomationAccessOperation, AutomationError, Need, allowed, authorize_path, check_features,
+};
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -34,21 +36,21 @@ enum Step {
 /// Checks caller rights, feature switches and human group admin for approval/rejection, writes
 /// the automation change atomically, and syncs its service account and role when needed.
 #[derive(Debug, PartialEq)]
-pub struct ChangeAutoOperation {
+pub struct ChangeAutomationOperation {
     auth: AuthContext,
     id: Ulid,
     expected: Option<u64>,
-    change: AutoChange,
+    change: AutomationChange,
     local: NodeId,
     disabled_features: BTreeSet<Feature>,
     step: Step,
 }
 
-impl ChangeAutoOperation {
+impl ChangeAutomationOperation {
     pub fn new(
         auth: &AuthContext,
         (id, expected): (Ulid, Option<u64>),
-        change: AutoChange,
+        change: AutomationChange,
         local: NodeId,
     ) -> Self {
         Self {
@@ -74,11 +76,11 @@ impl ChangeAutoOperation {
 
     fn uses_applets(&self, auto: &Automation) -> bool {
         match &self.change {
-            AutoChange::Update {
+            AutomationChange::Update {
                 spec: Some(next_spec),
                 ..
             } => next_spec.uses_applets(),
-            AutoChange::Approve | AutoChange::RequestApproval => auto
+            AutomationChange::Approve | AutomationChange::RequestApproval => auto
                 .pending
                 .as_ref()
                 .map_or(&auto.spec, |pending| &pending.spec)
@@ -90,10 +92,10 @@ impl ChangeAutoOperation {
     fn binds_checked_revision(&self) -> bool {
         matches!(
             self.change,
-            AutoChange::Approve
-                | AutoChange::RequestApproval
-                | AutoChange::Resume
-                | AutoChange::Update { spec: None, .. }
+            AutomationChange::Approve
+                | AutomationChange::RequestApproval
+                | AutomationChange::Resume
+                | AutomationChange::Update { spec: None, .. }
         )
     }
 
@@ -127,20 +129,20 @@ impl ChangeAutoOperation {
     }
 }
 
-impl Operation for ChangeAutoOperation {
+impl Operation for ChangeAutomationOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         self.step = Step::Access;
-        let access = AutoAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
+        let access = AutomationAccessOperation::new(&self.auth, self.id, self.local, Need::Write);
         Ok(Next::Call(IoCall::child(access)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         match std::mem::replace(&mut self.step, Step::Sync) {
             Step::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 if self.change.requires_features() {
                     self.step = Step::Config(Box::new(auto));
                     return Ok(Next::Call(IoCall::child(GetConfigOperation::new(
@@ -163,21 +165,21 @@ impl Operation for ChangeAutoOperation {
             }
             Step::AuthWorkflow(auto) => {
                 if !allowed(result)? {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 Ok(self.after_workflow_auth(&auto))
             }
             Step::Admin => {
                 let is_admin = result
                     .child::<bool, AuthorizationError>()?
-                    .map_err(|err| AutoError::Storage(err.to_string()))?;
+                    .map_err(|err| AutomationError::Storage(err.to_string()))?;
                 if !is_admin {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 Ok(self.write_call())
             }
             Step::Write => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 if self.change.moves_identity() && (auto.wants_account() || auto.account.is_some())
                 {
                     self.step = Step::Sync;
@@ -186,11 +188,13 @@ impl Operation for ChangeAutoOperation {
                 }
                 Ok(Next::Done(auto))
             }
-            Step::Sync => Ok(Next::Done(result.child::<Automation, AutoError>()??)),
+            Step::Sync => Ok(Next::Done(result.child::<Automation, AutomationError>()??)),
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
+
+pub type ChangeAutoOperation = ChangeAutomationOperation;

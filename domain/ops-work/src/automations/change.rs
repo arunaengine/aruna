@@ -30,16 +30,17 @@ use ulid::Ulid;
 
 use super::firing_reads::decode_ulid;
 use super::{
-    AutoError, active_page, allowed, authorize_path, auto_rows, check_features, plan_schedule_sync,
+    AutomationError, active_page, allowed, authorize_path, auto_rows, check_features,
+    plan_schedule_sync,
 };
 
 pub(crate) const MAX_NAME: usize = 120;
 
 /// Trims and validates an automation name length (`1..=120` Unicode scalar values).
-pub(crate) fn validate_name(raw: &str) -> Result<String, AutoError> {
+pub(crate) fn validate_name(raw: &str) -> Result<String, AutomationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_NAME {
-        return Err(AutoError::Invalid(format!(
+        return Err(AutomationError::Invalid(format!(
             "name needs 1..={MAX_NAME} chars"
         )));
     }
@@ -84,7 +85,7 @@ pub(crate) fn draft_automation(input: DraftAutoInput) -> Automation {
     }
 }
 
-fn workflow_row(record: &WorkflowRecord) -> Result<(KeySpace, Key, Value), AutoError> {
+fn workflow_row(record: &WorkflowRecord) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
         WORKFLOW_KEYSPACE.to_string(),
         workflow_key(record.workflow_id),
@@ -93,7 +94,7 @@ fn workflow_row(record: &WorkflowRecord) -> Result<(KeySpace, Key, Value), AutoE
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct NewAuto {
+pub struct NewAutomation {
     pub group_id: GroupId,
     pub name: String,
     pub description: String,
@@ -112,18 +113,18 @@ enum CreateStep {
 /// Creates a new draft automation on `local` after checking feature switches, group WRITE,
 /// optional workflow pairing and DAG validation.
 #[derive(Debug, PartialEq)]
-pub struct CreateAutoOperation {
+pub struct CreateAutomationOperation {
     auth: AuthContext,
     local: NodeId,
-    input: NewAuto,
+    input: NewAutomation,
     disabled_features: BTreeSet<Feature>,
     ids: IdMint,
     now_ms: u64,
     step: CreateStep,
 }
 
-impl CreateAutoOperation {
-    pub fn new(auth: &AuthContext, local: NodeId, input: NewAuto) -> Self {
+impl CreateAutomationOperation {
+    pub fn new(auth: &AuthContext, local: NodeId, input: NewAutomation) -> Self {
         Self {
             auth: auth.clone(),
             local,
@@ -140,7 +141,7 @@ impl CreateAutoOperation {
         self
     }
 
-    fn start_commit(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn start_commit(&mut self) -> Result<Next<Automation>, AutomationError> {
         let name = validate_name(&self.input.name)?;
         let record = draft_automation(DraftAutoInput {
             automation_id: self.ids.mint(self.now_ms),
@@ -164,9 +165,9 @@ impl CreateAutoOperation {
     }
 }
 
-impl Operation for CreateAutoOperation {
+impl Operation for CreateAutomationOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
@@ -176,23 +177,23 @@ impl Operation for CreateAutoOperation {
         self.ids = IdMint::new(seed);
     }
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         validate_name(&self.input.name)?;
-        validate_spec(&self.input.spec).map_err(AutoError::Invalid)?;
+        validate_spec(&self.input.spec).map_err(AutomationError::Invalid)?;
         validate_scope(
             &self.input.spec,
             self.auth.realm_id,
             self.input.group_id,
             self.local,
         )
-        .map_err(AutoError::Invalid)?;
+        .map_err(AutomationError::Invalid)?;
         self.step = CreateStep::Config;
         Ok(Next::Call(IoCall::child(GetConfigOperation::new(
             self.auth.realm_id,
         ))))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         match std::mem::replace(&mut self.step, CreateStep::Commit) {
             CreateStep::Config => {
                 let features: &[Feature] = if self.input.spec.uses_applets() {
@@ -217,7 +218,7 @@ impl Operation for CreateAutoOperation {
             }
             CreateStep::AuthGroup => {
                 if !allowed(result)? {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 if self.input.workflow_id.is_some() {
                     let workflow_path =
@@ -233,16 +234,16 @@ impl Operation for CreateAutoOperation {
             }
             CreateStep::AuthWorkflow => {
                 if !allowed(result)? {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 self.start_commit()
             }
-            CreateStep::Commit => Ok(Next::Done(result.child::<Automation, AutoError>()??)),
+            CreateStep::Commit => Ok(Next::Done(result.child::<Automation, AutomationError>()??)),
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -262,7 +263,7 @@ struct WriteDraftOperation {
 
 impl Operation for WriteDraftOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -274,7 +275,7 @@ impl Operation for WriteDraftOperation {
         self.record.updated_at_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         if let Some(workflow_id) = self.record.workflow_id {
             self.step = DraftStep::Check;
             return Ok(Next::Call(read_row(
@@ -286,22 +287,22 @@ impl Operation for WriteDraftOperation {
         Ok(Next::Call(IoCall::Write(auto_rows(&self.record)?)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         match self.step {
             DraftStep::Write => {
                 result.done()?;
                 Ok(Next::Done(self.record.clone()))
             }
             DraftStep::Check => {
-                let bytes = result.value()?.ok_or(AutoError::NotFound)?;
+                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
                 let mut workflow = WorkflowRecord::from_bytes(&bytes)?;
                 if workflow.group_id != self.record.group_id {
-                    return Err(AutoError::Invalid(
+                    return Err(AutomationError::Invalid(
                         "workflow belongs to a different group".into(),
                     ));
                 }
                 if workflow.automation_id.is_some() {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "workflow is already linked to another automation".into(),
                     ));
                 }
@@ -315,14 +316,14 @@ impl Operation for WriteDraftOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
 /// One atomic change applied to an automation record.
 #[derive(Clone, Debug, PartialEq)]
-pub enum AutoChange {
+pub enum AutomationChange {
     Update {
         name: Option<String>,
         description: Option<String>,
@@ -342,7 +343,7 @@ pub enum AutoChange {
     },
 }
 
-impl AutoChange {
+impl AutomationChange {
     pub fn moves_identity(&self) -> bool {
         matches!(
             self,
@@ -374,17 +375,20 @@ impl AutoChange {
 
 pub(crate) fn apply_change(
     auto: &mut Automation,
-    change: AutoChange,
+    change: AutomationChange,
     actor: UserId,
     realm_id: RealmId,
     now_ms: u64,
-) -> Result<(), AutoError> {
-    if auto.lifecycle == Lifecycle::Removed && !matches!(change, AutoChange::Identity { .. }) {
-        return Err(AutoError::Conflict("automation has been removed".into()));
+) -> Result<(), AutomationError> {
+    if auto.lifecycle == Lifecycle::Removed && !matches!(change, AutomationChange::Identity { .. })
+    {
+        return Err(AutomationError::Conflict(
+            "automation has been removed".into(),
+        ));
     }
     let previous_revision = auto.revision;
     match change {
-        AutoChange::Update {
+        AutomationChange::Update {
             name,
             description,
             spec,
@@ -400,9 +404,9 @@ pub(crate) fn apply_change(
                 auto.workflow_id = next_workflow_id;
             }
             if let Some(next_spec) = spec {
-                validate_spec(&next_spec).map_err(AutoError::Invalid)?;
+                validate_spec(&next_spec).map_err(AutomationError::Invalid)?;
                 validate_scope(&next_spec, realm_id, auto.group_id, auto.host_node)
-                    .map_err(AutoError::Invalid)?;
+                    .map_err(AutomationError::Invalid)?;
                 if auto.approved_by.is_some() && is_widening(&auto.spec, &next_spec) {
                     auto.pending = Some(PendingChange {
                         spec: next_spec,
@@ -423,11 +427,11 @@ pub(crate) fn apply_change(
                 }
             }
         }
-        AutoChange::RequestApproval => {
+        AutomationChange::RequestApproval => {
             let target = auto.pending.as_ref().map(|p| &p.spec).unwrap_or(&auto.spec);
-            validate_spec(target).map_err(AutoError::Invalid)?;
+            validate_spec(target).map_err(AutomationError::Invalid)?;
             validate_scope(target, realm_id, auto.group_id, auto.host_node)
-                .map_err(AutoError::Invalid)?;
+                .map_err(AutomationError::Invalid)?;
             auto.pending = Some(PendingChange {
                 spec: target.clone(),
                 requested_by: actor,
@@ -437,22 +441,22 @@ pub(crate) fn apply_change(
                 auto.lifecycle = Lifecycle::WaitingForApproval;
             }
         }
-        AutoChange::Approve => {
+        AutomationChange::Approve => {
             let next_spec = auto
                 .pending
                 .take()
                 .map(|p| p.spec)
                 .unwrap_or_else(|| auto.spec.clone());
-            validate_spec(&next_spec).map_err(AutoError::Invalid)?;
+            validate_spec(&next_spec).map_err(AutomationError::Invalid)?;
             validate_scope(&next_spec, realm_id, auto.group_id, auto.host_node)
-                .map_err(AutoError::Invalid)?;
+                .map_err(AutomationError::Invalid)?;
             auto.spec = next_spec;
             auto.lifecycle = Lifecycle::Active;
             auto.pause_reason = None;
             auto.approved_by = Some(actor);
             auto.approved_at_ms = Some(now_ms);
         }
-        AutoChange::Reject => {
+        AutomationChange::Reject => {
             auto.pending = None;
             if auto.lifecycle == Lifecycle::WaitingForApproval {
                 auto.lifecycle = match auto.approved_by.is_some() {
@@ -461,30 +465,30 @@ pub(crate) fn apply_change(
                 };
             }
         }
-        AutoChange::Pause(reason) => {
+        AutomationChange::Pause(reason) => {
             if auto.lifecycle != Lifecycle::Active {
-                return Err(AutoError::Conflict(
+                return Err(AutomationError::Conflict(
                     "only active automations can be paused".into(),
                 ));
             }
             auto.lifecycle = Lifecycle::Paused;
             auto.pause_reason = Some(reason);
         }
-        AutoChange::Resume => {
+        AutomationChange::Resume => {
             if auto.lifecycle != Lifecycle::Paused || auto.approved_by.is_none() {
-                return Err(AutoError::Conflict(
+                return Err(AutomationError::Conflict(
                     "only approved paused automations can resume".into(),
                 ));
             }
             auto.lifecycle = Lifecycle::Active;
             auto.pause_reason = None;
         }
-        AutoChange::Delete => {
+        AutomationChange::Delete => {
             auto.lifecycle = Lifecycle::Removed;
             auto.pending = None;
             auto.workflow_id = None;
         }
-        AutoChange::Identity {
+        AutomationChange::Identity {
             account,
             role_id,
             synced_revision,
@@ -526,13 +530,13 @@ enum WriteStep {
     DropRows(Box<Automation>),
 }
 
-/// Applies one [`AutoChange`] transactionally with optimistic revision check, workflow-link
+/// Applies one [`AutomationChange`] transactionally with optimistic revision check, workflow-link
 /// maintenance and due-time schedule cursor updates.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteAutoOperation {
     id: Ulid,
     expected: Option<u64>,
-    change: AutoChange,
+    change: AutomationChange,
     actor: UserId,
     realm_id: RealmId,
     now_ms: u64,
@@ -542,7 +546,7 @@ pub struct WriteAutoOperation {
 impl WriteAutoOperation {
     pub fn new(
         (id, expected): (Ulid, Option<u64>),
-        change: AutoChange,
+        change: AutomationChange,
         actor: UserId,
         realm_id: RealmId,
     ) -> Self {
@@ -557,17 +561,17 @@ impl WriteAutoOperation {
         }
     }
 
-    pub fn node(id: Ulid, change: AutoChange, actor: UserId, realm_id: RealmId) -> Self {
+    pub fn node(id: Ulid, change: AutomationChange, actor: UserId, realm_id: RealmId) -> Self {
         Self::new((id, None), change, actor, realm_id)
     }
 
     fn target_workflow(&self, current: Option<Ulid>) -> Option<Ulid> {
         match &self.change {
-            AutoChange::Update {
+            AutomationChange::Update {
                 workflow_id: Some(next),
                 ..
             } => *next,
-            AutoChange::Delete => None,
+            AutomationChange::Delete => None,
             _ => current,
         }
     }
@@ -576,7 +580,7 @@ impl WriteAutoOperation {
         &mut self,
         auto: Automation,
         cursor: Option<ScheduleCursor>,
-    ) -> Result<Next<Automation>, AutoError> {
+    ) -> Result<Next<Automation>, AutomationError> {
         let old_workflow = auto.workflow_id;
         let new_workflow = self.target_workflow(old_workflow);
         if old_workflow != new_workflow {
@@ -603,13 +607,13 @@ impl WriteAutoOperation {
         mut auto: Automation,
         cursor: Option<ScheduleCursor>,
         extra_writes: Vec<(KeySpace, Key, Value)>,
-    ) -> Result<Next<Automation>, AutoError> {
+    ) -> Result<Next<Automation>, AutomationError> {
         let mode = if auto.lifecycle == Lifecycle::Active {
             CursorMode::Preserve
         } else {
             CursorMode::Reset
         };
-        let update_schedule = !matches!(self.change, AutoChange::Identity { .. });
+        let update_schedule = !matches!(self.change, AutomationChange::Identity { .. });
         apply_change(
             &mut auto,
             self.change.clone(),
@@ -642,7 +646,7 @@ impl WriteAutoOperation {
 
 impl Operation for WriteAutoOperation {
     type Output = Automation;
-    type Error = AutoError;
+    type Error = AutomationError;
 
     fn transaction(&self) -> TransactionMode {
         TransactionMode::Write
@@ -652,7 +656,7 @@ impl Operation for WriteAutoOperation {
         self.now_ms = now_ms;
     }
 
-    fn first(&mut self) -> Result<Next<Automation>, AutoError> {
+    fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         self.step = WriteStep::Read;
         Ok(Next::Call(IoCall::Read(vec![
             (AUTOMATIONS_KEYSPACE.to_string(), record_key(self.id)),
@@ -663,14 +667,14 @@ impl Operation for WriteAutoOperation {
         ])))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Automation>, AutomationError> {
         match std::mem::replace(&mut self.step, WriteStep::Read) {
             WriteStep::Read => {
                 let values = result.values()?;
                 let auto_bytes = values
                     .first()
                     .and_then(Option::as_deref)
-                    .ok_or(AutoError::NotFound)?;
+                    .ok_or(AutomationError::NotFound)?;
                 let auto = Automation::from_bytes(auto_bytes)?;
                 let cursor = values
                     .get(1)
@@ -678,11 +682,12 @@ impl Operation for WriteAutoOperation {
                     .map(ScheduleCursor::from_bytes)
                     .transpose()?;
                 if self.expected.is_some_and(|exp| exp != auto.revision) {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "automation changed meanwhile; read again".into(),
                     ));
                 }
-                if matches!(self.change, AutoChange::Delete) && auto.lifecycle != Lifecycle::Removed
+                if matches!(self.change, AutomationChange::Delete)
+                    && auto.lifecycle != Lifecycle::Removed
                 {
                     self.step = WriteStep::CheckActive {
                         auto: Box::new(auto),
@@ -696,7 +701,7 @@ impl Operation for WriteAutoOperation {
                 let (rows, next) = result.page()?;
                 for (_, value) in rows {
                     if decode_ulid(&value) == Some(self.id) {
-                        return Err(AutoError::Conflict(
+                        return Err(AutomationError::Conflict(
                             "cannot delete automation while active firings exist".into(),
                         ));
                     }
@@ -731,10 +736,10 @@ impl Operation for WriteAutoOperation {
                     let bytes = values
                         .get(index)
                         .and_then(Option::as_deref)
-                        .ok_or(AutoError::NotFound)?;
+                        .ok_or(AutomationError::NotFound)?;
                     let mut target = WorkflowRecord::from_bytes(bytes)?;
                     if target.group_id != auto.group_id {
-                        return Err(AutoError::Invalid(
+                        return Err(AutomationError::Invalid(
                             "workflow belongs to a different group".into(),
                         ));
                     }
@@ -742,7 +747,7 @@ impl Operation for WriteAutoOperation {
                         .automation_id
                         .is_some_and(|existing| existing != auto.automation_id)
                     {
-                        return Err(AutoError::Conflict(
+                        return Err(AutomationError::Conflict(
                             "workflow is already linked to another automation".into(),
                         ));
                     }
@@ -767,7 +772,11 @@ impl Operation for WriteAutoOperation {
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
+
+pub type NewAuto = NewAutomation;
+pub type CreateAutoOperation = CreateAutomationOperation;
+pub type AutoChange = AutomationChange;
