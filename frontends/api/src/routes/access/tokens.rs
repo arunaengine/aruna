@@ -85,7 +85,8 @@ pub async fn revoke_token(
     let claims = claims_for_revocation(&state, &request.token)
         .await
         .map_err(|_| ServerError::BadRequest)?;
-    let expires_at = claims.exp;
+    // The entry outlives the token by the time a job it admitted may still read.
+    let expires_at = aruna_core::auth::token_revocation_expiry(claims.exp);
     let now = unix_timestamp_secs();
     if !valid_revocation_expiry(expires_at, now) {
         return Err(ServerError::BadRequest);
@@ -327,6 +328,13 @@ mod tests {
             .await
             .unwrap();
         assert!(config.token_revoked(&bearer_token_hash(&token), unix_timestamp_secs()));
+        // The entry stays while a job the token admitted may still read.
+        let claims = claims_for_revocation(&state, &token).await.unwrap();
+        let entry = (config.revoked_tokens.iter())
+            .find(|entry| entry.token_hash == bearer_token_hash(&token))
+            .unwrap();
+        let lasting = aruna_core::auth::token_revocation_expiry(claims.exp);
+        assert_eq!(entry.expires_at, lasting);
     }
 
     #[tokio::test]
