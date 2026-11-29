@@ -3,6 +3,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::hosts::{domain_proven, host_key, verify_name};
 use aruna_core::applet::record::Applet;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -12,14 +14,19 @@ use aruna_core::keyspaces::APPLET_HOSTS_KEYSPACE;
 use aruna_core::operation::Operation;
 use aruna_core::outbound::{DnsAnswer, DnsQuery, OutboundEffect, OutboundEvent};
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::features::Feature;
 use ulid::Ulid;
 
 use super::change::{AppletChange, WriteChangeOperation};
-use super::{AppletAccessOperation, AppletError, Need, applet_answer, host_answer, read_applet};
+use super::{
+    AppletAccessOperation, AppletError, Need, applet_answer, feature_answer, feature_call,
+    host_answer, read_applet,
+};
 
 #[derive(Debug, PartialEq)]
 enum CheckStep {
     Record,
+    Feature,
     Dns,
     Claim,
     Write,
@@ -30,6 +37,7 @@ enum CheckStep {
 #[derive(Debug, PartialEq)]
 pub struct VerifyDomainOperation {
     auth: Option<AuthContext>,
+    disabled_features: BTreeSet<Feature>,
     applet_id: Ulid,
     host: String,
     applet: Option<Applet>,
@@ -41,12 +49,18 @@ impl VerifyDomainOperation {
     pub fn new(auth: Option<&AuthContext>, (applet_id, host): (Ulid, &str)) -> Self {
         Self {
             auth: auth.cloned(),
+            disabled_features: BTreeSet::new(),
             applet_id,
             host: host.to_string(),
             applet: None,
             proven: false,
             step: CheckStep::Record,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     fn lookup(&mut self, applet: Applet) -> Result<Next<Applet>, AppletError> {
@@ -111,6 +125,21 @@ impl Operation for VerifyDomainOperation {
                     Some(_) => result.child::<Applet, AppletError>()??,
                     None => applet_answer(result)?.ok_or(AppletError::NotFound)?,
                 };
+                if let Some(auth) = &self.auth {
+                    let group_id = applet.group_id;
+                    self.applet = Some(applet);
+                    self.step = CheckStep::Feature;
+                    return Ok(Next::Call(feature_call(
+                        auth.realm_id,
+                        group_id,
+                        &self.disabled_features,
+                    )));
+                }
+                self.lookup(applet)
+            }
+            CheckStep::Feature => {
+                feature_answer(result)?;
+                let applet = self.applet.take().ok_or(IoError::Unfinished)?;
                 self.lookup(applet)
             }
             CheckStep::Dns => {

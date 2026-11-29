@@ -8,7 +8,11 @@ use std::time::Duration;
 use aruna_core::applet::notices::notice_prefix;
 use aruna_core::applet::record::Draft;
 use aruna_core::applet::usage::Caps;
-use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::features::{Feature, FeatureMode};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_runner::driver::drive;
 use ulid::Ulid;
 
@@ -36,6 +40,37 @@ async fn drafts_notices_caps() {
         slug: "bakta".into(),
         repository: None,
     };
+    let refused = drive(
+        CreateAppletOperation::new(&owner, request.clone(), hosting.clone()),
+        &context,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(AppletError::FeatureOff(Feature::Applets, _))),
+        "{refused:?}"
+    );
+    let mut config = RealmConfigDocument::new(realm, Vec::new(), 1);
+    config.features.insert(
+        Feature::Applets,
+        FeatureMode::Scoped {
+            default: true,
+            groups: Default::default(),
+        },
+    );
+    let actor = Actor {
+        node_id: node,
+        user_id: owner.user_id,
+        realm_id: realm,
+    };
+    let _ = context
+        .storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key: realm.as_bytes().to_vec().into(),
+            value: config.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        })
+        .await;
     let created = CreateAppletOperation::new(&owner, request, hosting);
     let applet = drive(created, &context).await.unwrap();
     let change =

@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::collections::BTreeSet;
+
 use aruna_core::applet::hosts::{HostKind, HostRow, applet_host, host_key};
 use aruna_core::applet::record::{Access, Applet, Embedding, Grants, Lifecycle};
 use aruna_core::calls::{IoCall, IoResult, Next};
@@ -10,11 +12,15 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::APPLET_HOSTS_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::types::GroupId;
 use ulid::Ulid;
 
-use super::{AppletError, allowed, authorize_path, host_answer, host_row, record_rows};
+use super::{
+    AppletError, allowed, authorize_path, feature_answer, feature_call, host_answer, host_row,
+    record_rows,
+};
 
 /// Longest applet name, in characters.
 pub const MAX_NAME: usize = 120;
@@ -39,6 +45,7 @@ pub struct Hosting {
 #[derive(Debug, PartialEq)]
 enum CreateStep {
     Authorize,
+    Feature,
     Write,
 }
 
@@ -46,6 +53,7 @@ enum CreateStep {
 #[derive(Debug, PartialEq)]
 pub struct CreateAppletOperation {
     auth: AuthContext,
+    disabled_features: BTreeSet<Feature>,
     request: NewApplet,
     hosting: Hosting,
     ids: IdMint,
@@ -57,12 +65,18 @@ impl CreateAppletOperation {
     pub fn new(auth: &AuthContext, request: NewApplet, hosting: Hosting) -> Self {
         Self {
             auth: auth.clone(),
+            disabled_features: BTreeSet::new(),
             request,
             hosting,
             ids: IdMint::default(),
             now_ms: 0,
             step: CreateStep::Authorize,
         }
+    }
+
+    pub fn with_disabled_features(mut self, disabled: BTreeSet<Feature>) -> Self {
+        self.disabled_features = disabled;
+        self
     }
 
     fn record(&mut self) -> Result<Applet, AppletError> {
@@ -131,6 +145,15 @@ impl Operation for CreateAppletOperation {
                 if !allowed(result)? {
                     return Err(AppletError::Forbidden);
                 }
+                self.step = CreateStep::Feature;
+                Ok(Next::Call(feature_call(
+                    self.auth.realm_id,
+                    self.request.group_id,
+                    &self.disabled_features,
+                )))
+            }
+            CreateStep::Feature => {
+                feature_answer(result)?;
                 let record = self.record()?;
                 let seed = record.applet_id.to_bytes();
                 let write = StoreAppletOperation {
@@ -146,7 +169,10 @@ impl Operation for CreateAppletOperation {
     fn expected_error(error: &AppletError) -> bool {
         matches!(
             error,
-            AppletError::Forbidden | AppletError::Invalid(_) | AppletError::Conflict(_)
+            AppletError::Forbidden
+                | AppletError::FeatureOff(..)
+                | AppletError::Invalid(_)
+                | AppletError::Conflict(_)
         )
     }
 }
