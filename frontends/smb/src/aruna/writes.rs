@@ -1,3 +1,7 @@
+use aruna_core::structs::storage::vfs::{PendingCloseRecord, PublishAttempt};
+use aruna_ops_data::vfs::{DrainClosesOperation, EnqueueCloseOperation};
+use aruna_runner::driver::node_routing;
+use tokio::sync::mpsc;
 //! Changes of local bucket names: new directories, publication of dirty bytes at flush and
 //! last close, rename with a prepared destination write, and delete-pending disposition.
 // Copyright (c) 2026 The Aruna Contributors
@@ -456,6 +460,56 @@ async fn finish_pending(
             return;
         }
         pause = (pause * 2).min(RETRY_PAUSE_MAX);
+    }
+}
+
+fn attempt_of(publish: &(PublishInput, PutObjectConfig)) -> PublishAttempt {
+    let (input, _) = publish;
+    PublishAttempt {
+        attempt_id: input.attempt_id,
+        key: input.key.clone(),
+        logical_size: input.logical_size,
+        expected_edit: input.expected_edit,
+    }
+}
+
+/// Streams `size` bytes via `read(offset, length)`, failing with [`VfsError::Conflict`] if any
+/// chunk returns fewer bytes than requested so a changing image never publishes truncated.
+pub(super) fn checked_body<R, F>(size: u64, mut read: R) -> ByteStream
+where
+    R: FnMut(u64, u32) -> F + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Bytes, VfsError>> + Send + 'static,
+{
+    chunked_body(size, CHUNK_BYTES, move |offset, length| {
+        let future = read(offset, length);
+        async move {
+            let chunk = future.await?;
+            if chunk.len() != length as usize {
+                return Err(VfsError::Conflict);
+            }
+            Ok(Some(chunk))
+        }
+    })
+}
+
+/// Result of closing one bucket open, distinguishing committed durable handoff from a failed
+/// handoff where the backend must retain handle ownership for client retry.
+pub(super) enum CloseHandoff {
+    Finished(FileInfo),
+    HandedOff(BackendError),
+    Retained(BackendError),
+}
+
+impl CloseHandoff {
+    pub(super) fn releases_handle(&self) -> bool {
+        !matches!(self, Self::Retained(_))
+    }
+
+    pub(super) fn into_result(self) -> Result<FileInfo, BackendError> {
+        match self {
+            Self::Finished(info) => Ok(info),
+            Self::HandedOff(error) | Self::Retained(error) => Err(error),
+        }
     }
 }
 
