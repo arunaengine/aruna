@@ -446,6 +446,112 @@ pub async fn run_sync_root(
 ) -> Result<(), CliError> {
     Err(CliError::usage("sync root setup pending"))
 }
+enum StageApply {
+    Applied,
+    Untouched,
+    Interrupted,
+}
+
+fn pending_refresh_count(state: &ProviderState) -> usize {
+    state
+        .pending_refreshes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+fn has_pending_refresh(state: &ProviderState, path: &Path) -> bool {
+    let needle = path_key(path);
+    state
+        .pending_refreshes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&needle)
+}
+
+fn insert_journal_entry<T>(
+    store: &Mutex<HashMap<String, T>>,
+    path: &Path,
+    key: &str,
+    entry: T,
+    save: impl Fn(&Path, &HashMap<String, T>) -> Result<(), CliError>,
+) -> bool {
+    let mut pending = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = pending.insert(key.to_string(), entry);
+    if let Err(error) = save(path, &pending) {
+        eprintln!(
+            "warning: failed to persist Cloud Files journal {}: {error}",
+            path.display()
+        );
+        match previous {
+            Some(old) => {
+                pending.insert(key.to_string(), old);
+            }
+            None => {
+                pending.remove(key);
+            }
+        }
+        return false;
+    }
+    true
+}
+
+fn record_pending_refresh(state: &ProviderState, key: &str, entry: PendingRefresh) -> bool {
+    insert_journal_entry(
+        &state.pending_refreshes,
+        &state.refresh_path,
+        key,
+        entry,
+        save_refreshes,
+    )
+}
+
+fn drop_pending_refresh(state: &ProviderState, key: &str, file_id: i64) -> bool {
+    remove_journal_entry(
+        &state.pending_refreshes,
+        &state.refresh_path,
+        key,
+        |entry| entry.file_id == file_id,
+        save_refreshes,
+    )
+}
+
+fn pending_rebind_paths(state: &ProviderState) -> Vec<PathBuf> {
+    state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .map(|entry| entry.target_path.clone())
+        .collect()
+}
+
+fn pending_rebind_count(state: &ProviderState) -> usize {
+    state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+fn pending_rebind_entries(state: &ProviderState) -> Vec<(String, PathBuf, PathBuf)> {
+    state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(key, entry)| {
+            (
+                key.clone(),
+                entry.source_path.clone(),
+                entry.target_path.clone(),
+            )
+        })
+        .collect()
+}
+
 fn scan_dirty_files(root: &Path) -> (HashSet<PathBuf>, Vec<PathBuf>, bool) {
     let mut dirty = HashSet::new();
     let mut discovered_dirs = Vec::new();
@@ -621,6 +727,343 @@ fn build_placeholder_info(
         Result: HRESULT(0),
         CreateUsn: 0,
     }
+}
+
+fn pending_delete_paths(state: &ProviderState) -> Vec<PathBuf> {
+    state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+fn pending_delete_count(state: &ProviderState) -> usize {
+    state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+fn pending_delete_entries(state: &ProviderState) -> Vec<(String, PathBuf)> {
+    state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.path.clone()))
+        .collect()
+}
+
+async fn replay_pending_deletes(state: &ProviderState) {
+    for (key, path) in pending_delete_entries(state) {
+        let _lock = path_lock(state, &path).lock_owned().await;
+        if !reconcile_delete(state, &key).await {
+            let _ = state.retry_sender.send(path);
+        }
+    }
+}
+
+fn find_delete_path(state: &ProviderState, path: &Path) -> Option<String> {
+    let needle = path_key(path);
+    let pending = state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    pending.contains_key(&needle).then_some(needle)
+}
+
+fn mark_delete_complete(state: &ProviderState, file_id: i64) -> Option<(String, PathBuf)> {
+    let mut pending = state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = pending
+        .iter()
+        .find(|(_, entry)| entry.file_id == file_id)
+        .map(|(key, _)| key.clone())?;
+    let entry = pending.get_mut(&key)?;
+    entry.completed = true;
+    Some((key, entry.path.clone()))
+}
+
+fn remove_journal_entry<T: Clone>(
+    store: &Mutex<HashMap<String, T>>,
+    path: &Path,
+    key: &str,
+    matches_id: impl Fn(&T) -> bool,
+    save: impl Fn(&Path, &HashMap<String, T>) -> Result<(), CliError>,
+) -> bool {
+    let mut pending = store
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(existing) = pending.get(key).cloned() else {
+        return true;
+    };
+    if !matches_id(&existing) {
+        return true;
+    }
+    pending.remove(key);
+    if let Err(error) = save(path, &pending) {
+        eprintln!(
+            "warning: failed to update Cloud Files journal {}: {error}",
+            path.display()
+        );
+        pending.insert(key.to_string(), existing);
+        return false;
+    }
+    true
+}
+
+fn remove_pending_delete(state: &ProviderState, key: &str, file_id: i64) -> bool {
+    remove_journal_entry(
+        &state.pending_deletes,
+        &state.delete_path,
+        key,
+        |entry| entry.file_id == file_id,
+        save_deletes,
+    )
+}
+
+fn drop_delete_id(state: &ProviderState, file_id: i64) -> bool {
+    let key = state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(_, entry)| entry.file_id == file_id)
+        .map(|(key, _)| key.clone());
+    match key {
+        Some(key) => remove_pending_delete(state, &key, file_id),
+        None => true,
+    }
+}
+
+fn update_rebind_phase(state: &ProviderState, key: &str, file_id: i64, phase: RenamePhase) -> bool {
+    let mut pending = state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = match pending.get_mut(key) {
+        Some(entry) if entry.file_id == file_id => Some(std::mem::replace(&mut entry.phase, phase)),
+        _ => None,
+    };
+    let Some(previous) = previous else {
+        return false;
+    };
+    if let Err(error) = save_rebinds(&state.rebind_path, &pending) {
+        eprintln!(
+            "warning: failed to persist Cloud Files rename phase {}: {error}",
+            state.rebind_path.display()
+        );
+        if let Some(entry) = pending.get_mut(key)
+            && entry.file_id == file_id
+        {
+            entry.phase = previous;
+        }
+        return false;
+    }
+    true
+}
+
+fn mark_rebind_complete(state: &ProviderState, file_id: i64) -> Option<(String, PathBuf, PathBuf)> {
+    let mut pending = state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = pending
+        .iter()
+        .find(|(_, entry)| entry.file_id == file_id)
+        .map(|(key, _)| key.clone())?;
+    let entry = pending.get_mut(&key)?;
+    // `completed` is an in-memory IRP latch; restarts load all entries with `completed = true`.
+    entry.completed = true;
+    Some((key, entry.source_path.clone(), entry.target_path.clone()))
+}
+
+fn find_rebind_path(state: &ProviderState, path: &Path) -> Option<(String, PathBuf, PathBuf)> {
+    let needle = path_key(path);
+    let pending = state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(entry) = pending.get(&needle) {
+        return Some((needle, entry.source_path.clone(), entry.target_path.clone()));
+    }
+    pending
+        .iter()
+        .find(|(_, entry)| path_key(&entry.source_path) == needle)
+        .map(|(key, entry)| {
+            (
+                key.clone(),
+                entry.source_path.clone(),
+                entry.target_path.clone(),
+            )
+        })
+}
+
+fn remove_pending_rebind(state: &ProviderState, key: &str, file_id: i64) -> bool {
+    remove_journal_entry(
+        &state.pending_renames,
+        &state.rebind_path,
+        key,
+        |entry| entry.file_id == file_id,
+        save_rebinds,
+    )
+}
+
+fn probe_file_id(path: &Path) -> Result<Option<i64>, std::io::Error> {
+    probe_entry_id(path)
+}
+
+fn probe_entry_id(path: &Path) -> Result<Option<i64>, std::io::Error> {
+    let wide = encode_wide(path.as_os_str());
+    let handle = match unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(error) => {
+            let code = error.code();
+            if code == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+                || code == HRESULT::from_win32(ERROR_PATH_NOT_FOUND.0)
+            {
+                return Ok(None);
+            }
+            return Err(std::io::Error::other(error.to_string()));
+        }
+    };
+    let _guard = HandleGuard(handle);
+    read_file_id(handle)
+        .map(Some)
+        .ok_or_else(|| std::io::Error::other("GetFileInformationByHandle returned no file id"))
+}
+
+fn apply_path_rebind(
+    path: &Path,
+    expected_id: i64,
+    identity: &[u8],
+    preserve_in_sync: bool,
+) -> Result<bool, std::io::Error> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .open(path)?;
+    let handle = HANDLE(file.as_raw_handle());
+    if read_file_id(handle) != Some(expected_id) {
+        return Err(std::io::Error::other(
+            "NTFS file id changed while applying Cloud Files placeholder rebind",
+        ));
+    }
+    if preserve_in_sync && update_handle_identity(handle, identity, true).is_ok() {
+        return Ok(false);
+    }
+    update_handle_identity(handle, identity, false).map(|()| true)
+}
+
+fn pending_upload_paths(state: &ProviderState) -> Vec<PathBuf> {
+    state
+        .pending_uploads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .map(|entry| entry.path.clone())
+        .collect()
+}
+
+fn pending_upload_count(state: &ProviderState) -> usize {
+    state
+        .pending_uploads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len()
+}
+
+fn has_pending_path(state: &ProviderState, path: &Path) -> bool {
+    if find_rebind_path(state, path).is_some()
+        || find_delete_path(state, path).is_some()
+        || has_pending_refresh(state, path)
+    {
+        return true;
+    }
+    let needle = path_key(path);
+    state
+        .pending_uploads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&needle)
+}
+
+fn has_pending_child(state: &ProviderState, dir_path: &Path) -> bool {
+    let dir_key = path_key(dir_path);
+    let prefix = format!("{dir_key}\\");
+    let matches = |candidate: &Path| {
+        let key = path_key(candidate);
+        key == dir_key || key.starts_with(&prefix)
+    };
+    let in_renames = state
+        .pending_renames
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .any(|entry| matches(&entry.source_path) || matches(&entry.target_path));
+    if in_renames {
+        return true;
+    }
+    let in_deletes = state
+        .pending_deletes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .any(|entry| matches(&entry.path));
+    if in_deletes {
+        return true;
+    }
+    let in_refreshes = state
+        .pending_refreshes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .any(|entry| matches(&entry.path));
+    if in_refreshes {
+        return true;
+    }
+    state
+        .pending_uploads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .any(|entry| matches(&entry.path))
+}
+
+fn record_pending_upload(state: &ProviderState, key: &str, entry: PendingUpload) -> bool {
+    insert_journal_entry(
+        &state.pending_uploads,
+        &state.upload_path,
+        key,
+        entry,
+        save_uploads,
+    )
+}
+
+fn drop_pending_upload(state: &ProviderState, key: &str, file_id: i64) -> bool {
+    remove_journal_entry(
+        &state.pending_uploads,
+        &state.upload_path,
+        key,
+        |entry| entry.file_id == file_id,
+        save_uploads,
+    )
 }
 
 fn capture_snapshot(local_path: &Path) -> std::io::Result<LocalSnapshot> {
