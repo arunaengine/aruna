@@ -89,6 +89,7 @@ async fn spawn(realm_id: RealmId, secret: [u8; 32]) -> Node {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let incoming = initialize_incoming_fixture(context.clone());
     Node {

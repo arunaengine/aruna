@@ -181,6 +181,7 @@ async fn group_scan_capped() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let within = drive(GroupRecordsOperation::new(group_id, 2), &context)

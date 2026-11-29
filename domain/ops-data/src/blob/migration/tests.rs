@@ -616,6 +616,7 @@ async fn encryption_retires_compression() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let mut record = CompressionMigration::new(ZSTD, 1);
     record.failed = 2;

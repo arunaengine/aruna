@@ -1005,6 +1005,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x58; 32]);
         let server = S3Server::new(

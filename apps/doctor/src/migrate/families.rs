@@ -1069,6 +1069,7 @@ pub(super) mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let (jobs, _) = drive(ListJobsOperation::new(user(), None, 10, |_| true), &context)
             .await

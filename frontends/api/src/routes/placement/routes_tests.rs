@@ -105,6 +105,7 @@ async fn setup(owner: UserId) -> (TempDir, Arc<ServerState>, Ulid) {
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             }),
             realm_id,
             node_id(),

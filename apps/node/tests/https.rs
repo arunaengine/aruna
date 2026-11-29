@@ -542,6 +542,7 @@ async fn drained_stack(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let secret = iroh::SecretKey::from_bytes(&[0x61; 32]);
     let stack = tls_s3(

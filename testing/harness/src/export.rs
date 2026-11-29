@@ -111,6 +111,7 @@ pub async fn export_node(realm_id: RealmId, metadata: bool) -> BaoNode {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     BaoNode {
         _tempdir: tempdir,

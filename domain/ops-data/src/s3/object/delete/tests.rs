@@ -669,6 +669,7 @@ async fn missing_version_rejected() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = drive(
@@ -724,6 +725,7 @@ async fn creates_tombstone() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let user_id =
@@ -879,6 +881,7 @@ async fn deletes_version() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let user_id =
@@ -1274,6 +1277,7 @@ async fn pending_archive_shared() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     // Two versions of one key share the archive, as a same-bucket copy does.
     let (first, second) = (Ulid::generate(), Ulid::generate());
@@ -1356,6 +1360,7 @@ async fn malformed_owner_aborts() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let version_id = Ulid::generate();
     let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1406,6 +1411,7 @@ async fn removes_envelope_rows() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let version_id = Ulid::generate();
     let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1472,6 +1478,7 @@ async fn removes_pending_copy() {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let version_id = Ulid::generate();
         let location = seed_pending(&storage_handle, &[version_id]).await;
@@ -1799,6 +1806,7 @@ async fn bucket_rows_sum() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let realm_id = RealmId::from_bytes([1u8; 32]);
     let user_id = aruna_core::user::id::UserId::local(Ulid::generate(), realm_id);

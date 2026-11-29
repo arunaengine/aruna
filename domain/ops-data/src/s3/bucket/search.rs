@@ -598,6 +598,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let realm_id = RealmId::from_bytes([3u8; 32]);
         let node_id = iroh::SecretKey::from_bytes(&[4u8; 32]).public();

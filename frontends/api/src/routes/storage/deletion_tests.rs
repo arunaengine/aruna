@@ -39,6 +39,7 @@ async fn preflight_discloses_cleanup() {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         }),
         realm_id,
         local_node,

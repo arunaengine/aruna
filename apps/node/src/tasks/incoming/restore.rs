@@ -599,6 +599,7 @@ mod stop_tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let queues = install_task_queues(
             context,

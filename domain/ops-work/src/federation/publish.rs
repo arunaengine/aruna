@@ -481,6 +481,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let config = config(RegistrationMode::Enabled, true);
         let target = DocumentTarget::RealmConfig {
@@ -541,6 +542,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let mut sent = 0;
         for _ in 0..runs {

@@ -844,6 +844,7 @@ pub async fn test_put_object() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     // Jesus, Take the Wheel!
     let result = drive(put_operation, &context).await.unwrap();
@@ -1101,6 +1102,7 @@ pub async fn deduplicates_blob() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let data = b"hello, world!";
@@ -1286,6 +1288,7 @@ async fn setup_two_backends(temp_root: &str) -> (DriverContext, String, String) 
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         },
         hot_root,
         cold_root,
@@ -1568,6 +1571,7 @@ pub async fn overwrite_retains_index() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let realm_id = RealmId::from_bytes([1u8; 32]);
@@ -1754,6 +1758,7 @@ async fn mismatch_cleans_blob() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let data = b"hello, world!";
@@ -3075,6 +3080,7 @@ async fn fjall_context(root: &Path) -> DriverContext {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     }
 }
 

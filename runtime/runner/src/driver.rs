@@ -106,6 +106,8 @@ pub struct DriverContext {
     pub outbound_handle: Option<aruna_egress::OutboundHandle>,
     /// Embedded SMB and NFS server state; `None` on nodes that serve no file shares.
     pub vfs_handle: Option<aruna_vfs::VfsHandle>,
+    /// Local job runtime for signalling cancel tokens; `None` without a job runtime.
+    pub jobs_runtime: Option<std::sync::Arc<crate::jobs::runtime::JobsRuntime>>,
 }
 
 impl DriverContext {
@@ -120,6 +122,7 @@ impl DriverContext {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         }
     }
 
@@ -326,6 +329,7 @@ impl std::fmt::Debug for DriverContext {
             .field("compute_handle", &self.compute_handle.is_some())
             .field("outbound_handle", &self.outbound_handle.is_some())
             .field("vfs_handle", &self.vfs_handle.is_some())
+            .field("jobs_runtime", &self.jobs_runtime.is_some())
             .finish_non_exhaustive()
     }
 }

@@ -777,6 +777,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x46; 32]);
         let shutdown = Shutdown::new();
@@ -894,6 +895,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
 
         let error = match bind(
@@ -994,6 +996,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         match bind(
             config,
@@ -1061,6 +1064,7 @@ mod tests {
                 compute_handle: None,
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             }),
             CorsConfig::default(),
             std::sync::Arc::new(aruna_core::metrics::NodeMetrics::new()),
@@ -1095,6 +1099,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x44; 32]);
         let session = SessionS3 {
@@ -1148,6 +1153,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let secret = iroh::SecretKey::from_bytes(&[0x45; 32]);
         let session = SessionS3 {

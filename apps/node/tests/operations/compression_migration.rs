@@ -147,6 +147,7 @@ async fn restart_resumes_migration() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
     start_task_queues(restarted, task_handle, JobsRuntime::new(), &shutdown).await;

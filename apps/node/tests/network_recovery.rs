@@ -160,6 +160,7 @@ async fn rejoin_peer(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let incoming = initialize_incoming_fixture(context.clone());
     peer.add_peer_addr(seed.net.endpoint_addr()).await;

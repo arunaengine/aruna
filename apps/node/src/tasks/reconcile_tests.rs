@@ -47,6 +47,7 @@ async fn missing_backend_spares() {
         compute_handle: Some(Arc::new(ExecutorRegistry::new())),
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let job_id = job_id();
     let token = Ulid::generate();

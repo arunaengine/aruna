@@ -119,6 +119,7 @@ async fn enabled_context() -> (
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let realm_id = RealmId::from_bytes([1; 32]);
     let creator = UserId::new(Ulid::from_bytes([5; 16]), realm_id);

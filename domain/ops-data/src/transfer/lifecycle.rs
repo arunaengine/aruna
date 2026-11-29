@@ -1847,6 +1847,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
         let key = [1u8; 16];

@@ -90,6 +90,7 @@ async fn topic_page_blocks() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let blocked_target = DocumentTarget::Group {
         group_id: Ulid::from_parts(10, 1),
@@ -190,6 +191,7 @@ async fn admin_page_blocks() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     // The local node is the origin: it can only publish envelopes it signs.
     let origin = net.node_id();
@@ -402,6 +404,7 @@ async fn blocked_keeps_backoff() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler =
         OperationsTaskHandler::new(context, JobsRuntime::new()).with_outbox_limits(1, 1, 1);
@@ -465,6 +468,7 @@ async fn deferred_head_paginates() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     // Every head-page record targets one shard topic with no local genesis,
@@ -636,6 +640,7 @@ async fn rotation_streak() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new()).with_outbox_limits(
         1,
@@ -710,6 +715,7 @@ async fn draining_a_topics() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
 
     // Install the config so this sole node is rank-0 of every shard, but do
@@ -806,6 +812,7 @@ async fn retry_publishes_once() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     // An unreachable server peer makes every sync of the realm topic fail.
     let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
@@ -932,6 +939,7 @@ async fn config_setup() -> ConfigHarness {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler =
         OperationsTaskHandler::new(context, JobsRuntime::new()).with_outbox_limits(1, 1, 2);
@@ -989,6 +997,7 @@ async fn pull_reaches_holder() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     }));
 
     // The live config resolves the shard's holders to this node only: the
@@ -1065,6 +1074,7 @@ async fn pull_reaches_holder() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let handler = OperationsTaskHandler::new(context, JobsRuntime::new());
     let (handler, storage, record_key) = (&handler, &storage, &record_key);
@@ -1167,6 +1177,7 @@ impl BoundaryHarness {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let handler =
             OperationsTaskHandler::new(context, JobsRuntime::new()).with_outbox_limits(1, 1, 1);

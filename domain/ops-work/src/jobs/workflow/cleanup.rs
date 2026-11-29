@@ -557,6 +557,7 @@ mod tests {
                 compute_handle: Some(Arc::new(registry)),
                 outbound_handle: None,
                 vfs_handle: None,
+                jobs_runtime: None,
             }),
             job_id: JobId::from_bytes([0xCB; 16]),
             owner_node_id: iroh::SecretKey::from_bytes(&[0xCD; 32]).public(),

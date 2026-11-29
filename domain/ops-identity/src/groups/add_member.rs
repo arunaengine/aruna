@@ -1055,6 +1055,7 @@ pub mod test {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
             blob_handle: None,
         };
 
@@ -1152,6 +1153,7 @@ pub mod test {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
             blob_handle: None,
         };
         (context, net_handle, random_path)

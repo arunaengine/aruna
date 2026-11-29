@@ -354,6 +354,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let task_handle = TaskHandle::new();
         let jobs_runtime = JobsRuntime::new_paused();

@@ -87,6 +87,7 @@ async fn setup_auth(expression: Option<&str>) -> (tempfile::TempDir, DriverConte
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let relationship = relationship();
     let realm_id = relationship.source.realm_id;
@@ -179,6 +180,7 @@ fn storage_context() -> (tempfile::TempDir, DriverContext) {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     (tempdir, context)
 }
@@ -441,6 +443,7 @@ async fn delete_supersedes_reconcile() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let relationship = relationship();
 
@@ -476,6 +479,7 @@ async fn delete_blocks_status() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let relationship = relationship();
     drive(
@@ -512,6 +516,7 @@ async fn status_stages_reconcile() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let mut relationship = relationship();
     relationship.state = SyncState::Failed {
@@ -623,6 +628,7 @@ async fn failure_needs_commit() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let mut relationship = relationship;
     stored(&context, &relationship).await;
@@ -643,6 +649,7 @@ async fn status_stays_handling() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let mut current = relationship();
     let stale = current.clone();

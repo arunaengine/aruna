@@ -348,6 +348,7 @@ async fn dispatch_proxies_nonholder() -> Result<(), Box<dyn std::error::Error>> 
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     let unavailable = list_for_user(
         no_net.as_ref(),
@@ -545,6 +546,7 @@ async fn build_node(
         false => (None, None),
     };
 
+    let jobs_runtime = aruna_runner::jobs::runtime::JobsRuntime::new();
     let context = Arc::new(DriverContext {
         storage_handle: storage,
         net_handle: Some(net.clone()),
@@ -554,6 +556,7 @@ async fn build_node(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: Some(jobs_runtime.clone()),
     });
 
     let jobs_runtime = aruna_runner::jobs::runtime::JobsRuntime::new();

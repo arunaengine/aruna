@@ -1020,6 +1020,7 @@ async fn build_context() -> Result<TestContext, Box<dyn std::error::Error>> {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     Ok(TestContext {
         _metadata_dir: metadata_dir,
@@ -1057,6 +1058,7 @@ async fn build_offline_context() -> Result<TestContext, Box<dyn std::error::Erro
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     Ok(TestContext {
         _metadata_dir: metadata_dir,

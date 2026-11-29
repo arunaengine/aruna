@@ -48,6 +48,7 @@ pub(super) async fn fixture() -> (TempDir, Arc<DriverContext>, NetHandle, Family
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     (dir, context, net, family)
 }

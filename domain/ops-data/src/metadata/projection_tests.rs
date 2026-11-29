@@ -213,6 +213,7 @@ async fn projection_takes_fence() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     project_create_events(&context, vec![event.clone()], Some(event.node_id))
@@ -254,6 +255,7 @@ async fn fence_rejects_create() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let error = project_create_events(&context, vec![event.clone()], Some(event.node_id))
@@ -290,6 +292,7 @@ async fn deferred_mint_retries() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let marker_key = pending_projection_key(event.record.document_id, event.event_id);
 
@@ -350,6 +353,7 @@ async fn tombstone_blocks_projection() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = transactional_projection_write(
@@ -403,6 +407,7 @@ async fn malformed_marker_deleted() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = drain_projection_queue(&context)
@@ -447,6 +452,7 @@ async fn malformed_before_valid() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = drain_projection_queue(&context)
@@ -483,6 +489,7 @@ async fn orphan_pending_marker() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = drain_projection_queue(&context)
@@ -570,6 +577,7 @@ async fn outbox_rides_stored() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     project_create_event(&context, event.clone(), Some(event.node_id))
@@ -786,6 +794,7 @@ async fn journaled_aged(
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     for _ in 0..2 {
         project_create_event(&context, event.clone(), Some(local))
@@ -831,6 +840,7 @@ async fn projected_audit_message() {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let other = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
         project_create_event(&context, event, Some(other))
@@ -884,6 +894,7 @@ async fn holderless_projection_defers() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     project_create_event(&context, event.clone(), Some(event.node_id))
@@ -1119,6 +1130,7 @@ async fn skewed_direct_writes() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let error = project_create_events(&context, vec![event], None)
@@ -1159,6 +1171,7 @@ async fn skewed_queue_keeps() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let error = drain_projection_queue(&context)
@@ -1498,6 +1511,7 @@ async fn owned_recovery_waits() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
 
     let result = drain_projection_queue(&context).await.expect("drain runs");

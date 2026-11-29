@@ -79,6 +79,7 @@ pub async fn full_context() -> (TempDir, DriverContext) {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     (temp_handle, context)
 }

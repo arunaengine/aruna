@@ -633,6 +633,7 @@ async fn build_context(with_metadata: bool) -> Result<TestContext, Box<dyn std::
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     });
     Ok(TestContext {
         _metadata_dir: metadata_dir,

@@ -549,6 +549,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         };
         let actor = Actor {
             node_id: secret.public(),

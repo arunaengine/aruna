@@ -56,6 +56,7 @@ async fn counts_owner_group() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let (snapshot, bytes) = record(true);
     aruna_runner::testing::write_value(
@@ -101,6 +102,7 @@ async fn reads_deleting_record() {
         compute_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
     };
     let (mut snapshot, _) = record(true);
     snapshot.lifecycle.deletion = Some(Deletion {

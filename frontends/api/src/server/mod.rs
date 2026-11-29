@@ -229,6 +229,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let state = Arc::new(
             ServerState::new(
@@ -292,6 +293,7 @@ mod tests {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         });
         let state = Arc::new(
             ServerState::new(

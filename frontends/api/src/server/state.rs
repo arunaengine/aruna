@@ -294,6 +294,13 @@ impl ServerState {
             .net_handle
             .as_ref()
             .map_or_else(Default::default, |net| net.download_gauge().clone());
+        let driver_ctx = if driver_ctx.jobs_runtime.is_none() {
+            let mut ctx = (*driver_ctx).clone();
+            ctx.jobs_runtime = Some(jobs_runtime.clone());
+            Arc::new(ctx)
+        } else {
+            driver_ctx
+        };
         let state = Self {
             driver_ctx,
             jobs_runtime,

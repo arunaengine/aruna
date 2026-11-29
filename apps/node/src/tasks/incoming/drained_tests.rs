@@ -35,6 +35,7 @@ fn context(root: &str) -> DriverContext {
         graph_handle: None,
         outbound_handle: None,
         vfs_handle: None,
+        jobs_runtime: None,
         task_handle: None,
         compute_handle: None,
     }

@@ -44,6 +44,7 @@ pub(crate) fn metadata_test() -> MetadataTest {
             compute_handle: None,
             outbound_handle: None,
             vfs_handle: None,
+            jobs_runtime: None,
         },
         _storage_dir: storage_dir,
         _metadata_dir: metadata_dir,
