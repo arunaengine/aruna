@@ -4,6 +4,7 @@
 
 use crate::distribution::guard::{GuardError, WriteAuthority, authority_reads, record_authority};
 use crate::distribution::inventory::{AddedVersion, stamp_head, stamp_version, version_written};
+use crate::s3::object::delete::DeleteIfMatch;
 use crate::s3::purge_fence::{
     PurgeFenceError, check_fence_row, check_published, fence_key, publication_rows,
 };
@@ -36,7 +37,7 @@ use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
-use aruna_core::structs::checksum::ExpectedChecksum;
+use aruna_core::structs::checksum::{ExpectedChecksum, HASH_MD5};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::execution::table::searchable;
@@ -46,8 +47,8 @@ use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobCleanupWork, BlobHeadKey, BlobLocationKey, BlobVersion,
-    BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ManagedCopyKey, VersionKey,
-    WriteOwner,
+    BlobVersionState, BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ManagedCopyKey,
+    VersionKey, WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_core::structs::storage::distribution::hint::{SetHint, mint_version};
@@ -118,6 +119,7 @@ pub enum PutObjectState {
     CheckHashLookup,
     ReadObjectLookup,
     ReadLivenessVersion,
+    ReadLivenessLocation,
     WriteBlobHead,
     WritePathIndex,
     CreateVersionRecord,
@@ -130,6 +132,8 @@ pub enum PutObjectState {
     RowGuards,
     /// Writes the caller's receipts and rows, then deletes its rows, after the version rows.
     RowFence,
+    /// Deletes VFS watch keys whose heads this transaction replaced.
+    DeleteWatches,
     /// The write failed; only the cleanup in `abort` remains.
     Error,
     /// Reads the purge fence, the head and the bucket incarnation of a source the write deletes.
@@ -147,6 +151,12 @@ pub enum PutObjectState {
     ReadAbe,
     FenceAbe,
     WriteEnvelope,
+    /// Checks whether a live destination head already exists before writing to a tenant path.
+    CheckCreateHead,
+    /// Reads the head version to distinguish a live object from a tombstone before plain write.
+    CheckCreateLiveness,
+    /// Reads the head location to verify `If-Match` before writing to a tenant path.
+    CheckCreateLocation,
     /// Reads which key the rule recorded at the path of a same-name write.
     ReadPlainOwner,
     /// Looks at the path of a same-name write before the bytes go there.
@@ -166,6 +176,10 @@ pub enum PutObjectState {
     DropIntent,
     /// Syncs that delete to disk.
     SyncDroppedIntent,
+    /// Marks a listed write intent refused after foreground publication failed its precondition.
+    MarkRefusedIntent,
+    /// Syncs that refusal mark to disk before returning the precondition error.
+    SyncRefusedIntent,
     /// Records the hash of the written bytes in the write intent.
     WriteEvidence,
     /// Reads the delete trail of the key in the version transaction.
@@ -212,6 +226,8 @@ pub enum PutObjectError {
     InvalidPreassignedVersion,
     #[error("an object already exists at this key")]
     ObjectExists,
+    #[error("object ETag did not match If-Match precondition")]
+    PreconditionFailed,
     #[error(transparent)]
     ConversionError(#[from] ConversionError),
     #[error(transparent)]
@@ -376,6 +392,12 @@ pub struct PutObjectOperation {
     released_bytes: u64,
     /// Refuses the write when the key has a live head; a replayed preassigned version passes.
     create_only: bool,
+    /// Refuses the write unless the key's live head ETag satisfies this `If-Match` precondition.
+    if_match: Option<DeleteIfMatch>,
+    /// Deferred `create_only` refusal on a listed plain write until history proves no own import.
+    create_conflict: bool,
+    /// Deferred `if_match` refusal on a listed plain write until history proves no own import.
+    precondition_failed: bool,
     usage_update: Option<UsageCounterUpdate>,
     quota_gate: Option<QuotaGate>,
     /// The location the version publishes.
@@ -427,6 +449,8 @@ pub struct PutObjectOperation {
     pending_write: Option<IoCall>,
     /// The intent record of the plain write in flight.
     written_intent: Vec<Key>,
+    /// Precondition refusal waiting for the listed write intent to be marked refused on disk.
+    refused_error: Option<PutObjectError>,
     /// The delete trail the version transaction reads before an import registers a version.
     trail_scan: Option<trail::TrailScan>,
     rule_scan: Option<sharing::RuleScan>,
@@ -471,6 +495,12 @@ pub struct PutObjectOperation {
     marker_reconcile: Option<BackendLocation>,
     /// Whether this write journals a `data_uploaded` event; off for internal run areas.
     journal: bool,
+    /// Present VFS watch keys observed on heads this transaction may mutate.
+    watch_present: bool,
+    source_watch: bool,
+    marker_watch: bool,
+    watches_deleted: bool,
+    rolled_back: bool,
 }
 
 impl PutObjectOperation {
@@ -495,6 +525,9 @@ impl PutObjectOperation {
             was_live: false,
             released_bytes: 0,
             create_only: false,
+            if_match: None,
+            create_conflict: false,
+            precondition_failed: false,
             usage_update: None,
             quota_gate: None,
             output: None,
@@ -526,6 +559,7 @@ impl PutObjectOperation {
             keep_head: false,
             pending_write: None,
             written_intent: Vec::new(),
+            refused_error: None,
             trail_scan: None,
             rule_scan: None,
             readers: sharing::ReaderScan::default(),
@@ -555,6 +589,11 @@ impl PutObjectOperation {
             marker_usage: None,
             marker_reconcile: None,
             journal: true,
+            watch_present: false,
+            source_watch: false,
+            marker_watch: false,
+            watches_deleted: false,
+            rolled_back: false,
         }
     }
 
@@ -610,6 +649,12 @@ impl PutObjectOperation {
 
     pub fn create_only(mut self) -> Self {
         self.create_only = true;
+        self
+    }
+
+    /// Refuses the write unless the key's current live object ETag satisfies `etag`.
+    pub fn with_if_match(mut self, etag: DeleteIfMatch) -> Self {
+        self.if_match = Some(etag);
         self
     }
 
@@ -1064,6 +1109,7 @@ impl PutObjectOperation {
         child.written_location = self.written_location.clone();
         child.adopted = self.adopted;
         child.create_only = self.create_only;
+        child.if_match = self.if_match.clone();
         child.expected_bucket = self.expected_bucket.clone();
         child.metadata = self.metadata.clone();
         child.rocrate_limits = self.rocrate_limits.clone();
@@ -1109,6 +1155,15 @@ impl PutObjectOperation {
         let error = match result.child::<PutObjectResult, PutObjectError>()? {
             Ok(result) => return Ok(Next::Done(result)),
             Err(error) => error,
+        };
+        let error = match error {
+            error @ (PutObjectError::ObjectExists | PutObjectError::PreconditionFailed) => {
+                match self.mark_refused_intent(error) {
+                    Ok(turn) => return turn,
+                    Err(error) => error,
+                }
+            }
+            error => error,
         };
         self.state = PutObjectState::Error;
         let PutObjectError::StorageError(storage) = &error else {
@@ -1245,6 +1300,9 @@ impl Operation for PutObjectOperation {
                 }
                 .into()),
             },
+            PutObjectState::CheckCreateHead => self.create_head_read(result.value()?),
+            PutObjectState::CheckCreateLiveness => self.create_liveness_read(result.value()?),
+            PutObjectState::CheckCreateLocation => self.create_location_read(result.value()?),
             PutObjectState::ReadPlainOwner => self.plain_owner(result.value()?),
             PutObjectState::StatPlain => self.plain_stat(result.event()?),
             PutObjectState::WritePlainRecords => {
@@ -1265,7 +1323,20 @@ impl Operation for PutObjectOperation {
             PutObjectState::SyncDroppedIntent => {
                 result.done()?;
                 self.written_intent.clear();
-                Err(PutObjectError::BlobWriteFailed(BlobError::PathTaken))
+                Err(if self.create_only {
+                    PutObjectError::ObjectExists
+                } else {
+                    PutObjectError::BlobWriteFailed(BlobError::PathTaken)
+                })
+            }
+            PutObjectState::MarkRefusedIntent => self.refused_intent_written(result),
+            PutObjectState::SyncRefusedIntent => {
+                result.done()?;
+                self.state = PutObjectState::Error;
+                Err(self
+                    .refused_error
+                    .take()
+                    .unwrap_or(PutObjectError::PreconditionFailed))
             }
             PutObjectState::ReadTrail => self.trail_read(result),
             PutObjectState::ReadRules => self.rules_read(result.page()?),
@@ -1288,6 +1359,7 @@ impl Operation for PutObjectOperation {
             | PutObjectState::ReadDedupClaim => self.dedup_read(result.value()?),
             PutObjectState::ReadObjectLookup => self.object_lookup_read(result.value()?),
             PutObjectState::ReadLivenessVersion => self.liveness_read(result.value()?),
+            PutObjectState::ReadLivenessLocation => Err(PutObjectError::InvalidOperationState),
             PutObjectState::WriteBlobHead => {
                 result.done()?;
                 self.write_path_index()
@@ -1319,6 +1391,10 @@ impl Operation for PutObjectOperation {
             PutObjectState::UpdateUsage => self.handle_usage_update(result),
             PutObjectState::RowGuards => self.guards_answered(result),
             PutObjectState::RowFence => self.fence_answered(result),
+            PutObjectState::DeleteWatches => {
+                result.done()?;
+                self.write_cleanup_row()
+            }
             PutObjectState::ReadSourceHead => self.source_head_read(result.values()?),
             PutObjectState::ReadSourceVersion => self.source_version_read(result.value()?),
             PutObjectState::WriteSource => {
@@ -1344,11 +1420,21 @@ impl Operation for PutObjectOperation {
         }
     }
 
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
     /// Rolls the written bytes back, or leaves them to reconciliation when the publish outcome
     /// is unknown, and releases their reservation, in order before the run ends. The version
     /// transaction leaves all of it to its parent.
     fn abort(&mut self) -> Vec<IoCall> {
         if self.publishing {
+            if !self.rolled_back {
+                let bucket = &self.config.request.bucket;
+                return crate::s3::observe_heads(bucket, Vec::new())
+                    .into_iter()
+                    .collect();
+            }
             return Vec::new();
         }
         // The publish was cut off: its commit may have applied.
@@ -1403,10 +1489,13 @@ impl Operation for PutObjectOperation {
 mod dedup;
 pub mod fenced;
 pub mod plain;
+pub mod prepare;
 #[path = "publish.rs"]
 mod publish;
 pub mod sharing;
 pub mod trail;
+
+pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut};
 
 #[path = "abe.rs"]
 pub mod abe;
@@ -1414,6 +1503,3 @@ pub mod abe;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod test;
-
-pub mod prepare;
-pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut};
