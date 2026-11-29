@@ -68,17 +68,6 @@ pub(crate) async fn refuse_table(state: &ServerState, bucket: &str) -> ServerRes
     }
 }
 
-/// Refuses a run that writes any of `buckets` when one is a table bucket.
-pub(crate) async fn refuse_tables<'b>(
-    state: &ServerState,
-    buckets: impl IntoIterator<Item = &'b str>,
-) -> ServerResult<()> {
-    for bucket in buckets {
-        refuse_table(state, bucket).await?;
-    }
-    Ok(())
-}
-
 /// Admits a storage purge of a table bucket only for the whole bucket once no namespace is left,
 /// so a purge never takes the files of a live table.
 pub(crate) async fn refuse_teardown(
