@@ -46,13 +46,15 @@ pub struct BulkDeleteOutcome {
 
 type BulkTurn = Result<Next<Vec<BulkDeleteOutcome>>, DeleteObjectError>;
 
-/// Deletes the entries one after the other. A failed entry only fails its own outcome.
+/// Deletes the entries one after the other. A failed entry only fails its own outcome, unless
+/// the batch stops on its first failure.
 #[derive(Debug, PartialEq)]
 pub struct BulkDeleteOperation {
     input: BulkDeleteInput,
     entries: VecDeque<BulkDeleteEntry>,
     running: Option<BulkDeleteEntry>,
     outcomes: Vec<BulkDeleteOutcome>,
+    stops: bool,
 }
 
 impl BulkDeleteOperation {
@@ -64,7 +66,15 @@ impl BulkDeleteOperation {
             entries,
             running: None,
             outcomes,
+            stops: false,
         }
+    }
+
+    /// Ends the batch at the first delete that failed, other than a version already gone; the
+    /// entries after it are not deleted and get no outcome.
+    pub fn stop_on_failure(mut self) -> Self {
+        self.stops = true;
+        self
     }
 
     fn next_entry(&mut self) -> BulkTurn {
@@ -113,12 +123,16 @@ impl Operation for BulkDeleteOperation {
 
     fn next(&mut self, result: IoResult) -> BulkTurn {
         let result = result.child::<DeleteObjectResult, DeleteObjectError>()?;
+        let failed = matches!(&result, Err(error) if *error != DeleteObjectError::NoSuchVersion);
         if let Some(entry) = self.running.take() {
             self.outcomes.push(BulkDeleteOutcome {
                 key: entry.key,
                 requested_version_id: entry.version_id,
                 result,
             });
+        }
+        if self.stops && failed {
+            return Ok(Next::Done(std::mem::take(&mut self.outcomes)));
         }
         self.next_entry()
     }
@@ -231,6 +245,31 @@ mod test {
             .map(|outcome| (outcome.key.as_str(), outcome.requested_version_id))
             .collect();
         assert_eq!(keys, [("first", Some(version)), ("second", None)]);
+    }
+
+    #[test]
+    fn stops_on_failure() {
+        // A batch that stops on failure ends at the first failed delete; a gone version is
+        // no failure.
+        let entry = |key: &str| BulkDeleteEntry {
+            key: key.to_string(),
+            version_id: Some(Ulid::from_bytes([4; 16])),
+        };
+        let entries = vec![entry("gone"), entry("raced"), entry("never")];
+        let mut operation = BulkDeleteOperation::new(batch(entries)).stop_on_failure();
+        let answer =
+            |error| IoResult::Child(ChildOutcome::new(Err::<DeleteObjectResult, _>(error)));
+        operation.first().unwrap();
+        let next = operation.next(answer(DeleteObjectError::NoSuchVersion));
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        let Ok(Next::Done(outcomes)) = operation.next(answer(DeleteObjectError::FenceTaken)) else {
+            panic!("the failed delete ends the batch");
+        };
+        let keys: Vec<_> = outcomes
+            .iter()
+            .map(|outcome| outcome.key.as_str())
+            .collect();
+        assert_eq!(keys, ["gone", "raced"]);
     }
 
     #[tokio::test]

@@ -188,3 +188,25 @@ fn batches_bound_checks() {
     assert_eq!(operation.batch.len(), 1);
     assert_eq!(operation.outcomes.len(), PURGE_BATCH);
 }
+
+#[test]
+fn failures_stop_purges() {
+    // A purge that stops on failure starts no batch after one with a failed delete.
+    let candidates = (0..PURGE_BATCH as u128 + 1)
+        .map(|id| candidate("k", id))
+        .collect();
+    let mut operation = PurgeVersionsOperation::new(input(candidates)).stop_on_failure();
+    operation.first().unwrap();
+    let free = vec![false; PURGE_BATCH];
+    let turn = operation.next(child(Ok::<_, PinnedError>((free, ReleaseGuards::new()))));
+    assert!(bulk_debug(&turn).contains("stops: true"));
+    let raced = BulkDeleteOutcome {
+        result: Err(DeleteObjectError::FenceTaken),
+        ..deleted("k")
+    };
+    let turn = operation.next(child(Ok::<_, DeleteObjectError>(vec![raced])));
+    let Ok(Next::Done(outcomes)) = turn else {
+        panic!("the failed batch ends the purge, got {turn:?}")
+    };
+    assert!(matches!(outcomes[0].1, PurgeOutcome::Failed(_)));
+}

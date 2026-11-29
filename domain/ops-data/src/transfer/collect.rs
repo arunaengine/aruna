@@ -388,7 +388,8 @@ impl CollectTableOperation {
                 class: TableClass::Teardown,
                 incarnation: self.scope.incarnation,
             }),
-        });
+        })
+        .stop_on_failure();
         self.call(Step::Purge, IoCall::child(purge))
     }
 

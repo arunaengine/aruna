@@ -79,6 +79,7 @@ pub struct PurgeVersionsOperation {
     batch: Vec<MembershipQuery>,
     step: Step,
     outcomes: Vec<(MembershipQuery, PurgeOutcome)>,
+    stops: bool,
 }
 
 type Turn = Result<Next<Vec<(MembershipQuery, PurgeOutcome)>>, PurgeVersionsError>;
@@ -92,7 +93,14 @@ impl PurgeVersionsOperation {
             batch: Vec::new(),
             step: Step::Pins,
             outcomes: Vec::new(),
+            stops: false,
         }
+    }
+
+    /// Ends the purge at its first failed delete, so no delete follows a known fault.
+    pub fn stop_on_failure(mut self) -> Self {
+        self.stops = true;
+        self
     }
 
     fn next_batch(&mut self) -> Turn {
@@ -143,6 +151,10 @@ impl PurgeVersionsOperation {
             guards: fences,
             table: input.table,
         });
+        let delete = match self.stops {
+            true => delete.stop_on_failure(),
+            false => delete,
+        };
         self.step = Step::Deletes(free);
         Ok(Next::Call(IoCall::child(delete)))
     }
@@ -154,6 +166,11 @@ impl PurgeVersionsOperation {
                 Err(error) => PurgeOutcome::Failed(error),
             };
             self.outcomes.push((query, outcome));
+        }
+        let failed =
+            (self.outcomes.iter()).any(|(_, outcome)| matches!(outcome, PurgeOutcome::Failed(_)));
+        if self.stops && failed {
+            return Ok(Next::Done(std::mem::take(&mut self.outcomes)));
         }
         self.next_batch()
     }

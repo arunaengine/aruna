@@ -341,10 +341,11 @@ fn boundary_versions_wait() {
 #[test]
 fn failed_deletes_stop() {
     // A delete that failed ends the pass at once, before the matured ledger rows go, and is
-    // never counted as a version that stays.
+    // never counted as a version that stays; no delete of the page runs after it.
     let mut operation = collection();
     listing(&mut operation);
-    operation.next(listed(files())).unwrap();
+    let purge = operation.next(listed(files()));
+    assert!(format!("{purge:?}").contains("stops: true"), "{purge:?}");
     let failed = purged(PurgeOutcome::Failed(
         DeleteObjectError::InvalidOperationState,
     ));
