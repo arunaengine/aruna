@@ -7,6 +7,7 @@ mod client;
 mod commands;
 mod config;
 pub mod error;
+pub mod mount;
 mod output;
 mod remote;
 mod rocrate;

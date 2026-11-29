@@ -192,6 +192,11 @@ impl S3Access {
         })
     }
 
+    /// The resolved S3 endpoint URL this access targets.
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// The client, after refreshing a session that is about to expire, or taking a new one for
     /// the same group from the same node once it expired, as after a long wait for a record.
     pub async fn client(&mut self) -> Result<aws_sdk_s3::Client, CliError> {

@@ -225,7 +225,7 @@ async fn revoke_previous(config: &crate::config::Config, profile: &Profile) -> b
 }
 
 fn read_token() -> Result<String, CliError> {
-    eprintln!("Paste a token from the portal (Settings, API sessions) and press Enter:");
+    eprintln!("Paste a Bearer token from the portal (Settings, Access, Sign-ins) and press Enter:");
     let mut line = String::new();
     std::io::stdin().lock().read_line(&mut line)?;
     Ok(line)
