@@ -1,9 +1,7 @@
 //! Length-prefixed JSON frames: a four-byte big-endian payload length, then the payload, bounded
-//! by `MAX_FRAME_BYTES`. Blocking readers and writers here; async callers reuse the codec.
+//! by `MAX_FRAME_BYTES`. Pure codec helpers shared by async channel readers and writers.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
-
-use std::io::{ErrorKind, Read, Write};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -56,37 +54,6 @@ pub fn decode_message<T: DeserializeOwned>(payload: &[u8]) -> Result<T, FrameErr
     Ok(serde_json::from_slice(payload)?)
 }
 
-/// Writes one message as a frame and flushes it.
-pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, message: &T) -> Result<(), FrameError> {
-    writer.write_all(&encode_message(message)?)?;
-    writer.flush()?;
-    Ok(())
-}
-
-/// Reads one message; `None` when the stream ended cleanly between frames.
-pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, FrameError> {
-    let mut prefix = [0u8; 4];
-    let mut filled = 0;
-    while filled < prefix.len() {
-        match reader.read(&mut prefix[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => return Err(FrameError::Truncated),
-            Ok(read) => filled += read,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let size = decode_frame_len(prefix)?;
-    let mut payload = vec![0u8; size];
-    reader
-        .read_exact(&mut payload)
-        .map_err(|error| match error.kind() {
-            ErrorKind::UnexpectedEof => FrameError::Truncated,
-            _ => FrameError::Io(error),
-        })?;
-    decode_message(&payload).map(Some)
-}
-
 fn check_size(size: usize) -> Result<(), FrameError> {
     match size {
         0 => Err(FrameError::Empty),
@@ -97,32 +64,42 @@ fn check_size(size: usize) -> Result<(), FrameError> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use super::*;
     use crate::message::HostToCoordinator;
 
+    fn split_frame(frame: &[u8]) -> Result<&[u8], FrameError> {
+        let prefix: [u8; 4] = frame
+            .get(..4)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or(FrameError::Truncated)?;
+        let size = decode_frame_len(prefix)?;
+        let payload = frame.get(4..).ok_or(FrameError::Truncated)?;
+        if payload.len() < size {
+            return Err(FrameError::Truncated);
+        }
+        Ok(&payload[..size])
+    }
+
     #[test]
     fn round_trips_frames() {
-        let mut buffer = Vec::new();
-        write_frame(&mut buffer, &HostToCoordinator::Shutdown).expect("writes");
-        write_frame(&mut buffer, &serde_json::json!({"a": 1})).expect("writes");
-        let mut reader = Cursor::new(buffer);
-        let first: Option<HostToCoordinator> = read_frame(&mut reader).expect("reads");
-        assert_eq!(first, Some(HostToCoordinator::Shutdown));
-        let second: Option<serde_json::Value> = read_frame(&mut reader).expect("reads");
-        assert_eq!(second, Some(serde_json::json!({"a": 1})));
-        let end: Option<serde_json::Value> = read_frame(&mut reader).expect("a clean end");
-        assert_eq!(end, None);
+        let first_frame = encode_message(&HostToCoordinator::Shutdown).expect("encodes");
+        let second_frame = encode_message(&serde_json::json!({"a": 1})).expect("encodes");
+        let first: HostToCoordinator =
+            decode_message(split_frame(&first_frame).expect("splits")).expect("decodes");
+        assert_eq!(first, HostToCoordinator::Shutdown);
+        let second: serde_json::Value =
+            decode_message(split_frame(&second_frame).expect("splits")).expect("decodes");
+        assert_eq!(second, serde_json::json!({"a": 1}));
     }
 
     #[test]
     fn rejects_empty_frames() {
         assert!(matches!(encode_frame(b""), Err(FrameError::Empty)));
         assert!(matches!(decode_frame_len([0; 4]), Err(FrameError::Empty)));
-        let mut reader = Cursor::new(vec![0u8, 0, 0, 0]);
-        let read: Result<Option<serde_json::Value>, _> = read_frame(&mut reader);
-        assert!(matches!(read, Err(FrameError::Empty)));
+        assert!(matches!(
+            decode_message::<serde_json::Value>(b""),
+            Err(FrameError::Empty)
+        ));
     }
 
     #[test]
@@ -139,27 +116,25 @@ mod tests {
             encode_frame(&payload),
             Err(FrameError::TooLarge { .. })
         ));
-        // A reader refuses the announced size before it allocates the payload.
-        let mut reader = Cursor::new(u32::MAX.to_be_bytes().to_vec());
-        let read: Result<Option<serde_json::Value>, _> = read_frame(&mut reader);
-        assert!(matches!(read, Err(FrameError::TooLarge { .. })));
+        assert!(matches!(
+            decode_frame_len(u32::MAX.to_be_bytes()),
+            Err(FrameError::TooLarge { .. })
+        ));
     }
 
     #[test]
     fn reports_truncated_streams() {
-        let mut reader = Cursor::new(vec![0u8, 0]);
-        let read: Result<Option<serde_json::Value>, _> = read_frame(&mut reader);
-        assert!(matches!(read, Err(FrameError::Truncated)));
+        assert!(matches!(split_frame(&[0u8, 0]), Err(FrameError::Truncated)));
         let mut frame = encode_message(&serde_json::json!({"key": "value"})).expect("encodes");
         frame.truncate(frame.len() - 3);
-        let read: Result<Option<serde_json::Value>, _> = read_frame(&mut Cursor::new(frame));
-        assert!(matches!(read, Err(FrameError::Truncated)));
+        assert!(matches!(split_frame(&frame), Err(FrameError::Truncated)));
     }
 
     #[test]
     fn rejects_invalid_json() {
         let frame = encode_frame(b"{not json").expect("encodes");
-        let read: Result<Option<serde_json::Value>, _> = read_frame(&mut Cursor::new(frame));
+        let payload = split_frame(&frame).expect("splits");
+        let read: Result<serde_json::Value, _> = decode_message(payload);
         assert!(matches!(read, Err(FrameError::Json(_))));
     }
 }

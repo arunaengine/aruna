@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
-use std::io::Cursor;
 
 use aruna_workflow_contract::host::{
     DirectInput, DirectoryFile, ExpectedOutput, ListEntry, SecretPlaceholder, StagedFile,
@@ -21,7 +20,7 @@ use aruna_workflow_contract::preflight::{
 use aruna_workflow_contract::{
     ArunaStepSettings, ContractError, CoordinatorMode, CoordinatorToHost, HostRpcRequest,
     HostRpcResult, HostToCoordinator, LiveWorkflowEvent, PROTOCOL_VERSION, PreflightKind,
-    PreflightResult, read_frame, write_frame,
+    PreflightResult, decode_frame_len, decode_message, encode_message,
 };
 use serde_json::{Map, json};
 
@@ -57,22 +56,24 @@ fn settings() -> ArunaStepSettings {
     .expect("reads")
 }
 
-/// Writes each message as a frame and reads it back unchanged.
+/// Encodes each message as a frame and decodes it back unchanged.
 fn assert_frames<T>(messages: &[T])
 where
     T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
 {
     let mut buffer = Vec::new();
     for message in messages {
-        write_frame(&mut buffer, message).expect("writes");
+        buffer.extend_from_slice(&encode_message(message).expect("encodes"));
     }
-    let mut reader = Cursor::new(buffer);
+    let mut rest = buffer.as_slice();
     for message in messages {
-        let read: Option<T> = read_frame(&mut reader).expect("reads");
-        assert_eq!(read.as_ref(), Some(message));
+        let prefix: [u8; 4] = rest[..4].try_into().expect("prefix");
+        let len = decode_frame_len(prefix).expect("length");
+        let read: T = decode_message(&rest[4..4 + len]).expect("decodes");
+        assert_eq!(&read, message);
+        rest = &rest[4 + len..];
     }
-    let end: Option<T> = read_frame(&mut reader).expect("a clean end");
-    assert!(end.is_none());
+    assert!(rest.is_empty());
 }
 
 fn preflight_kinds() -> Vec<PreflightKind> {

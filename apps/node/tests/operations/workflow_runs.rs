@@ -363,8 +363,8 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
         &ctx,
     )
     .await?;
-    let HostRpcResult::Delivered { location } = delivery.result else {
-        return Err(format!("expected delivery result, got {:?}", delivery.result).into());
+    let HostRpcResult::Delivered { location } = delivery else {
+        return Err(format!("expected delivery result, got {:?}", delivery).into());
     };
     let out_ver = location
         .split_once("?version=")
