@@ -13,6 +13,7 @@ pub mod path;
 pub mod policy;
 pub mod publish;
 pub mod recovery;
+pub mod retry;
 
 pub use hosts::{
     AdminPage, EnrollHostOperation, EnrollInput, FindHostOperation, GetHostOperation, HostChange,
