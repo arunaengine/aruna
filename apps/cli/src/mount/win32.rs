@@ -1886,6 +1886,195 @@ unsafe extern "system" fn on_cancel_fetch(
     });
 }
 
+unsafe extern "system" fn on_notify_delete(
+    info: *const CF_CALLBACK_INFO,
+    params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        let is_internal = state
+            .internal_deletes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&info_ref.FileId);
+        if is_internal {
+            let _ = ack_delete(info_ref, STATUS_SUCCESS);
+            return;
+        }
+        if state.backend.is_read_only() {
+            let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_READ_ONLY_VOLUME);
+            return;
+        }
+        let flags = (*params).Anonymous.Delete.Flags;
+        if flags.contains(CF_CALLBACK_DELETE_FLAG_IS_UNDELETE) {
+            if drop_delete_id(state, info_ref.FileId) {
+                let _ = ack_delete(info_ref, STATUS_SUCCESS);
+            } else {
+                let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            }
+            return;
+        }
+        let is_dir = flags.contains(CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY);
+        let Ok(identity) = decode_identity(info_ref) else {
+            let _ = ack_delete(info_ref, STATUS_SUCCESS);
+            return;
+        };
+        let local_path = full_path(info_ref);
+        let matches_path = relative_to_root(&state.sync_root, &local_path)
+            .is_some_and(|rel| binding_matches(&identity, state.backend.prefix(), &rel));
+        if !matches_path {
+            let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+            return;
+        }
+        let target_is_dir = identity.is_dir || is_dir;
+        let delete_key = if target_is_dir {
+            if identity.key.is_empty() || identity.key.ends_with('/') {
+                identity.key
+            } else {
+                format!("{}/", identity.key)
+            }
+        } else {
+            identity.key
+        };
+        let (delete_etag, delete_version) = if target_is_dir {
+            match state
+                .runtime
+                .block_on(state.backend.inspect_empty_dir(&delete_key))
+            {
+                Ok(DirState::EmptyWithMarker { etag, version_id }) => {
+                    (Some(etag), Some(version_id))
+                }
+                Ok(DirState::EmptyNoMarker) => (None, None),
+                Ok(DirState::NonEmpty) => {
+                    eprintln!(
+                        "warning: refusing non-empty folder delete for '{delete_key}'; delete files inside first"
+                    );
+                    let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+                    return;
+                }
+                Ok(DirState::EmptyWeakMarker) => {
+                    eprintln!(
+                        "warning: refusing folder delete for '{delete_key}' because marker lacks a strong ETag or version ID"
+                    );
+                    let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_NOT_SUPPORTED);
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("warning: Cloud Files folder emptiness check failed: {error}");
+                    let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+                    return;
+                }
+            }
+        } else {
+            let Some(etag) = identity.etag else {
+                let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_METADATA_CORRUPT);
+                return;
+            };
+            (Some(etag), None)
+        };
+
+        let _lock = state
+            .runtime
+            .block_on(path_lock(state, &local_path).lock_owned());
+        let entry_key = path_key(&local_path);
+        let rename_conflict = state
+            .pending_renames
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| {
+                entry.file_id == info_ref.FileId
+                    || path_key(&entry.source_path) == entry_key
+                    || path_key(&entry.target_path) == entry_key
+            });
+        let upload_conflict = state
+            .pending_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| entry.file_id == info_ref.FileId || path_key(&entry.path) == entry_key);
+        let refresh_conflict = state
+            .pending_refreshes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|entry| entry.file_id == info_ref.FileId || path_key(&entry.path) == entry_key);
+        if rename_conflict || upload_conflict || refresh_conflict {
+            let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+        // An empty folder with no remote marker has no S3 object to delete; do not journal a
+        // deferred delete that could later remove a replacement marker created by another client.
+        if target_is_dir && delete_etag.is_none() {
+            let _ = ack_delete(info_ref, STATUS_SUCCESS);
+            return;
+        }
+        let intent = PendingDelete {
+            path: local_path.clone(),
+            key: delete_key,
+            is_dir: target_is_dir,
+            etag: delete_etag,
+            version_id: delete_version,
+            file_id: info_ref.FileId,
+            completed: false,
+        };
+        let journal_ok = {
+            let mut pending = state
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let conflict = pending.values().any(|entry| {
+                entry.file_id == info_ref.FileId || path_key(&entry.path) == entry_key
+            });
+            if conflict {
+                false
+            } else {
+                pending.insert(entry_key.clone(), intent);
+                if let Err(error) = save_deletes(&state.delete_path, &pending) {
+                    eprintln!(
+                        "warning: failed to persist Cloud Files delete intent {}: {error}",
+                        state.delete_path.display()
+                    );
+                    pending.remove(&entry_key);
+                    false
+                } else {
+                    true
+                }
+            }
+        };
+        if !journal_ok {
+            let _ = ack_delete(info_ref, STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            return;
+        }
+        if !ack_delete(info_ref, STATUS_SUCCESS) {
+            let _ = mark_delete_complete(state, info_ref.FileId);
+            let _ = state.retry_sender.send(local_path);
+        }
+    });
+}
+
+unsafe extern "system" fn on_delete_complete(
+    info: *const CF_CALLBACK_INFO,
+    _params: *const CF_CALLBACK_PARAMETERS,
+) {
+    let _ = std::panic::catch_unwind(|| unsafe {
+        let Some(state) = callback_state(info) else {
+            return;
+        };
+        let info_ref = &*info;
+        let Some((delete_key, path)) = mark_delete_complete(state, info_ref.FileId) else {
+            return;
+        };
+        let _lock = state.runtime.block_on(path_lock(state, &path).lock_owned());
+        if !state.runtime.block_on(reconcile_delete(state, &delete_key)) {
+            let _ = state.retry_sender.send(path);
+        }
+    });
+}
+
 fn pending_delete_paths(state: &ProviderState) -> Vec<PathBuf> {
     state
         .pending_deletes
