@@ -83,6 +83,25 @@ fn odd_files_refused() {
 }
 
 #[test]
+fn reads_wait_allowance() {
+    // No spec or file read goes out before the authorization child answered allowed.
+    let mut odd = copy(BTreeMap::new());
+    assert!(odd.next(IoResult::Done).is_err());
+    let copying = || Copying {
+        source: "_query_jobs/a/part-0.parquet".to_string(),
+        target: "_tables/lab/runs/x/data/a.parquet".to_string(),
+        bytes: 3,
+    };
+    let mut file = copy(BTreeMap::new());
+    (file.step, file.current) = (CopyStep::Allow, Some(copying()));
+    assert!(file.next(IoResult::Done).is_err());
+    let mut denied = copy(BTreeMap::new());
+    (denied.step, denied.current) = (CopyStep::Allow, Some(copying()));
+    let refused = child(Err::<(), _>(AuthorizeError::PermissionDenied));
+    assert!(matches!(denied.next(refused), Err(FinishError::Refused(_))));
+}
+
+#[test]
 fn policy_outages_retry() {
     // Unreadable policy state may clear; only a policy that denies refuses the job.
     let down = AuthorizeError::Policy(PolicyEnforcementError::Unavailable("down".into()));

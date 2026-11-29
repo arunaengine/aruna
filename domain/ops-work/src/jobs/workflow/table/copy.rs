@@ -56,6 +56,14 @@ enum CopyStep {
     Store,
 }
 
+/// The file in flight: its workspace key, its key in the table and its size.
+#[derive(Clone, Debug, PartialEq)]
+struct Copying {
+    source: String,
+    target: String,
+    bytes: u64,
+}
+
 /// What a copy hands the commit: the stored data files and the plan its catalog writes share.
 #[derive(Debug, PartialEq)]
 pub struct CopiedFiles {
@@ -76,7 +84,7 @@ pub struct CopyFilesOperation {
     step: CopyStep,
     workspace: Option<BucketInfo>,
     pending: VecDeque<WrittenFile>,
-    current: Option<(String, String, u64)>,
+    current: Option<Copying>,
     plan: Option<PutPlan>,
     files: Vec<CommitFile>,
 }
@@ -142,7 +150,11 @@ impl CopyFilesOperation {
         let target = format!("{root}data/{}-{name}", self.stem);
         let source = format!("{}{}", self.job.prefix, file.path);
         let (group, key) = self.source(&source)?;
-        self.current = Some((source, target, file.bytes));
+        self.current = Some(Copying {
+            source,
+            target,
+            bytes: file.bytes,
+        });
         let call = self
             .scope
             .authorize((group, &self.job.workspace, &key), false);
@@ -179,10 +191,10 @@ impl Operation for CopyFilesOperation {
                     .authorize((info.group_id, &workspace, &key), false);
                 self.call(CopyStep::AllowSpec, call)
             }
-            CopyStep::AllowSpec | CopyStep::Allow if result_denied(&result) => {
-                Err(authorize_error(denial(result)?))
-            }
             CopyStep::AllowSpec => {
+                result
+                    .child::<(), AuthorizeError>()?
+                    .map_err(authorize_error)?;
                 let key = self.spec_key();
                 let (group, _) = self.source(&key)?;
                 let read = self
@@ -234,7 +246,11 @@ impl Operation for CopyFilesOperation {
                 self.next_file()
             }
             CopyStep::Allow => {
-                let (source, _, _) = self.current.clone().ok_or_else(|| retry("no file"))?;
+                result
+                    .child::<(), AuthorizeError>()?
+                    .map_err(authorize_error)?;
+                let Copying { source, .. } =
+                    self.current.clone().ok_or_else(|| retry("no file"))?;
                 let (group, key) = self.source(&source)?;
                 let read = self
                     .scope
@@ -242,8 +258,11 @@ impl Operation for CopyFilesOperation {
                 self.call(CopyStep::Read, read)
             }
             CopyStep::Read => {
-                let (source, target, bytes) =
-                    self.current.clone().ok_or_else(|| retry("no file"))?;
+                let Copying {
+                    source,
+                    target,
+                    bytes,
+                } = self.current.clone().ok_or_else(|| retry("no file"))?;
                 let read = result.child::<GetObjectResult, GetObjectError>()?;
                 let read = read.map_err(|error| read_failure(error, (&workspace, &source)))?;
                 let plan = self.plan.as_ref().ok_or_else(|| retry("no write plan"))?;
@@ -253,24 +272,13 @@ impl Operation for CopyFilesOperation {
             }
             CopyStep::Store => {
                 result.child::<PutObjectResult, FinishError>()??;
-                let (_, target, bytes) = self.current.take().ok_or_else(|| retry("no file"))?;
+                let Copying { target, bytes, .. } =
+                    self.current.take().ok_or_else(|| retry("no file"))?;
                 let location = format!("s3://{}/{target}", self.scope.bucket);
                 self.files.push(CommitFile { location, bytes });
                 self.next_file()
             }
         }
-    }
-}
-
-/// Whether an authorization child ended with its error.
-fn result_denied(result: &IoResult) -> bool {
-    matches!(result, IoResult::Child(outcome) if outcome.failed())
-}
-
-fn denial(result: IoResult) -> Result<AuthorizeError, FinishError> {
-    match result.child::<(), AuthorizeError>()? {
-        Err(error) => Ok(error),
-        Ok(()) => Err(retry("the authorization answered twice")),
     }
 }
 
