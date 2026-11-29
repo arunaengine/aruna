@@ -719,6 +719,8 @@ pub struct CallNode {
     pub realm_id: RealmId,
     pub routing: NodeRouting,
     pub ingress: IngressNode,
+    /// The features this node's operator turned off, which the run's tasks honor.
+    pub disabled: std::collections::BTreeSet<aruna_core::structs::identity::features::Feature>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -825,7 +827,7 @@ impl AnswerCallOperation {
             HostRpcRequest::StartTask(task) => {
                 let routing = self.node.routing.clone();
                 let task = RunTaskOperation::new(run, self.node.ingress.clone(), task);
-                self.child(task.routing(routing))
+                self.child(task.routing(routing).disabled(self.node.disabled.clone()))
             }
             HostRpcRequest::TaskDirectoryPage { token, page } => {
                 self.child(DirPageOperation::new(run.run_id, token, page))

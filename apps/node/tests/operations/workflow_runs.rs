@@ -350,6 +350,7 @@ async fn drives_workflow_lifecycle() -> TestResult<()> {
             now_ms: 100,
             fresh: BTreeMap::new(),
         },
+        disabled: Default::default(),
     };
     let delivery = drive(
         AnswerCallOperation::new(

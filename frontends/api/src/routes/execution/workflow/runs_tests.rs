@@ -745,6 +745,7 @@ async fn real_run(
             now_ms: 1,
             fresh: Default::default(),
         },
+        disabled: Default::default(),
     };
     loop {
         let frame = drive(SessionOperation::receive(run_id), &context).await;

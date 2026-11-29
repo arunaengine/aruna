@@ -199,6 +199,9 @@ impl<'a> Session<'a> {
             realm_id: self.realm_id,
             routing: node_routing(driver),
             ingress,
+            disabled: (self.runtime.as_ref())
+                .map(|runtime| runtime.disabled_features())
+                .unwrap_or_default(),
         }
     }
 

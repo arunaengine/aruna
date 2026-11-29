@@ -642,6 +642,9 @@ async fn fill(
         stopped(stop)?;
     }
 
+    acquired
+        .jobs_runtime
+        .set_disabled(config.disabled_features.clone());
     // Bind compute reconciliation before startup recovery.
     initialize_net_holder(
         driver_ctx.clone(),

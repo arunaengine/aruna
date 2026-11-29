@@ -227,6 +227,7 @@ impl Runs {
                 now_ms: 1,
                 fresh: BTreeMap::new(),
             },
+            disabled: Default::default(),
         }
     }
 

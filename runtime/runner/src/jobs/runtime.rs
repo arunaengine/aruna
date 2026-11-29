@@ -3,14 +3,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use aruna_core::heartbeat::RunningJobs;
 use aruna_core::jobs::{JobKind, RunningJobView};
 use aruna_core::structs::execution::job::identity::{JobExecutionClass, JobId};
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::identity::features::Feature;
 use tokio::sync::{RwLock, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -97,6 +98,8 @@ pub struct JobsRuntime {
     /// means "stop here"; in-process jobs re-queue and external attempts hand off.
     shutdown: CancellationToken,
     range_turns: RangeTurns,
+    /// The features this node's operator turned off, set once at startup.
+    disabled: OnceLock<BTreeSet<Feature>>,
 }
 
 impl std::fmt::Debug for JobsRuntime {
@@ -132,7 +135,18 @@ impl JobsRuntime {
             claim_producer_barrier: RwLock::new(()),
             shutdown: CancellationToken::new(),
             range_turns: RangeTurns::default(),
+            disabled: OnceLock::new(),
         })
+    }
+
+    /// Records the features this node's operator turned off; only the first call counts.
+    pub fn set_disabled(&self, disabled: BTreeSet<Feature>) {
+        let _ = self.disabled.set(disabled);
+    }
+
+    /// The features this node's operator turned off, which the runs it coordinates honor.
+    pub fn disabled_features(&self) -> BTreeSet<Feature> {
+        self.disabled.get().cloned().unwrap_or_default()
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
