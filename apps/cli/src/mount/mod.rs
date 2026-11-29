@@ -4,6 +4,7 @@
 
 
 pub mod placeholder;
+pub mod s3_store;
 pub mod tunnel;
 
 use std::path::Path;
