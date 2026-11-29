@@ -1414,3 +1414,6 @@ pub mod abe;
 #[cfg(test)]
 #[path = "tests.rs"]
 mod test;
+
+pub mod prepare;
+pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut};
