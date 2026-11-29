@@ -77,6 +77,8 @@ pub enum Command {
     Cp(CopyArgs),
     /// Copy what differs between a local folder and bucket/prefix, in one direction.
     Sync(SyncArgs),
+    /// Mount a bucket locally over an HTTPS SMB tunnel, or Windows Cloud Files on Windows.
+    Mount(MountArgs),
     /// S3 credentials for other tools.
     #[command(subcommand)]
     S3(S3Command),
@@ -800,4 +802,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parses_mount_options() {
+        let cli = parse(&[
+            "mount",
+            "data/raw/",
+            "Z:",
+            "--driver",
+            "cloud-files",
+            "--port",
+            "14450",
+            "--read-only",
+            "--no-mount",
+        ])
+        .unwrap();
+        let Command::Mount(args) = cli.command else {
+            panic!("expected mount");
+        };
+        assert_eq!(args.target, "data/raw/");
+        assert_eq!(args.mountpoint, Some(PathBuf::from("Z:")));
+        assert_eq!(args.driver, MountDriver::CloudFiles);
+        assert_eq!(args.port, 14450);
+        assert!(args.read_only);
+        assert!(args.no_mount);
+        assert!(parse(&["mount", "data", "--access-key", "AK1"]).is_err());
+    }
 }
