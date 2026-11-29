@@ -1627,3 +1627,360 @@ fn restart_quota_keeps() {
     ));
 }
 
+#[test]
+fn missing_watch_retains() {
+    let mut record = sample_record(None);
+    let stage_id = Ulid::from_parts(32, 32);
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(5, 5),
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    op.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    op.next(vfs_result(VfsEvent::StageChecked {
+        valid: true,
+        size: 4,
+    }))
+    .unwrap();
+    // Missing watch token (None) must NOT publish; it moves the sealed checkpoint to RetainedStage.
+    let turn = op.next(IoResult::Values(vec![None, None])).unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Write(_))));
+}
+
+#[test]
+fn retires_row_first() {
+    let prior = PublishAttempt {
+        attempt_id: Ulid::from_parts(40, 40),
+        key: "file.txt".into(),
+        logical_size: 4,
+        expected_edit: None,
+    };
+    let mut record = sample_record(Some(prior));
+    let stage_id = Ulid::from_parts(41, 41);
+    record.sealed_checkpoint = Some(SealedClose {
+        stage_id,
+        generation: 1,
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(5, 5),
+            predecessor: None,
+        },
+        handle_id: None,
+    });
+    let mut op = RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    op.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    op.next(IoResult::Child(ChildOutcome::new(Ok::<
+        Option<PendingCloseRecord>,
+        VfsError,
+    >(Some(claimed)))))
+        .unwrap();
+    // Restarted boot settles prior receipt as applied.
+    op.next(IoResult::Values(vec![boot_value(5)])).unwrap();
+    let turn = op
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<Ulid>,
+            VfsError,
+        >(Some(
+            Ulid::from_parts(42, 42),
+        )))))
+        .unwrap();
+    // Step 1: DeleteCloseOperation runs FIRST.
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    // Step 2: IoCall::Sync commits the row deletion before touching the file on disk.
+    assert_eq!(
+        op.next(IoResult::Child(ChildOutcome::new(Ok::<(), VfsError>(()))))
+            .unwrap(),
+        Next::Call(IoCall::Sync)
+    );
+    // Step 3: RemoveCheckpoint reclaims the sealed file only after row deletion synced.
+    let turn = op.next(IoResult::Done).unwrap();
+    assert!(matches!(
+        turn,
+        Next::Call(IoCall::Effect(ref effect))
+            if matches!(**effect, Effect::Vfs(ref vfs) if matches!(**vfs, VfsEffect::RemoveCheckpoint { stage_id: id, generation: 1 } if id == stage_id))
+    ));
+    assert_eq!(
+        op.next(vfs_result(VfsEvent::Done)).unwrap(),
+        Next::Done(RetryCloseOutcome::Ended)
+    );
+}
+
+#[test]
+fn first_delete_retry() {
+    use crate::vfs::publish::{CloseInput, VfsCloseOperation};
+    use aruna_core::structs::storage::vfs::{
+        NfsStageRecord, StageDisposition, StageOwner, StageScope,
+    };
+    use aruna_core::vfs_effects::CloseSummary;
+
+    // Non-writer with irrevocable FILE_DELETE_ON_CLOSE queued before CloseOpen ran
+    // (summary.delete_pending == false, open_count == 2 with a surviving reader).
+    let mut record = sample_record(None);
+    record.write = false;
+    record.delete_on_close = true;
+    record.delete_pending = false;
+    let owner = StageOwner {
+        user: record.owner_user,
+        access_key: record.access_key.clone(),
+        mount_id: Ulid::nil(),
+        scope: StageScope::User,
+    };
+    record.disposition_owner = Some(owner.clone());
+    let mut retry =
+        RetryCloseOperation::new(serving(), NodeRouting::default(), record.clone(), 900);
+    retry.first().unwrap();
+    let mut claimed = record.clone();
+    claimed.generation = 1;
+    retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<PendingCloseRecord>,
+            VfsError,
+        >(Some(claimed)))))
+        .unwrap();
+    retry.next(IoResult::Values(vec![boot_value(4)])).unwrap();
+    // Instance still has the original handle + surviving reader; delete_pending is still false.
+    let mut summary = sample_summary(false);
+    summary.open_count = 2;
+    summary.writer_count = 0;
+    summary.delete_pending = false;
+    let turn = retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            Option<InstanceSummary>,
+            VfsError,
+        >(Some(summary)))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let prepared = sample_prepared(&record, "file.txt", 0);
+    let turn = retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            PreparedPut,
+            PreparePutError,
+        >(prepared))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    // CloseOpen activates FILE_DELETE_ON_CLOSE, sees surviving reader, and returns Pending.
+    // Because delete_on_close is irrevocable, retry MUST retain the row (Pending, NOT Ended).
+    let turn = retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<
+            CloseOutcome,
+            VfsError,
+        >(
+            CloseOutcome::Pending
+        ))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let done = retry
+        .next(IoResult::Child(ChildOutcome::new(Ok::<u64, VfsError>(2))))
+        .unwrap();
+    assert!(matches!(
+        done,
+        Next::Done(RetryCloseOutcome::Pending { .. })
+    ));
+
+    // Stage handoff to the same owner while delete_pending is true still preserves Pending.
+    let stage = NfsStageRecord {
+        stage_id: Ulid::from_parts(50, 50),
+        handle_id: 7,
+        owner: owner.clone(),
+        key: record.key.clone(),
+        generation: 1,
+        checkpoint: "c-1".into(),
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(51, 51),
+            predecessor: None,
+        },
+        source_copies: Vec::new(),
+        source_policies: Vec::new(),
+        destination_copies: Vec::new(),
+        destination_policies: Vec::new(),
+        disposition: StageDisposition::Live,
+        quota_retry: None,
+        foreign_life: None,
+        updated_at_ms: 1,
+    };
+    let mut close = VfsCloseOperation::new(CloseInput {
+        context: smb_context(serving(), &record, 900),
+        scope: record.scope.clone(),
+        open_id: record.open_id,
+        publish: None,
+        stage: Some(stage.clone()),
+    })
+    .with_keep_delete()
+    .with_successor(owner.clone());
+    assert!(matches!(close.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    let done = close
+        .next(vfs_result(VfsEvent::Closed(CloseSummary {
+            instance_id: record.instance_id,
+            key: record.key.clone(),
+            kind: HandleKind::File,
+            remaining_opens: 1,
+            remaining_writers: 1,
+            delete_pending: true,
+            dirty: true,
+            detached: None,
+            disposition_owner: Some(owner.clone()),
+            stage_id: Some(stage.stage_id),
+            generation: stage.generation,
+            logical_size: 4,
+            handle_id: Some(stage.handle_id),
+            identity: record.identity.clone(),
+            base_version: None,
+            edit_generation: 1,
+            successor_owner: Some(owner),
+        })))
+        .unwrap();
+    assert_eq!(done, Next::Done(CloseOutcome::DeleteDeferred));
+}
+
+#[test]
+fn keeps_refused_handoff() {
+    use crate::vfs::publish::{CloseInput, VfsCloseOperation};
+    use aruna_core::structs::storage::vfs::{
+        NfsStageRecord, StageDisposition, StageOwner, StageScope,
+    };
+    use aruna_core::vfs_effects::CloseSummary;
+
+    let record = sample_record(None);
+    let owner = StageOwner {
+        user: record.owner_user,
+        access_key: record.access_key.clone(),
+        mount_id: Ulid::nil(),
+        scope: StageScope::User,
+    };
+    let other_writer = StageOwner {
+        user: UserId::new(Ulid::from_parts(77, 77), record.auth.realm_id),
+        access_key: "other-key".into(),
+        mount_id: Ulid::nil(),
+        scope: StageScope::User,
+    };
+    let stage = NfsStageRecord {
+        stage_id: Ulid::from_parts(60, 60),
+        handle_id: 9,
+        owner: owner.clone(),
+        key: record.key.clone(),
+        generation: 1,
+        checkpoint: "c-9".into(),
+        logical_size: 4,
+        base: StageBase::Unpublished {
+            token: Ulid::from_parts(61, 61),
+            predecessor: None,
+        },
+        source_copies: Vec::new(),
+        source_policies: Vec::new(),
+        destination_copies: Vec::new(),
+        destination_policies: Vec::new(),
+        disposition: StageDisposition::Live,
+        quota_retry: None,
+        foreign_life: None,
+        updated_at_ms: 1,
+    };
+
+    // Clean foreground delete-on-close with a surviving reader returns DeleteDeferred so the
+    // SMB frontend persists the delete obligation before acknowledging the close.
+    let mut clean = VfsCloseOperation::new(CloseInput {
+        context: smb_context(serving(), &record, 900),
+        scope: record.scope.clone(),
+        open_id: record.open_id,
+        publish: None,
+        stage: None,
+    })
+    .with_keep_delete();
+    assert!(matches!(clean.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    let done = clean
+        .next(vfs_result(VfsEvent::Closed(CloseSummary {
+            instance_id: record.instance_id,
+            key: record.key.clone(),
+            kind: HandleKind::File,
+            remaining_opens: 1,
+            remaining_writers: 0,
+            delete_pending: true,
+            dirty: false,
+            detached: None,
+            disposition_owner: Some(owner.clone()),
+            stage_id: None,
+            generation: 0,
+            logical_size: 0,
+            handle_id: None,
+            identity: record.identity.clone(),
+            base_version: None,
+            edit_generation: 0,
+            successor_owner: None,
+        })))
+        .unwrap();
+    assert_eq!(done, Next::Done(CloseOutcome::DeleteDeferred));
+
+    // Refused stage handoff while delete_pending is true retains the stage and returns
+    // RetainedPending so the durable delete obligation is not retired prematurely.
+    let mut close = VfsCloseOperation::new(CloseInput {
+        context: smb_context(serving(), &record, 900),
+        scope: record.scope.clone(),
+        open_id: record.open_id,
+        publish: None,
+        stage: Some(stage.clone()),
+    })
+    .with_keep_delete()
+    .with_successor(other_writer.clone());
+    assert!(matches!(close.first(), Ok(Next::Call(IoCall::Effect(_)))));
+    // CloseOpen triggers successor authorization check.
+    let turn = close
+        .next(vfs_result(VfsEvent::Closed(CloseSummary {
+            instance_id: record.instance_id,
+            key: record.key.clone(),
+            kind: HandleKind::File,
+            remaining_opens: 1,
+            remaining_writers: 1,
+            delete_pending: true,
+            dirty: true,
+            detached: None,
+            disposition_owner: Some(owner),
+            stage_id: Some(stage.stage_id),
+            generation: stage.generation,
+            logical_size: 4,
+            handle_id: Some(stage.handle_id),
+            identity: record.identity.clone(),
+            base_version: None,
+            edit_generation: 1,
+            successor_owner: Some(other_writer),
+        })))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    // Successor authorization is denied -> stage moves to RetainedStage, syncs, emits RetainInstance.
+    let turn = close
+        .next(IoResult::Child(ChildOutcome::new(Err::<
+            crate::vfs::policy::VfsGrant,
+            VfsError,
+        >(
+            VfsError::Denied
+        ))))
+        .unwrap();
+    assert!(matches!(turn, Next::Call(IoCall::Child(_))));
+    let turn = close
+        .next(IoResult::Child(ChildOutcome::new(Ok::<(), VfsError>(()))))
+        .unwrap();
+    assert_eq!(turn, Next::Call(IoCall::Sync));
+    let turn = close.next(IoResult::Done).unwrap();
+    match turn {
+        Next::Then { output, calls } => {
+            assert_eq!(output, CloseOutcome::RetainedPending(stage.stage_id));
+            assert_eq!(calls.len(), 1);
+        }
+        other => panic!("expected RetainedPending with RetainInstance, got {other:?}"),
+    }
+}
