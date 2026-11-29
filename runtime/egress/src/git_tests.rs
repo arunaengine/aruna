@@ -107,11 +107,11 @@ async fn start_tls_server(mode: RouteMode) -> (String, reqwest::Client) {
     let cert = params.self_signed(&key).unwrap();
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
-    let server_cfg = rustls::ServerConfig::builder()
+    let server_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();
-    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+    let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let mode = Arc::new(mode);
@@ -144,19 +144,19 @@ async fn start_tls_server(mode: RouteMode) -> (String, reqwest::Client) {
 async fn read_http_request<S: AsyncReadExt + Unpin>(
     stream: &mut S,
 ) -> Option<(String, String, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
     let header_end = loop {
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
             return None;
         }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
         }
     };
-    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let head = std::str::from_utf8(&buffer[..header_end]).ok()?;
     let mut lines = head.split("\r\n");
     let first = lines.next()?;
     let mut parts = first.split_whitespace();
@@ -164,23 +164,23 @@ async fn read_http_request<S: AsyncReadExt + Unpin>(
     let target = parts.next()?.to_owned();
     let mut headers = BTreeMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
         }
     }
-    let content_len: usize = headers
+    let content_length: usize = headers
         .get("content-length")
-        .and_then(|v| v.parse().ok())
+        .and_then(|value| value.parse().ok())
         .unwrap_or(0);
-    let mut body = buf[header_end..].to_vec();
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await.ok()?;
-        if n == 0 {
+    let mut body = buffer[header_end..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
             break;
         }
-        body.extend_from_slice(&tmp[..n]);
+        body.extend_from_slice(&chunk[..read]);
     }
-    body.truncate(content_len);
+    body.truncate(content_length);
     Some((method, target, body))
 }
 
@@ -300,10 +300,10 @@ async fn fetches_repository_files() {
     assert_eq!(main_nf.content, b"workflow { println 'feature' }\n");
 
     // Annotated tag peels to commit and subdir strips prefix.
-    let mut tag_sub = request(format!("{base}/repo.git"));
-    tag_sub.revision = Some("v1.0".into());
-    tag_sub.path = Some("sub".into());
-    let sub = fetch_git(&client, &policy, tag_sub).await.unwrap();
+    let mut tag_subpath = request(format!("{base}/repo.git"));
+    tag_subpath.revision = Some("v1.0".into());
+    tag_subpath.path = Some("sub".into());
+    let sub = fetch_git(&client, &policy, tag_subpath).await.unwrap();
     assert_eq!(sub.commit, repo.main_commit);
     assert_eq!(sub.files.len(), 1);
     assert_eq!(sub.files[0].path, "hello.cwl");
@@ -434,6 +434,15 @@ async fn pins_sha256_denials() {
             &repo.feature_commit,
         ],
     );
+    // A colliding tag named `refs/tags/refs/heads/main` must not shadow explicit `refs/heads/main`.
+    git(
+        &repo.bare,
+        &[
+            "update-ref",
+            "refs/tags/refs/heads/main",
+            &repo.feature_commit,
+        ],
+    );
     let (base, client) = start_tls_server(RouteMode::Repo(repo.bare.clone())).await;
     let policy = EgressPolicy::loopback();
 
@@ -447,6 +456,18 @@ async fn pins_sha256_denials() {
         .find(|file| file.path == "main.nf")
         .unwrap();
     assert_eq!(main_nf.content, b"workflow { println 'main' }\n");
+
+    // Explicit `refs/heads/main` resolves directly instead of `refs/tags/refs/heads/main`.
+    let mut qualified_head = request(format!("{base}/repo.git"));
+    qualified_head.revision = Some("refs/heads/main".into());
+    let from_qualified = fetch_git(&client, &policy, qualified_head).await.unwrap();
+    assert_eq!(from_qualified.commit, repo.main_commit);
+
+    // Explicit `refs/tags/v1.0` peels an annotated tag to its commit.
+    let mut qualified_tag = request(format!("{base}/repo.git"));
+    qualified_tag.revision = Some("refs/tags/v1.0".into());
+    let from_tag = fetch_git(&client, &policy, qualified_tag).await.unwrap();
+    assert_eq!(from_tag.commit, repo.main_commit);
 
     // Explicit `refs/heads/<oid>` still resolves the named branch.
     let mut explicit_ref = request(format!("{base}/repo.git"));

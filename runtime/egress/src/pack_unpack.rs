@@ -3,29 +3,48 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::Stdio;
 
-use aruna_core::outbound::{GitFetchError, GitFetchResult, GitFetchedFile};
+#[cfg(unix)]
+use aruna_core::outbound::GitFetchedFile;
+use aruna_core::outbound::{GitFetchError, GitFetchResult};
+#[cfg(unix)]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::process::Command;
-use tokio::sync::Semaphore;
 
+#[cfg(unix)]
 use crate::smart_http::MAX_PACK_BYTES;
 
-/// Maximum concurrent offline Git packfile unpack operations per node.
-const MAX_CONCURRENT_UNPACKS: usize = 2;
 /// OS memory limit applied to each Git helper subprocess before exec.
 #[cfg(unix)]
 const GIT_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum bytes read from `git ls-tree` output.
+#[cfg(unix)]
 const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum bytes kept from git stderr for error diagnostics.
+#[cfg(unix)]
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Extra framing overhead per entry in `git cat-file --batch` stdout.
+#[cfg(unix)]
 const BATCH_HEADER_PAD: usize = 128;
 
-static UNPACK_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_UNPACKS);
+/// Verifies this host can enforce OS process memory limits on offline Git subprocesses.
+pub(crate) fn ensure_supported() -> Result<(), GitFetchError> {
+    #[cfg(unix)]
+    {
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        Err(GitFetchError::Invalid(
+            "Git repository import requires a Unix host with process memory limits".into(),
+        ))
+    }
+}
 
 /// Validates and normalizes an optional relative path inside the repository tree.
 pub(crate) fn check_subpath(raw: Option<&str>) -> Result<Option<String>, GitFetchError> {
@@ -44,6 +63,7 @@ pub(crate) fn check_subpath(raw: Option<&str>) -> Result<Option<String>, GitFetc
     Ok(Some(trimmed.to_owned()))
 }
 
+#[cfg(unix)]
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.env_clear();
@@ -88,9 +108,10 @@ fn apply_memory_limit(command: &mut Command) {
     unsafe {
         command.pre_exec(move || {
             let current = getrlimit(resource);
-            let cap = current
-                .maximum
-                .map_or(GIT_MEMORY_BYTES, |hard| hard.min(GIT_MEMORY_BYTES));
+            let cap = [current.current, current.maximum]
+                .into_iter()
+                .flatten()
+                .fold(GIT_MEMORY_BYTES, u64::min);
             let limit = Rlimit {
                 current: Some(cap),
                 maximum: Some(cap),
@@ -101,9 +122,7 @@ fn apply_memory_limit(command: &mut Command) {
     }
 }
 
-#[cfg(not(unix))]
-fn apply_memory_limit(_command: &mut Command) {}
-
+#[cfg(unix)]
 async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     limit: usize,
@@ -133,6 +152,7 @@ async fn read_capped<R: AsyncRead + Unpin>(
     }
 }
 
+#[cfg(unix)]
 async fn run_git(
     dir: &Path,
     args: &[&str],
@@ -192,6 +212,7 @@ async fn run_git(
     }
 }
 
+#[cfg(unix)]
 struct TreeEntry {
     oid: String,
     path: String,
@@ -200,6 +221,22 @@ struct TreeEntry {
 }
 
 /// Indexes `pack` into a temporary bare repository and reads regular files from `oid`/`subpath`.
+#[cfg(not(unix))]
+pub(crate) async fn extract_pack(
+    _pack: &[u8],
+    _shallows: &[String],
+    _oid: &str,
+    _object_format: Option<&str>,
+    _subpath: Option<&str>,
+    _max_files: usize,
+    _max_bytes: u64,
+) -> Result<GitFetchResult, GitFetchError> {
+    ensure_supported()?;
+    unreachable!()
+}
+
+/// Indexes `pack` into a temporary bare repository and reads regular files from `oid`/`subpath`.
+#[cfg(unix)]
 pub(crate) async fn extract_pack(
     pack: &[u8],
     shallows: &[String],
@@ -214,10 +251,6 @@ pub(crate) async fn extract_pack(
             "Git packfile exceeds limit of {MAX_PACK_BYTES} bytes"
         )));
     }
-    let _permit = UNPACK_PERMITS
-        .acquire()
-        .await
-        .map_err(|_| GitFetchError::Unavailable("Git unpack queue closed".into()))?;
     let temp = tempfile::tempdir()
         .map_err(|error| GitFetchError::Unavailable(format!("tempdir failed: {error}")))?;
     let dir = temp.path();
@@ -278,6 +311,7 @@ pub(crate) async fn extract_pack(
     Ok(GitFetchResult { commit, files })
 }
 
+#[cfg(unix)]
 fn parse_tree(
     listing: &[u8],
     max_files: usize,
@@ -292,11 +326,11 @@ fn parse_tree(
         let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
             return Err(GitFetchError::Invalid("malformed git ls-tree entry".into()));
         };
-        let meta = std::str::from_utf8(&record[..tab])
+        let metadata = std::str::from_utf8(&record[..tab])
             .map_err(|_| GitFetchError::Invalid("non-UTF-8 git ls-tree metadata".into()))?;
         let path = std::str::from_utf8(&record[tab + 1..])
             .map_err(|_| GitFetchError::Invalid("non-UTF-8 file path in Git tree".into()))?;
-        let parts: Vec<&str> = meta.split_whitespace().collect();
+        let parts: Vec<&str> = metadata.split_whitespace().collect();
         if parts.len() < 4 {
             return Err(GitFetchError::Invalid("short git ls-tree entry".into()));
         }
@@ -333,6 +367,7 @@ fn parse_tree(
     Ok(entries)
 }
 
+#[cfg(unix)]
 async fn read_blobs(
     dir: &Path,
     entries: &[TreeEntry],

@@ -6,14 +6,19 @@
 use aruna_core::egress::{EgressError, EgressPolicy};
 use aruna_core::outbound::{GitFetchError, GitFetchRequest, GitFetchResult};
 use reqwest::{Method, StatusCode, Url};
+use tokio::sync::Semaphore;
 
-use crate::pack_unpack::{check_subpath, extract_pack};
+use crate::pack_unpack::{check_subpath, ensure_supported, extract_pack};
 use crate::smart_http::{MAX_PACK_BYTES, demux_pack, parse_refs, resolve_oid, upload_body};
 
+/// Maximum concurrent Git fetches buffered and unpacked per node.
+const MAX_CONCURRENT_FETCHES: usize = 2;
 /// Maximum screened HTTPS redirects followed per Smart HTTP exchange.
 const MAX_REDIRECTS: usize = 3;
 /// Maximum bytes read from `info/refs?service=git-upload-pack`.
 const MAX_REFS_BYTES: usize = 4 * 1024 * 1024;
+
+static FETCH_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_FETCHES);
 
 /// Fetches a Git revision over egress-screened HTTPS Smart HTTP and extracts regular files.
 pub(crate) async fn fetch_git(
@@ -21,11 +26,16 @@ pub(crate) async fn fetch_git(
     policy: &EgressPolicy,
     request: GitFetchRequest,
 ) -> Result<GitFetchResult, GitFetchError> {
+    ensure_supported()?;
     let base_url = check_url(&request.url, policy)?;
     check_revision(request.revision.as_deref())?;
     let subpath = check_subpath(request.path.as_deref())?;
     let deadline = request.deadline;
     tokio::time::timeout(deadline, async move {
+        let _permit = FETCH_PERMITS
+            .acquire()
+            .await
+            .map_err(|_| GitFetchError::Unavailable("Git fetch queue closed".into()))?;
         let (canonical, refs_body) = fetch_refs(http, policy, base_url).await?;
         let refs = parse_refs(&refs_body)?;
         let oid = resolve_oid(&refs, request.revision.as_deref())?;
@@ -268,6 +278,33 @@ fn map_status(status: StatusCode) -> GitFetchError {
     GitFetchError::Unavailable(format!("Git server returned HTTP {}", status.as_u16()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "git_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use std::time::Duration;
+
+    use aruna_core::egress::EgressPolicy;
+    use aruna_core::outbound::{GitFetchError, GitFetchRequest};
+
+    use super::fetch_git;
+
+    #[tokio::test]
+    async fn refuses_unsupported_host() {
+        let client = reqwest::Client::new();
+        let request = GitFetchRequest {
+            url: "https://example.org/repo.git".into(),
+            revision: None,
+            path: None,
+            max_files: 16,
+            max_bytes: 1024,
+            deadline: Duration::from_secs(5),
+        };
+        assert!(matches!(
+            fetch_git(&client, &EgressPolicy::strict(), request).await,
+            Err(GitFetchError::Invalid(_))
+        ));
+    }
+}

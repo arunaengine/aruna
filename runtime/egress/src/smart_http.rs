@@ -162,17 +162,21 @@ pub(crate) fn resolve_oid(
             "Git revision `{revision}` was not found"
         )));
     }
+    if revision.starts_with("refs/") || revision == "HEAD" {
+        let peeled_revision = format!("{revision}^{{}}");
+        for candidate in [peeled_revision.as_str(), revision] {
+            if let Some(oid) = advertised.refs.get(candidate) {
+                return Ok(oid.clone());
+            }
+        }
+        return Err(GitFetchError::Invalid(format!(
+            "Git revision `{revision}` was not found"
+        )));
+    }
     let peeled_tag = format!("refs/tags/{revision}^{{}}");
     let tag_ref = format!("refs/tags/{revision}");
     let head_ref = format!("refs/heads/{revision}");
-    let peeled_revision = format!("{revision}^{{}}");
-    for candidate in [
-        peeled_tag.as_str(),
-        tag_ref.as_str(),
-        head_ref.as_str(),
-        peeled_revision.as_str(),
-        revision,
-    ] {
+    for candidate in [peeled_tag.as_str(), tag_ref.as_str(), head_ref.as_str()] {
         if let Some(oid) = advertised.refs.get(candidate) {
             return Ok(oid.clone());
         }
