@@ -489,7 +489,7 @@ fn prepare_file_defaults(
                 continue;
             };
             let file_only = only_files(&port.r#type, types, &mut HashSet::new());
-            if let Some(location) = prepare_default_value(default, file_only)
+            if let Some(location) = prepare_default_value(default, file_only, false)
                 && seen_ports.insert((None, port.name.clone()))
             {
                 let pointer = DiagnosticPointer {
@@ -516,7 +516,7 @@ fn prepare_file_defaults(
                     continue;
                 };
                 let file_only = only_files(&port.r#type, types, &mut HashSet::new());
-                if let Some(location) = prepare_default_value(default, file_only)
+                if let Some(location) = prepare_default_value(default, file_only, false)
                     && seen_ports.insert((Some(step.clone()), port.name.clone()))
                 {
                     let pointer = DiagnosticPointer {
@@ -760,12 +760,16 @@ fn only_files(value_type: &Type, definitions: &[TypeDef], visited: &mut HashSet<
     }
 }
 
-fn prepare_default_value(value: &mut Value, bare_string: bool) -> Option<String> {
+fn prepare_default_value(
+    value: &mut Value,
+    bare_string: bool,
+    nested_child: bool,
+) -> Option<String> {
     match value {
         Value::String(text) if bare_string => (!is_portable_location(text)).then(|| text.clone()),
         Value::Array(items) => items
             .iter_mut()
-            .find_map(|item| prepare_default_value(item, bare_string)),
+            .find_map(|item| prepare_default_value(item, bare_string, nested_child)),
         Value::Object(fields) => {
             let kind = fields
                 .get("class")
@@ -786,6 +790,32 @@ fn prepare_default_value(value: &mut Value, bare_string: bool) -> Option<String>
                     _ => false,
                 };
                 if all_blank && has_inline {
+                    let has_basename = fields
+                        .get("basename")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty());
+                    if !has_basename {
+                        let fallback = present
+                            .first()
+                            .and_then(|entry| entry.as_str())
+                            .and_then(|raw| raw.strip_prefix("_:"))
+                            .filter(|name| {
+                                !name.is_empty()
+                                    && *name != "."
+                                    && *name != ".."
+                                    && !name.contains(['/', '\\', '\0'])
+                            })
+                            .map(str::to_owned);
+                        if let Some(name) = fallback {
+                            fields.insert("basename".into(), Value::String(name));
+                        } else if nested_child {
+                            return Some(
+                                present[0]
+                                    .as_str()
+                                    .map_or_else(|| present[0].to_string(), str::to_owned),
+                            );
+                        }
+                    }
                     fields.remove("location");
                     fields.remove("path");
                 }
@@ -805,7 +835,7 @@ fn prepare_default_value(value: &mut Value, bare_string: bool) -> Option<String>
                 }
                 for key in ["listing", "secondaryFiles", "secondary_files"] {
                     if let Some(nested) = fields.get_mut(key)
-                        && let Some(found) = prepare_default_value(nested, false)
+                        && let Some(found) = prepare_default_value(nested, false, true)
                     {
                         return Some(found);
                     }
@@ -814,7 +844,7 @@ fn prepare_default_value(value: &mut Value, bare_string: bool) -> Option<String>
             }
             fields
                 .values_mut()
-                .find_map(|item| prepare_default_value(item, false))
+                .find_map(|item| prepare_default_value(item, false, false))
         }
         _ => None,
     }
@@ -1187,13 +1217,43 @@ steps:
             ),
             make_tool(
                 "blank_dir_only",
-                directory_kind,
+                directory_kind.clone(),
                 serde_json::json!({"class": "Directory", "location": "_:refs", "basename": "refs"}),
             ),
             make_tool(
                 "json_object_tool",
                 object_kind,
                 serde_json::json!({"class": "File", "path": "settings.json"}),
+            ),
+            make_tool(
+                "nested_blank_dir",
+                directory_kind.clone(),
+                serde_json::json!({
+                    "class": "Directory",
+                    "basename": "root",
+                    "listing": [{
+                        "class": "Directory",
+                        "location": "_:refs",
+                        "listing": [{
+                            "class": "File",
+                            "location": "_:item.txt",
+                            "contents": "ok\n"
+                        }]
+                    }]
+                }),
+            ),
+            make_tool(
+                "bad_blank_child",
+                directory_kind,
+                serde_json::json!({
+                    "class": "Directory",
+                    "basename": "root",
+                    "listing": [{
+                        "class": "Directory",
+                        "location": "_:../bad",
+                        "listing": []
+                    }]
+                }),
             ),
         ];
 
@@ -1203,6 +1263,7 @@ steps:
             "dir_listing_tool",
             "blank_file_only",
             "blank_dir_only",
+            "bad_blank_child",
         ] {
             let lowered = lower_composed(&make_workflow(rejected), &catalog, folder.path());
             assert!(
@@ -1263,6 +1324,18 @@ steps:
             "nested blank-node File literal must strip location: {blank_dir_default}"
         );
         assert_eq!(blank_dir_default["listing"][0]["contents"], "ok\n");
+
+        let nested_blank_wir =
+            lower_composed(&make_workflow("nested_blank_dir"), &catalog, folder.path())
+                .wir_json
+                .expect("nested blank-node dir with valid id populates basename");
+        let nested_child =
+            &nested_blank_wir["graphs"][0]["ops"][0]["inputs"][0]["default"]["listing"][0];
+        assert!(nested_child.get("location").is_none());
+        assert_eq!(nested_child["basename"], "refs");
+        assert!(nested_child["listing"][0].get("location").is_none());
+        assert_eq!(nested_child["listing"][0]["basename"], "item.txt");
+        assert_eq!(nested_child["listing"][0]["contents"], "ok\n");
 
         let plain_object_tool = serde_json::json!({
             "id": "object_reader",
