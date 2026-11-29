@@ -48,7 +48,7 @@ without giving it to a central service.
 
 - **Web portal**: browse files, edit datasets, manage access and follow compute runs.
 - **S3 interface**: every node speaks [S3](https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html), so common tools and workflow systems work as they are.
-- **Native filesystem mounts**: mount buckets, folders and compute workspaces directly as network folders over SMB 3.1.1 (macOS, Windows, Linux) or NFSv4.1 over TLS.
+- **Native filesystem mounts**: mount buckets, folders and compute workspaces directly as network folders over SMB 3.1.1 (direct LAN/VPN or tunneled over HTTPS via `aruna-cli mount`), Windows Cloud Files (`aruna-cli mount` on Windows 10/11), or NFSv4.1 over TLS.
 - **Dataset descriptions**: datasets use [RO-Crate](https://www.researchobject.org/ro-crate/). Profiles check that a description is complete.
 - **Native Git**: every dataset is also a Git repository in the [ARC](https://arc-rdm.org/) layout.
 - **History**: see every version of a dataset, compare versions and merge drafts.
@@ -195,8 +195,8 @@ Pre-built binaries are planned. They will appear on the
 
 ### Sign in
 
-Create a token in the portal under Settings, API sessions. Then sign in with the API address of
-your node:
+Create a Bearer token in the portal under Settings, Access, Sign-ins. Then sign in with the API
+address of your node:
 
 ```bash
 aruna-cli login --api https://node.example --token <TOKEN>

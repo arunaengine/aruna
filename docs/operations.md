@@ -67,8 +67,8 @@ upgrades).
   Both kinds can also be mixed in one list.
 - **Compute.** `ARUNA_COMPUTE_EXECUTOR` is `none` by default. The `docker` executor needs the host's
   Docker socket and an S3 address that job containers can reach.
-- **Native mounts.** Embedded SMB 3.1.1 and NFSv4.1 stay off while `ARUNA_VFS_SMB_LISTEN_ADDR` and
-  `ARUNA_VFS_NFS_LISTEN_ADDR` are unset. See
+- **Native mounts.** Embedded SMB 3.1.1 and NFSv4.1 stay off while `ARUNA_VFS_SMB_LISTEN_ADDR`,
+  `ARUNA_VFS_SMB_TUNNEL` and `ARUNA_VFS_NFS_LISTEN_ADDR` are unset or disabled. See
   [Native filesystem mounts (SMB and NFS)](#native-filesystem-mounts-smb-and-nfs) and
   [Production deployment guide](deployment.md#native-filesystem-mounts-smb-and-nfs).
 - **Applets.** Off while `APPLETS_DOMAIN` is unset. Give applets a dedicated registered domain
@@ -308,9 +308,15 @@ folder prefixes and job workspaces as standard SMB 3.1.1 or NFSv4.1 shares.
   key, user status, group grants and bucket state. Revoking an S3 key, removing a user's access, or
   locking a `vault_locked` encrypted bucket takes effect immediately, even for already-open mounts.
   Only local ordinary buckets hosted on this node are served.
-- **SMB 3.1.1.** Users connect to `//<node-host>/<bucket>` with a local S3 access key as username
-  and its secret key as password. Job input views are served read-only at
-  `//<node-host>/in-<job-id>` (lowercase job ID).
+- **SMB 3.1.1 (direct and HTTPS tunnel).** On a LAN or VPN, users connect directly to
+  `//<node-host>/<bucket>` with a local S3 access key as username and its secret key as password.
+  For public internet access without opening TCP port 445, set `ARUNA_VFS_SMB_TUNNEL=enabled`:
+  `aruna-cli mount` opens an authenticated binary WebSocket to `GET /api/v1/data/vfs/smb/tunnel`
+  (preflight `HEAD /api/v1/data/vfs/smb/tunnel`) that feeds into the same embedded SMB 3.1.1 server,
+  per-peer connection limits and live revocation bridge. On Windows 10 and Windows 11,
+  `aruna-cli mount --driver cloud-files` can also expose a native Windows Cloud Files sync root
+  backed directly by S3. Job input views are served read-only at `//<node-host>/in-<job-id>`
+  (lowercase job ID).
 - **NFSv4.1 host and mount lifecycle.** NFS clients authenticate by enrolled host certificate (mTLS)
   and client IP CIDR, never by trusting client UID/GID (`AUTH_SYS` IDs are ignored for identity):
   - Enroll a host with `POST /data/nfs/hosts`, list or inspect with `GET /data/nfs/hosts` and

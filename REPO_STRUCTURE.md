@@ -50,8 +50,8 @@ They start an operation in the same way as an HTTP request does.
 | Inputs | `apps/doctor`, `apps/cli`, `apps/registry` | operator tool on a stopped node; user client; standalone identifier registry |
 | Operations | `domain/ops-identity`, `domain/ops-data`, `domain/ops-work` | pure sans-IO use-case state machines in three layer crates (`aruna-ops-identity` -> `aruna-ops-data` -> `aruna-ops-work`, which also holds the trigger tables) |
 | Drivers | `runtime/runner` (`aruna-runner`) | the drive loop, effect routing to the backends and the job runtime |
-| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/vfs` | Fjall, Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, local VFS staging/locking/fencing |
-| Foundations | `domain/core`, `domain/kpabe`, `domain/plugin-contract` | domain types, record formats, keyspaces, effects, events, the `Operation` trait, pure helpers, plugin manifests/recipes |
+| Backends | `runtime/storage`, `runtime/p2p`, `runtime/blob`, `runtime/rdf-graph`, `runtime/scheduler`, `runtime/compute`, `runtime/egress`, `runtime/wasm-host`, `runtime/workflow`, `runtime/vfs` | Fjall, Iroh and document sync, blob backends, RDF/RO-Crate graph store, timers, executors, egress HTTP/SMTP, the WASM host, workflow coordinator sessions, local VFS staging/locking/fencing |
+| Foundations | `domain/core`, `domain/kpabe`, `domain/plugin-contract`, `domain/workflow-contract` | domain types, record formats, keyspaces, effects, events, the `Operation` trait, pure helpers, plugin and workflow contracts |
 | Foundations | `runtime/clock` | host clocks and the OS random source for the runner, backends and inputs; never core or operations |
 | Tests | `testing/harness` (`aruna-test-harness`) | test helpers that drive operations through the drivers; only dev-dependencies use it |
 
@@ -106,15 +106,16 @@ group and lower groups, and never forms a cycle inside its group:
 2. Data (`domain/ops-data`): s3, blob, staging, connectors, replication, distribution, metadata,
    git, shares, vfs.
 3. Work and integrations (`domain/ops-work`): jobs, plugins, assistant, notifications, federation,
-   harvest, node.
+   harvest, node, workflows, applets, automations.
 
 ## The layer guard
 
 `scripts/dev/check_layers.py` runs in `just style`, `just lint` and the CI
 style job. It counts async code, references between groups, runner references
-into domains, trigger arms that still run async code, real sleeps and silent
-skips in tests, duplicate function bodies and internal crate dependencies
-outside the target table. A count may not rise above
+into domains, trigger arms that still run async code, non-empty timer handoffs,
+background task spawns in `apps/node`, real sleeps and silent skips in tests,
+exact and alpha-normalized near-duplicate function bodies, and internal crate
+dependencies outside the target table. A count may not drift above or below
 `scripts/dev/layers_baseline.json`, and a domain listed there as clean may not
 hold async code. Raising a count is an explicit edit of that file with the
 reason in the pull request. A change that lowers a count lowers the baseline in
@@ -137,6 +138,8 @@ crates remain forbidden even as dev-dependencies. The current state:
   (`api_raw_effects: 0`), and tests hold no real sleeps (`test_sleeps: 0`).
 - Two trigger shell arms still run async code (`trigger_arms: 2`): `Alpn::Bao` and
   `Alpn::DocumentSync` in `apps/node/src/inbound.rs`.
+- Remaining baselines tracked in `scripts/dev/layers_baseline.json`:
+  `timer_handoffs: 2`, `node_spawn_loops: 45`, and `near_duplicates: 12`.
 
 ## Where new files live
 
@@ -191,8 +194,9 @@ crates remain forbidden even as dev-dependencies. The current state:
    so `apps/node/src/tasks/incoming/mod.rs` drives it without adding a new trigger
    arm. Write the work itself as an operation that handles one page and returns
    its `TimerPlan`.
-3. Production startup starts queues in `apps/node/src/startup/background.rs`
-   (`STARTUP_PHASES`).
+3. Production startup arms timers and starts background work in
+   `apps/node/src/tasks/incoming/restore.rs` and
+   `apps/node/src/startup/background.rs` (`STARTUP_PHASES`).
 4. Test the due and not-due decision with explicit times.
 
 ## Add a compute backend
@@ -223,7 +227,9 @@ crates remain forbidden even as dev-dependencies. The current state:
    and task resources. On failure it tears down only what it acquired.
 2. `startup::realm::prepare` replays metadata and prepares the realm mode
    (initialize, join or provision).
-3. `startup::listeners::bind` binds REST, S3, portal, session S3 and optional SMB/NFS listeners.
+3. `startup::listeners::bind` binds REST (including the optional authenticated SMB
+   WebSocket tunnel `GET /api/v1/data/vfs/smb/tunnel`), S3, portal, session S3 and
+   optional direct SMB/NFS listeners.
 4. `startup::background::start` announces readiness and runs the startup phases
    in `STARTUP_PHASES` order.
 5. `application::run_node` supervises ingress exits and the termination signal,

@@ -79,6 +79,9 @@ jobs:
     runs-on: ubuntu-latest
     # Hang cap for one node test build, not a performance budget.
     timeout-minutes: 60
+    env:
+      # Cap parallel rustc jobs so aruna-api compiles inside ubuntu-latest RAM.
+      CARGO_BUILD_JOBS: "2"
 
     steps:
       - name: Check out repository
@@ -269,6 +272,10 @@ jobs:
 
       - name: Check the node build
         run: cargo check -p aruna --profile ci-platform --locked
+
+      - name: Check and test aruna-cli on Windows
+        run: >-
+          cargo test -p aruna-cli --profile ci-platform --lib --locked
 
   native-git:
     name: Native Git tests
