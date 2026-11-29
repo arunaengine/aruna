@@ -27,7 +27,6 @@ use super::{catalog_error, git_input, limit, ulid, version_number};
 use crate::auth::RealmAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_core::structs::identity::features::Feature;
 
 /// Suggestions of one request when the caller names no limit.
 const DEFAULT_SUGGESTIONS: u32 = 20;
@@ -140,8 +139,8 @@ pub async fn create_tool(
     Json(request): Json<CreateToolRequest>,
 ) -> ServerResult<(StatusCode, Json<ToolSummary>)> {
     let group_id = ulid(&request.group_id, "group_id")?;
-    crate::features::require(&state, Feature::Workflows, Some(group_id)).await?;
-    let create = CreateToolOperation::new(&auth, group_id, request.definition);
+    let create = CreateToolOperation::new(&auth, group_id, request.definition)
+        .with_disabled_features(state.disabled_features());
     let tool = drive(create, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
@@ -271,7 +270,6 @@ pub async fn extract_tools(
     Json(request): Json<ExtractRequest>,
 ) -> ServerResult<Json<ExtractResponse>> {
     let group_id = ulid(&request.group_id, "group_id")?;
-    crate::features::require(&state, Feature::Workflows, Some(group_id)).await?;
     let source = match request.source {
         ExtractSourceBody::Workflow { workflow } => ExtractSource::Workflow {
             workflow_id: ulid(&workflow.workflow_id, "workflow_id")?,
@@ -291,7 +289,8 @@ pub async fn extract_tools(
             language: language.map(Into::into),
         },
     };
-    let extract = ExtractToolsOperation::new(&auth, group_id, source, request.save);
+    let extract = ExtractToolsOperation::new(&auth, group_id, source, request.save)
+        .with_disabled_features(state.disabled_features());
     let report = drive(extract, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
