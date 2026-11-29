@@ -11,6 +11,12 @@ pub(super) async fn dispatch_workflow(
     effect: WorkflowEffect,
     context: &DriverContext,
 ) -> WorkflowAnswer {
+    if let WorkflowEffect::WakeRun { run_id } = effect {
+        if let Some(registry) = context.compute_handle.as_ref() {
+            registry.wake_run(run_id.to_string());
+        }
+        return WorkflowAnswer::RunWoken;
+    }
     let host = (context.compute_handle.as_ref()).and_then(|registry| registry.workflow());
     match host {
         Some(host) => host.serve(effect).await,
@@ -53,5 +59,24 @@ mod tests {
         context.compute_handle = Some(Arc::new(registry));
         let answer = dispatch_workflow(receive(), &context).await;
         assert_eq!(answer, WorkflowAnswer::Received(Ok(None)));
+    }
+
+    #[tokio::test]
+    async fn wakes_run_subscribers() {
+        let mut context = crate::testing::test_context(MemoryStorage::open());
+        let run_id = ulid::Ulid::generate();
+        let wake = WorkflowEffect::WakeRun { run_id };
+        assert_eq!(
+            dispatch_workflow(wake, &context).await,
+            WorkflowAnswer::RunWoken
+        );
+        let registry = Arc::new(ExecutorRegistry::new());
+        let mut rx = registry.run_wakes();
+        context.compute_handle = Some(registry);
+        assert_eq!(
+            dispatch_workflow(WorkflowEffect::WakeRun { run_id }, &context).await,
+            WorkflowAnswer::RunWoken
+        );
+        assert_eq!(rx.try_recv().ok(), Some(run_id.to_string()));
     }
 }

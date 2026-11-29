@@ -98,6 +98,7 @@ impl WorkflowHost for ScriptedHost {
             WorkflowEffect::Send { .. } => WorkflowAnswer::Sent(Ok(())),
             WorkflowEffect::Receive { .. } => WorkflowAnswer::Received(Ok(None)),
             WorkflowEffect::Close { .. } => WorkflowAnswer::Closed(Ok(())),
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }

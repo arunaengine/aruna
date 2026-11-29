@@ -103,6 +103,14 @@ pub enum TaskKey {
     DrainCaptures,
     /// Collects expired file server handle tombstones, old cookie positions and receipts.
     SweepNfsTombstones,
+    /// Retries pending SMB close publications and deletes stored as durable rows.
+    DrainVfsCloses,
+    /// Runs applet upkeep and automation upkeep on the periodic maintenance interval.
+    RunAppletUpkeep,
+    /// Prunes expired workflow runs and cache rows across paginated sweeps.
+    PruneWorkflowRuns,
+    /// Matches automation events and advances active automation firings.
+    TickAutomations,
 }
 
 impl TaskKey {

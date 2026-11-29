@@ -221,7 +221,11 @@ pub fn timer_operation(key: &TaskKey, input: &TimerInput) -> Option<TimerOperati
         TaskKey::SweepHiddenBlobs => Some(TimerOperation::SweepHiddenBlobs(
             ProcessHiddenOperation::new(input.now_ms),
         )),
-        TaskKey::SweepNfsTombstones => {
+        TaskKey::DrainVfsCloses
+            | TaskKey::RunAppletUpkeep
+            | TaskKey::PruneWorkflowRuns
+            | TaskKey::TickAutomations => None,
+            TaskKey::SweepNfsTombstones => {
             let sweep = SweepTombstonesOperation::new(input.now_ms, input.memory.cursor.clone())
                 .with_retention(input.tombstone_retention_ms, input.stage_retention_ms);
             Some(TimerOperation::SweepNfsTombstones(sweep))

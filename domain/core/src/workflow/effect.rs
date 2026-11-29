@@ -29,6 +29,8 @@ pub enum WorkflowEffect {
     Receive { session: String },
     /// Ends a session and its coordinator attempt.
     Close { session: String },
+    /// Wakes live SSE streams watching `run_id` after new run events commit.
+    WakeRun { run_id: ulid::Ulid },
 }
 
 /// The answer to one [`WorkflowEffect`].
@@ -40,6 +42,8 @@ pub enum WorkflowAnswer {
     /// The next message; `None` when the coordinator ended the channel cleanly.
     Received(Result<Option<CoordinatorToHost>, WorkflowError>),
     Closed(Result<(), WorkflowError>),
+    /// The wake broadcast was dispatched (or skipped when no registry is attached).
+    RunWoken,
 }
 
 /// Why a coordinator call failed.
@@ -79,6 +83,7 @@ impl WorkflowEffect {
                 WorkflowAnswer::Received(Err(WorkflowError::Unavailable))
             }
             WorkflowEffect::Close { .. } => WorkflowAnswer::Closed(refused),
+            WorkflowEffect::WakeRun { .. } => WorkflowAnswer::RunWoken,
         }
     }
 }

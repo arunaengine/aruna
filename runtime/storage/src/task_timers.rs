@@ -128,6 +128,10 @@ fn timer_is_restored(effect: &TaskEffect) -> bool {
             | TaskKey::DrainWatchEvents
             | TaskKey::DrainAppliedSync
             | TaskKey::DrainCaptures
+            | TaskKey::DrainVfsCloses
+            | TaskKey::RunAppletUpkeep
+            | TaskKey::PruneWorkflowRuns
+            | TaskKey::TickAutomations
     )
 }
 
