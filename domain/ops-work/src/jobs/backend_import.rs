@@ -213,6 +213,8 @@ struct Identity {
     version_id: Ulid,
     /// The intent that names it, and who wrote the file.
     intent: Option<(Key, UserId)>,
+    /// The intent row as it was read, which the publication requires unchanged.
+    intent_row: Option<Value>,
     /// Original conditional write guard recorded by the foreground write, if any.
     condition: WritePrecondition,
     /// True once foreground publication definitively refused this conditional write.
@@ -280,10 +282,12 @@ fn choose_identity(
         _ => return Err(item("several writes claim this file")),
     };
     if let Some((key, intent, _)) = chosen {
+        let row = intent.to_bytes().map_err(|error| item(error.to_string()))?;
         return Ok(Some(Identity {
             key: intent.key.clone(),
             version_id: intent.version_id,
             intent: Some((key.clone(), intent.created_by)),
+            intent_row: Some(Value::from(row)),
             condition: intent.condition.clone(),
             refused: intent.refused,
         }));
@@ -303,6 +307,7 @@ fn choose_identity(
             key,
             version_id,
             intent: None,
+            intent_row: None,
             condition: WritePrecondition::default(),
             refused: false,
         })),

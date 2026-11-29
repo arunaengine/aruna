@@ -582,7 +582,7 @@ fn skips_refused_conditional() {
             .to_bytes()
             .unwrap();
     recover
-        .next(IoResult::Values(vec![Some(older_head.into())]))
+        .next(IoResult::Values(vec![Some(older_head.clone().into())]))
         .unwrap();
     let put_turn = recover
         .next(answer(Ok::<_, ItemError>(vec![intent_row.clone()])))
@@ -592,6 +592,37 @@ fn skips_refused_conditional() {
         PutObjectError::PreconditionFailed,
     )));
     assert_eq!(ended, Ok(Next::Done(Some(Outcome::Ignored))));
+
+    // The publication requires the chosen intent row as it was read, so a write that marks it
+    // refused meanwhile fails the transaction and the file is skipped.
+    let put = format!("{put_turn:?}");
+    let row = aruna_core::types::Value::from(conditional_intent.to_bytes().unwrap());
+    assert!(
+        put.contains(aruna_core::keyspaces::IMPORT_INTENT_KEYSPACE),
+        "{put}"
+    );
+    assert!(put.contains(&format!("{:?}", Some(row))), "{put}");
+    let mut recover = super::recover::RecoverOperation::new(
+        job(),
+        make_run(&intent_row, &conditional_intent),
+        object("raw/a"),
+        (None, None),
+        resolved.clone(),
+    );
+    recover.first().unwrap();
+    let claim = vec![(intent_row.clone(), conditional_intent.clone(), false)];
+    recover.next(answer(Ok::<_, ItemError>(claim))).unwrap();
+    recover.next(make_hashed()).unwrap();
+    recover.next(IoResult::Values(vec![None])).unwrap();
+    recover
+        .next(IoResult::Values(vec![Some(older_head.into())]))
+        .unwrap();
+    recover
+        .next(answer(Ok::<_, ItemError>(vec![intent_row.clone()])))
+        .unwrap();
+    let changed = Err::<PutObjectResult, _>(PutObjectError::HeadChanged);
+    let ended = recover.next(answer(changed));
+    assert_eq!(ended, Ok(Next::Done(Some(Outcome::Skipped))));
 
     // Case 3: conditional intent when a newer head already committed -> ignored before Put.
     let mut recover = super::recover::RecoverOperation::new(
