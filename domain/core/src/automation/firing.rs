@@ -176,6 +176,7 @@ pub enum TriggerPayload {
         status: RunStatus,
         outputs: Vec<RunFile>,
         applet_id: Option<Ulid>,
+        visitor: Option<String>,
         outside_input: bool,
         depth: u8,
     },

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    RUN_LOG_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
+    APPLETS_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
     WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
@@ -805,6 +805,13 @@ impl Operation for WriteReplicaOperation {
             if let Some(full) = assembled_run {
                 if stored.as_ref().is_none_or(|old| !keep_stored(old, &full)) {
                     writes.push(run_row(&full)?);
+                    if let Some(index_key) = full.visitor_index_key() {
+                        writes.push((
+                            APPLETS_KEYSPACE.to_string(),
+                            index_key,
+                            ByteView::from(Vec::new()),
+                        ));
+                    }
                 }
             } else if stub {
                 if stored.is_none() {
@@ -815,6 +822,13 @@ impl Operation for WriteReplicaOperation {
                 .is_none_or(|old| !keep_stored(old, &self.run))
             {
                 writes.push(run_row(&self.run)?);
+                if let Some(index_key) = self.run.visitor_index_key() {
+                    writes.push((
+                        APPLETS_KEYSPACE.to_string(),
+                        index_key,
+                        ByteView::from(Vec::new()),
+                    ));
+                }
             }
             for (index, (bytes, existing)) in self.pages.iter().zip(page_rows).enumerate() {
                 let page = decode_page(bytes).map_err(|_| CatalogError::Forbidden)?;
