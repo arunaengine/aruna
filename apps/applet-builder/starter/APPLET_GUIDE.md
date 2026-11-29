@@ -1,55 +1,64 @@
 # Applet guide
 
-This starter is the base for an Aruna applet: a static Vue site that Aruna builds, previews and,
-after approval, serves on its own host. The files a creator previews are the exact files that are
-approved and served later. Nothing is rebuilt at approval.
+This starter is the template for an Aruna applet: a static Vue site that Aruna builds, previews,
+and (after approval) serves on its own host.
+
+The exact files shown during preview are what gets approved and served. Nothing is rebuilt at
+approval time.
 
 ## Build
 
-- `npm run build` writes the site to `dist/`. The Aruna builder runs the same build.
-- The builder sets `ARUNA_PREVIEW_SOURCE_MAP=1`. The `aruna-source-map.ts` plugin then adds
-  `dist/aruna-source-map.json`, which maps page elements to their source lines for the preview.
-  It changes no other file. Never add `data-aruna-source` or similar attributes to the markup.
-- Client-side routes work. A page load of a path without a file extension that has no file gets
-  `index.html`.
+- `npm run build` outputs the site to `dist/`. The Aruna builder runs the exact same command.
+- During previews, the builder sets `ARUNA_PREVIEW_SOURCE_MAP=1`. The `aruna-source-map.ts` plugin
+  then emits `dist/aruna-source-map.json` to map page elements back to source lines without
+  changing any other build output.
+- Do not add `data-aruna-source` or similar attributes to the markup manually.
+- Client-side routing works automatically: requesting a path without a file extension and without a
+  matching file returns `index.html`.
 
 ## Libraries
 
-The starter installs these libraries. They are defaults that keep applets consistent and build
-without network access. They are not a limit.
+The starter pre-installs these libraries so applets stay consistent and build without network
+access:
 
 | Library | Version | Use for | License |
 | --- | --- | --- | --- |
-| `vue` | 3.5.42 | framework | MIT |
-| `vite` | 8.2.2 | bundler | MIT |
+| `vue` | 3.5.46 | framework | MIT |
+| `vite` | 8.4.0 | bundler | MIT |
 | `typescript` | 6.0.3 | language | Apache-2.0 |
-| `tailwindcss` | 4.3.3 | styling | MIT |
-| `reka-ui` | 2.11.0 | accessible component primitives | MIT |
-| `@lucide/vue` | 1.38.0 | icons | ISC |
+| `tailwindcss` | 4.3.5 | styling | MIT |
+| `reka-ui` | 2.12.0 | accessible component primitives | MIT |
+| `@lucide/vue` | 1.84.0 | icons | ISC |
 | `echarts` | 6.1.0 | charts | Apache-2.0 |
 | `three` | 0.187.0 | 3D views | MIT |
 | `@tanstack/vue-table` | 9.3.1 | tables | MIT |
-| `maplibre-gl` | 6.19.0 | maps | BSD-3-Clause |
-| `papaparse` | 5.7.0 | CSV parsing | MIT |
+| `maplibre-gl` | 6.20.0 | maps | BSD-3-Clause |
+| `papaparse` | 5.7.1 | CSV parsing | MIT |
 
-- Reach for these first. Any other package may be added when its license is not in the GPL
-  family (GPL, LGPL, AGPL). Pin it in `package-lock.json`.
-- A package the starter does not have is installed through the operator's npm mirror. Without a
-  mirror, the build only works with the packages above.
-- `@vitejs/plugin-vue` and `@tailwindcss/vite` are build plugins of the starter itself.
+- Reach for these libraries first before adding dependencies.
+- You may add other packages whose license is outside the GPL family (GPL, LGPL, AGPL). Pin every
+  added package in `package-lock.json`.
+- Packages outside the starter are fetched through the operator's npm mirror. Without a mirror,
+  builds can use only the pre-installed packages listed above.
+- `@vitejs/plugin-vue` and `@tailwindcss/vite` are included as starter build plugins.
 
 ## Components
 
-`src/components/ui/` holds shadcn-vue style components (`button`, `card`, `input`) built on
-`reka-ui`. shadcn-vue is component source copied into the project. It is not an npm package, so
-never install it. To add a component, copy its source from shadcn-vue into `src/components/ui/`
-and use the local `cn` helper from `src/lib/utils.ts`. That helper joins class names. It does not
-resolve conflicting Tailwind classes, so pass one class per property.
+`src/components/ui/` contains shadcn-vue style components (`button`, `card`, `input`) built on
+`reka-ui`.
+
+- shadcn-vue is source code copied into the project (it is not an npm package), so never install
+  it as a dependency.
+- To add a component, copy its source from shadcn-vue into `src/components/ui/`.
+- Use the local `cn` helper from `src/lib/utils.ts` to join class names. It does not resolve
+  conflicting Tailwind classes, so pass one class per property.
 
 ## Talking to Aruna
 
-An applet talks only to its own origin. All Aruna calls go to `/_aruna/` on the applet host, and
-the gateway adds the visitor's session. The page never sees a token.
+An applet talks only to its own origin.
+
+- Send all Aruna calls to `/_aruna/` on the applet host.
+- The gateway attaches the visitor's session automatically, so applet code never sees a token.
 
 | Route | Use |
 | --- | --- |
@@ -60,31 +69,33 @@ the gateway adds the visitor's session. The page never sees a token.
 | `/_aruna/runs/<run_id>` | Read one run |
 | `/_aruna/runs/<run_id>/results` | Read a run's results |
 
-- `src/lib/aruna.ts` has `arunaFetch` and `arunaJson` for these routes, and `signIn` and
-  `signOut`. The request and response bodies are described in the node's API reference.
-- A call that changes something must come from the applet page itself (`fetch` from the page does
-  this). A missing session answers 401; call `signIn()` to send the visitor to sign in.
+- `src/lib/aruna.ts` exports `arunaFetch`, `arunaJson`, `signIn`, and `signOut` for these routes.
+  Request and response bodies are documented in the node's API reference.
+- Calls that modify state must come from the applet page itself, which standard `fetch` calls
+  satisfy.
+- A missing session returns `401`; call `signIn()` to send the visitor to sign in.
 
 ## Browser limits
 
-The gateway sends a strict content security policy:
+The gateway enforces a strict Content Security Policy:
 
-- Scripts, styles, fonts, images and data come only from the applet's own origin. Bundle every
-  asset; do not load anything from a CDN or another host. Map tiles and fonts must be bundled.
-- No inline scripts and no `eval`. Inline styles and style elements are allowed.
-- `data:` and `blob:` URLs work for images and fonts, and `blob:` for workers.
-- The applet can be framed only by the origins its owners allow for embedding.
+- Scripts, styles, fonts, images, and data must load from the applet's own origin.
+- Bundle every asset, including map tiles and fonts. Load nothing from a CDN or external host.
+- Inline scripts and `eval` are blocked. Inline styles and `<style>` elements are allowed.
+- `data:` and `blob:` URLs work for images and fonts, and `blob:` works for workers.
+- The applet can be framed only by origins its owners explicitly allow for embedding.
 
 ## Variants for the preview
 
-Mark alternatives the creator can compare live in the preview:
+You can mark alternative layouts or styles so creators can compare them live in the preview:
 
 ```html
 <header data-aruna-part="intro" data-aruna-option="plain">...</header>
 <header data-aruna-part="intro" data-aruna-option="bold" hidden>...</header>
 ```
 
-- Give every option of one part the same `data-aruna-part` and its own `data-aruna-option`.
-- Show the default option and add a static `hidden` attribute to every other option. Use the
-  attributes in the template, not `v-if`, so the preview can switch between them.
-- Visitors of the approved applet see the option without `hidden`.
+- Give every option of one part the same `data-aruna-part` and a distinct `data-aruna-option`.
+- Leave the default option visible and add a static `hidden` attribute to every alternative. Keep
+  these attributes directly in the template instead of using `v-if` so the preview can switch
+  between them.
+- Visitors to the approved applet see the option without `hidden`.
