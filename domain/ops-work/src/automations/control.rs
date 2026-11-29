@@ -12,7 +12,7 @@ use aruna_core::errors::AuthorizationError;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{AUTOMATION_INTENTS_KEYSPACE, AUTOMATION_RUNS_KEYSPACE};
 use aruna_core::operation::Operation;
-use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::workflow_run::WorkflowRunRecord;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::identity::realm::RealmId;
@@ -25,85 +25,15 @@ use aruna_ops_identity::groups::admin_check::AdminCheckOperation;
 use ulid::Ulid;
 
 use super::copy_stage::{source_count, source_length, stage_intent_id};
+pub(crate) use super::firing_commit::{FiringCommitOperation, FiringCommitResult, FiringDelta};
 use super::firing_reads::GetFiringOperation;
-pub(crate) use super::firing_commit::{FiringDelta, FiringTxOp, FiringTxResult};
-use super::{AutoAccessOperation, AutoError, Need, automation_auth_for, check_features};
+use super::{
+    AutomationAccessOperation, AutomationError, Need, automation_auth_for, check_features,
+};
 use crate::plugins::intents::{IntentRecord, IntentState, intent_scan_in, resolved_rows_in};
 use crate::plugins::rows::{Rows, StoreError, decode, encode, row, scan_rows};
 use crate::workflows::CatalogError;
-use crate::workflows::runs::cancel::{CancelRunOperation, CancelledRun};
-
-/// One cancelled child workflow run whose local runtime signals must be forwarded before
-/// persisting `cancel_sent = true`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CancelAck {
-    pub automation_id: Ulid,
-    pub firing_id: Ulid,
-    pub stage_idx: usize,
-    pub run_id: Ulid,
-}
-
-/// Result of cancelling a firing, including local job/run IDs to signal before committing acks.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CancelledFiring {
-    pub firing: Firing,
-    pub running_jobs: Vec<JobId>,
-    pub woken_runs: Vec<Ulid>,
-    pub pending_acks: Vec<CancelAck>,
-}
-
-/// Persists `cancel_sent = true` for cancelled child runs after the caller has delivered their
-/// local `JobsRuntime::request_cancel` and coordinator wake signals.
-#[derive(Debug, PartialEq)]
-pub struct AckCancelsOperation {
-    acks: Vec<CancelAck>,
-    last: Option<Firing>,
-}
-
-impl AckCancelsOperation {
-    pub fn new(mut acks: Vec<CancelAck>) -> Self {
-        acks.reverse();
-        Self { acks, last: None }
-    }
-
-    fn next_ack(&mut self) -> Result<Next<Option<Firing>>, AutoError> {
-        let Some(ack) = self.acks.pop() else {
-            return Ok(Next::Done(self.last.take()));
-        };
-        let tx = FiringTxOp::new(
-            ack.automation_id,
-            ack.firing_id,
-            FiringDelta::CancelReply {
-                idx: ack.stage_idx,
-                run_id: ack.run_id,
-                error: None,
-            },
-        );
-        Ok(Next::Call(IoCall::retry(tx, &ack.firing_id.to_bytes())))
-    }
-}
-
-impl Operation for AckCancelsOperation {
-    type Output = Option<Firing>;
-    type Error = AutoError;
-
-    fn first(&mut self) -> Result<Next<Option<Firing>>, AutoError> {
-        self.next_ack()
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Firing>>, AutoError> {
-        match result.child::<FiringTxResult, AutoError>()? {
-            Ok(tx) => self.last = Some(tx.firing),
-            Err(AutoError::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-        self.next_ack()
-    }
-
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
-    }
-}
+use crate::workflows::runs::cancel::CancelRunOperation;
 
 #[derive(Debug, PartialEq)]
 enum CancelStep {
@@ -114,8 +44,8 @@ enum CancelStep {
     RecordReply,
 }
 
-/// Moves a firing into `Cancelling`, persists it atomically, and propagates cancellation to every
-/// active child `WorkflowRunRecord`, returning local running job IDs, run IDs and deferred acks.
+/// Moves a firing into `Cancelling`, persists it atomically, cancels every active child
+/// `WorkflowRunRecord` (signalling local jobs and wakes via effects), and records `cancel_sent`.
 #[derive(Debug, PartialEq)]
 pub struct CancelFiringOperation {
     auth: AuthContext,
@@ -124,9 +54,6 @@ pub struct CancelFiringOperation {
     auto: Option<Automation>,
     firing: Option<Firing>,
     child_runs: Vec<(usize, Ulid)>,
-    running_jobs: Vec<JobId>,
-    woken_runs: Vec<Ulid>,
-    pending_acks: Vec<CancelAck>,
     step: CancelStep,
 }
 
@@ -139,21 +66,13 @@ impl CancelFiringOperation {
             auto: None,
             firing: None,
             child_runs: Vec::new(),
-            running_jobs: Vec::new(),
-            woken_runs: Vec::new(),
-            pending_acks: Vec::new(),
             step: CancelStep::Load,
         }
     }
 
-    fn next_child(&mut self) -> Result<Next<CancelledFiring>, AutoError> {
+    fn next_child(&mut self) -> Result<Next<Firing>, AutomationError> {
         let Some((idx, run_id)) = self.child_runs.pop() else {
-            return Ok(Next::Done(CancelledFiring {
-                firing: self.firing.take().ok_or(IoError::Unfinished)?,
-                running_jobs: std::mem::take(&mut self.running_jobs),
-                woken_runs: std::mem::take(&mut self.woken_runs),
-                pending_acks: std::mem::take(&mut self.pending_acks),
-            }));
+            return Ok(Next::Done(self.firing.take().ok_or(IoError::Unfinished)?));
         };
         let auto = self.auto.as_ref().ok_or(IoError::Unfinished)?;
         let firing = self.firing.as_ref().ok_or(IoError::Unfinished)?;
@@ -167,18 +86,18 @@ impl CancelFiringOperation {
 }
 
 impl Operation for CancelFiringOperation {
-    type Output = CancelledFiring;
-    type Error = AutoError;
+    type Output = Firing;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<CancelledFiring>, AutoError> {
+    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
         let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local.0);
         Ok(Next::Call(IoCall::child(get)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<CancelledFiring>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
         match std::mem::replace(&mut self.step, CancelStep::Load) {
             CancelStep::Load => {
-                let (_, auto) = result.child::<(Firing, Automation), AutoError>()??;
+                let (_, auto) = result.child::<(Firing, Automation), AutomationError>()??;
                 self.step = CancelStep::Access;
                 Ok(Next::Call(write_access(
                     &self.auth,
@@ -187,45 +106,29 @@ impl Operation for CancelFiringOperation {
                 )))
             }
             CancelStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
-                let tx =
-                    FiringTxOp::new(auto.automation_id, self.firing_id, FiringDelta::BeginCancel);
+                let auto = result.child::<Automation, AutomationError>()??;
+                let tx = FiringCommitOperation::new(
+                    auto.automation_id,
+                    self.firing_id,
+                    FiringDelta::BeginCancel,
+                );
                 self.auto = Some(auto);
                 self.step = CancelStep::Mark;
                 Ok(Next::Call(IoCall::retry(tx, &self.firing_id.to_bytes())))
             }
             CancelStep::Mark => {
-                let tx = result.child::<FiringTxResult, AutoError>()??;
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
                 self.firing = Some(tx.firing);
                 self.child_runs = tx.child_runs;
                 self.next_child()
             }
             CancelStep::ChildRun(idx, run_id) => {
                 let auto_id = self.auto.as_ref().ok_or(IoError::Unfinished)?.automation_id;
-                let err = match result.child::<CancelledRun, CatalogError>()? {
-                    Ok(cancelled) => {
-                        self.running_jobs.extend(cancelled.running);
-                        self.woken_runs.push(cancelled.record.run_id);
-                        self.pending_acks.push(CancelAck {
-                            automation_id: auto_id,
-                            firing_id: self.firing_id,
-                            stage_idx: idx,
-                            run_id,
-                        });
-                        return self.next_child();
-                    }
-                    Err(CatalogError::NotFound) => {
-                        self.pending_acks.push(CancelAck {
-                            automation_id: auto_id,
-                            firing_id: self.firing_id,
-                            stage_idx: idx,
-                            run_id,
-                        });
-                        return self.next_child();
-                    }
+                let err = match result.child::<WorkflowRunRecord, CatalogError>()? {
+                    Ok(_) | Err(CatalogError::NotFound) => None,
                     Err(e) => Some(format!("child cancel pending: {e}")),
                 };
-                let tx = FiringTxOp::new(
+                let tx = FiringCommitOperation::new(
                     auto_id,
                     self.firing_id,
                     FiringDelta::CancelReply {
@@ -238,15 +141,15 @@ impl Operation for CancelFiringOperation {
                 Ok(Next::Call(IoCall::retry(tx, &self.firing_id.to_bytes())))
             }
             CancelStep::RecordReply => {
-                let tx = result.child::<FiringTxResult, AutoError>()??;
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
                 self.firing = Some(tx.firing);
                 self.next_child()
             }
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -305,10 +208,10 @@ impl ResolveStageOperation {
         &mut self,
         writes: Vec<(KeySpace, Key, Value)>,
         deletes: Vec<(KeySpace, Key)>,
-    ) -> Result<Next<Firing>, AutoError> {
+    ) -> Result<Next<Firing>, AutomationError> {
         let auto_id = self.auto_id.ok_or(IoError::Unfinished)?;
         let copy_progress = self.copy_total.map(|total| (self.planned.clone(), total));
-        let tx = FiringTxOp::new(
+        let tx = FiringCommitOperation::new(
             auto_id,
             self.firing_id,
             FiringDelta::Resolve {
@@ -347,28 +250,28 @@ fn intent_ordinal(key: &[u8]) -> Option<u32> {
 
 impl Operation for ResolveStageOperation {
     type Output = Firing;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Firing>, AutoError> {
+    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
         let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local);
         Ok(Next::Call(IoCall::child(get)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
         match std::mem::replace(&mut self.step, ResolveStep::Load) {
             ResolveStep::Load => {
-                let (firing, auto) = result.child::<(Firing, Automation), AutoError>()??;
+                let (firing, auto) = result.child::<(Firing, Automation), AutomationError>()??;
                 if firing.state == FiringState::Cancelling || firing.state.is_terminal() {
-                    return Err(AutoError::Conflict(format!(
+                    return Err(AutomationError::Conflict(format!(
                         "firing is already {}",
                         firing.state.as_str()
                     )));
                 }
                 let idx = firing.stage_index(&self.stage).ok_or_else(|| {
-                    AutoError::Conflict(format!("unknown stage `{}`", self.stage))
+                    AutomationError::Conflict(format!("unknown stage `{}`", self.stage))
                 })?;
                 if firing.stages[idx].state != StageState::NeedsAttention {
-                    return Err(AutoError::Conflict(format!(
+                    return Err(AutomationError::Conflict(format!(
                         "stage `{}` is not in needs_attention",
                         self.stage
                     )));
@@ -390,7 +293,7 @@ impl Operation for ResolveStageOperation {
                 )))
             }
             ResolveStep::Access => {
-                let _ = result.child::<Automation, AutoError>()??;
+                let _ = result.child::<Automation, AutomationError>()??;
                 let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
                 self.step = ResolveStep::ScanIntents;
                 Ok(Next::Call(IoCall::child(scan_rows(intent_scan_in(
@@ -401,13 +304,13 @@ impl Operation for ResolveStageOperation {
             ResolveStep::ScanIntents => {
                 let rows = result
                     .child::<Rows, StoreError>()?
-                    .map_err(|e| AutoError::Storage(e.detail()))?;
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
                 let stage_id = self.stage_id.ok_or(IoError::Unfinished)?;
                 if self.copy_total.is_some() {
                     let mut open_rows = Vec::new();
                     for (key, value) in &rows {
                         let rec = decode::<IntentRecord>(value)
-                            .map_err(|e| AutoError::Storage(e.detail()))?;
+                            .map_err(|e| AutomationError::Storage(e.detail()))?;
                         if matches!(
                             rec.state,
                             IntentState::Pending | IntentState::Unknown { .. }
@@ -439,7 +342,7 @@ impl Operation for ResolveStageOperation {
                             copy_plan_key(stage_id, ord),
                         )])));
                     }
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "copy plan missing; resolve as done=false to retry".into(),
                     ));
                 }
@@ -447,7 +350,7 @@ impl Operation for ResolveStageOperation {
                     let mut deletes = Vec::new();
                     for (key, value) in rows {
                         let rec = decode::<IntentRecord>(&value)
-                            .map_err(|e| AutoError::Storage(e.detail()))?;
+                            .map_err(|e| AutomationError::Storage(e.detail()))?;
                         if matches!(
                             rec.state,
                             IntentState::Pending
@@ -460,7 +363,7 @@ impl Operation for ResolveStageOperation {
                     return self.commit_with(Vec::new(), deletes);
                 }
                 let writes = resolved_rows_in(AUTOMATION_INTENTS_KEYSPACE, rows, true)
-                    .map_err(|e| AutoError::Storage(e.detail()))?;
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
                 self.commit_with(writes, Vec::new())
             }
             ResolveStep::LoadPlan(open) => {
@@ -468,7 +371,7 @@ impl Operation for ResolveStageOperation {
                     self.planned = postcard::from_bytes::<CopiedFile>(&bytes).ok();
                 }
                 let Some(planned) = self.planned.clone() else {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "copy plan missing; resolve as done=false to retry".into(),
                     ));
                 };
@@ -482,13 +385,13 @@ impl Operation for ResolveStageOperation {
                         | HeadObjectError::NoSuchVersion
                         | HeadObjectError::DeleteMarker,
                     ) => {
-                        return Err(AutoError::Conflict(
+                        return Err(AutomationError::Conflict(
                             "planned copy destination version not found; resolve as done=false to retry"
                                 .into(),
                         ));
                     }
                     Err(err) => {
-                        return Err(AutoError::Storage(format!(
+                        return Err(AutomationError::Storage(format!(
                             "failed to verify planned copy destination: {err}"
                         )));
                     }
@@ -496,7 +399,7 @@ impl Operation for ResolveStageOperation {
                 let matched_ver = head.resolved_version_id == Some(planned.dest_version)
                     || head.version_id == Some(planned.dest_version);
                 if !matched_ver {
-                    return Err(AutoError::Conflict(
+                    return Err(AutomationError::Conflict(
                         "destination object version does not match planned copy".into(),
                     ));
                 }
@@ -509,9 +412,10 @@ impl Operation for ResolveStageOperation {
                 if let Some((key, mut record, ordinal)) = open {
                     record.state = IntentState::Settled {
                         reply: serde_json::to_string(&*planned)
-                            .map_err(|e| AutoError::Storage(e.to_string()))?,
+                            .map_err(|e| AutomationError::Storage(e.to_string()))?,
                     };
-                    let encoded = encode(&record).map_err(|e| AutoError::Storage(e.detail()))?;
+                    let encoded =
+                        encode(&record).map_err(|e| AutomationError::Storage(e.detail()))?;
                     writes.push(row(AUTOMATION_INTENTS_KEYSPACE, key, encoded));
                     deletes.push((
                         AUTOMATION_RUNS_KEYSPACE.to_string(),
@@ -522,14 +426,14 @@ impl Operation for ResolveStageOperation {
                 self.commit_with(writes, deletes)
             }
             ResolveStep::Commit => {
-                let tx = result.child::<FiringTxResult, AutoError>()??;
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
                 Ok(Next::Done(tx.firing))
             }
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -571,17 +475,17 @@ impl ResumeFiringOperation {
 
 impl Operation for ResumeFiringOperation {
     type Output = Firing;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Firing>, AutoError> {
+    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
         let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local);
         Ok(Next::Call(IoCall::child(get)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
         match std::mem::replace(&mut self.step, ResumeStep::Load) {
             ResumeStep::Load => {
-                let (_, auto) = result.child::<(Firing, Automation), AutoError>()??;
+                let (_, auto) = result.child::<(Firing, Automation), AutomationError>()??;
                 self.step = ResumeStep::Access;
                 Ok(Next::Call(write_access(
                     &self.auth,
@@ -590,7 +494,7 @@ impl Operation for ResumeFiringOperation {
                 )))
             }
             ResumeStep::Access => {
-                let auto = result.child::<Automation, AutoError>()??;
+                let auto = result.child::<Automation, AutomationError>()??;
                 self.step = ResumeStep::Config(Box::new(auto));
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.auth.realm_id,
@@ -603,7 +507,11 @@ impl Operation for ResumeFiringOperation {
                     auto.group_id,
                     &[Feature::Automations],
                 )?;
-                let tx = FiringTxOp::new(auto.automation_id, self.firing_id, FiringDelta::Resume);
+                let tx = FiringCommitOperation::new(
+                    auto.automation_id,
+                    self.firing_id,
+                    FiringDelta::Resume,
+                );
                 self.step = ResumeStep::Commit;
                 Ok(Next::Call(IoCall::retry(
                     tx,
@@ -611,14 +519,14 @@ impl Operation for ResumeFiringOperation {
                 )))
             }
             ResumeStep::Commit => {
-                let tx = result.child::<FiringTxResult, AutoError>()??;
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
                 Ok(Next::Done(tx.firing))
             }
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
@@ -671,7 +579,7 @@ impl DecideStageOperation {
     }
 
     fn commit_decision(&mut self, auto_id: Ulid) -> Next<Firing> {
-        let tx = FiringTxOp::new(
+        let tx = FiringCommitOperation::new(
             auto_id,
             self.firing_id,
             FiringDelta::Decide {
@@ -688,17 +596,17 @@ impl DecideStageOperation {
 
 impl Operation for DecideStageOperation {
     type Output = Firing;
-    type Error = AutoError;
+    type Error = AutomationError;
 
-    fn first(&mut self) -> Result<Next<Firing>, AutoError> {
+    fn first(&mut self) -> Result<Next<Firing>, AutomationError> {
         let get = GetFiringOperation::new(&self.auth, self.firing_id, self.local);
         Ok(Next::Call(IoCall::child(get)))
     }
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutoError> {
+    fn next(&mut self, result: IoResult) -> Result<Next<Firing>, AutomationError> {
         match std::mem::replace(&mut self.step, DecideStep::Load) {
             DecideStep::Load => {
-                let (_, auto) = result.child::<(Firing, Automation), AutoError>()??;
+                let (_, auto) = result.child::<(Firing, Automation), AutomationError>()??;
                 let check = AdminCheckOperation::new(self.auth.clone(), auto.group_id);
                 self.step = DecideStep::Admin(Box::new(auto));
                 Ok(Next::Call(IoCall::child(check)))
@@ -706,9 +614,9 @@ impl Operation for DecideStageOperation {
             DecideStep::Admin(auto) => {
                 let is_admin = result
                     .child::<bool, AuthorizationError>()?
-                    .map_err(|e| AutoError::Storage(e.to_string()))?;
+                    .map_err(|e| AutomationError::Storage(e.to_string()))?;
                 if !is_admin {
-                    return Err(AutoError::Forbidden);
+                    return Err(AutomationError::Forbidden);
                 }
                 if self.approve {
                     self.step = DecideStep::Config(auto);
@@ -728,17 +636,229 @@ impl Operation for DecideStageOperation {
                 Ok(self.commit_decision(auto.automation_id))
             }
             DecideStep::Commit => {
-                let tx = result.child::<FiringTxResult, AutoError>()??;
+                let tx = result.child::<FiringCommitResult, AutomationError>()??;
                 Ok(Next::Done(tx.firing))
             }
         }
     }
 
-    fn expected_error(error: &AutoError) -> bool {
-        !matches!(error, AutoError::Storage(_))
+    fn expected_error(error: &AutomationError) -> bool {
+        !matches!(error, AutomationError::Storage(_))
     }
 }
 
 fn write_access(auth: &AuthContext, auto_id: Ulid, local: NodeId) -> IoCall {
-    IoCall::child(AutoAccessOperation::new(auth, auto_id, local, Need::Write))
+    IoCall::child(AutomationAccessOperation::new(
+        auth,
+        auto_id,
+        local,
+        Need::Write,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::automation::firing::TriggerPayload;
+    use aruna_core::automation::record::{Lifecycle, Spec, Stage, Trigger, When};
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::identity::features::{Resolved, Scope};
+    use aruna_core::structs::identity::realm::RealmConfigDocument;
+    use aruna_core::user::id::UserId;
+    use aruna_ops_identity::document_repository::GetConfigError;
+
+    fn sample() -> (AuthContext, NodeId, Automation, Firing) {
+        let realm = RealmId([9; 32]);
+        let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let user = UserId::local(Ulid::from_bytes([1; 16]), realm);
+        let auth = AuthContext::new(user, realm);
+        let group = Ulid::from_bytes([2; 16]);
+        let spec = Spec {
+            triggers: vec![Trigger::Manual { form_json: None }],
+            conditions: Default::default(),
+            stages: vec![Stage {
+                name: "gate".into(),
+                needs: Some(vec![]),
+                when: When::Passed,
+                kind: StageKind::Approval {
+                    message: "ok".into(),
+                    timeout_ms: None,
+                },
+            }],
+            scope: Default::default(),
+        };
+        let auto = Automation {
+            automation_id: Ulid::from_bytes([3; 16]),
+            group_id: group,
+            name: "a".into(),
+            description: String::new(),
+            host_node: node,
+            lifecycle: Lifecycle::Active,
+            pause_reason: None,
+            spec: spec.clone(),
+            pending: None,
+            account: None,
+            role_id: None,
+            approved_by: Some(user),
+            approved_at_ms: Some(1),
+            created_by: user,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            revision: 1,
+            identity_synced_revision: 0,
+            workflow_id: None,
+        };
+        let firing = Firing::new(
+            Ulid::from_bytes([4; 16]),
+            auto.automation_id,
+            group,
+            1,
+            &spec,
+            TriggerPayload::Manual {
+                values_json: "{}".into(),
+                actor: user,
+            },
+            10,
+        );
+        (auth, node, auto, firing)
+    }
+
+    #[test]
+    fn resume_checks_feature() {
+        let (auth, node, auto, firing) = sample();
+        let mut op = ResumeFiringOperation::new(&auth, firing.firing_id, node)
+            .with_disabled_features(BTreeSet::from([Feature::Automations]));
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>((firing, auto.clone()))
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(auto)
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let off = Resolved {
+            on: false,
+            scope: Scope::Node,
+            dependency: None,
+        };
+        let cfg = RealmConfigDocument::default_for_realm(auth.realm_id, Vec::new());
+        let err = op
+            .next(IoResult::Child(ChildOutcome::new(Ok::<_, GetConfigError>(
+                cfg,
+            ))))
+            .unwrap_err();
+        assert_eq!(err, AutomationError::FeatureOff(Feature::Automations, off));
+    }
+
+    #[test]
+    fn decide_gates_approve() {
+        let (auth, node, auto, firing) = sample();
+        let mut non_admin =
+            DecideStageOperation::new(&auth, firing.firing_id, "gate".into(), true, None, node);
+        assert!(matches!(
+            non_admin.first(),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            non_admin.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>((firing.clone(), auto.clone()))
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert_eq!(
+            non_admin.next(IoResult::Child(ChildOutcome::new(Ok::<
+                _,
+                AuthorizationError,
+            >(false)))),
+            Err(AutomationError::Forbidden)
+        );
+
+        let mut reject =
+            DecideStageOperation::new(&auth, firing.firing_id, "gate".into(), false, None, node)
+                .with_disabled_features(BTreeSet::from([Feature::Automations]));
+        assert!(matches!(reject.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            reject.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>((firing.clone(), auto))
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            reject.next(IoResult::Child(ChildOutcome::new(Ok::<
+                _,
+                AuthorizationError,
+            >(true)))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let tx = FiringCommitResult {
+            firing: firing.clone(),
+            changed: true,
+            claimed: false,
+            child_runs: Vec::new(),
+        };
+        assert_eq!(
+            reject.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(tx)
+            ))),
+            Ok(Next::Done(firing))
+        );
+    }
+
+    #[test]
+    fn cancel_records_reply() {
+        let (auth, node, auto, firing) = sample();
+        let run_id = Ulid::from_bytes([9; 16]);
+        let mut op = CancelFiringOperation::new(&auth, firing.firing_id, (node, auth.realm_id));
+        assert!(matches!(op.first(), Ok(Next::Call(IoCall::Child(_)))));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>((firing.clone(), auto.clone()))
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(auto)
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let marked = FiringCommitResult {
+            firing: firing.clone(),
+            changed: true,
+            claimed: false,
+            child_runs: vec![(0, run_id)],
+        };
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(marked)
+            ))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        assert!(matches!(
+            op.next(IoResult::Child(ChildOutcome::new(Err::<
+                WorkflowRunRecord,
+                CatalogError,
+            >(
+                CatalogError::NotFound
+            )))),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let replied = FiringCommitResult {
+            firing: firing.clone(),
+            changed: true,
+            claimed: false,
+            child_runs: Vec::new(),
+        };
+        assert_eq!(
+            op.next(IoResult::Child(ChildOutcome::new(
+                Ok::<_, AutomationError>(replied)
+            ))),
+            Ok(Next::Done(firing))
+        );
+    }
 }
