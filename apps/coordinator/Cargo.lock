@@ -125,7 +125,7 @@ dependencies = [
 [[package]]
 name = "argo-compiler"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "argo-parser",
  "argo-runtime",
@@ -139,7 +139,7 @@ dependencies = [
 [[package]]
 name = "argo-parser"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "saphyr-parser",
  "serde",
@@ -148,7 +148,7 @@ dependencies = [
 [[package]]
 name = "argo-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "argo-parser",
  "flate2",
@@ -269,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-coordinator"
-version = "3.0.0-alpha.218"
+version = "3.0.0-alpha.219"
 dependencies = [
  "aruna-workflow-contract",
  "executor",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow-contract"
-version = "3.0.0-alpha.218"
+version = "3.0.0-alpha.219"
 dependencies = [
  "serde",
  "serde_json",
@@ -501,7 +501,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "aws-batch-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "config-file",
  "executor",
@@ -591,7 +591,7 @@ dependencies = [
 [[package]]
 name = "azure-batch-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
@@ -1089,7 +1089,7 @@ dependencies = [
 [[package]]
 name = "cheetah-evaluator"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "galaxy-parser",
  "python-evaluator",
@@ -1234,7 +1234,7 @@ dependencies = [
 [[package]]
 name = "conda-environment"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "content-store",
  "flate2",
@@ -1260,7 +1260,7 @@ dependencies = [
 [[package]]
 name = "config-file"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -1310,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "content-store"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1577,7 +1577,7 @@ dependencies = [
 [[package]]
 name = "cwl-lowering"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "cwl-parser",
  "serde_json",
@@ -1588,7 +1588,7 @@ dependencies = [
 [[package]]
 name = "cwl-parser"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "granit-parser",
  "storage",
@@ -1598,7 +1598,7 @@ dependencies = [
 [[package]]
 name = "cwl-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "boa_engine",
  "cwl-parser",
@@ -2107,7 +2107,7 @@ dependencies = [
 [[package]]
 name = "executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "bollard",
@@ -2270,7 +2270,7 @@ dependencies = [
 [[package]]
 name = "flyte-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
@@ -2500,7 +2500,7 @@ dependencies = [
 [[package]]
 name = "galaxy-parser"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "quick-xml 0.42.0",
  "regex",
@@ -2512,7 +2512,7 @@ dependencies = [
 [[package]]
 name = "galaxy-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "cheetah-evaluator",
  "galaxy-parser",
@@ -3481,7 +3481,7 @@ dependencies = [
 [[package]]
 name = "google-batch-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
@@ -3724,7 +3724,7 @@ dependencies = [
 [[package]]
 name = "htcondor-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "executor",
  "serde_json",
@@ -4132,7 +4132,7 @@ dependencies = [
 [[package]]
 name = "input-schema"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "jsonschema",
  "serde_json",
@@ -4205,7 +4205,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jarvice-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
@@ -4565,7 +4565,7 @@ dependencies = [
 [[package]]
 name = "kubernetes-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "content-store",
  "executor",
@@ -4911,7 +4911,7 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 [[package]]
 name = "nextflow-compiler"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "nextflow-evaluator",
  "nextflow-runtime",
@@ -4924,7 +4924,7 @@ dependencies = [
 [[package]]
 name = "nextflow-config"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "nextflow-evaluator",
  "nextflow-parser",
@@ -4933,7 +4933,7 @@ dependencies = [
 [[package]]
 name = "nextflow-evaluator"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "fancy-regex",
@@ -4956,12 +4956,12 @@ dependencies = [
 [[package]]
 name = "nextflow-parser"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 
 [[package]]
 name = "nextflow-plugins"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -4999,7 +4999,7 @@ dependencies = [
 [[package]]
 name = "nextflow-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "indexmap 2.14.2",
  "input-schema",
@@ -5055,7 +5055,7 @@ dependencies = [
 [[package]]
 name = "nomad-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "config-file",
  "executor",
@@ -5669,7 +5669,7 @@ dependencies = [
 [[package]]
 name = "pbs-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "executor",
  "serde_json",
@@ -6064,7 +6064,7 @@ dependencies = [
 [[package]]
 name = "python-evaluator"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "fancy-regex",
  "flate2",
@@ -7099,7 +7099,7 @@ dependencies = [
 [[package]]
 name = "run-crate"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "input-schema",
  "jiff 1.0.3",
@@ -7114,7 +7114,7 @@ dependencies = [
 [[package]]
 name = "run-database"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "rusqlite",
  "rustix 1.1.6",
@@ -7129,7 +7129,7 @@ dependencies = [
 [[package]]
 name = "run-page"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "axum",
  "content-store",
@@ -7148,7 +7148,7 @@ dependencies = [
 [[package]]
 name = "run-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "reqwest",
  "run-database",
@@ -7874,7 +7874,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slurm-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "executor",
  "serde_json",
@@ -7906,7 +7906,7 @@ dependencies = [
 [[package]]
 name = "snakemake-compiler"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde_json",
  "sha2 0.11.2",
@@ -7918,7 +7918,7 @@ dependencies = [
 [[package]]
 name = "snakemake-parser"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "ruff_python_ast",
  "ruff_python_parser",
@@ -7929,7 +7929,7 @@ dependencies = [
 [[package]]
 name = "snakemake-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "calamine",
@@ -7962,7 +7962,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 [[package]]
 name = "snowflake-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
@@ -8204,7 +8204,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 [[package]]
 name = "storage"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -8369,7 +8369,7 @@ dependencies = [
 [[package]]
 name = "task-model"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde",
  "serde_jcs",
@@ -8381,7 +8381,7 @@ dependencies = [
 [[package]]
 name = "task-runner"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "bytes",
  "content-store",
@@ -8425,7 +8425,7 @@ dependencies = [
 [[package]]
 name = "tes-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "config-file",
  "content-store",
@@ -8697,10 +8697,11 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tool-definition"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "jsonschema",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
 ]
@@ -8708,7 +8709,7 @@ dependencies = [
 [[package]]
 name = "tool-record"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde_json",
  "sha2 0.11.2",
@@ -9023,7 +9024,7 @@ dependencies = [
 [[package]]
 name = "uwe"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "argo-compiler",
  "argo-parser",
@@ -9335,7 +9336,7 @@ dependencies = [
 [[package]]
 name = "wdl-lowering"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde_json",
  "wdl-analysis",
@@ -9373,7 +9374,7 @@ dependencies = [
 [[package]]
 name = "wdl-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "indexmap 2.14.2",
  "input-schema",
@@ -9640,7 +9641,7 @@ dependencies = [
 [[package]]
 name = "wir"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "serde",
  "serde_json",
@@ -9650,7 +9651,7 @@ dependencies = [
 [[package]]
 name = "wir-runtime"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "argo-runtime",
  "cwl-parser",
@@ -9687,7 +9688,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 [[package]]
 name = "workflow-graph"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "flate2",
  "rustix 1.1.6",
@@ -9704,7 +9705,7 @@ dependencies = [
 [[package]]
 name = "wr-executor"
 version = "0.1.0"
-source = "git+https://github.com/arunaengine/uwe-rs?rev=a278b311c1bbc367d4b10381f95b025acf901764#a278b311c1bbc367d4b10381f95b025acf901764"
+source = "git+https://github.com/arunaengine/uwe-rs?rev=87098cb90cfd1027a72e0c3504fcf13f611189e4#87098cb90cfd1027a72e0c3504fcf13f611189e4"
 dependencies = [
  "base64 0.23.1",
  "config-file",
