@@ -74,6 +74,7 @@ pub async fn mount(context: &mut Context<'_>, args: MountArgs) -> Result<(), Cli
     let target = RemotePath::parse(&args.target)?;
     let os = current_os();
     let driver = select_driver(args.driver, os, args.mountpoint.as_deref())?;
+    check_manual_keys(os, &args)?;
 
     let api = context.api()?;
     validate_mount_url(api.base())?;
@@ -87,6 +88,21 @@ pub async fn mount(context: &mut Context<'_>, args: MountArgs) -> Result<(), Cli
             run_cloud(context, &node_api, &placement, &target, &args).await
         }
     }
+}
+
+/// Refuses minting temporary credentials for manual-attach modes before driver dispatch.
+fn check_manual_keys(os: TargetOs, args: &MountArgs) -> Result<(), CliError> {
+    if args.no_mount && args.access_key.is_none() {
+        return Err(CliError::usage(
+            "--no-mount requires --access-key and --secret-key because a temporary 12-hour session cannot be safely attached without automatic unmount",
+        ));
+    }
+    if matches!(os, TargetOs::Linux) && args.mountpoint.is_some() && args.access_key.is_none() {
+        return Err(CliError::usage(
+            "an explicit mountpoint on Linux uses manual `mount -t cifs` and requires --access-key and --secret-key; omit the mountpoint to auto-mount via gio with a temporary session key",
+        ));
+    }
+    Ok(())
 }
 
 async fn run_smb(
@@ -108,16 +124,6 @@ async fn run_smb(
     {
         return Err(CliError::usage(
             "Windows SMB mounts require a drive letter such as Z: or no target; pass --driver cloud-files to mount into a local folder",
-        ));
-    }
-    if args.no_mount && args.access_key.is_none() {
-        return Err(CliError::usage(
-            "--no-mount requires --access-key and --secret-key because a temporary 12-hour session cannot be safely attached without automatic unmount",
-        ));
-    }
-    if matches!(os, TargetOs::Linux) && args.mountpoint.is_some() && args.access_key.is_none() {
-        return Err(CliError::usage(
-            "an explicit mountpoint on Linux uses manual `mount -t cifs` and requires --access-key and --secret-key; omit the mountpoint to auto-mount via gio with a temporary session key",
         ));
     }
     if let TargetOs::Windows { build } = os
@@ -213,9 +219,7 @@ async fn run_smb(
         Ok(()) => {
             let _ = context.out.out.flush();
             match wait_mount_lifetime(credential.expires_at).await {
-                MountStop::Signal => {
-                    detach_active_mount(active_mount.as_ref(), local_addr.port(), true).await
-                }
+                MountStop::Signal => detach_active_mount(active_mount.as_ref(), &spec, true).await,
                 MountStop::Expiring { expires_at } => {
                     eprintln!(
                         "warning: temporary SMB mount credential expires shortly; detaching mount cleanly. Re-run `aruna-cli mount` to remount or pass --access-key for a persistent key."
@@ -226,8 +230,7 @@ async fn run_smb(
         }
         Err(output_error) => {
             eprintln!("warning: failed to write mount status: {output_error}");
-            let detach_result =
-                detach_active_mount(active_mount.as_ref(), local_addr.port(), false).await;
+            let detach_result = detach_active_mount(active_mount.as_ref(), &spec, false).await;
             detach_result.and(Err(output_error))
         }
     };
@@ -321,11 +324,11 @@ where
 /// explicitly forces teardown by signalling twice within [`FORCE_STOP_WINDOW`].
 async fn detach_active_mount(
     active_mount: Option<&ActiveMount>,
-    local_port: u16,
+    spec: &MountSpec,
     signaled_once: bool,
 ) -> Result<(), CliError> {
     let Some(active) = active_mount else {
-        let manual = manual_cifs_mounts(local_port);
+        let manual = manual_cifs_mounts(spec);
         if manual.is_empty() {
             return Ok(());
         }
@@ -334,7 +337,7 @@ async fn detach_active_mount(
             &target,
             signaled_once,
             || async move {
-                let remaining = manual_cifs_mounts(local_port);
+                let remaining = manual_cifs_mounts(spec);
                 if remaining.is_empty() {
                     Ok(())
                 } else {
@@ -828,5 +831,30 @@ mod tests {
             cloud_remote_id(&dist_a, "raw/"),
             cloud_remote_id(&dist_b, "raw/")
         );
+    }
+
+    #[test]
+    fn checks_manual_keys() {
+        let mut args = MountArgs {
+            target: "data".to_string(),
+            mountpoint: None,
+            driver: crate::args::MountDriver::CloudFiles,
+            port: 0,
+            read_only: false,
+            no_mount: true,
+            access_key: None,
+            secret_key: None,
+        };
+        assert!(check_manual_keys(TargetOs::Windows { build: 26100 }, &args).is_err());
+        args.access_key = Some("AK1".to_string());
+        args.secret_key = Some("SK1".to_string());
+        assert!(check_manual_keys(TargetOs::Windows { build: 26100 }, &args).is_ok());
+
+        args.no_mount = false;
+        args.access_key = None;
+        args.secret_key = None;
+        args.mountpoint = Some(PathBuf::from("/mnt/aruna"));
+        assert!(check_manual_keys(TargetOs::Linux, &args).is_err());
+        assert!(check_manual_keys(TargetOs::Windows { build: 26100 }, &args).is_ok());
     }
 }

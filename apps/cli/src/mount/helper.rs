@@ -823,24 +823,56 @@ mod windows_net {
     }
 }
 
-/// Returns active Linux kernel CIFS mountpoints attached to this loopback SMB tunnel `port`.
-pub fn manual_cifs_mounts(port: u16) -> Vec<String> {
+/// Returns active Linux kernel CIFS mountpoints attached to this loopback SMB tunnel `spec`.
+pub fn manual_cifs_mounts(spec: &MountSpec) -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
+        let mut resolved = spec.clone();
+        if let Some(ref mountpoint) = spec.mountpoint
+            && let Ok(canonical) = std::fs::canonicalize(mountpoint)
+        {
+            resolved.mountpoint = Some(canonical);
+        }
         std::fs::read_to_string("/proc/mounts")
-            .map(|table| parse_cifs_mounts(&table, port))
+            .map(|table| parse_cifs_mounts(&table, &resolved))
             .unwrap_or_default()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = port;
+        let _ = spec;
         Vec::new()
     }
 }
 
-/// Parses `/proc/mounts` lines for active CIFS mounts pointing at `127.0.0.1` on `port`.
-pub fn parse_cifs_mounts(table: &str, port: u16) -> Vec<String> {
-    let port_opt = format!("port={port}");
+/// Decodes the octal escapes Linux uses in `/proc/mounts` fields.
+fn unescape_proc(raw: &str) -> String {
+    raw.replace(r"\040", " ")
+        .replace(r"\011", "\t")
+        .replace(r"\012", "\n")
+        .replace(r"\134", r"\")
+}
+
+/// Checks whether a `/proc/mounts` CIFS source matches the requested loopback share.
+fn matches_share(source: &str, bucket: &str, prefix: &str) -> bool {
+    let normalized = unescape_proc(source).replace('\\', "/");
+    let Some((_, rest)) = normalized
+        .strip_prefix("//")
+        .and_then(|after| after.split_once('/'))
+    else {
+        return false;
+    };
+    let clean_rest = rest.trim_end_matches('/');
+    let clean_prefix = prefix.trim_matches('/');
+    if clean_prefix.is_empty() {
+        clean_rest == bucket
+    } else {
+        clean_rest == format!("{bucket}/{clean_prefix}")
+    }
+}
+
+/// Parses `/proc/mounts` lines for active loopback CIFS mounts matching `spec` (falling back to
+/// share and optional mountpoint when Linux omits `port=`).
+pub fn parse_cifs_mounts(table: &str, spec: &MountSpec) -> Vec<String> {
     let mut mounts = Vec::new();
     for line in table.lines() {
         let mut fields = line.split_whitespace();
@@ -855,9 +887,26 @@ pub fn parse_cifs_mounts(table: &str, port: u16) -> Vec<String> {
         let loopback = source.starts_with("//127.0.0.1/")
             || source.starts_with(r"\\127.0.0.1\")
             || opts.split(',').any(|opt| opt == "addr=127.0.0.1");
-        let matches_port = opts.split(',').any(|opt| opt == port_opt);
-        if loopback && matches_port {
-            mounts.push(target.replace(r"\040", " "));
+        if !loopback {
+            continue;
+        }
+        let decoded_target = unescape_proc(target);
+        let explicit_port = opts.split(',').find_map(|opt| {
+            opt.strip_prefix("port=")
+                .and_then(|v| v.parse::<u16>().ok())
+        });
+        let matched = match explicit_port {
+            Some(port) => port == spec.port,
+            None => {
+                matches_share(source, &spec.bucket, &spec.prefix)
+                    && spec
+                        .mountpoint
+                        .as_deref()
+                        .is_none_or(|expected| Path::new(&decoded_target) == expected)
+            }
+        };
+        if matched {
+            mounts.push(decoded_target);
         }
     }
     mounts
@@ -994,8 +1043,20 @@ mod tests {
             "//127.0.0.1/data /mnt/aruna\\040share cifs rw,vers=3.1.1,addr=127.0.0.1,port=14450 0 0\n",
             "//10.0.0.5/other /mnt/other cifs rw,vers=3.1.1,port=14450 0 0\n",
             "//127.0.0.1/data /mnt/other-port cifs rw,vers=3.1.1,port=19999 0 0\n",
+            "//127.0.0.1/my-bucket/raw/run\\0401 /mnt/kernel\\040mount cifs rw,relatime,vers=3.1.1,cache=strict,username=AKIA+1,addr=127.0.0.1,file_mode=0755,dir_mode=0755 0 0\n",
+            "//127.0.0.1/other-bucket /mnt/kernel\\040mount cifs rw,relatime,vers=3.1.1,addr=127.0.0.1 0 0\n",
         );
-        assert_eq!(parse_cifs_mounts(table, 14450), vec!["/mnt/aruna share"]);
-        assert!(parse_cifs_mounts(table, 12345).is_empty());
+        let mut spec = sample_spec();
+        spec.mountpoint = Some(PathBuf::from("/mnt/kernel mount"));
+        assert_eq!(
+            parse_cifs_mounts(table, &spec),
+            vec!["/mnt/aruna share", "/mnt/kernel mount"]
+        );
+        spec.port = 12345;
+        assert_eq!(parse_cifs_mounts(table, &spec), vec!["/mnt/kernel mount"]);
+        spec.mountpoint = Some(PathBuf::from("/mnt/different"));
+        assert!(parse_cifs_mounts(table, &spec).is_empty());
+        spec.mountpoint = None;
+        assert_eq!(parse_cifs_mounts(table, &spec), vec!["/mnt/kernel mount"]);
     }
 }
