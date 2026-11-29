@@ -21,9 +21,8 @@ use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::BucketInfo;
-use aruna_core::structs::storage::vfs::{BucketScope, HandleIdentity, HandleKind, NfsMountTarget, StageOwner};
+use aruna_core::structs::storage::vfs::{HandleIdentity, HandleKind, NfsMountTarget, StageOwner};
 use aruna_core::vfs_effects::{VfsFailure, VfsProtocol};
-use aruna_ops_data::s3::object::put::PutObjectConfig;
 use aruna_ops_data::vfs::{VfsAccessContext, VfsError};
 use aruna_ops_work::jobs::workflow::input_view::ViewError;
 use aruna_runner::driver::DriverContext;
@@ -74,31 +73,6 @@ struct FileOpen {
     info: BucketInfo,
     opened_ms: u64,
 }
-
-/// One transiently failed close whose pending delete the backend finishes on its own.
-struct PendingDelete {
-    open: FileOpen,
-    /// The parent marker write of the first close without its body, copied for each retry;
-    /// locked since the write's body type is not shared between threads.
-    marker: Mutex<Option<PutObjectConfig>>,
-    /// Lets one retry run at a time, in the background or before a refused open.
-    gate: tokio::sync::Mutex<()>,
-    /// The publication attempt a retry settles before it starts another write.
-    publish: Mutex<Option<PublishRetry>>,
-}
-
-/// One publication attempt whose uncertain outcome must be settled before another write.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PublishRetry {
-    attempt_id: Ulid,
-    /// The key the attempt published to, which a rename while open may have changed.
-    key: String,
-    logical_size: u64,
-    expected_edit: Option<u64>,
-}
-
-/// Transiently failed closes by bucket scope and open.
-type PendingMap = Mutex<HashMap<(BucketScope, Ulid), Arc<PendingDelete>>>;
 
 /// One open of the share root directory, which exists even when the bucket is empty.
 #[derive(Clone, Debug)]
