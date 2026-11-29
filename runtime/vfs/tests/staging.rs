@@ -3,9 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::structs::storage::vfs::{
-    BucketScope, DetachReason, FileIdentity, HandleIdentity, HeadChangeObserver,
-};
+use aruna_core::structs::storage::vfs::{BucketScope, DetachReason, FileIdentity, HandleIdentity};
 use aruna_core::vfs_effects::{
     ByteRange, CloseSummary, DiskStage, InstanceSummary, OpenRequest, ReadLockCheck, RebindRequest,
     RestoreRequest, ShareMode, StageSlice, VfsEffect, VfsEvent, VfsFailure, VfsProtocol,
@@ -827,7 +825,12 @@ async fn nested_prefix_invalidation() {
         panic!("no change snapshot");
     };
     assert_eq!(sequence, 0);
-    handle.on_head_changed("bucket", "a/b/c");
+    handle
+        .execute(VfsEffect::ObserveHeads {
+            bucket: "bucket".to_string(),
+            keys: vec!["a/b/c".to_string()],
+        })
+        .await;
     let VfsEvent::ChangeSnapshot {
         sequence: after,
         values: changed,
@@ -858,9 +861,13 @@ async fn evicted_key_refreshes() {
     let VfsEvent::ChangeSnapshot { values: before, .. } = handle.execute(sample()).await else {
         panic!("no change snapshot");
     };
-    for index in 0..=65_536 {
-        handle.on_head_changed("bucket", &format!("n{index}"));
-    }
+    let batch: Vec<String> = (0..=65_536).map(|index| format!("n{index}")).collect();
+    handle
+        .execute(VfsEffect::ObserveHeads {
+            bucket: "bucket".to_string(),
+            keys: batch,
+        })
+        .await;
     let VfsEvent::ChangeSnapshot { values: after, .. } = handle.execute(sample()).await else {
         panic!("no change snapshot");
     };

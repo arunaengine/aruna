@@ -558,8 +558,6 @@ async fn build_node(
         vfs_handle: None,
         jobs_runtime: Some(jobs_runtime.clone()),
     });
-
-    let jobs_runtime = aruna_runner::jobs::runtime::JobsRuntime::new();
     let shutdown = aruna_scheduler::shutdown::Shutdown::new();
     initialize_net_holder(
         context.clone(),

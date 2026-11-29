@@ -511,9 +511,3 @@ pub(crate) fn sync_folder(folder: &Path) -> std::io::Result<()> {
 pub(crate) fn sync_folder(_: &Path) -> std::io::Result<()> {
     Ok(())
 }
-
-impl aruna_core::structs::storage::vfs::HeadChangeObserver for VfsHandle {
-    fn on_head_changed(&self, bucket: &str, key: &str) {
-        self.shared.changes.observe(bucket, key);
-    }
-}

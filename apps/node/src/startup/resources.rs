@@ -549,8 +549,7 @@ async fn fill(
     checkpoint(StartupStage::Compute)?;
     stopped(stop)?;
 
-    // Storage reports head changes to the file servers before any of them serves.
-    let vfs_handle = open_vfs(vfs, config, &acquired.storage_handle)?;
+    let vfs_handle = open_vfs(vfs, config)?;
     let (http, policy) = blob_handle.repository_client();
     let driver_ctx = Arc::new(DriverContext {
         storage_handle: acquired.storage_handle.clone(),
@@ -645,6 +644,7 @@ async fn fill(
         acquired.jobs_runtime.clone(),
         config.rocrate_limits.clone(),
         retention,
+        config.disabled_features.clone(),
     )
     .await;
     acquired.task_queues = Some(task_queues);
@@ -653,13 +653,11 @@ async fn fill(
     Ok(())
 }
 
-/// Opens the stage folder when SMB or NFS is on, or when an earlier run left it on disk, and
-/// has storage report every committed head change to it. Recovery and vault fences then see
-/// its scratch files with both listeners off. `None` only when both are off and it is absent.
+/// Opens the stage folder when SMB or NFS is on, or when an earlier run left it on disk.
+/// Recovery and vault fences then see its scratch files with both listeners off.
 fn open_vfs(
     vfs: &VfsSettings,
     config: &Config,
-    storage_handle: &StorageHandle,
 ) -> Result<Option<VfsHandle>, Box<dyn std::error::Error>> {
     let stage_dir = vfs
         .stage_dir
@@ -679,9 +677,6 @@ fn open_vfs(
         node_stage_bytes: vfs.node_stage_bytes,
         group_stage_bytes: vfs.group_stage_bytes,
     })?;
-    if !storage_handle.install_head_observer(Arc::new(vfs_handle.clone())) {
-        return Err("another head change observer is already installed on storage".into());
-    }
     Ok(Some(vfs_handle))
 }
 
@@ -1146,7 +1141,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let (config, storage) = resolve_settings(read_settings_from(&map).unwrap())
+        let (config, _storage) = resolve_settings(read_settings_from(&map).unwrap())
             .await
             .expect("test settings resolve");
         // A regular file as parent makes the metadata lookup fail with ENOTDIR, even as root.
@@ -1156,7 +1151,7 @@ mod tests {
             stage_dir: Some(file.join("vfs-stage")),
             ..VfsSettings::default()
         };
-        let error = open_vfs(&vfs, &config, &storage).expect_err("inspection error propagates");
+        let error = open_vfs(&vfs, &config).expect_err("inspection error propagates");
         assert!(
             error
                 .to_string()

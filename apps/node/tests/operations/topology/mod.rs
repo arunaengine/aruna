@@ -1996,7 +1996,6 @@ pub async fn spawn_replica_with(
         vfs_handle: None,
         jobs_runtime: Some(jobs_runtime.clone()),
     });
-    let jobs_runtime = JobsRuntime::new();
     let shutdown = Shutdown::new();
     let incoming = if holder {
         let limits = RoCrateLimits::default();
