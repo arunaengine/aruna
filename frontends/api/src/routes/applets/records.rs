@@ -154,7 +154,8 @@ pub async fn create_applet(
         applet_domain,
         visitor_salt: rand::random(),
     };
-    let create = CreateAppletOperation::new(&auth, request, hosting);
+    let create = CreateAppletOperation::new(&auth, request, hosting)
+        .with_disabled_features(state.disabled_features());
     let applet = drive(create, &state.get_ctx())
         .await
         .map_err(applet_error)?;

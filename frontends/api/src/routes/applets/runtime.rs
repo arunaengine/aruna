@@ -232,7 +232,8 @@ async fn hand_in(
     submission: Option<Vec<SubmissionFile>>,
 ) -> ServerResult<(StatusCode, Json<HandInBody>)> {
     let node = git_node(state);
-    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, (name, bytes));
+    let mut intake = IntakeOperation::new(&node, &caller.applet, caller.visit, (name, bytes))
+        .with_disabled_features(state.disabled_features());
     if let Some(files) = submission {
         intake = intake.with_submission(files);
     }
@@ -490,9 +491,32 @@ pub async fn start_run(
     let request =
         run_request(&caller.applet, &caller.visit, body.values, inputs).map_err(applet_error)?;
     let node = (state.get_node_id(), state.get_realm_id());
-    let start = VisitRunOperation::new(&caller.applet, caller.visit, node, request);
+    let start = VisitRunOperation::new(&caller.applet, caller.visit, node, request)
+        .with_disabled_features(state.disabled_features());
     let admitted = drive(start, &state.get_ctx()).await.map_err(applet_error)?;
     Ok((StatusCode::ACCEPTED, Json(run_body(&admitted.record))))
+}
+
+#[derive(Clone, Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RunsQuery {
+    /// Maximum runs to return (1..=200, default 50).
+    pub limit: Option<usize>,
+    /// Last run id from the previous page.
+    pub cursor: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+#[schema(as = AppletRunPage, example = json!({
+    "items": [{
+        "run_id": "01K8W2A0000000000000000000", "state": "running",
+        "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
+    }],
+    "next_cursor": null
+}))]
+pub struct RunPageBody {
+    pub items: Vec<RunBody>,
+    pub next_cursor: Option<String>,
 }
 
 #[utoipa::path(
@@ -507,13 +531,13 @@ pub async fn start_run(
 **Behavior**
 - Only runs whose results stay below the visitor's own folder are returned; downstream automation
   delivery targets outside the visitor's folder are never exposed."#,
-    params(("applet_id" = String, Path, description = "Applet id; an unparseable id is 404")),
+    params(
+        ("applet_id" = String, Path, description = "Applet id; an unparseable id is 404"),
+        RunsQuery
+    ),
     responses(
-        (status = 200, description = "The visitor's runs, newest first", body = Vec<RunBody>,
-            example = json!([{
-                "run_id": "01K8W2A0000000000000000000", "state": "running",
-                "created_at": "2026-11-24T08:00:00+00:00", "finished_at": null, "error": null
-            }])),
+        (status = 200, description = "One page of the visitor's runs, newest first", body = RunPageBody),
+        (status = 400, description = "Invalid cursor", body = ErrorResponse),
         (status = 401, description = "No valid edge key, or neither visitor nor allowed guest", body = ErrorResponse),
         (status = 403, description = "The visitor may not use this applet", body = ErrorResponse),
         (status = 404, description = "No such applet", body = ErrorResponse),
@@ -524,11 +548,24 @@ pub async fn list_runs(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> ServerResult<Json<Vec<RunBody>>> {
+    Query(query): Query<RunsQuery>,
+) -> ServerResult<Json<RunPageBody>> {
     let caller = caller(&state, &headers, &id).await?;
-    let list = VisitorRunsOperation::new(&caller.applet, caller.visit, 50);
-    let runs = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
-    Ok(Json(runs.iter().map(run_body).collect()))
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|raw| {
+            Ulid::from_string(raw)
+                .map_err(|_| ServerError::BadRequestReason("cursor is not a ULID".into()))
+        })
+        .transpose()?;
+    let limit = query.limit.unwrap_or(50);
+    let list = VisitorRunsOperation::new(&caller.applet, caller.visit, cursor, limit);
+    let page = drive(list, &state.get_ctx()).await.map_err(applet_error)?;
+    Ok(Json(RunPageBody {
+        items: page.runs.iter().map(run_body).collect(),
+        next_cursor: page.next_cursor.map(|run_id| run_id.to_string()),
+    }))
 }
 
 /// A run of this applet belonging to this visitor; any other run reads as missing.

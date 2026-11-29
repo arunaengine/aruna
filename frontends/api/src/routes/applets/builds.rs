@@ -190,7 +190,8 @@ pub async fn start_build(
         (applet, build_id),
         settings.max_drafts,
         source,
-    );
+    )
+    .with_disabled_features(state.disabled_features());
     let staged = drive(stage, &state.get_ctx()).await.map_err(applet_error)?;
     let spec = build_spec(&staged, build_id, &settings);
     let token = crate::metadata::forwarded_auth_token(bearer)?;
@@ -221,7 +222,8 @@ pub async fn start_build(
         max: settings.max_drafts,
         ttl_ms: settings.draft_ttl_hours.saturating_mul(3_600_000),
     };
-    let write = ChangeAppletOperation::new(&auth, (applet, None), change, state.get_node_id());
+    let write = ChangeAppletOperation::new(&auth, (applet, None), change, state.get_node_id())
+        .with_disabled_features(state.disabled_features());
     let record = drive(write, &state.get_ctx()).await.map_err(applet_error)?;
     let draft = record.draft(build_id).ok_or(ServerError::NotFound)?;
     Ok((StatusCode::ACCEPTED, Json(draft_body(draft))))
@@ -330,7 +332,8 @@ pub async fn capture_draft(
         _ => return Err(ServerError::Conflict("the build still runs".to_string())),
     };
     let node = git_node(&state);
-    let capture = DraftOperation::new((&node, &auth), (applet.applet_id, build), action);
+    let capture = DraftOperation::new((&node, &auth), (applet.applet_id, build), action)
+        .with_disabled_features(state.disabled_features());
     let record = drive(capture, &state.get_ctx())
         .await
         .map_err(applet_error)?;
@@ -371,7 +374,8 @@ pub async fn delete_draft(
     let change = AppletChange::DropDraft {
         build_id: build_id(&build)?,
     };
-    let write = ChangeAppletOperation::new(&auth, (applet, None), change, state.get_node_id());
+    let write = ChangeAppletOperation::new(&auth, (applet, None), change, state.get_node_id())
+        .with_disabled_features(state.disabled_features());
     drive(write, &state.get_ctx()).await.map_err(applet_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -415,7 +419,8 @@ pub async fn keep_draft(
     let bytes = read_bytes(&state, &applet, &pinned, MAX_MANIFEST).await?;
     let node = git_node(&state);
     let action = DraftAction::Keep(Bytes::from(bytes));
-    let keep = DraftOperation::new((&node, &auth), (applet.applet_id, build), action);
+    let keep = DraftOperation::new((&node, &auth), (applet.applet_id, build), action)
+        .with_disabled_features(state.disabled_features());
     let record = drive(keep, &state.get_ctx()).await.map_err(applet_error)?;
     let entry = (record.versions.iter())
         .max_by_key(|entry| entry.version)
