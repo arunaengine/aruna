@@ -457,3 +457,25 @@ async fn failed_close_ends() {
     assert_eq!(error.kind(), ErrorKind::Unexpected);
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn creates_folder_exclusively() {
+    let root = tempfile::tempdir().unwrap();
+    put(root.path(), "taken", "file");
+    let root_path = root.path().to_str().unwrap().to_string();
+
+    create_dir_exclusive(root_path.clone(), String::new(), true, "sub/leaf/".into())
+        .await
+        .unwrap();
+    assert!(root.path().join("sub/leaf").is_dir());
+
+    let dup = create_dir_exclusive(root_path.clone(), String::new(), true, "sub/leaf/".into())
+        .await
+        .unwrap_err();
+    assert_eq!(dup, aruna_core::errors::BlobError::PathTaken);
+
+    let on_file = create_dir_exclusive(root_path, String::new(), true, "taken/".into())
+        .await
+        .unwrap_err();
+    assert_eq!(on_file, aruna_core::errors::BlobError::PathTaken);
+}

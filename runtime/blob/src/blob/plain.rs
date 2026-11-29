@@ -117,7 +117,7 @@ impl BlobHandler {
             Err(error) => return BlobEvent::Error(error),
         };
         if plain.path.ends_with('/') {
-            return self.write_folder(location, operator, blob).await;
+            return self.write_folder(location, operator, &plain, blob).await;
         }
         let (conditional, reserved) =
             match self.reserve_path(&operator, &mut location, &plain).await {
@@ -626,6 +626,7 @@ impl BlobHandler {
         &self,
         mut location: BackendLocation,
         operator: Operator,
+        plain: &PlainPath,
         mut blob: BackendStream<Result<Bytes, StreamError>>,
     ) -> BlobEvent {
         while let Some(chunk) = blob.next().await {
@@ -642,25 +643,71 @@ impl BlobHandler {
             Ok(path) => path,
             Err(error) => return BlobEvent::Error(error),
         };
-        let created = timeout(self.io_timeout(), operator.create_dir(&path)).await;
-        match created {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return BlobEvent::Error(BlobError::WriteError(error.to_string())),
-            Err(_) => {
-                let message = "timed out writing the folder object".to_string();
-                return BlobEvent::Error(BlobError::WriteError(message));
+        let (version, etag) = if plain.if_not_exists || plain.exact {
+            match self
+                .create_folder_exclusive(&location, &operator, &path)
+                .await
+            {
+                Ok(created) => created,
+                Err(error) => return BlobEvent::Error(error),
             }
-        }
+        } else {
+            let created = timeout(self.io_timeout(), operator.create_dir(&path)).await;
+            match created {
+                Ok(Ok(())) => (None, None),
+                Ok(Err(error)) => {
+                    return BlobEvent::Error(BlobError::WriteError(error.to_string()));
+                }
+                Err(_) => {
+                    let message = "timed out writing the folder object".to_string();
+                    return BlobEvent::Error(BlobError::WriteError(message));
+                }
+            }
+        };
         location.blob_size = 0;
         location.hashes = aruna_core::structs::checksum::Hasher::new().to_map();
         match location.is_external() {
             true => BlobEvent::PlainWritten {
                 location,
-                version: None,
-                etag: None,
+                version,
+                etag,
             },
             false => BlobEvent::WriteFinished { location },
         }
+    }
+
+    /// Creates a folder marker exclusively on backends that support atomic create-only markers,
+    /// returning `ConditionalUnsupported` when the backend cannot enforce the guard.
+    async fn create_folder_exclusive(
+        &self,
+        location: &BackendLocation,
+        operator: &Operator,
+        path: &str,
+    ) -> Result<(Option<String>, Option<String>), BlobError> {
+        if let Some(native) = self.native_for(location)? {
+            let (version, etag) = timeout(self.io_timeout(), native.create_folder_exclusive(path))
+                .await
+                .map_err(|_| {
+                    BlobError::WriteError("timed out writing the folder object".into())
+                })??;
+            let versioned = operator.info().capability().read_with_version;
+            let version = version.filter(|id| versioned && id != "null");
+            let etag = etag.map(|tag| tag.trim_matches('"').to_string());
+            return Ok((version, etag));
+        }
+        let config = self.registry.config_for(&location.backend)?;
+        let Some((root, folder, writable)) =
+            crate::opendal::local_folder_target(&config, &location.root)
+        else {
+            return Err(BlobError::ConditionalUnsupported);
+        };
+        timeout(
+            self.io_timeout(),
+            crate::local_fs::create_dir_exclusive(root, folder, writable, path.to_string()),
+        )
+        .await
+        .map_err(|_| BlobError::WriteError("timed out writing the folder object".into()))??;
+        Ok((None, None))
     }
 
     pub(super) async fn compose_plain(

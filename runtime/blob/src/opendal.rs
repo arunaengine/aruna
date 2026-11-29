@@ -116,6 +116,39 @@ fn folder_config(mut config: HashMap<String, String>) -> HashMap<String, String>
     ])
 }
 
+/// Resolves the root path, served subfolder and writability for a local filesystem backend,
+/// matching the operator config built by [`BackendRegistry::operator_for`].
+pub(crate) fn local_folder_target(
+    config: &aruna_core::structs::storage::blob::BackendConfig,
+    location_root: &str,
+) -> Option<(String, String, bool)> {
+    match config.backend_type {
+        Backend::Group(GroupBackendKind::Fs) => {
+            let mut merged = config.service_config.clone();
+            merged.insert("root".to_string(), location_root.to_string());
+            let mapped = folder_config(merged);
+            Some((
+                mapped.get("root").cloned().unwrap_or_default(),
+                mapped.get("folder").cloned().unwrap_or_default(),
+                mapped.get("writable").is_some_and(|value| value == "true"),
+            ))
+        }
+        Backend::FileSystem => {
+            let root = if !location_root.is_empty() {
+                location_root.to_string()
+            } else {
+                config
+                    .service_config
+                    .get("root")
+                    .cloned()
+                    .unwrap_or_else(|| config.root.clone())
+            };
+            Some((root, String::new(), true))
+        }
+        _ => None,
+    }
+}
+
 // gcs is the only tenant kind with explicit kill-switches; both are forced so
 // neither the node's gcloud config nor its VM metadata identity can be used.
 fn gcs_operator_config(mut config: HashMap<String, String>) -> HashMap<String, String> {

@@ -325,6 +325,40 @@ impl NativeMultipart {
         }
     }
 
+    /// Creates an empty folder marker at `path` only while no object exists at that key.
+    pub async fn create_folder_exclusive(
+        &self,
+        path: &str,
+    ) -> Result<(Option<String>, Option<String>), BlobError> {
+        let put = self
+            .client
+            .put_object()
+            .bucket(&self.bucket)
+            .key(self.key(path))
+            .if_none_match("*")
+            .body(ByteStream::from_static(b""))
+            .send()
+            .boxed()
+            .await;
+        match put {
+            Ok(output) => Ok((
+                output.version_id().map(str::to_string),
+                output.e_tag().map(str::to_string),
+            )),
+            Err(error) => match status(&error) {
+                Some(412 | 409) => Err(BlobError::PathTaken),
+                Some(501) => Err(BlobError::ConditionalUnsupported),
+                _ if error.code() == Some("NotImplemented") => {
+                    Err(BlobError::ConditionalUnsupported)
+                }
+                _ => Err(BlobError::WriteError(reason(
+                    "create folder marker",
+                    &error,
+                ))),
+            },
+        }
+    }
+
     /// Creates an empty object at `path` for the write of `version` only while the path is
     /// free, the one create-only request every S3 storage honors; completions and copies may
     /// ignore their conditions. This version's own reservation there counts as reserved.
