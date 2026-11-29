@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use aruna_core::structs::execution::workflow::StoredWorkflowLanguage;
-use aruna_core::structs::identity::features::Feature;
 use aruna_ops_work::workflows::import::{CreateWorkflowOperation, NewWorkflow};
 use aruna_ops_work::workflows::inspect::{Draft, ValidateDraftOperation};
 use aruna_ops_work::workflows::reads::{
@@ -149,7 +148,6 @@ pub async fn create_workflow(
     Json(request): Json<CreateWorkflowRequest>,
 ) -> ServerResult<(StatusCode, Json<WorkflowCreated>)> {
     let group_id = ulid(&request.group_id, "group_id")?;
-    crate::features::require(&state, Feature::Workflows, Some(group_id)).await?;
     let input = NewWorkflow {
         group_id,
         name: request.name,
@@ -158,7 +156,8 @@ pub async fn create_workflow(
         visibility: request.visibility.unwrap_or_default().into(),
         source: source_input(request.source)?,
     };
-    let create = CreateWorkflowOperation::new(&auth, state.get_node_id(), input);
+    let create = CreateWorkflowOperation::new(&auth, state.get_node_id(), input)
+        .with_disabled_features(state.disabled_features());
     let created = drive(create, &state.get_ctx())
         .await
         .map_err(catalog_error)?;
@@ -250,20 +249,14 @@ pub async fn patch_workflow(
     Json(patch): Json<WorkflowPatchBody>,
 ) -> ServerResult<Json<WorkflowSummary>> {
     let workflow_id = ulid(&workflow_id, "workflow_id")?;
-    let current = drive(
-        GetWorkflowOperation::new(&auth, workflow_id),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(catalog_error)?;
-    crate::features::require(&state, Feature::Workflows, Some(current.record.group_id)).await?;
     let patch = WorkflowPatch {
         name: patch.name,
         description: patch.description,
         visibility: patch.visibility.map(Into::into),
     };
     let view = drive(
-        PatchWorkflowOperation::new(&auth, workflow_id, patch),
+        PatchWorkflowOperation::new(&auth, workflow_id, patch)
+            .with_disabled_features(state.disabled_features()),
         &state.get_ctx(),
     )
     .await

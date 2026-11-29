@@ -1,5 +1,5 @@
-//! Tests the workflow run routes through their router: start, list, snapshot, tasks, logs, the
-//! event stream, cancel, resume, repeat, delete, the reports, and runs through the real coordinator.
+//! Tests workflow run routes through their router: start, list, snapshot, tasks, logs, event
+//! stream, cancel, resume, repeat, delete, reports and runs through the real coordinator.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 

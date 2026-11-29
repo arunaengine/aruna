@@ -64,6 +64,7 @@ fn catalog_error(error: CatalogError) -> ServerError {
     match error {
         CatalogError::NotFound => ServerError::NotFound,
         CatalogError::Forbidden => ServerError::Forbidden,
+        CatalogError::FeatureOff(feature, resolved) => ServerError::FeatureOff(feature, resolved),
         CatalogError::Invalid(message) => ServerError::BadRequestReason(message),
         CatalogError::Unsupported(message) => ServerError::NotSupported(message),
         CatalogError::Conflict(message) | CatalogError::Capacity(message) => {

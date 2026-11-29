@@ -1,16 +1,18 @@
 //! Ends an attempt whose coordinator broke off: the run waits for the next attempt, which replays
-//! its stored log and adopts its keyed children, or fails on the last attempt.
+//! its stored log and adopts its keyed children, or becomes unknown once attempts are exhausted.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::jobs::JobRunOutcome;
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::local::JobError;
 use aruna_core::structs::execution::workflow_run::{RunState, WorkflowRunRecord};
 use aruna_core::workflow::WorkflowEffect;
 use ulid::Ulid;
 
-use super::run::session_name;
+use super::run::{ended_outcome, session_name, wake_call};
 use super::{RunChange, change_call, changed};
 use crate::workflows::CatalogError;
 
@@ -19,17 +21,33 @@ use crate::workflows::CatalogError;
 pub enum Interrupted {
     /// Another attempt runs the run again.
     Retry,
+    /// Attempts are exhausted without a terminal verdict; the run stays `unknown`.
+    Exhausted,
     /// The run ended in this state.
     Ended(RunState),
 }
 
-/// The state an interrupted attempt leaves: queued again while attempts remain, failed with the
-/// reason on the last one. A run being cancelled ends as cancelled either way.
+/// The state an interrupted attempt leaves: queued again while attempts remain, unknown without
+/// a verdict on the last one. A run being cancelled ends as cancelled either way.
 pub fn interrupted_state(record: &WorkflowRunRecord, final_attempt: bool) -> RunState {
     match (record.state, final_attempt) {
         (RunState::Cancelling, _) => RunState::Cancelled,
-        (_, true) => RunState::Failed,
+        (_, true) => RunState::Unknown,
         (_, false) => RunState::Queued,
+    }
+}
+
+/// Maps the result of [`InterruptRunOperation`] to its job outcome.
+pub fn interrupt_outcome(
+    run_id: Ulid,
+    result: Result<Interrupted, CatalogError>,
+    reason: String,
+) -> JobRunOutcome {
+    match result {
+        Ok(Interrupted::Retry) => JobRunOutcome::Failed(JobError::retryable(reason)),
+        Ok(Interrupted::Exhausted) => JobRunOutcome::Undecided(JobError::retryable(reason)),
+        Ok(Interrupted::Ended(state)) => ended_outcome(run_id, state, Some(reason)),
+        Err(error) => JobRunOutcome::Failed(JobError::retryable(error.to_string())),
     }
 }
 
@@ -80,7 +98,7 @@ impl Operation for InterruptRunOperation {
                 }
                 let state = interrupted_state(&record, self.final_attempt);
                 let error = match state {
-                    RunState::Failed => Some(format!(
+                    RunState::Unknown => Some(format!(
                         "the coordinator ended without a result: {}",
                         self.reason
                     )),
@@ -93,9 +111,10 @@ impl Operation for InterruptRunOperation {
             }
             RecoverStep::Change => {
                 let record = changed(result)?;
-                let outcome = match record.state.is_terminal() {
-                    true => Interrupted::Ended(record.state),
-                    false => Interrupted::Retry,
+                let outcome = match record.state {
+                    state if state.is_terminal() => Interrupted::Ended(state),
+                    RunState::Unknown => Interrupted::Exhausted,
+                    _ => Interrupted::Retry,
                 };
                 self.step = RecoverStep::Close(outcome);
                 Ok(Next::Call(close(self.run_id)))
@@ -103,7 +122,10 @@ impl Operation for InterruptRunOperation {
             // The session may be gone with its coordinator; either answer ends it here.
             RecoverStep::Close(outcome) => {
                 let _ = result.event()?;
-                Ok(Next::Done(outcome))
+                Ok(Next::Then {
+                    output: outcome,
+                    calls: vec![wake_call(self.run_id)],
+                })
             }
         }
     }

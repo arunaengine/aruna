@@ -4,13 +4,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::compute::effect::{ComputeAnswer, ComputeEffect};
 use aruna_core::effects::Effect;
 use aruna_core::events::Event;
 use aruna_core::id::NodeId;
+use aruna_core::jobs::{JobEffect, JobRunOutcome};
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::local::{JobError, JobResultPayload};
 use aruna_core::structs::execution::workflow::{StoredWorkflowLanguage, ToolRecord};
 use aruna_core::structs::execution::workflow_run::{
     RunState, WorkflowRunRecord, WorkflowRunSpec, WorkflowTaskRecord,
@@ -29,6 +33,7 @@ use aruna_workflow_contract::preflight::{
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
 use serde_json::{Map, Value};
+use tracing::warn;
 use ulid::Ulid;
 
 use super::data::{
@@ -36,7 +41,9 @@ use super::data::{
     upload_target,
 };
 use super::log::{AppendLogOperation, LineageLogOperation, LoadLogOperation, pages_answer};
-use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation, StoppedTasks};
+use super::provenance::WriteProvenanceOperation;
+use super::replica::ReplicateLogOperation;
+use super::tasks::{DirPageOperation, RunTaskOperation, StopTasksOperation};
 use super::{RunChange, change_call, changed, creator_auth};
 use crate::jobs::lifecycle::submit_external::IngressNode;
 use crate::workflows::import::{COMPOSED_ENTRY, WIR_ENTRY, catalog_tools};
@@ -47,6 +54,12 @@ use crate::workflows::{
 
 /// Child submissions one run keeps in flight, below the bound of one demand snapshot.
 pub const MAX_PENDING: u32 = 64;
+/// How long a cancelled run's coordinator may take to stop its tasks and report.
+pub const CANCEL_GRACE: Duration = Duration::from_secs(60);
+/// How often a running run sends its new log pages to the holders of its group's records.
+pub const REPLICATE_EVERY: Duration = Duration::from_secs(60);
+/// Reason recorded when a cancelled coordinator fails to stop within [`CANCEL_GRACE`].
+pub const CANCEL_GRACE_REASON: &str = "the coordinator did not stop in time";
 
 /// The digest of a claim token, which ties a coordinator attempt to its claim without the token.
 pub fn claim_digest(claim_token: Ulid) -> String {
@@ -63,10 +76,64 @@ pub(crate) fn workflow_call(effect: WorkflowEffect) -> IoCall {
     IoCall::Effect(Box::new(Effect::Workflow(Box::new(effect))))
 }
 
+pub(crate) fn wake_call(run_id: Ulid) -> IoCall {
+    workflow_call(WorkflowEffect::WakeRun { run_id })
+}
+
+pub(crate) fn cancel_job_call(job_id: JobId) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Job(JobEffect::RequestCancel { job_id })))
+}
+
 pub(crate) fn workflow_answer(result: IoResult) -> Result<WorkflowAnswer, CatalogError> {
     match result.event()? {
         Event::Workflow(answer) => Ok(*answer),
         _ => Err(crate::workflows::unexpected("Event::Workflow")),
+    }
+}
+
+/// Maps a workflow run's final state to its job outcome; unknown or non-terminal states stay
+/// undecided rather than becoming permanent failures.
+pub fn ended_outcome(run_id: Ulid, state: RunState, error: Option<String>) -> JobRunOutcome {
+    match state {
+        RunState::Succeeded => JobRunOutcome::Succeeded(JobResultPayload::WorkflowRun {
+            run_id,
+            state: state.as_str().to_owned(),
+        }),
+        RunState::Cancelled => JobRunOutcome::Cancelled,
+        RunState::Failed => JobRunOutcome::Failed(JobError::permanent(
+            error.unwrap_or_else(|| "the run ended as failed".to_owned()),
+        )),
+        other => {
+            JobRunOutcome::Undecided(JobError::retryable(error.unwrap_or_else(|| {
+                format!("the run ended without a verdict ({})", other.as_str())
+            })))
+        }
+    }
+}
+
+/// Maps a non-ready [`Prepared`] result to its job outcome.
+pub fn prepared_outcome(
+    run_id: Ulid,
+    prepared: Prepared,
+) -> Result<WorkflowRunRecord, JobRunOutcome> {
+    match prepared {
+        Prepared::Ready(record) => Ok(*record),
+        Prepared::Ended(state) => Err(ended_outcome(run_id, state, None)),
+        Prepared::Missing => Err(JobRunOutcome::Undecided(JobError::retryable(format!(
+            "workflow run {run_id} record is missing on this node"
+        )))),
+    }
+}
+
+/// Maps the result of [`FinishRunOperation`] to its job outcome.
+pub fn finish_outcome(
+    run_id: Ulid,
+    result: Result<WorkflowRunRecord, CatalogError>,
+    error: Option<String>,
+) -> JobRunOutcome {
+    match result {
+        Ok(record) => ended_outcome(run_id, record.state, record.error.or(error)),
+        Err(err) => JobRunOutcome::Failed(JobError::retryable(err.to_string())),
     }
 }
 
@@ -77,6 +144,8 @@ pub enum Prepared {
     Ready(Box<WorkflowRunRecord>),
     /// The run is over already, or ended while it was prepared, in this state.
     Ended(RunState),
+    /// The local run record is absent on this node; no verdict is decided here.
+    Missing,
 }
 
 /// What a coordinator needs to run a version, as the run prepares it.
@@ -406,7 +475,7 @@ impl Operation for PrepareRunOperation {
         match std::mem::replace(&mut self.step, PrepareStep::Running) {
             PrepareStep::Run => {
                 let Some(record) = super::run_answer(result)? else {
-                    return Ok(Next::Done(Prepared::Ended(RunState::Unknown)));
+                    return Ok(Next::Done(Prepared::Missing));
                 };
                 if record.state.is_terminal() {
                     return Ok(Next::Done(Prepared::Ended(record.state)));
@@ -571,11 +640,17 @@ impl Operation for PrepareRunOperation {
             }
             PrepareStep::Running => {
                 let record = changed(result)?;
-                Ok(Next::Done(Prepared::Ready(Box::new(record))))
+                Ok(Next::Then {
+                    output: Prepared::Ready(Box::new(record)),
+                    calls: vec![wake_call(self.spec.run_id)],
+                })
             }
             PrepareStep::Failed(_) => {
                 let record = changed(result)?;
-                Ok(Next::Done(Prepared::Ended(record.state)))
+                Ok(Next::Then {
+                    output: Prepared::Ended(record.state),
+                    calls: vec![wake_call(self.spec.run_id)],
+                })
             }
         }
     }
@@ -646,17 +721,9 @@ pub struct CallNode {
     pub ingress: IngressNode,
 }
 
-/// Outcome of answering one coordinator RPC call, plus any local job IDs to cancel in-process.
-#[derive(Clone, Debug, PartialEq)]
-pub struct CallOutcome {
-    pub result: HostRpcResult,
-    pub running: Vec<aruna_core::structs::execution::job::identity::JobId>,
-}
-
 #[derive(Debug, PartialEq)]
 enum CallStep {
     Child,
-    Stop,
     Uploaded(u64),
     Logged(u64),
     Select(String),
@@ -673,11 +740,10 @@ pub struct AnswerCallOperation {
     call_id: u64,
     request: Option<HostRpcRequest>,
     upload: Option<(Target, Vec<u8>, u64)>,
-    running: Vec<aruna_core::structs::execution::job::identity::JobId>,
     step: CallStep,
 }
 
-type CallNext = Result<Next<CallOutcome>, CatalogError>;
+type CallNext = Result<Next<HostRpcResult>, CatalogError>;
 
 impl AnswerCallOperation {
     pub fn new(
@@ -692,7 +758,6 @@ impl AnswerCallOperation {
             call_id,
             request: Some(request),
             upload: None,
-            running: Vec::new(),
             step: CallStep::Child,
         }
     }
@@ -710,7 +775,6 @@ impl AnswerCallOperation {
             call_id,
             request: None,
             upload: Some((target, bytes, seq)),
-            running: Vec::new(),
             step: CallStep::Child,
         }
     }
@@ -767,14 +831,10 @@ impl AnswerCallOperation {
                 self.child(DirPageOperation::new(run.run_id, token, page))
             }
             HostRpcRequest::CancelTask { name } => {
-                self.step = CallStep::Stop;
-                let stop = StopTasksOperation::new(run, serving, Some(name));
-                Ok(Next::Call(IoCall::child(stop)))
+                self.child(StopTasksOperation::new(run, serving, Some(name)))
             }
             HostRpcRequest::StopOrphans { .. } => {
-                self.step = CallStep::Stop;
-                let stop = StopTasksOperation::new(run, serving, None);
-                Ok(Next::Call(IoCall::child(stop)))
+                self.child(StopTasksOperation::new(run, serving, None))
             }
             HostRpcRequest::StorageStat { address } => self.read(DataCall::Stat { address }),
             HostRpcRequest::StorageList { address } => self.read(DataCall::List { address }),
@@ -868,7 +928,7 @@ fn compute_answer(result: IoResult) -> Result<ComputeAnswer, CatalogError> {
 }
 
 impl Operation for AnswerCallOperation {
-    type Output = CallOutcome;
+    type Output = HostRpcResult;
     type Error = CatalogError;
 
     fn first(&mut self) -> CallNext {
@@ -894,13 +954,6 @@ impl Operation for AnswerCallOperation {
                     answer.unwrap_or_else(|error| HostRpcResult::Failed(call_failure(error))),
                 )
             }
-            CallStep::Stop => match result.child::<StoppedTasks, CatalogError>()? {
-                Ok(stopped) => {
-                    self.running = stopped.running;
-                    self.answer(stopped.result)
-                }
-                Err(error) => self.answer(HostRpcResult::Failed(call_failure(error))),
-            },
             CallStep::Uploaded(seq) => {
                 let answer = match result.child::<HostRpcResult, CatalogError>()? {
                     Ok(HostRpcResult::UploadAck { receipt, .. }) => {
@@ -939,10 +992,10 @@ impl Operation for AnswerCallOperation {
                 self.answer(HostRpcResult::PinImage { pinned })
             }
             CallStep::Send(answer) => match workflow_answer(result)? {
-                WorkflowAnswer::Sent(Ok(())) => Ok(Next::Done(CallOutcome {
-                    result: *answer,
-                    running: std::mem::take(&mut self.running),
-                })),
+                WorkflowAnswer::Sent(Ok(())) => Ok(Next::Then {
+                    output: *answer,
+                    calls: vec![wake_call(self.run.run_id)],
+                }),
                 WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
                 _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
             },
@@ -1126,6 +1179,15 @@ impl FinishRunOperation {
         };
         Self::new(run_id, finished_state(finished), error)
     }
+
+    /// Ends a cancelled run whose coordinator failed to stop within [`CANCEL_GRACE`].
+    pub fn cancel_timed_out(run_id: Ulid) -> Self {
+        Self::new(
+            run_id,
+            RunState::Cancelled,
+            Some(CANCEL_GRACE_REASON.to_owned()),
+        )
+    }
 }
 
 impl Operation for FinishRunOperation {
@@ -1151,9 +1213,65 @@ impl Operation for FinishRunOperation {
             }
             // A session that is gone already is closed as far as this run is concerned.
             FinishStep::Close(record) => match workflow_answer(result)? {
-                WorkflowAnswer::Closed(_) => Ok(Next::Done(*record)),
+                WorkflowAnswer::Closed(_) => Ok(Next::Then {
+                    output: *record,
+                    calls: vec![wake_call(self.run_id)],
+                }),
                 _ => Err(crate::workflows::unexpected("WorkflowAnswer::Closed")),
             },
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum FinalizeStep {
+    Provenance,
+    Replicate,
+}
+
+/// Writes the run's provenance crate (if terminal) and replicates its final run log to holders.
+#[derive(Debug, PartialEq)]
+pub struct FinalizeRunOperation {
+    run_id: Ulid,
+    local: (NodeId, RealmId),
+    step: FinalizeStep,
+}
+
+impl FinalizeRunOperation {
+    pub fn new(run_id: Ulid, local: (NodeId, RealmId)) -> Self {
+        Self {
+            run_id,
+            local,
+            step: FinalizeStep::Provenance,
+        }
+    }
+}
+
+impl Operation for FinalizeRunOperation {
+    type Output = ();
+    type Error = CatalogError;
+
+    fn first(&mut self) -> Result<Next<()>, CatalogError> {
+        self.step = FinalizeStep::Provenance;
+        let write = WriteProvenanceOperation::new(self.run_id, self.local);
+        Ok(Next::Call(IoCall::child(write)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, CatalogError> {
+        match std::mem::replace(&mut self.step, FinalizeStep::Replicate) {
+            FinalizeStep::Provenance => {
+                if let Err(error) = result.child::<WorkflowRunRecord, CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "the run crate was not written");
+                }
+                let replicate = ReplicateLogOperation::new(self.run_id, self.local, 0);
+                Ok(Next::Call(IoCall::child(replicate)))
+            }
+            FinalizeStep::Replicate => {
+                if let Err(error) = result.child::<u32, CatalogError>()? {
+                    warn!(%error, run = %self.run_id, "the run log was not copied");
+                }
+                Ok(Next::Done(()))
+            }
         }
     }
 }
@@ -1188,7 +1306,10 @@ impl Operation for ApplyEventOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, CatalogError> {
-        Ok(Next::Done(Some(changed(result)?)))
+        Ok(Next::Then {
+            output: Some(changed(result)?),
+            calls: vec![wake_call(self.run_id)],
+        })
     }
 }
 
@@ -1254,7 +1375,7 @@ impl Operation for SessionOperation {
             WorkflowAnswer::Sent(sent)
             | WorkflowAnswer::Closed(sent)
             | WorkflowAnswer::Opened(sent) => sent.map(|()| None),
-            WorkflowAnswer::Preflight(_) => {
+            WorkflowAnswer::Preflight(_) | WorkflowAnswer::RunWoken => {
                 return Err(crate::workflows::unexpected("a session answer"));
             }
         };
