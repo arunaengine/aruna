@@ -126,5 +126,5 @@ pub(crate) fn source_input(source: WorkflowSourceBody) -> Result<SourceInput, Se
 mod tests;
 
 #[cfg(test)]
-#[path = "run_tests.rs"]
-mod run_tests;
+#[path = "runs_tests.rs"]
+mod runs_tests;

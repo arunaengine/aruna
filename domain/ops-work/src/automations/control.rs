@@ -26,7 +26,7 @@ use ulid::Ulid;
 
 use super::copy_stage::{source_count, source_length, stage_intent_id};
 use super::firing_reads::GetFiringOperation;
-pub(crate) use super::firing_tx::{FiringDelta, FiringTxOp, FiringTxResult};
+pub(crate) use super::firing_commit::{FiringDelta, FiringTxOp, FiringTxResult};
 use super::{AutoAccessOperation, AutoError, Need, automation_auth_for, check_features};
 use crate::plugins::intents::{IntentRecord, IntentState, intent_scan_in, resolved_rows_in};
 use crate::plugins::rows::{Rows, StoreError, decode, encode, row, scan_rows};

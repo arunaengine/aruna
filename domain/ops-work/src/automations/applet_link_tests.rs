@@ -228,7 +228,7 @@ fn steps_gate_phases() {
 
     use crate::automations::change::WriteAutoOperation;
     use crate::automations::control::{DecideStageOperation, ResumeFiringOperation};
-    use crate::automations::firing_tx::FiringTxResult;
+    use crate::automations::firing_commit::FiringTxResult;
     use crate::automations::start::{StartEventsOperation, StartManualOperation};
 
     let realm = aruna_core::structs::identity::realm::RealmId([6; 32]);

@@ -25,7 +25,7 @@ use ulid::Ulid;
 use super::copy_stage::{CopyStageOp, StageOutcome, stage_intent_id};
 use super::dataset_stage::DatasetStageOp;
 use super::firing_reads::decode_ulid;
-use super::firing_tx::{FiringDelta, FiringTxOp, PollDelta};
+use super::firing_commit::{FiringDelta, FiringTxOp, PollDelta};
 use super::notify_stage::NotifyStageOp;
 use super::run_stage::{StartStageRun, run_idempotency_key};
 use super::{AutoError, automation_auth_for};

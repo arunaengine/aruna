@@ -14,7 +14,7 @@ mod copy_tests;
 pub mod dataset_stage;
 pub mod diff;
 pub mod firing_reads;
-pub mod firing_tx;
+pub mod firing_commit;
 #[cfg(test)]
 mod flow_tests;
 #[cfg(test)]
@@ -23,7 +23,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod limits;
 #[cfg(test)]
-mod match_tests;
+mod matcher_tests;
 pub mod matcher;
 pub mod notify_stage;
 pub mod reads;

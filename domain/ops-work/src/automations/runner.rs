@@ -17,7 +17,7 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use ulid::Ulid;
 
 use super::control::CancelAck;
-use super::firing_tx::{FiringDelta, FiringTxResult};
+use super::firing_commit::{FiringDelta, FiringTxResult};
 use super::schedule::{
     CancelRetryOutcome, ClaimRecovery, DispatchPlan, NextAction, ReconcileAction, RecoveryStep,
     RunTrack, StepPhase, build_poll_deltas, build_stage_dispatch, cancel_reply_outcome,

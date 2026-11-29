@@ -8,7 +8,7 @@ pub mod records;
 #[cfg(test)]
 mod route_tests;
 #[cfg(test)]
-mod run_tests;
+mod runs_tests;
 pub mod run_wire;
 pub mod runs;
 pub mod save;
