@@ -48,12 +48,13 @@ impl TableScope {
         rest.strip_prefix(self.bucket.as_str())?.strip_prefix('/')
     }
 
-    /// A worker read of the files below `root`, never past the caller's own token.
-    fn grant(&self, root: &str, now_ms: u64) -> QueryGrant {
+    /// A worker read of the files below `root`, never past a caller's request token; a job's
+    /// reads outlive the token that admitted it.
+    pub fn grant(&self, root: &str, now_ms: u64) -> QueryGrant {
         let end = now_ms.saturating_add(READ_GRANT_MS);
         let expires_at_ms = match &self.owner {
             GrantOwner::Caller(token) => end.min(token.expires_at_secs.saturating_mul(1000)),
-            GrantOwner::Node => end,
+            GrantOwner::Job(_) | GrantOwner::Node => end,
         };
         QueryGrant {
             auth: self.auth.clone(),

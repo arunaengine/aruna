@@ -52,6 +52,9 @@ impl ReadReach {
 pub enum GrantOwner {
     /// The caller, through the token its request validated; every request rechecks it.
     Caller(TokenGrant),
+    /// An admitted job of the caller, through the token that admitted it. Every request rechecks
+    /// its revocation, linked login and the caller's read of the object, not its lifetime.
+    Job(TokenGrant),
     /// The node itself, for its own table collection: it reads its scopes without a user's
     /// permissions and never writes. No route hands such a grant to a caller.
     Node,

@@ -228,6 +228,8 @@ pub struct GrantValidOperation {
     user_id: UserId,
     now_ms: u64,
     via_valid: bool,
+    /// Whether the token's own lifetime is left out, as for a job it admitted.
+    lasting: bool,
 }
 
 impl GrantValidOperation {
@@ -237,7 +239,14 @@ impl GrantValidOperation {
             user_id: *user_id,
             now_ms: 0,
             via_valid: false,
+            lasting: false,
         }
+    }
+
+    /// Checks revocation, cutoffs and the linked login only: a job outlives its token.
+    pub fn lasting(mut self) -> Self {
+        self.lasting = true;
+        self
     }
 }
 
@@ -250,7 +259,7 @@ impl Operation for GrantValidOperation {
     }
 
     fn first(&mut self) -> Result<Next<bool>, ArunaBearerError> {
-        if now_secs(self.now_ms) > self.grant.expires_at_secs {
+        if !self.lasting && now_secs(self.now_ms) > self.grant.expires_at_secs {
             return Ok(Next::Done(false));
         }
         Ok(Next::Call(config_call(self.grant.issuer)))

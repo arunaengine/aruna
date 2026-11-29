@@ -8,7 +8,7 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::BlobEvent;
 use aruna_core::id::NodeId;
 use aruna_core::operation::Operation;
-use aruna_core::query::{GrantOwner, QueryGrant, ReadReach, ReadScope};
+use aruna_core::query::{GrantOwner, QueryGrant};
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::stream::{BackendStream, StreamError};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -18,6 +18,7 @@ use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::storage::table_bucket::{TableClass, TableWrite};
 use aruna_core::structs::storage::table_job::FinishError;
 use aruna_ops_data::replication::live_queue::{CompletePutInput, CompletePutOperation};
+use aruna_ops_data::s3::bucket::commit::TableScope;
 use aruna_ops_data::s3::object::get::{
     GetObjectError, GetObjectInput, GetObjectOperation, GetObjectResult,
 };
@@ -30,9 +31,6 @@ use aruna_ops_identity::placement::policy::gate::GateContext;
 use bytes::Bytes;
 use tracing::warn;
 use ulid::Ulid;
-
-/// How long the worker reads of one commit may run: twice the longest maintenance slot.
-const READ_GRANT_MS: u64 = 2 * 300 * 1000;
 
 pub(super) fn retry(error: impl std::fmt::Display) -> FinishError {
     FinishError::Retry(error.to_string())
@@ -289,19 +287,25 @@ pub(super) fn complete_call(scope: &FinishScope, key: &str, stored: &PutObjectRe
     }))
 }
 
-/// The node's own worker read of the folder `root` of the table, which the finish has checked
-/// the caller may write.
-pub(super) fn table_read(scope: &FinishScope, root: String, now_ms: u64) -> QueryGrant {
-    QueryGrant {
-        auth: scope.auth.clone(),
-        reads: vec![ReadScope {
-            group_id: scope.table.group_id,
-            bucket: scope.bucket.clone(),
-            incarnation: scope.incarnation,
-            reach: ReadReach::Folder(root),
-        }],
-        write: None,
-        expires_at_ms: now_ms.saturating_add(READ_GRANT_MS),
-        owner: GrantOwner::Node,
+impl FinishScope {
+    /// The table as a catalog change sees it, its worker reads acting for `owner`.
+    pub(super) fn table_scope(&self, owner: GrantOwner) -> TableScope {
+        TableScope {
+            bucket: self.bucket.clone(),
+            info: self.table.clone(),
+            incarnation: self.incarnation,
+            auth: self.auth.clone(),
+            owner,
+        }
     }
+}
+
+/// The job caller's worker read of the folder `root` of the table, rechecked on every request.
+pub(super) fn table_read(
+    scope: &FinishScope,
+    root: &str,
+    owner: GrantOwner,
+    now_ms: u64,
+) -> QueryGrant {
+    scope.table_scope(owner).grant(root, now_ms)
 }

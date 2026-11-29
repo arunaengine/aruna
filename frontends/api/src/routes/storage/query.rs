@@ -803,7 +803,7 @@ fn grant_end(owner: &GrantOwner, lasting: Duration) -> u64 {
     let deadline = unix_timestamp_millis() + lasting.as_millis() as u64 * 2;
     match owner {
         GrantOwner::Caller(token) => deadline.min(token.expires_at_secs.saturating_mul(1000)),
-        GrantOwner::Node => deadline,
+        GrantOwner::Job(_) | GrantOwner::Node => deadline,
     }
 }
 

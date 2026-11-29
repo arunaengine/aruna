@@ -136,6 +136,14 @@ impl Operation for AdmitQueryOperation {
                 let check = GrantValidOperation::new(token, &self.grant.auth.user_id);
                 Ok(Next::Call(IoCall::child(check)))
             }
+            // A job only reads; its token is rechecked for revocation, not for its lifetime.
+            GrantOwner::Job(_) if self.request.write => {
+                Err(AdmitQueryError::Denied("A job's worker only reads"))
+            }
+            GrantOwner::Job(token) => {
+                let check = GrantValidOperation::new(token, &self.grant.auth.user_id).lasting();
+                Ok(Next::Call(IoCall::child(check)))
+            }
         }
     }
 
@@ -217,6 +225,36 @@ mod tests {
         let mut longer = AdmitQueryOperation::new(grant(GrantOwner::Node), read("runs/a.csv.x"));
         longer.stamp(1);
         assert!(matches!(longer.first(), Err(AdmitQueryError::Denied(_))));
+    }
+
+    fn token() -> aruna_core::structs::storage::backend_import::TokenGrant {
+        aruna_core::structs::storage::backend_import::TokenGrant {
+            token_hash: "t".to_string(),
+            issuer: RealmId::from_bytes([1; 32]),
+            issued_at_secs: 0,
+            expires_at_secs: 0,
+            via: None,
+        }
+    }
+
+    #[test]
+    fn jobs_outlive_tokens() {
+        // A job's reads recheck its token for revocation past the token's own lifetime, and a
+        // job never writes; a caller's request ends with its token.
+        let mut job = AdmitQueryOperation::new(grant(GrantOwner::Job(token())), read("runs/a.csv"));
+        job.stamp(50);
+        let check = GrantValidOperation::new(&token(), &job.grant.auth.user_id).lasting();
+        assert_eq!(job.first(), Ok(Next::Call(IoCall::child(check))));
+        assert_eq!(job.next(bearer(Ok(false))), Err(AdmitQueryError::Revoked));
+        let mut write = read("runs/a.csv");
+        write.write = true;
+        let mut writing = AdmitQueryOperation::new(grant(GrantOwner::Job(token())), write);
+        writing.stamp(50);
+        assert!(matches!(writing.first(), Err(AdmitQueryError::Denied(_))));
+    }
+
+    fn bearer(answer: Result<bool, ArunaBearerError>) -> IoResult {
+        IoResult::Child(ChildOutcome::new(answer))
     }
 
     #[test]

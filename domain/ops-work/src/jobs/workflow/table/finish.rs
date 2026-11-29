@@ -27,7 +27,7 @@ use aruna_core::structs::storage::table_bucket::{
 use aruna_core::structs::storage::table_job::{FinishError, TableFinish, TableReceipt};
 use aruna_core::types::Value;
 use aruna_ops_data::s3::bucket::commit::{
-    CommitTable, CommitTableError, CommitTableOperation, TableScope,
+    CommitTable, CommitTableError, CommitTableOperation,
 };
 use aruna_ops_data::s3::bucket::encryption::{ModeReadError, ReadModeOperation};
 use aruna_ops_data::s3::bucket::table::{ReadTableError, ReadTableOperation};
@@ -123,6 +123,11 @@ impl FinishTableOperation {
             .ok_or_else(|| retry("the table bucket was not read"))
     }
 
+    /// Whom the worker reads act for: the job's caller, rechecked on every request.
+    fn owner(&self) -> GrantOwner {
+        GrantOwner::Job(self.finish.job.grant.clone())
+    }
+
     fn root(&self) -> String {
         let job = &self.finish.job;
         table_root(&job.namespace, &job.table, &job.table_uuid)
@@ -155,7 +160,7 @@ impl FinishTableOperation {
             base_snapshot_id: job.base_snapshot_id,
             replaced: job.replaced.clone(),
         };
-        let grant = table_read(scope, self.root(), self.now_ms);
+        let grant = table_read(scope, &self.root(), self.owner(), self.now_ms);
         self.built = Some(Built {
             head,
             current,
@@ -289,13 +294,7 @@ impl FinishTableOperation {
         let size = bytes.len() as u64;
         let body = aruna_core::stream::BackendStream::once(bytes::Bytes::from(bytes));
         let put = plan.put(&scope, &pointer, body, size);
-        let table = TableScope {
-            bucket: scope.bucket.clone(),
-            info: scope.table.clone(),
-            incarnation: scope.incarnation,
-            auth: scope.auth.clone(),
-            owner: GrantOwner::Node,
-        };
+        let table = scope.table_scope(self.owner());
         let operation = CommitTableOperation::new((table, self.root()), commit, put);
         self.call(Step::Commit, IoCall::child(operation))
     }
