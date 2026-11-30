@@ -182,9 +182,10 @@ impl FinishTableOperation {
             QueryError::Conflict(reason) => {
                 refused(format!("the compaction base no longer holds: {reason}"))
             }
-            QueryError::Refused(_) | QueryError::Failed(_) | QueryError::Taken(_) => {
-                refused(error.to_string())
-            }
+            QueryError::Refused(_)
+            | QueryError::Failed(_)
+            | QueryError::Taken(_)
+            | QueryError::InlineTooLarge { .. } => refused(error.to_string()),
         })?;
         let QueryOutput::Committed {
             location,

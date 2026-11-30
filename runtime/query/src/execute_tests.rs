@@ -222,6 +222,26 @@ async fn inline_cap_truncates() {
 }
 
 #[tokio::test]
+async fn limits_empty_framing() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    for format in [ResultFormat::Json, ResultFormat::ArrowIpc] {
+        let worker = worker(&request).await;
+        let task = QueryTask::Sql {
+            sql: "SELECT * FROM ids WHERE FALSE".to_string(),
+            tables: vec![ids_table()],
+            inline_max_bytes: 1,
+            format,
+            target: None,
+        };
+        assert!(matches!(
+            run(&worker, &task).await,
+            Err(QueryError::InlineTooLarge { minimum, cap: 1 }) if minimum > 1
+        ));
+    }
+}
+
+#[tokio::test]
 async fn stores_whole_result() {
     let spill = tempfile::tempdir().unwrap();
     let request = request(&spill);

@@ -165,8 +165,8 @@ fn json_array<'b>(lines: impl Iterator<Item = &'b Vec<u8>>) -> Vec<u8> {
 pub(crate) async fn inline(frame: DataFrame, format: ResultFormat, cap: u64) -> WorkerReply {
     let schema = Arc::new(frame.schema().as_arrow().clone());
     let columns = columns(&schema);
-    let mut stream = frame.execute_stream().await.map_err(failed)?;
     let mut fit = InlineFit::new(format, &schema, cap)?;
+    let mut stream = frame.execute_stream().await.map_err(failed)?;
     while let Some(batch) = stream.next().await {
         let batch = batch.map_err(failed)?;
         if !fit.push(&batch)? {
@@ -209,6 +209,12 @@ impl InlineFit {
             // The brackets of the JSON array.
             _ => 2,
         };
+        if framing > cap {
+            return Err(QueryError::InlineTooLarge {
+                minimum: framing,
+                cap,
+            });
+        }
         Ok(Self {
             format,
             schema,

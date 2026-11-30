@@ -396,7 +396,7 @@ result key when the result is stored.
   default). The node has the whole answer before it sends a header: a longer result is truncated
   (`truncated: true`, or `x-aruna-truncated: true` for Arrow IPC), or refused with 413 when
   `strict_inline` is set. JSON answers carry rows as objects; `arrow_ipc` answers are an Arrow IPC
-  stream.
+  stream. If even the empty result exceeds the byte cap, the node returns 413.
 - With `output` the result is stored as one new object in an ordinary bucket on this node, charged
   to that bucket's group. The key must never have had a version. A result that expires is purged by
   exact version once due; a later object at the same key is not touched.
@@ -420,7 +420,7 @@ result key when the result is stored.
         (status = 403, description = "An input or the result key is not allowed, or a bucket is vault locked", body = ErrorResponse),
         (status = 404, description = "No such bucket", body = ErrorResponse),
         (status = 412, description = "The result key has history, or the result expired before it was written", body = ErrorResponse),
-        (status = 413, description = "The inline result is larger than `inline_max_bytes` and `strict_inline` is set", body = ErrorResponse),
+        (status = 413, description = "The minimum inline framing exceeds `inline_max_bytes`, or the result exceeds it and `strict_inline` is set", body = ErrorResponse),
         (status = 422, description = "The query failed, for example on an unreadable input", body = ErrorResponse),
         (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse)
     ),
@@ -867,6 +867,7 @@ pub(crate) fn query_error(error: QueryError) -> ServerError {
             ServerError::ServiceUnavailableReason("every query worker slot is busy".into())
         }
         QueryError::Unavailable(reason) => ServerError::ServiceUnavailableReason(reason),
+        QueryError::InlineTooLarge { .. } => ServerError::PayloadTooLarge(error.to_string()),
     }
 }
 

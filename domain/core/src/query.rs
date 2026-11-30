@@ -475,6 +475,8 @@ pub enum QueryError {
     /// The worker could not start, or ended without an answer.
     #[error("the query worker is unavailable: {0}")]
     Unavailable(String),
+    #[error("the inline result framing needs {minimum} bytes, above the {cap} byte limit")]
+    InlineTooLarge { minimum: u64, cap: u64 },
 }
 
 /// Capacity classes that share the worker budget; catalog and maintenance work keep their own
