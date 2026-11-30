@@ -12,10 +12,15 @@ use aruna_core::query::{
     ColumnStats, FileCompression, FileFormat, FileReport, InputFile, InputTable, QueryError,
     QueryOutput, QueryTask, ResultTarget, RowGroupInfo,
 };
+use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::ipc::convert::fb_to_schema;
+use datafusion::arrow::ipc::reader::{StreamReader, read_footer_length};
+use datafusion::arrow::ipc::root_as_footer;
 use datafusion::common::DataFusionError;
 use datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::execution::options::{ArrowReadOptions, JsonReadOptions};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::parquet::arrow::ParquetRecordBatchStreamBuilder;
@@ -28,7 +33,7 @@ use futures::StreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::buffered::BufWriter;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::AsyncWriteExt;
 
@@ -98,6 +103,9 @@ async fn run(worker: &Worker<'_>, task: &QueryTask) -> WorkerReply {
             let store = worker.store(&input.bucket)?;
             let base = (*base_snapshot_id, replaced.as_slice());
             crate::finish::finish_commit(store, input, files, base).await
+        }
+        QueryTask::PreviewTabular { .. } | QueryTask::ConvertTabular { .. } => {
+            crate::import::run(&worker.context, task).await
         }
     }
 }
@@ -182,6 +190,7 @@ impl<'a> Worker<'a> {
             ));
         }
         let mut urls = Vec::with_capacity(files.len());
+        let mut sheets = Vec::new();
         for file in files {
             let (host, store) = match file.version_id.as_ref() {
                 Some(version) => self.pin(&file.bucket, version)?,
@@ -189,51 +198,20 @@ impl<'a> Worker<'a> {
             };
             // A URL naming no object lists as an empty folder, so a missing input would drop
             // its rows silently; every input must be found before the query runs.
-            if let Err(error) = store.head(&Path::from(file.key.as_str())).await {
-                return Err(QueryError::Failed(format!(
-                    "`{}` could not be read: {error}",
-                    file.key
-                )));
+            let path = Path::from(file.key.as_str());
+            let head = store.head(&path).await.map_err(|error| {
+                QueryError::Failed(format!("`{}` could not be read: {error}", file.key))
+            })?;
+            if first.format == FileFormat::Xlsx {
+                sheets.push(read_sheet(&store, &path, head.size).await?);
             }
             urls.push(object_url(&host, &file.key));
         }
-        let compression = match first.compression {
-            FileCompression::None => FileCompressionType::UNCOMPRESSED,
-            FileCompression::Gzip => FileCompressionType::GZIP,
-            FileCompression::Zstd => FileCompressionType::ZSTD,
-        };
-        let context = &self.context;
-        let frame = match first.format {
-            FileFormat::Parquet => {
-                let options = ParquetReadOptions::new().file_extension("");
-                context.read_parquet(urls, options).await
-            }
-            FileFormat::Csv | FileFormat::Tsv => {
-                let delimiter = if first.format == FileFormat::Tsv {
-                    b'\t'
-                } else {
-                    b','
-                };
-                let options = CsvReadOptions::new()
-                    .delimiter(delimiter)
-                    .file_extension("");
-                let options = options.file_compression_type(compression);
-                context.read_csv(urls, options).await
-            }
-            FileFormat::JsonLines => {
-                let options = JsonReadOptions::default().file_extension("");
-                let options = options.file_compression_type(compression);
-                context.read_json(urls, options).await
-            }
-            FileFormat::ArrowIpc => {
-                let options = ArrowReadOptions {
-                    file_extension: "",
-                    ..Default::default()
-                };
-                context.read_arrow(urls, options).await
-            }
-        };
-        frame.map_err(failed)
+        if first.format == FileFormat::Xlsx {
+            return crate::import::sheets_frame(&self.context, sheets);
+        }
+        let format = (first.format, first.compression, true);
+        read_files(&self.context, urls, format).await
     }
 
     async fn register(&self, table: &InputTable) -> Result<(), QueryError> {
@@ -360,6 +338,109 @@ impl<'a> Worker<'a> {
             bytes: size,
         })
     }
+}
+
+/// The rows of the files at `urls`, all of one text or columnar format; a CSV or TSV file's
+/// first line names its columns when `has_header`. XLSX is read by `crate::xlsx`.
+pub(crate) async fn read_files(
+    context: &SessionContext,
+    urls: Vec<String>,
+    (format, compression, has_header): (FileFormat, FileCompression, bool),
+) -> Result<DataFrame, QueryError> {
+    let compression = match compression {
+        FileCompression::None => FileCompressionType::UNCOMPRESSED,
+        FileCompression::Gzip => FileCompressionType::GZIP,
+        FileCompression::Zstd => FileCompressionType::ZSTD,
+    };
+    let frame = match format {
+        FileFormat::Parquet => {
+            let options = ParquetReadOptions::new().file_extension("");
+            context.read_parquet(urls, options).await
+        }
+        FileFormat::Csv | FileFormat::Tsv => {
+            let delimiter = if format == FileFormat::Tsv {
+                b'\t'
+            } else {
+                b','
+            };
+            let options = CsvReadOptions::new()
+                .delimiter(delimiter)
+                .has_header(has_header)
+                .file_extension("");
+            let options = options.file_compression_type(compression);
+            context.read_csv(urls, options).await
+        }
+        FileFormat::JsonLines => {
+            let options = JsonReadOptions::default().file_extension("");
+            let options = options.file_compression_type(compression);
+            context.read_json(urls, options).await
+        }
+        FileFormat::ArrowIpc => {
+            let first = urls
+                .first()
+                .ok_or_else(|| refused("a table names no file"))?;
+            let schema = ipc_schema(context, first).await?;
+            let options = ArrowReadOptions {
+                file_extension: "",
+                schema: Some(&schema),
+                ..Default::default()
+            };
+            context.read_arrow(urls, options).await
+        }
+        FileFormat::Xlsx => return Err(refused("an XLSX file is read as a workbook")),
+    };
+    frame.map_err(failed)
+}
+
+/// The schema of the Arrow IPC file or stream at `url`: DataFusion assumes eight bytes after
+/// the file magic, but writers pad it to their alignment, so it is read from the footer here.
+async fn ipc_schema(context: &SessionContext, url: &str) -> Result<Schema, QueryError> {
+    let url = url::Url::parse(url).map_err(failed)?;
+    let base = ObjectStoreUrl::parse(&url[..url::Position::BeforePath]).map_err(failed)?;
+    let store = context.runtime_env().object_store(&base).map_err(failed)?;
+    let path = Path::from_url_path(url.path()).map_err(failed)?;
+    let suffix = |length: u64| GetOptions {
+        range: Some(GetRange::Suffix(length)),
+        ..Default::default()
+    };
+    let unreadable = |error: &dyn std::fmt::Display| {
+        QueryError::Failed(format!("`{path}` is no Arrow IPC file: {error}"))
+    };
+    let read = store.get_opts(&path, suffix(10)).await.map_err(failed)?;
+    let tail = read.bytes().await.map_err(failed)?;
+    let footer = <[u8; 10]>::try_from(tail.as_ref()).ok();
+    if let Some(length) = footer.and_then(|tail| read_footer_length(tail).ok()) {
+        let read = store.get_opts(&path, suffix(10 + length as u64)).await;
+        let footer = read.map_err(failed)?.bytes().await.map_err(failed)?;
+        let footer = root_as_footer(&footer[..length]).map_err(|e| unreadable(&e))?;
+        let schema = footer.schema().ok_or_else(|| unreadable(&"no schema"))?;
+        return Ok(fb_to_schema(schema));
+    }
+    // A stream has no footer; its first message is the schema.
+    let bytes = store.get(&path).await.map_err(failed)?.bytes().await;
+    let reader = StreamReader::try_new(std::io::Cursor::new(bytes.map_err(failed)?), None);
+    Ok(reader
+        .map_err(|e| unreadable(&e))?
+        .schema()
+        .as_ref()
+        .clone())
+}
+
+/// The first sheet with cells of the workbook at `path`, its first row naming the columns.
+async fn read_sheet(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    size: u64,
+) -> Result<datafusion::arrow::array::RecordBatch, QueryError> {
+    if size > crate::xlsx::MAX_BYTES {
+        return Err(refused(format!(
+            "`{path}` is larger than the {} byte XLSX read limit",
+            crate::xlsx::MAX_BYTES
+        )));
+    }
+    let read = store.get(path).await.map_err(failed)?;
+    let bytes = read.bytes().await.map_err(failed)?;
+    Ok(crate::xlsx::read(&bytes, None, true)?.batch)
 }
 
 /// A refused result write is the key's history or a closed intent, not a failed query.
