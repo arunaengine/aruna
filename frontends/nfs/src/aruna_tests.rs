@@ -19,7 +19,7 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{covers, lock_check, owner_number, replay_reads, stage_owner};
+use super::writes::{covers, lock_check, owner_number, replay_matches, replay_reads, stage_owner};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -302,6 +302,31 @@ async fn views_refuse_writes() {
     assert_eq!(
         backend.open(&caller, object, &writer).await,
         Err(NfsStat4::ReadOnly)
+    );
+}
+
+#[test]
+fn exclusive_rejects_replacement() {
+    let created = ObjectRef {
+        mount_id: Ulid(1),
+        object_id: 5,
+    };
+    let replacement = ObjectRef {
+        object_id: 6,
+        ..created
+    };
+    assert_eq!(replay_matches(created, Ok(created)), Ok(()));
+    assert_eq!(
+        replay_matches(created, Ok(replacement)),
+        Err(NfsStat4::Exist)
+    );
+    assert_eq!(
+        replay_matches(created, Err(VfsError::NotFound)),
+        Err(NfsStat4::NoEntry)
+    );
+    assert_eq!(
+        replay_matches(created, Err(VfsError::Denied)),
+        Err(NfsStat4::Access)
     );
 }
 
