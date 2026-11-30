@@ -308,7 +308,7 @@ so an anonymous request returns fewer documents.
   concurrently, under an overall deadline of a few seconds.
 - `nodes_failed` counts the partitions that failed, timed out or were dropped by that cap, and
   any non-zero value means the page is a partial view of the realm.
-- Pagination is cursor-based and stops at a server-side depth of 1000 hits per node, which is
+- Pagination is cursor-based and stops at a search index limit of 10,000 ranked hits per node, which is
   reported as `truncated`; `next_cursor` is null once the results are exhausted.
 - Hits come from each node's own index, so a document whose write was only just accepted may not
   be findable yet.

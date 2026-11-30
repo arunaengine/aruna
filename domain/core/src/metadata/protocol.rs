@@ -105,6 +105,7 @@ pub enum MetadataTransportMessage {
         query: String,
         limit: usize,
         group_id: Option<GroupId>,
+        watermark: Option<super::rank::SearchWatermark>,
     },
     SearchResults {
         result: Result<Vec<MetadataSearchHit>, MetadataReadError>,
@@ -159,6 +160,7 @@ pub enum MetadataTransportMessage {
         predicate_iri: String,
         object_iri: String,
         group_id: Option<GroupId>,
+        watermark: Option<super::rank::SearchWatermark>,
     },
     SearchBuckets {
         auth_token: Option<AuthToken>,
@@ -1389,6 +1391,7 @@ mod tests {
         });
         assert_auth_token(MetadataTransportMessage::SearchGraphs {
             auth_token: Some(AuthToken::bearer("search-token").unwrap()),
+            watermark: None,
             graph_iris: None,
             query: "dataset".to_string(),
             limit: 10,
@@ -1396,6 +1399,7 @@ mod tests {
         });
         assert_auth_token(MetadataTransportMessage::FilteredSearchGraphs {
             auth_token: Some(AuthToken::bearer("filtered-search-token").unwrap()),
+            watermark: None,
             graph_iris: None,
             query: String::new(),
             limit: 10,

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::effects::Effect;
+use aruna_core::metadata::rank::SearchWatermark;
 use aruna_core::metadata::{
     MetadataEffect, MetadataError, MetadataEvent, MetadataSearchHit, REGISTRY_CANDIDATE_LIMIT,
 };
@@ -56,6 +57,7 @@ pub struct LocalSearchOperation {
     query: String,
     limit: usize,
     reference: Option<(String, String)>,
+    watermark: Option<SearchWatermark>,
     stage: SearchStage,
     timing: ReadTiming,
 }
@@ -75,9 +77,15 @@ impl LocalSearchOperation {
             query,
             limit,
             reference,
+            watermark: None,
             stage: SearchStage::Registry,
             timing: ReadTiming::default(),
         }
+    }
+
+    pub fn after(mut self, watermark: Option<SearchWatermark>) -> Self {
+        self.watermark = watermark;
+        self
     }
 
     // The read's span ends with its hit count or error, as the handle's search span did.
@@ -120,6 +128,7 @@ impl LocalSearchOperation {
         self.stage = SearchStage::Search;
         Ok(Next::Call(graph_call(MetadataEffect::SearchScope {
             records: visible,
+            watermark: self.watermark.clone(),
             exact: !self.realm_wide(),
             query: self.query.clone(),
             limit: self.limit,
@@ -141,7 +150,12 @@ impl LocalSearchOperation {
             )
         });
         targets.truncate(self.limit);
-        graph_call(MetadataEffect::DescribeHits { targets })
+        let skipped = self.watermark.as_ref().map_or(0, |mark| {
+            targets.partition_point(|(record, subject)| {
+                !mark.precedes(1.0, &record.graph_iri, subject)
+            })
+        });
+        graph_call(MetadataEffect::DescribeHits { targets, skipped })
     }
 }
 
@@ -183,7 +197,7 @@ impl Operation for LocalSearchOperation {
                 let iris = (predicate_iri.as_str(), object_iri.as_str());
                 IoCall::child(ReferenceLookupOperation::new(
                     iris,
-                    REGISTRY_CANDIDATE_LIMIT,
+                    crate::metadata::search_cursor::SEARCH_DEPTH,
                 ))
             }
             None => IoCall::child(RegistryReadOperation::new()),
