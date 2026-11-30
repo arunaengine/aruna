@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::routes::inventory::InventoryQuery;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -265,6 +266,8 @@ pub struct SourceConnectorResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[schema(as = ListSourceConnectorsResponse)]
 pub struct ListSourceResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub connectors: Vec<SourceConnectorResponse>,
 }
 
@@ -396,16 +399,16 @@ pub async fn create_source_connector(
 **Authentication**: realm bearer token with READ on the group's data path.
 
 **Behavior**
-- Connectors are ordered by connector id and therefore by registration time, and are returned in one
-  response: there is no paging, no cursor and no limit.
+- The filter applies to each scanned page. An empty filtered page can carry a next cursor.
+- Connectors are paged in connector id order. The filter matches names and ids.
 - Credentials are never included; `has_secret_config` only states whether any are stored.
 - This is the node's own view, so a connector registered against another node of the realm is not
   listed here."#,
-    params(("group_id" = String, Path, description = "Group whose connectors are listed, as a 26-character ULID")),
+    params(("group_id" = String, Path, description = "Group whose connectors are listed, as a 26-character ULID"), InventoryQuery),
     responses(
         (
             status = 200,
-            description = "Every connector the group has registered on this node, credentials excluded",
+            description = "One page of registered connectors, credentials excluded",
             body = ListSourceResponse,
             example = json!({
                 "connectors": [
@@ -426,7 +429,7 @@ pub async fn create_source_connector(
                 ]
             })
         ),
-        (status = 400, description = "The group id is not a ULID", body = ErrorResponse),
+        (status = 400, description = "The group id or page cursor is invalid", body = ErrorResponse),
         (
             status = 403,
             description = "Token from another realm, or no READ on the group's data path, including when the group does not exist",
@@ -439,17 +442,23 @@ pub async fn list_source_connectors(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<ListSourceResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     ensure_data_permission(&state, &auth, group_id, Permission::READ).await?;
 
-    let result = drive(
-        ListSourceOperation::new(ListSourceInput { group_id }),
+    let mut result = drive(
+        ListSourceOperation::new(ListSourceInput { group_id })
+            .window(page.after()?, page.limit() + 1),
         &state.get_ctx(),
     )
     .await
     .map_err(map_connector_list)?;
 
+    let next_cursor = page.finish(&mut result.connectors, |row| row.connector_id)?;
+    result
+        .connectors
+        .retain(|row| page.matches(&[&row.name, &row.connector_id.to_string()]));
     let mut connectors = Vec::with_capacity(result.connectors.len());
     for connector in result.connectors {
         let has_secret_config =
@@ -457,7 +466,13 @@ pub async fn list_source_connectors(
         connectors.push(map_connector_response(connector, has_secret_config));
     }
 
-    Ok((StatusCode::OK, Json(ListSourceResponse { connectors })))
+    Ok((
+        StatusCode::OK,
+        Json(ListSourceResponse {
+            connectors,
+            next_cursor,
+        }),
+    ))
 }
 
 #[utoipa::path(

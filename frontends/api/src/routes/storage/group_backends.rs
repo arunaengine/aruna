@@ -5,6 +5,7 @@
 use crate::auth::RealmAuth;
 use crate::auth::parse_group_id;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::routes::inventory::InventoryQuery;
 use crate::routes::storage::routing::ensure_group_admin;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
@@ -22,7 +23,7 @@ use aruna_ops_identity::groups::backends::query::{
 use aruna_ops_identity::groups::backends::replace::ReplaceBackendOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,6 +166,8 @@ pub struct ProviderBucketResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[schema(as = ListGroupBackendsResponse)]
 pub struct ListBackendsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub backends: Vec<GroupBackendResponse>,
 }
 
@@ -178,6 +181,8 @@ pub struct ImportRootResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 pub struct ImportRootsResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub roots: Vec<ImportRootResponse>,
 }
 
@@ -365,7 +370,7 @@ administrator right that listing backends takes.
 - `writable` tells whether Aruna may write new files below the root. Imports from a read-only root
   need a separate writable write backend.
 - The list is empty while the node withdraws group backends."#,
-    params(("group_id" = String, Path, description = "Group whose import roots are listed, as a 26-character ULID")),
+    params(("group_id" = String, Path, description = "Group whose import roots are listed, as a 26-character ULID"), InventoryQuery),
     responses(
         (
             status = 200,
@@ -377,7 +382,7 @@ administrator right that listing backends takes.
                 ]
             })
         ),
-        (status = 400, description = "The group id is not a ULID", body = ErrorResponse),
+        (status = 400, description = "The group id or page cursor is invalid", body = ErrorResponse),
         (
             status = 403,
             description = "Token from another realm, or no WRITE on the group admin path; a group that does not exist answers the same way",
@@ -390,18 +395,20 @@ pub async fn list_import_roots(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<Json<ImportRootsResponse>> {
     let (group_id, _) = admin_of_group(&state, auth, &group_id).await?;
-    let roots = state
+    let mut roots: Vec<_> = state
         .import_roots()
         .iter()
-        .filter(|(_, root)| root.allows(group_id))
+        .filter(|(name, root)| root.allows(group_id) && page.matches(&[name]))
         .map(|(name, root)| ImportRootResponse {
             name: name.clone(),
             writable: root.writable,
         })
         .collect();
-    Ok(Json(ImportRootsResponse { roots }))
+    let next_cursor = page.page(&mut roots, |row| row.name.clone())?;
+    Ok(Json(ImportRootsResponse { roots, next_cursor }))
 }
 
 #[utoipa::path(
@@ -409,22 +416,22 @@ pub async fn list_import_roots(
     path = "/data/groups/{group_id}/storage/backends",
     tag = "data/storage",
     summary = "List a group's storage backends",
-    description = r#"Lists every storage backend the group has registered on this node.
+    description = r#"Lists the storage backends the group has registered on this node.
 
 **Authentication**: realm bearer token with WRITE on the group's admin path, the same group
 administrator right that registration takes.
 
 **Behavior**
-- Disabled backends are listed too, ordered by backend id and therefore by registration time, in a
-  single response without paging or a cursor.
+- The filter applies to each scanned page. An empty filtered page can carry a next cursor.
+- Disabled backends are listed too, in backend id order. The filter matches names and ids.
 - Credentials are never included and no field states whether any are stored.
 - This is the node's own view: a backend registered against another node of the realm is not listed
   here."#,
-    params(("group_id" = String, Path, description = "Group whose backends are listed, as a 26-character ULID")),
+    params(("group_id" = String, Path, description = "Group whose backends are listed, as a 26-character ULID"), InventoryQuery),
     responses(
         (
             status = 200,
-            description = "Every backend the group has registered on this node, enabled and disabled alike, credentials excluded",
+            description = "One page of group backends on this node, enabled and disabled alike, credentials excluded",
             body = ListBackendsResponse,
             example = json!({
                 "backends": [
@@ -446,7 +453,7 @@ administrator right that registration takes.
                 ]
             })
         ),
-        (status = 400, description = "The group id is not a ULID", body = ErrorResponse),
+        (status = 400, description = "The group id or page cursor is invalid", body = ErrorResponse),
         (
             status = 403,
             description = "Token from another realm, or no WRITE on the group admin path; a group that does not exist answers the same way",
@@ -459,14 +466,21 @@ pub async fn list_group_backends(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(group_id): Path<String>,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<Json<ListBackendsResponse>> {
     let (group_id, _) = admin_of_group(&state, auth, &group_id).await?;
 
-    let backends = drive(ListBackendsOperation::new(group_id), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let mut backends = drive(
+        ListBackendsOperation::new(group_id).window(page.after()?, page.limit() + 1),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::InternalError(error.into()))?;
 
+    let next_cursor = page.finish(&mut backends, |row| row.backend_id)?;
+    backends.retain(|row| page.matches(&[&row.name, &row.backend_id.to_string()]));
     Ok(Json(ListBackendsResponse {
+        next_cursor,
         backends: backends.into_iter().map(Into::into).collect(),
     }))
 }
