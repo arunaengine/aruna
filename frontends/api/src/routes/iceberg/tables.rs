@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::warehouse::ListQuery;
 use super::{Answer, CallerToken, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
 use crate::mcp::data::put_server_error;
@@ -143,29 +144,21 @@ pub(super) async fn list(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace)): Path<(String, String)>,
+    Query(query): Query<ListQuery>,
 ) -> Answer<Json<Value>> {
     let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
-    warehouse
-        .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
-        .await?;
-    if warehouse
-        .read(&namespace_key(namespace), None)
-        .await?
-        .is_none()
-    {
-        return Err(no_namespace(namespace));
+    warehouse.require_namespace(namespace).await?;
+    let (names, token) = warehouse.children(Some(namespace), query).await?;
+    let identifiers: Vec<_> = names
+        .into_iter()
+        .map(|table| json!({ "namespace": [namespace], "name": table }))
+        .collect();
+    let mut body = json!({ "identifiers": identifiers });
+    if let Some(token) = token {
+        body["next-page-token"] = token.into();
     }
-    let mut identifiers = Vec::new();
-    for table in warehouse
-        .children(&format!("{TABLES_PREFIX}{namespace}/"))
-        .await?
-    {
-        if valid_name(&table) && pointer(&warehouse, namespace, &table).await?.is_some() {
-            identifiers.push(json!({ "namespace": [namespace], "name": table }));
-        }
-    }
-    Ok(Json(json!({ "identifiers": identifiers })))
+    Ok(Json(body))
 }
 
 /// Creates a table at a location the server chooses, `_tables/<ns>/<table>/<table_uuid>`. The

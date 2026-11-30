@@ -9,32 +9,59 @@ use aruna_core::query::{GrantOwner, IcebergInput};
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::backend_import::TokenGrant;
-use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};
+use aruna_core::structs::storage::blob::{BlobHeadKey, BucketInfo, object_permission_path};
 use aruna_core::structs::storage::encryption::EncryptionMode;
 use aruna_core::structs::storage::table_bucket::{
-    TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, pointer_key, table_root,
-    valid_name,
+    TABLES_PREFIX, TableBucket, TableClass, TablePointer, TableWrite, namespace_key, pointer_key,
+    table_root, valid_name,
 };
 use aruna_ops_data::s3::bucket::commit::TableScope;
 use aruna_ops_data::s3::bucket::encryption::ReadModeOperation;
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};
 use aruna_ops_data::s3::object::get::{GetObjectError, GetObjectInput, GetObjectOperation};
-use aruna_ops_data::s3::object::list::{ListBucketInput, ListBucketOperation};
+use aruna_ops_data::s3::object::list::{
+    ListBucketInput, ListBucketOperation, ListContinuationToken, decode_list_token,
+    encode_list_token,
+};
 use aruna_ops_data::s3::object::put::{PutObjectOperation, PutObjectResult};
 use aruna_runner::driver::drive;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http::StatusCode;
+use serde::Deserialize;
 use ulid::Ulid;
 
-use super::tables::{pointer, table_path};
+use super::tables::{no_namespace, pointer, table_path};
 use super::{Answer, IcebergError, internal, releases};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
 use crate::lookup::bucket_info;
 use crate::mcp::data::{finish_put, prepare_put, store_stream};
 use crate::server::state::ServerState;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListQuery {
+    pub(super) parent: Option<String>,
+    pub(super) page_token: Option<String>,
+    pub(super) page_size: Option<usize>,
+}
+
+impl ListQuery {
+    fn position(&self, bucket: &str, prefix: &str) -> Answer<Option<ListContinuationToken>> {
+        let Some(raw) = self.page_token.as_deref().filter(|token| !token.is_empty()) else {
+            return Ok(None);
+        };
+        let invalid = || IcebergError::bad("pageToken is invalid for this listing");
+        let token = decode_list_token(raw).ok_or_else(invalid)?;
+        let head = BlobHeadKey::from_bytes(&token.last_key).map_err(|_| invalid())?;
+        if head.bucket != bucket || !head.key.starts_with(prefix) {
+            return Err(invalid());
+        }
+        Ok(Some(token))
+    }
+}
 
 /// One table bucket a request works in, with the caller and the registration it was admitted on.
 pub(crate) struct Warehouse<'a> {
@@ -206,29 +233,70 @@ impl<'a> Warehouse<'a> {
         Ok(stored.await?.version_id)
     }
 
-    /// The common prefixes directly below `prefix`, every page of them.
-    pub(super) async fn children(&self, prefix: &str) -> Answer<Vec<String>> {
-        let mut continuation = None;
+    pub(super) async fn require_namespace(&self, namespace: &str) -> Answer<()> {
+        self.allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
+            .await?;
+        if self.read(&namespace_key(namespace), None).await?.is_none() {
+            return Err(no_namespace(namespace));
+        }
+        Ok(())
+    }
+
+    /// The live catalog children directly below `prefix`, continuing from a storage cursor.
+    pub(super) async fn children(
+        &self,
+        namespace: Option<&str>,
+        query: ListQuery,
+    ) -> Answer<(Vec<String>, Option<String>)> {
+        let prefix = namespace.map_or_else(
+            || TABLES_PREFIX.to_string(),
+            |name| format!("{TABLES_PREFIX}{name}/"),
+        );
+        let mut continuation = query.position(&self.bucket, &prefix)?;
+        let size = match (query.page_size, query.page_token) {
+            (Some(0), _) => return Err(IcebergError::bad("pageSize must be positive")),
+            (Some(size), _) => Some(size),
+            (None, Some(_)) => Some(ListBucketOperation::DEFAULT_MAX_KEYS),
+            (None, None) => None,
+        };
         let mut children = Vec::new();
         loop {
             let list = ListBucketOperation::new(ListBucketInput {
                 bucket: self.bucket.clone(),
                 group_id: self.info.group_id,
                 continuation_token: continuation.take(),
-                max_keys: None,
-                prefix: Some(prefix.to_string()),
+                max_keys: size
+                    .map(|size| (size - children.len()).min(ListBucketOperation::DEFAULT_MAX_KEYS)),
+                prefix: Some(prefix.clone()),
                 delimiter: Some("/".to_string()),
                 start_after: None,
             });
-            let listed = drive(list, self.state.get_ctx().as_ref()).await;
-            let listed = listed.map_err(internal)?;
-            let names = listed.common_prefixes.iter();
-            let names = names.filter_map(|child| child.strip_prefix(prefix)?.strip_suffix('/'));
-            children.extend(names.map(str::to_string));
-            match listed.continuation_token {
-                Some(token) => continuation = Some(token),
-                None => return Ok(children),
+            let page = drive(list, self.state.get_ctx().as_ref())
+                .await
+                .map_err(internal)?;
+            for child in page.common_prefixes {
+                let Some(name) = child
+                    .strip_prefix(&prefix)
+                    .and_then(|name| name.strip_suffix('/'))
+                    .filter(|name| valid_name(name))
+                else {
+                    continue;
+                };
+                let live = match namespace {
+                    Some(namespace) => pointer(self, namespace, name).await?.is_some(),
+                    None => self.read(&namespace_key(name), None).await?.is_some(),
+                };
+                if live {
+                    children.push(name.to_string());
+                }
             }
+            let Some(token) = page.continuation_token else {
+                return Ok((children, None));
+            };
+            if size == Some(children.len()) {
+                return Ok((children, Some(encode_list_token(&token).map_err(internal)?)));
+            }
+            continuation = Some(token);
         }
     }
 }

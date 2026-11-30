@@ -22,7 +22,6 @@ use axum::routing::get;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::structs::storage::storage_purge::StoragePurgeScope;
-use aruna_core::structs::storage::table_bucket::{TABLES_PREFIX, namespace_key};
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_runner::driver::drive;
 
@@ -92,11 +91,15 @@ pub(crate) async fn refuse_teardown(
         ));
     }
     let warehouse = Warehouse::open(state, auth, scope.bucket()).await?;
-    for name in warehouse.children(TABLES_PREFIX).await? {
-        if warehouse.read(&namespace_key(&name), None).await?.is_some() {
-            let message = format!("namespace {name} is live; drop its tables and itself first");
-            return Err(refused(message));
-        }
+    let query = warehouse::ListQuery {
+        page_size: Some(1),
+        ..Default::default()
+    };
+    let (names, _) = warehouse.children(None, query).await?;
+    if let Some(name) = names.first() {
+        return Err(refused(format!(
+            "namespace {name} is live; drop its tables and itself first"
+        )));
     }
     Ok(())
 }
