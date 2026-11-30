@@ -184,7 +184,7 @@ fn cells(workbook: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<Vec<Placed>, 
             DataRef::String(text) | DataRef::DateTimeIso(text) | DataRef::DurationIso(text) => {
                 Cell::Text(text.clone())
             }
-            DataRef::SharedString(text) if text.is_empty() => continue,
+            DataRef::SharedString("") => continue,
             DataRef::SharedString(text) => Cell::Text((*text).to_string()),
             DataRef::DateTime(value) if value.is_duration() => Cell::Float(value.as_f64()),
             DataRef::DateTime(value) => match value.as_datetime() {
