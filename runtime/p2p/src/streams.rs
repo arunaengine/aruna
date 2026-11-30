@@ -851,7 +851,15 @@ pub async fn run_accept_loop(
                             biased;
                             _ = shutdown.cancelled() => return,
                             _ = conn.closed() => return,
-                            _ = inbound_ready.wait() => {}
+                            ready = wait_ready(&inbound_ready, known_peer) => if !ready {
+                                warn!(
+                                    node_id = %peer_id,
+                                    timeout_ms = duration_ms(STREAM_IO_TIMEOUT),
+                                    "Dropping inbound Iroh connection: inbound streams not ready"
+                                );
+                                conn.close(0u32.into(), b"not ready");
+                                return;
+                            }
                         }
                     }
 
@@ -932,6 +940,18 @@ pub async fn run_accept_loop(
             }
         }
     }
+}
+
+/// Waits until this node serves inbound streams; `false` when an unknown peer, which holds a
+/// connection slot while it waits, waited `STREAM_IO_TIMEOUT` in vain.
+async fn wait_ready(ready: &SetOnce<()>, known_peer: bool) -> bool {
+    if known_peer {
+        ready.wait().await;
+        return true;
+    }
+    tokio::time::timeout(STREAM_IO_TIMEOUT, ready.wait())
+        .await
+        .is_ok()
 }
 
 async fn run_admitted(
@@ -1194,6 +1214,18 @@ mod tests {
         drop(first.pop());
         let mut retry = budget.acquire().expect("released global capacity");
         assert!(retry.admit(peer(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_wait_bounded() {
+        // Only an unknown peer gives up waiting for inbound streams.
+        let ready = SetOnce::new();
+        assert!(!wait_ready(&ready, false).await);
+        let known = tokio::time::timeout(STREAM_IO_TIMEOUT * 2, wait_ready(&ready, true)).await;
+        assert!(known.is_err(), "a known peer keeps waiting");
+        ready.set(()).unwrap();
+        assert!(wait_ready(&ready, false).await);
+        assert!(wait_ready(&ready, true).await);
     }
 
     #[test]
