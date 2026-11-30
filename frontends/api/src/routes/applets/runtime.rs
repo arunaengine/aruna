@@ -15,6 +15,7 @@ use aruna_ops_work::applets::intake::{IntakeOperation, Visit, applet_auth};
 use aruna_ops_work::applets::reads::LoadAppletOperation;
 use aruna_ops_work::applets::runs::{
     RunInput, VisitRunOperation, VisitorRunOperation, VisitorRunsOperation, run_request,
+    workflow_grant,
 };
 use aruna_ops_work::applets::{AppletAccessOperation, Need};
 use aruna_runner::driver::drive;
@@ -195,7 +196,7 @@ pub async fn session(
         user_id: caller.user_id,
         previewer: caller.previewer,
         can_submit,
-        can_run: can_submit && applet.grants.start.is_some(),
+        can_run: can_submit && workflow_grant(applet).is_ok(),
         upload_bytes,
         caps: CapsBody {
             hourly: caps.hourly,

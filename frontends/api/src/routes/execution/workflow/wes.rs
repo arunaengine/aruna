@@ -229,7 +229,7 @@ fn wes_state(state: RunState) -> &'static str {
         "version": "3.0.0-alpha.41",
         "workflow_type_versions": {"CWL": {"workflow_type_version": []}},
         "supported_wes_versions": ["1.1.0"], "supported_filesystem_protocols": ["s3"],
-        "workflow_engine_versions": {"uwe": "3.0.0-alpha.41"},
+        "workflow_engine_versions": {"uwe": env!("UWE_VERSION")},
         "default_workflow_engine_parameters": [], "system_state_counts": {}, "tags": {}
     })))
 )]
@@ -256,7 +256,10 @@ pub async fn service_info() -> Json<WesServiceInfo> {
             .collect(),
         supported_wes_versions: vec![WES_VERSION.to_owned()],
         supported_filesystem_protocols: vec!["s3".to_owned()],
-        workflow_engine_versions: BTreeMap::from([("uwe".to_owned(), version.to_owned())]),
+        workflow_engine_versions: BTreeMap::from([(
+            "uwe".to_owned(),
+            env!("UWE_VERSION").to_owned(),
+        )]),
         default_parameters: Vec::new(),
         system_state_counts: BTreeMap::new(),
         tags: BTreeMap::new(),

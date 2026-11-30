@@ -592,6 +592,30 @@ fn declares_security_schemes() {
 }
 
 #[test]
+fn requires_edge_key() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    assert_eq!(
+        doc["components"]["securitySchemes"]["edge_key"],
+        json!({"type": "apiKey", "in": "header", "name": "X-Aruna-Edge-Key"})
+    );
+    let mut checked = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        if path.starts_with("/edge/v1/") {
+            for &method in METHODS {
+                if item.get(method).is_some() {
+                    assert_eq!(
+                        operation_security(&doc, path, method),
+                        [json!({"edge_key": []})]
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
 fn requires_operation_docs() {
     let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
     let gaps = text_gaps(&doc);
