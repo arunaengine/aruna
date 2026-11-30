@@ -14,12 +14,14 @@ rust-version.workspace = true
 aruna-core = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+calamine = { workspace = true, features = ["chrono"] }
 datafusion = { workspace = true }
 futures = { workspace = true }
 iceberg = { workspace = true }
 iceberg-datafusion = { workspace = true }
 object_store = { workspace = true }
 percent-encoding = { workspace = true }
+rust_xlsxwriter = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
@@ -29,6 +31,7 @@ tracing = { workspace = true }
 typetag = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true }
