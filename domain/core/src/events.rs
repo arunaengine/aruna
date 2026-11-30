@@ -970,6 +970,10 @@ pub struct DhtEntry {
     pub expires_at: u64,
 }
 
+pub fn entry_is_fresh(expires_at: u64, now: u64) -> bool {
+    expires_at > now
+}
+
 #[derive(Debug, PartialEq)]
 pub enum StreamEvent {
     Opened { stream_id: u64, node_id: NodeId },

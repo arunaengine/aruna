@@ -269,7 +269,7 @@ pub enum RealmConnectionStatus {
     /// A device that reached this node recently. Not a connection: it is what
     /// this node itself saw, and only this node saw it.
     Seen,
-    /// Presence does not describe this node: a device publishes none.
+    /// No current presence or device contact has been observed.
     Unknown,
 }
 
@@ -345,7 +345,7 @@ pub(super) fn map_realm_nodes(
                     (true, true, _) => RealmConnectionStatus::Seen,
                     (true, false, _) => RealmConnectionStatus::Unknown,
                     (false, _, true) => RealmConnectionStatus::Connected,
-                    (false, _, false) => RealmConnectionStatus::Configured,
+                    (false, _, false) => RealmConnectionStatus::Unknown,
                 },
                 last_seen_ms,
                 display_name: shown.name,
@@ -363,11 +363,12 @@ pub(super) fn map_realm_nodes(
 pub(super) fn presence_nodes(
     presence: RealmPresence,
     local: aruna_core::id::NodeId,
+    now_secs: u64,
 ) -> HashSet<aruna_core::id::NodeId> {
     if presence.is_stale() {
         return HashSet::from([local]);
     }
-    let mut nodes = presence.into_nodes();
+    let mut nodes = presence.active_nodes(now_secs);
     nodes.insert(local);
     nodes
 }
@@ -378,13 +379,17 @@ pub(super) async fn load_realm_presence(state: &ServerState) -> HashSet<aruna_co
     let discovery = tokio::time::timeout(
         REALM_DISCOVERY_TIMEOUT,
         drive(
-            GetNodesOperation::new(state.get_realm_id()),
+            GetNodesOperation::new(state.get_realm_id()).fresh(),
             &state.get_ctx(),
         ),
     )
     .await;
     match discovery {
-        Ok(Ok(presence)) => presence_nodes(presence, state.get_node_id()),
+        Ok(Ok(presence)) => presence_nodes(
+            presence,
+            state.get_node_id(),
+            aruna_clock::unix_timestamp_secs(),
+        ),
         Ok(Err(error)) => {
             warn!(error = %error, "realm node discovery failed for realm info response");
             HashSet::from([state.get_node_id()])

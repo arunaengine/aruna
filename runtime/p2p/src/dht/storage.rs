@@ -376,9 +376,7 @@ fn same_record(left: &StoredEntry, right: &StoredEntry) -> bool {
         && left.signature == right.signature
 }
 
-pub fn entry_is_fresh(expires_at: u64, now: u64) -> bool {
-    expires_at > now
-}
+pub use aruna_core::events::entry_is_fresh;
 
 #[cfg(test)]
 mod tests {
