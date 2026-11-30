@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub mod documents;
+pub mod entities;
 pub(crate) mod harvests;
 pub(crate) mod links;
 pub mod query;
@@ -32,6 +33,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
             documents::create_metadata_document
         ))
         .routes(routes!(query::search_metadata))
+        .routes(routes!(entities::search_entities))
         .routes(routes!(references::metadata_references))
         .routes(routes!(references::metadata_reference_preflight))
         .routes(routes!(links::data_links))

@@ -618,6 +618,7 @@ pub(crate) mod tests {
         ("GET", "/metadata/profile/validation/capabilities"),
         ("GET", "/metadata/references"),
         ("GET", "/metadata/search"),
+        ("GET", "/metadata/entities/search"),
         ("GET", "/metadata/{document_id}"),
         ("GET", "/metadata/{document_id}/profile/validation"),
         ("GET", "/metadata/{document_id}/pids"),

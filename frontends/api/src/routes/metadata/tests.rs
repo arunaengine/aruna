@@ -490,6 +490,46 @@ async fn public_routes_work() {
         vec!["http://schema.org/MediaObject".to_string()]
     );
     assert_eq!(file_hit.document_id, document_id);
+    let entities = |group_id| {
+        super::entities::search_entities(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Query(super::entities::EntityQuery {
+                q: Some("file-1".into()),
+                entity_type: Some("http://schema.org/MediaObject".into()),
+                group_id: Some(group_id),
+                limit: Some(1),
+                cursor: None,
+            }),
+        )
+    };
+    let Json(found) = entities(test.group_id.to_string()).await.unwrap();
+    assert_eq!(found.entities.len(), 1);
+    assert_eq!(found.entities[0].document_id, document_id);
+    assert_eq!(found.entities[0].subject_iri, file_hit.subject_iri);
+    assert_eq!(found.entities[0].name.as_deref(), Some("file-1"));
+    assert_eq!(found.entities[0].types, ["http://schema.org/MediaObject"]);
+    let page = |cursor| {
+        super::entities::search_entities(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Query(super::entities::EntityQuery {
+                q: Some("file-".into()),
+                entity_type: Some("http://schema.org/MediaObject".into()),
+                group_id: Some(test.group_id.to_string()),
+                limit: Some(1),
+                cursor,
+            }),
+        )
+    };
+    let Json(first) = page(None).await.unwrap();
+    let Json(second) = page(Some(first.next_cursor.unwrap())).await.unwrap();
+    assert_ne!(
+        first.entities[0].subject_iri,
+        second.entities[0].subject_iri
+    );
+    let Json(other) = entities(Ulid::nil().to_string()).await.unwrap();
+    assert!(other.entities.is_empty());
 
     let (_, Json(conforming)) = search_metadata(
         State(test.state.clone()),
