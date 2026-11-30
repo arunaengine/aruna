@@ -28,6 +28,7 @@ pub mod iceberg;
 pub mod identifiers;
 pub mod info;
 pub mod install_changes;
+pub mod inventory;
 pub mod link_routes;
 pub mod management_relay;
 pub mod metadata;

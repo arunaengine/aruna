@@ -9,6 +9,7 @@ use crate::auth::{
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::user_origin;
 use crate::routes::git::location::StorageLocationRequest;
+use crate::routes::inventory::InventoryQuery;
 use crate::routes::plugin_installs::{refuse_plugin_account, refuse_plugin_role};
 use crate::routes::storage::objects::object_page;
 use crate::server::state::ServerState;
@@ -200,6 +201,8 @@ pub struct GroupMemberResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct GroupMembersResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub members: Vec<GroupMemberResponse>,
 }
 
@@ -1432,25 +1435,26 @@ pub(crate) async fn run_group_usage(
     path = "/access/groups/{id}/members",
     tag = "access/groups",
     summary = "List the members of a group",
-    description = r#"Returns every member of a group with the roles that assign them.
+    description = r#"Lists the members of a group with the roles that assign them.
 
 **Authentication**: realm bearer token without path restrictions, and membership in the group; the
 member list is never exposed to a non-member.
 
 **Behavior**
-- The whole membership comes back in one response, sorted by user id, with each member's roles
-  sorted by role name.
+- With no query parameters the complete roster is returned. Otherwise each page inspects up to
+  `limit` members in user id order. The filter matches names and ids on that page. An empty
+  filtered page can have a continuation.
 - A role that applies to everyone contributes no member here, since the principal standing for
   everyone is not a user.
 - `admin` is true when the member's roles grant WRITE on the group's `/{realm}/g/{group}/admin`
   path and no role denies it. Service accounts are listed like any other member.
 - Display names are resolved from the realm's user directory as a best effort: a member without a
   resolvable record is returned with a null name instead of failing the listing."#,
-    params(("id" = String, Path, description = "Group id as a 26-character ULID")),
+    params(("id" = String, Path, description = "Group id as a 26-character ULID"), InventoryQuery),
     responses(
         (
             status = 200,
-            description = "Every member of the group with their roles; a name is null when the user directory cannot resolve it",
+            description = "The listed members with their roles; a name is null when the user directory cannot resolve it",
             body = GroupMembersResponse,
             example = json!({
                 "members": [
@@ -1473,7 +1477,8 @@ member list is never exposed to a non-member.
                 ]
             })
         ),
-        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller is not a member of the group", body = ErrorResponse)
+        (status = 403, description = "Token is path-restricted or belongs to another realm, or the caller is not a member of the group", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -1481,10 +1486,11 @@ pub async fn list_group_members(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,
     Path(group_id): Path<String>,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<GroupMembersResponse>)> {
     Ok((
         StatusCode::OK,
-        Json(run_group_members(&state, auth, &group_id).await?),
+        Json(member_page(&state, auth, &group_id, &page).await?),
     ))
 }
 
@@ -1493,6 +1499,15 @@ pub(crate) async fn run_group_members(
     auth: Option<AuthContext>,
     group_id: &str,
 ) -> ServerResult<GroupMembersResponse> {
+    member_page(state, auth, group_id, &InventoryQuery::default()).await
+}
+
+async fn member_page(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    group_id: &str,
+    page: &InventoryQuery,
+) -> ServerResult<GroupMembersResponse> {
     let auth = require_unrestricted_auth(state, auth)?;
     let group_id = parse_group_id(group_id)?;
     let (_, auth_doc) = load_group(state, group_id).await?;
@@ -1500,7 +1515,7 @@ pub(crate) async fn run_group_members(
         return Err(ServerError::Forbidden);
     }
 
-    let mut roles_by_user: HashMap<UserId, Vec<GroupRoleResponse>> = HashMap::new();
+    let mut roles_by_user: HashMap<UserId, Vec<_>> = HashMap::new();
     for (role_id, role) in &auth_doc.roles {
         for user in &role.assigned_users {
             if user.is_nil() {
@@ -1509,18 +1524,28 @@ pub(crate) async fn run_group_members(
             roles_by_user
                 .entry(*user)
                 .or_default()
-                .push(GroupRoleResponse {
-                    role_id: role_id.to_string(),
-                    name: role.name.clone(),
-                });
+                .push((role_id, &role.name));
         }
     }
 
-    let names = resolve_member_names(state, roles_by_user.keys().copied().collect()).await;
-    let mut members: Vec<GroupMemberResponse> = roles_by_user
+    let mut users: Vec<_> = roles_by_user.into_iter().collect();
+    let next_cursor = if page.limit.is_some() || page.cursor.is_some() || page.q.is_some() {
+        page.page(&mut users, |row| row.0.to_string())?
+    } else {
+        None
+    };
+    let names = resolve_member_names(state, users.iter().map(|row| row.0).collect()).await;
+    let mut members: Vec<GroupMemberResponse> = users
         .into_iter()
         .map(|(user_id, mut roles)| {
-            roles.sort_by(|a, b| a.name.cmp(&b.name));
+            roles.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+            let roles = roles
+                .into_iter()
+                .map(|(id, name)| GroupRoleResponse {
+                    role_id: id.to_string(),
+                    name: name.clone(),
+                })
+                .collect();
             GroupMemberResponse {
                 admin: auth_doc.is_admin(auth.realm_id, user_id),
                 name: names.get(&user_id).cloned(),
@@ -1531,7 +1556,11 @@ pub(crate) async fn run_group_members(
         .collect();
     members.sort_by(|a, b| a.user_id.cmp(&b.user_id));
 
-    Ok(GroupMembersResponse { members })
+    members.retain(|row| page.matches(&[&row.user_id, row.name.as_deref().unwrap_or_default()]));
+    Ok(GroupMembersResponse {
+        members,
+        next_cursor,
+    })
 }
 
 /// Best-effort name lookup: a resolve failure leaves every member unnamed
