@@ -471,8 +471,11 @@ fn job_states_mapped() {
     };
     let node = iroh::SecretKey::from_bytes(&[6; 32]).public();
     let job_id = JobId::from_bytes([7; 16]);
+    let auth = spec.auth_context.clone();
     let payload = JobPayload::Staging(spec);
     let mut record = JobRecord::new(job_id, payload, user_id, node, 1, 1, None);
+    assert!(staging_job_visible(&record, &auth, Some("imports")));
+    assert!(!staging_job_visible(&record, &auth, Some("other")));
     let expected = [
         (JobState::Queued, "queued"),
         (JobState::Claimed, "queued"),

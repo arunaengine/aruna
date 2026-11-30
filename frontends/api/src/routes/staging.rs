@@ -84,6 +84,7 @@ const MAX_JOB_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct StagingJobQuery {
+    pub bucket: Option<String>,
     pub limit: Option<usize>,
     pub cursor: Option<String>,
 }
@@ -976,6 +977,7 @@ exactly the same restrictions.
 - Progress and per-object errors come from the runner's last checkpoint, so a running job's counts
   trail the work and a job that has not started reports the queued phase with zero progress."#,
     params(
+        ("bucket" = Option<String>, Query, description = "Exact target bucket name, filtered before paging"),
         ("limit" = Option<usize>, Query, description = "Page size; defaults to 50 when absent or zero and is capped at 200"),
         ("cursor" = Option<String>, Query, description = "Opaque `next_cursor` from the previous page, passed back unchanged; omit for the first page")
     ),
@@ -1026,7 +1028,7 @@ pub async fn list_staging_jobs(
         .min(MAX_JOB_LIMIT);
     let (records, next_cursor) =
         list_owned_jobs(&state.get_ctx(), auth.user_id, cursor, limit, |record| {
-            matches!(record.payload, JobPayload::Staging(_)) && staging_job_visible(record, &auth)
+            staging_job_visible(record, &auth, query.bucket.as_deref())
         })
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
@@ -1124,7 +1126,7 @@ pub async fn get_staging_job(
     )
     .await
     .map_err(crate::jobs::map_job_route)?
-    .filter(|(record, _)| staging_job_visible(record, &auth))
+    .filter(|(record, _)| staging_job_visible(record, &auth, None))
     .ok_or(ServerError::NotFound)?;
     Ok((
         StatusCode::OK,
@@ -1345,11 +1347,12 @@ fn ensure_batch_capacity(current: usize, additional: usize, limit: usize) -> Ser
     Ok(())
 }
 
-fn staging_job_visible(record: &JobRecord, auth: &AuthContext) -> bool {
+fn staging_job_visible(record: &JobRecord, auth: &AuthContext, bucket: Option<&str>) -> bool {
     let JobPayload::Staging(spec) = &record.payload else {
         return false;
     };
-    auth.path_restrictions.is_none() || spec.auth_context == *auth
+    bucket.is_none_or(|bucket| spec.bucket == bucket)
+        && (auth.path_restrictions.is_none() || spec.auth_context == *auth)
 }
 
 /// The staging view of a job state; states outside the collapsed four keep their job name.
