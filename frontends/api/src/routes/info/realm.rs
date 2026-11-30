@@ -165,8 +165,9 @@ token of another realm or one this node cannot validate, the response is the pub
 - Liveness is a separate, deliberately conservative signal: presence is resolved through a bounded
   realm lookup with a four second budget, and if that lookup is stale, times out or fails, only this
   node counts as present. `present` true with `connection_status` `connected` means the peer was
-  confirmed live just now; `configured` means no fresh confirmation, which is not evidence that the
-  peer is down.
+  confirmed live just now. `configured` means a fresh lookup answered without the peer, which is
+  not evidence that the peer is down. `unknown` means the lookup was stale, timed out or failed, so
+  nothing is known about the peer.
 - A `user` node is a device and publishes no presence at all, so `present` is always false. That is
   the absence of a signal, never a report that the device is down. A device is instead reported
   from what this node itself saw: `last_seen_ms` is when it last reached this node over an

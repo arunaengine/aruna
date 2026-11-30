@@ -1913,18 +1913,18 @@ async fn rejects_zero_limits() {
 
 #[test]
 fn stale_keeps_local() {
-    // A bounded-stale snapshot may not report a remote peer as connected.
+    // A bounded-stale snapshot is no answer, so it may not report a remote peer as connected.
     let local = iroh::SecretKey::from_bytes(&[41u8; 32]).public();
     let remote = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
     let nodes = HashMap::from([(remote, 2)]);
 
-    let fresh = presence_nodes(RealmPresence::new(nodes.clone(), false), local, 1);
+    let fresh = presence_nodes(RealmPresence::new(nodes.clone(), false), local, 1).unwrap();
     assert!(fresh.contains(&remote) && fresh.contains(&local));
     let expired = presence_nodes(RealmPresence::new(nodes.clone(), false), local, 2);
-    assert_eq!(expired, HashSet::from([local]));
+    assert_eq!(expired, Some(HashSet::from([local])));
 
     let stale = presence_nodes(RealmPresence::new(nodes, true), local, 1);
-    assert_eq!(stale, HashSet::from([local]));
+    assert_eq!(stale, None);
 }
 
 #[tokio::test]
@@ -1978,6 +1978,33 @@ async fn unresolved_peer_unknown() {
             assert_eq!(entry.present, present);
         }
     }
+
+    // An answered lookup without the peer leaves it configured; no answer leaves it unknown.
+    for (lookup, status) in [
+        (
+            Some(HashSet::from([local])),
+            RealmConnectionStatus::Configured,
+        ),
+        (None, RealmConnectionStatus::Unknown),
+    ] {
+        let nodes = map_realm_nodes(
+            &state,
+            &config,
+            lookup,
+            BTreeMap::new(),
+            &BTreeMap::new(),
+            &aruna_ops_identity::realm::node_name::NodeDisplays::default(),
+            0,
+        );
+        for node in nodes {
+            let (expected, present) = match node.node_id == local.to_string() {
+                true => (RealmConnectionStatus::Connected, true),
+                false => (status, false),
+            };
+            assert_eq!(node.connection_status, expected);
+            assert_eq!(node.present, present);
+        }
+    }
 }
 
 #[tokio::test]
@@ -2005,7 +2032,7 @@ async fn device_never_connected() {
     let nodes = map_realm_nodes(
         &state,
         &config,
-        present,
+        Some(present),
         BTreeMap::new(),
         &BTreeMap::new(),
         &aruna_ops_identity::realm::node_name::NodeDisplays::default(),
@@ -2057,7 +2084,7 @@ async fn reports_device_seen() {
     let nodes = map_realm_nodes(
         &state,
         &config,
-        HashSet::new(),
+        Some(HashSet::new()),
         BTreeMap::new(),
         &contacts,
         &aruna_ops_identity::realm::node_name::NodeDisplays::default(),
