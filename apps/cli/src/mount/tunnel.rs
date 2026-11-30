@@ -134,12 +134,27 @@ pub async fn start_tunnel(config: TunnelConfig) -> Result<TunnelHandle, CliError
     if config.bearer_token.trim().is_empty() {
         return Err(CliError::NotSignedIn);
     }
-    let ws_url = tunnel_url(&config.api_base, config.read_only)?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.bind_port)).await?;
+    refreshing_tunnel(
+        &config.api_base,
+        config.bind_port,
+        config.read_only,
+        move || Ok(config.bearer_token.clone()),
+    )
+    .await
+}
+
+pub(crate) async fn refreshing_tunnel(
+    base: &str,
+    port: u16,
+    read_only: bool,
+    load_token: impl Fn() -> Result<String, CliError> + Send + Sync + 'static,
+) -> Result<TunnelHandle, CliError> {
+    let ws_url = tunnel_url(base, read_only)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let local_addr = listener.local_addr()?;
     let shutdown = CancellationToken::new();
     let task_shutdown = shutdown.clone();
-    let token = config.bearer_token;
+    let load_token = std::sync::Arc::new(load_token);
 
     let task = tokio::spawn(async move {
         let connections = TaskTracker::new();
@@ -157,9 +172,19 @@ pub async fn start_tunnel(config: TunnelConfig) -> Result<TunnelHandle, CliError
             };
             let _ = socket.set_nodelay(true);
             let url = ws_url.clone();
-            let bearer = token.clone();
+            let load_token = load_token.clone();
             let connection_stop = task_shutdown.clone();
             connections.spawn(async move {
+                let bearer = tokio::select! {
+                    _ = connection_stop.cancelled() => return,
+                    result = tokio::task::spawn_blocking(move || load_token()) => match result {
+                        Ok(Ok(token)) => token,
+                        _ => {
+                            eprintln!("warning: cannot load SMB tunnel bearer token; sign in again");
+                            return;
+                        }
+                    }
+                };
                 if let Err(error) = bridge_stream(socket, &url, &bearer, connection_stop).await {
                     eprintln!("warning: SMB tunnel connection ended: {error}");
                 }
@@ -326,6 +351,32 @@ mod tests {
         assert!(tunnel_url("http://10.0.0.5:8080", false).is_err());
         assert!(tunnel_url("http://0.0.0.0:8080", false).is_err());
         assert!(tunnel_url("ftp://node.example", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn reloads_reconnect_token() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let generation = AtomicUsize::new(0);
+        let tunnel = refreshing_tunnel(&base, 0, false, move || {
+            Ok(generation.fetch_add(1, Ordering::SeqCst).to_string())
+        })
+        .await
+        .unwrap();
+        for expected in ["Bearer 0", "Bearer 1"] {
+            let _client = TcpStream::connect(tunnel.local_addr()).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ws =
+                tokio_tungstenite::accept_hdr_async(socket, |req: &Request, res: Response| {
+                    assert_eq!(req.headers()[AUTHORIZATION], expected);
+                    Ok(res)
+                })
+                .await
+                .unwrap();
+        }
+        tunnel.stop().await;
     }
 
     #[tokio::test]
