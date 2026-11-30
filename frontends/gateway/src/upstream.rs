@@ -67,12 +67,18 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    pub fn new(bases: Vec<String>, key: String) -> Result<Self, GatewayError> {
+    pub fn new(mut bases: Vec<String>, key: String) -> Result<Self, GatewayError> {
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| GatewayError::Settings(error.to_string()))?;
+        for base in &mut bases {
+            base.truncate(base.trim_end_matches('/').len());
+            if url::Url::parse(base).is_ok_and(|url| url.path() == "/") {
+                base.push_str("/api/v1");
+            }
+        }
         Ok(Self { client, bases, key })
     }
 
@@ -83,9 +89,8 @@ impl Upstream {
     /// A request to `path` on node `node`, carrying the edge key.
     pub fn request(&self, node: usize, method: Method, path: &str) -> RequestBuilder {
         let base = self.bases.get(node).map(String::as_str).unwrap_or_default();
-        let base = base.trim_end_matches('/');
         self.client
-            .request(method, format!("{base}/api/v1{path}"))
+            .request(method, format!("{base}{path}"))
             .header("x-aruna-edge-key", &self.key)
     }
 
@@ -132,13 +137,22 @@ mod tests {
 
     #[test]
     fn mounts_edge_requests() {
-        let upstream = Upstream::new(vec!["http://aruna:3000/".into()], "test".into()).unwrap();
+        let bases = vec![
+            "http://aruna:3000/".into(),
+            "https://node.example/api/v1/".into(),
+        ];
+        let upstream = Upstream::new(bases, "test".into()).unwrap();
         let path = Upstream::with_query("/edge/v1/notices", &[("after", "a+b")]);
-        let request = upstream.request(0, Method::GET, &path).build().unwrap();
-        assert_eq!(
-            request.url().as_str(),
-            "http://aruna:3000/api/v1/edge/v1/notices?after=a%2Bb"
-        );
-        assert_eq!(request.headers()["x-aruna-edge-key"], "test");
+        for (node, origin) in ["http://aruna:3000", "https://node.example"]
+            .into_iter()
+            .enumerate()
+        {
+            let request = upstream.request(node, Method::GET, &path).build().unwrap();
+            assert_eq!(
+                request.url().as_str(),
+                format!("{origin}/api/v1/edge/v1/notices?after=a%2Bb")
+            );
+            assert_eq!(request.headers()["x-aruna-edge-key"], "test");
+        }
     }
 }
