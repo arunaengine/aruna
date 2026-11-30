@@ -111,6 +111,32 @@ async fn matcher_and_replay() {
     .unwrap();
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].reason, "applets_disabled");
+    for n in 1..=105 {
+        let mut row = kept[0].clone();
+        row.event_id = Ulid::from(n);
+        env.write_row(
+            aruna_core::keyspaces::AUTOMATIONS_KEYSPACE,
+            aruna_core::automation::keys::kept_key(auto.automation_id, row.event_id),
+            row.to_bytes().unwrap(),
+        )
+        .await;
+    }
+    let first = drive(
+        ListEventsOperation::new(&env.owner, auto.automation_id, env.node, 100).window(None),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.len(), 101);
+    let last = first[99].event_id;
+    let second = drive(
+        ListEventsOperation::new(&env.owner, auto.automation_id, env.node, 100).window(Some(last)),
+        &env.ctx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.first().unwrap().event_id, first[100].event_id);
+    assert_eq!(second.len(), 6);
     env.set_features(true, true).await;
     let replayed = drive(
         StartEventsOperation::new(
