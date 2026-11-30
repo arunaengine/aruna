@@ -225,6 +225,16 @@ pub async fn table_files(
     })
 }
 
+pub(crate) fn check_job_target(metadata: &TableMetadata) -> Result<(), QueryError> {
+    if metadata.format_version() != FormatVersion::V2 {
+        return Err(invalid("table jobs commit to format version 2 tables"));
+    }
+    if !metadata.default_partition_spec().is_unpartitioned() {
+        return Err(invalid("table jobs commit to unpartitioned tables"));
+    }
+    Ok(())
+}
+
 /// The table at `input`'s metadata file, reading every file through `store`.
 pub(crate) async fn open_table(
     store: Arc<dyn ObjectStore>,
@@ -275,6 +285,60 @@ mod tests {
             "0198a5b2-7c1e-7000-8000-000000000001"
         );
         assert_eq!(metadata.location(), LOCATION);
+    }
+
+    #[tokio::test]
+    async fn refuses_partitioned_jobs() {
+        use aruna_core::query::{InputTable, JobPlan};
+        use object_store::ObjectStoreExt;
+        use object_store::memory::InMemory;
+        use object_store::path::Path;
+
+        let request = r#"{"name":"events","schema":{"type":"struct","schema-id":0,"fields":[
+            {"id":1,"name":"id","required":true,"type":"long"}]},
+            "partition-spec":{"spec-id":0,"fields":[
+            {"source-id":1,"field-id":1000,"name":"id","transform":"identity"}]}}"#;
+        let uuid = "0198a5b2-7c1e-7000-8000-000000000001";
+        let QueryOutput::Metadata { location, json } =
+            create_table(request, LOCATION, uuid).unwrap()
+        else {
+            panic!("expected table metadata");
+        };
+        let store = Arc::new(InMemory::new());
+        let key = location.strip_prefix("s3://tables/").unwrap();
+        store
+            .put(&Path::from(key), bytes::Bytes::from(json).into())
+            .await
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = store;
+        let stores = move |_: &str| Ok(store.clone());
+        let node = iroh::SecretKey::from_bytes(&[1; 32]).public();
+        let target = IcebergInput {
+            bucket: "tables".to_string(),
+            metadata_location: location,
+            snapshot_id: None,
+        };
+        let ingest = JobPlan::Ingest {
+            source: InputTable {
+                alias: "input".to_string(),
+                files: Vec::new(),
+                iceberg: None,
+            },
+            target: target.clone(),
+            sort_by: Vec::new(),
+            lookup: Vec::new(),
+            target_bytes: 1,
+        };
+        let compact = JobPlan::Compact {
+            table: target,
+            target_bytes: 1,
+        };
+        for plan in [ingest, compact] {
+            assert!(matches!(
+                crate::plan::plan_job(&stores, node, &plan).await,
+                Err(QueryError::Refused(reason)) if reason.contains("unpartitioned")
+            ));
+        }
     }
 
     #[test]
