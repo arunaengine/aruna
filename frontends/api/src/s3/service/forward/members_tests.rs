@@ -631,6 +631,8 @@ async fn upload_completes_remotely() {
     use s3s::dto::{CompleteMultipartUploadInput, CompletedMultipartUpload, CompletedPart};
     let members = members(3, &["h", "p"], 0).await;
     let key = "k/big";
+    let previous = put(&members, 0, key, b"before completion").await;
+    let (_, head) = read(&members, 1, key).await;
     let upload_id = create_upload(&members, 0, key).await;
     let node = &members.nodes[0];
     let input = UploadPartInput {
@@ -666,7 +668,34 @@ async fn upload_completes_remotely() {
         }),
         ..Default::default()
     };
-    let complete = request(input, Method::POST, members.user_on(0), node.bucket().await);
+    let mut complete = request(
+        input.clone(),
+        Method::POST,
+        members.user_on(0),
+        node.bucket().await,
+    );
+    let wrong = ETag::Strong("wrong".into());
+    complete.input.if_match = Some(ETagCondition::ETag(wrong.clone()));
+    complete
+        .headers
+        .insert("if-match", wrong.to_http_header().unwrap());
+    let error = node
+        .service
+        .complete_multipart_upload(at(complete, key, &upload_query(&upload_id)))
+        .await
+        .unwrap_err();
+    assert_eq!(*error.code(), s3s::S3ErrorCode::PreconditionFailed);
+    assert_eq!(
+        read(&members, 1, key).await.1.version_id.as_deref(),
+        Some(previous.as_str())
+    );
+
+    let mut complete = request(input, Method::POST, members.user_on(0), node.bucket().await);
+    let tag = head.e_tag.unwrap();
+    complete.input.if_match = Some(ETagCondition::ETag(tag.clone()));
+    complete
+        .headers
+        .insert("if-match", tag.to_http_header().unwrap());
     let complete = at(complete, key, &upload_query(&upload_id));
     let output = node
         .service

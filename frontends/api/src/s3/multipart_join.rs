@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum};
+use aruna_core::structs::storage::backend_import::ObjectIfMatch;
 use aruna_core::structs::storage::multipart::MultipartChecksumType;
 use aruna_ops_data::s3::multipart::complete::{CompleteMultipartPart, CompleteUploadResult};
 use s3s::{S3Error, S3ErrorCode, s3_error};
@@ -34,6 +35,7 @@ pub struct CompletionRequest {
     object_size: Option<u64>,
     /// `If-None-Match: *`: a conditional request never joins an unconditional completion.
     create_only: bool,
+    if_match: Option<ObjectIfMatch>,
 }
 
 /// The checksum a CompleteMultipartUpload declares: its algorithm, type and whether the type
@@ -70,11 +72,17 @@ impl CompletionRequest {
             checksum_type_explicit: declared.explicit,
             object_size,
             create_only: false,
+            if_match: None,
         }
     }
 
     pub fn with_create_only(mut self, create_only: bool) -> Self {
         self.create_only = create_only;
+        self
+    }
+
+    pub fn with_if_match(mut self, if_match: Option<ObjectIfMatch>) -> Self {
+        self.if_match = if_match;
         self
     }
 }
@@ -202,6 +210,7 @@ mod tests {
             })
             .unwrap();
         for other in [
+            request().with_if_match(Some(ObjectIfMatch::Any)),
             CompletionRequest::new(
                 &[part("def")],
                 &[],

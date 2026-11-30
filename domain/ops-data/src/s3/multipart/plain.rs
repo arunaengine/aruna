@@ -214,16 +214,15 @@ impl CompleteUploadOperation {
         self.call(CompleteUploadState::WriteIntent, fence)
     }
 
-    /// The guard a recovery of this upload's file must still hold: a create-only completion
-    /// takes only a new key.
+    /// The destination preconditions that import recovery must also enforce.
     fn write_condition(&self) -> WritePrecondition {
         WritePrecondition {
             create_only: self.create_only,
-            if_match: None,
+            if_match: self.if_match.clone(),
         }
     }
 
-    /// The intent of a refused create-only completion, which recovery never registers.
+    /// The intent of a refused completion, which recovery never registers.
     pub(super) fn refused_intent(&self) -> Option<WriteIntent> {
         let target = self
             .plain
@@ -242,7 +241,7 @@ impl CompleteUploadOperation {
         })
     }
 
-    /// Marks the intents of a refused create-only completion refused on disk before the
+    /// Marks the intents of a refused completion refused on disk before the
     /// refusal answers, as a refused plain write does; `None` when it recorded none.
     pub(super) fn mark_refused_intent(&mut self) -> Option<Turn> {
         let rule = self.rule_key()?;
@@ -289,7 +288,10 @@ impl CompleteUploadOperation {
             Ok(Fenced::Written) => self.call(CompleteUploadState::SyncRefusedIntent, IoCall::Sync),
             Ok(Fenced::RuleGone) => {
                 self.state = CompleteUploadState::Error;
-                Err(CompleteUploadError::ObjectExists)
+                Err(self
+                    .refusal
+                    .take()
+                    .unwrap_or(CompleteUploadError::InvalidOperationState))
             }
             Err(error) => {
                 self.state = CompleteUploadState::Error;
@@ -398,6 +400,9 @@ impl CompleteUploadOperation {
     /// charge; other content under the version id is a conflict.
     pub(super) fn registered_read(&mut self, value: Option<Value>) -> Turn {
         let Some(value) = value else {
+            if let Some(error) = self.refusal.take() {
+                return Err(error);
+            }
             self.registered = false;
             return self.writer_trail();
         };
