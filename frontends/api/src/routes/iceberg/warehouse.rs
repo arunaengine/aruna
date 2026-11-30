@@ -255,7 +255,7 @@ impl<'a> Warehouse<'a> {
         let mut continuation = query.position(&self.bucket, &prefix)?;
         let size = match (query.page_size, query.page_token) {
             (Some(0), _) => return Err(IcebergError::bad("pageSize must be positive")),
-            (Some(size), _) => Some(size),
+            (Some(size), _) => Some(size.min(ListBucketOperation::DEFAULT_MAX_KEYS)),
             (None, Some(_)) => Some(ListBucketOperation::DEFAULT_MAX_KEYS),
             (None, None) => None,
         };
