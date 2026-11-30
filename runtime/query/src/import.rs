@@ -407,3 +407,210 @@ fn sorted(rows: RecordBatch, sort_by: &[String]) -> Result<RecordBatch, QueryErr
     let order = lexsort_to_indices(&keys, None).map_err(failed)?;
     take_record_batch(&rows, &order).map_err(failed)
 }
+
+#[cfg(test)]
+mod tests {
+    use aruna_core::query::QueryTask;
+    use datafusion::arrow::array::{AsArray, Int32Array, StringArray};
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+
+    const CSV: &[u8] = b"id,name,\n2,b,x\n1,a,\n";
+
+    fn convert_task(data: &[u8], format: FileFormat, target: Option<String>) -> QueryTask {
+        QueryTask::ConvertTabular {
+            data: data.to_vec(),
+            format,
+            compression: FileCompression::None,
+            sheet: None,
+            has_header: true,
+            target_schema_json: target,
+            column_overrides: Vec::new(),
+            sort_by: vec!["id".into()],
+            lookup: vec!["id".into()],
+        }
+    }
+
+    fn converted(output: QueryOutput) -> (String, Vec<RecordBatch>, u64) {
+        let QueryOutput::ConvertedParquet {
+            schema_json,
+            parquet_bytes,
+            row_count,
+            ..
+        } = output
+        else {
+            panic!("no conversion");
+        };
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet_bytes));
+        let batches = reader
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        (schema_json, batches, row_count)
+    }
+
+    #[tokio::test]
+    async fn previews_text_files() {
+        let task = QueryTask::PreviewTabular {
+            data: b"a\tb\n1\tx\n2\ty\n3\tz\n".to_vec(),
+            format: FileFormat::Tsv,
+            compression: FileCompression::None,
+            sheet: None,
+            has_header: true,
+            sample_rows: 2,
+        };
+        let output = run(&SessionContext::new(), &task).await.unwrap();
+        let QueryOutput::TabularPreview {
+            columns,
+            row_count,
+            rows,
+            sheets,
+            ..
+        } = output
+        else {
+            panic!("no preview");
+        };
+        assert_eq!((row_count, rows.len(), sheets.len()), (3, 2, 0));
+        assert_eq!(columns[0].iceberg_type, "long");
+        assert_eq!(columns[1].iceberg_type, "string");
+        assert_eq!(rows[0], serde_json::json!({ "a": 1, "b": "x" }));
+    }
+
+    #[tokio::test]
+    async fn previews_arrow_files() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let ids = Arc::new(Int32Array::from(vec![4, 5]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![ids]).unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            datafusion::arrow::ipc::writer::FileWriter::try_new(&mut data, &schema).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        let task = QueryTask::PreviewTabular {
+            data,
+            format: FileFormat::ArrowIpc,
+            compression: FileCompression::None,
+            sheet: None,
+            has_header: true,
+            sample_rows: 5,
+        };
+        let output = run(&SessionContext::new(), &task).await.unwrap();
+        let QueryOutput::TabularPreview {
+            row_count, columns, ..
+        } = output
+        else {
+            panic!("no preview");
+        };
+        assert_eq!((row_count, columns[0].iceberg_type.as_str()), (2, "int"));
+    }
+
+    #[tokio::test]
+    async fn converts_new_tables() {
+        let task = convert_task(CSV, FileFormat::Csv, None);
+        let (schema, batches, rows) = converted(run(&SessionContext::new(), &task).await.unwrap());
+        assert_eq!(rows, 2);
+        let schema: iceberg::spec::Schema = serde_json::from_str(&schema).unwrap();
+        let names: Vec<_> = (schema.as_struct().fields().iter())
+            .map(|field| (field.id, field.name.clone()))
+            .collect();
+        assert_eq!(
+            names,
+            [(1, "id".into()), (2, "name".into()), (3, "col_3".into())]
+        );
+        let ids = batches[0].column(0).as_primitive::<Int64Type>();
+        assert_eq!(ids.values(), &[1, 2]);
+        let field = batches[0].schema().field(0).clone();
+        assert_eq!(
+            field.metadata().get("PARQUET:field_id").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn appends_cast_columns() {
+        let target = serde_json::json!({ "type": "struct", "schema-id": 0, "fields": [
+            { "id": 1, "name": "id", "required": true, "type": "int" },
+            { "id": 2, "name": "site", "required": false, "type": "string" }
+        ]})
+        .to_string();
+        let task = convert_task(b"id\n5\n3\n", FileFormat::Csv, Some(target.clone()));
+        let (_, batches, rows) = converted(run(&SessionContext::new(), &task).await.unwrap());
+        assert_eq!(rows, 2);
+        let ids = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(ids.values(), &[3, 5]);
+        assert_eq!(batches[0].column(1).null_count(), 2);
+        let refusals: [&[u8]; 3] = [b"site\nx\n", b"id,other\n1,2\n", b"id\nabc\n"];
+        for data in refusals {
+            let task = convert_task(data, FileFormat::Csv, Some(target.clone()));
+            let refused = run(&SessionContext::new(), &task).await;
+            assert!(
+                matches!(refused, Err(QueryError::Refused(_))),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn converts_workbooks() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![9, 4])),
+                Arc::new(StringArray::from(vec!["i", "d"])),
+            ],
+        )
+        .unwrap();
+        let workbook = crate::xlsx::write_all(&schema, &[batch]).unwrap();
+        let task = convert_task(&workbook, FileFormat::Xlsx, None);
+        let (_, batches, rows) = converted(run(&SessionContext::new(), &task).await.unwrap());
+        assert_eq!(rows, 2);
+        assert_eq!(
+            batches[0].column(0).as_primitive::<Int64Type>().values(),
+            &[4, 9]
+        );
+        assert_eq!(batches[0].column(1).as_string::<i32>().value(0), "d");
+    }
+
+    #[tokio::test]
+    async fn reads_compressed_overrides() {
+        let task = convert_task(b"", FileFormat::Csv, None);
+        let refused = run(&SessionContext::new(), &task).await;
+        assert!(matches!(refused, Err(QueryError::Refused(_))));
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gzip, CSV).unwrap();
+        let task = QueryTask::ConvertTabular {
+            data: gzip.finish().unwrap(),
+            format: FileFormat::Csv,
+            compression: FileCompression::Gzip,
+            sheet: None,
+            has_header: true,
+            target_schema_json: None,
+            column_overrides: vec![ColumnOverride {
+                name: "id".into(),
+                iceberg_type: Some("int".into()),
+                nullable: Some(false),
+            }],
+            sort_by: Vec::new(),
+            lookup: Vec::new(),
+        };
+        let (schema, _, rows) = converted(run(&SessionContext::new(), &task).await.unwrap());
+        assert_eq!(rows, 2);
+        assert!(
+            schema.contains(r#""required":true,"type":"int""#),
+            "{schema}"
+        );
+    }
+}
