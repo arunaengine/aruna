@@ -7,6 +7,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aruna_clock::unix_timestamp_secs;
 use aruna_core::admin_documents::AdminDocumentEvent;
 use aruna_core::effects::{DhtEffect, DhtGetOptions, NetEffect, StreamEffect};
 use aruna_core::errors::{DhtError, StreamError};
@@ -23,7 +24,6 @@ use aruna_core::structs::storage::distribution::delegation::{Delegation, SignedD
 use aruna_core::structs::storage::distribution::snapshot::{SignedSnapshot, SnapshotClaim};
 use aruna_core::structs::storage::distribution::statement::{SignedStatement, StatementClaim};
 use aruna_core::structs::storage::read_grant::{ReadGrant, SignedGrant};
-use aruna_core::time::unix_timestamp_secs;
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokio::sync::Notify;
