@@ -21,7 +21,7 @@ use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_local_document,
 };
 use aruna_ops_data::metadata::delete_document::DeleteDocumentOperation;
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use ulid::Ulid;
 
 use crate::convergence;
@@ -227,25 +227,27 @@ async fn create_document(
     document_id: Ulid,
     index: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: node.net.node_id(),
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: format!("{CONVERGE_PATH}/{index}"),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: format!("Converge {index}"),
-                description: "convergence test".to_string(),
-                date_published: "2026-07-07".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: node.net.node_id(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: format!("{CONVERGE_PATH}/{index}"),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: format!("Converge {index}"),
+            description: "convergence test".to_string(),
+            date_published: "2026-07-07".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    drive_retry(
+        || CreateDocumentOperation::new(config.clone()),
         node.context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?;
     Ok(())

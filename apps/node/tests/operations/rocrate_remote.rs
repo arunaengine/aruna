@@ -54,7 +54,7 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use aruna_rdf_graph::GraphHandle;
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive_retry};
 use aruna_runner::jobs::context::JobContext;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage::worker::FjallStorage;
@@ -562,20 +562,22 @@ async fn create_document(
     document_id: Ulid,
     jsonld: String,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: node.net.node_id(),
-                user_id: owner,
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: DOC_PATH.to_string(),
-            public: false,
-            payload: CreateDocumentPayload::RoCrate { jsonld },
-        }),
+    let config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: node.net.node_id(),
+            user_id: owner,
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: DOC_PATH.to_string(),
+        public: false,
+        payload: CreateDocumentPayload::RoCrate { jsonld },
+    };
+    drive_retry(
+        || CreateDocumentOperation::new(config.clone()),
         node.context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?;
     replay_event_log(node.context.as_ref()).await?;

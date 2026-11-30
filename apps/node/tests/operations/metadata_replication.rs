@@ -55,7 +55,7 @@ use aruna_ops_identity::realm::announce_presence::{
 use aruna_ops_identity::realm::get_nodes::GetNodesOperation;
 use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPlacementMutation};
 use aruna_ops_identity::sync::shard_placement::sort_node_ids;
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use aruna_runner::testing::send_metadata_effect;
 use aruna_test_harness::documents::read_outbox_records;
 use aruna_test_harness::documents::reconcile_topics;
@@ -122,25 +122,27 @@ async fn creation_reaches_holders() -> Result<(), Box<dyn std::error::Error>> {
     let visible_nodes = drive(GetNodesOperation::new(realm_id), nodes[0].context.as_ref()).await?;
     assert_eq!(visible_nodes.len(), 3);
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: "datasets/bootstrap".to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Bootstrap Dataset".to_string(),
-                description: "Replicated metadata".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: nodes[0].net.node_id(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: "datasets/bootstrap".to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Bootstrap Dataset".to_string(),
+            description: "Replicated metadata".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?
     .record;
@@ -173,25 +175,27 @@ async fn replan_reaches_replacement() -> Result<(), Box<dyn std::error::Error>> 
         document_path,
     );
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: document_path.to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Replan Holder Refresh".to_string(),
-                description: "Replacement holder index convergence".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: nodes[0].net.node_id(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: document_path.to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Replan Holder Refresh".to_string(),
+            description: "Replacement holder index convergence".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?
     .record;
@@ -426,25 +430,27 @@ async fn seed_and_update(
     document_id: Ulid,
     document_path: &str,
 ) -> Result<(PlacementRef, Vec<aruna_core::id::NodeId>, Ulid), Box<dyn std::error::Error>> {
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: document_path.to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Draining Flush".to_string(),
-                description: "Draining flush regression".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: nodes[0].net.node_id(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: document_path.to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Draining Flush".to_string(),
+            description: "Draining flush regression".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?
     .record;
@@ -610,25 +616,27 @@ async fn remote_origin_converges() -> Result<(), Box<dyn std::error::Error>> {
     // the id never hashes the origin out of its own bucket: the create converges.
     let document_id = mint_local(&config, origin, realm_id, group_id, document_path);
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: origin,
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: document_path.to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Off Hash Origin".to_string(),
-                description: "Created on a node outside the hashed bucket".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: origin,
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: document_path.to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Off Hash Origin".to_string(),
+            description: "Created on a node outside the hashed bucket".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?
     .record;
@@ -659,25 +667,27 @@ async fn updates_apply_locally() -> Result<(), Box<dyn std::error::Error>> {
         "datasets/propagation",
     );
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: Actor {
-                node_id: nodes[0].net.node_id(),
-                user_id: UserId::local(Ulid::generate(), realm_id),
-                realm_id,
-            },
-            group_id,
-            document_id,
-            document_path: "datasets/propagation".to_string(),
-            public: false,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Initial Dataset".to_string(),
-                description: "Initial description".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: Actor {
+            node_id: nodes[0].net.node_id(),
+            user_id: UserId::local(Ulid::generate(), realm_id),
+            realm_id,
+        },
+        group_id,
+        document_id,
+        document_path: "datasets/propagation".to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Initial Dataset".to_string(),
+            description: "Initial description".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?;
 
@@ -812,21 +822,23 @@ async fn long_history() -> Result<(), Box<dyn std::error::Error>> {
         user_id: UserId::local(Ulid::from_parts(7, 7), realm_id),
         realm_id,
     };
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: actor(&nodes[0]),
-            group_id,
-            document_id,
-            document_path: "datasets/long-history".to_string(),
-            public: false,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Long history".to_string(),
-                description: "More edits than one history window".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: actor(&nodes[0]),
+        group_id,
+        document_id,
+        document_path: "datasets/long-history".to_string(),
+        public: false,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Long history".to_string(),
+            description: "More edits than one history window".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?;
     wait_metadata_state(

@@ -561,7 +561,9 @@ pub(super) fn old_stated(value: &[u8]) -> Option<Stated> {
 /// An alpha.134 envelope: its job payload has no backend name yet, so `ExecutionSpec` is read
 /// with the fields alpha.134 stored.
 fn old_envelope<T: Serialize + DeserializeOwned>(value: &[u8]) -> Option<T> {
-    exact::<T>(value).or_else(|| session_refs::decode::<T>(value, compute::UNNAMED).ok())
+    exact::<T>(value)
+        .or_else(|| session_refs::decode::<T>(value, compute::UNNAMED).ok())
+        .or_else(|| session_refs::decode::<T>(value, compute::UNNAMED_PRE_GPU).ok())
 }
 
 #[cfg(test)]

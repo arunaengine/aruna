@@ -60,7 +60,7 @@ use aruna_ops_identity::realm::set_policies::{
 };
 use aruna_ops_identity::sync::outbox::record::outbox_key;
 use aruna_ops_identity::sync::outbox::record::{new_identified_record, write_outbox_effect};
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use aruna_test_harness::documents::read_outbox_record;
 use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
@@ -762,21 +762,23 @@ async fn nonholder_resolves_document() -> Result<(), Box<dyn std::error::Error>>
     )?
     .as_ulid();
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: actor.clone(),
-            group_id,
-            document_id,
-            document_path: "datasets/nonholder".to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Non Holder".to_string(),
-                description: "Resolvable from outside its bucket".to_string(),
-                date_published: "2026-01-01".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: actor.clone(),
+        group_id,
+        document_id,
+        document_path: "datasets/nonholder".to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Non Holder".to_string(),
+            description: "Resolvable from outside its bucket".to_string(),
+            date_published: "2026-01-01".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?
     .record;

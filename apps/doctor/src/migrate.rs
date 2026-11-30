@@ -5,28 +5,29 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use aruna_core::applet::record::{Applet, record_prefix as applet_record_prefix};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::federation::FederationSettings;
 use aruna_core::git::{GitRecord, LOCAL_OBJECTS, StoredObject};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
-    APPLIED_OPS_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BROKEN_VERSION_KEYSPACE,
-    CONNECTOR_REFERENCE_KEYSPACE, CONNECTOR_SECRET_KEYSPACE, COPY_WAIT_KEYSPACE,
-    DEADLINE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_JOURNAL_KEYSPACE,
-    EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_CONFLICT_KEYSPACE,
-    FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE, FAMILY_PROJECTION_KEYSPACE,
-    FAMILY_RECORD_KEYSPACE, GIT_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE, INPUT_PAGE_KEYSPACE,
-    IRI_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE, JOB_STATE_KEYSPACE,
-    LAUNCH_RECORD_KEYSPACE, NODE_INFO_KEYSPACE, NODE_STATE_KEY, NODE_STATE_KEYSPACE,
-    NODE_STATS_KEYSPACE, NODE_VAULT_KEYSPACE, ONBOARDING_KEYSPACE, PLAINTEXT_COPY_KEYSPACE,
-    PLAN_EXPLAIN_KEYSPACE, PLUGIN_OUTBOX_KEYSPACE, PLUGIN_RUNS_KEYSPACE, PLUGIN_WAITING_KEYSPACE,
-    QUARANTINE_USAGE_KEYSPACE, REALM_CONFIG_KEYSPACE, REFRESH_JOB_KEYSPACE,
-    REPLICATION_JOB_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE, ROOT_RECORD_KEYSPACE,
-    S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, SECONDARY_ID_KEYSPACE, SESSION_EXPIRY_KEYSPACE,
-    SESSION_OWNER_KEYSPACE, SOURCE_INDEX_KEYSPACE, STAGING_STATE_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    SYNC_QUARANTINE_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, USAGE_STATS_KEYSPACE,
-    USER_SESSION_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    BROKEN_VERSION_KEYSPACE, CONNECTOR_REFERENCE_KEYSPACE, CONNECTOR_SECRET_KEYSPACE,
+    COPY_WAIT_KEYSPACE, DEADLINE_INDEX_KEYSPACE, DEDUP_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE,
+    EVENT_JOURNAL_KEYSPACE, EVENT_LOG_KEYSPACE, EVENT_SIZE_KEYSPACE, FAMILY_ALIAS_KEYSPACE,
+    FAMILY_CONFLICT_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, FAMILY_PENDING_KEYSPACE,
+    FAMILY_PROJECTION_KEYSPACE, FAMILY_RECORD_KEYSPACE, GIT_RECORD_KEYSPACE, ID_MAPPING_KEYSPACE,
+    INPUT_PAGE_KEYSPACE, IRI_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE,
+    JOB_STATE_KEYSPACE, LAUNCH_RECORD_KEYSPACE, NODE_INFO_KEYSPACE, NODE_STATE_KEY,
+    NODE_STATE_KEYSPACE, NODE_STATS_KEYSPACE, NODE_VAULT_KEYSPACE, ONBOARDING_KEYSPACE,
+    PLAINTEXT_COPY_KEYSPACE, PLAN_EXPLAIN_KEYSPACE, PLUGIN_OUTBOX_KEYSPACE, PLUGIN_RUNS_KEYSPACE,
+    PLUGIN_WAITING_KEYSPACE, QUARANTINE_USAGE_KEYSPACE, REALM_CONFIG_KEYSPACE,
+    REFRESH_JOB_KEYSPACE, REPLICATION_JOB_KEYSPACE, REPLICATION_OBLIGATION_KEYSPACE,
+    ROOT_RECORD_KEYSPACE, S3_BUCKET_KEYSPACE, S3_SESSION_KEYSPACE, SECONDARY_ID_KEYSPACE,
+    SESSION_EXPIRY_KEYSPACE, SESSION_OWNER_KEYSPACE, SOURCE_INDEX_KEYSPACE, STAGING_STATE_KEYSPACE,
+    SYNC_OUTBOX_KEYSPACE, SYNC_QUARANTINE_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
+    USAGE_STATS_KEYSPACE, USER_SESSION_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
 };
 use aruna_core::node::vault::NodeVaultKey;
 use aruna_core::plugin_installs::PluginInstall;
@@ -47,7 +48,8 @@ use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, PendingNeed, PendingRecord,
 };
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
-use aruna_core::structs::execution::workflow_run::WorkflowTaskRecord;
+use aruna_core::structs::execution::workflow::WorkflowRecord;
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -58,6 +60,7 @@ use aruna_core::structs::placement::compute_config::{CATCH_UP_MS, IDLE_AFTER_MS}
 use aruna_core::structs::placement::policy::attachment::{
     BULK_INTENT_KEYSPACE, POLICY_MUTATION_KEYSPACE, PolicyIntent, PolicyMutationRecord,
 };
+use aruna_core::structs::storage::backend_import::WriteIntent;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::mirror_repair::SyncMirrorRecord;
 use aruna_core::structs::storage::node_info::NodeInfoDocument;
@@ -67,7 +70,7 @@ use aruna_core::task::PersistedTaskTimer;
 use aruna_ops_work::plugins::decide::WaitingRow;
 use aruna_storage::storage::sealing::{SEALED_KEYSPACES, row_aad};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use layouts::{CONNECTOR, HEAD, NODE_INFO, OBLIGATION, padded};
+use layouts::{CONNECTOR, HEAD_LAYOUTS, OBLIGATION, padded, padded_any};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use session_refs::Layout;
@@ -239,6 +242,18 @@ pub struct MigrateOutput {
     /// Workflow tasks from before `command`, `image` and `image_digest`, which gain empty ones.
     pub workflow_tasks_scanned: usize,
     pub workflow_tasks_rewritten: usize,
+    /// Workflows from before `automation_id`, which gain none.
+    pub workflows_scanned: usize,
+    pub workflows_rewritten: usize,
+    /// Workflow runs from before trailing secret, pin, limit, automation and applet fields.
+    pub workflow_runs_scanned: usize,
+    pub workflow_runs_rewritten: usize,
+    /// Applet records from before `automations` and `active_runs`.
+    pub applets_scanned: usize,
+    pub applets_rewritten: usize,
+    /// Backend import write intents from before `condition` and `refused`.
+    pub import_intents_scanned: usize,
+    pub import_intents_rewritten: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -318,6 +333,7 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let upload_rows = db.keyspace(UPLOAD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let part_rows = db.keyspace(UPLOAD_PART_KEYSPACE, KeyspaceCreateOptions::default)?;
     let cleanup_rows = db.keyspace(BLOB_CLEANUP_KEYSPACE, KeyspaceCreateOptions::default)?;
+    let head_rows = db.keyspace(BLOB_HEAD_KEYSPACE, KeyspaceCreateOptions::default)?;
     let version_rows = db.keyspace(BLOB_VERSIONS_KEYSPACE, KeyspaceCreateOptions::default)?;
     let bucket_rows = db.keyspace(S3_BUCKET_KEYSPACE, KeyspaceCreateOptions::default)?;
     let applied_rows = db.keyspace(APPLIED_OPS_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -355,6 +371,12 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let timer_rows = db.keyspace(trailing::TIMERS.0, KeyspaceCreateOptions::default)?;
     let workflow_task_rows =
         db.keyspace(trailing::WORKFLOW_TASKS.0, KeyspaceCreateOptions::default)?;
+    let workflow_rows = db.keyspace(trailing::WORKFLOWS.0, KeyspaceCreateOptions::default)?;
+    let workflow_run_rows =
+        db.keyspace(trailing::WORKFLOW_RUNS.0, KeyspaceCreateOptions::default)?;
+    let applet_rows = db.keyspace(trailing::APPLETS.0, KeyspaceCreateOptions::default)?;
+    let import_intent_rows =
+        db.keyspace(trailing::IMPORT_INTENTS.0, KeyspaceCreateOptions::default)?;
     let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
 
@@ -452,7 +474,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let sizes = sizes::missing_sizes(&db, &event_rows, &size_rows)?;
     let stale = sessions::stale_sessions(&db, &session_rows, &expiry_rows, &owner_rows)?;
     let old_uploads = uploads::stale_uploads(&db, &upload_rows, &part_rows)?;
-    let (versions, roots) = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
+    let compact = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
+    let (versions, roots, deleted_versions) = (compact.rewrites, compact.roots, compact.deleted);
     let references =
         versions::reference_rows(&db, &versions.rows, &reference_rows, BLOB_VERSIONS_KEYSPACE)?;
     let buckets = rewrite_rows(&db, &bucket_rows, S3_BUCKET_KEYSPACE, |value| {
@@ -499,8 +522,13 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let checkpoints = jobs::checkpoint_rows(&db, &state_rows, &kinds, JOB_STATE_KEYSPACE)?;
     let staged = staging::checkpoint_rows(&db, &staging_rows, STAGING_STATE_KEYSPACE)?;
     let mut relaid_rows = vec![
-        padded::<PolicyMutationRecord>(&db, &mutation_rows, POLICY_MUTATION_KEYSPACE, HEAD)?,
-        padded::<PolicyIntent>(&db, &intent_rows, BULK_INTENT_KEYSPACE, HEAD)?,
+        padded_any::<PolicyMutationRecord>(
+            &db,
+            &mutation_rows,
+            POLICY_MUTATION_KEYSPACE,
+            &HEAD_LAYOUTS,
+        )?,
+        padded_any::<PolicyIntent>(&db, &intent_rows, BULK_INTENT_KEYSPACE, &HEAD_LAYOUTS)?,
         node_documents(&db, &node_rows)?,
         padded::<SourceConnector>(&db, &connector_rows, SOURCE_INDEX_KEYSPACE, CONNECTOR)?,
         padded::<LiveObligationRecord>(
@@ -777,6 +805,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let (info_ops, fanout_cursors) = info_topics::purge_topics(sync_path, &info.topics)?;
     let families_scheduled =
         prune_index::missing_index(&db, [&record_rows, &pending_rows, &conflict_rows], now_ms)?;
+    let blob_heads = layouts::blob_heads(&db, &head_rows, &deleted_versions)?;
+    drop(deleted_versions);
     // Each batch commits on its own; a rerun skips the rows an earlier run already rewrote.
     let audits = trailing::missing_fields::<AdminAuditRecord>(
         &db,
@@ -806,6 +836,31 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         &db,
         &workflow_task_rows,
         trailing::WORKFLOW_TASKS,
+        &mut unknown_rows,
+    )?;
+    let workflows = trailing::missing_fields::<WorkflowRecord>(
+        &db,
+        &workflow_rows,
+        trailing::WORKFLOWS,
+        &mut unknown_rows,
+    )?;
+    let workflow_runs = trailing::missing_fields::<WorkflowRunRecord>(
+        &db,
+        &workflow_run_rows,
+        trailing::WORKFLOW_RUNS,
+        &mut unknown_rows,
+    )?;
+    let applets = trailing::missing_fields_prefix::<Applet>(
+        &db,
+        &applet_rows,
+        trailing::APPLETS,
+        &applet_record_prefix(),
+        &mut unknown_rows,
+    )?;
+    let import_intents = trailing::missing_fields::<WriteIntent>(
+        &db,
+        &import_intent_rows,
+        trailing::IMPORT_INTENTS,
         &mut unknown_rows,
     )?;
 
@@ -884,7 +939,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         relaid_rows: counts(
             relaid_rows
                 .iter()
-                .map(|(_, name, rows)| (*name, rows.len())),
+                .map(|(_, name, rows)| (*name, rows.len()))
+                .chain(std::iter::once((BLOB_HEAD_KEYSPACE, blob_heads))),
         ),
         stale_rows_deleted: counts(stale_rows.iter().map(|(_, name, keys)| (*name, keys.len()))),
         audit_rows_scanned: audits.scanned,
@@ -899,6 +955,14 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         timers_rewritten: timers.rewritten,
         workflow_tasks_scanned: workflow_tasks.scanned,
         workflow_tasks_rewritten: workflow_tasks.rewritten,
+        workflows_scanned: workflows.scanned,
+        workflows_rewritten: workflows.rewritten,
+        workflow_runs_scanned: workflow_runs.scanned,
+        workflow_runs_rewritten: workflow_runs.rewritten,
+        applets_scanned: applets.scanned,
+        applets_rewritten: applets.rewritten,
+        import_intents_scanned: import_intents.scanned,
+        import_intents_rewritten: import_intents.rewritten,
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
@@ -910,15 +974,21 @@ fn node_documents<'k>(
     db: &OptimisticTxDatabase,
     keyspace: &'k OptimisticTxKeyspace,
 ) -> Result<layouts::KeyspaceRows<'k>, ExplorerError> {
-    let rows = rewrite_rows(
-        db,
-        keyspace,
-        NODE_INFO_KEYSPACE,
-        |value| match compute::old_document(value) {
-            true => Ok(None),
-            false => relaid::<NodeInfoDocument, NodeInfoDocument>(value, NODE_INFO),
-        },
-    )?;
+    let rows = rewrite_rows(db, keyspace, NODE_INFO_KEYSPACE, |value| {
+        if compute::old_document(value)
+            || session_refs::decode::<NodeInfoDocument>(value, &[]).is_ok()
+        {
+            return Ok(None);
+        }
+        let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
+        for layout in compute::NODE_INFO_LAYOUTS {
+            match session_refs::decode::<NodeInfoDocument>(value, layout) {
+                Ok(current) => return Ok(Some(postcard::to_allocvec(&current)?)),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    })?;
     Ok((keyspace, NODE_INFO_KEYSPACE, rows.rows))
 }
 
