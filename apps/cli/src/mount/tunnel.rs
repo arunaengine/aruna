@@ -356,7 +356,22 @@ mod tests {
     #[tokio::test]
     async fn reloads_reconnect_token() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+        use tokio_tungstenite::tungstenite::handshake::server::{
+            Callback, ErrorResponse, Request, Response,
+        };
+
+        struct ExpectedBearer(&'static str);
+        impl Callback for ExpectedBearer {
+            fn on_request(
+                self,
+                request: &Request,
+                response: Response,
+            ) -> Result<Response, ErrorResponse> {
+                assert_eq!(request.headers()[AUTHORIZATION], self.0);
+                Ok(response)
+            }
+        }
+
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let generation = AtomicUsize::new(0);
@@ -368,11 +383,7 @@ mod tests {
         for expected in ["Bearer 0", "Bearer 1"] {
             let _client = TcpStream::connect(tunnel.local_addr()).await.unwrap();
             let (socket, _) = listener.accept().await.unwrap();
-            let _ws =
-                tokio_tungstenite::accept_hdr_async(socket, |req: &Request, res: Response| {
-                    assert_eq!(req.headers()[AUTHORIZATION], expected);
-                    Ok(res)
-                })
+            let _ws = tokio_tungstenite::accept_hdr_async(socket, ExpectedBearer(expected))
                 .await
                 .unwrap();
         }
