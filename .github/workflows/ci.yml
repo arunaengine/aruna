@@ -29,7 +29,7 @@ jobs:
     name: Build crate tests
     runs-on: ubuntu-latest
     # Hang cap for one workspace test build, not a performance budget.
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Check out repository
@@ -78,7 +78,7 @@ jobs:
     name: Build node tests
     runs-on: ubuntu-latest
     # Hang cap for one node test build, not a performance budget.
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       # Cap parallel rustc jobs so aruna-api compiles inside ubuntu-latest RAM.
       CARGO_BUILD_JOBS: "2"
@@ -740,13 +740,23 @@ jobs:
 
   clippy:
     runs-on: ubuntu-latest
+    # Hang cap for one workspace clippy build, not a performance budget.
+    timeout-minutes: 60
     env:
       # The cache keys and cleans by the active compiler, which must be the nightly Clippy uses.
       RUSTUP_TOOLCHAIN: nightly-2026-09-14
+      # Cap parallel rustc jobs so clippy stays inside ubuntu-latest RAM.
+      CARGO_BUILD_JOBS: "2"
 
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
 
       - name: Install nightly clippy
         uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
