@@ -167,10 +167,20 @@ pub async fn run_job(
         } => {
             staged.register(source).await?;
             let frame = context.table(source.alias.as_str()).await.map_err(failed)?;
-            let order = sort_by
+            let mut seen = std::collections::HashSet::new();
+            let sort_by: Vec<_> = sort_by
                 .iter()
-                .map(|column| datafusion::prelude::ident(column).sort(true, false));
-            let frame = frame.sort(order.collect()).map_err(failed)?;
+                .filter(|column| seen.insert(*column))
+                .cloned()
+                .collect();
+            let frame = if sort_by.is_empty() {
+                frame
+            } else {
+                let order = sort_by
+                    .iter()
+                    .map(|column| datafusion::prelude::ident(column).sort(true, false));
+                frame.sort(order.collect()).map_err(failed)?
+            };
             let properties = lookup_properties(lookup);
             let naming = ("part", *target_bytes);
             let batches = match schema {
@@ -180,7 +190,7 @@ pub async fn run_job(
             let written = write_stream(batches, &output, naming, properties).await?;
             let commit = CommitSpec {
                 files: written.clone(),
-                sort_by: sort_by.clone(),
+                sort_by,
                 lookup: lookup.clone(),
             };
             put_json(&output, COMMIT_SPEC, &commit).await?;

@@ -277,7 +277,7 @@ async fn ingest_sorts_lookups() {
     };
     let task = JobTask::Ingest {
         source,
-        sort_by: vec!["id".to_string()],
+        sort_by: vec!["id".to_string(), "id".to_string()],
         lookup: vec!["id".to_string()],
         target_bytes: 256 << 20,
         schema: None,
@@ -309,4 +309,31 @@ async fn ingest_sorts_lookups() {
         .unwrap();
     let commit: CommitSpec = serde_json::from_slice(&commit).unwrap();
     assert_eq!(commit.lookup, ["id"]);
+    assert_eq!(commit.sort_by, ["id"]);
+}
+
+#[tokio::test]
+async fn ingest_without_sort() {
+    let inputs = Arc::new(InMemory::new());
+    inputs
+        .put(&Path::from("query/f0"), parquet(vec![3, 1, 2]).into())
+        .await
+        .unwrap();
+    let spec = JobSpec {
+        protocol: JOB_PROTOCOL,
+        inputs: vec![input(0, 1, "v1")],
+        task: JobTask::Ingest {
+            source: JobTable {
+                alias: "incoming".to_string(),
+                source: files(vec![0]),
+            },
+            sort_by: Vec::new(),
+            lookup: Vec::new(),
+            target_bytes: 256 << 20,
+            schema: None,
+        },
+    };
+    let output = Arc::new(InMemory::new());
+    let written = run_job(&spec, inputs, output.clone()).await.unwrap();
+    assert_eq!(ids(output.as_ref(), &written[0].path).await, [3, 1, 2]);
 }
