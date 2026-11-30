@@ -7,7 +7,7 @@ use aruna_core::structs::execution::job::local::credential_job_id;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::backend_import::{ObjectIfMatch, WritePrecondition};
+use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::UserAccess;
 use aruna_core::structs::storage::link::LinkTarget;
 use aruna_core::structs::storage::listing::{ListVersionsItem, ListVersionsResult};
@@ -171,7 +171,7 @@ impl ArunaS3Service {
         access: &UserAccess,
         dest: Option<&aruna_core::structs::storage::blob::BucketInfo>,
         (bucket, key, version): (String, String, Option<ulid::Ulid>),
-        if_match: Option<ObjectIfMatch>,
+        condition: WritePrecondition,
     ) -> S3Result<S3Response<s3s::dto::CopyObjectOutput>> {
         let dest =
             dest.ok_or_else(|| s3_error!(NoSuchBucket, "The specified bucket does not exist."))?;
@@ -205,10 +205,7 @@ impl ArunaS3Service {
             dest.group_id,
         );
         let create = CreateLinkOperation::new(&caller, destination, self.link_node(), source)
-            .with_condition(WritePrecondition {
-                if_match,
-                ..Default::default()
-            });
+            .with_condition(condition);
         let version = drive(create, &self.state).await.map_err(link_error)?;
         Ok(S3Response::new(s3s::dto::CopyObjectOutput {
             copy_object_result: Some(s3s::dto::CopyObjectResult {

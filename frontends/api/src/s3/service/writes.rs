@@ -315,7 +315,14 @@ pub(super) async fn copy_object(
     let dest_bucket_info = req.extensions.get::<BucketInfo>().cloned();
 
     let (source_bucket, source_key, source_version_id) = parse_copy_source(&req.input.copy_source)?;
-    let if_match = req.input.if_match.as_ref().map(delete_if_match);
+    let condition = WritePrecondition {
+        create_only: req
+            .input
+            .if_none_match
+            .as_ref()
+            .is_some_and(ETagCondition::is_any),
+        if_match: req.input.if_match.as_ref().map(delete_if_match),
+    };
     // A link copy writes a link to the source's exact version instead of a copy.
     let mode = req
         .headers
@@ -328,7 +335,7 @@ pub(super) async fn copy_object(
                 &user_access,
                 dest_bucket_info.as_ref(),
                 source,
-                if_match,
+                condition,
             )
             .await;
     }
@@ -375,14 +382,6 @@ pub(super) async fn copy_object(
         req.input.copy_source_if_modified_since.as_ref(),
         req.input.copy_source_if_unmodified_since.as_ref(),
     )?;
-    let condition = WritePrecondition {
-        create_only: req
-            .input
-            .if_none_match
-            .as_ref()
-            .is_some_and(ETagCondition::is_any),
-        if_match,
-    };
     let token = adapter.token_read(&req.extensions);
     // A destination another member coordinates takes the copy there.
     if let Some(forward) = adapter
