@@ -410,6 +410,125 @@ pub async fn import_table(
     ))
 }
 
+/// The format of an export.
+#[derive(Clone, Copy, Debug, Default, Deserialize, ToSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Csv,
+    Tsv,
+    Parquet,
+    Xlsx,
+    ArrowIpc,
+}
+
+impl ExportFormat {
+    fn encoding(self) -> (InlineFormat, &'static str) {
+        match self {
+            Self::Csv => (InlineFormat::Csv, "csv"),
+            Self::Tsv => (InlineFormat::Tsv, "tsv"),
+            Self::Parquet => (InlineFormat::Parquet, "parquet"),
+            Self::Xlsx => (InlineFormat::Xlsx, "xlsx"),
+            Self::ArrowIpc => (InlineFormat::ArrowIpc, "arrows"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct ExportParams {
+    /// `csv` (default), `tsv`, `parquet`, `xlsx` or `arrow_ipc` (an Arrow IPC stream).
+    pub format: Option<ExportFormat>,
+    /// The snapshot to read; the current one, or the release's, when absent.
+    pub snapshot_id: Option<i64>,
+    /// A release label, read exactly as it was published.
+    pub release: Option<String>,
+    /// Rows to export at most.
+    pub limit: Option<u64>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/data/buckets/{bucket}/tables/{namespace}/{table}/export",
+    tag = "data/tables",
+    summary = "Export a table as a file",
+    description = r#"Encodes the rows of a table snapshot as one CSV, TSV, Parquet, XLSX or Arrow IPC file in a query worker.
+
+**Authentication**: realm bearer token with READ on the table's path, and on the release crate
+when `release` is given.
+
+**Behavior**
+- The answer is a download named `<namespace>_<table>.<extension>`.
+- `snapshot_id` or `release` choose the snapshot; `limit` bounds the rows.
+- A file larger than the limit is refused whole, never cut short.
+
+**Limits**
+- The file holds at most 32 MiB; a larger table is exported by a SQL result stored in a bucket."#,
+    params(
+        ("bucket" = String, Path, description = "Table bucket name"),
+        ("namespace" = String, Path, description = "Namespace name"),
+        ("table" = String, Path, description = "Table name"),
+        ExportParams
+    ),
+    responses(
+        (status = 200, description = "The table as a file in the requested format", content_type = "application/octet-stream", body = Vec<u8>),
+        (status = 400, description = "The bucket is no table bucket, or a parameter is not valid", body = ErrorResponse),
+        (status = 403, description = "No READ on the table, or the bucket is vault locked", body = ErrorResponse),
+        (status = 404, description = "No such table, snapshot or release", body = ErrorResponse),
+        (status = 413, description = "The file would be larger than 32 MiB", body = ErrorResponse),
+        (status = 503, description = "Every query worker slot is busy, or none is available", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn export_table(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Extension(bearer): Extension<Option<ValidatedBearer>>,
+    Path((bucket, namespace, table)): Path<(String, String, String)>,
+    Query(params): Query<ExportParams>,
+) -> ServerResult<Response> {
+    let name = format!("{namespace}.{table}");
+    let source = (name.as_str(), params.snapshot_id, params.release.as_deref());
+    // A locked bucket refuses before the catalog reads anything of it.
+    let (info, incarnation) = readable_bucket(&state, &bucket).await?;
+    let (input, root) = sql_input(&state, &auth, &bucket, source).await?;
+    let admitted = AdmittedTables {
+        info,
+        incarnation,
+        tables: vec![InputTable {
+            alias: "exported".to_string(),
+            files: Vec::new(),
+            iceberg: Some(input),
+        }],
+        keys: vec![ReadReach::Folder(root)],
+    };
+    let (format, extension) = params.format.unwrap_or_default().encoding();
+    let sql = match params.limit {
+        Some(limit) => format!("SELECT * FROM exported LIMIT {limit}"),
+        None => "SELECT * FROM exported".to_string(),
+    };
+    let request = SqlRequest {
+        sql,
+        tables: BTreeMap::new(),
+        format,
+        inline_max_bytes: Some(EXPORT_MAX_BYTES),
+        strict_inline: true,
+        output: None,
+    };
+    let answered = answer_admitted((&state, &auth, bearer.as_ref()), &bucket, admitted, request);
+    let SqlAnswer::Stream { format, data, .. } = answered.await? else {
+        return Err(ServerError::InternalError(
+            "the worker answered another encoding".to_string().into(),
+        ));
+    };
+    let filename = format!("{}_{}.{extension}", plain(&namespace), plain(&table));
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    let headers = [
+        (header::CONTENT_TYPE, content_type(format).to_string()),
+        (header::CONTENT_DISPOSITION, disposition),
+    ];
+    Ok((StatusCode::OK, headers, data).into_response())
+}
+
 /// A name with every character but lowercase letters, digits and `_` replaced by `_`.
 fn plain(name: &str) -> String {
     let keep = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
@@ -540,4 +659,38 @@ async fn bounded(mut field: Field<'_>, limit: usize) -> ServerResult<Vec<u8>> {
         data.extend_from_slice(&chunk);
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_follow_names() {
+        let csv = upload_format(None, Some("Runs.CSV.gz")).unwrap();
+        assert_eq!(csv, (FileFormat::Csv, FileCompression::Gzip));
+        let chosen = upload_format(Some(SourceFormat::Tsv), Some("runs.csv.gz")).unwrap();
+        assert_eq!(chosen, (FileFormat::Tsv, FileCompression::None));
+        let workbook = upload_format(Some(SourceFormat::Xlsx), None).unwrap();
+        assert_eq!(workbook, (FileFormat::Xlsx, FileCompression::None));
+        assert!(upload_format(None, Some("runs.txt")).is_err());
+        assert!(upload_format(None, Some("book.xlsx.gz")).is_err());
+        assert!(upload_format(None, None).is_err());
+        assert_eq!(plain("lab"), "lab");
+        assert_eq!(plain("a\"b/c"), "a_b_c");
+    }
+
+    #[test]
+    fn options_parse_defaults() {
+        let options: ImportOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(options.mode, ImportTarget::Create);
+        assert!(!options.create_namespace && options.columns.is_empty());
+        let options: ImportOptions = serde_json::from_str(
+            r#"{"mode":"create_or_append","format":"xlsx","columns":[{"name":"id","nullable":false}]}"#,
+        )
+        .unwrap();
+        assert_eq!(options.mode, ImportTarget::CreateOrAppend);
+        assert_eq!(options.format, Some(SourceFormat::Xlsx));
+        assert!(serde_json::from_str::<ImportOptions>(r#"{"other":1}"#).is_err());
+    }
 }
