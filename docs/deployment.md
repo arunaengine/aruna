@@ -945,7 +945,7 @@ Applet hosting is optional and stays off while `APPLETS_DOMAIN` is unset.
 
 When enabled, each applet runs on its own origin (`https://<slug>.<APPLETS_DOMAIN>`) behind the
 stateless `aruna-gateway` process, which fetches host decisions and pinned files from the node's
-`/edge/v1/*` routes using a shared edge key.
+`/api/v1/edge/v1/*` routes using a shared edge key.
 
 ### Use a dedicated registered domain
 

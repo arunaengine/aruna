@@ -31,7 +31,7 @@ pub enum Access {
     Public,
 }
 
-/// The node's answer for one host, read from `GET /edge/v1/hosts/{host}`.
+/// The node's answer for one host, read from `GET /api/v1/edge/v1/hosts/{host}`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Decision {
     pub applet_id: String,
@@ -83,7 +83,10 @@ impl Upstream {
     /// A request to `path` on node `node`, carrying the edge key.
     pub fn request(&self, node: usize, method: Method, path: &str) -> RequestBuilder {
         let base = self.bases.get(node).map(String::as_str).unwrap_or_default();
-        (self.client.request(method, format!("{base}{path}"))).header("x-aruna-edge-key", &self.key)
+        let base = base.trim_end_matches('/');
+        self.client
+            .request(method, format!("{base}/api/v1{path}"))
+            .header("x-aruna-edge-key", &self.key)
     }
 
     /// `path` with the encoded query `pairs`.
@@ -120,5 +123,22 @@ impl Upstream {
             (false, Some(error)) => Err(error),
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mounts_edge_requests() {
+        let upstream = Upstream::new(vec!["http://aruna:3000/".into()], "test".into()).unwrap();
+        let path = Upstream::with_query("/edge/v1/notices", &[("after", "a+b")]);
+        let request = upstream.request(0, Method::GET, &path).build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            "http://aruna:3000/api/v1/edge/v1/notices?after=a%2Bb"
+        );
+        assert_eq!(request.headers()["x-aruna-edge-key"], "test");
     }
 }
