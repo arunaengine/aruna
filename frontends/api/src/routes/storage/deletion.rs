@@ -279,6 +279,7 @@ separately whether the same caller may run the purge.
             })
         ),
         (status = 400, description = "Invalid scope, marker, or limit", body = ErrorResponse),
+        (status = 409, description = "A table bucket requires a whole-bucket purge and has to have no live namespaces", body = ErrorResponse),
         (status = 403, description = "The caller cannot read the selected scope", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse)
     ),
@@ -318,6 +319,7 @@ pub async fn deletion_preflight(
         .transpose()
         .map_err(|_| ServerError::BadRequest)?;
 
+    preview_teardown(&state, &auth, &scope).await?;
     let versions = drive(
         ListVersionsOperation::new(ListVersionsInput {
             bucket: scope.bucket().to_string(),
@@ -517,7 +519,7 @@ async fn set_coverage(
         (status = 400, description = "Invalid scope or idempotency key, or `confirm` does not name the bucket", body = ErrorResponse),
         (status = 403, description = "The caller may not delete the selected scope permanently, or a restricted token asks to delete storage files", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse),
-        (status = 409, description = "The idempotency key is retained for a purge of a different scope, or a release pins a version in the file, folder or bucket", body = ErrorResponse),
+        (status = 409, description = "The idempotency key is retained for a purge of a different scope, a release pins a version in the scope, or a table bucket refuses teardown", body = ErrorResponse),
         (status = 503, description = "The bucket's releases could not all be checked", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -702,7 +704,7 @@ pub struct DeleteImpact {
             }]
         })),
         (status = 400, description = "Invalid kind, key, limit or cursor", body = ErrorResponse),
-        (status = 409, description = "Too many versions in a row are hidden from the caller", body = ErrorResponse),
+        (status = 409, description = "A table bucket has a live namespace or the scope covers only part of it, or too many versions in a row are hidden from the caller", body = ErrorResponse),
         (status = 403, description = "The caller cannot read the scope", body = ErrorResponse),
         (status = 404, description = "Bucket not found", body = ErrorResponse)
     ),
@@ -743,6 +745,7 @@ pub async fn delete_preview(
         return Err(ServerError::Forbidden);
     }
     let context = state.get_ctx();
+    preview_teardown(&state, &auth, &scope).await?;
     // Only keys the caller may read are counted, listed or named by a cursor.
     let scope_of = (auth.realm_id, info.group_id, state.get_node_id());
     let access = drive(
@@ -1081,6 +1084,24 @@ async fn purge_ended(
         .await
         .map_err(|error| ServerError::InternalError(error.into()))?;
     Ok(record.is_some_and(|record| record.state.is_terminal()))
+}
+
+async fn preview_teardown(
+    state: &ServerState,
+    auth: &AuthContext,
+    scope: &StoragePurgeScope,
+) -> ServerResult<()> {
+    match crate::routes::iceberg::refuse_teardown(state, auth, scope).await {
+        // READ on the bucket can coexist with a deny on a particular namespace.
+        Err(ServerError::Refused(status, "table_bucket", _)) if scope.is_bucket() => {
+            Err(ServerError::Refused(
+                status,
+                "table_bucket",
+                "a live namespace blocks deletion; drop its tables and the namespace first".into(),
+            ))
+        }
+        result => result,
+    }
 }
 
 fn scope_permission_path(state: &ServerState, group_id: Ulid, scope: &StoragePurgeScope) -> String {
