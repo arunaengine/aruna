@@ -17,7 +17,7 @@ use iroh::address_lookup::{DnsAddressLookup, PkarrPublisher};
 use iroh::endpoint::{QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMap, RelayMode};
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, Notify, SetOnce, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::warn;
@@ -95,6 +95,7 @@ impl NetHandle {
                 peer_connectivity_tx: peers.peer_connectivity_tx,
                 inbound_handler: background.inbound_handler,
                 inbound_handler_registered: background.inbound_handler_registered,
+                inbound_ready: background.inbound_ready,
                 inbound_tasks: background.inbound_tasks,
                 loopback_streams: background.loopback_streams,
                 effect_tasks: background.effect_tasks,
@@ -439,6 +440,7 @@ struct BackgroundRuntime {
     effect_tx: mpsc::Sender<EffectHandle>,
     inbound_handler: Arc<RwLock<Option<Arc<dyn InboundEventHandler>>>>,
     inbound_handler_registered: Arc<Notify>,
+    inbound_ready: Arc<SetOnce<()>>,
     inbound_tasks: TaskTracker,
     // Released with admission, or the inbound stream task never sees the channel close.
     loopback_streams: parking_lot::Mutex<Option<mpsc::Sender<(Alpn, streams::BiStream, NodeId)>>>,
@@ -460,6 +462,7 @@ impl BackgroundRuntime {
         let inbound_handler: Arc<RwLock<Option<Arc<dyn InboundEventHandler>>>> =
             Arc::new(RwLock::new(None));
         let inbound_handler_registered = Arc::new(Notify::new());
+        let inbound_ready = Arc::new(SetOnce::new());
 
         let (effect_tx, effect_rx) = mpsc::channel::<EffectHandle>(256);
         // Accepted effect futures run outside the dispatcher task itself, so
@@ -513,6 +516,7 @@ impl BackgroundRuntime {
             services.document_sync.clone(),
             peers.inbound_admission.clone(),
             accept_shutdown.clone(),
+            inbound_ready.clone(),
         ));
 
         let eviction_shutdown = CancellationToken::new();
@@ -561,6 +565,7 @@ impl BackgroundRuntime {
             effect_tx,
             inbound_handler,
             inbound_handler_registered,
+            inbound_ready,
             inbound_tasks,
             loopback_streams,
             effect_tasks,

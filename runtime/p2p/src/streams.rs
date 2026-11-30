@@ -15,10 +15,10 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
+use tokio::sync::{Semaphore, SetOnce};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, field, info_span, trace, warn};
 
@@ -743,7 +743,7 @@ impl std::fmt::Debug for StreamsService {
 #[tracing::instrument(
     name = "iroh.stream.accept_loop",
     level = "debug",
-    skip(endpoint, dht_handler, stream_handler, shutdown)
+    skip(endpoint, dht_handler, stream_handler, shutdown, inbound_ready)
 )]
 pub async fn run_accept_loop(
     endpoint: Endpoint,
@@ -756,6 +756,7 @@ pub async fn run_accept_loop(
     document_sync: std::sync::Arc<DocumentSyncService>,
     inbound_admission: InboundAdmission,
     shutdown: CancellationToken,
+    inbound_ready: Arc<SetOnce<()>>,
 ) {
     let inbound_budget = Arc::new(InboundConnectionBudget::default());
     let handshake_budget = Arc::new(Semaphore::new(INBOUND_CONNECTION_LIMIT));
@@ -770,6 +771,8 @@ pub async fn run_accept_loop(
                 let document_sync = document_sync.clone();
                 let inbound_admission = inbound_admission.clone();
                 let inbound_budget = inbound_budget.clone();
+                let inbound_ready = inbound_ready.clone();
+                let shutdown = shutdown.clone();
                 let Ok(handshake_permit) = handshake_budget.clone().try_acquire_owned() else {
                     warn!("Dropping inbound Iroh connection: handshake limit reached");
                     incoming.refuse();
@@ -843,7 +846,16 @@ pub async fn run_accept_loop(
                         return;
                     }
 
-                    if known_peer {
+                    if alpn != Alpn::Dht {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return,
+                            _ = conn.closed() => return,
+                            _ = inbound_ready.wait() => {}
+                        }
+                    }
+
+                    if known_peer || inbound_admission.materialized() {
                         run_admitted(
                             conn,
                             alpn,
