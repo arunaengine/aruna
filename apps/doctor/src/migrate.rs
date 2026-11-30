@@ -474,7 +474,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let sizes = sizes::missing_sizes(&db, &event_rows, &size_rows)?;
     let stale = sessions::stale_sessions(&db, &session_rows, &expiry_rows, &owner_rows)?;
     let old_uploads = uploads::stale_uploads(&db, &upload_rows, &part_rows)?;
-    let (versions, roots) = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
+    let compact = versions::compact_rows(&db, &version_rows, BLOB_VERSIONS_KEYSPACE)?;
+    let (versions, roots, deleted_versions) = (compact.rewrites, compact.roots, compact.deleted);
     let references =
         versions::reference_rows(&db, &versions.rows, &reference_rows, BLOB_VERSIONS_KEYSPACE)?;
     let buckets = rewrite_rows(&db, &bucket_rows, S3_BUCKET_KEYSPACE, |value| {
@@ -528,7 +529,6 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
             &HEAD_LAYOUTS,
         )?,
         padded_any::<PolicyIntent>(&db, &intent_rows, BULK_INTENT_KEYSPACE, &HEAD_LAYOUTS)?,
-        layouts::blob_heads(&db, &head_rows, &version_rows, &versions.rows)?,
         node_documents(&db, &node_rows)?,
         padded::<SourceConnector>(&db, &connector_rows, SOURCE_INDEX_KEYSPACE, CONNECTOR)?,
         padded::<LiveObligationRecord>(
@@ -805,6 +805,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let (info_ops, fanout_cursors) = info_topics::purge_topics(sync_path, &info.topics)?;
     let families_scheduled =
         prune_index::missing_index(&db, [&record_rows, &pending_rows, &conflict_rows], now_ms)?;
+    let blob_heads = layouts::blob_heads(&db, &head_rows, &deleted_versions)?;
+    drop(deleted_versions);
     // Each batch commits on its own; a rerun skips the rows an earlier run already rewrote.
     let audits = trailing::missing_fields::<AdminAuditRecord>(
         &db,
@@ -937,7 +939,8 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         relaid_rows: counts(
             relaid_rows
                 .iter()
-                .map(|(_, name, rows)| (*name, rows.len())),
+                .map(|(_, name, rows)| (*name, rows.len()))
+                .chain(std::iter::once((BLOB_HEAD_KEYSPACE, blob_heads))),
         ),
         stale_rows_deleted: counts(stale_rows.iter().map(|(_, name, keys)| (*name, keys.len()))),
         audit_rows_scanned: audits.scanned,

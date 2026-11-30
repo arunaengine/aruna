@@ -10,7 +10,7 @@ use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NODE_STATS_KEYSPACE};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{
-    BlobCleanupWork, BlobHeadKey, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
+    BlobCleanupWork, BlobHeadKey, CurrentVersionPointer, VersionKey,
 };
 use aruna_core::structs::storage::replication::ArunaArn;
 use aruna_core::structs::storage::replication_queue::MemberTarget;
@@ -22,7 +22,8 @@ use aruna_core::structs::storage::usage::{
 };
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
 use ulid::Ulid;
 
 /// Rows to write or keys to delete in one keyspace.
@@ -44,6 +45,8 @@ const REPLICATION_JOB: Layout = &[("BlobJobRecord", 11)];
 const OLD_REFRESH: &[u8] = b"v1";
 /// IRI index keys before the document cursor moved into the value.
 const OLD_IRI_KEY: usize = 96;
+/// Head rows read and committed per batch.
+const HEAD_BATCH_ROWS: usize = 4096;
 
 /// Rows of `T` in `layout`, which is its only older shape, with their keyspace.
 pub(super) fn padded<'k, T>(
@@ -84,59 +87,86 @@ where
     Ok((keyspace, name, rows.rows))
 }
 
-/// Upgrades stored object heads from before `life_id` (and before `epoch`), setting `life_id`
-/// to `None` when the target version is deleted and `Some(version_id)` otherwise.
-pub(super) fn blob_heads<'k>(
+/// Upgrades stored object heads from before `life_id` (and before `epoch`) in batches,
+/// setting `life_id` to `None` when the target version is deleted and `Some(version_id)`
+/// otherwise.
+pub(super) fn blob_heads(
     db: &OptimisticTxDatabase,
-    head_rows: &'k OptimisticTxKeyspace,
-    version_rows: &OptimisticTxKeyspace,
-    version_rewrites: &[(Vec<u8>, Vec<u8>)],
-) -> Result<KeyspaceRows<'k>, ExplorerError> {
-    let rewritten_versions: BTreeMap<&[u8], &[u8]> = version_rewrites
-        .iter()
-        .map(|(key, value)| (key.as_slice(), value.as_slice()))
-        .collect();
-    let read = db.read_tx();
-    let mut rows = Vec::new();
-    for entry in read.iter(head_rows) {
-        let (key, value) = entry.into_inner()?;
-        if session_refs::decode::<CurrentVersionPointer>(&value, &[]).is_ok() {
-            continue;
-        }
-        let mut head = None;
-        let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
-        for layout in HEAD_LAYOUTS {
-            match session_refs::decode::<CurrentVersionPointer>(&value, layout) {
-                Ok(decoded) => {
-                    head = Some(decoded);
-                    break;
-                }
-                Err(error) => last_error = error,
+    head_rows: &OptimisticTxKeyspace,
+    deleted_versions: &HashSet<Vec<u8>>,
+) -> Result<usize, ExplorerError> {
+    blob_head_batches(db, head_rows, deleted_versions, HEAD_BATCH_ROWS)
+}
+
+fn blob_head_batches(
+    db: &OptimisticTxDatabase,
+    head_rows: &OptimisticTxKeyspace,
+    deleted_versions: &HashSet<Vec<u8>>,
+    batch_size: usize,
+) -> Result<usize, ExplorerError> {
+    let mut rewritten = 0;
+    let mut after = None;
+    loop {
+        let start = after.take().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut rows = Vec::new();
+        let mut read = 0;
+        let mut last = None;
+        for entry in db
+            .read_tx()
+            .range(head_rows, (start, Bound::Unbounded))
+            .take(batch_size)
+        {
+            let (key, value) = entry.into_inner()?;
+            read += 1;
+            last = Some(key.to_vec());
+            if session_refs::decode::<CurrentVersionPointer>(&value, &[]).is_ok() {
+                continue;
             }
+            let mut head = None;
+            let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
+            for layout in HEAD_LAYOUTS {
+                match session_refs::decode::<CurrentVersionPointer>(&value, layout) {
+                    Ok(decoded) => {
+                        head = Some(decoded);
+                        break;
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            let Some(mut head) = head else {
+                return Err(decode_error(BLOB_HEAD_KEYSPACE, &key, last_error));
+            };
+            let deleted = if deleted_versions.is_empty() {
+                false
+            } else {
+                let head_key = BlobHeadKey::from_bytes(&key)
+                    .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+                let vkey = VersionKey::new(&head_key.bucket, &head_key.key, head.version_id)
+                    .to_bytes()
+                    .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+                deleted_versions.contains(&vkey)
+            };
+            head.life_id = (!deleted).then_some(head.version_id);
+            let bytes = head
+                .to_bytes()
+                .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+            rows.push((key.to_vec(), bytes));
         }
-        let Some(mut head) = head else {
-            return Err(decode_error(BLOB_HEAD_KEYSPACE, &key, last_error));
-        };
-        let head_key = BlobHeadKey::from_bytes(&key)
-            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
-        let vkey = VersionKey::new(&head_key.bucket, &head_key.key, head.version_id)
-            .to_bytes()
-            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
-        let version_bytes = match rewritten_versions.get(vkey.as_slice()) {
-            Some(bytes) => Some((*bytes).to_vec()),
-            None => read.get(version_rows, &vkey)?.map(|v| v.to_vec()),
-        };
-        let deleted = version_bytes
-            .as_deref()
-            .and_then(|bytes| BlobVersion::from_bytes(bytes).ok())
-            .is_some_and(|version| matches!(version.state, BlobVersionState::Deleted));
-        head.life_id = (!deleted).then_some(head.version_id);
-        let bytes = head
-            .to_bytes()
-            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
-        rows.push((key.to_vec(), bytes));
+        if !rows.is_empty() {
+            let mut txn = db.write_tx()?;
+            rewritten += rows.len();
+            for (key, value) in rows {
+                txn.insert(head_rows.clone(), key, value);
+            }
+            txn.commit()?.map_err(|_| {
+                ExplorerError::Decode("migration conflicted with a running node".to_string())
+            })?;
+        }
+        if read < batch_size {
+            return Ok(rewritten);
+        }
+        after = last;
     }
-    Ok((head_rows, BLOB_HEAD_KEYSPACE, rows))
 }
 
 /// Key wait rows: a 24-byte bucket key reference, then the job key.
@@ -782,5 +812,88 @@ mod tests {
 
         let again = migrate_output(path.to_str().unwrap()).unwrap();
         assert!(again.relaid_rows.is_empty());
+    }
+
+    #[test]
+    fn batches_blob_heads() {
+        #[derive(Serialize)]
+        struct Head2(Ulid, u64);
+        #[derive(Serialize)]
+        struct Head3(Ulid, u64, OriginalEpoch);
+
+        let v1 = Ulid::from_bytes([11; 16]);
+        let v2 = Ulid::from_bytes([12; 16]);
+        let v3 = Ulid::from_bytes([13; 16]);
+        let v4 = Ulid::from_bytes([14; 16]);
+        let v5 = Ulid::from_bytes([15; 16]);
+        let life5 = Ulid::from_bytes([16; 16]);
+
+        let k1 = BlobHeadKey::new("b", "k1").to_bytes().unwrap();
+        let k2 = BlobHeadKey::new("b", "k2").to_bytes().unwrap();
+        let k3 = BlobHeadKey::new("b", "k3").to_bytes().unwrap();
+        let k4 = BlobHeadKey::new("b", "k4").to_bytes().unwrap();
+        let k5 = BlobHeadKey::new("b", "k5").to_bytes().unwrap();
+        let cur5 = CurrentVersionPointer::new(v5)
+            .with_life(Some(life5))
+            .to_bytes()
+            .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        write(
+            &path,
+            BLOB_HEAD_KEYSPACE,
+            vec![
+                (k1.as_slice(), postcard::to_allocvec(&Head2(v1, 1)).unwrap()),
+                (
+                    k2.as_slice(),
+                    postcard::to_allocvec(&Head3(v2, 2, OriginalEpoch(1))).unwrap(),
+                ),
+                (
+                    k3.as_slice(),
+                    postcard::to_allocvec(&Head3(v3, 3, OriginalEpoch::default())).unwrap(),
+                ),
+                (k4.as_slice(), postcard::to_allocvec(&Head2(v4, 4)).unwrap()),
+                (k5.as_slice(), cur5.clone()),
+            ],
+        );
+        let deleted = HashSet::from([VersionKey::new("b", "k3", v3).to_bytes().unwrap()]);
+
+        let db = OptimisticTxDatabase::builder(&path).open().unwrap();
+        let heads = db
+            .keyspace(BLOB_HEAD_KEYSPACE, fjall::KeyspaceCreateOptions::default)
+            .unwrap();
+
+        assert_eq!(blob_head_batches(&db, &heads, &deleted, 2).unwrap(), 4);
+        assert_eq!(blob_head_batches(&db, &heads, &deleted, 2).unwrap(), 0);
+        drop(heads);
+        drop(db);
+
+        let stored = read(&path, BLOB_HEAD_KEYSPACE);
+        assert_eq!(
+            CurrentVersionPointer::from_bytes(&stored[&k1])
+                .unwrap()
+                .life_id,
+            Some(v1)
+        );
+        assert_eq!(
+            CurrentVersionPointer::from_bytes(&stored[&k2])
+                .unwrap()
+                .life_id,
+            Some(v2)
+        );
+        assert_eq!(
+            CurrentVersionPointer::from_bytes(&stored[&k3])
+                .unwrap()
+                .life_id,
+            None
+        );
+        assert_eq!(
+            CurrentVersionPointer::from_bytes(&stored[&k4])
+                .unwrap()
+                .life_id,
+            Some(v4)
+        );
+        assert_eq!(stored[&k5], cur5);
     }
 }

@@ -18,7 +18,7 @@ use aruna_ops_data::connectors::repository::connector_reference_write;
 use aruna_ops_data::connectors::root_record::{compact_version, root_write};
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::SystemTime;
 
 #[derive(Deserialize)]
@@ -154,19 +154,30 @@ fn current_version(value: &[u8]) -> Result<(BlobVersion, bool), postcard::Error>
 /// Root record rows by digest.
 type RootRows = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Compacted blob versions, extracted root records, and deleted version keys.
+pub(super) struct CompactVersions {
+    pub(super) rewrites: Rewrites,
+    pub(super) roots: RootRows,
+    pub(super) deleted: HashSet<Vec<u8>>,
+}
+
 /// Stored versions rewritten into the current shape, an external source binding compact, with
-/// the root records the compact bindings name, by digest.
+/// the root records the compact bindings name, by digest, and deleted version keys.
 pub(super) fn compact_rows(
     db: &OptimisticTxDatabase,
     versions: &OptimisticTxKeyspace,
     name: &str,
-) -> Result<(Rewrites, RootRows), ExplorerError> {
-    let (mut scanned, mut rows, mut roots) = (0, Vec::new(), BTreeMap::new());
+) -> Result<CompactVersions, ExplorerError> {
+    let (mut scanned, mut rows, mut roots, mut deleted) =
+        (0, Vec::new(), BTreeMap::new(), HashSet::new());
     for entry in db.read_tx().iter(versions) {
         let (key, value) = entry.into_inner()?;
         scanned += 1;
         let failed = |error: &dyn std::fmt::Display| decode_error(name, &key, error);
         let (version, relaid) = current_version(&value).map_err(|error| failed(&error))?;
+        if matches!(version.state, BlobVersionState::Deleted) {
+            deleted.insert(key.to_vec());
+        }
         let (version, root) = compact_version(version).map_err(|error| failed(&error))?;
         if let Some(root) = root {
             let (_, digest, record) = root_write(&root).map_err(|error| failed(&error))?;
@@ -177,7 +188,11 @@ pub(super) fn compact_rows(
         let bytes = version.to_bytes().map_err(|error| failed(&error))?;
         rows.push((key.to_vec(), bytes));
     }
-    Ok((Rewrites { scanned, rows }, roots.into_iter().collect()))
+    Ok(CompactVersions {
+        rewrites: Rewrites { scanned, rows },
+        roots: roots.into_iter().collect(),
+        deleted,
+    })
 }
 
 /// Broken versions keep their full bindings; only their shape is brought up to date.
