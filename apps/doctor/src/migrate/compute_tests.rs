@@ -6,6 +6,8 @@ use super::*;
 use crate::migrate::families::tests::key;
 use crate::migrate::migrate_output;
 use crate::migrate::tests::{read, strip, write};
+use aruna_core::compute::backend::DeclaredCapabilities;
+use aruna_core::compute::quota::{DemandFamily, DemandGroup};
 use aruna_core::compute::{ExecutionTargetId, ExecutorCapability};
 use aruna_core::document::{DocumentChange, DocumentChangeKind, DocumentSyncRevision};
 use aruna_core::keyspaces::{
@@ -18,7 +20,7 @@ use aruna_core::structs::execution::job::family::{
     EffectiveResources, JobAdmissionRecord, JobFamilyId, JobFamilyRecord, JobRecordEnvelope,
     JobRecordKind, JobRetryPolicy, LaunchIntent,
 };
-use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
+use aruna_core::structs::execution::job::input::{ComputeResources, ExecutionSpec, JobPayload};
 use aruna_core::structs::execution::job::local::{AttemptIntent, JobRecord};
 use aruna_core::structs::execution::job::pages::{InputPage, PageEntries};
 use aruna_core::structs::execution::job::prune::FamilyTombstone;
@@ -869,4 +871,316 @@ fn deletes_owned_pages() {
     let again = migrate_output(path.to_str().unwrap()).unwrap();
     assert_eq!(again.old_runs_deleted.get(INPUT_PAGE_KEYSPACE), None);
     assert_eq!(read(&path, INPUT_PAGE_KEYSPACE).len(), 2);
+}
+
+#[test]
+fn deletes_recent_specs() {
+    // ExecutionSpec rows from post-alpha.206 releases (with backend, and with or without
+    // target_node_id, before table_job) delete their families and execution jobs cleanly.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let second = JobFamilyId {
+        submission_id: SubmissionId([22u8; 32]),
+        request_digest: [23u8; 32],
+    };
+    let spec_bytes = postcard::to_allocvec(&execution()).unwrap();
+    let full_spec = |family: JobFamilyId, job_num: u8| {
+        let mut execution_spec = execution();
+        execution_spec.backend = Some("default".to_string());
+        let job_id = JobId::from_bytes([job_num; 16]);
+        let resources = EffectiveResources {
+            cpu_cores: 1,
+            ram_bytes: 1024,
+            disk_bytes: 0,
+            max_walltime_ms: 60_000,
+            preemptible: false,
+            gpus: 0,
+        };
+        let logical = LogicalJobSpec {
+            submission_id: family.submission_id,
+            job_id,
+            origin_node_id: secret().public(),
+            ingress_node_id: secret().public(),
+            realm_id: REALM,
+            group_id: execution_spec.group_id,
+            created_by: user(),
+            created_at_ms: 1_000,
+            payload: execution_spec,
+            request_digest: family.request_digest,
+            spec_digest: [9u8; 32],
+            resources,
+            retention_ms: 60_000,
+            retry: JobRetryPolicy {
+                launches_per_witness: 1,
+            },
+            admission: JobAdmissionRecord {
+                submission_id: family.submission_id,
+                request_digest: family.request_digest,
+                job_id,
+                group_id: execution().group_id,
+                admitting_node_id: secret().public(),
+                membership_generation: 1,
+                resources,
+                admitted_at_ms: 1_000,
+            },
+            captured_inputs: Vec::new(),
+            input_pages: None,
+            output_policies: Vec::new(),
+            placement: PlacementRef::NIL,
+        };
+        let record = JobFamilyRecord::Spec(Box::new(logical));
+        let envelope = JobRecordEnvelope::sign(REALM, record, &secret()).unwrap();
+        postcard::to_allocvec(&envelope).unwrap()
+    };
+    let mut with_backend = execution();
+    with_backend.backend = Some("default".to_string());
+    let backend_bytes = postcard::to_allocvec(&with_backend).unwrap();
+    let alpha209_spec = strip(&full_spec(OLD, 5), &backend_bytes, 2);
+    let pre222_spec = strip(&full_spec(second, 6), &backend_bytes, 1);
+    write(
+        &path,
+        FAMILY_RECORD_KEYSPACE,
+        vec![
+            (&key(OLD, JobRecordKind::Spec, 5), alpha209_spec),
+            (&key(second, JobRecordKind::Spec, 6), pre222_spec),
+        ],
+    );
+
+    let mut old_keys = Vec::new();
+    for (num, stripped) in [(41u8, 2usize), (42u8, 1usize)] {
+        let id = JobId::from_bytes([num; 16]);
+        let record = JobRecord::new(
+            id,
+            JobPayload::Execution(with_backend.clone()),
+            user(),
+            secret().public(),
+            1_000,
+            1_000,
+            None,
+        );
+        for (space, row_key, row_value) in job_insert_entries(&record).unwrap() {
+            let value = match space == JOB_KEYSPACE {
+                true => strip(&row_value, &backend_bytes, stripped),
+                false => row_value.to_vec(),
+            };
+            write(&path, &space, vec![(row_key.as_ref(), value)]);
+            old_keys.push((space, row_key.to_vec()));
+        }
+    }
+    let kept = JobId::from_bytes([43u8; 16]);
+    store_job(&path, kept);
+    let _ = spec_bytes;
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+    assert_eq!(output.old_families_deleted, 2);
+    assert!(read(&path, FAMILY_RECORD_KEYSPACE).is_empty());
+    let tombstones = read(&path, FAMILY_TOMBSTONE_KEYSPACE);
+    assert_eq!(tombstones.len(), 2);
+    for family in [OLD, second] {
+        let tombstone: FamilyTombstone =
+            from_bytes(&tombstones[family_prefix(&family).as_ref()]).unwrap();
+        assert_eq!(tombstone.created_by, Some(user()));
+        assert_eq!(tombstone.last_record_ms, 1_000);
+    }
+    for (space, row_key) in &old_keys {
+        assert!(!read(&path, space).contains_key(row_key), "{space}");
+    }
+    assert_eq!(read(&path, JOB_KEYSPACE).len(), 1);
+
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(again.old_families_deleted, 0);
+    assert!(again.old_runs_deleted.is_empty());
+}
+
+#[test]
+fn deletes_older_specs() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let mut pre_exec = execution();
+    pre_exec.backend = Some("default".to_string());
+    pre_exec.resources = ComputeResources {
+        cpu_cores: Some(2),
+        ram_bytes: Some(4096),
+        disk_bytes: Some(8192),
+        max_walltime_ms: Some(77_777),
+        preemptible: true,
+        gpus: None,
+    };
+    let eff = EffectiveResources {
+        cpu_cores: 3,
+        ram_bytes: 2048,
+        disk_bytes: 4096,
+        max_walltime_ms: 88_888,
+        preemptible: false,
+        gpus: 0,
+    };
+    let exec_bytes = postcard::to_allocvec(&pre_exec).unwrap();
+    let comp_bytes = postcard::to_allocvec(&pre_exec.resources).unwrap();
+    let eff_bytes = postcard::to_allocvec(&eff).unwrap();
+
+    let job_id = JobId::from_bytes([51u8; 16]);
+    let spec = LogicalJobSpec {
+        submission_id: OLD.submission_id,
+        job_id,
+        origin_node_id: secret().public(),
+        ingress_node_id: secret().public(),
+        realm_id: REALM,
+        group_id: pre_exec.group_id,
+        created_by: user(),
+        created_at_ms: 1_000,
+        payload: pre_exec.clone(),
+        request_digest: OLD.request_digest,
+        spec_digest: [9u8; 32],
+        resources: eff,
+        retention_ms: 60_000,
+        retry: JobRetryPolicy {
+            launches_per_witness: 1,
+        },
+        admission: JobAdmissionRecord {
+            submission_id: OLD.submission_id,
+            request_digest: OLD.request_digest,
+            job_id,
+            group_id: pre_exec.group_id,
+            admitting_node_id: secret().public(),
+            membership_generation: 1,
+            resources: eff,
+            admitted_at_ms: 1_000,
+        },
+        captured_inputs: Vec::new(),
+        input_pages: None,
+        output_policies: Vec::new(),
+        placement: PlacementRef::NIL,
+    };
+    let envelope =
+        JobRecordEnvelope::sign(REALM, JobFamilyRecord::Spec(Box::new(spec)), &secret()).unwrap();
+    let mut old_spec = postcard::to_allocvec(&envelope).unwrap();
+    old_spec = strip(&old_spec, &exec_bytes, 2);
+    old_spec = strip(&old_spec, &comp_bytes, 1);
+    old_spec = strip(&old_spec, &eff_bytes, 1);
+    old_spec = strip(&old_spec, &eff_bytes, 1);
+    write(
+        &path,
+        FAMILY_RECORD_KEYSPACE,
+        vec![(&key(OLD, JobRecordKind::Spec, 51), old_spec)],
+    );
+
+    let local_id = JobId::from_bytes([52u8; 16]);
+    let record = JobRecord::new(
+        local_id,
+        JobPayload::Execution(pre_exec),
+        user(),
+        secret().public(),
+        1_000,
+        1_000,
+        None,
+    );
+    for (space, row_key, row_value) in job_insert_entries(&record).unwrap() {
+        let value = match space == JOB_KEYSPACE {
+            true => strip(&strip(&row_value, &exec_bytes, 2), &comp_bytes, 1),
+            false => row_value.to_vec(),
+        };
+        write(&path, &space, vec![(row_key.as_ref(), value)]);
+    }
+    let reservation = JobReservationRecord {
+        execution_id: Ulid::from_bytes([53u8; 16]),
+        job_id: local_id,
+        logical_job_id: local_id,
+        resources: eff,
+        created_at_ms: 1,
+        subject_generation: 1,
+        subject_digest: [0u8; 32],
+        config_clock: Default::default(),
+        backend: "default".to_string(),
+        config_generation: 0,
+        config_digest: [0u8; 32],
+    };
+    let old_res = strip(&postcard::to_allocvec(&reservation).unwrap(), &eff_bytes, 1);
+    write(&path, JOB_RESERVATION_KEYSPACE, vec![(b"res", old_res)]);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(output.old_families_deleted, 1);
+    assert_eq!(output.old_runs_deleted.get(JOB_KEYSPACE), Some(&1));
+    assert_eq!(
+        output.stale_rows_deleted.get(JOB_RESERVATION_KEYSPACE),
+        Some(&1)
+    );
+    assert!(read(&path, FAMILY_RECORD_KEYSPACE).is_empty());
+    assert!(read(&path, JOB_KEYSPACE).is_empty());
+    assert!(read(&path, JOB_RESERVATION_KEYSPACE).is_empty());
+    let tombstone: FamilyTombstone =
+        from_bytes(&read(&path, FAMILY_TOMBSTONE_KEYSPACE)[family_prefix(&OLD).as_ref()]).unwrap();
+    assert_eq!(tombstone.created_by, Some(user()));
+
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(again.old_families_deleted, 0);
+    assert!(again.old_runs_deleted.is_empty());
+    assert!(again.stale_rows_deleted.is_empty());
+}
+
+#[test]
+fn upgrades_node_info() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let node = secret().public();
+    let mut doc = document(node);
+    doc.executors[0].declared = DeclaredCapabilities {
+        gpus: 1,
+        architectures: vec!["x86_64".to_string()],
+        stdin: true,
+        multi_container: false,
+        services: true,
+        ingress: false,
+        sandbox: false,
+        public_work: false,
+    };
+    let eff = EffectiveResources {
+        cpu_cores: 3,
+        ram_bytes: 2048,
+        disk_bytes: 4096,
+        max_walltime_ms: 88_888,
+        preemptible: false,
+        gpus: 0,
+    };
+    doc.demand.groups = vec![DemandGroup {
+        group_id: Ulid::from_bytes([14u8; 16]),
+        families: vec![DemandFamily {
+            submission_id: OLD.submission_id,
+            request_digest: OLD.request_digest,
+            resources: eff,
+        }],
+        truncated: false,
+    }];
+    let decl_bytes = postcard::to_allocvec(&doc.executors[0].declared).unwrap();
+    let eff_bytes = postcard::to_allocvec(&eff).unwrap();
+    let mut old_doc = doc.to_bytes().unwrap();
+    old_doc = strip(&old_doc, &decl_bytes, 2);
+    old_doc = strip(&old_doc, &eff_bytes, 1);
+
+    write(
+        &path,
+        NODE_INFO_KEYSPACE,
+        vec![(&node_info_key(node), old_doc.clone())],
+    );
+    write(
+        &path,
+        SYNC_OUTBOX_KEYSPACE,
+        vec![(b"old", queued(node, old_doc))],
+    );
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(output.relaid_rows.get(NODE_INFO_KEYSPACE), Some(&1));
+    assert_eq!(
+        output.stale_rows_deleted.get(SYNC_OUTBOX_KEYSPACE),
+        Some(&1)
+    );
+    let stored =
+        NodeInfoDocument::from_bytes(&read(&path, NODE_INFO_KEYSPACE)[&node_info_key(node)])
+            .unwrap();
+    assert_eq!(stored, doc);
+    assert!(read(&path, SYNC_OUTBOX_KEYSPACE).is_empty());
+
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert!(again.relaid_rows.is_empty());
+    assert!(again.stale_rows_deleted.is_empty());
 }
