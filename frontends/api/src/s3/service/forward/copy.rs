@@ -19,6 +19,7 @@ use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::{OriginVersion, VersionOrigin};
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectResult};
+use aruna_ops_data::s3::object::member::read::Header;
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::member::write::{
     CopyPathError, CopyPathOperation, answered_metadata, answered_policies, copy_headers,
@@ -155,7 +156,7 @@ impl ArunaS3Service {
         forward: &Forward,
         target: (String, String),
         read: MemberBody,
-        (metadata, conditions): (Option<HashMap<String, String>>, Vec<(String, String)>),
+        (metadata, conditions): (Option<HashMap<String, String>>, Vec<Header>),
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let version = header(&read, "x-amz-version-id");
         let length = (read
@@ -235,7 +236,7 @@ impl ArunaS3Service {
         forward: &Forward,
         (bucket, key): (String, String),
         source: CopySource<'_>,
-        (metadata, conditions): (Option<HashMap<String, String>>, Vec<(String, String)>),
+        (metadata, conditions): (Option<HashMap<String, String>>, Vec<Header>),
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (name, key_of) = (source.name.clone(), source.key.clone());
