@@ -48,15 +48,8 @@ pub(super) async fn create(
     warehouse
         .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::WRITE)
         .await?;
-    let file = NamespaceFile {
-        properties: request.properties.clone(),
-    };
-    let bytes = serde_json::to_vec(&file).map_err(internal)?;
-    let key = namespace_key(namespace);
-    let put = warehouse.prepare(&key, bytes).await?;
-    let create = CreateTableOperation::namespace((&prefix, namespace), put);
-    let stored = drive(create, state.get_ctx().as_ref()).await;
-    let stored = stored.map_err(|error| match error {
+    let created = create_marker(&warehouse, namespace, request.properties.clone()).await?;
+    created.map_err(|error| match error {
         // A namespace drop or create that moved the marker first: the name may be free now.
         CatalogError::Raced => IcebergError::conflict(
             "AlreadyExistsException",
@@ -64,11 +57,29 @@ pub(super) async fn create(
         ),
         error => catalog_error(error),
     })?;
-    warehouse.finish(&key, &stored).await;
     Ok(Json(serde_json::json!({
         "namespace": [namespace],
         "properties": request.properties,
     })))
+}
+
+/// Creates the marker of `namespace` with `properties`; a refused create is answered as it is.
+pub(super) async fn create_marker(
+    warehouse: &Warehouse<'_>,
+    namespace: &str,
+    properties: BTreeMap<String, String>,
+) -> Answer<Result<(), CatalogError>> {
+    let bytes = serde_json::to_vec(&NamespaceFile { properties }).map_err(internal)?;
+    let key = namespace_key(namespace);
+    let put = warehouse.prepare(&key, bytes).await?;
+    let create = CreateTableOperation::namespace((&warehouse.bucket, namespace), put);
+    match drive(create, warehouse.state.get_ctx().as_ref()).await {
+        Ok(stored) => {
+            warehouse.finish(&key, &stored).await;
+            Ok(Ok(()))
+        }
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 pub(super) async fn list(

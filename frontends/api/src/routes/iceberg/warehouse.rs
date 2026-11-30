@@ -212,15 +212,35 @@ impl<'a> Warehouse<'a> {
         bytes: Vec<u8>,
         shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
     ) -> Answer<Ulid> {
+        let typed = ("application/json", self.write());
+        self.store_typed(key, bytes, typed, shape).await
+    }
+
+    /// Stores a new data or manifest file of a table create-only, its usage recorded.
+    pub(super) async fn store_file(&self, key: &str, bytes: Vec<u8>, media: &str) -> Answer<Ulid> {
+        let write = TableWrite {
+            class: TableClass::DataOrMetadata,
+            incarnation: self.registration.incarnation,
+        };
+        let create = |operation: PutObjectOperation| operation.create_only();
+        self.store_typed(key, bytes, (media, write), create).await
+    }
+
+    async fn store_typed(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        (media, write): (&str, TableWrite),
+        shape: impl FnOnce(PutObjectOperation) -> PutObjectOperation,
+    ) -> Answer<Ulid> {
         let size = bytes.len() as u64;
         let body = BackendStream::new(futures_util::stream::iter([Ok::<_, std::io::Error>(
             Bytes::from(bytes),
         )]));
         let metadata = HashMap::from([(
             aruna_core::structs::storage::blob::CONTENT_TYPE_KEY.to_string(),
-            "application/json".to_string(),
+            media.to_string(),
         )]);
-        let write = self.write();
         let stored = store_stream(
             self.state,
             self.auth,

@@ -6,6 +6,7 @@
 pub mod collect;
 mod config;
 mod error;
+pub(crate) mod import;
 mod namespaces;
 pub(crate) mod releases;
 mod tables;
