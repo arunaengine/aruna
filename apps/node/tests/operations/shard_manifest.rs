@@ -13,7 +13,7 @@ use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::create_document::{
     CreateDocumentConfig, CreateDocumentOperation, mint_local_document,
 };
-use aruna_runner::driver::drive;
+use aruna_runner::driver::{drive, drive_retry};
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
@@ -42,21 +42,23 @@ async fn manifest_rows_match() -> Result<(), Box<dyn std::error::Error>> {
     )?
     .as_ulid();
 
-    let created = drive(
-        CreateDocumentOperation::new(CreateDocumentConfig {
-            actor: actor.clone(),
-            group_id,
-            document_id,
-            document_path: "datasets/manifest-canary".to_string(),
-            public: true,
-            payload: CreateDocumentPayload::Scaffold {
-                name: "Manifest Canary".to_string(),
-                description: "manifest maintenance test".to_string(),
-                date_published: "2026-07-07".to_string(),
-                license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
-            },
-        }),
+    let create_config = CreateDocumentConfig {
+        actor: actor.clone(),
+        group_id,
+        document_id,
+        document_path: "datasets/manifest-canary".to_string(),
+        public: true,
+        payload: CreateDocumentPayload::Scaffold {
+            name: "Manifest Canary".to_string(),
+            description: "manifest maintenance test".to_string(),
+            date_published: "2026-07-07".to_string(),
+            license: Some("https://creativecommons.org/licenses/by/4.0/".to_string()),
+        },
+    };
+    let created = drive_retry(
+        || CreateDocumentOperation::new(create_config.clone()),
         nodes[0].context.as_ref(),
+        &document_id.to_bytes(),
     )
     .await?;
     let document_id = created.record.document_id;

@@ -69,7 +69,7 @@ use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPl
 use aruna_ops_work::notifications::placement::resolve_inbox_holder;
 use aruna_p2p::NetHandle;
 use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
-use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::driver::{DriverContext, drive, drive_retry};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_scheduler::TaskHandle;
 use aruna_scheduler::shutdown::Shutdown;
@@ -414,21 +414,23 @@ impl Topology {
         document_path: &str,
         description: &str,
     ) -> TestResult<PlacementRef> {
-        let created = drive(
-            CreateDocumentOperation::new(CreateDocumentConfig {
-                actor: self.actor(node),
-                group_id,
-                document_id,
-                document_path: document_path.to_string(),
-                public: false,
-                payload: CreateDocumentPayload::Scaffold {
-                    name: document_path.to_string(),
-                    description: description.to_string(),
-                    date_published: "2026-01-01".to_string(),
-                    license: None,
-                },
-            }),
+        let config = CreateDocumentConfig {
+            actor: self.actor(node),
+            group_id,
+            document_id,
+            document_path: document_path.to_string(),
+            public: false,
+            payload: CreateDocumentPayload::Scaffold {
+                name: document_path.to_string(),
+                description: description.to_string(),
+                date_published: "2026-01-01".to_string(),
+                license: None,
+            },
+        };
+        let created = drive_retry(
+            || CreateDocumentOperation::new(config.clone()),
             node.context.as_ref(),
+            &document_id.to_bytes(),
         )
         .await?;
         replay_event_log(node.context.as_ref()).await?;
@@ -2084,7 +2086,12 @@ pub async fn create_document(
     payload: CreateDocumentPayload,
 ) -> TestResult<PlacementRef> {
     let config = document_config(realm, node, group_id, document_id, document_path, payload);
-    let created = drive(CreateDocumentOperation::new(config), node.context.as_ref()).await?;
+    let created = drive_retry(
+        || CreateDocumentOperation::new(config.clone()),
+        node.context.as_ref(),
+        &document_id.to_bytes(),
+    )
+    .await?;
     replay_event_log(node.context.as_ref()).await?;
     Ok(created.record.placement)
 }
