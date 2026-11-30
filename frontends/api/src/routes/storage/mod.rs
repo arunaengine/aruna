@@ -32,5 +32,6 @@ pub mod source_edit;
 pub mod source_health;
 pub mod table_jobs;
 pub mod tables;
+pub mod tabular;
 pub mod text;
 pub mod vfs_tunnel;

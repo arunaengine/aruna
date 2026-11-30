@@ -102,6 +102,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::text::router())
         .merge(storage::query::router())
         .merge(storage::tables::router())
+        .merge(storage::tabular::router())
         .merge(storage::table_jobs::router())
         .merge(storage::objects::router())
         .merge(storage::organize::router())
