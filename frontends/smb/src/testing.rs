@@ -378,6 +378,9 @@ impl SmbBackend for MockBackend {
         }
         entry.data[start..end].copy_from_slice(&request.data);
         state.calls.push(format!("write {path} {offset}"));
+        if request.through {
+            state.calls.push(format!("flush {path}"));
+        }
         Ok(request.data.len() as u32)
     }
 

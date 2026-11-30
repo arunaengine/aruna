@@ -79,6 +79,33 @@ async fn write(client: &mut TestClient, file_id: FileId, offset: u64, data: &[u8
         .await
 }
 
+#[tokio::test]
+async fn honors_write_through() {
+    let (mut client, _server, backend) = logged_in().await;
+    for (name, options, flags, flush) in [
+        ("create", FILE_WRITE_THROUGH, 0, true),
+        ("write", 0, messages::WRITE_THROUGH, true),
+        ("buffered", 0, 0, false),
+    ] {
+        let response = client.create(name, FILE_WRITE_DATA, CREATE, options).await;
+        assert_eq!(response.status(), status::SUCCESS);
+        let mut body = write_body(response.file_id(), 0, b"x");
+        body[44..48].copy_from_slice(&flags.to_le_bytes());
+        assert_eq!(
+            client.call(Command::Write, &body).await.status(),
+            status::SUCCESS
+        );
+        assert_eq!(
+            backend
+                .state
+                .lock()
+                .calls
+                .contains(&format!("flush {name}")),
+            flush
+        );
+    }
+}
+
 fn written(response: &Response) -> u32 {
     let body = response.body();
     u32::from_le_bytes([body[4], body[5], body[6], body[7]])

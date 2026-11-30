@@ -26,6 +26,7 @@ use crate::wire::{Command, FileId, Header, RELATED_FILE, utf16_text};
 
 const DIRECTORY_FILE: u32 = 0x0000_0001;
 const NON_DIRECTORY: u32 = 0x0000_0040;
+const FILE_WRITE_THROUGH: u32 = 0x0000_0002;
 const DELETE_ON_CLOSE: u32 = 0x0000_1000;
 const OPEN_BY_ID: u32 = 0x0000_2000;
 const NO_CACHING: u32 = 0x0000_0030;
@@ -461,6 +462,7 @@ impl<B: SmbBackend> Connection<B> {
                     path,
                     scope,
                     read_only: grant.read_only,
+                    write_through: request.options & FILE_WRITE_THROUGH != 0,
                     listing: None,
                 },
             );
@@ -602,7 +604,7 @@ impl<B: SmbBackend> Connection<B> {
                     offset,
                     data: Bytes::from(request.data),
                     mode,
-                    through: request.flags & messages::WRITE_THROUGH != 0,
+                    through: open.write_through || request.flags & messages::WRITE_THROUGH != 0,
                 },
             )
             .await

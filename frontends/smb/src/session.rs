@@ -102,6 +102,7 @@ pub(crate) struct Open {
     pub path: String,
     pub scope: Scope,
     pub read_only: bool,
+    pub write_through: bool,
     pub listing: Option<Listing>,
 }
 
@@ -115,6 +116,7 @@ pub(crate) struct OpenView {
     pub path: String,
     pub scope: Scope,
     pub read_only: bool,
+    pub write_through: bool,
 }
 
 /// A request that may still be cancelled, keyed by MessageId.
@@ -247,6 +249,7 @@ impl ConnectionState {
             path: open.path.clone(),
             scope: open.scope.clone(),
             read_only: open.read_only,
+            write_through: open.write_through,
         })
     }
 
