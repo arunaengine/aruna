@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aruna_core::id::NodeId;
-use aruna_core::query::{FileFormat, QueryError};
+use aruna_core::query::{FileCompression, FileFormat, QueryError};
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::TableProvider;
@@ -15,7 +15,7 @@ use datafusion::parquet::arrow::AsyncArrowWriter;
 use datafusion::parquet::arrow::async_writer::ParquetObjectWriter;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use datafusion::parquet::schema::types::ColumnPath;
-use datafusion::prelude::{DataFrame, ParquetReadOptions, SQLOptions, SessionContext};
+use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
 use futures::{TryStreamExt, stream};
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIOBuilder;
@@ -65,6 +65,9 @@ pub enum JobSource {
     Files {
         indexes: Vec<usize>,
         format: FileFormat,
+        /// How text files are compressed; columnar files compress inside.
+        #[serde(default)]
+        compression: FileCompression,
     },
     /// An Iceberg snapshot; `files` maps every location it reaches to a staged input index.
     Iceberg {
@@ -251,30 +254,49 @@ impl Staged<'_> {
         }
     }
 
+    /// The first sheet with cells of a staged workbook.
+    async fn sheet(&self, input: &StagedInput) -> Result<RecordBatch, QueryError> {
+        let path = Path::from(input.path());
+        let read = self.inputs.get(&path).await.map_err(failed)?;
+        if read.meta.size > crate::xlsx::MAX_BYTES {
+            return Err(QueryError::Refused(format!(
+                "input {} is larger than the {} byte XLSX read limit",
+                input.index,
+                crate::xlsx::MAX_BYTES
+            )));
+        }
+        let bytes = read.bytes().await.map_err(failed)?;
+        Ok(crate::xlsx::read(&bytes, None, true)?.batch)
+    }
+
     async fn register(&self, table: &JobTable) -> Result<(), QueryError> {
         let provider: Arc<dyn TableProvider> = match &table.source {
-            JobSource::Files { indexes, format } => {
+            JobSource::Files {
+                indexes,
+                format,
+                compression,
+            } => {
                 let root = staged_url()?;
                 self.context
                     .register_object_store(&root, self.inputs.clone());
                 let mut urls = Vec::with_capacity(indexes.len());
+                let mut sheets = Vec::new();
                 for index in indexes {
                     let input = self.input(*index)?;
                     self.present(input).await?;
+                    if *format == FileFormat::Xlsx {
+                        sheets.push(self.sheet(input).await?);
+                    }
                     urls.push(format!("{root}{}", input.path()));
                 }
                 let frame = match format {
-                    FileFormat::Parquet => {
-                        let options = ParquetReadOptions::new().file_extension("");
-                        self.context.read_parquet(urls, options).await
-                    }
-                    _ => {
-                        return Err(QueryError::Refused(
-                            "query jobs read Parquet inputs".to_string(),
-                        ));
+                    FileFormat::Xlsx => crate::import::sheets_frame(self.context, sheets)?,
+                    format => {
+                        let read = (*format, *compression, true);
+                        crate::execute::read_files(self.context, urls, read).await?
                     }
                 };
-                frame.map_err(failed)?.into_view()
+                frame.into_view()
             }
             JobSource::Iceberg {
                 metadata_location,

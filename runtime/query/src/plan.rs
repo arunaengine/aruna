@@ -7,9 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use aruna_core::id::NodeId;
-use aruna_core::query::{
-    FileFormat, IcebergInput, InputTable, JobPlan, PlannedInput, QueryError, QueryOutput,
-};
+use aruna_core::query::{IcebergInput, InputTable, JobPlan, PlannedInput, QueryError, QueryOutput};
 use futures::TryStreamExt;
 use object_store::ObjectStore;
 
@@ -86,17 +84,23 @@ impl Planner {
                 }
             }
             None => {
+                let first = table.files.first();
+                let first = first.ok_or_else(|| refused("a table names no file"))?;
+                let shape = (first.format, first.compression);
                 let mut indexes = Vec::with_capacity(table.files.len());
                 for file in &table.files {
-                    if file.format != FileFormat::Parquet {
-                        return Err(refused("query jobs read Parquet files and Iceberg tables"));
+                    if (file.format, file.compression) != shape {
+                        return Err(refused(
+                            "the files of one table must share a format and compression",
+                        ));
                     }
                     let object = (file.bucket.as_str(), file.key.as_str());
                     indexes.push(self.add(object, file.version_id.clone()));
                 }
                 JobSource::Files {
                     indexes,
-                    format: FileFormat::Parquet,
+                    format: shape.0,
+                    compression: shape.1,
                 }
             }
         };

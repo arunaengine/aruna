@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
-use aruna_core::query::{FileFormat, IcebergInput, QueryError, QueryOutput};
+use aruna_core::query::{FileCompression, FileFormat, IcebergInput, QueryError, QueryOutput};
 use aruna_query::job::{
     COMMIT_SPEC, CommitSpec, JOB_PROTOCOL, JobSource, JobSpec, JobTable, JobTask, StagedInput,
     run_job,
@@ -81,6 +81,7 @@ fn files(indexes: Vec<usize>) -> JobSource {
     JobSource::Files {
         indexes,
         format: FileFormat::Parquet,
+        compression: FileCompression::None,
     }
 }
 
