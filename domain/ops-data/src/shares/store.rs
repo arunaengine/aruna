@@ -98,6 +98,7 @@ impl Operation for GetShareOperation {
 /// Lists every link one user created on this node, oldest first.
 #[derive(Debug, PartialEq)]
 pub struct ListSharesOperation {
+    limit: usize,
     owner: UserId,
     next: Option<Key>,
     links: Vec<ShareLink>,
@@ -107,11 +108,18 @@ pub struct ListSharesOperation {
 impl ListSharesOperation {
     pub fn new(owner: UserId) -> Self {
         Self {
+            limit: usize::MAX,
             owner,
             next: None,
             links: Vec::new(),
             reading: false,
         }
+    }
+
+    pub fn window(mut self, after: Option<Ulid>, limit: usize) -> Self {
+        self.next = after.map(|id| owner_key(&self.owner, id).into());
+        self.limit = limit;
+        self
     }
 
     fn page(&mut self) -> Next<Vec<ShareLink>> {
@@ -120,7 +128,7 @@ impl ListSharesOperation {
             space: SHARE_OWNER_KEYSPACE.to_string(),
             prefix: self.owner.to_storage_key().into(),
             after: self.next.clone(),
-            limit: LIST_PAGE,
+            limit: LIST_PAGE.min(self.limit.saturating_sub(self.links.len())),
         })
     }
 
@@ -163,7 +171,7 @@ impl Operation for ListSharesOperation {
             }
             self.links.push(link);
         }
-        match self.next.is_some() {
+        match self.next.is_some() && self.links.len() < self.limit {
             true => Ok(self.page()),
             false => Ok(Next::Done(std::mem::take(&mut self.links))),
         }

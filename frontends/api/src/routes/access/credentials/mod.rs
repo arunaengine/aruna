@@ -6,6 +6,7 @@ use crate::auth::TokenAuth;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::errors::AuthorizationError;
@@ -18,7 +19,7 @@ use aruna_ops_data::s3::access::list::{ListUserInput, ListUserOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_identity::abe::{KeyAction, KeyResult};
 use aruna_runner::driver::drive;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -109,6 +110,8 @@ pub struct S3CredentialResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[schema(as = ListS3CredentialsResponse)]
 pub struct ListS3Response {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub credentials: Vec<S3CredentialResponse>,
 }
 
@@ -276,8 +279,8 @@ pub(crate) fn serialize_restrictions(
 - `expires_at` is `null` for a credential that lasts until it is revoked.
 
 **Limits**
-- The listing is not paginated and covers at most 16 active credentials per user, ordered by access
-  key id."#,
+- Credentials are ordered by access key id. The filter matches access key id and group id."#,
+    params(InventoryQuery),
     responses(
         (
             status = 200,
@@ -302,15 +305,17 @@ pub(crate) fn serialize_restrictions(
                 ]
             })
         ),
-        (status = 403, description = "Token belongs to another realm, or is path-restricted", body = ErrorResponse)
+        (status = 403, description = "Token belongs to another realm, or is path-restricted", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn list_s3_credentials(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<ListS3Response>)> {
-    let credentials = drive(
+    let mut credentials = drive(
         ListUserOperation::new(ListUserInput {
             user_identity: auth.user_id,
         }),
@@ -319,9 +324,12 @@ pub async fn list_s3_credentials(
     .await
     .map_err(|error| ServerError::InternalError(error.into()))?;
 
+    credentials.retain(|row| page.matches(&[&row.access_key, &row.group_id.to_string()]));
+    let next_cursor = page.page(&mut credentials, |row| row.access_key.clone())?;
     Ok((
         StatusCode::OK,
         Json(ListS3Response {
+            next_cursor,
             credentials: credentials.into_iter().map(map_redacted_access).collect(),
         }),
     ))

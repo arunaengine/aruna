@@ -891,6 +891,7 @@ async fn local_watch_crud() {
     let (_, listed) = list_watches(
         State(state.clone()),
         UnrestrictedAuth(auth_for(user_id, realm_id)),
+        axum::extract::Query(Default::default()),
     )
     .await
     .expect("list succeeds");
@@ -906,9 +907,13 @@ async fn local_watch_crud() {
     .expect("delete succeeds");
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    let (_, empty) = list_watches(State(state), UnrestrictedAuth(auth_for(user_id, realm_id)))
-        .await
-        .expect("list after delete succeeds");
+    let (_, empty) = list_watches(
+        State(state),
+        UnrestrictedAuth(auth_for(user_id, realm_id)),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .expect("list after delete succeeds");
     assert!(empty.watches.is_empty());
 }
 
@@ -942,6 +947,7 @@ async fn lists_unauthorized_watch() {
     let (_, listed) = list_watches(
         State(state.clone()),
         UnrestrictedAuth(auth_for(reader, realm_id)),
+        axum::extract::Query(Default::default()),
     )
     .await
     .expect("list succeeds");
@@ -953,6 +959,7 @@ async fn lists_unauthorized_watch() {
     let (_, listed) = list_watches(
         State(state.clone()),
         UnrestrictedAuth(auth_for(reader, realm_id)),
+        axum::extract::Query(Default::default()),
     )
     .await
     .expect("list after revocation succeeds");

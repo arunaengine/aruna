@@ -306,6 +306,7 @@ async fn lists_folders() {
     let Json(empty) = list_synced_folders(
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -320,6 +321,7 @@ async fn lists_folders() {
     let Json(listed) = list_synced_folders(
         State(fixture.state.clone()),
         OwnerAuth(owner_auth(&fixture)),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();

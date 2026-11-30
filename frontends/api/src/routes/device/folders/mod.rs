@@ -6,6 +6,7 @@ use aruna_runner::driver::drive;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::routes::inventory::InventoryQuery;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -424,8 +425,9 @@ for.
 
 **Behavior**
 - The list is node-local and answers while the realm is unreachable."#,
+    params(InventoryQuery),
     responses(
-        (status = 200, description = "Every bound folder with its counters", body = SyncedFolderList,
+        (status = 200, description = "One page of bound folders with their counters", body = SyncedFolderList,
             example = json!({"folders": [{
                 "folder_id": "01JFOLDER0123456789ABCDEFG",
                 "root": "/home/ada/data",
@@ -454,6 +456,7 @@ for.
                 "created_at_ms": 1775748000000_i64
             }]})),
         (status = 404, description = "This node is not a user node and serves no device plane", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse),
         crate::openapi::DeviceErrors
     ),
     security(("bearer_auth" = []))
@@ -461,15 +464,21 @@ for.
 async fn list_synced_folders(
     State(state): State<Arc<ServerState>>,
     _: OwnerAuth,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<Json<SyncedFolderList>> {
-    let bound = drive(list_folders(), &state.get_ctx())
+    let mut bound = drive(list_folders(), &state.get_ctx())
         .await
         .map_err(ServerError::from)?;
+    bound.retain(|row| page.matches(&[&row.root, &row.local_bucket, &row.remote.bucket]));
+    let next_cursor = page.page(&mut bound, |row| row.folder_id)?;
     let mut folders = Vec::with_capacity(bound.len());
     for folder in bound {
         folders.push(folder_detail(&state, folder).await?);
     }
-    Ok(Json(SyncedFolderList { folders }))
+    Ok(Json(SyncedFolderList {
+        folders,
+        next_cursor,
+    }))
 }
 
 #[utoipa::path(
