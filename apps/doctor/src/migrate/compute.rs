@@ -18,9 +18,11 @@ use aruna_core::scheduling::PlannedInput;
 use aruna_core::scheduling::eligibility::RejectionVerdict;
 use aruna_core::scheduling::inputs::TargetScore;
 use aruna_core::structs::execution::job::family::{
-    LogicalJobSpec, SubmissionClaim, SubmissionId, WitnessBudgetRecord,
+    JobFamilyRecord, JobRecordEnvelope, LogicalJobSpec, SubmissionClaim, SubmissionId,
+    WitnessBudgetRecord,
 };
 use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::input::JobPayload;
 use aruna_core::structs::execution::job::launch::LaunchRecord;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::execution::job::pages::PageManifest;
@@ -58,14 +60,82 @@ pub(super) const UNNAMED: Layout = alpha_206!();
 pub(super) const LOGIN_JOBS: Layout = alpha_206!((SESSION_REF, 3));
 pub(super) const NAME_JOBS: Layout = alpha_206!((SESSION_REF, 2));
 
-/// Submission, request digest and job of an alpha.206 spec, launch or receipt, read with the
+/// Pre-GPU alpha.206 layouts, where `ComputeResources` and `EffectiveResources` had 5 fields.
+pub(super) const UNNAMED_PRE_GPU: Layout =
+    alpha_206!(("ComputeResources", 5), ("EffectiveResources", 5));
+pub(super) const LOGIN_JOBS_PREGPU: Layout = alpha_206!(
+    (SESSION_REF, 3),
+    ("ComputeResources", 5),
+    ("EffectiveResources", 5)
+);
+pub(super) const NAME_JOBS_PREGPU: Layout = alpha_206!(
+    (SESSION_REF, 2),
+    ("ComputeResources", 5),
+    ("EffectiveResources", 5)
+);
+
+/// Post-alpha.206 `ExecutionSpec` shapes that carried `backend` (and later `target_node_id`)
+/// before `table_job` was added, including pre-GPU resource shapes.
+const SPEC_LAYOUTS: [Layout; 4] = [
+    &[("ExecutionSpec", 18)],
+    &[("ExecutionSpec", 17)],
+    &[
+        ("ExecutionSpec", 17),
+        ("ComputeResources", 5),
+        ("EffectiveResources", 5),
+    ],
+    &[
+        ("ExecutionSpec", 16),
+        ("ComputeResources", 5),
+        ("EffectiveResources", 5),
+    ],
+];
+
+const RESERVATION_LAYOUTS: [Layout; 3] = [&[("EffectiveResources", 5)], UNNAMED, UNNAMED_PRE_GPU];
+
+/// Older `NodeInfoDocument` shapes: missing `DeclaredCapabilities` sandbox flags, missing
+/// `EffectiveResources::gpus`, or missing trailing `NodeUtilization` fields.
+pub(super) const NODE_INFO_LAYOUTS: [Layout; 7] = [
+    &[("DeclaredCapabilities", 6)],
+    &[("EffectiveResources", 5)],
+    &[("DeclaredCapabilities", 6), ("EffectiveResources", 5)],
+    &[("NodeUtilization", 4)],
+    &[("NodeUtilization", 4), ("DeclaredCapabilities", 6)],
+    &[("NodeUtilization", 4), ("EffectiveResources", 5)],
+    &[
+        ("NodeUtilization", 4),
+        ("DeclaredCapabilities", 6),
+        ("EffectiveResources", 5),
+    ],
+];
+
+fn old_spec_envelope<Tail: Serialize + DeserializeOwned>(
+    value: &[u8],
+) -> Option<JobRecordEnvelope> {
+    if exact::<(JobRecordEnvelope, Tail)>(value).is_some() {
+        return None;
+    }
+    SPEC_LAYOUTS.iter().find_map(|layout| {
+        let (envelope, _) =
+            session_refs::decode::<(JobRecordEnvelope, Tail)>(value, layout).ok()?;
+        matches!(envelope.record, JobFamilyRecord::Spec(_)).then_some(envelope)
+    })
+}
+
+/// Submission, request digest and job of a legacy spec, launch or receipt, read with the
 /// `Tail` its keyspace stores after the envelope.
 pub(super) fn family_ids<Tail>(value: &[u8]) -> Option<(SubmissionId, [u8; 32], JobId)>
 where
     Tail: Serialize + DeserializeOwned,
 {
+    if let Some(envelope) = old_spec_envelope::<Tail>(value)
+        && let JobFamilyRecord::Spec(spec) = envelope.record
+    {
+        return Some((spec.submission_id, spec.request_digest, spec.job_id));
+    }
     let (envelope, _) = exact::<(Envelope, Tail)>(value)
-        .or_else(|| session_refs::decode::<(Envelope, Tail)>(value, UNNAMED).ok())?;
+        .or_else(|| session_refs::decode::<(Envelope, Tail)>(value, UNNAMED).ok())
+        .or_else(|| session_refs::decode::<(Envelope, Tail)>(value, UNNAMED_PRE_GPU).ok())?;
     match envelope.record {
         Record::Spec(spec) => Some((spec.submission_id, spec.request_digest, spec.job_id)),
         Record::Launch(launch) => {
@@ -88,10 +158,17 @@ pub(super) fn receipt_jobs(value: &[u8]) -> Option<(JobId, Ulid)> {
     }
 }
 
-/// The time an alpha.206 spec, claim, launch or receipt states, and a spec's submitter.
+/// The time a legacy spec, claim, launch or receipt states, and a spec's submitter.
 pub(super) fn stated(value: &[u8]) -> Option<Stated> {
+    if let Some(envelope) = old_spec_envelope::<()>(value) {
+        return match envelope.record {
+            JobFamilyRecord::Spec(spec) => Some((Some(spec.created_at_ms), Some(spec.created_by))),
+            _ => None,
+        };
+    }
     let envelope = exact::<Envelope>(value)
-        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED).ok())?;
+        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED).ok())
+        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED_PRE_GPU).ok())?;
     Some(match envelope.record {
         Record::Spec(spec) => (Some(spec.created_at_ms), Some(spec.created_by)),
         Record::Claim(claim) => (Some(claim.accepted_at_ms), None),
@@ -101,10 +178,17 @@ pub(super) fn stated(value: &[u8]) -> Option<Stated> {
     })
 }
 
-/// The input page manifest an alpha.206 spec or launch names.
+/// The input page manifest a legacy spec or launch names.
 pub(super) fn input_pages(value: &[u8]) -> Option<PageManifest> {
+    if let Some(envelope) = old_spec_envelope::<()>(value) {
+        return match envelope.record {
+            JobFamilyRecord::Spec(spec) => spec.input_pages,
+            _ => None,
+        };
+    }
     let envelope = exact::<Envelope>(value)
-        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED).ok())?;
+        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED).ok())
+        .or_else(|| session_refs::decode::<Envelope>(value, UNNAMED_PRE_GPU).ok())?;
     match envelope.record {
         Record::Spec(spec) => spec.input_pages,
         Record::Launch(launch) => launch.input_pages,
@@ -112,12 +196,22 @@ pub(super) fn input_pages(value: &[u8]) -> Option<PageManifest> {
     }
 }
 
-/// A job record stored as alpha.206 stored it, read into the current shape.
+/// A job record stored with an older `ExecutionSpec` or in the alpha.206 layout, read into the
+/// current shape.
 pub(super) fn old_job(value: &[u8]) -> Option<JobRecord> {
-    match exact::<JobRecord>(value) {
-        Some(_) => None,
-        None => session_refs::decode::<JobRecord>(value, UNNAMED).ok(),
+    if exact::<JobRecord>(value).is_some() {
+        return None;
     }
+    if let Some(record) = SPEC_LAYOUTS.iter().find_map(|layout| {
+        session_refs::decode::<JobRecord>(value, layout)
+            .ok()
+            .filter(|record| matches!(record.payload, JobPayload::Execution(_)))
+    }) {
+        return Some(record);
+    }
+    session_refs::decode::<JobRecord>(value, UNNAMED)
+        .or_else(|_| session_refs::decode::<JobRecord>(value, UNNAMED_PRE_GPU))
+        .ok()
 }
 
 /// Whether a launch record reads as alpha.206 stored it and not in the current layout.
@@ -126,16 +220,38 @@ pub(super) fn old_launch(value: &[u8]) -> bool {
         && session_refs::decode::<LaunchRecord>(value, UNNAMED).is_ok()
 }
 
-/// Whether a reservation reads as alpha.206 stored it and not in the current layout.
+/// Whether a reservation reads in an older layout and not in the current layout.
 pub(super) fn old_reservation(value: &[u8]) -> bool {
     exact::<JobReservationRecord>(value).is_none()
-        && session_refs::decode::<JobReservationRecord>(value, UNNAMED).is_ok()
+        && RESERVATION_LAYOUTS
+            .iter()
+            .any(|layout| session_refs::decode::<JobReservationRecord>(value, layout).is_ok())
 }
 
 /// Whether a node info document reads as alpha.206 stored it and not in the current layout.
 /// A document without executors reads the same in both and stays.
 pub(super) fn old_document(value: &[u8]) -> bool {
-    exact::<Document>(value).is_some() && exact::<NodeInfoDocument>(value).is_none()
+    if exact::<NodeInfoDocument>(value).is_some() {
+        return false;
+    }
+    if exact::<Document>(value).is_some() {
+        return true;
+    }
+    const DOC_LAYOUTS: [Layout; 3] = [
+        &[("EffectiveResources", 5)],
+        &[("NodeUtilization", 4)],
+        &[("NodeUtilization", 4), ("EffectiveResources", 5)],
+    ];
+    DOC_LAYOUTS
+        .iter()
+        .any(|layout| session_refs::decode::<Document>(value, layout).is_ok())
+}
+
+fn old_node_info(value: &[u8]) -> bool {
+    session_refs::decode::<NodeInfoDocument>(value, &[]).is_err()
+        && NODE_INFO_LAYOUTS
+            .iter()
+            .any(|layout| session_refs::decode::<NodeInfoDocument>(value, layout).is_ok())
 }
 
 /// Keys of the rows `old` finds stored as alpha.206 stored them.
@@ -173,7 +289,7 @@ pub(super) fn old_outbox(
         };
         if let (DocumentTarget::NodeInfo { .. }, DocumentOutboxEvent::Upsert { bytes, .. }) =
             (&record.target, &record.event)
-            && old_document(bytes)
+            && (old_document(bytes) || old_node_info(bytes))
         {
             keys.push(key.to_vec());
         }

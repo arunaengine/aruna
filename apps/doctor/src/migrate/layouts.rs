@@ -30,8 +30,6 @@ pub(super) type KeyspaceRows<'k, R = (Vec<u8>, Vec<u8>)> =
 /// The policy records that hold a head, before the original epoch. Heads themselves have no
 /// older shape the doctor pads: their local life needs a fresh store.
 pub(super) const HEAD: Layout = &[("CurrentVersionPointer", 2)];
-/// Node info before the download slots and the storage capacity.
-pub(super) const NODE_INFO: Layout = &[("NodeUtilization", 4)];
 /// Source connectors before the namespace.
 pub(super) const CONNECTOR: Layout = &[("SourceConnector", 8)];
 /// Live replication obligations before the member publications.

@@ -85,7 +85,9 @@ fn upgraded(value: &[u8]) -> Option<JobRecord> {
         return Some(input_record(old));
     }
     // An alpha.134 execution job stored its spec before the backend name.
-    if let Ok(old) = session_refs::decode::<InputJob>(value, super::compute::UNNAMED) {
+    if let Ok(old) = session_refs::decode::<InputJob>(value, super::compute::UNNAMED)
+        .or_else(|_| session_refs::decode::<InputJob>(value, super::compute::UNNAMED_PRE_GPU))
+    {
         return Some(input_record(old));
     }
     if let Ok(legacy) = session_refs::decode::<LegacyJob>(value, &[]) {
@@ -94,7 +96,12 @@ fn upgraded(value: &[u8]) -> Option<JobRecord> {
     if let Ok(staging) = session_refs::decode::<StagingJob>(value, &[]) {
         return Some(staging.into());
     }
-    for layout in [super::compute::LOGIN_JOBS, super::compute::NAME_JOBS] {
+    for layout in [
+        super::compute::LOGIN_JOBS,
+        super::compute::NAME_JOBS,
+        super::compute::LOGIN_JOBS_PREGPU,
+        super::compute::NAME_JOBS_PREGPU,
+    ] {
         let record = session_refs::decode::<JobRecord>(value, layout)
             .or_else(|_| session_refs::decode::<StagingJob>(value, layout).map(Into::into))
             .or_else(|_| session_refs::decode::<LegacyJob>(value, layout).map(Into::into));

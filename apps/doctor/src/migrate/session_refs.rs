@@ -181,6 +181,10 @@ impl<'de, E: serde::de::Error> Deserializer<'de> for Zero<E> {
         visitor.visit_bool(false)
     }
 
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
+        visitor.visit_u32(0)
+    }
+
     fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, E> {
         visitor.visit_u64(0)
     }
@@ -228,7 +232,7 @@ impl<'de, E: serde::de::Error> Deserializer<'de> for Zero<E> {
     }
 
     serde::forward_to_deserialize_any! {
-        i8 i16 i32 i64 i128 u8 u16 u32 u128 f32 f64 char bytes byte_buf unit
+        i8 i16 i32 i64 i128 u8 u16 u128 f32 f64 char bytes byte_buf unit
         unit_struct tuple_struct enum identifier ignored_any
     }
 }

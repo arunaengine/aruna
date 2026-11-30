@@ -67,7 +67,7 @@ use aruna_core::task::PersistedTaskTimer;
 use aruna_ops_work::plugins::decide::WaitingRow;
 use aruna_storage::storage::sealing::{SEALED_KEYSPACES, row_aad};
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
-use layouts::{CONNECTOR, HEAD, NODE_INFO, OBLIGATION, padded};
+use layouts::{CONNECTOR, HEAD, OBLIGATION, padded};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use session_refs::Layout;
@@ -910,15 +910,21 @@ fn node_documents<'k>(
     db: &OptimisticTxDatabase,
     keyspace: &'k OptimisticTxKeyspace,
 ) -> Result<layouts::KeyspaceRows<'k>, ExplorerError> {
-    let rows = rewrite_rows(
-        db,
-        keyspace,
-        NODE_INFO_KEYSPACE,
-        |value| match compute::old_document(value) {
-            true => Ok(None),
-            false => relaid::<NodeInfoDocument, NodeInfoDocument>(value, NODE_INFO),
-        },
-    )?;
+    let rows = rewrite_rows(db, keyspace, NODE_INFO_KEYSPACE, |value| {
+        if compute::old_document(value)
+            || session_refs::decode::<NodeInfoDocument>(value, &[]).is_ok()
+        {
+            return Ok(None);
+        }
+        let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
+        for layout in compute::NODE_INFO_LAYOUTS {
+            match session_refs::decode::<NodeInfoDocument>(value, layout) {
+                Ok(current) => return Ok(Some(postcard::to_allocvec(&current)?)),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    })?;
     Ok((keyspace, NODE_INFO_KEYSPACE, rows.rows))
 }
 
