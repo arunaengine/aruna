@@ -7,8 +7,9 @@ use super::session_refs::{self, Layout};
 use super::{decode_error, row_note};
 use crate::explorer::ExplorerError;
 use aruna_core::keyspaces::{
-    ADMIN_AUDIT_KEYSPACE, HARVEST_SOURCE_KEYSPACE, MIRROR_REPAIR_KEYSPACE, SYNC_OUTBOX_KEYSPACE,
-    TASK_TIMER_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
+    ADMIN_AUDIT_KEYSPACE, APPLETS_KEYSPACE, HARVEST_SOURCE_KEYSPACE, IMPORT_INTENT_KEYSPACE,
+    MIRROR_REPAIR_KEYSPACE, SYNC_OUTBOX_KEYSPACE, TASK_TIMER_KEYSPACE, WORKFLOW_KEYSPACE,
+    WORKFLOW_RUN_KEYSPACE, WORKFLOW_TASK_KEYSPACE,
 };
 use fjall::{OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::Serialize;
@@ -38,6 +39,37 @@ pub(super) const TIMERS: Shapes = (TASK_TIMER_KEYSPACE, &[&[("PersistedTaskTimer
 /// Workflow tasks before `command`, `image` and `image_digest` (alpha.214).
 pub(super) const WORKFLOW_TASKS: Shapes =
     (WORKFLOW_TASK_KEYSPACE, &[&[("WorkflowTaskRecord", 25)]]);
+/// Workflows before `automation_id`.
+pub(super) const WORKFLOWS: Shapes = (WORKFLOW_KEYSPACE, &[&[("WorkflowRecord", 11)]]);
+/// Workflow runs before trailing secret, pin, limit, automation and applet fields.
+pub(super) const WORKFLOW_RUNS: Shapes = (
+    WORKFLOW_RUN_KEYSPACE,
+    &[
+        &[("WorkflowRunRecord", 41)],
+        &[("WorkflowRunRecord", 40)],
+        &[("WorkflowRunRecord", 39)],
+        &[("WorkflowRunRecord", 38)],
+        &[("WorkflowRunRecord", 37)],
+        &[("WorkflowRunRecord", 36)],
+        &[("WorkflowRunRecord", 35)],
+        &[("WorkflowRunRecord", 34)],
+        &[("WorkflowRunRecord", 33)],
+    ],
+);
+/// Backend import write intents before `condition` and `refused`.
+pub(super) const IMPORT_INTENTS: Shapes = (
+    IMPORT_INTENT_KEYSPACE,
+    &[&[("WriteIntent", 7)], &[("WriteIntent", 6)]],
+);
+/// Applets before `automations` and `Limits::active_runs`.
+pub(super) const APPLETS: Shapes = (
+    APPLETS_KEYSPACE,
+    &[
+        &[("Applet", 23), ("Limits", 7)],
+        &[("Applet", 23)],
+        &[("Limits", 7)],
+    ],
+);
 
 /// Rows read, and rewritten at most, per transaction.
 const BATCH_ROWS: usize = 1024;
@@ -57,9 +89,21 @@ pub(super) fn missing_fields<T: Serialize + DeserializeOwned>(
     shapes: Shapes,
     unknown: &mut Vec<String>,
 ) -> Result<Counts, ExplorerError> {
-    batched::<T>(db, keyspace, shapes, BATCH_ROWS, unknown)
+    batched_prefix::<T>(db, keyspace, shapes, None, BATCH_ROWS, unknown)
 }
 
+/// Like [`missing_fields`], restricted to keys starting with `prefix`.
+pub(super) fn missing_fields_prefix<T: Serialize + DeserializeOwned>(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
+    shapes: Shapes,
+    prefix: &[u8],
+    unknown: &mut Vec<String>,
+) -> Result<Counts, ExplorerError> {
+    batched_prefix::<T>(db, keyspace, shapes, Some(prefix), BATCH_ROWS, unknown)
+}
+
+#[cfg(test)]
 fn batched<T: Serialize + DeserializeOwned>(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
@@ -67,10 +111,29 @@ fn batched<T: Serialize + DeserializeOwned>(
     size: usize,
     unknown: &mut Vec<String>,
 ) -> Result<Counts, ExplorerError> {
+    batched_prefix::<T>(db, keyspace, shapes, None, size, unknown)
+}
+
+fn batched_prefix<T: Serialize + DeserializeOwned>(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
+    shapes: Shapes,
+    prefix: Option<&[u8]>,
+    size: usize,
+    unknown: &mut Vec<String>,
+) -> Result<Counts, ExplorerError> {
     let mut counts = Counts::default();
     let mut after = None;
     loop {
-        after = next_batch::<T>(db, keyspace, shapes, (after, size), &mut counts, unknown)?;
+        after = next_batch_prefix::<T>(
+            db,
+            keyspace,
+            shapes,
+            prefix,
+            (after, size),
+            &mut counts,
+            unknown,
+        )?;
         if after.is_none() {
             return Ok(counts);
         }
@@ -79,24 +142,47 @@ fn batched<T: Serialize + DeserializeOwned>(
 
 /// Rewrites up to `size` rows after the key `after` in one commit. Returns the last key read
 /// while more rows may follow.
+#[cfg(test)]
 fn next_batch<T: Serialize + DeserializeOwned>(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
+    shapes: Shapes,
+    batch: (Option<Vec<u8>>, usize),
+    counts: &mut Counts,
+    unknown: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, ExplorerError> {
+    next_batch_prefix::<T>(db, keyspace, shapes, None, batch, counts, unknown)
+}
+
+/// Rewrites up to `size` rows after `after`, restricted to `prefix` when present, in one commit.
+fn next_batch_prefix<T: Serialize + DeserializeOwned>(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
     (name, layouts): Shapes,
+    prefix: Option<&[u8]>,
     (after, size): (Option<Vec<u8>>, usize),
     counts: &mut Counts,
     unknown: &mut Vec<String>,
 ) -> Result<Option<Vec<u8>>, ExplorerError> {
-    let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+    let start = match (after, prefix) {
+        (Some(last), _) => Bound::Excluded(last),
+        (None, Some(prefix)) => Bound::Included(prefix.to_vec()),
+        (None, None) => Bound::Unbounded,
+    };
     let mut rows = Vec::new();
     let mut read = 0;
     let mut last = None;
+    let mut exhausted = false;
     for entry in db
         .read_tx()
         .range(keyspace, (start, Bound::Unbounded))
         .take(size)
     {
         let (key, value) = entry.into_inner()?;
+        if prefix.is_some_and(|prefix| !key.starts_with(prefix)) {
+            exhausted = true;
+            break;
+        }
         read += 1;
         match classify::<T>(&value, layouts) {
             Row::Current => {}
@@ -120,7 +206,7 @@ fn next_batch<T: Serialize + DeserializeOwned>(
             ExplorerError::Decode("migration conflicted with a running node".to_string())
         })?;
     }
-    Ok(last.filter(|_| read == size))
+    Ok(last.filter(|_| !exhausted && read == size))
 }
 
 /// What one stored row is, read with all of its bytes.

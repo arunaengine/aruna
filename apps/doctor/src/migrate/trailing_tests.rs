@@ -703,3 +703,308 @@ fn tasks_gain_command() {
     assert_eq!(again.workflow_tasks_rewritten, 0);
     assert_eq!(read(&path, WORKFLOW_TASK_KEYSPACE), stored);
 }
+
+#[derive(Serialize)]
+struct Alpha209Workflow {
+    workflow_id: Ulid,
+    group_id: GroupId,
+    name: String,
+    description: Option<String>,
+    language: aruna_core::structs::execution::workflow::StoredWorkflowLanguage,
+    visibility: aruna_core::structs::execution::workflow::WorkflowVisibility,
+    version_count: u32,
+    edam_formats: Vec<String>,
+    created_by: UserId,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+#[derive(Serialize)]
+struct Alpha209WorkflowRun {
+    run_id: Ulid,
+    realm_id: RealmId,
+    group_id: GroupId,
+    workflow_id: Ulid,
+    workflow_name: String,
+    version: u32,
+    lineage: Ulid,
+    state: aruna_core::structs::execution::workflow_run::RunState,
+    node_id: NodeId,
+    created_by: UserId,
+    created_at_ms: u64,
+    finished_at_ms: Option<u64>,
+    error: Option<String>,
+    values_json: String,
+    inputs_json: Option<String>,
+    output: Option<aruna_core::structs::execution::workflow_run::RunOutput>,
+    outputs: Vec<aruna_core::structs::execution::workflow_run::RunFile>,
+    provenance_crate: bool,
+    provenance_document_id: Option<Ulid>,
+    provenance_status: Option<String>,
+    last_event_seq: u64,
+    local_only: bool,
+    origin: Option<aruna_core::structs::execution::workflow_run::RunOrigin>,
+    parent_job_id: Option<JobId>,
+    claim_token_digest: Option<String>,
+    attempts: u32,
+    steps: Vec<aruna_core::structs::execution::workflow_run::StepRecord>,
+    resumes_run_id: Option<Ulid>,
+    repeats_run_id: Option<Ulid>,
+    cache_scope: aruna_core::structs::execution::workflow_run::CacheScope,
+    placement_site: Option<String>,
+    protected: bool,
+    started_at_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct Alpha209Limits {
+    cpu_cores: Option<u32>,
+    ram_bytes: Option<u64>,
+    walltime_ms: Option<u64>,
+    upload_bytes: Option<u64>,
+    visitor_hourly: Option<u32>,
+    visitor_daily: Option<u32>,
+    applet_daily: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct Alpha209Grants {
+    read: Vec<String>,
+    references: Vec<String>,
+    start: Option<aruna_core::applet::record::StartGrant>,
+    submissions: Option<aruna_core::applet::record::Folder>,
+    limits: Alpha209Limits,
+}
+
+#[derive(Serialize)]
+struct Alpha209Applet {
+    applet_id: Ulid,
+    group_id: GroupId,
+    name: String,
+    slug: String,
+    host: String,
+    repository: Option<Ulid>,
+    host_node: NodeId,
+    lifecycle: aruna_core::applet::record::Lifecycle,
+    access: aruna_core::applet::record::Access,
+    live: Option<u32>,
+    versions: Vec<aruna_core::applet::record::VersionRef>,
+    drafts: Vec<aruna_core::applet::record::Draft>,
+    grants: Alpha209Grants,
+    embedding: aruna_core::applet::record::Embedding,
+    guests: Option<aruna_core::applet::record::GuestPolicy>,
+    domains: Vec<aruna_core::applet::record::CustomDomain>,
+    pending: Option<()>,
+    account: Option<UserId>,
+    role_id: Option<aruna_core::types::RoleId>,
+    visitor_salt: [u8; 32],
+    created_by: UserId,
+    created_at_ms: u64,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+struct Alpha209Intent {
+    key: String,
+    version_id: Ulid,
+    backend: aruna_core::structs::storage::blob::BackendRef,
+    created_by: UserId,
+    written: bool,
+    mover: Option<Ulid>,
+}
+
+#[test]
+fn upgrades_feature_records() {
+    use aruna_core::applet::record::{Access, Applet, Embedding, Lifecycle, applet_key, group_key};
+    use aruna_core::structs::execution::workflow::{
+        StoredWorkflowLanguage, WorkflowRecord, WorkflowVisibility, workflow_key,
+    };
+    use aruna_core::structs::execution::workflow_run::{
+        CacheScope, RunState, WorkflowRunRecord, run_key,
+    };
+    use aruna_core::structs::storage::backend_import::{WriteIntent, intent_key};
+    use aruna_core::structs::storage::blob::BackendRef;
+
+    let group_id = Ulid::from_parts(20, 1);
+    let workflow_id = Ulid::from_parts(21, 1);
+    let run_id = Ulid::from_parts(22, 1);
+    let applet_id = Ulid::from_parts(23, 1);
+    let import_id = Ulid::from_parts(24, 1);
+    let version_id = Ulid::from_parts(25, 1);
+    let node_id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+
+    let wf_old = Alpha209Workflow {
+        workflow_id,
+        group_id,
+        name: "qc".into(),
+        description: None,
+        language: StoredWorkflowLanguage::Uwe,
+        visibility: WorkflowVisibility::Group,
+        version_count: 1,
+        edam_formats: Vec::new(),
+        created_by: user(1),
+        created_at_ms: 100,
+        updated_at_ms: 200,
+    };
+    let run_old = Alpha209WorkflowRun {
+        run_id,
+        realm_id: REALM,
+        group_id,
+        workflow_id,
+        workflow_name: "qc".into(),
+        version: 1,
+        lineage: run_id,
+        state: RunState::Succeeded,
+        node_id,
+        created_by: user(1),
+        created_at_ms: 100,
+        finished_at_ms: Some(200),
+        error: None,
+        values_json: "{}".into(),
+        inputs_json: None,
+        output: None,
+        outputs: Vec::new(),
+        provenance_crate: false,
+        provenance_document_id: None,
+        provenance_status: None,
+        last_event_seq: 1,
+        local_only: false,
+        origin: None,
+        parent_job_id: None,
+        claim_token_digest: None,
+        attempts: 1,
+        steps: Vec::new(),
+        resumes_run_id: None,
+        repeats_run_id: None,
+        cache_scope: CacheScope::Group,
+        placement_site: None,
+        protected: false,
+        started_at_ms: Some(110),
+    };
+    let applet_old = Alpha209Applet {
+        applet_id,
+        group_id,
+        name: "viewer".into(),
+        slug: "viewer".into(),
+        host: "viewer.app.example.net".into(),
+        repository: None,
+        host_node: node_id,
+        lifecycle: Lifecycle::Private,
+        access: Access::Private,
+        live: None,
+        versions: Vec::new(),
+        drafts: Vec::new(),
+        grants: Alpha209Grants {
+            read: Vec::new(),
+            references: Vec::new(),
+            start: None,
+            submissions: None,
+            limits: Alpha209Limits {
+                cpu_cores: Some(2),
+                ram_bytes: None,
+                walltime_ms: None,
+                upload_bytes: None,
+                visitor_hourly: None,
+                visitor_daily: None,
+                applet_daily: Some(5),
+            },
+        },
+        embedding: Embedding::default(),
+        guests: None,
+        domains: Vec::new(),
+        pending: None,
+        account: None,
+        role_id: None,
+        visitor_salt: [3; 32],
+        created_by: user(1),
+        created_at_ms: 100,
+        revision: 1,
+    };
+    let intent_old = Alpha209Intent {
+        key: "in/reads.fq".into(),
+        version_id,
+        backend: BackendRef::node_default(),
+        created_by: user(1),
+        written: false,
+        mover: None,
+    };
+
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let path = temp.path().join("db");
+    let database = path.to_str().expect("path");
+    let wf_k = workflow_key(workflow_id);
+    let run_k = run_key(run_id);
+    let applet_k = applet_key(applet_id);
+    let applet_idx_k = group_key(group_id, applet_id);
+    let intent_k = intent_key(import_id, "in/reads.fq", version_id);
+
+    write(
+        &path,
+        WORKFLOW_KEYSPACE,
+        vec![(wf_k.as_ref(), postcard::to_allocvec(&wf_old).unwrap())],
+    );
+    write(
+        &path,
+        WORKFLOW_RUN_KEYSPACE,
+        vec![(run_k.as_ref(), postcard::to_allocvec(&run_old).unwrap())],
+    );
+    write(
+        &path,
+        APPLETS_KEYSPACE,
+        vec![
+            (
+                applet_k.as_ref(),
+                postcard::to_allocvec(&applet_old).unwrap(),
+            ),
+            (applet_idx_k.as_ref(), vec![9, 9]),
+        ],
+    );
+    write(
+        &path,
+        IMPORT_INTENT_KEYSPACE,
+        vec![(
+            intent_k.as_ref(),
+            postcard::to_allocvec(&intent_old).unwrap(),
+        )],
+    );
+
+    let output = migrate_output(database).expect("migration runs");
+    assert_eq!(
+        (output.workflows_scanned, output.workflows_rewritten),
+        (1, 1)
+    );
+    assert_eq!(
+        (output.workflow_runs_scanned, output.workflow_runs_rewritten),
+        (1, 1)
+    );
+    assert_eq!((output.applets_scanned, output.applets_rewritten), (1, 1));
+    assert_eq!(
+        (
+            output.import_intents_scanned,
+            output.import_intents_rewritten
+        ),
+        (1, 1)
+    );
+
+    let wf: WorkflowRecord =
+        postcard::from_bytes(&read(&path, WORKFLOW_KEYSPACE)[wf_k.as_ref()]).unwrap();
+    assert_eq!(wf.automation_id, None);
+    let run =
+        WorkflowRunRecord::from_bytes(&read(&path, WORKFLOW_RUN_KEYSPACE)[run_k.as_ref()]).unwrap();
+    assert!(run.secrets.is_empty() && run.limits.is_none() && run.applet.is_none());
+    let applets = read(&path, APPLETS_KEYSPACE);
+    let applet: Applet = postcard::from_bytes(&applets[applet_k.as_ref()]).unwrap();
+    assert!(applet.automations.is_empty());
+    assert_eq!(applet.grants.limits.cpu_cores, Some(2));
+    assert_eq!(applet.grants.limits.active_runs, None);
+    assert_eq!(applets[applet_idx_k.as_ref()], vec![9, 9]);
+    let intent =
+        WriteIntent::from_bytes(&read(&path, IMPORT_INTENT_KEYSPACE)[intent_k.as_ref()]).unwrap();
+    assert!(!intent.refused && intent.condition == Default::default());
+
+    let again = migrate_output(database).expect("migration repeats");
+    assert_eq!(again.workflows_rewritten, 0);
+    assert_eq!(again.workflow_runs_rewritten, 0);
+    assert_eq!(again.applets_rewritten, 0);
+    assert_eq!(again.import_intents_rewritten, 0);
+}

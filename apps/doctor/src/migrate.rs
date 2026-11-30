@@ -5,6 +5,7 @@
 
 use crate::error::CliError;
 use crate::explorer::ExplorerError;
+use aruna_core::applet::record::{Applet, record_prefix as applet_record_prefix};
 use aruna_core::credential_encryption::{CredentialEncryptionKey, open_bytes, seal_bytes};
 use aruna_core::document::{DocumentOutboxRecord, DocumentTarget};
 use aruna_core::federation::FederationSettings;
@@ -47,7 +48,8 @@ use aruna_core::structs::execution::job::record_rows::{
     ConflictRecord, PendingNeed, PendingRecord,
 };
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorSecret};
-use aruna_core::structs::execution::workflow_run::WorkflowTaskRecord;
+use aruna_core::structs::execution::workflow::WorkflowRecord;
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
 use aruna_core::structs::identity::admin_audit::AdminAuditRecord;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::node_state::PersistedNodeState;
@@ -58,6 +60,7 @@ use aruna_core::structs::placement::compute_config::{CATCH_UP_MS, IDLE_AFTER_MS}
 use aruna_core::structs::placement::policy::attachment::{
     BULK_INTENT_KEYSPACE, POLICY_MUTATION_KEYSPACE, PolicyIntent, PolicyMutationRecord,
 };
+use aruna_core::structs::storage::backend_import::WriteIntent;
 use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::mirror_repair::SyncMirrorRecord;
 use aruna_core::structs::storage::node_info::NodeInfoDocument;
@@ -239,6 +242,18 @@ pub struct MigrateOutput {
     /// Workflow tasks from before `command`, `image` and `image_digest`, which gain empty ones.
     pub workflow_tasks_scanned: usize,
     pub workflow_tasks_rewritten: usize,
+    /// Workflows from before `automation_id`, which gain none.
+    pub workflows_scanned: usize,
+    pub workflows_rewritten: usize,
+    /// Workflow runs from before trailing secret, pin, limit, automation and applet fields.
+    pub workflow_runs_scanned: usize,
+    pub workflow_runs_rewritten: usize,
+    /// Applet records from before `automations` and `active_runs`.
+    pub applets_scanned: usize,
+    pub applets_rewritten: usize,
+    /// Backend import write intents from before `condition` and `refused`.
+    pub import_intents_scanned: usize,
+    pub import_intents_rewritten: usize,
     /// Onboarding secrets read, and the expiry index rows written for those that had none.
     pub onboarding_secrets_scanned: usize,
     pub expiry_rows_written: usize,
@@ -356,6 +371,12 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
     let timer_rows = db.keyspace(trailing::TIMERS.0, KeyspaceCreateOptions::default)?;
     let workflow_task_rows =
         db.keyspace(trailing::WORKFLOW_TASKS.0, KeyspaceCreateOptions::default)?;
+    let workflow_rows = db.keyspace(trailing::WORKFLOWS.0, KeyspaceCreateOptions::default)?;
+    let workflow_run_rows =
+        db.keyspace(trailing::WORKFLOW_RUNS.0, KeyspaceCreateOptions::default)?;
+    let applet_rows = db.keyspace(trailing::APPLETS.0, KeyspaceCreateOptions::default)?;
+    let import_intent_rows =
+        db.keyspace(trailing::IMPORT_INTENTS.0, KeyspaceCreateOptions::default)?;
     let onboarding_rows = db.keyspace(ONBOARDING_KEYSPACE, KeyspaceCreateOptions::default)?;
     let document_rows = db.keyspace(DOCUMENT_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
 
@@ -815,6 +836,31 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         trailing::WORKFLOW_TASKS,
         &mut unknown_rows,
     )?;
+    let workflows = trailing::missing_fields::<WorkflowRecord>(
+        &db,
+        &workflow_rows,
+        trailing::WORKFLOWS,
+        &mut unknown_rows,
+    )?;
+    let workflow_runs = trailing::missing_fields::<WorkflowRunRecord>(
+        &db,
+        &workflow_run_rows,
+        trailing::WORKFLOW_RUNS,
+        &mut unknown_rows,
+    )?;
+    let applets = trailing::missing_fields_prefix::<Applet>(
+        &db,
+        &applet_rows,
+        trailing::APPLETS,
+        &applet_record_prefix(),
+        &mut unknown_rows,
+    )?;
+    let import_intents = trailing::missing_fields::<WriteIntent>(
+        &db,
+        &import_intent_rows,
+        trailing::IMPORT_INTENTS,
+        &mut unknown_rows,
+    )?;
 
     Ok(MigrateOutput {
         database_path: database_path.to_string(),
@@ -906,6 +952,14 @@ fn migrate_stores(database_path: &str, sync_path: &Path) -> Result<MigrateOutput
         timers_rewritten: timers.rewritten,
         workflow_tasks_scanned: workflow_tasks.scanned,
         workflow_tasks_rewritten: workflow_tasks.rewritten,
+        workflows_scanned: workflows.scanned,
+        workflows_rewritten: workflows.rewritten,
+        workflow_runs_scanned: workflow_runs.scanned,
+        workflow_runs_rewritten: workflow_runs.rewritten,
+        applets_scanned: applets.scanned,
+        applets_rewritten: applets.rewritten,
+        import_intents_scanned: import_intents.scanned,
+        import_intents_rewritten: import_intents.rewritten,
         onboarding_secrets_scanned: expiries.scanned,
         expiry_rows_written: expiries.rows.len(),
         unknown_rows,
