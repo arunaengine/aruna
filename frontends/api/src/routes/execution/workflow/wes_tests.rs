@@ -8,7 +8,11 @@ use super::*;
 async fn names_engine_version() {
     let Json(info) = service_info().await;
     assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(info.workflow_engine_versions["uwe"], env!("UWE_VERSION"));
+    // The engine is the pinned uwe crate, never the Aruna release.
+    let engine = &info.workflow_engine_versions["uwe"];
+    assert_eq!(engine, env!("UWE_VERSION"));
+    assert!(!engine.is_empty());
+    assert_ne!(engine, env!("CARGO_PKG_VERSION"));
 }
 
 fn form(url: &str, parameters: Option<Value>) -> WesRunRequest {

@@ -226,7 +226,7 @@ fn wes_state(state: RunState) -> &'static str {
         "id": "org.aruna.wes", "name": "Aruna WES",
         "type": {"group": "org.ga4gh", "artifact": "wes", "version": "1.1.0"},
         "description": "Aruna WES facade over the workflow runs of this node.",
-        "version": "3.0.0-alpha.41",
+        "version": env!("CARGO_PKG_VERSION"),
         "workflow_type_versions": {"CWL": {"workflow_type_version": []}},
         "supported_wes_versions": ["1.1.0"], "supported_filesystem_protocols": ["s3"],
         "workflow_engine_versions": {"uwe": env!("UWE_VERSION")},
