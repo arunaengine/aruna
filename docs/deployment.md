@@ -993,6 +993,10 @@ ARUNA_GATEWAY_LISTEN=0.0.0.0:8090
 ARUNA_GATEWAY_TRUSTED_PROXY=172.18.0.2
 ```
 
+Each comma-separated `ARUNA_GATEWAY_UPSTREAMS` entry is a node URL. A bare origin such as
+`http://aruna:3000` gets the API path `/api/v1`; a URL with any other path is used as given. An
+entry with a query or fragment is refused at startup.
+
 ### Reverse proxy and TLS
 
 - **TLS.** Terminate TLS for `*.<APPLETS_DOMAIN>` with a wildcard certificate and forward requests
