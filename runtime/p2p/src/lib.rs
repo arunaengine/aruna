@@ -829,12 +829,14 @@ impl NetHandle {
                     "{alpn} is not served by this node kind"
                 )));
             }
-            tokio::select! {
-                biased;
-                _ = self.inner.accept_shutdown.cancelled() => {
-                    return Err(NetError::Stream("node no longer admits streams".to_string()));
+            if !self.inner.inbound_ready.initialized() {
+                tokio::select! {
+                    biased;
+                    _ = self.inner.inbound_ready.wait() => {}
+                    _ = self.inner.accept_shutdown.cancelled() => {
+                        return Err(NetError::Stream("node no longer admits streams".to_string()));
+                    }
                 }
-                _ = self.inner.inbound_ready.wait() => {}
             }
             let Some(loopback_streams) = self.inner.loopback_streams.lock().clone() else {
                 return Err(NetError::Stream(
