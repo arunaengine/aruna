@@ -1258,11 +1258,7 @@ impl ExecutorBackend for KubernetesBackend {
             self.ensure_data(context, spec).await?;
         }
         match spec.staging_mode {
-            StagingMode::Files => {
-                self.ensure_pvc(context, manifest::workspace_bytes(spec))
-                    .await?;
-                self.stage(context, spec, cancel).await?;
-            }
+            StagingMode::Files => {}
             StagingMode::DirectS3 => self.ensure_secret(context, spec).await?,
             StagingMode::S3Mount => {
                 if !spec.s3_mounts.is_empty() {
@@ -1280,12 +1276,12 @@ impl ExecutorBackend for KubernetesBackend {
                         (None, false) => self.ensure_mounts(context, &layout).await?,
                     }
                 }
-                if needs_workspace(spec) {
-                    self.ensure_pvc(context, manifest::workspace_bytes(spec))
-                        .await?;
-                    self.stage(context, spec, cancel).await?;
-                }
             }
+        }
+        if needs_workspace(spec) {
+            self.ensure_pvc(context, manifest::workspace_bytes(spec))
+                .await?;
+            self.stage(context, spec, cancel).await?;
         }
         if cancel.is_cancelled() {
             return Err(BackendError::Cancelled);
@@ -3101,7 +3097,8 @@ mod tests {
             server: String::new(),
         };
         let context = context();
-        let spec = TaskSpec::new(context.attempt.clone(), "registry.example/task:latest");
+        let mut spec = TaskSpec::new(context.attempt.clone(), "registry.example/task:latest");
+        spec.output_paths.push("/output/a".to_string());
 
         let result = backend.submit(&context, &spec, &cancel).await;
 

@@ -3,17 +3,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aruna_compute::executor::ExecutorBackend;
+use aruna_compute::executor::{ExecutorBackend, SessionChannel};
 use aruna_core::compute::runtimes::SESSION_SOCKET_PATH;
 use aruna_core::compute::{
-    AttemptRef, BackendError, FenceContext, NetworkAccess, ResourceRequest, SecurityContext,
-    TaskSpec,
+    AttemptRef, AttemptStatus, BackendError, FenceContext, NetworkAccess, ResourceRequest,
+    SecurityContext, TaskSpec,
 };
 use aruna_core::workflow::WorkflowError;
 use async_trait::async_trait;
@@ -169,22 +170,17 @@ impl CoordinatorTransport for ContainerTransport {
             backend: self.backend.clone(),
             fence: fence.clone(),
         };
-        self.backend
+        let submitted = self
+            .backend
             .submit(&fence, &spec, &cancel)
             .await
             .map_err(|error| crashed(format!("the coordinator did not start: {error}")))?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let channel = loop {
-            match self.backend.open_session(&fence).await {
-                Ok(channel) => break channel,
-                Err(BackendError::Conflict(_)) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => {
-                    return Err(crashed(format!("no channel to the coordinator: {error}")));
-                }
-            }
-        };
+        check_attempt(submitted)?;
+        let channel = wait_channel(
+            || self.backend.open_session(&fence),
+            || self.backend.status(&fence),
+        )
+        .await?;
         Ok(Attempt {
             reader: channel.output,
             writer: channel.input,
@@ -193,6 +189,88 @@ impl CoordinatorTransport for ContainerTransport {
     }
 }
 
+async fn wait_channel<Open, Observe>(
+    mut open: impl FnMut() -> Open,
+    mut status: impl FnMut() -> Observe,
+) -> Result<SessionChannel, WorkflowError>
+where
+    Open: Future<Output = Result<SessionChannel, BackendError>>,
+    Observe: Future<Output = Result<AttemptStatus, BackendError>>,
+{
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match open().await {
+                Ok(channel) => return Ok(channel),
+                Err(BackendError::Conflict(_)) => {
+                    let attempt = status().await.map_err(|error| {
+                        crashed(format!("cannot check the coordinator attempt: {error}"))
+                    })?;
+                    check_attempt(attempt)?;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(error) => {
+                    return Err(crashed(format!("no channel to the coordinator: {error}")));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| crashed("timed out opening the coordinator channel".to_string()))?
+}
+
+fn check_attempt(attempt: AttemptStatus) -> Result<(), WorkflowError> {
+    if attempt.is_terminal() {
+        let reason = attempt
+            .detail
+            .unwrap_or_else(|| format!("{:?}", attempt.phase));
+        return Err(crashed(format!(
+            "the coordinator ended before opening a channel: {reason}"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn crashed(message: String) -> WorkflowError {
     WorkflowError::Crashed(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::compute::AttemptPhase;
+
+    #[tokio::test(start_paused = true)]
+    async fn reports_failed_attempt() {
+        let result = wait_channel(
+            || async { Err(BackendError::Conflict("pod pending".to_string())) },
+            || async {
+                Ok(AttemptStatus {
+                    phase: AttemptPhase::SystemError {
+                        reason: "image pull failed".to_string(),
+                    },
+                    backend_ref: "pod".to_string(),
+                    started_at_ms: None,
+                    finished_at_ms: None,
+                    detail: None,
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(WorkflowError::Crashed(reason)) if reason.contains("image pull failed"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounds_channel_open() {
+        let start = tokio::time::Instant::now();
+        let result = wait_channel(std::future::pending, || async {
+            panic!("status follows a retryable open")
+        })
+        .await;
+        assert!(
+            matches!(result, Err(WorkflowError::Crashed(reason)) if reason.contains("timed out"))
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+    }
 }
