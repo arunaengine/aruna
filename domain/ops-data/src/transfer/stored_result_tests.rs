@@ -68,6 +68,18 @@ fn requests_checked_first() {
 }
 
 #[test]
+fn keys_name_formats() {
+    // A default result key ends in its format's extension.
+    for (format, extension) in [(ResultFormat::Tsv, "tsv"), (ResultFormat::Xlsx, "xlsx")] {
+        let mut text = request(None, None);
+        text.format = format;
+        let mut scope = operation(text);
+        scope.first().unwrap();
+        assert_eq!(scope.key, format!("{RESULT_PREFIX}{}.{extension}", Ulid(8)));
+    }
+}
+
+#[test]
 fn odd_buckets_refused() {
     // A distributed bucket, a locked one, a table bucket or an offered directory takes none.
     let mut distributed = operation(request(None, None));

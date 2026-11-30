@@ -310,7 +310,7 @@ pub struct QueryArgs {
     /// Store the whole result at bucket/key, or in bucket/ under _query_results/.
     #[arg(long)]
     pub output: Option<String>,
-    /// The stored format: parquet, csv or arrow_ipc.
+    /// The stored format: parquet, csv, tsv, arrow_ipc or xlsx.
     #[arg(long, default_value = "parquet")]
     pub output_format: String,
     /// Keep the stored result instead of letting it expire.

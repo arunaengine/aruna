@@ -116,8 +116,8 @@ pub fn input_file(
     }
     let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
         invalid(format!(
-            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv or .jsonl, \
-             text optionally .gz or .zst"
+            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv, .jsonl or \
+             .xlsx, text optionally .gz or .zst"
         ))
     })?;
     Ok(InputFile {

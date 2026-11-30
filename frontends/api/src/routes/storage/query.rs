@@ -118,7 +118,7 @@ impl From<RowGroupInfo> for RowGroupStats {
 /// What an inspected file holds.
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema, rmcp::schemars::JsonSchema)]
 pub struct InspectReport {
-    /// `parquet`, `arrow_ipc`, `csv`, `tsv` or `json_lines`.
+    /// `parquet`, `arrow_ipc`, `csv`, `tsv`, `json_lines` or `xlsx`.
     pub format: String,
     /// `none`, `gzip` or `zstd`.
     pub compression: String,
@@ -133,18 +133,7 @@ pub struct InspectReport {
 
 impl From<FileReport> for InspectReport {
     fn from(report: FileReport) -> Self {
-        let format = match report.format {
-            FileFormat::Parquet => "parquet",
-            FileFormat::ArrowIpc => "arrow_ipc",
-            FileFormat::Csv => "csv",
-            FileFormat::Tsv => "tsv",
-            FileFormat::JsonLines => "json_lines",
-        };
-        let compression = match report.compression {
-            FileCompression::None => "none",
-            FileCompression::Gzip => "gzip",
-            FileCompression::Zstd => "zstd",
-        };
+        let (format, compression) = format_names(report.format, report.compression);
         Self {
             format: format.to_string(),
             compression: compression.to_string(),
@@ -158,6 +147,27 @@ impl From<FileReport> for InspectReport {
             rows: report.rows,
         }
     }
+}
+
+/// The names a report gives a file format and its compression.
+pub(crate) fn format_names(
+    format: FileFormat,
+    compression: FileCompression,
+) -> (&'static str, &'static str) {
+    let format = match format {
+        FileFormat::Parquet => "parquet",
+        FileFormat::ArrowIpc => "arrow_ipc",
+        FileFormat::Csv => "csv",
+        FileFormat::Tsv => "tsv",
+        FileFormat::JsonLines => "json_lines",
+        FileFormat::Xlsx => "xlsx",
+    };
+    let compression = match compression {
+        FileCompression::None => "none",
+        FileCompression::Gzip => "gzip",
+        FileCompression::Zstd => "zstd",
+    };
+    (format, compression)
 }
 
 #[derive(Debug, Deserialize, IntoParams, Serialize, rmcp::schemars::JsonSchema)]
@@ -180,7 +190,8 @@ pub struct InspectParams {
     summary = "Inspect a tabular file",
     description = r#"Reads the schema, statistics and sample rows of one tabular file in a query worker.
 
-Supported are Parquet, Arrow IPC, CSV, TSV and JSON Lines files, text also gzip or zstd compressed.
+Supported are Parquet, Arrow IPC, CSV, TSV, JSON Lines and XLSX files, text also gzip or zstd
+compressed. An XLSX file is read from its first sheet with cells, the first row naming the columns.
 
 **Authentication**: realm bearer token with READ on the object's path on this node.
 
@@ -286,6 +297,7 @@ pub enum SourceFormat {
     Csv,
     Tsv,
     JsonLines,
+    Xlsx,
 }
 
 #[derive(
@@ -305,6 +317,36 @@ pub enum InlineFormat {
     #[default]
     Json,
     ArrowIpc,
+    Csv,
+    Tsv,
+    Parquet,
+    Xlsx,
+}
+
+impl InlineFormat {
+    /// The worker's encoding of this inline format.
+    pub(crate) fn result(self) -> ResultFormat {
+        match self {
+            Self::Json => ResultFormat::Json,
+            Self::ArrowIpc => ResultFormat::ArrowIpc,
+            Self::Csv => ResultFormat::Csv,
+            Self::Tsv => ResultFormat::Tsv,
+            Self::Parquet => ResultFormat::Parquet,
+            Self::Xlsx => ResultFormat::Xlsx,
+        }
+    }
+}
+
+/// The media type of an encoded result.
+pub(crate) fn content_type(format: ResultFormat) -> &'static str {
+    match format {
+        ResultFormat::Json => "application/json",
+        ResultFormat::ArrowIpc => "application/vnd.apache.arrow.stream",
+        ResultFormat::Csv => "text/csv; charset=utf-8",
+        ResultFormat::Tsv => "text/tab-separated-values; charset=utf-8",
+        ResultFormat::Parquet => "application/vnd.apache.parquet",
+        ResultFormat::Xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }
 }
 
 #[derive(
@@ -314,7 +356,9 @@ pub enum InlineFormat {
 pub enum StoredFormat {
     Parquet,
     Csv,
+    Tsv,
     ArrowIpc,
+    Xlsx,
 }
 
 /// Where a materialized result goes.
@@ -324,7 +368,7 @@ pub struct SqlOutput {
     pub bucket: String,
     /// A key without any version history; `_query_results/<query_id>.<ext>` by default.
     pub key: Option<String>,
-    /// The stored file format: `parquet`, `csv` or `arrow_ipc`.
+    /// The stored file format: `parquet`, `csv`, `tsv`, `arrow_ipc` or `xlsx`.
     pub format: StoredFormat,
     /// Seconds until the result is purged. Absent: a day under the default prefix and kept
     /// elsewhere; `null` keeps it.
@@ -339,7 +383,7 @@ pub struct SqlRequest {
     pub sql: String,
     /// The table names the statement may use.
     pub tables: BTreeMap<String, TableSource>,
-    /// The inline encoding; ignored with `output`.
+    /// The inline encoding, `json` by default; ignored with `output`.
     #[serde(default)]
     pub format: InlineFormat,
     /// Encoded inline bytes at most, 4 MiB by default.
@@ -394,9 +438,11 @@ result key when the result is stored.
   each again with the caller's authority. One denied or unreadable file fails the whole query.
 - Without `output` the answer is inline, at most `inline_max_bytes` encoded bytes (4 MiB by
   default). The node has the whole answer before it sends a header: a longer result is truncated
-  (`truncated: true`, or `x-aruna-truncated: true` for Arrow IPC), or refused with 413 when
-  `strict_inline` is set. JSON answers carry rows as objects; `arrow_ipc` answers are an Arrow IPC
-  stream. If even the empty result exceeds the byte cap, the node returns 413.
+  (`truncated: true`, or the `x-aruna-truncated: true` header for the other formats), or refused
+  with 413 when `strict_inline` is set. JSON answers carry rows as objects; `arrow_ipc` answers are
+  an Arrow IPC stream, `csv` and `tsv` text with a header line, `parquet` and `xlsx` one whole file.
+  A truncated Parquet or XLSX answer is a complete file of the rows that fit. If even the empty
+  result exceeds the byte cap, the node returns 413.
 - With `output` the result is stored as one new object in an ordinary bucket on this node, charged
   to that bucket's group. The key must never have had a version. A result that expires is purged by
   exact version once due; a later object at the same key is not touched.
@@ -407,7 +453,7 @@ result key when the result is stored.
         "tables": { "samples": { "prefix": "runs/2026/", "format": "csv" } }
     })),
     responses(
-        (status = 200, description = "Inline rows, an Arrow IPC stream, or the stored result", body = SqlRows, example = json!({
+        (status = 200, description = "Inline JSON rows, a file in the inline format, or the stored result", body = SqlRows, example = json!({
             "columns": [
                 { "name": "species", "data_type": "Utf8", "nullable": true },
                 { "name": "n", "data_type": "Int64", "nullable": false }
@@ -437,10 +483,14 @@ pub async fn run_sql(
         match answer_sql(&state, &auth, bearer.as_ref(), &bucket, request).await? {
             SqlAnswer::Rows(rows) => Json(rows).into_response(),
             SqlAnswer::Stored(stored) => Json(stored).into_response(),
-            SqlAnswer::Stream { data, truncated } => (
+            SqlAnswer::Stream {
+                format,
+                data,
+                truncated,
+            } => (
                 StatusCode::OK,
                 [
-                    (header::CONTENT_TYPE, "application/vnd.apache.arrow.stream"),
+                    (header::CONTENT_TYPE, content_type(format)),
                     (
                         header::HeaderName::from_static("x-aruna-truncated"),
                         if truncated { "true" } else { "false" },
@@ -456,7 +506,12 @@ pub async fn run_sql(
 /// The answer of one SQL request, decided in full before any byte is sent.
 pub(crate) enum SqlAnswer {
     Rows(SqlRows),
-    Stream { data: Vec<u8>, truncated: bool },
+    /// One encoded file or stream in a format other than JSON.
+    Stream {
+        format: ResultFormat,
+        data: Vec<u8>,
+        truncated: bool,
+    },
     Stored(SqlStored),
 }
 
@@ -504,10 +559,9 @@ pub(crate) async fn answer_admitted(
         }
         None => (None, None),
     };
-    let format = match (&target, request.format) {
-        (Some(target), _) => target.format,
-        (None, InlineFormat::Json) => ResultFormat::Json,
-        (None, InlineFormat::ArrowIpc) => ResultFormat::ArrowIpc,
+    let format = match &target {
+        Some(target) => target.format,
+        None => request.format.result(),
     };
     let task = QueryTask::Sql {
         sql: request.sql,
@@ -523,11 +577,15 @@ pub(crate) async fn answer_admitted(
             "the result is larger than {inline_max_bytes} encoded bytes"
         ))),
         QueryOutput::Rows {
-            format: ResultFormat::ArrowIpc,
+            format,
             data,
             truncated,
             ..
-        } => Ok(SqlAnswer::Stream { data, truncated }),
+        } if format != ResultFormat::Json => Ok(SqlAnswer::Stream {
+            format,
+            data,
+            truncated,
+        }),
         QueryOutput::Rows {
             columns,
             data,
@@ -561,7 +619,9 @@ pub(crate) async fn answer_admitted(
         | QueryOutput::Metadata { .. }
         | QueryOutput::Files { .. }
         | QueryOutput::Committed { .. }
-        | QueryOutput::Planned { .. } => Err(ServerError::InternalError(
+        | QueryOutput::Planned { .. }
+        | QueryOutput::TabularPreview { .. }
+        | QueryOutput::ConvertedParquet { .. } => Err(ServerError::InternalError(
             "the worker answered another task".to_string().into(),
         )),
     }
@@ -612,13 +672,14 @@ pub(crate) async fn admit_tables(
         })
 }
 
-fn file_format(format: SourceFormat) -> FileFormat {
+pub(crate) fn file_format(format: SourceFormat) -> FileFormat {
     match format {
         SourceFormat::Parquet => FileFormat::Parquet,
         SourceFormat::ArrowIpc => FileFormat::ArrowIpc,
         SourceFormat::Csv => FileFormat::Csv,
         SourceFormat::Tsv => FileFormat::Tsv,
         SourceFormat::JsonLines => FileFormat::JsonLines,
+        SourceFormat::Xlsx => FileFormat::Xlsx,
     }
 }
 
@@ -763,7 +824,9 @@ async fn result_scope(
     let format = match output.format {
         StoredFormat::Parquet => ResultFormat::Parquet,
         StoredFormat::Csv => ResultFormat::Csv,
+        StoredFormat::Tsv => ResultFormat::Tsv,
         StoredFormat::ArrowIpc => ResultFormat::ArrowIpc,
+        StoredFormat::Xlsx => ResultFormat::Xlsx,
     };
     let floor = INTERACTIVE_DEADLINE + Duration::from_secs(60);
     let request = ResultRequest {
@@ -834,6 +897,24 @@ pub(crate) async fn run_catalog(
         owner,
     };
     run_class(state, WorkClass::Catalog, grant, task).await
+}
+
+/// Runs a task that reads nothing stored, such as an upload preview, in a slot of `class`.
+pub(crate) async fn run_unread(
+    state: &ServerState,
+    (auth, token): (&AuthContext, &TokenGrant),
+    class: WorkClass,
+    task: QueryTask,
+) -> ServerResult<QueryOutput> {
+    let owner = GrantOwner::Caller(token.clone());
+    let grant = QueryGrant {
+        auth: auth.clone(),
+        reads: Vec::new(),
+        write: None,
+        expires_at_ms: grant_end(&owner, READING_DEADLINE),
+        owner,
+    };
+    run_class(state, class, grant, task).await
 }
 
 /// Runs a task that reads the files below `root` of `bucket` in a maintenance slot, as the

@@ -111,9 +111,11 @@ fn extension(format: ResultFormat) -> Result<&'static str, ResultScopeError> {
     match format {
         ResultFormat::Parquet => Ok("parquet"),
         ResultFormat::Csv => Ok("csv"),
+        ResultFormat::Tsv => Ok("tsv"),
         ResultFormat::ArrowIpc => Ok("arrow"),
+        ResultFormat::Xlsx => Ok("xlsx"),
         ResultFormat::Json => Err(ResultScopeError::Invalid(
-            "a stored result is Parquet, CSV or Arrow IPC".into(),
+            "a stored result is Parquet, CSV, TSV, Arrow IPC or XLSX".into(),
         )),
     }
 }
