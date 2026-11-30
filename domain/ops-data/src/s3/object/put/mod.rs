@@ -5,6 +5,7 @@
 use crate::distribution::guard::{GuardError, WriteAuthority, authority_reads, record_authority};
 use crate::distribution::inventory::{AddedVersion, stamp_head, stamp_version, version_written};
 use crate::s3::object::delete::DeleteIfMatch;
+use crate::s3::object::head::{HeadMatch, match_head, match_location};
 use crate::s3::purge_fence::{
     PurgeFenceError, check_fence_row, check_published, fence_key, publication_rows,
 };
@@ -38,7 +39,9 @@ use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use aruna_core::query::ResultFence;
 use aruna_core::rows::read_row;
 use aruna_core::stream::{BackendStream, StreamError};
-use aruna_core::structs::checksum::{ExpectedChecksum, HASH_MD5};
+use aruna_core::structs::checksum::ExpectedChecksum;
+#[cfg(test)]
+use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::execution::table::searchable;
@@ -48,8 +51,8 @@ use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobCleanupWork, BlobHeadKey, BlobLocationKey, BlobVersion,
-    BlobVersionState, BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ManagedCopyKey,
-    VersionKey, WriteOwner,
+    BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ManagedCopyKey, VersionKey,
+    WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_core::structs::storage::distribution::hint::{SetHint, mint_version};

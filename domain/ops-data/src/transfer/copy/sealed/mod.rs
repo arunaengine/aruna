@@ -8,6 +8,7 @@ use crate::distribution::inventory::{
     AddedVersion, InventoryChange, entry_of, stamp_head, stamp_version, version_written,
 };
 use crate::s3::abe_copies::{copy_row, still_active};
+use crate::s3::object::head::{HeadMatch, match_head, match_location};
 use crate::s3::object::put::abe::{abe_reads, keyed, located_rows, parse_abe};
 use crate::s3::purge_fence::{PurgeFenceError, check_published, publication_rows};
 use crate::s3::usage::{
@@ -38,6 +39,7 @@ use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPoli
 use aruna_core::structs::storage::abe::{
     AbeEffect, AbeError, AbeEvent, AbeParameters, ObjectEnvelope, PendingCopy,
 };
+use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo,
     CopyOrigin, CopyOwner, CurrentVersionPointer, VersionKey,
@@ -147,6 +149,7 @@ enum Step {
     Drift,
     ReadSource,
     ReadLiveness,
+    ReadMatch,
     WriteHead,
     DeleteWatch,
     WriteIndex,
@@ -219,7 +222,7 @@ pub struct SealedCopyOperation {
     watch_present: bool,
     head_written: bool,
     rolled_back: bool,
-    create_only: bool,
+    condition: WritePrecondition,
 }
 
 impl SealedCopyOperation {
@@ -251,7 +254,7 @@ impl SealedCopyOperation {
             watch_present: false,
             head_written: false,
             rolled_back: false,
-            create_only: false,
+            condition: WritePrecondition::default(),
         }
     }
 
@@ -260,8 +263,8 @@ impl SealedCopyOperation {
         self
     }
 
-    pub fn with_create_only(mut self, create_only: bool) -> Self {
-        self.create_only = create_only;
+    pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
+        self.condition = condition;
         self
     }
 
@@ -552,6 +555,9 @@ impl SealedCopyOperation {
             .map(|value| CurrentVersionPointer::from_bytes(value.as_ref()))
             .transpose()?;
         let Some(pointer) = self.existing.as_ref() else {
+            if self.condition.if_match.is_some() {
+                return Err(SealedCopyError::PreconditionFailed);
+            }
             return self.write_head();
         };
         let key = VersionKey::new(&self.input.bucket, &self.input.dest_key, pointer.version_id);
@@ -567,12 +573,35 @@ impl SealedCopyOperation {
             .map(|value| BlobVersion::from_bytes(value.as_ref()))
             .transpose()?;
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
-        if self.create_only && self.was_live {
+        if self.condition.create_only && self.was_live {
             return Err(SealedCopyError::PreconditionFailed);
         }
         self.released_bytes = head
+            .as_ref()
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.dest_key))
             .unwrap_or(0);
+        if let Some(condition) = &self.condition.if_match {
+            match match_head(head.as_ref(), condition) {
+                HeadMatch::Matched => {}
+                HeadMatch::Refused => return Err(SealedCopyError::PreconditionFailed),
+                HeadMatch::Read(call) => {
+                    self.step = Step::ReadMatch;
+                    return Ok(Next::Call(call));
+                }
+            }
+        }
+        self.write_head()
+    }
+
+    fn match_read(&mut self, value: Option<Value>) -> Turn {
+        let condition = self
+            .condition
+            .if_match
+            .as_ref()
+            .ok_or(StorageError::InvalidEffect)?;
+        if !match_location(condition, value) {
+            return Err(SealedCopyError::PreconditionFailed);
+        }
         self.write_head()
     }
 
@@ -859,6 +888,7 @@ impl Operation for SealedCopyOperation {
             Step::Drift => self.drift_read(result.event()?),
             Step::ReadSource => self.source_read(result.values()?),
             Step::ReadLiveness => self.liveness_read(result.value()?),
+            Step::ReadMatch => self.match_read(result.value()?),
             Step::WriteHead => {
                 written(result)?;
                 self.head_written()

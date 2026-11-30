@@ -6,7 +6,7 @@
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use http::{Extensions, HeaderMap, Method, Uri};
-use s3s::dto::{GetObjectInput, PutObjectInput, StreamingBlob};
+use s3s::dto::{ETag, ETagCondition, GetObjectInput, PutObjectInput, StreamingBlob};
 use s3s::{S3, S3Request};
 
 use aruna_ops_data::s3::object::delete::bulk::BulkDeleteEntry;
@@ -314,7 +314,14 @@ async fn copy(
     (source, dest): (&str, &str),
     metadata: Option<(&str, &str)>,
 ) -> s3s::S3Result<s3s::dto::CopyObjectOutput> {
-    copy_as(members, (on, members.user_on(on)), (source, dest), metadata).await
+    copy_as(
+        members,
+        (on, members.user_on(on)),
+        (source, dest),
+        metadata,
+        None,
+    )
+    .await
 }
 
 /// A copy like [`copy`], signed by `user`.
@@ -323,6 +330,7 @@ async fn copy_as(
     (on, user): (usize, UserAccess),
     (source, dest): (&str, &str),
     metadata: Option<(&str, &str)>,
+    expected: Option<ETag>,
 ) -> s3s::S3Result<s3s::dto::CopyObjectOutput> {
     use s3s::dto::{CopyObjectInput, CopySource, MetadataDirective};
     let node = &members.nodes[on];
@@ -334,6 +342,7 @@ async fn copy_as(
             key: source.into(),
             version_id: None,
         })
+        .if_match(expected.clone().map(ETagCondition::ETag))
         .build()
         .unwrap();
     if let Some((name, value)) = metadata {
@@ -347,6 +356,10 @@ async fn copy_as(
     let header = format!("{BUCKET}/{source}");
     copy.headers
         .insert("x-amz-copy-source", header.parse().unwrap());
+    if let Some(tag) = expected {
+        copy.headers
+            .insert("if-match", tag.to_http_header().unwrap());
+    }
     node.service
         .copy_object(copy)
         .await
@@ -438,7 +451,7 @@ async fn copy_records_run() {
     // The source sorts into a range this member, the coordinator or only a holder keeps.
     for (source, dest) in [("a/src", "k/a"), ("k/src", "k/k"), ("q/src", "k/q")] {
         let version = put(&members, 0, source, b"run").await;
-        copy_as(&members, (0, user.clone()), (source, dest), None)
+        copy_as(&members, (0, user.clone()), (source, dest), None, None)
             .await
             .unwrap();
         let Some(VersionOrigin::Copy { job_id: run, .. }) = origin_of(&members, 1, dest).await
@@ -491,6 +504,52 @@ async fn copy_relays_holder() {
         origin_of(&members, 1, "k/dst").await,
         global_copy(&members, &source)
     );
+}
+
+#[tokio::test]
+async fn copy_matches_destination() {
+    let members = members(3, &["h", "p"], 0).await;
+    for (on, source, dest) in [
+        (0, "a/src", "k/streamed"),
+        (0, "k/src", "k/delegated"),
+        (0, "q/src", "k/relayed"),
+        (1, "k/src", "k/local"),
+    ] {
+        put(&members, on, source, b"source").await;
+        let previous = put(&members, on, dest, b"destination").await;
+        let (_, head) = read(&members, 1, dest).await;
+        let user = (on, members.user_on(on));
+        let error = copy_as(
+            &members,
+            user.clone(),
+            (source, dest),
+            None,
+            Some(ETag::Strong("wrong".into())),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            *error.code(),
+            s3s::S3ErrorCode::PreconditionFailed,
+            "{dest}"
+        );
+        assert_eq!(
+            read(&members, 1, dest).await.1.version_id.as_deref(),
+            Some(previous.as_str())
+        );
+        let copied = copy_as(
+            &members,
+            user,
+            (source, dest),
+            None,
+            Some(head.e_tag.unwrap()),
+        )
+        .await
+        .unwrap();
+        let (body, head) = read(&members, 1, dest).await;
+        assert_eq!(head.version_id, copied.version_id);
+        assert_eq!(body, b"source");
+    }
 }
 
 // A copy this member writes itself needs the source here; the refusal names who keeps it.

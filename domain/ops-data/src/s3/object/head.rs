@@ -12,13 +12,18 @@ use aruna_core::errors::{
     ConversionError, SourceResolutionError, StagingSourceError, StorageError,
 };
 use aruna_core::events::{Event, StagingSourceEvent, SubOperationEvent};
+use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, PENDING_LOCATION_KEYSPACE};
 use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::Operation;
+use aruna_core::rows::read_row;
+use aruna_core::structs::checksum::HASH_MD5;
 use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::staging::VersionSourceBinding;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::blob::BackendLocation;
+use aruna_core::structs::storage::backend_import::ObjectIfMatch;
+use aruna_core::structs::storage::blob::{BackendLocation, BlobVersion, BlobVersionState};
 use aruna_core::structs::storage::multipart::MultipartChecksumType;
+use aruna_core::types::Value;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
@@ -110,7 +115,7 @@ impl HeadObjectResult {
     /// remote read info for versions held on another node).
     pub fn matches_if_match(
         &self,
-        condition: &aruna_core::structs::storage::backend_import::ObjectIfMatch,
+        condition: &ObjectIfMatch,
         remote_info: Option<&aruna_core::structs::storage::object_read::ObjectInfo>,
     ) -> bool {
         if let Some(etag) = remote_info.and_then(|info| info.etag.as_deref()) {
@@ -119,7 +124,7 @@ impl HeadObjectResult {
         if let Some(md5) = self
             .location
             .as_ref()
-            .and_then(|loc| loc.hashes.get(aruna_core::structs::checksum::HASH_MD5))
+            .and_then(|loc| loc.hashes.get(HASH_MD5))
             .map(hex::encode)
         {
             return condition.matches(Some(md5.as_str()));
@@ -130,6 +135,42 @@ impl HeadObjectResult {
             .and_then(|meta| meta.etag.as_deref());
         condition.matches(ref_etag)
     }
+}
+
+pub(crate) enum HeadMatch {
+    Matched,
+    Refused,
+    Read(IoCall),
+}
+
+pub(crate) fn match_head(head: Option<&BlobVersion>, condition: &ObjectIfMatch) -> HeadMatch {
+    let Some(head) = head.filter(|version| !version.is_deleted()) else {
+        return HeadMatch::Refused;
+    };
+    match condition {
+        ObjectIfMatch::Any => HeadMatch::Matched,
+        ObjectIfMatch::Weak => HeadMatch::Refused,
+        ObjectIfMatch::Strong(_) => match &head.state {
+            BlobVersionState::Materialized { .. } => match head.location_key() {
+                Some(key) => HeadMatch::Read(read_row(BLOB_LOCATIONS_KEYSPACE, key.to_bytes())),
+                None => HeadMatch::Refused,
+            },
+            BlobVersionState::PendingContent { archive, .. } => {
+                HeadMatch::Read(read_row(PENDING_LOCATION_KEYSPACE, archive.to_bytes()))
+            }
+            BlobVersionState::Reference {
+                cached_metadata, ..
+            } if condition.matches(cached_metadata.etag.as_deref()) => HeadMatch::Matched,
+            BlobVersionState::Reference { .. } | BlobVersionState::Deleted => HeadMatch::Refused,
+        },
+    }
+}
+
+pub(crate) fn match_location(condition: &ObjectIfMatch, value: Option<Value>) -> bool {
+    let actual = value
+        .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
+        .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
+    condition.matches(actual.as_deref())
 }
 
 type HeadTurn = Result<Next<HeadObjectResult>, HeadObjectError>;

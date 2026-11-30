@@ -169,7 +169,14 @@ fn unbound_reference_fails() {
         fresh: Ulid::from_bytes([5; 16]),
         now_ms: 1,
     };
-    let mut keep = KeepReferenceOperation::new(input, step_head(), None, stamp, false, false);
+    let mut keep = KeepReferenceOperation::new(
+        input,
+        step_head(),
+        None,
+        stamp,
+        false,
+        WritePrecondition::default(),
+    );
     assert!(matches!(keep.first(), Ok(Next::Call(IoCall::Child(_)))));
     let answer = keep.next(child::<(), CopyObjectError>(Ok(())));
     assert_eq!(
@@ -211,7 +218,7 @@ fn pins_head_version() {
         progress: None,
         token: None,
         allow_downgrade: false,
-        create_only: false,
+        condition: WritePrecondition::default(),
         dest_encrypted: false,
         pinned_version: Some(head_version),
         modified: None,
