@@ -43,6 +43,13 @@ pub struct SetPortalConfig {
     pub features: Option<BTreeMap<String, bool>>,
     /// The complete realm feature policy that replaces the stored one; `None` keeps it.
     pub policy: Option<BTreeMap<Feature, FeatureMode>>,
+    pub expected_revision: Option<String>,
+}
+
+/// Digest of the explicitly stored policy, with features and group exceptions in key order.
+pub fn policy_revision(policy: &BTreeMap<Feature, FeatureMode>) -> Result<String, ConversionError> {
+    let bytes = postcard::to_allocvec(policy)?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 /// Checks the caller's config permission, then writes the change in a write transaction that
@@ -67,6 +74,8 @@ pub enum SetPortalError {
     Unauthorized,
     #[error("this node is not a realm management node")]
     NotManagementNode,
+    #[error("the feature policy changed; reload it before saving")]
+    PolicyChanged,
     #[error("invalid portal features: {reason}")]
     InvalidFeatures { reason: String },
     #[error("operation did not finish")]
@@ -199,6 +208,12 @@ impl PortalWrite {
         let mut document = RealmConfigDocument::from_bytes(&document_value)?;
         if !is_management(&document, self.config.actor.node_id) {
             return Err(SetPortalError::NotManagementNode);
+        }
+
+        if let Some(expected) = &self.config.expected_revision
+            && *expected != policy_revision(&document.features)?
+        {
+            return Err(SetPortalError::PolicyChanged);
         }
 
         let target = self.admin_target();
@@ -375,6 +390,7 @@ mod tests {
             },
             features: Some(features),
             policy: None,
+            expected_revision: None,
         }
     }
 
@@ -506,6 +522,32 @@ mod tests {
         // The change runs as a write child only after the permission check allowed it.
         assert!(matches!(checked(true), Ok(Next::Call(IoCall::Child(_)))));
         assert_eq!(checked(false), Err(SetPortalError::Unauthorized));
+    }
+
+    #[test]
+    fn rejects_stale_policy() {
+        let actor = actor(RealmId::from_bytes([1u8; 32]));
+        let mut document = RealmConfigDocument::new(actor.realm_id, Vec::new(), 3);
+        document.ensure_node(actor.node_id, RealmNodeKind::Management);
+        let mut request = portal_config(&actor, features());
+        request.features = None;
+        request.policy = Some(BTreeMap::from([(Feature::Runs, FeatureMode::ForcedOff)]));
+        request.expected_revision = Some(policy_revision(&document.features).unwrap());
+
+        let mut write = PortalWrite::new(Arc::new(request.clone()));
+        let (stored, _) = crate::realm::commit_retry::write_once(&mut write, &actor, &document);
+        assert_ne!(
+            policy_revision(&stored.features).unwrap(),
+            request.expected_revision.clone().unwrap()
+        );
+
+        let mut stale = PortalWrite::new(Arc::new(request));
+        stale.first().unwrap();
+        let document = stored.to_bytes(&actor).unwrap().into();
+        assert_eq!(
+            stale.emit_document_write(Some(document), None),
+            Err(SetPortalError::PolicyChanged)
+        );
     }
 
     #[test]
