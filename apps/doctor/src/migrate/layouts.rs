@@ -5,11 +5,13 @@
 
 use super::session_refs::{self, Layout};
 use super::vault::Moves;
-use super::{Rewrites, decode_error, relaid, rewrite_rows};
+use super::{Rewrites, decode_error, rewrite_rows};
 use crate::explorer::ExplorerError;
-use aruna_core::keyspaces::NODE_STATS_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NODE_STATS_KEYSPACE};
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::blob::BlobCleanupWork;
+use aruna_core::structs::storage::blob::{
+    BlobCleanupWork, BlobHeadKey, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
+};
 use aruna_core::structs::storage::replication::ArunaArn;
 use aruna_core::structs::storage::replication_queue::MemberTarget;
 use aruna_core::structs::storage::replication_queue::ReplicateScopeInput;
@@ -27,9 +29,11 @@ use ulid::Ulid;
 pub(super) type KeyspaceRows<'k, R = (Vec<u8>, Vec<u8>)> =
     (&'k OptimisticTxKeyspace, &'static str, Vec<R>);
 
-/// The policy records that hold a head, before the original epoch. Heads themselves have no
-/// older shape the doctor pads: their local life needs a fresh store.
-pub(super) const HEAD: Layout = &[("CurrentVersionPointer", 2)];
+/// Policy records and heads before `life_id` (alpha.209) and before the original epoch (alpha.159).
+pub(super) const HEAD_LAYOUTS: [Layout; 2] = [
+    &[("CurrentVersionPointer", 3)],
+    &[("CurrentVersionPointer", 2)],
+];
 /// Source connectors before the namespace.
 pub(super) const CONNECTOR: Layout = &[("SourceConnector", 8)];
 /// Live replication obligations before the member publications.
@@ -41,7 +45,7 @@ const OLD_REFRESH: &[u8] = b"v1";
 /// IRI index keys before the document cursor moved into the value.
 const OLD_IRI_KEY: usize = 96;
 
-/// Rows of `T` stored in `layout`, which is its only older shape, with their keyspace.
+/// Rows of `T` in `layout`, which is its only older shape, with their keyspace.
 pub(super) fn padded<'k, T>(
     db: &OptimisticTxDatabase,
     keyspace: &'k OptimisticTxKeyspace,
@@ -51,8 +55,88 @@ pub(super) fn padded<'k, T>(
 where
     T: serde::Serialize + serde::de::DeserializeOwned,
 {
-    let rows = rewrite_rows(db, keyspace, name, |value| relaid::<T, T>(value, layout))?;
+    padded_any::<T>(db, keyspace, name, &[layout])
+}
+
+/// Rows of `T` matching any layout in `layouts`, newest first, re-encoded in the current shape.
+pub(super) fn padded_any<'k, T>(
+    db: &OptimisticTxDatabase,
+    keyspace: &'k OptimisticTxKeyspace,
+    name: &'static str,
+    layouts: &[Layout],
+) -> Result<KeyspaceRows<'k>, ExplorerError>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let rows = rewrite_rows(db, keyspace, name, |value| {
+        if session_refs::decode::<T>(value, &[]).is_ok() {
+            return Ok(None);
+        }
+        let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
+        for layout in layouts {
+            match session_refs::decode::<T>(value, layout) {
+                Ok(current) => return Ok(Some(postcard::to_allocvec(&current)?)),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
+    })?;
     Ok((keyspace, name, rows.rows))
+}
+
+/// Upgrades stored object heads from before `life_id` (and before `epoch`), setting `life_id`
+/// to `None` when the target version is deleted and `Some(version_id)` otherwise.
+pub(super) fn blob_heads<'k>(
+    db: &OptimisticTxDatabase,
+    head_rows: &'k OptimisticTxKeyspace,
+    version_rows: &OptimisticTxKeyspace,
+    version_rewrites: &[(Vec<u8>, Vec<u8>)],
+) -> Result<KeyspaceRows<'k>, ExplorerError> {
+    let rewritten_versions: BTreeMap<&[u8], &[u8]> = version_rewrites
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.as_slice()))
+        .collect();
+    let read = db.read_tx();
+    let mut rows = Vec::new();
+    for entry in read.iter(head_rows) {
+        let (key, value) = entry.into_inner()?;
+        if session_refs::decode::<CurrentVersionPointer>(&value, &[]).is_ok() {
+            continue;
+        }
+        let mut head = None;
+        let mut last_error = postcard::Error::DeserializeUnexpectedEnd;
+        for layout in HEAD_LAYOUTS {
+            match session_refs::decode::<CurrentVersionPointer>(&value, layout) {
+                Ok(decoded) => {
+                    head = Some(decoded);
+                    break;
+                }
+                Err(error) => last_error = error,
+            }
+        }
+        let Some(mut head) = head else {
+            return Err(decode_error(BLOB_HEAD_KEYSPACE, &key, last_error));
+        };
+        let head_key = BlobHeadKey::from_bytes(&key)
+            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+        let vkey = VersionKey::new(&head_key.bucket, &head_key.key, head.version_id)
+            .to_bytes()
+            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+        let version_bytes = match rewritten_versions.get(vkey.as_slice()) {
+            Some(bytes) => Some((*bytes).to_vec()),
+            None => read.get(version_rows, &vkey)?.map(|v| v.to_vec()),
+        };
+        let deleted = version_bytes
+            .as_deref()
+            .and_then(|bytes| BlobVersion::from_bytes(bytes).ok())
+            .is_some_and(|version| matches!(version.state, BlobVersionState::Deleted));
+        head.life_id = (!deleted).then_some(head.version_id);
+        let bytes = head
+            .to_bytes()
+            .map_err(|error| decode_error(BLOB_HEAD_KEYSPACE, &key, error))?;
+        rows.push((key.to_vec(), bytes));
+    }
+    Ok((head_rows, BLOB_HEAD_KEYSPACE, rows))
 }
 
 /// Key wait rows: a 24-byte bucket key reference, then the job key.
@@ -270,20 +354,28 @@ mod tests {
     use super::super::tests::{read, write};
     use super::*;
     use aruna_core::keyspaces::{
-        BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, COPY_WAIT_KEYSPACE, IRI_INDEX_KEYSPACE,
-        PLAINTEXT_COPY_KEYSPACE, REFRESH_JOB_KEYSPACE, REPLICATION_JOB_KEYSPACE,
+        BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_WAIT_KEYSPACE,
+        IRI_INDEX_KEYSPACE, PLAINTEXT_COPY_KEYSPACE, REFRESH_JOB_KEYSPACE,
+        REPLICATION_JOB_KEYSPACE,
     };
     use aruna_core::structs::identity::auth::AuthContext;
     use aruna_core::structs::identity::realm::RealmId;
-    use aruna_core::structs::storage::blob::{
-        BackendLocation, BackendRef, CurrentVersionPointer, WriteOwner,
+    use aruna_core::structs::placement::policy::attachment::{
+        BULK_INTENT_KEYSPACE, POLICY_MUTATION_KEYSPACE, PolicyIntent, PolicyIntentOutcome,
+        PolicyMutationParams, PolicyMutationRecord, PolicyRefMode,
     };
-    use aruna_core::structs::storage::format::StoredFormat;
+    use aruna_core::structs::storage::blob::{
+        BackendLocation, BackendRef, BlobHeadKey, BlobVersion, BlobVersionState,
+        CurrentVersionPointer, VersionKey, WriteOwner,
+    };
+    use aruna_core::structs::storage::distribution::OriginalEpoch;
+    use aruna_core::structs::storage::format::{EncodingClass, StoredFormat};
     use aruna_core::structs::storage::replication_queue::ReplicationMode;
     use aruna_core::structs::storage::replication_queue::{
         ReplicateScopeInput, ReplicateScopeTarget,
     };
     use aruna_core::user::id::UserId;
+    use serde::Serialize;
     use std::collections::HashMap;
     use std::time::SystemTime;
     use ulid::Ulid;
@@ -515,6 +607,179 @@ mod tests {
         assert_eq!(rows[&global], current);
         assert_eq!(rows[&group], current);
         assert_eq!(rows[b"dirty/global".as_slice()], vec![7; 16]);
+        let again = migrate_output(path.to_str().unwrap()).unwrap();
+        assert!(again.relaid_rows.is_empty());
+    }
+
+    #[test]
+    fn upgrades_blob_heads() {
+        #[derive(Serialize)]
+        struct Head2(Ulid, u64);
+        #[derive(Serialize)]
+        struct Head3(Ulid, u64, OriginalEpoch);
+
+        let v_live2 = Ulid::from_bytes([1; 16]);
+        let v_live3 = Ulid::from_bytes([2; 16]);
+        let v_del3 = Ulid::from_bytes([3; 16]);
+        let v_cur4 = Ulid::from_bytes([4; 16]);
+        let life4 = Ulid::from_bytes([5; 16]);
+
+        let live_version = |state: BlobVersionState| {
+            BlobVersion {
+                created_at: SystemTime::UNIX_EPOCH,
+                created_by: UserId::default(),
+                state,
+                metadata: HashMap::new(),
+                published_by: None,
+                placement_policies: Vec::new(),
+                original_epoch: OriginalEpoch::default(),
+                generation: 1,
+                identity: None,
+                origin: None,
+                hop: None,
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        let mat_state = BlobVersionState::Materialized {
+            blob_hash: [7; 32],
+            backend: BackendRef::node_default(),
+            encoding: EncodingClass::Raw,
+            source: None,
+        };
+
+        let key2 = BlobHeadKey::new("b", "live2").to_bytes().unwrap();
+        let key3 = BlobHeadKey::new("b", "live3").to_bytes().unwrap();
+        let key_del = BlobHeadKey::new("b", "del3").to_bytes().unwrap();
+        let key4 = BlobHeadKey::new("b", "cur4").to_bytes().unwrap();
+        let cur4_bytes = CurrentVersionPointer::new(v_cur4)
+            .with_life(Some(life4))
+            .to_bytes()
+            .unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("db");
+        write(
+            &path,
+            BLOB_VERSIONS_KEYSPACE,
+            vec![
+                (
+                    &VersionKey::new("b", "live2", v_live2).to_bytes().unwrap(),
+                    live_version(mat_state.clone()),
+                ),
+                (
+                    &VersionKey::new("b", "live3", v_live3).to_bytes().unwrap(),
+                    live_version(mat_state),
+                ),
+                (
+                    &VersionKey::new("b", "del3", v_del3).to_bytes().unwrap(),
+                    live_version(BlobVersionState::Deleted),
+                ),
+            ],
+        );
+        write(
+            &path,
+            BLOB_HEAD_KEYSPACE,
+            vec![
+                (
+                    key2.as_slice(),
+                    postcard::to_allocvec(&Head2(v_live2, 2)).unwrap(),
+                ),
+                (
+                    key3.as_slice(),
+                    postcard::to_allocvec(&Head3(v_live3, 4, OriginalEpoch(3))).unwrap(),
+                ),
+                (
+                    key_del.as_slice(),
+                    postcard::to_allocvec(&Head3(v_del3, 6, OriginalEpoch::default())).unwrap(),
+                ),
+                (key4.as_slice(), cur4_bytes.clone()),
+            ],
+        );
+
+        let full_head = CurrentVersionPointer::new_with_generation(v_live3, 4)
+            .with_epoch(OriginalEpoch(3))
+            .with_life(Some(life4));
+        let mutation = PolicyMutationRecord {
+            mutation_id: Ulid::from_bytes([8; 16]),
+            params: PolicyMutationParams {
+                bucket: "b".to_string(),
+                key: "live3".to_string(),
+                expected_head: full_head.clone(),
+                bucket_identity: (
+                    Ulid::from_bytes([9; 16]),
+                    SystemTime::UNIX_EPOCH,
+                    UserId::default(),
+                ),
+                target_refs: Vec::new(),
+                mode: PolicyRefMode::Union,
+            },
+            successor_version_id: v_live3,
+            effective_refs: Vec::new(),
+            materialized: true,
+        };
+        let intent = PolicyIntent {
+            operation_id: Ulid::from_bytes([10; 16]),
+            key: "live3".to_string(),
+            observed_head: full_head.clone(),
+            successor_version_id: v_live3,
+            outcome: PolicyIntentOutcome::Planned,
+        };
+        let old_head3 = postcard::to_allocvec(&Head3(v_live3, 4, OriginalEpoch(3))).unwrap();
+        let cut = postcard::to_allocvec(&full_head).unwrap();
+        let patch = |raw: Vec<u8>| {
+            let pos = raw
+                .windows(cut.len())
+                .position(|part| part == cut.as_slice())
+                .unwrap();
+            [&raw[..pos], old_head3.as_slice(), &raw[pos + cut.len()..]].concat()
+        };
+        let old_mutation = patch(mutation.to_bytes().unwrap());
+        let old_intent = patch(intent.to_bytes().unwrap());
+
+        write(&path, POLICY_MUTATION_KEYSPACE, vec![(b"m", old_mutation)]);
+        write(&path, BULK_INTENT_KEYSPACE, vec![(b"i", old_intent)]);
+
+        let output = migrate_output(path.to_str().unwrap()).unwrap();
+
+        assert_eq!(output.relaid_rows.get(BLOB_HEAD_KEYSPACE), Some(&3));
+        assert_eq!(output.relaid_rows.get(POLICY_MUTATION_KEYSPACE), Some(&1));
+        assert_eq!(output.relaid_rows.get(BULK_INTENT_KEYSPACE), Some(&1));
+
+        let heads = read(&path, BLOB_HEAD_KEYSPACE);
+        let got2 = CurrentVersionPointer::from_bytes(&heads[&key2]).unwrap();
+        assert_eq!(
+            (got2.version_id, got2.generation, got2.epoch, got2.life_id),
+            (v_live2, 2, OriginalEpoch::default(), Some(v_live2))
+        );
+        let got3 = CurrentVersionPointer::from_bytes(&heads[&key3]).unwrap();
+        assert_eq!(
+            (got3.version_id, got3.generation, got3.epoch, got3.life_id),
+            (v_live3, 4, OriginalEpoch(3), Some(v_live3))
+        );
+        let got_del = CurrentVersionPointer::from_bytes(&heads[&key_del]).unwrap();
+        assert_eq!(
+            (got_del.version_id, got_del.generation, got_del.life_id),
+            (v_del3, 6, None)
+        );
+        assert_eq!(heads[&key4], cur4_bytes);
+
+        let mut expected_mutation = mutation;
+        expected_mutation.params.expected_head.life_id = None;
+        assert_eq!(
+            PolicyMutationRecord::from_bytes(
+                &read(&path, POLICY_MUTATION_KEYSPACE)[b"m".as_slice()]
+            )
+            .unwrap(),
+            expected_mutation
+        );
+        let mut expected_intent = intent;
+        expected_intent.observed_head.life_id = None;
+        assert_eq!(
+            PolicyIntent::from_bytes(&read(&path, BULK_INTENT_KEYSPACE)[b"i".as_slice()]).unwrap(),
+            expected_intent
+        );
+
         let again = migrate_output(path.to_str().unwrap()).unwrap();
         assert!(again.relaid_rows.is_empty());
     }
