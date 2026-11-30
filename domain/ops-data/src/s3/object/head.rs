@@ -340,8 +340,8 @@ mod tests {
     use aruna_core::structs::storage::blob::BackendConfig;
     use aruna_core::structs::storage::blob::BackendLocation;
     use aruna_core::structs::storage::blob::{
-        Backend, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion, CurrentVersionPointer,
-        VersionKey,
+        ArchiveKey, Backend, BackendRef, BlobHeadKey, BlobLocationKey, BlobVersion,
+        CurrentVersionPointer, VersionKey,
     };
     use aruna_core::structs::storage::format::EncodingClass;
     use aruna_core::structs::storage::format::StoredFormat;
@@ -871,5 +871,61 @@ mod tests {
         assert_eq!(result.source_metadata, Some(cached_metadata));
         assert_eq!(result.last_refresh, Some(last_refresh));
         assert_eq!(result.version_id, Some(version_id));
+    }
+
+    #[test]
+    fn if_match_heads() {
+        // `If-Match` needs a live head: `*` matches any, a weak tag none, and a strong tag reads
+        // the stored location, also of a version whose content is still pending.
+        let when = SystemTime::UNIX_EPOCH;
+        let by = aruna_core::user::id::UserId::default();
+        let backend = BackendRef::node_default();
+        let live =
+            BlobVersion::materialized([2; 32], backend.clone(), EncodingClass::Raw, when, by, None);
+        let archive = ArchiveKey::new(Ulid::from_parts(3, 3), backend);
+        let pending = BlobVersion::pending(archive, when, by, None);
+        let gone = BlobVersion::deleted(when, by);
+        let strong = ObjectIfMatch::Strong(hex::encode([1u8; 16]));
+        let reads = |answer: HeadMatch| match answer {
+            HeadMatch::Read(IoCall::Read(reads)) => Some(reads[0].0.clone()),
+            _ => None,
+        };
+
+        assert!(matches!(
+            match_head(None, &ObjectIfMatch::Any),
+            HeadMatch::Refused
+        ));
+        assert!(matches!(
+            match_head(Some(&gone), &ObjectIfMatch::Any),
+            HeadMatch::Refused
+        ));
+        assert!(matches!(
+            match_head(Some(&gone), &strong),
+            HeadMatch::Refused
+        ));
+        assert!(matches!(
+            match_head(Some(&live), &ObjectIfMatch::Any),
+            HeadMatch::Matched
+        ));
+        assert!(matches!(
+            match_head(Some(&pending), &ObjectIfMatch::Any),
+            HeadMatch::Matched
+        ));
+        for head in [&live, &pending] {
+            assert!(matches!(
+                match_head(Some(head), &ObjectIfMatch::Weak),
+                HeadMatch::Refused
+            ));
+        }
+        let live_read = reads(match_head(Some(&live), &strong));
+        assert_eq!(live_read.as_deref(), Some(BLOB_LOCATIONS_KEYSPACE));
+        let pending_read = reads(match_head(Some(&pending), &strong));
+        assert_eq!(pending_read.as_deref(), Some(PENDING_LOCATION_KEYSPACE));
+
+        let stored = Some(Value::from(location_with_hash().to_bytes().unwrap()));
+        assert!(match_location(&strong, stored.clone()));
+        let other = ObjectIfMatch::Strong("other".to_string());
+        assert!(!match_location(&other, stored));
+        assert!(!match_location(&strong, None));
     }
 }

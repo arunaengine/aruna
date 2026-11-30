@@ -915,4 +915,61 @@ mod tests {
         )));
         assert_eq!(remote_err, Err(LinkError::PreconditionFailed));
     }
+
+    #[test]
+    fn write_keeps_condition() {
+        // A link copy guards its reference write with both `If-Match` and `If-None-Match: *`,
+        // and a refused write answers as a failed precondition.
+        use aruna_core::structs::storage::backend_import::ObjectIfMatch;
+
+        let (caller, target, node) = step_target();
+        let metadata = SourceMetadata {
+            content_length: 1,
+            content_type: None,
+            etag: Some("tag".to_string()),
+            last_modified: None,
+            source_version: None,
+            digests: Default::default(),
+        };
+        let write = |condition: WritePrecondition| {
+            let source = LinkSource {
+                node_id: node.local,
+                bucket: "db".to_string(),
+                key: "file".to_string(),
+                version: None,
+            };
+            let destination = ("work", "copy", target.group_id);
+            let mut create = CreateLinkOperation::new(&caller, destination, node, source)
+                .with_condition(condition);
+            let turn = create.write(target.clone(), metadata.clone());
+            (create, turn)
+        };
+        let tag = Some(ObjectIfMatch::Strong("tag".to_string()));
+        let guarded = WritePrecondition {
+            create_only: true,
+            if_match: tag.clone(),
+        };
+        let (mut create, turn) = write(guarded.clone());
+        assert_eq!(turn, write(guarded).1);
+        for partial in [
+            WritePrecondition::default(),
+            WritePrecondition {
+                create_only: true,
+                if_match: None,
+            },
+            WritePrecondition {
+                create_only: false,
+                if_match: tag,
+            },
+        ] {
+            assert_ne!(turn, write(partial).1);
+        }
+        let refused = Err::<(Ulid, bool), _>(MaterializeReferenceError::PreconditionFailed);
+        assert_eq!(
+            create.next(IoResult::Child(aruna_core::calls::ChildOutcome::new(
+                refused
+            ))),
+            Err(LinkError::PreconditionFailed)
+        );
+    }
 }

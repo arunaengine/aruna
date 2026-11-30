@@ -590,7 +590,7 @@ mod tests {
     use aruna_core::keyspaces::BACKEND_VERSION_KEYSPACE;
     use aruna_core::structs::checksum::HASH_BLAKE3;
     use aruna_core::structs::storage::backend_import::{
-        BackendImport, DEFAULT_PATTERN, ImportedObject,
+        BackendImport, DEFAULT_PATTERN, ImportedObject, ObjectIfMatch,
     };
     use aruna_core::structs::storage::format::StoredFormat;
     use aruna_core::structs::storage::routing::{BackendCatalog, GroupRoutingInputs};
@@ -1314,6 +1314,69 @@ mod tests {
         assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
         let turn = operation.next(IoResult::Done);
         assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
+    }
+
+    #[test]
+    fn refused_match_kept() {
+        // An `If-Match` refusal marks its intents refused as a create-only one does, and the
+        // precondition stays the answer, also when the rule went meanwhile.
+        let condition = ObjectIfMatch::Strong("abc".to_string());
+        for rule_gone in [false, true] {
+            let mut operation = in_place(Ulid::from_parts(6, 6));
+            operation.if_match = Some(condition.clone());
+            written_in_place(&mut operation);
+            let intent = operation.refused_intent().unwrap();
+            assert!(intent.refused && intent.condition.if_match == Some(condition.clone()));
+            let refused = Err::<CompleteUploadResult, _>(CompleteUploadError::PreconditionFailed);
+            let turn = operation.next(IoResult::Child(ChildOutcome::new(refused)));
+            assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))), "{turn:?}");
+            assert_eq!(operation.state, CompleteUploadState::MarkRefusedIntent);
+            let turn = match rule_gone {
+                true => operation.next(fenced(Ok(Fenced::RuleGone))),
+                false => {
+                    let turn = operation.next(fenced(Ok(Fenced::Written)));
+                    assert!(matches!(turn, Ok(Next::Call(IoCall::Sync))));
+                    operation.next(IoResult::Done)
+                }
+            };
+            assert_eq!(turn.err(), Some(CompleteUploadError::PreconditionFailed));
+        }
+    }
+
+    #[test]
+    fn match_reads_registered() {
+        // A listed target without a head may already be published by import recovery under
+        // the same guard: its registered version finishes the upload, else the refusal stands.
+        let refused = |listed: bool, stored: Option<[u8; 32]>| {
+            let (mut operation, _) = recorded(true, None);
+            operation.if_match = Some(ObjectIfMatch::Any);
+            operation.plain.as_mut().unwrap().listed = listed;
+            let turn = operation.object_lookup_read(vec![None, None]);
+            if !listed {
+                return turn;
+            }
+            assert_eq!(
+                operation.state,
+                CompleteUploadState::ReadRegistered,
+                "{turn:?}"
+            );
+            let version = stored.map(|hash| {
+                let version = BlobVersion::materialized(
+                    hash,
+                    BackendRef::Group(backend_id()),
+                    EncodingClass::Raw,
+                    SystemTime::UNIX_EPOCH,
+                    UserId::default(),
+                    None,
+                );
+                Value::from(version.to_bytes().unwrap())
+            });
+            operation.next(values(vec![version]))
+        };
+        let failed = Some(CompleteUploadError::PreconditionFailed);
+        assert_eq!(refused(false, None).err(), failed);
+        assert_eq!(refused(true, None).err(), failed);
+        assert!(refused(true, Some([7u8; 32])).is_ok());
     }
 
     #[test]

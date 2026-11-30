@@ -2119,6 +2119,39 @@ fn table_retry_replays() {
 }
 
 #[test]
+fn pending_head_matched() {
+    // `If-Match` against a head whose content is still pending compares its archive's location.
+    use aruna_core::keyspaces::PENDING_LOCATION_KEYSPACE;
+    use aruna_core::structs::checksum::HASH_MD5;
+    use aruna_core::structs::storage::blob::ArchiveKey;
+
+    let archive = ArchiveKey::new(Ulid::from_parts(3, 3), BackendRef::node_default());
+    let pending = BlobVersion::pending(
+        archive,
+        std::time::SystemTime::UNIX_EPOCH,
+        UserId::default(),
+        None,
+    );
+    let head = Some(Value::from(pending.to_bytes().unwrap()));
+    let mut location = test_location(UserId::default());
+    location.hashes.insert(HASH_MD5.to_string(), vec![1u8; 16]);
+    let stored = Some(Value::from(location.to_bytes().unwrap()));
+    for (tag, matched) in [(hex::encode([1u8; 16]), true), ("other".to_string(), false)] {
+        let config = config();
+        let output = hashed(test_location(config.user_id));
+        let mut child = publishing(config, output).with_if_match(DeleteIfMatch::Strong(tag));
+        child.existing_pointer = Some(CurrentVersionPointer::new(Ulid::from_bytes([4; 16])));
+        let turn = child.liveness_read(head.clone());
+        assert_eq!(read_spaces(&turn), [PENDING_LOCATION_KEYSPACE]);
+        let turn = child.liveness_location_read(stored.clone());
+        match matched {
+            true => assert!(turn.is_ok(), "{turn:?}"),
+            false => assert_eq!(turn.err(), Some(PutObjectError::PreconditionFailed)),
+        }
+    }
+}
+
+#[test]
 fn writer_reads_trail() {
     use aruna_core::structs::storage::delete_audit::{BlobAuditKind, BlobAuditRecord};
     let realm_id = RealmId::from_bytes([1u8; 32]);

@@ -1720,6 +1720,96 @@ mod tests {
         assert_eq!(operation.next(current), Ok(Next::Done((held, false))));
     }
 
+    // `If-Match` keeps or replaces only a live head it matches; without a head it refuses.
+    #[test]
+    fn checks_head_etag() {
+        use aruna_core::structs::checksum::HASH_MD5;
+        use aruna_core::structs::storage::backend_import::ObjectIfMatch;
+        use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+        use aruna_core::structs::storage::format::EncodingClass;
+
+        let refused = Err(MaterializeReferenceError::PreconditionFailed);
+        let held = Ulid::from_bytes([8; 16]);
+        let pointer = CurrentVersionPointer::new(held).to_bytes().unwrap();
+        let guarded = |condition| {
+            let mut operation = at_head();
+            operation.write.metadata.etag = Some("tag".to_string());
+            operation.condition = WritePrecondition {
+                create_only: false,
+                if_match: Some(condition),
+            };
+            operation
+        };
+        let mut operation = guarded(ObjectIfMatch::Any);
+        let absent = IoResult::Values(vec![None, None]);
+        assert_eq!(operation.next(absent).map(|_| ()), refused);
+
+        // The same reference as the head is kept when the condition holds.
+        for (condition, kept) in [
+            (ObjectIfMatch::Any, true),
+            (ObjectIfMatch::Strong("tag".to_string()), true),
+            (ObjectIfMatch::Strong("other".to_string()), false),
+            (ObjectIfMatch::Weak, false),
+        ] {
+            let mut operation = guarded(condition);
+            let stored = IoResult::Values(vec![Some(pointer.clone().into()), None]);
+            operation.next(stored).unwrap();
+            let version = BlobVersion::reference(
+                operation.write.version_source.clone(),
+                operation.write.metadata.clone(),
+                SystemTime::UNIX_EPOCH,
+                operation.write.user_id,
+                SystemTime::UNIX_EPOCH,
+            );
+            let current = IoResult::Values(vec![Some(version.to_bytes().unwrap().into())]);
+            match kept {
+                true => assert_eq!(operation.next(current), Ok(Next::Done((held, false)))),
+                false => assert_eq!(operation.next(current).map(|_| ()), refused),
+            }
+        }
+
+        // A stored head is compared by the MD5 of its location.
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: String::new(),
+            storage_bucket: String::new(),
+            backend_path: "object.txt".to_string(),
+            ulid: held,
+            format: Default::default(),
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 1,
+            hashes: HashMap::from([(HASH_MD5.to_string(), vec![1u8; 16])]),
+        };
+        for (tag, replaced) in [(hex::encode([1u8; 16]), true), ("other".to_string(), false)] {
+            let mut operation = guarded(ObjectIfMatch::Strong(tag));
+            let stored = IoResult::Values(vec![Some(pointer.clone().into()), None]);
+            operation.next(stored).unwrap();
+            let version = BlobVersion::materialized(
+                [6u8; 32],
+                BackendRef::node_default(),
+                EncodingClass::Raw,
+                SystemTime::UNIX_EPOCH,
+                operation.write.user_id,
+                None,
+            );
+            let current = IoResult::Values(vec![Some(version.to_bytes().unwrap().into())]);
+            assert!(matches!(
+                operation.next(current),
+                Ok(Next::Call(IoCall::Read(_)))
+            ));
+            let read = IoResult::Values(vec![Some(location.to_bytes().unwrap().into())]);
+            let turn = operation.next(read);
+            match replaced {
+                true => assert!(turn.is_ok(), "{turn:?}"),
+                false => assert_eq!(turn.map(|_| ()), refused),
+            }
+        }
+    }
+
     fn materialize_input() -> MaterializeReferenceInput {
         let write = pure_write().write;
         MaterializeReferenceInput {
