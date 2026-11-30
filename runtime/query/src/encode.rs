@@ -14,6 +14,10 @@ use datafusion::prelude::DataFrame;
 use futures::StreamExt;
 
 use crate::frames::WorkerReply;
+use crate::xlsx::{MAX_ROWS, SheetWriter};
+
+/// Arrow bytes a whole-file inline format holds per byte of its cap before it stops reading.
+const HELD_FACTOR: u64 = 4;
 
 pub(crate) fn failed(error: impl std::fmt::Display) -> QueryError {
     QueryError::Failed(error.to_string())
@@ -43,7 +47,6 @@ pub(crate) fn json_lines(batch: &RecordBatch) -> Result<Vec<Vec<u8>>, QueryError
 }
 
 /// Encodes whole batches in a stored result format.
-#[cfg(test)]
 pub(crate) fn encode_all(
     schema: &Arc<Schema>,
     batches: &[RecordBatch],
@@ -84,7 +87,11 @@ enum Sink {
     Parquet(datafusion::parquet::arrow::ArrowWriter<Shared>),
     Csv(datafusion::arrow::csv::Writer<Shared>),
     Ipc(datafusion::arrow::ipc::writer::FileWriter<Shared>),
-    Json { rows: u64 },
+    Json {
+        rows: u64,
+    },
+    /// A workbook is written whole once the rows end.
+    Xlsx(Box<SheetWriter>),
 }
 
 /// Encodes a stored result one batch at a time, so only a batch and the format's own buffer
@@ -107,6 +114,12 @@ impl StreamEncoder {
                 .map_err(failed)?,
             ),
             ResultFormat::Csv => Sink::Csv(datafusion::arrow::csv::Writer::new(buffer.clone())),
+            ResultFormat::Tsv => Sink::Csv(
+                datafusion::arrow::csv::WriterBuilder::new()
+                    .with_delimiter(b'\t')
+                    .build(buffer.clone()),
+            ),
+            ResultFormat::Xlsx => Sink::Xlsx(Box::new(SheetWriter::new(schema)?)),
             ResultFormat::ArrowIpc => Sink::Ipc(
                 datafusion::arrow::ipc::writer::FileWriter::try_new(buffer.clone(), schema)
                     .map_err(failed)?,
@@ -122,6 +135,7 @@ impl StreamEncoder {
             Sink::Parquet(writer) => writer.write(batch).map_err(failed)?,
             Sink::Csv(writer) => writer.write(batch).map_err(failed)?,
             Sink::Ipc(writer) => writer.write(batch).map_err(failed)?,
+            Sink::Xlsx(writer) => writer.write(batch)?,
             Sink::Json { rows } => {
                 let mut bytes = Vec::new();
                 for line in json_lines(batch)? {
@@ -141,6 +155,7 @@ impl StreamEncoder {
             Sink::Parquet(writer) => drop(writer.close().map_err(failed)?),
             Sink::Csv(writer) => drop(writer),
             Sink::Ipc(mut writer) => writer.finish().map_err(failed)?,
+            Sink::Xlsx(writer) => return writer.finish(),
             Sink::Json { rows: 0 } => return Ok(b"[]".to_vec()),
             Sink::Json { .. } => return Ok(b"]".to_vec()),
         }
@@ -192,8 +207,11 @@ struct InlineFit {
     batches: Vec<RecordBatch>,
     /// Encoded bytes so far, with the format's framing counted.
     used: u64,
-    /// Bytes of an Arrow IPC stream with no batch: the schema message and the end marker.
+    /// Bytes of the format with no row: an Arrow IPC schema and end marker, a CSV header, or a
+    /// whole Parquet or XLSX file.
     framing: u64,
+    /// Arrow bytes of the rows a whole-file format holds until it encodes them.
+    held: u64,
     rows: u64,
     truncated: bool,
 }
@@ -206,8 +224,14 @@ impl InlineFit {
         };
         let framing = match format {
             ResultFormat::ArrowIpc => ipc_stream(&schema, &[])?.len() as u64,
+            ResultFormat::Csv | ResultFormat::Tsv => {
+                text_rows(&schema, &[], delimiter(format), true)?.len() as u64
+            }
+            ResultFormat::Parquet | ResultFormat::Xlsx => {
+                encode_all(&schema, &[], format)?.len() as u64
+            }
             // The brackets of the JSON array.
-            _ => 2,
+            ResultFormat::Json => 2,
         };
         if framing > cap {
             return Err(QueryError::InlineTooLarge {
@@ -223,6 +247,7 @@ impl InlineFit {
             batches: Vec::new(),
             used: framing,
             framing,
+            held: 0,
             rows: 0,
             truncated: false,
         })
@@ -231,8 +256,13 @@ impl InlineFit {
     /// Takes the rows of `batch` that fit; `false` once a row did not.
     fn push(&mut self, batch: &RecordBatch) -> Result<bool, QueryError> {
         match self.format {
-            ResultFormat::ArrowIpc => self.push_ipc(batch),
-            _ => self.push_json(batch),
+            ResultFormat::ArrowIpc => {
+                let batch = plain_batch(batch, &self.schema)?;
+                self.push_prefix(&batch)
+            }
+            ResultFormat::Csv | ResultFormat::Tsv => self.push_prefix(batch),
+            ResultFormat::Parquet | ResultFormat::Xlsx => self.push_whole(batch),
+            ResultFormat::Json => self.push_json(batch),
         }
     }
 
@@ -251,15 +281,19 @@ impl InlineFit {
         Ok(true)
     }
 
-    fn push_ipc(&mut self, batch: &RecordBatch) -> Result<bool, QueryError> {
-        let batch = &plain_batch(batch, &self.schema)?;
+    /// Takes the longest prefix of `batch` that fits a stream format; a row's encoded bytes
+    /// never depend on the other rows.
+    fn push_prefix(&mut self, batch: &RecordBatch) -> Result<bool, QueryError> {
+        let (format, schema, framing) = (self.format, self.schema.clone(), self.framing);
         let size = |rows: usize| -> Result<u64, QueryError> {
-            let slice = batch.slice(0, rows);
-            Ok(ipc_stream(&self.schema, &[slice])?.len() as u64 - self.framing)
+            let rows = batch.slice(0, rows);
+            Ok(match format {
+                ResultFormat::ArrowIpc => ipc_stream(&schema, &[rows])?.len() as u64 - framing,
+                format => text_rows(&schema, &[rows], delimiter(format), false)?.len() as u64,
+            })
         };
         let mut rows = batch.num_rows();
         if self.used + size(rows)? > self.cap {
-            // The largest prefix of the batch that still fits.
             let (mut low, mut high) = (0, rows);
             while low < high {
                 let middle = (low + high).div_ceil(2);
@@ -279,13 +313,94 @@ impl InlineFit {
         Ok(!self.truncated)
     }
 
+    /// Holds `batch` for a whole-file format, which is sized only once it is encoded; reading
+    /// stops once the held rows outgrow the cap by far or an XLSX sheet is full.
+    fn push_whole(&mut self, batch: &RecordBatch) -> Result<bool, QueryError> {
+        let mut rows = batch.num_rows() as u64;
+        if self.format == ResultFormat::Xlsx {
+            let room = u64::from(MAX_ROWS - 1).saturating_sub(self.rows);
+            self.truncated |= rows > room;
+            rows = rows.min(room);
+        }
+        let batch = batch.slice(0, rows as usize);
+        self.held += batch.get_array_memory_size() as u64;
+        self.rows += rows;
+        self.batches.push(batch);
+        self.truncated |= self.held > self.cap.saturating_mul(HELD_FACTOR);
+        Ok(!self.truncated)
+    }
+
     fn finish(self) -> Result<(Vec<u8>, u64, bool), QueryError> {
         let data = match self.format {
             ResultFormat::ArrowIpc => ipc_stream(&self.schema, &self.batches)?,
-            _ => json_array(self.lines.iter()),
+            ResultFormat::Csv | ResultFormat::Tsv => {
+                text_rows(&self.schema, &self.batches, delimiter(self.format), true)?
+            }
+            ResultFormat::Parquet | ResultFormat::Xlsx => return self.finish_whole(),
+            ResultFormat::Json => json_array(self.lines.iter()),
         };
         Ok((data, self.rows, self.truncated))
     }
+
+    /// The whole file of the held rows, or of the longest halved prefix that fits; never a
+    /// file cut short.
+    fn finish_whole(self) -> Result<(Vec<u8>, u64, bool), QueryError> {
+        let (mut rows, mut truncated) = (self.rows, self.truncated);
+        loop {
+            let data = encode_all(&self.schema, &prefix(&self.batches, rows), self.format)?;
+            if data.len() as u64 <= self.cap {
+                return Ok((data, rows, truncated));
+            }
+            // The empty file fit when the fit began, so halving ends.
+            truncated = true;
+            rows /= 2;
+        }
+    }
+}
+
+/// The first `rows` rows of `batches`.
+fn prefix(batches: &[RecordBatch], mut rows: u64) -> Vec<RecordBatch> {
+    let mut taken = Vec::new();
+    for batch in batches {
+        if rows == 0 {
+            break;
+        }
+        let take = rows.min(batch.num_rows() as u64);
+        taken.push(batch.slice(0, take as usize));
+        rows -= take;
+    }
+    taken
+}
+
+fn delimiter(format: ResultFormat) -> u8 {
+    match format {
+        ResultFormat::Tsv => b'\t',
+        _ => b',',
+    }
+}
+
+/// Delimited text of `batches`, led by the header line, even with no row, when `header`.
+fn text_rows(
+    schema: &Arc<Schema>,
+    batches: &[RecordBatch],
+    delimiter: u8,
+    header: bool,
+) -> Result<Vec<u8>, QueryError> {
+    let mut buffer = Vec::new();
+    let mut writer = datafusion::arrow::csv::WriterBuilder::new()
+        .with_delimiter(delimiter)
+        .with_header(header)
+        .build(&mut buffer);
+    if header {
+        writer
+            .write(&RecordBatch::new_empty(schema.clone()))
+            .map_err(failed)?;
+    }
+    for batch in batches {
+        writer.write(batch).map_err(failed)?;
+    }
+    drop(writer);
+    Ok(buffer)
 }
 
 /// `schema` with string and binary views as plain arrays: a sliced view keeps all its data

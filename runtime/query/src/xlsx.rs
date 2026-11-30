@@ -360,3 +360,316 @@ fn column(values: &[Option<Cell>]) -> (DataType, ArrayRef) {
         }
     }
 }
+
+/// Writes rows as one sheet: a bold header row, then each value in its native Excel type.
+pub(crate) struct SheetWriter {
+    worksheet: Worksheet,
+    row: u32,
+    date: Format,
+    stamp: Format,
+}
+
+impl SheetWriter {
+    pub(crate) fn new(schema: &SchemaRef) -> Result<Self, QueryError> {
+        if schema.fields().len() as u64 > u64::from(MAX_COLUMNS) {
+            return Err(refused(format!(
+                "an XLSX sheet holds at most {MAX_COLUMNS} columns"
+            )));
+        }
+        let mut worksheet = Worksheet::new();
+        let bold = Format::new().set_bold();
+        for (index, field) in schema.fields().iter().enumerate() {
+            let written = worksheet.write_string_with_format(0, index as u16, field.name(), &bold);
+            written.map_err(excel_error)?;
+        }
+        Ok(Self {
+            worksheet,
+            row: 1,
+            date: Format::new().set_num_format("yyyy-mm-dd"),
+            stamp: Format::new().set_num_format("yyyy-mm-dd hh:mm:ss"),
+        })
+    }
+
+    pub(crate) fn write(&mut self, batch: &RecordBatch) -> Result<(), QueryError> {
+        let rows = batch.num_rows() as u64;
+        if u64::from(self.row) + rows > u64::from(MAX_ROWS) {
+            return Err(refused(format!(
+                "an XLSX sheet holds at most {} data rows",
+                MAX_ROWS - 1
+            )));
+        }
+        for (index, array) in batch.columns().iter().enumerate() {
+            self.column(index as u16, array)?;
+        }
+        self.row += rows as u32;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<u8>, QueryError> {
+        let mut workbook = Workbook::new();
+        workbook.push_worksheet(self.worksheet);
+        workbook.save_to_buffer().map_err(excel_error)
+    }
+
+    fn column(&mut self, index: u16, array: &ArrayRef) -> Result<(), QueryError> {
+        let failed =
+            |error: datafusion::arrow::error::ArrowError| QueryError::Failed(error.to_string());
+        let (row, sheet) = (self.row, &mut self.worksheet);
+        let at = |offset: usize| row + offset as u32;
+        match array.data_type() {
+            DataType::Null => {}
+            DataType::Boolean => {
+                for (offset, value) in array.as_boolean().iter().enumerate() {
+                    if let Some(value) = value {
+                        sheet
+                            .write_boolean(at(offset), index, value)
+                            .map_err(excel_error)?;
+                    }
+                }
+            }
+            data_type if data_type.is_integer() => {
+                let values = cast(array, &DataType::Int64).map_err(failed)?;
+                for (offset, value) in values.as_primitive::<Int64Type>().iter().enumerate() {
+                    match value {
+                        Some(value) if value.abs() <= EXACT_INTEGER => {
+                            sheet.write_number(at(offset), index, value as f64)
+                        }
+                        Some(value) => sheet.write_string(at(offset), index, value.to_string()),
+                        None => continue,
+                    }
+                    .map_err(excel_error)?;
+                }
+            }
+            DataType::Float16 | DataType::Float32 | DataType::Float64 => {
+                let values = cast(array, &DataType::Float64).map_err(failed)?;
+                for (offset, value) in values.as_primitive::<Float64Type>().iter().enumerate() {
+                    match value {
+                        Some(value) if value.is_finite() => {
+                            sheet.write_number(at(offset), index, value)
+                        }
+                        Some(value) => sheet.write_string(at(offset), index, value.to_string()),
+                        None => continue,
+                    }
+                    .map_err(excel_error)?;
+                }
+            }
+            DataType::Date32 | DataType::Date64 | DataType::Timestamp(_, _) => {
+                let date = matches!(array.data_type(), DataType::Date32);
+                let format = if date { &self.date } else { &self.stamp };
+                let micros = microseconds(array).map_err(failed)?;
+                let text = ArrayFormatter::try_new(array, &FormatOptions::default());
+                let text = text.map_err(failed)?;
+                for (offset, value) in micros.iter().enumerate() {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let serial = value as f64 / DAY_MICROS as f64 + UNIX_SERIAL;
+                    match SERIAL_RANGE.contains(&serial) {
+                        true => sheet.write_number_with_format(at(offset), index, serial, format),
+                        false => {
+                            sheet.write_string(at(offset), index, text.value(offset).to_string())
+                        }
+                    }
+                    .map_err(excel_error)?;
+                }
+            }
+            _ => {
+                let text = ArrayFormatter::try_new(array, &FormatOptions::default());
+                let text = text.map_err(failed)?;
+                for offset in 0..array.len() {
+                    if array.is_valid(offset) {
+                        let value = text.value(offset).to_string();
+                        sheet
+                            .write_string(at(offset), index, value)
+                            .map_err(excel_error)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A date or timestamp column as microseconds since 1970-01-01 in its own clock, or UTC.
+fn microseconds(
+    array: &ArrayRef,
+) -> Result<TimestampMicrosecondArray, datafusion::arrow::error::ArrowError> {
+    let zone = match array.data_type() {
+        DataType::Timestamp(_, zone) => zone.clone(),
+        _ => None,
+    };
+    let target = DataType::Timestamp(TimeUnit::Microsecond, zone);
+    let cast = cast(array, &target)?;
+    Ok(cast.as_primitive::<TimestampMicrosecondType>().clone())
+}
+
+/// A value Excel cannot hold, such as text above 32,767 characters, refuses the file.
+fn excel_error(error: rust_xlsxwriter::XlsxError) -> QueryError {
+    refused(format!("the XLSX file cannot hold the result: {error}"))
+}
+
+/// Encodes whole batches as one workbook.
+#[cfg(test)]
+pub(crate) fn write_all(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> Result<Vec<u8>, QueryError> {
+    let mut writer = SheetWriter::new(schema)?;
+    for batch in batches {
+        writer.write(batch)?;
+    }
+    writer.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int32Array;
+
+    use super::*;
+
+    /// A workbook with an empty first sheet and a second sheet of mixed cells.
+    fn workbook() -> Vec<u8> {
+        let mut workbook = Workbook::new();
+        workbook.add_worksheet().set_name("Empty").unwrap();
+        let sheet = workbook.add_worksheet().set_name("Data").unwrap();
+        let date = Format::new().set_num_format("yyyy-mm-dd");
+        for (column, name) in ["id", "", "id", "ratio", "when", "flag", "mixed"]
+            .iter()
+            .enumerate()
+        {
+            sheet.write_string(0, column as u16, *name).unwrap();
+        }
+        // 2024-01-02 is serial 45293; its noon is a timestamp.
+        let rows: [(f64, f64, f64, f64, bool); 2] = [
+            (1.0, 10.0, 0.5, 45293.0, true),
+            (2.0, 11.0, 2.0, 45293.5, false),
+        ];
+        for (offset, (id, other, ratio, when, flag)) in rows.into_iter().enumerate() {
+            let row = offset as u32 + 1;
+            sheet.write_number(row, 0, id).unwrap();
+            sheet.write_number(row, 2, other).unwrap();
+            sheet.write_number(row, 3, ratio).unwrap();
+            sheet.write_number_with_format(row, 4, when, &date).unwrap();
+            sheet.write_boolean(row, 5, flag).unwrap();
+        }
+        sheet.write_number(1, 6, 7.0).unwrap();
+        sheet.write_string(2, 6, "seven").unwrap();
+        workbook.save_to_buffer().unwrap()
+    }
+
+    #[test]
+    fn selects_first_filled() {
+        let read = read(&workbook(), None, true).unwrap();
+        assert_eq!(read.sheets, ["Empty", "Data"]);
+        assert_eq!(read.selected, "Data");
+        assert_eq!(read.batch.num_rows(), 2);
+        let empty = super::read(&workbook(), Some("Empty"), true).unwrap();
+        assert_eq!((empty.batch.num_rows(), empty.batch.num_columns()), (0, 0));
+        let missing = super::read(&workbook(), Some("Other"), true);
+        assert!(matches!(missing, Err(QueryError::Refused(_))));
+    }
+
+    #[test]
+    fn infers_widened_types() {
+        let batch = read(&workbook(), Some("Data"), true).unwrap().batch;
+        let schema = batch.schema();
+        let found: Vec<_> = (schema.fields().iter())
+            .map(|field| (field.name().as_str(), field.data_type().clone()))
+            .collect();
+        let stamp = DataType::Timestamp(TimeUnit::Microsecond, None);
+        assert_eq!(
+            found,
+            [
+                ("id", DataType::Int64),
+                ("col_2", DataType::Utf8),
+                ("id_2", DataType::Int64),
+                ("ratio", DataType::Float64),
+                ("when", stamp),
+                ("flag", DataType::Boolean),
+                ("mixed", DataType::Utf8),
+            ]
+        );
+        let mixed = batch.column(6).as_string::<i32>();
+        assert_eq!((mixed.value(0), mixed.value(1)), ("7", "seven"));
+        let when = batch.column(4).as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(when.value(0), 1_704_153_600_000_000);
+        assert_eq!(when.value(1) - when.value(0), DAY_MICROS / 2);
+        assert_eq!(batch.column(1).null_count(), 2);
+    }
+
+    #[test]
+    fn names_headerless_columns() {
+        let batch = read(&workbook(), Some("Data"), false).unwrap().batch;
+        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.schema().field(0).name(), "col_1");
+        assert_eq!(batch.schema().field(0).data_type(), &DataType::Utf8);
+        assert_eq!(
+            unique_names(vec!["a".into(), " ".into(), "a".into(), "a_2".into()]),
+            ["a", "col_2", "a_2", "a_2_2"]
+        );
+    }
+
+    #[test]
+    fn rows_round_trip() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("day", DataType::Date32, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("big", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Date32Array::from(vec![Some(19_724), None])),
+                Arc::new(StringArray::from(vec![Some("a"), None])),
+                Arc::new(Int64Array::from(vec![Some(1 << 60), Some(3)])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_all(&schema, &[batch]).unwrap();
+        let read = read(&bytes, None, true).unwrap().batch;
+        assert_eq!(read.num_rows(), 2);
+        let types: Vec<_> = read
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type().clone())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                DataType::Int64,
+                DataType::Date32,
+                DataType::Utf8,
+                DataType::Utf8
+            ]
+        );
+        assert_eq!(
+            read.column(1)
+                .as_primitive::<datafusion::arrow::datatypes::Date32Type>()
+                .value(0),
+            19_724
+        );
+        assert_eq!(
+            read.column(3).as_string::<i32>().value(0),
+            (1i64 << 60).to_string()
+        );
+        assert_eq!(read.column(2).null_count(), 1);
+    }
+
+    #[test]
+    fn refuses_other_files() {
+        assert!(matches!(
+            read(b"id,name\n1,a\n", None, true),
+            Err(QueryError::Refused(_))
+        ));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, true)]));
+        let long = StringArray::from(vec!["x".repeat(40_000)]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(long)]).unwrap();
+        assert!(matches!(
+            write_all(&schema, &[batch]),
+            Err(QueryError::Refused(_))
+        ));
+    }
+}
