@@ -167,14 +167,12 @@ async fn load(context: &SessionContext, upload: Upload<'_>) -> Result<Loaded, Qu
     };
     let frame = crate::execute::read_files(context, vec![url], format).await;
     let frame = frame.map_err(unreadable)?;
+    // A file with a header and no rows yields no batch; its columns stay in the frame's schema.
+    let header = frame.schema().inner().clone();
     let read = frame.collect().await.map_err(failed).map_err(unreadable)?;
-    let names = (read.first().map(RecordBatch::schema))
-        .map(|schema| schema.fields().iter().map(|f| f.name().clone()).collect())
-        .unwrap_or_default();
-    let schema = match read.first() {
-        Some(batch) => renamed(&batch.schema(), unique_names(names)),
-        None => Arc::new(Schema::empty()),
-    };
+    let found = read.first().map_or(header, RecordBatch::schema);
+    let names = found.fields().iter().map(|f| f.name().clone()).collect();
+    let schema = renamed(&found, unique_names(names));
     let batches = (read.into_iter())
         .map(|batch| RecordBatch::try_new(schema.clone(), batch.columns().to_vec()))
         .collect::<Result<Vec<_>, _>>()
@@ -612,5 +610,62 @@ mod tests {
             schema.contains(r#""required":true,"type":"int""#),
             "{schema}"
         );
+    }
+
+    #[tokio::test]
+    async fn previews_header_only() {
+        let task = QueryTask::PreviewTabular {
+            data: b"sample_id,depth\n".to_vec(),
+            format: FileFormat::Csv,
+            compression: FileCompression::None,
+            sheet: None,
+            has_header: true,
+            sample_rows: 5,
+        };
+        let output = run(&SessionContext::new(), &task).await.unwrap();
+        let QueryOutput::TabularPreview {
+            columns,
+            row_count,
+            rows,
+            ..
+        } = output
+        else {
+            panic!("no preview");
+        };
+        assert_eq!((row_count, rows.len()), (0, 0));
+        let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["sample_id", "depth"]);
+    }
+
+    #[tokio::test]
+    async fn converts_header_only() {
+        let column = |name: &str, iceberg_type: &str, nullable| ColumnOverride {
+            name: name.into(),
+            iceberg_type: Some(iceberg_type.into()),
+            nullable: Some(nullable),
+        };
+        let task = QueryTask::ConvertTabular {
+            data: b"sample_id,depth\n".to_vec(),
+            format: FileFormat::Csv,
+            compression: FileCompression::None,
+            sheet: None,
+            has_header: true,
+            target_schema_json: None,
+            column_overrides: vec![
+                column("sample_id", "string", false),
+                column("depth", "long", true),
+            ],
+            sort_by: Vec::new(),
+            lookup: Vec::new(),
+        };
+        let (schema, batches, rows) = converted(run(&SessionContext::new(), &task).await.unwrap());
+        assert_eq!((rows, batches.len()), (0, 0));
+        let schema: iceberg::spec::Schema = serde_json::from_str(&schema).unwrap();
+        let fields: Vec<_> = (schema.as_struct().fields().iter())
+            .map(|field| (field.name.as_str(), field.required))
+            .collect();
+        assert_eq!(fields, [("sample_id", true), ("depth", false)]);
+        let depth = schema.field_by_name("depth").unwrap();
+        assert_eq!(depth.field_type.to_string(), "long");
     }
 }
