@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::settings::ContainerLimits;
 
+/// Tells Nextflow configs to skip remote includes, which an isolated coordinator cannot reach.
+const OFFLINE_ENV: &str = "NXF_OFFLINE";
+
 /// One running coordinator: its channel, and a guard that ends it when dropped.
 pub struct Attempt {
     pub reader: Pin<Box<dyn AsyncRead + Send>>,
@@ -55,6 +58,7 @@ impl CoordinatorTransport for LocalBinary {
         let mut child = tokio::process::Command::new(&self.path)
             .env_clear()
             .env("TMPDIR", std::env::temp_dir())
+            .env(OFFLINE_ENV, "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -108,6 +112,7 @@ impl ContainerTransport {
             "ARUNA_SESSION_SOCKET".to_string(),
             format!("/tmp/{SESSION_SOCKET_PATH}"),
         );
+        spec.env.insert(OFFLINE_ENV.to_string(), "true".to_string());
         spec.security = SecurityContext {
             network: NetworkAccess::Isolated,
             read_only_rootfs: true,

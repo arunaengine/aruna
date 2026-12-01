@@ -219,6 +219,74 @@ impl StorageProvider for CoordinatorStorage {
     }
 }
 
+/// The remote schemes an isolated coordinator cannot reach; the host serves some during runs.
+const REMOTE_SCHEMES: [&str; 9] = [
+    "http://", "https://", "ftp://", "ftps://", "gs://", "az://", "drs://", "s3://", "aruna://",
+];
+
+/// Refuses every remote address at once: the network of the coordinator drops the packets of
+/// any other reach, which would otherwise hang until a timeout.
+pub struct OfflineStorage;
+
+impl OfflineStorage {
+    fn refused(action: &'static str, address: &str) -> StorageError {
+        StorageError::Failed {
+            action,
+            address: storage::address::redacted(address),
+            provider: "offline".into(),
+            retryable: false,
+            message: "the coordinator has no network access".into(),
+        }
+    }
+}
+
+impl StorageProvider for OfflineStorage {
+    fn name(&self) -> &str {
+        "offline"
+    }
+
+    fn matches(&self, address: &str) -> bool {
+        REMOTE_SCHEMES
+            .iter()
+            .any(|scheme| address.starts_with(scheme))
+    }
+
+    fn stat<'a>(
+        &'a self,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Details>, StorageError>> {
+        Box::pin(async move { Err(Self::refused("stat", address)) })
+    }
+
+    fn list<'a>(&'a self, address: &'a str) -> BoxFuture<'a, Result<Vec<Entry>, StorageError>> {
+        Box::pin(async move { Err(Self::refused("list", address)) })
+    }
+
+    fn download<'a>(
+        &'a self,
+        address: &'a str,
+        _target: &'a Path,
+    ) -> BoxFuture<'a, Result<Option<String>, StorageError>> {
+        Box::pin(async move { Err(Self::refused("read", address)) })
+    }
+
+    fn upload<'a>(
+        &'a self,
+        _source: &'a Path,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<UploadReceipt, StorageError>> {
+        Box::pin(async move { Err(Self::refused("write", address)) })
+    }
+
+    fn upload_absent<'a>(
+        &'a self,
+        _source: &'a Path,
+        address: &'a str,
+    ) -> BoxFuture<'a, Result<Option<UploadReceipt>, StorageError>> {
+        Box::pin(async move { Err(Self::refused("write", address)) })
+    }
+}
+
 fn details(address: &str, entry: StorageEntry) -> Details {
     let modified = (entry.modified_ms)
         .and_then(|milliseconds| u64::try_from(milliseconds).ok())

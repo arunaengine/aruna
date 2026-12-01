@@ -6,14 +6,16 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aruna_workflow_contract::ContractError;
 use aruna_workflow_contract::preflight::{WorkflowLanguage, WorkflowSource, check_path};
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use uwe::hosted::Isolation;
-use uwe::run::{Language, SecretValues, Settings};
+use uwe::run::{HostStorage, Language, SecretValues, Settings};
 
 use crate::composed;
+use crate::storage::OfflineStorage;
 
 /// The folder of one request or run: the workflow files and uwe's own folders beside them.
 pub struct Workspace {
@@ -82,8 +84,8 @@ impl Workspace {
         self.folder.path().join("scratch")
     }
 
-    /// Settings that read the workflow here, keep every uwe folder here and read no config
-    /// file. The caller adds the executor, the stores and the values.
+    /// Settings that read the workflow here, keep every uwe folder here, read no config file
+    /// and refuse remote addresses. The caller adds the executor, the stores and the values.
     pub fn settings(
         &self,
         language: Option<WorkflowLanguage>,
@@ -101,10 +103,11 @@ impl Workspace {
         settings.journal_folder = Some(root.join("journals"));
         settings.output_dir = Some(root.join("outputs"));
         settings.store = Some(root.join("store").to_string_lossy().into_owned());
+        settings.host_storage = vec![HostStorage::new(Arc::new(OfflineStorage))];
         settings.isolation = Some(Isolation {
             roots: vec![root.to_owned()],
             launch: Some(root.join("launch")),
-            variables: ["PATH".to_owned()].into(),
+            variables: ["PATH".to_owned(), "NXF_OFFLINE".to_owned()].into(),
             ..Isolation::default()
         });
         Ok(settings)
