@@ -277,6 +277,7 @@ pub fn merge(
         source: source.to_string(),
         into: into.to_string(),
         options: Some(options),
+        expected_source: None,
         step: MergeStep::Open,
         opened: None,
     }
@@ -290,8 +291,17 @@ pub struct MergeOperation {
     source: String,
     into: String,
     options: Option<WriteOptions>,
+    expected_source: Option<String>,
     step: MergeStep,
     opened: Option<Opened>,
+}
+
+impl MergeOperation {
+    /// Refuses the merge as stale when the source no longer names `expected`.
+    pub fn with_expected_source(mut self, expected: Option<String>) -> Self {
+        self.expected_source = expected;
+        self
+    }
 }
 
 type MergeTurn = Result<Next<Merged>, GitError>;
@@ -319,6 +329,7 @@ impl Operation for MergeOperation {
             }
             MergeStep::Resolve => {
                 let source = result.child::<String, GitError>()??;
+                expect(Some(&source), self.expected_source.as_deref())?;
                 let (document, projection) = self.opened.take().ok_or(IoError::Unfinished)?;
                 let options = self.options.take().ok_or(IoError::Unfinished)?;
                 let scope = MergeScope {
