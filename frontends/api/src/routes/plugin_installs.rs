@@ -696,7 +696,7 @@ pub(crate) async fn refuse_plugin_role(state: &ServerState, role_id: Ulid) -> Se
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::install_changes::{GrantsBody, put_grants};
+    use crate::routes::install_changes::{GrantsBody, VersionBody, put_grants, put_version};
     use crate::tests::routes::{
         seed_group_docs, seed_realm_auth, test_state, test_storage, write_doc,
     };
@@ -708,9 +708,10 @@ mod tests {
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_runner::testing::test_context;
 
-    #[tokio::test]
-    async fn secret_changes_unrestricted() {
-        let (_dir, storage) = test_storage();
+    /// A state with one active install whose manifest declares a secret slot, and a session of
+    /// its group admin restricted to the group's administration.
+    async fn seeded_install() -> (tempfile::TempDir, Arc<ServerState>, AuthContext, Ulid) {
+        let (dir, storage) = test_storage();
         let realm_id = RealmId::from_bytes([1u8; 32]);
         let node_id = iroh::SecretKey::from_bytes(&[2u8; 32]).public();
         let ctx = Arc::new(test_context(storage));
@@ -774,7 +775,6 @@ mod tests {
             row.into(),
         )
         .await;
-        // A session restricted to the group's administration passes the admin check only.
         let restricted = AuthContext {
             user_id: admin,
             realm_id,
@@ -784,9 +784,18 @@ mod tests {
             }]),
             session: None,
         };
+        (dir, state, restricted, install_id)
+    }
+
+    #[tokio::test]
+    async fn secret_changes_unrestricted() {
+        let (_dir, state, restricted, install_id) = seeded_install().await;
+        let (ctx, realm_id) = (state.get_ctx(), state.get_realm_id());
+        // A session restricted to the group's administration passes the admin check only.
         let id = Path(install_id.to_string());
         let body = Json(GrantsBody {
             grants: BTreeMap::new(),
+            expected_revision: None,
         });
         let refused = put_grants(
             State(state.clone()),
@@ -811,6 +820,39 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn stale_revision_conflicts() {
+        let (_dir, state, restricted, install_id) = seeded_install().await;
+        let (ctx, realm_id) = (state.get_ctx(), state.get_realm_id());
+        let before = read_config(&ctx, realm_id).await.unwrap().installs[0].clone();
+        let admin = AuthContext {
+            path_restrictions: None,
+            ..restricted
+        };
+        let grants = GrantsBody {
+            grants: BTreeMap::from([("write".to_string(), Vec::new())]),
+            expected_revision: Some(before.revision - 1),
+        };
+        let id = Path(install_id.to_string());
+        let refused = put_grants(
+            State(state.clone()),
+            RealmAuth(admin.clone()),
+            id,
+            Json(grants),
+        );
+        assert!(matches!(refused.await, Err(ServerError::Conflict(_))));
+        let version = VersionBody {
+            version: before.digest.clone(),
+            settings: None,
+            expected_revision: Some(before.revision + 1),
+        };
+        let id = Path(install_id.to_string());
+        let refused = put_version(State(state.clone()), RealmAuth(admin), id, Json(version));
+        assert!(matches!(refused.await, Err(ServerError::Conflict(_))));
+        let after = read_config(&ctx, realm_id).await.unwrap();
+        assert_eq!(after.installs, vec![before]);
     }
 
     #[test]

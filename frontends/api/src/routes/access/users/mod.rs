@@ -615,9 +615,10 @@ async fn register_admin(
             subject_id: oidc_identity.subject_id,
             name,
             user_id,
-            email_hash: None,
+            // The claim keeps the verified address but never waits for an account match.
+            email_hash: oidc_identity.verified_email.as_deref().map(email_hash),
             email: oidc_identity.email,
-            create_new: false,
+            create_new: true,
         }),
         &state.get_ctx(),
     )

@@ -48,6 +48,7 @@ use serde_json::Value;
 use ulid::Ulid;
 
 use super::data::ObjectAccessOperation;
+use super::run::merge_run_inputs;
 use super::{RunChange, change_call, changed, events};
 use crate::jobs::lifecycle::remote_inputs::{RemoteInputsOperation, ResolveCaller};
 use crate::jobs::submit::SubmitJobSpec;
@@ -891,6 +892,8 @@ impl Operation for StartRunOperation {
         if let Some(error) = self.bad_address.take() {
             return Err(CatalogError::Invalid(error));
         }
+        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
+        merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
         if let Some(limits) = self.limits {
             if limits.active_cap == Some(0) {
                 return Err(CatalogError::Capacity(

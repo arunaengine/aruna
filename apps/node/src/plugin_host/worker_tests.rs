@@ -188,7 +188,7 @@ async fn event_rechecked() {
     drive(save_run(&run).unwrap(), &fixture.ctx).await.unwrap();
     let narrowed = scoped(vec![format!("{base}/D2/**")]);
     let caller = InstallCaller::new(&fixture.actor, &fixture.auth(), unix_timestamp_millis());
-    let grants = SetGrants::new(caller, install.install_id, &narrowed);
+    let grants = SetGrants::new(caller, (install.install_id, None), &narrowed);
     drive(grants, &fixture.ctx).await.unwrap();
 
     let worker = worker(&fixture);

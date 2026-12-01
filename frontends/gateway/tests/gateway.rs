@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aruna_gateway::settings::Settings;
@@ -562,4 +562,33 @@ async fn host_outage_uncached() {
 #[tokio::test]
 async fn redirect_stays_uncached() {
     uncached_on_status(StatusCode::FOUND).await;
+}
+
+// A node that answers 200 with a malformed decision counts as a failure: the next node's decision
+// serves the applet and is cached.
+#[tokio::test]
+async fn malformed_decision_skipped() {
+    let broken = Router::new().route("/edge/v1/hosts/{host}", get(|| async { "not json" }));
+    let broken = serve(Router::new().nest("/api/v1", broken)).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let decide = move |headers: HeaderMap, name: Path<String>| async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        host(headers, name).await
+    };
+    let hosting = Router::new()
+        .route("/edge/v1/hosts/{host}", get(decide))
+        .route("/edge/v1/applets/{id}/versions/{version}/file", get(file));
+    let hosting = serve(Router::new().nest("/api/v1", hosting)).await;
+    let base = gateway(vec![
+        format!("http://{broken}"),
+        format!("http://{hosting}"),
+    ])
+    .await;
+    for _ in 0..2 {
+        let page = visit(&base, "pub.apps.test", "/", &[]).await;
+        assert_eq!(page.status(), StatusCode::OK);
+        assert_eq!(page.text().await.expect("body"), PAGE);
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

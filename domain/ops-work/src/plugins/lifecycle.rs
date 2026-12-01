@@ -190,6 +190,7 @@ enum GrantsPhase {
 pub struct SetGrants {
     caller: InstallCaller,
     install_id: Ulid,
+    expected: Option<u64>,
     choices: BTreeMap<String, Vec<String>>,
     phase: GrantsPhase,
 }
@@ -197,12 +198,13 @@ pub struct SetGrants {
 impl SetGrants {
     pub fn new(
         caller: InstallCaller,
-        install_id: Ulid,
+        (install_id, expected): (Ulid, Option<u64>),
         choices: &BTreeMap<String, Vec<String>>,
     ) -> Self {
         Self {
             caller,
             install_id,
+            expected,
             choices: choices.clone(),
             phase: GrantsPhase::Load,
         }
@@ -210,7 +212,7 @@ impl SetGrants {
 
     fn plan(&mut self, loaded: LoadedInstall) -> Result<Next<PluginInstall>, InstallError> {
         let LoadedInstall { config, current } = loaded;
-        changeable(&current)?;
+        changeable(&current, self.expected)?;
         let plugin = pick_version(&config, &current.plugin, Some(&current.digest))?;
         let manifest = read_manifest(&plugin)?;
         let scope = scope_of(self.caller.actor.realm_id, &current);
@@ -287,6 +289,7 @@ pub struct UpdateInstall {
     caller: InstallCaller,
     local: Option<NodeId>,
     install_id: Ulid,
+    expected: Option<u64>,
     digest: String,
     settings: Option<Map<String, Value>>,
     phase: UpdatePhase,
@@ -295,7 +298,7 @@ pub struct UpdateInstall {
 impl UpdateInstall {
     pub fn new(
         (caller, local): (InstallCaller, Option<NodeId>),
-        install_id: Ulid,
+        (install_id, expected): (Ulid, Option<u64>),
         digest: &str,
         settings: Option<&Map<String, Value>>,
     ) -> Self {
@@ -303,6 +306,7 @@ impl UpdateInstall {
             caller,
             local,
             install_id,
+            expected,
             digest: digest.to_string(),
             settings: settings.cloned(),
             phase: UpdatePhase::Load,
@@ -314,7 +318,7 @@ impl UpdateInstall {
         loaded: LoadedInstall,
     ) -> Result<Next<(PluginInstall, Vec<String>)>, InstallError> {
         let LoadedInstall { config, current } = loaded;
-        changeable(&current)?;
+        changeable(&current, self.expected)?;
         let plugin = pick_version(&config, &current.plugin, Some(&self.digest))?;
         let manifest = read_manifest(&plugin)?;
         let quota = (config.compute.effective_quota(&current.group_id)).unwrap_or_default();
@@ -770,9 +774,12 @@ impl Operation for RemoveConflicted {
     }
 }
 
-/// Refuses changes while the install is removed or not installed yet. A `preparing` install
-/// that was active before failed an earlier change, which a new change retries.
-fn changeable(install: &PluginInstall) -> Result<(), InstallError> {
+/// Refuses a change based on a stale revision, or while the install is removed or not installed
+/// yet. A `preparing` install that was active before failed an earlier change, which it retries.
+fn changeable(install: &PluginInstall, expected: Option<u64>) -> Result<(), InstallError> {
+    if expected.is_some_and(|revision| revision != install.revision) {
+        return Err(RecordError::Stale(Some(install.revision)).into());
+    }
     match install.state {
         InstallState::Removing => Err(InstallError::State(install.state.as_str())),
         InstallState::Preparing if install.active_since_ms.is_none() => {

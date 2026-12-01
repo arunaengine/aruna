@@ -1405,6 +1405,26 @@ async fn pins_pointer_inputs() {
     assert!(values.get("/reads").is_none() && values.get("/sample/reads").is_none());
 }
 
+// Admission refuses an input pointer outside the values before it stores a run or a key.
+#[tokio::test]
+async fn refuses_bad_pointer() {
+    let runs = runs().await;
+    let mut req = runs.request(Some("bad-pointer"), json!({"reads": ["a"]}));
+    let pin = json!({"bucket": "results", "key": "a.txt", "version_id": Ulid::nil().to_string()});
+    req.inputs_json = Some(json!({"/reads/7": pin}).to_string());
+    let refused = runs.start(&runs.fixture.alice, req).await;
+    assert!(
+        matches!(refused, Err(CatalogError::Invalid(_))),
+        "{refused:?}"
+    );
+    use aruna_core::keyspaces::{RUN_IDEMPOTENCY_KEYSPACE, WORKFLOW_RUN_KEYSPACE};
+    let storage = &runs.fixture.context.storage_handle;
+    for keyspace in [WORKFLOW_RUN_KEYSPACE, RUN_IDEMPOTENCY_KEYSPACE] {
+        let rows = aruna_runner::testing::scan_prefix(storage, keyspace, &[]).await;
+        assert!(rows.is_empty(), "{keyspace} holds {} rows", rows.len());
+    }
+}
+
 // Pointer pins keep list positions, remote holders and bare names, decode `~0` and `~1`, and
 // reject malformed pointers.
 #[test]
