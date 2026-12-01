@@ -1369,6 +1369,92 @@ async fn round_trips_addresses() {
 }
 
 /// Seeds a local materialized object version so `HeadObjectOperation` resolves its head version.
+// Pins named by JSON pointers replace the field they point at, so a later head version of the
+// same key never overrides the pinned version in the run's merged values.
+#[tokio::test]
+async fn pins_pointer_inputs() {
+    let runs = runs().await;
+    let pinned = Ulid::from_bytes([61; 16]);
+    let later = Ulid::from_bytes([62; 16]);
+    seed_object(&runs, "results", "inputs/a.txt", pinned).await;
+    seed_object(&runs, "results", "inputs/a.txt", later).await;
+    let mut req = runs.request(
+        None,
+        json!({
+            "reads": "s3://results/inputs/a.txt",
+            "sample": {"reads": "s3://results/inputs/a.txt", "label": "s1"},
+        }),
+    );
+    let pin = json!({"bucket": "results", "key": "inputs/a.txt", "version_id": pinned.to_string()});
+    req.inputs_json = Some(json!({"/reads": pin, "/sample/reads": pin}).to_string());
+    req.inputs = ["/reads", "/sample/reads"]
+        .map(|name| PinnedInput {
+            name: name.into(),
+            bucket: "results".into(),
+            key: "inputs/a.txt".into(),
+            version_id: pinned,
+            source_node_id: None,
+        })
+        .into();
+    let record = runs.start(&runs.fixture.alice, req).await.unwrap().record;
+    let values = super::run::run_inputs(&record).unwrap();
+    let address = super::data::address_of("results", "inputs/a.txt", Some(pinned));
+    assert_eq!(values["reads"], address);
+    assert_eq!(values["sample"]["reads"], address);
+    assert_eq!(values["sample"]["label"], "s1");
+    assert!(values.get("/reads").is_none() && values.get("/sample/reads").is_none());
+}
+
+// Pointer pins keep list positions, remote holders and bare names, decode `~0` and `~1`, and
+// reject malformed pointers.
+#[test]
+fn merges_pointer_lists() {
+    let local = aruna_ops_identity::testing::node(1);
+    let peer = aruna_ops_identity::testing::node(9);
+    let ver = Ulid::from_bytes([63; 16]);
+    let values = json!({
+        "reads": ["s3://results/a.fq", "s3://results/dir/", "s3://results/b.fq"],
+        "plain": "s3://results/old.txt",
+    })
+    .to_string();
+    let pin = |key: &str, node: Option<aruna_core::id::NodeId>| {
+        let mut pin = json!({"bucket": "results", "key": key, "version_id": ver.to_string()});
+        if let Some(node) = node {
+            pin["source_node_id"] = json!(node.to_string());
+        }
+        pin
+    };
+    let inputs = json!({
+        "/reads/0": pin("a.fq", None),
+        "/reads/2": pin("b.fq", Some(peer)),
+        "/inputs/0": pin("c.fq", None),
+        "/a~1b~0c": pin("d.fq", None),
+        "plain": pin("new.txt", None),
+    })
+    .to_string();
+    let merged = super::run::merge_run_inputs(local, &values, Some(&inputs)).unwrap();
+    assert_eq!(
+        merged["reads"],
+        json!([
+            super::data::address_of("results", "a.fq", Some(ver)),
+            "s3://results/dir/",
+            super::data::address_on("results", "b.fq", Some(ver), peer),
+        ])
+    );
+    let address = |key| super::data::address_of("results", key, Some(ver));
+    assert_eq!(merged["inputs"], json!([address("c.fq")]));
+    assert_eq!(merged["a/b~c"], address("d.fq"));
+    assert_eq!(merged["plain"], address("new.txt"));
+    for bad in ["/reads/x~2", "/reads/7", "/reads/x"] {
+        let inputs = json!({ bad: pin("a.fq", None) }).to_string();
+        let err = super::run::merge_run_inputs(local, &values, Some(&inputs));
+        assert!(
+            matches!(err, Err(CatalogError::Invalid(_))),
+            "{bad} => {err:?}"
+        );
+    }
+}
+
 async fn seed_object(runs: &Runs, bucket: &str, key: &str, version_id: Ulid) {
     use aruna_core::keyspaces::{
         BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,

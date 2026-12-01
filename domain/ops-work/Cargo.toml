@@ -34,6 +34,7 @@ hex = { workspace = true }
 http = { workspace = true }
 iroh = { workspace = true }
 irokle = { workspace = true }
+jsonptr = { workspace = true }
 md5 = { workspace = true }
 oxrdf = { workspace = true }
 oxttl = { workspace = true }
