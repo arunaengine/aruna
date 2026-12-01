@@ -1347,6 +1347,7 @@ Membership is the only permission check, so a realm administrator who is not a m
                     "referenced_bytes": 152882105100_i64
                 },
                 "quota": {
+                    "used_bytes": 152882105100_i64,
                     "quota_bytes": 214748364800_i64,
                     "ceiling_bytes": 236223201280_i64,
                     "warn_threshold_percent": 80,

@@ -188,6 +188,7 @@ async fn group_stats(
                 "logical_bytes": 152882105100_i64,
                 "referenced_bytes": 1048576,
                 "quota": {
+                    "used_bytes": 152882105100_i64,
                     "quota_bytes": 214748364800_i64,
                     "ceiling_bytes": 236223201280_i64,
                     "warn_threshold_percent": 80,

@@ -863,6 +863,56 @@ async fn realm_admin_statistics() {
     assert!(matches!(usage, Err(ServerError::Forbidden)));
 }
 
+#[tokio::test]
+async fn statistics_charge_replicas() {
+    use crate::routes::access::group_stats::get_group_statistics;
+    use aruna_core::keyspaces::NODE_STATS_KEYSPACE;
+    use aruna_core::structs::storage::usage::{
+        NodeUsageSnapshot, UsageCounters, usage_snapshot_key,
+    };
+
+    let (state, _tempdir) = setup_state().await;
+    let owner = UserId::local(Ulid::generate(), state.get_realm_id());
+    let group = seed_group(&state, owner).await;
+    let remote = iroh::SecretKey::from_bytes(&[9; 32]).public();
+    let snapshot = NodeUsageSnapshot {
+        node_id: remote,
+        counters: UsageCounters {
+            logical_bytes: 100,
+            referenced_bytes: 25,
+            ..Default::default()
+        },
+        replicas: UsageCounters {
+            logical_bytes: 40,
+            ..Default::default()
+        },
+        revisions: Default::default(),
+    };
+    store_bytes(
+        &state,
+        NODE_STATS_KEYSPACE,
+        usage_snapshot_key(group, remote),
+        snapshot.to_bytes().unwrap(),
+    )
+    .await;
+    for (count, charged) in [(false, 60), (true, 100)] {
+        update_config(&state, |config| {
+            config.ensure_node(remote, RealmNodeKind::Management);
+            config.replica_quota.groups.insert(group, count);
+        })
+        .await;
+        let (_, Json(stats)) = get_group_statistics(
+            State(state.clone()),
+            UnrestrictedAuth(member_auth(owner)),
+            Path(group.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.logical_bytes, 60);
+        assert_eq!(stats.quota.unwrap().used_bytes, charged);
+    }
+}
+
 /// Request policies that deny the admin paths also close the token and statistics routes.
 #[tokio::test]
 async fn policy_denies_admins() {
