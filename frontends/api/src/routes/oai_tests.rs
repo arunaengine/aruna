@@ -513,6 +513,38 @@ async fn record_hides_private() {
     ));
 }
 
+// ListMetadataFormats answers for an identifier only when an anonymous caller may read it.
+#[tokio::test]
+async fn formats_check_identifier() {
+    let fixture = fixture(RoCrateLimits::default()).await;
+    let private = registry_record(&fixture, 1, false);
+    store_record(&fixture, &private).await;
+    seed_records(&fixture, 1, true).await;
+    let public = registry_record(&fixture, 0, true);
+    let unknown = MetadataRegistryRecord::graph_iri_for(Ulid::from_bytes([7; 16]));
+    let formats = "<ListMetadataFormats>";
+    let missing = "<error code=\"idDoesNotExist\">";
+    let cases = [
+        (None, formats),
+        (Some(public.graph_iri), formats),
+        (Some(unknown), missing),
+        (Some(private.graph_iri), missing),
+        (Some("nope".to_string()), missing),
+    ];
+    for (identifier, payload) in cases {
+        let query = match identifier {
+            Some(identifier) => format!("verb=ListMetadataFormats&identifier={identifier}"),
+            None => "verb=ListMetadataFormats".to_string(),
+        };
+        let request = axum::http::Request::builder()
+            .method("GET")
+            .uri(format!("/oai?{query}"));
+        let (status, body) = call(&fixture, peer_request(request, Body::empty())).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert!(body.contains(payload), "{query}: {body}");
+    }
+}
+
 // Identify reports the earliest visible datestamp
 #[tokio::test]
 async fn identify_uses_earliest() {
