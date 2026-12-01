@@ -657,12 +657,9 @@ impl ServerState {
         )
         .await
         .map_err(|error| OidcError::Internal(error.to_string()))?;
-        config
-            .oidc_providers
-            .into_iter()
-            .find(|provider| {
-                provider.issuer == selector.issuer && selector.matches_audience(&provider.audience)
-            })
+        selector
+            .select_provider(&config.oidc_providers)
+            .cloned()
             .ok_or(OidcError::ProviderNotFound)
     }
 

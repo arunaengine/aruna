@@ -676,6 +676,53 @@ async fn validator_requires_azp() {
 }
 
 #[tokio::test]
+async fn selector_prefers_azp() {
+    // Two clients of one issuer that the token's audience both names: `azp` picks the client
+    // in either configuration order, and validation still binds the token to that client.
+    let issuer = "https://issuer.example";
+    let kid = "main-key";
+    let signing_key = generate_signing_key();
+    let jwks = eddsa_jwk(kid, &signing_key);
+    let (discovery_url, _jwks_uri, _metrics, task) = spawn_oidc_provider(issuer, kid, jwks).await;
+    let client = |audience: &str| OidcProviderConfig {
+        id: audience.to_string(),
+        issuer: issuer.to_string(),
+        audience: audience.to_string(),
+        discovery_url: discovery_url.clone(),
+    };
+    let (client_a, client_b) = (client("client-a"), client("client-b"));
+    let validator = OidcValidator::new().unwrap();
+    let audiences = ["client-a", "client-b"];
+    let sign = |audiences: &[&str], azp: Option<&str>| {
+        sign_audience_token(issuer, audiences, azp, "subject-1", kid, &signing_key)
+    };
+    for providers in [
+        vec![client_a.clone(), client_b.clone()],
+        vec![client_b.clone(), client_a.clone()],
+    ] {
+        for azp in audiences {
+            let token = sign(&audiences, Some(azp));
+            let selector = validator.token_selector(&token).unwrap();
+            let provider = selector.select_provider(&providers).unwrap();
+            assert_eq!(provider.audience, azp);
+            let identity = validator.validate(provider, &token).await.unwrap();
+            assert_eq!(identity.subject_id, "subject-1");
+        }
+
+        let foreign = sign(&audiences, Some("client-c"));
+        let selector = validator.token_selector(&foreign).unwrap();
+        let provider = selector.select_provider(&providers).unwrap();
+        assert!(validator.validate(provider, &foreign).await.is_err());
+
+        let unknown = sign(&["client-c", "client-d"], Some("client-c"));
+        let selector = validator.token_selector(&unknown).unwrap();
+        assert!(selector.select_provider(&providers).is_none());
+    }
+
+    task.abort();
+}
+
+#[tokio::test]
 async fn validator_refreshes_jwks() {
     let issuer = "https://issuer.example";
     let audience = "aruna-api";
