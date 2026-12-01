@@ -464,6 +464,7 @@ async fn plays_whole_run() {
         CoordinatorToHost::RunFinished(RunFinishedPayload {
             success: true,
             error: None,
+            retryable: false,
             stopped: false,
             final_summary_json: json!({}),
         }),
@@ -665,6 +666,49 @@ fn undecided_outcomes_preserved() {
         JobRunOutcome::Failed(err)
             if err.kind == aruna_core::structs::execution::job::local::JobErrorKind::Permanent
     ));
+}
+
+// A fault of the host or the coordinator, such as a storage outage while outputs are delivered,
+// leaves the run without a verdict and its job undecided; a workflow failure stays permanent.
+#[tokio::test]
+async fn retryable_end_undecided() {
+    use super::run::finish_outcome;
+    use aruna_core::jobs::JobRunOutcome;
+    use aruna_core::structs::execution::job::local::JobErrorKind;
+
+    for (retryable, state) in [(true, RunState::Unknown), (false, RunState::Failed)] {
+        let runs = runs().await;
+        let record = runs.started().await;
+        let Prepared::Ready(record) = runs.prepare(&record).await else {
+            panic!("the run is prepared");
+        };
+        let error = "internal failure: storage write failed".to_owned();
+        runs.host
+            .script(vec![CoordinatorToHost::RunFinished(RunFinishedPayload {
+                success: false,
+                error: Some(error.clone()),
+                retryable,
+                stopped: false,
+                final_summary_json: json!({}),
+            })]);
+        let ended = runs.play(&record).await.expect("the run ends");
+        assert_eq!(ended.state, state);
+        let outcome = finish_outcome(record.run_id, Ok(ended), Some(error.clone()));
+        let job = match (retryable, outcome) {
+            (true, JobRunOutcome::Undecided(job)) => {
+                (job.kind == JobErrorKind::Retryable).then_some(job)
+            }
+            (false, JobRunOutcome::Failed(job)) => {
+                (job.kind == JobErrorKind::Permanent).then_some(job)
+            }
+            _ => None,
+        };
+        assert_eq!(
+            job.map(|job| job.message),
+            Some(error),
+            "retryable: {retryable}"
+        );
+    }
 }
 
 fn changed_task(record: &WorkflowRunRecord, state: RunState) -> WorkflowTaskRecord {

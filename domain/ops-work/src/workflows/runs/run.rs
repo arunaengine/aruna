@@ -1153,12 +1153,14 @@ pub fn event_changes(run_id: Ulid, event: &LiveWorkflowEvent) -> Vec<RunChange> 
     }
 }
 
-/// The state a finished run ends in.
+/// The state a finished run ends in. A fault of the host or the coordinator proves no failure
+/// of the workflow, so the run stays without a verdict and its job undecided.
 pub fn finished_state(finished: &RunFinishedPayload) -> RunState {
-    match (finished.stopped, finished.success) {
-        (true, _) => RunState::Cancelled,
-        (false, true) => RunState::Succeeded,
-        (false, false) => RunState::Failed,
+    match (finished.stopped, finished.success, finished.retryable) {
+        (true, ..) => RunState::Cancelled,
+        (false, true, _) => RunState::Succeeded,
+        (false, false, true) => RunState::Unknown,
+        (false, false, false) => RunState::Failed,
     }
 }
 

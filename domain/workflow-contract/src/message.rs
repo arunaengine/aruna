@@ -114,6 +114,9 @@ pub struct RunStartPayload {
 pub struct RunFinishedPayload {
     pub success: bool,
     pub error: Option<String>,
+    /// The run failed for a fault of the host or the coordinator, not of the workflow, so
+    /// another attempt may succeed.
+    pub retryable: bool,
     /// The run was cancelled, which is no failure of its own.
     pub stopped: bool,
     /// The run's result values and task counts.

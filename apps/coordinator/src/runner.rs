@@ -33,7 +33,7 @@ use crate::source::Workspace;
 use crate::storage::{self, CoordinatorStorage, served};
 
 /// Runs the workflow of `payload` as run `run_id` and says how it ended. A run that cannot
-/// start ends as failed with the reason.
+/// start ends as failed with the reason, retryable when the host or the coordinator failed.
 pub async fn run_workflow(
     rpc: RpcClient,
     run_id: String,
@@ -53,11 +53,13 @@ pub async fn run_workflow(
         Ok(ran) => RunFinishedPayload {
             success: ran.error.is_none() && !stopped,
             error: ran.error,
+            retryable: false,
             stopped,
             final_summary_json: ran.summary,
         },
         Err(error) => RunFinishedPayload {
             success: false,
+            retryable: matches!(error, ContractError::Internal { .. }),
             error: Some(error.to_string()),
             stopped,
             final_summary_json: json!({}),

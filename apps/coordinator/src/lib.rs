@@ -194,6 +194,7 @@ async fn session(
                 let payload = finished.unwrap_or_else(|error| RunFinishedPayload {
                     success: false,
                     error: Some(format!("the run worker failed: {error}")),
+                    retryable: false,
                     stopped: cancel.is_cancelled(),
                     final_summary_json: json!({}),
                 });
@@ -237,11 +238,13 @@ fn send_finished(rpc: &RpcClient, payload: RunFinishedPayload) {
     let stopped = payload.stopped;
     let success = payload.success;
     let error = payload.error.clone();
+    let retryable = payload.retryable;
     if let Err(problem) = rpc.send(&CoordinatorToHost::RunFinished(payload)) {
         tracing::error!(%problem, "the summary of the run does not fit a frame");
         let reduced = RunFinishedPayload {
             success,
             error,
+            retryable,
             stopped,
             final_summary_json: json!({}),
         };

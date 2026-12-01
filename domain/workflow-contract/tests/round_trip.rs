@@ -494,6 +494,7 @@ fn coordinator_messages_travel() {
         CoordinatorToHost::RunFinished(RunFinishedPayload {
             success: false,
             error: Some("a task failed".into()),
+            retryable: false,
             stopped: false,
             final_summary_json: json!({"tasks": 3}),
         }),

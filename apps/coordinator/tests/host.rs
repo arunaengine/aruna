@@ -172,7 +172,8 @@ pub struct MockNode {
     pub delivered: Vec<(String, String)>,
     pub downloads: Vec<String>,
     pub listed: Vec<String>,
-    pub fail_delivery: Option<String>,
+    /// The answer to every output delivery, in place of a delivered location.
+    pub fail_delivery: Option<ContractError>,
     pub omit_sha256: bool,
     pub events: Vec<LiveWorkflowEvent>,
     pub event_seqs: Vec<u64>,
@@ -383,10 +384,8 @@ impl MockNode {
                 source_ref,
                 target_path,
             } => {
-                if let Some(reason) = &self.fail_delivery {
-                    return Some(HostRpcResult::Failed(ContractError::Denied {
-                        message: reason.clone(),
-                    }));
+                if let Some(error) = &self.fail_delivery {
+                    return Some(HostRpcResult::Failed(error.clone()));
                 }
                 self.delivered.push((source_ref, target_path.clone()));
                 HostRpcResult::Delivered {
