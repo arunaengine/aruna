@@ -12,7 +12,7 @@ use crate::auth::{OidcIdentity, bearer_token, ensure_permission};
 use crate::auth::{RealmAuth, TokenAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::onboarding::authorize_onboarding_admin;
-use crate::server::state::ServerState;
+use crate::server::state::{ClaimInitialOutcome, ServerState};
 use aruna_clock::unix_timestamp_secs as now_timestamp;
 use aruna_core::onboarding::{OnboardingPurpose, OnboardingSecret};
 use aruna_core::structs::identity::auth::{
@@ -496,16 +496,33 @@ async fn build_user_response(
     })
 }
 
-async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) {
+fn claim_result(outcome: ClaimInitialOutcome) -> Result<(), ServerError> {
+    match outcome {
+        ClaimInitialOutcome::Claimed => Ok(()),
+        ClaimInitialOutcome::AlreadyClaimed => Err(ServerError::Conflict(
+            "initial realm administrator has already been claimed".into(),
+        )),
+        ClaimInitialOutcome::NotClaimable => Err(ServerError::Conflict(
+            "this node cannot claim the initial realm administrator".into(),
+        )),
+    }
+}
+
+async fn claim_initial_admin(state: &Arc<ServerState>, user_id: UserId) -> Result<(), ServerError> {
     let auth_context = AuthContext {
         user_id,
         realm_id: state.get_realm_id(),
         path_restrictions: None,
         session: None,
     };
-    if let Err(error) = state.claim_initial_admin(&auth_context).await {
-        error!(error = %error, "Failed to claim initial realm admin after user registration");
-    }
+    let outcome = state
+        .claim_initial_admin(&auth_context)
+        .await
+        .map_err(|error| {
+            error!(error = %error, "Failed to claim initial realm admin after user registration");
+            ServerError::InternalError(error.into())
+        })?;
+    claim_result(outcome)
 }
 
 async fn validate_oidc_provider(
@@ -571,6 +588,9 @@ async fn register_admin(
     if inspected.purpose != OnboardingPurpose::InitialAdministrator {
         return Err(ServerError::Forbidden);
     }
+    if let Some(outcome) = state.admin_claim_blocked() {
+        claim_result(outcome)?;
+    }
 
     drive(
         ConsumeSecretOperation::new(ConsumeSecretInput {
@@ -604,7 +624,7 @@ async fn register_admin(
     .await
     .map_err(|err| ServerError::InternalError(err.into()))?;
 
-    claim_initial_admin(state, user.user_id).await;
+    claim_initial_admin(state, user.user_id).await?;
     Ok(user)
 }
 
@@ -622,8 +642,9 @@ initial realm administrator role.
 **Behavior**
 - Without an onboarding secret this is get or create: a subject that already has a user gets the
   existing one back unchanged, still with 201.
-- The onboarding secret must have been issued for this realm with the initial administrator purpose
-  and is consumed single-use.
+- An initial administrator secret is single-use. If the node has disabled claims or already
+  recorded a claim, it returns 409 and preserves the secret. Otherwise it consumes the secret
+  before attempting the claim. Only a successful claim returns 201 when a secret is supplied.
 - The registered user is always the subject of the presented token, never a user id chosen by the
   caller, and the display name and initial `email` attribute come from the token (or, when
   `access_token` is supplied and claims are absent, from the provider's `userinfo_endpoint`).
@@ -681,8 +702,9 @@ initial realm administrator role.
         ),
         (status = 400, description = "Malformed request body", body = ErrorResponse),
         (status = 401, description = "Missing or invalid OIDC bearer token, or an onboarding secret that is unknown, expired, already claimed or issued for another realm", body = ErrorResponse),
-        (status = 409, description = "The sign-in is new and an account with this email or name already exists; nothing was created (code `account_match`)", body = ErrorResponse),
+        (status = 409, description = "An existing account matches the new sign-in (code `account_match`), the initial administrator has already been claimed, or this node cannot claim it", body = ErrorResponse),
         (status = 403, description = "The onboarding secret was issued for another purpose than the initial realm administrator, or the call carries a relay hop to a node that is not a management node", body = ErrorResponse),
+        (status = 500, description = "Registration or the initial administrator claim failed. The onboarding secret may already have been consumed", body = ErrorResponse),
         (status = 502, description = "A relayed call failed after the management node may already have applied it; code `relay_failed`", body = ErrorResponse),
         (status = 503, description = "Called on a node that is not a management node and no management node was reachable; code `no_management_node`", body = ErrorResponse)
     ),

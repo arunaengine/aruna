@@ -54,6 +54,13 @@ use utoipa_swagger_ui::SwaggerUi;
 
 pub(crate) const ROCRATE_UPLOAD_SLOTS: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimInitialOutcome {
+    Claimed,
+    AlreadyClaimed,
+    NotClaimable,
+}
+
 /// Identity and realm trust roots. The `Arc`
 /// fields are the node's shared owners: cloning the state clones these handles
 /// and never recreates the guarded contents.
@@ -93,17 +100,17 @@ impl IdentityState {
         &self,
         driver_ctx: &DriverContext,
         auth: &AuthContext,
-    ) -> Result<(), ClaimInitialError> {
+    ) -> Result<ClaimInitialOutcome, ClaimInitialError> {
         let Some(initial_admin_claim) = &self.initial_admin_claim else {
-            return Ok(());
+            return Ok(ClaimInitialOutcome::NotClaimable);
         };
 
         if auth.realm_id != self.realm_id {
-            return Ok(());
+            return Ok(ClaimInitialOutcome::NotClaimable);
         }
 
         if initial_admin_claim.load(Ordering::Acquire) {
-            return Ok(());
+            return Ok(ClaimInitialOutcome::AlreadyClaimed);
         }
 
         for _ in 0..3 {
@@ -119,20 +126,20 @@ impl IdentityState {
             )
             .await;
 
-            match result {
-                Ok(ClaimInitialResult::Claimed(_)) | Ok(ClaimInitialResult::AlreadyClaimed) => {
-                    initial_admin_claim.store(true, Ordering::Release);
-                    self.persist_admin_claim(driver_ctx).await;
-                    return Ok(());
-                }
+            let outcome = match result {
+                Ok(ClaimInitialResult::Claimed(_)) => ClaimInitialOutcome::Claimed,
+                Ok(ClaimInitialResult::AlreadyClaimed) => ClaimInitialOutcome::AlreadyClaimed,
                 Err(ClaimInitialError::StorageError(StorageError::TransactionConflict)) => {
                     if initial_admin_claim.load(Ordering::Acquire) {
-                        return Ok(());
+                        return Ok(ClaimInitialOutcome::AlreadyClaimed);
                     }
                     continue;
                 }
                 Err(error) => return Err(error),
-            }
+            };
+            initial_admin_claim.store(true, Ordering::Release);
+            self.persist_admin_claim(driver_ctx).await;
+            return Ok(outcome);
         }
 
         Err(ClaimInitialError::StorageError(
@@ -770,7 +777,20 @@ impl ServerState {
             .is_some()
     }
 
-    pub async fn claim_initial_admin(&self, auth: &AuthContext) -> Result<(), ClaimInitialError> {
+    pub fn admin_claim_blocked(&self) -> Option<ClaimInitialOutcome> {
+        match &self.identity.initial_admin_claim {
+            None => Some(ClaimInitialOutcome::NotClaimable),
+            Some(claimed) if claimed.load(Ordering::Acquire) => {
+                Some(ClaimInitialOutcome::AlreadyClaimed)
+            }
+            Some(_) => None,
+        }
+    }
+
+    pub async fn claim_initial_admin(
+        &self,
+        auth: &AuthContext,
+    ) -> Result<ClaimInitialOutcome, ClaimInitialError> {
         self.identity
             .claim_initial_admin(self.driver_ctx.as_ref(), auth)
             .await

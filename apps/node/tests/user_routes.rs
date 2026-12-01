@@ -16,7 +16,7 @@ use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::handle::Handle;
 use aruna_core::keys::generate_signing_key;
-use aruna_core::keyspaces::{REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, USER_KEYSPACE};
 use aruna_core::onboarding::{
     OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingSecretRecord,
 };
@@ -942,10 +942,10 @@ async fn registration_consumes_secret() {
     let kid = "main-key";
     let signing_key = generate_signing_key();
     let (provider, oidc_task) = spawn_oidc_provider(issuer, kid, &signing_key).await;
-    let node = spawn_test_node(provider, false).await;
+    let node = spawn_node(provider, false, true, true).await;
 
     let onboarding_secret = create_local_secret(&node).await;
-    let (body, _token) = register_via_oidc(
+    let (body, token) = register_via_oidc(
         &node,
         issuer,
         kid,
@@ -956,6 +956,7 @@ async fn registration_consumes_secret() {
     )
     .await;
     assert_eq!(body.name, "Admin Alice");
+    assert_eq!(secrets_status(&node, &token).await, StatusCode::OK);
 
     let second_response = reqwest::Client::new()
         .post(format!("{}/api/v1/access/users/register", node.base_url))
@@ -1045,6 +1046,77 @@ async fn secrets_status(node: &TestNode, token: &str) -> StatusCode {
         .await
         .unwrap()
         .status()
+}
+
+#[tokio::test]
+async fn blocked_preserves_secret() {
+    let issuer = "https://issuer.example";
+    let kid = "main-key";
+    let key = generate_signing_key();
+    let (provider, oidc_task) = spawn_oidc_provider(issuer, kid, &key).await;
+    let late = sign_oidc_token(issuer, kid, &key, "late", Some("Late"), None);
+    for claims_on_register in [false, true] {
+        let node = spawn_node(provider.clone(), false, claims_on_register, true).await;
+        if claims_on_register {
+            let first = create_local_secret(&node).await;
+            let admin = sign_oidc_token(issuer, kid, &key, "admin", Some("Admin"), None);
+            assert_eq!(
+                register_status(&node, &admin, &first).await,
+                StatusCode::CREATED
+            );
+        }
+        let fresh = create_local_secret(&node).await;
+        assert_eq!(
+            register_status(&node, &late, &fresh).await,
+            StatusCode::CONFLICT
+        );
+        let decoded = OnboardingSecret::decode(&fresh).unwrap();
+        drive(
+            ConsumeSecretOperation::new(ConsumeSecretInput {
+                enrollment_id: decoded.enrollment_id,
+                secret_hash: decoded.secret_hash(),
+                node_id: node.realm_admin_id.to_string(),
+                now: aruna_clock::unix_timestamp_secs(),
+            }),
+            node.context.as_ref(),
+        )
+        .await
+        .expect("the fresh secret can still be consumed");
+        node.server_task.abort();
+        node.net.shutdown().await;
+    }
+    oidc_task.abort();
+}
+
+#[tokio::test]
+async fn claim_failure_reported() {
+    let issuer = "https://issuer.example";
+    let kid = "main-key";
+    let key = generate_signing_key();
+    let (provider, oidc_task) = spawn_oidc_provider(issuer, kid, &key).await;
+    let node = spawn_node(provider, false, true, true).await;
+    let secret = create_local_secret(&node).await;
+    let token = sign_oidc_token(issuer, kid, &key, "admin", Some("Admin"), None);
+    let deleted = node
+        .context
+        .storage_handle
+        .send_effect(Effect::Storage(StorageEffect::Delete {
+            key_space: AUTH_KEYSPACE.to_string(),
+            key: node.realm_id.as_bytes().to_vec().into(),
+            txn_id: None,
+        }))
+        .await;
+    assert!(matches!(
+        deleted,
+        Event::Storage(StorageEvent::DeleteResult { .. })
+    ));
+    assert_eq!(
+        register_status(&node, &token, &secret).await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    node.server_task.abort();
+    node.net.shutdown().await;
+    oidc_task.abort();
 }
 
 // A crash after the secret was consumed but before the administrator claim
@@ -1158,17 +1230,13 @@ async fn restart_keeps_administrator() {
     );
 
     let onboarding_secret = create_local_secret(&node).await;
-    let (_, late_token) = register_via_oidc(
-        &node,
-        issuer,
-        kid,
-        &signing_key,
-        "late",
-        "Late",
-        Some(onboarding_secret),
-    )
-    .await;
-
+    let late = sign_oidc_token(issuer, kid, &signing_key, "late", Some("Late"), None);
+    assert_eq!(
+        register_status(&node, &late, &onboarding_secret).await,
+        StatusCode::CONFLICT
+    );
+    let (_, late_token) =
+        register_via_oidc(&node, issuer, kid, &signing_key, "late", "Late", None).await;
     assert_eq!(
         secrets_status(&node, &late_token).await,
         StatusCode::FORBIDDEN
