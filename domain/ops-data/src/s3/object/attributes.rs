@@ -1,4 +1,5 @@
-//! Describes one object version: its location, checksums, part summary and part list.
+//! Describes one object version: its location, checksums, part summary, part list and the bytes
+//! of one part.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -12,6 +13,7 @@ use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_core::structs::storage::multipart::{
     MultipartChecksumType, MultipartObjectPart, MultipartObjectSummary,
 };
+use aruna_core::structs::storage::object_read::InvalidRange;
 use thiserror::Error;
 use ulid::Ulid;
 
@@ -71,6 +73,42 @@ pub struct GetAttributesResult {
     pub checksum_type: MultipartChecksumType,
     pub summary: Option<MultipartObjectSummary>,
     pub parts: Vec<MultipartObjectPart>,
+}
+
+/// The bytes an S3 `partNumber` read selects in one version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartSelection {
+    /// Not a multipart upload: part 1 is the whole object.
+    Whole,
+    /// One part of a completed multipart upload, by inclusive byte bounds.
+    Part { start: u64, end: u64, count: usize },
+}
+
+impl GetAttributesResult {
+    /// The part `number` names, counted in part order as S3 counts a completed upload's parts.
+    /// A part past the last one, an empty part or incomplete part records select nothing.
+    pub fn select_part(&self, number: u16) -> Result<PartSelection, InvalidRange> {
+        let Some(summary) = self.summary.as_ref() else {
+            return match number {
+                1 => Ok(PartSelection::Whole),
+                _ => Err(InvalidRange),
+            };
+        };
+        let index = usize::from(number);
+        if index == 0 || index > summary.part_count || self.parts.len() != summary.part_count {
+            return Err(InvalidRange);
+        }
+        let start: u64 = self.parts[..index - 1].iter().map(|part| part.size).sum();
+        let size = self.parts[index - 1].size;
+        if size == 0 {
+            return Err(InvalidRange);
+        }
+        Ok(PartSelection::Part {
+            start,
+            end: start + size - 1,
+            count: summary.part_count,
+        })
+    }
 }
 
 type AttributesTurn = Result<Next<GetAttributesResult>, GetAttributesError>;
@@ -403,6 +441,58 @@ mod tests {
         let numbers: Vec<u16> = result.parts.iter().map(|part| part.part_number).collect();
         assert_eq!(numbers, vec![1, 2]);
         assert_eq!(result.version_id, Some(version_id));
+    }
+
+    #[test]
+    fn selects_part_bytes() {
+        // Parts lie in part order, so part 2 starts where part 1 ends whatever their sizes.
+        let part = |part_number, size| MultipartObjectPart {
+            part_number,
+            size,
+            hashes: HashMap::new(),
+        };
+        let summary = MultipartObjectSummary {
+            checksum_type: MultipartChecksumType::Composite,
+            part_count: 2,
+            composite_hashes: HashMap::new(),
+        };
+        let multipart = GetAttributesResult {
+            location: None,
+            source_metadata: None,
+            version_created_at: None,
+            version_id: None,
+            resolved_version_id: None,
+            checksum_type: MultipartChecksumType::Composite,
+            summary: Some(summary),
+            parts: vec![part(1, 10), part(2, 4)],
+        };
+        let first = PartSelection::Part {
+            start: 0,
+            end: 9,
+            count: 2,
+        };
+        let second = PartSelection::Part {
+            start: 10,
+            end: 13,
+            count: 2,
+        };
+        assert_eq!(multipart.select_part(1), Ok(first));
+        assert_eq!(multipart.select_part(2), Ok(second));
+        assert_eq!(multipart.select_part(3), Err(InvalidRange));
+        assert_eq!(multipart.select_part(0), Err(InvalidRange));
+        let incomplete = GetAttributesResult {
+            parts: vec![part(1, 10)],
+            ..multipart.clone()
+        };
+        assert_eq!(incomplete.select_part(1), Err(InvalidRange));
+
+        let simple = GetAttributesResult {
+            summary: None,
+            parts: Vec::new(),
+            ..multipart
+        };
+        assert_eq!(simple.select_part(1), Ok(PartSelection::Whole));
+        assert_eq!(simple.select_part(2), Err(InvalidRange));
     }
 
     #[tokio::test]

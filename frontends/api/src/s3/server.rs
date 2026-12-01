@@ -530,6 +530,7 @@ impl PreparedRequest {
         }
 
         if let Ok(response) = &mut result {
+            mark_partial(&self.classification.method, response);
             apply_response_cors(
                 response,
                 &self.classification,
@@ -938,6 +939,15 @@ impl S3ServerHandle {
     /// Waits for the accept loop and every connection task to release.
     pub async fn wait(mut self) {
         self.wait_until_released().await;
+    }
+}
+
+/// s3s answers every HEAD with 200, so a HEAD that names a range or part answers 206 here, as
+/// its GET does.
+fn mark_partial(method: &Method, response: &mut HttpResponse) {
+    let sliced = response.headers().contains_key(header::CONTENT_RANGE);
+    if *method == Method::HEAD && sliced && response.status() == http::StatusCode::OK {
+        *response.status_mut() = http::StatusCode::PARTIAL_CONTENT;
     }
 }
 

@@ -1,4 +1,4 @@
-//! Answers S3 reads of a run's input view: listings, heads and ranged gets of the exact
+//! Answers S3 reads of a run's input view: listings and ranged heads and gets of the exact
 //! versions the run captured. The view takes no writes.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
@@ -22,6 +22,7 @@ use s3s::dto::{
 use s3s::{S3Response, S3Result, s3_error};
 
 use super::object::object_range_request;
+use super::reads::requested_part;
 use super::{ArunaS3Service, URL_ENCODE_SET};
 
 /// The run whose input view a request reads; the access check sets it.
@@ -41,6 +42,17 @@ fn view_error(error: ViewError) -> s3s::S3Error {
         | ViewError::AmbiguousTree => {
             s3_error!(ServiceUnavailable, "The input source is unavailable")
         }
+    }
+}
+
+/// A view entry keeps no part records of its captured version, so it serves no part reads.
+fn refuse_parts(part_number: Option<i32>, ranged: bool) -> S3Result<()> {
+    match requested_part(part_number, ranged)? {
+        Some(_) => Err(s3_error!(
+            NotImplemented,
+            "A job input view serves no part reads"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -218,6 +230,7 @@ impl ArunaS3Service {
         view: InputView,
         input: HeadObjectInput,
     ) -> S3Result<S3Response<HeadObjectOutput>> {
+        refuse_parts(input.part_number, input.range.is_some())?;
         let loaded = self.view_record(view).await?;
         if names_manifest(&loaded.entries, &input.key) {
             let (body, etag) = self.view_manifest(&loaded).await?;
@@ -234,9 +247,16 @@ impl ArunaS3Service {
             return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
         }
         self.head_entry(&loaded, entry).await.map_err(view_error)?;
+        let slice = (input.range.map(object_range_request))
+            .map(|range| range.resolve(entry.captured.bytes))
+            .transpose()
+            .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
         Ok(S3Response::new(HeadObjectOutput {
             accept_ranges: Some("bytes".to_string()),
-            content_length: i64::try_from(entry.captured.bytes).ok(),
+            content_length: (slice.as_ref())
+                .map(|slice| slice.content_length)
+                .or(i64::try_from(entry.captured.bytes).ok()),
+            content_range: slice.as_ref().map(|slice| slice.content_range.clone()),
             e_tag: Some(ETag::Strong(entry.etag())),
             last_modified: Some(Self::view_modified(&loaded.record)),
             version_id: Some(entry.captured.version_id.to_string()),
@@ -249,6 +269,7 @@ impl ArunaS3Service {
         view: InputView,
         input: GetObjectInput,
     ) -> S3Result<S3Response<GetObjectOutput>> {
+        refuse_parts(input.part_number, input.range.is_some())?;
         let loaded = self.view_record(view).await?;
         if names_manifest(&loaded.entries, &input.key) {
             if input.range.is_some() {

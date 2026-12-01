@@ -19,22 +19,27 @@ use crate::s3::checksum::{
 };
 use crate::s3::error::IntoS3Error;
 use crate::s3::util::{
-    checksum_response_hashes, location_sse, map_checksum_type, parse_version_id, reject_sse,
+    checksum_response_hashes, location_sse, map_checksum_type, parse_part_number, parse_version_id,
+    reject_sse,
 };
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::COPY_CONTEXT_HEADER;
-use aruna_ops_data::s3::object::attributes::{GetAttributesInput, GetAttributesOperation};
+use aruna_core::structs::storage::object_read::ObjectRangeRequest;
+use aruna_ops_data::s3::object::attributes::{
+    GetAttributesInput, GetAttributesOperation, PartSelection,
+};
 use aruna_ops_data::s3::object::head::HeadObjectOperation;
 use aruna_ops_data::s3::object::member::read::MemberRead;
 use aruna_ops_data::transfer::read::{GetRoutedOperation, KeyedReadOperation, ObjectInfoOperation};
 use aruna_runner::driver::drive;
 use s3s::dto::{
     GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectInput, GetObjectOutput,
-    HeadObjectInput, HeadObjectOutput, StreamingBlob,
+    HeadObjectInput, HeadObjectOutput, PartNumber, StreamingBlob,
 };
-use s3s::{S3Request, S3Response, S3Result, s3_error};
+use s3s::{S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use tracing::{debug, error};
+use ulid::Ulid;
 
 #[tracing::instrument(err, skip(adapter, req))]
 #[allow(clippy::blocks_in_conditions)]
@@ -71,6 +76,7 @@ pub(super) async fn get_object(
             .await;
     }
     let requested_range = req.input.range;
+    let part_number = requested_part(req.input.part_number, requested_range.is_some())?;
     let if_match = req.input.if_match.clone();
     let link_read = (requested_range, if_match.clone());
     let version_id = parse_version_id(req.input.version_id)?;
@@ -104,13 +110,21 @@ pub(super) async fn get_object(
         .read_scope(bucket_info.as_ref(), &key, false)
         .await?;
 
-    let range_request = requested_range.map(object_range_request);
+    // A part read pins the version it measured, so its bounds and bytes are of one version.
+    let (version_id, part) = match part_number {
+        Some(number) => {
+            let selected = adapter.select_part(&bucket, &key, version_id, number);
+            let (resolved, part) = selected.await?;
+            (resolved.or(version_id), Some(part))
+        }
+        None => (version_id, None),
+    };
 
     let input = aruna_ops_data::s3::object::get::GetObjectInput {
         bucket,
         key,
         version_id,
-        range: range_request,
+        range: read_range(part.as_ref(), requested_range),
         group_id: bucket_info
             .as_ref()
             .map(|bucket_info| bucket_info.group_id)
@@ -228,6 +242,7 @@ pub(super) async fn get_object(
         e_tag: response_fields.e_tag,
         last_modified: response_fields.last_modified,
         metadata: response_fields.metadata,
+        parts_count: parts_count(part.as_ref()),
         version_id: version_id.map(|version_id| version_id.to_string()),
         ..Default::default()
     };
@@ -379,6 +394,8 @@ pub(super) async fn head_object(
             || req.input.sse_customer_key_md5.is_some(),
     )?;
     let version_id = parse_version_id(req.input.version_id)?;
+    let requested_range = req.input.range;
+    let part_number = requested_part(req.input.part_number, requested_range.is_some())?;
     let if_match = req.input.if_match.clone();
     let bucket = req.input.bucket.clone();
     let key = req.input.key.clone();
@@ -455,8 +472,8 @@ pub(super) async fn head_object(
             drive(
                 ObjectInfoOperation::new(
                     aruna_ops_data::s3::object::get::GetObjectInput {
-                        bucket,
-                        key,
+                        bucket: bucket.clone(),
+                        key: key.clone(),
                         version_id,
                         range: None,
                         group_id,
@@ -488,29 +505,48 @@ pub(super) async fn head_object(
     {
         return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
     }
+    // A ranged or part HEAD describes exactly the bytes the same GET answers with.
+    let part = match part_number {
+        Some(number) => {
+            let version = result.resolved_version_id.or(version_id);
+            let selected = adapter.select_part(&bucket, &key, version, number);
+            Some(selected.await?.1)
+        }
+        None => None,
+    };
+    let full_length = (response_fields.content_length)
+        .and_then(|length| u64::try_from(length).ok())
+        .unwrap_or(0);
+    let slice = read_range(part.as_ref(), requested_range)
+        .map(|range| range.resolve(full_length))
+        .transpose()
+        .map_err(|_| s3_error!(InvalidRange, "The requested range is not satisfiable"))?;
     let mut output = HeadObjectOutput {
         server_side_encryption: location_sse(result.location.as_ref()),
-        content_length: response_fields.content_length,
+        accept_ranges: slice.as_ref().map(|_| "bytes".to_string()),
+        content_length: (slice.as_ref())
+            .map(|slice| slice.content_length)
+            .or(response_fields.content_length),
+        content_range: slice.as_ref().map(|slice| slice.content_range.clone()),
         content_type: response_fields.content_type,
         e_tag: response_fields.e_tag,
         version_id: result.version_id.map(|version_id| version_id.to_string()),
         last_modified: response_fields.last_modified,
         metadata: response_fields.metadata,
+        parts_count: parts_count(part.as_ref()),
         ..Default::default()
     };
 
-    if checksum_mode_enabled(&req.headers)
-        && let Some(info) = remote_info.as_ref()
-    {
+    // As on GET, a partial answer carries no full-object checksum.
+    let checksums = slice.is_none() && checksum_mode_enabled(&req.headers);
+    if checksums && let Some(info) = remote_info.as_ref() {
         output.apply_checksums(encode_checksums(
             checksum_response_hashes(info.checksum_type, &info.hashes, &info.composite_hashes),
             ChecksumSelection::AllStored,
             map_checksum_type(info.checksum_type),
             info.part_count,
         ));
-    } else if checksum_mode_enabled(&req.headers)
-        && let Some(location) = result.location.as_ref()
-    {
+    } else if checksums && let Some(location) = result.location.as_ref() {
         output.apply_checksums(encode_checksums(
             checksum_response_hashes(
                 result.checksum_type,
@@ -523,18 +559,131 @@ pub(super) async fn head_object(
         ));
     }
 
+    // The S3 server answers a HEAD with a Content-Range as 206.
     let mut response = S3Response::new(output);
     forward::reads::mark_stale(&mut response.headers, stale.as_slice());
     Ok(response)
 }
 
+/// The part a GET or HEAD asks for; S3 refuses it together with a `Range`.
+pub(super) fn requested_part(
+    part_number: Option<PartNumber>,
+    ranged: bool,
+) -> S3Result<Option<u16>> {
+    match part_number {
+        None => Ok(None),
+        Some(_) if ranged => Err(s3_error!(
+            InvalidRequest,
+            "Cannot specify both Range header and partNumber query parameter"
+        )),
+        Some(number) => parse_part_number(number, S3ErrorCode::InvalidArgument).map(Some),
+    }
+}
+
+/// The bytes a read answers with: the selected part, otherwise the `Range` header.
+fn read_range(
+    part: Option<&PartSelection>,
+    range: Option<s3s::dto::Range>,
+) -> Option<ObjectRangeRequest> {
+    match part {
+        Some(PartSelection::Part { start, end, .. }) => Some(ObjectRangeRequest::StartEnd {
+            start: *start,
+            end: *end,
+        }),
+        _ => range.map(object_range_request),
+    }
+}
+
+/// The part count S3 reports, only for a part read of a multipart upload.
+fn parts_count(part: Option<&PartSelection>) -> Option<i32> {
+    match part {
+        Some(PartSelection::Part { count, .. }) => i32::try_from(*count).ok(),
+        _ => None,
+    }
+}
+
+impl ArunaS3Service {
+    /// The version a part read resolves to and the bytes part `number` covers in it.
+    async fn select_part(
+        &self,
+        bucket: &str,
+        key: &str,
+        version_id: Option<Ulid>,
+        number: u16,
+    ) -> S3Result<(Option<Ulid>, PartSelection)> {
+        let input = GetAttributesInput {
+            bucket: bucket.to_string(),
+            key: key.to_string(),
+            version_id,
+            include_parts: true,
+        };
+        let attributes = drive(GetAttributesOperation::new(input), &self.state)
+            .await
+            .map_err(IntoS3Error::into_s3_error)?;
+        let part = (attributes.select_part(number))
+            .map_err(|_| s3_error!(InvalidRange, "The requested part does not exist"))?;
+        Ok((attributes.resolved_version_id, part))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::writes::delete_if_match;
+    use super::{PartSelection, parts_count, read_range, requested_part};
     use crate::s3::service::reference_etag;
     use aruna_core::structs::execution::source_access::SourceMetadata;
-    use s3s::dto::{ETag, ETagCondition};
+    use aruna_core::structs::storage::object_read::ObjectRangeRequest;
+    use s3s::S3ErrorCode;
+    use s3s::dto::{ETag, ETagCondition, Range};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn part_request_checked() {
+        // A part number lies in 1..=10000, as S3 numbers parts, and excludes a Range.
+        assert_eq!(requested_part(None, true).unwrap(), None);
+        assert_eq!(requested_part(Some(2), false).unwrap(), Some(2));
+        let both = requested_part(Some(1), true).unwrap_err();
+        assert_eq!(both.code(), &S3ErrorCode::InvalidRequest);
+        for number in [0, -1, 10_001] {
+            let invalid = requested_part(Some(number), false).unwrap_err();
+            assert_eq!(invalid.code(), &S3ErrorCode::InvalidArgument);
+        }
+    }
+
+    #[test]
+    fn part_bounds_range() {
+        // A multipart part replaces the Range with its own bounds and reports the part count.
+        let part = PartSelection::Part {
+            start: 10,
+            end: 13,
+            count: 2,
+        };
+        let bounds = ObjectRangeRequest::StartEnd { start: 10, end: 13 };
+        assert_eq!(read_range(Some(&part), None), Some(bounds.clone()));
+        assert_eq!(parts_count(Some(&part)), Some(2));
+        let slice = bounds.resolve(14).unwrap();
+        assert_eq!(slice.content_range, "bytes 10-13/14");
+        assert_eq!(slice.content_length, 4);
+        // Part 1 of a simple object is all of it.
+        assert_eq!(read_range(Some(&PartSelection::Whole), None), None);
+        assert_eq!(parts_count(Some(&PartSelection::Whole)), None);
+        let ranged = read_range(
+            None,
+            Some(Range::Int {
+                first: 2,
+                last: None,
+            }),
+        );
+        assert_eq!(ranged, Some(ObjectRangeRequest::Start { start: 2 }));
+        let beyond = read_range(
+            None,
+            Some(Range::Int {
+                first: 14,
+                last: None,
+            }),
+        );
+        assert!(beyond.unwrap().resolve(14).is_err());
+    }
 
     #[test]
     fn weak_reference_fails() {
