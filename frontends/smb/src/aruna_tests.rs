@@ -17,7 +17,7 @@ use aruna_core::structs::storage::vfs::{
 };
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::InstanceSummary;
-use aruna_ops_data::vfs::handles::{ListNext, ListResume};
+use aruna_ops_data::vfs::handles::{ListNext, ListResume, VfsEntry};
 use aruna_ops_data::vfs::publish::{CloseOutcome, Published};
 use aruna_ops_data::vfs::{CHUNK_BYTES, close_retry_done, completion_input, owns_publish};
 use aruna_ops_work::jobs::workflow::input_view::ViewFrom;
@@ -240,6 +240,29 @@ fn listing_cursors_resume() {
         Err(BackendError::Invalid)
     );
     assert_eq!(names::resume_of(Some("x")), Err(BackendError::Invalid));
+}
+
+#[test]
+fn ambiguous_spelling_collides() {
+    // Two spellings that fold alike leave a third one nothing to open or create.
+    let entry = |name: &str| VfsEntry {
+        name: name.to_string(),
+        kind: HandleKind::File,
+        size: 4,
+        version_id: None,
+        handle_id: None,
+        staged: false,
+    };
+    let alike = || vec![entry("Notes.txt"), entry("NOTES.TXT")];
+    let folded = names::pick_child("notes.txt", alike());
+    assert_eq!(folded, Err(BackendError::Exists));
+    for exact in ["Notes.txt", "NOTES.TXT"] {
+        let picked = names::pick_child(exact, alike());
+        assert_eq!(picked, Ok(Some(entry(exact))));
+    }
+    let single = names::pick_child("notes.TXT", vec![entry("Notes.txt")]);
+    assert_eq!(single, Ok(Some(entry("Notes.txt"))));
+    assert_eq!(names::pick_child("notes.txt", Vec::new()), Ok(None));
 }
 
 #[test]
