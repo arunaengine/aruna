@@ -276,6 +276,15 @@ async fn files_round_trip(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
         assert_eq!(status, StatusCode::CREATED, "{format}: {created}");
         assert_eq!(created["row_count"], 3, "{format}");
     }
+    // The imported tables drop like any other, so the namespace drops too.
+    let namespace = format!("{CATALOG}/namespaces/imports");
+    for table in ["plates", "from_xlsx", "from_parquet", "from_arrow_ipc"] {
+        let path = format!("{namespace}/tables/{table}");
+        let (status, error) = call(seed, token, (Method::DELETE, &path), None).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{table}: {error}");
+    }
+    let (status, error) = call(seed, token, (Method::DELETE, &namespace), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     Ok(())
 }
 
