@@ -3742,7 +3742,10 @@ async fn lookup_hides_private() {
     let found = serde_json::to_value(found).unwrap();
     assert_eq!(
         found,
-        serde_json::json!({"matches": [{"document_id": document_id.to_string(), "origin": "imported"}]})
+        serde_json::json!({
+            "matches": [{"document_id": document_id.to_string(), "origin": "imported"}],
+            "incomplete": false
+        })
     );
     let stranger = AuthContext {
         user_id: aruna_core::user::id::UserId::local(Ulid::generate(), test.auth.realm_id),
@@ -3771,6 +3774,37 @@ async fn lookup_hides_private() {
                 "origin": "published"}
         ])
     );
+}
+
+// Matches found while another node failed come back with `incomplete`; without matches the
+// same failure is a retryable 503 instead of a 404.
+#[test]
+fn lookup_flags_incomplete() {
+    use crate::routes::pid::lookup_view;
+    use aruna_core::metadata::api::IdentifierMatch;
+    use aruna_core::structs::secondary_id::IdentifierOrigin;
+    let document_id = Ulid::from_bytes([7; 16]);
+    let found = vec![IdentifierMatch {
+        document_id,
+        pid: None,
+        origin: IdentifierOrigin::Imported,
+    }];
+    let view = serde_json::to_value(lookup_view(found, true).unwrap()).unwrap();
+    assert_eq!(
+        view,
+        serde_json::json!({
+            "matches": [{"document_id": document_id.to_string(), "origin": "imported"}],
+            "incomplete": true
+        })
+    );
+    assert!(matches!(
+        lookup_view(Vec::new(), true),
+        Err(ServerError::ServiceUnavailable)
+    ));
+    assert!(matches!(
+        lookup_view(Vec::new(), false),
+        Err(ServerError::NotFound)
+    ));
 }
 
 #[tokio::test]
