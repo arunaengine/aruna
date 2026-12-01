@@ -11,7 +11,9 @@ use super::super::path::marker_key;
 use super::super::recovery_tests::{binding, host};
 use super::*;
 use aruna_core::structs::execution::job::identity::JobId;
-use aruna_core::structs::storage::vfs::{HandleKind, LiveHandle, VfsRecord, decode_handle_id};
+use aruna_core::structs::storage::vfs::{
+    ExclusiveCreate, HandleKind, LiveHandle, VfsRecord, decode_handle_id,
+};
 use aruna_core::vfs_effects::{CloseSummary, InstanceSummary};
 
 fn owner(access_key: &str, scope: StageScope) -> StageOwner {
@@ -51,7 +53,16 @@ fn stage() -> NfsStageRecord {
     }
 }
 
+/// The exclusive create the file handles of these tests were made by.
+fn exclusive() -> ExclusiveCreate {
+    ExclusiveCreate {
+        mount_id: id(13),
+        verifier: [3; 8],
+    }
+}
+
 fn handle(key: &str, identity: HandleIdentity) -> Value {
+    let file = matches!(identity, HandleIdentity::File(_));
     let live = LiveHandle {
         key: key.to_string(),
         identity,
@@ -59,6 +70,7 @@ fn handle(key: &str, identity: HandleIdentity) -> Value {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: file.then(exclusive),
     };
     Value::from(VfsHandleRow::Live(live).to_bytes().unwrap())
 }
@@ -146,7 +158,9 @@ fn new_name_binds() {
     };
     let file = VfsHandleRow::from_bytes(&row(VfsKey::Handle(scope(), 4))).unwrap();
     let committed = HandleIdentity::File(FileIdentity::Committed { life_id: id(31) });
-    assert!(matches!(file, VfsHandleRow::Live(live) if live.identity == committed));
+    let kept = Some(exclusive());
+    assert!(matches!(file, VfsHandleRow::Live(live)
+        if live.identity == committed && live.exclusive_create == kept));
     let name = row(VfsKey::Name(scope(), "p/a".to_string()));
     assert_eq!(decode_handle_id(&name).unwrap(), 4);
     let parent = VfsHandleRow::from_bytes(&row(VfsKey::Handle(scope(), 8))).unwrap();

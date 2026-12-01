@@ -278,6 +278,7 @@ fn open_binds_handle() {
         handle_id: 44,
         cookie_id: 45,
         created: true,
+        exclusive_create: None,
     };
     let turn = operation.next(IoResult::Child(ChildOutcome::new(Ok::<
         HandleAllocation,

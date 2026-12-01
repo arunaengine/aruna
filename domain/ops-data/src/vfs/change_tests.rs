@@ -32,6 +32,7 @@ fn live(key: &str) -> LiveHandle {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: None,
     }
 }
 

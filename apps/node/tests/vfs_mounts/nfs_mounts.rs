@@ -3,8 +3,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use std::sync::Arc;
+
+use aruna_admission::RateLimits;
+use tokio_util::sync::CancellationToken;
+
 use super::nfs_client::{self, CREATOR, NfsClient, UNSTABLE};
-use super::{HostKey, Mounts, loopback_tls, server_tls};
+use super::{HostKey, Mounts, loopback_tls, server_tls, start_nfs};
 use crate::shared::TestResult;
 
 #[tokio::test]
@@ -114,4 +119,48 @@ async fn revocation_steps(
     };
     assert!(refused, "a revoked host key opens no NFS session");
     Ok(())
+}
+
+// A retried exclusive create reopens its own file on a fresh server over the same storage, as
+// after a restart, while a file deleted and created again under the name refuses the retry.
+#[tokio::test]
+async fn nfs_exclusive_restart() -> TestResult<()> {
+    let mounts = Mounts::start(false, Some(loopback_tls())).await?;
+    let result = exclusive_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+async fn exclusive_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.nfs.ok_or("no NFS listener")?;
+    let (_, mount) = mounts.bind_host(&HostKey::generate()?).await?;
+    let mut client = nfs_client::plain(address).await?;
+    let root = client.export_root(&mount.mount_id).await?;
+    let (stateid, kept) = client.create_exclusive(&root, "kept.bin", [1; 8]).await?;
+    client.close(&kept, &stateid).await?;
+    let (stateid, gone) = client.create_exclusive(&root, "gone.bin", [2; 8]).await?;
+    client.close(&gone, &stateid).await?;
+    client.remove(&root, "gone.bin").await?;
+    let (stateid, replacement) = client.open(&root, "gone.bin", CREATOR).await?;
+    client.close(&replacement, &stateid).await?;
+    // The fresh backend shares only the node's storage, none of the first one's memory.
+    let stop = CancellationToken::new();
+    let limits = Arc::new(RateLimits::default());
+    let (_, fresh, handle) = start_nfs(&mounts.seed, loopback_tls(), limits, &stop).await?;
+    let result = async {
+        let mut client = nfs_client::plain(fresh).await?;
+        let root = client.export_root(&mount.mount_id).await?;
+        let (stateid, replayed) = client.create_exclusive(&root, "kept.bin", [1; 8]).await?;
+        assert_eq!(replayed, kept, "the retry reopens the file it created");
+        client.close(&replayed, &stateid).await?;
+        let refused = client.create_exclusive(&root, "gone.bin", [2; 8]).await;
+        let error = refused.err().ok_or("the replacement refuses the retry")?;
+        assert!(error.to_string().contains("status 17"), "{error}");
+        TestResult::<()>::Ok(())
+    }
+    .await;
+    stop.cancel();
+    handle.abort();
+    handle.wait().await;
+    result
 }

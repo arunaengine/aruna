@@ -8,7 +8,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::workspace_credential_id;
-use aruna_core::structs::storage::vfs::{EnrolledHostRecord, FileIdentity, StageScope};
+use aruna_core::structs::storage::vfs::{
+    EnrolledHostRecord, ExclusiveCreate, FileIdentity, StageScope,
+};
 use aruna_core::user::id::UserId;
 use aruna_core::vfs_effects::{ByteRange, ReadLockCheck, VfsFailure};
 use aruna_ops_data::vfs::handles::{ListNext, ListResume};
@@ -19,7 +21,9 @@ use aruna_runner::testing::{memory_context, write_value};
 
 use super::admit::host_allows;
 use super::exports::{holds, resume_after, root_key};
-use super::writes::{covers, lock_check, owner_number, replay_matches, replay_reads, stage_owner};
+use super::writes::{
+    covers, lock_check, owner_number, replay_matches, replay_reads, replayed_create, stage_owner,
+};
 use super::*;
 use crate::backend::{ReadSource, ReplayAccess, ReplayCheck};
 use crate::rpc::RpcPrincipal;
@@ -328,6 +332,44 @@ fn exclusive_rejects_replacement() {
         replay_matches(created, Err(VfsError::Denied)),
         Err(NfsStat4::Access)
     );
+}
+
+// After a restart the handle row alone decides: the create it keeps must be the same binding
+// and verifier, so a file deleted and created again refuses the retried create.
+#[test]
+fn row_decides_replay() {
+    let original = ObjectRef {
+        mount_id: Ulid(1),
+        object_id: 5,
+    };
+    let created = ExclusiveCreate {
+        mount_id: Ulid(1),
+        verifier: [4; 8],
+    };
+    assert_eq!(
+        replayed_create(created, Ok((original, Some(created)))),
+        Ok(original)
+    );
+    let replacement = ObjectRef {
+        object_id: 6,
+        ..original
+    };
+    let other = ExclusiveCreate {
+        verifier: [5; 8],
+        ..created
+    };
+    let elsewhere = ExclusiveCreate {
+        mount_id: Ulid(2),
+        ..created
+    };
+    for kept in [None, Some(other), Some(elsewhere)] {
+        let answer = replayed_create(created, Ok((replacement, kept)));
+        assert_eq!(answer, Err(NfsStat4::Exist), "{kept:?}");
+    }
+    let directory = replayed_create(created, Err(VfsError::IsDirectory));
+    assert_eq!(directory, Err(NfsStat4::Exist));
+    let gone = replayed_create(created, Err(VfsError::NotFound));
+    assert_eq!(gone, Err(NfsStat4::NoEntry));
 }
 
 #[tokio::test]

@@ -459,6 +459,14 @@ impl HandleIdentity {
     }
 }
 
+/// The NFS exclusive create that made a file: the binding and the client's verifier, so a
+/// retried create finds its own file again after a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusiveCreate {
+    pub mount_id: Ulid,
+    pub verifier: [u8; 8],
+}
+
 /// A handle bound to a name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveHandle {
@@ -471,6 +479,8 @@ pub struct LiveHandle {
     pub cookie_id: u64,
     /// Set once the instance left its name; it serves only its existing opens.
     pub detached: Option<DetachReason>,
+    /// The exclusive create of this file life; a new life gets a new handle without it.
+    pub exclusive_create: Option<ExclusiveCreate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
