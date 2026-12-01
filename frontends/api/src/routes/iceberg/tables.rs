@@ -409,6 +409,20 @@ pub(super) async fn move_pointer(
 pub(super) struct DropParams {
     #[serde(default)]
     purge_requested: bool,
+    /// The table the caller means; a table replaced meanwhile is refused, not dropped.
+    #[serde(default)]
+    expected_table_uuid: Option<String>,
+}
+
+/// Refuses a drop that names another table than the one the pointer holds now.
+fn expect_table(expected: Option<&str>, current: &TablePointer) -> Answer<()> {
+    match expected {
+        Some(expected) if expected != current.table_uuid => Err(IcebergError::conflict(
+            "CommitFailedException",
+            "the table changed before it was dropped",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Drops a table by covering its pointer. Its files are retired, never deleted here, so a
@@ -427,6 +441,7 @@ pub(super) async fn drop(
     let Some((head, current)) = pointer(&warehouse, namespace, table).await? else {
         return Err(no_table(namespace, table));
     };
+    expect_table(params.expected_table_uuid.as_deref(), &current)?;
     let root = table_root(namespace, table, &current.table_uuid);
     // The whole incarnation is retired with the drop; a requested purge waits the same grace.
     let entry = RetirementEntry {
@@ -450,5 +465,35 @@ pub(super) async fn drop(
             "the table changed while it was dropped",
         )),
         Err(error) => Err(catalog_error(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn current() -> TablePointer {
+        TablePointer {
+            table_uuid: "0198a5b2-7c1e-7000-8000-000000000002".to_string(),
+            format_version: 2,
+            sequence_number: 1,
+            metadata_location: "s3://lake/_tables/ns/events/metadata/00001.json".to_string(),
+            updated_at_ms: 1,
+        }
+    }
+
+    // A drop meant for a table that was replaced meanwhile leaves the replacement alone.
+    #[test]
+    fn replaced_table_refused() {
+        let stale = expect_table(Some("0198a5b2-7c1e-7000-8000-000000000001"), &current());
+        let refused = stale.expect_err("the replacement must not be dropped");
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn current_table_drops() {
+        let table = current();
+        assert!(expect_table(Some(&table.table_uuid), &table).is_ok());
+        assert!(expect_table(None, &table).is_ok());
     }
 }
