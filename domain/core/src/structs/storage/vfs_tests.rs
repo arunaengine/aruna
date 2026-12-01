@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    BucketScope, DetachReason, DirectoryWitness, EnrolledHostRecord, FileIdentity, HandleIdentity,
-    HandleKind, LiveHandle, NfsMountBinding, NfsMountTarget, NfsStageRecord, ReceiptChange,
-    RetireReason, StageBase, StageDisposition, StageOwner, StageScope, VfsBootState, VfsHandleRow,
-    VfsKey, VfsReceipt, VfsRecord, VfsRecordError, VfsWatchKey, decode_handle_id, decode_token,
-    encode_handle_id, encode_token, folder_contains,
+    BucketScope, DetachReason, DirectoryWitness, EnrolledHostRecord, ExclusiveCreate, FileIdentity,
+    HandleIdentity, HandleKind, LiveHandle, NfsMountBinding, NfsMountTarget, NfsStageRecord,
+    ReceiptChange, RetireReason, StageBase, StageDisposition, StageOwner, StageScope, VfsBootState,
+    VfsHandleRow, VfsKey, VfsReceipt, VfsRecord, VfsRecordError, VfsWatchKey, decode_handle_id,
+    decode_token, encode_handle_id, encode_token, folder_contains,
 };
 use crate::structs::identity::realm::RealmId;
 use crate::structs::storage::blob::{BackendRef, BlobHeadKey};
@@ -112,6 +112,10 @@ fn records_round_trip() {
             attribute_change: 3,
             cookie_id: 12,
             detached: Some(DetachReason::Unlinked),
+            exclusive_create: Some(ExclusiveCreate {
+                mount_id: id(1),
+                verifier: [7; 8],
+            }),
         }),
         VfsHandleRow::Live(LiveHandle {
             key: "team/d/".to_string(),
@@ -123,6 +127,7 @@ fn records_round_trip() {
             attribute_change: 4,
             cookie_id: 13,
             detached: None,
+            exclusive_create: None,
         }),
         VfsHandleRow::Tombstone {
             reason: RetireReason::Expired,

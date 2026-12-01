@@ -115,7 +115,7 @@ caller may read are enumerated, and every candidate is re-checked before it is r
     params(
         ("verb" = Option<String>, Query, description = "OAI-PMH verb; a missing or unknown verb answers badVerb"),
         ("metadataPrefix" = Option<String>, Query, description = "Requested metadata format, required by ListIdentifiers, ListRecords and GetRecord unless a resumptionToken is used. Only oai_dc is supported; anything else answers cannotDisseminateFormat"),
-        ("identifier" = Option<String>, Query, description = "Record identifier, the document graph IRI https://w3id.org/aruna/{document_id}. Required by GetRecord, optional for ListMetadataFormats"),
+        ("identifier" = Option<String>, Query, description = "Record identifier, the document graph IRI https://w3id.org/aruna/{document_id}. Required by GetRecord, optional for ListMetadataFormats; an unknown identifier or one an anonymous caller may not read answers idDoesNotExist"),
         ("from" = Option<String>, Query, description = "Inclusive lower datestamp bound as YYYY-MM-DD or YYYY-MM-DDThh:mm:ssZ; both bounds must use the same granularity"),
         ("until" = Option<String>, Query, description = "Inclusive upper datestamp bound in the same forms. When omitted the window closes at the current instant, so later writes cannot join a running sequence"),
         ("set" = Option<String>, Query, description = "Set spec; this repository publishes no sets and answers noSetHierarchy"),
@@ -236,7 +236,9 @@ async fn dispatch(
     let realm_id = state.get_realm_id();
     let outcome = match params.verb.as_deref() {
         Some("Identify") => identify(ctx.as_ref(), &base_url).await,
-        Some("ListMetadataFormats") => Ok(list_metadata_formats()),
+        Some("ListMetadataFormats") => {
+            metadata_formats(ctx.as_ref(), realm_id, params.identifier.as_deref()).await
+        }
         Some("ListSets") => Err(protocol(
             "noSetHierarchy",
             "This repository does not support sets",
@@ -387,6 +389,19 @@ async fn identify(ctx: &DriverContext, base_url: &str) -> Result<String, OaiFaul
          <granularity>YYYY-MM-DDThh:mm:ssZ</granularity></Identify>",
         escape_xml(base_url)
     ))
+}
+
+/// The formats of the repository, or of the one record `identifier` names when an anonymous
+/// caller may read it.
+async fn metadata_formats(
+    ctx: &DriverContext,
+    realm_id: RealmId,
+    identifier: Option<&str>,
+) -> Result<String, OaiFault> {
+    if let Some(identifier) = identifier {
+        readable_record(ctx, realm_id, identifier).await?;
+    }
+    Ok(list_metadata_formats())
 }
 
 fn list_metadata_formats() -> String {
@@ -634,21 +649,7 @@ async fn get_record(
     let Some(identifier) = params.identifier.as_deref() else {
         return Err(protocol("badArgument", "identifier is required"));
     };
-    let Some(document_id) = parse_identifier(identifier) else {
-        return Err(protocol("idDoesNotExist", "Unknown identifier"));
-    };
-    let record = drive(DocumentRecordOperation::new(document_id), ctx.as_ref())
-        .await
-        .map_err(|_| OaiFault::Internal)?
-        // A record from another realm is not this repository's to serve, and a
-        // public flag alone never crosses that boundary.
-        .filter(|record| record.realm_id == realm_id && record.document_id == document_id);
-    let Some(mut record) = record else {
-        return Err(protocol("idDoesNotExist", "Unknown identifier"));
-    };
-    if !anon_can_read(ctx.as_ref(), &record).await? {
-        return Err(protocol("idDoesNotExist", "Unknown identifier"));
-    }
+    let mut record = readable_record(ctx.as_ref(), realm_id, identifier).await?;
     let datestamp = EffectiveDatestampOperation::new(record.clone());
     record.updated_at_ms = drive(datestamp, ctx.as_ref())
         .await
@@ -657,6 +658,28 @@ async fn get_record(
         "<GetRecord>{}</GetRecord>",
         render_record(state, ctx, realm_id, &record).await?
     ))
+}
+
+/// The record `identifier` names in this realm when an anonymous caller may read it; to that
+/// caller every other identifier does not exist.
+async fn readable_record(
+    ctx: &DriverContext,
+    realm_id: RealmId,
+    identifier: &str,
+) -> Result<MetadataRegistryRecord, OaiFault> {
+    let unknown = || protocol("idDoesNotExist", "Unknown identifier");
+    let document_id = parse_identifier(identifier).ok_or_else(unknown)?;
+    let record = drive(DocumentRecordOperation::new(document_id), ctx)
+        .await
+        .map_err(|_| OaiFault::Internal)?
+        // A record from another realm is not this repository's to serve, and a
+        // public flag alone never crosses that boundary.
+        .filter(|record| record.realm_id == realm_id && record.document_id == document_id);
+    let record = record.ok_or_else(unknown)?;
+    match anon_can_read(ctx, &record).await? {
+        true => Ok(record),
+        false => Err(unknown()),
+    }
 }
 
 /// Whether an anonymous caller may read this record, evaluated through the same

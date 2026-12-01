@@ -21,8 +21,8 @@ use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, NFS_STATE_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer};
 use aruna_core::structs::storage::vfs::{
-    BucketScope, CookiePosition, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind,
-    LiveHandle, RetireReason, VfsBootState, VfsHandleRow, VfsKey, decode_handle_id,
+    BucketScope, CookiePosition, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity,
+    HandleKind, LiveHandle, RetireReason, VfsBootState, VfsHandleRow, VfsKey, decode_handle_id,
     encode_handle_id,
 };
 use aruna_core::types::{Key, Value};
@@ -334,6 +334,8 @@ pub struct HandleClaim {
     pub key: String,
     pub identity: HandleIdentity,
     pub mode: u32,
+    /// Kept with a new row only; an existing row keeps the create it was made by.
+    pub exclusive_create: Option<ExclusiveCreate>,
 }
 
 /// A handle id that is durable before anyone sees it.
@@ -343,6 +345,8 @@ pub struct HandleAllocation {
     pub cookie_id: u64,
     /// This call created the row; another caller's committed row is returned as it is.
     pub created: bool,
+    /// The exclusive create the row keeps.
+    pub exclusive_create: Option<ExclusiveCreate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +412,7 @@ impl ClaimHandleOperation {
                     handle_id,
                     cookie_id: live.cookie_id,
                     created: false,
+                    exclusive_create: live.exclusive_create,
                 }))
             }
             // A row bound to an earlier identity is stale; it never names the new life.
@@ -427,6 +432,7 @@ impl ClaimHandleOperation {
             attribute_change: self.change,
             cookie_id,
             detached: None,
+            exclusive_create: self.claim.exclusive_create,
         };
         let name = VfsKey::Name(scope.clone(), self.claim.key.clone());
         let mut writes = vec![
@@ -455,6 +461,7 @@ impl ClaimHandleOperation {
             handle_id,
             cookie_id,
             created: true,
+            exclusive_create: self.claim.exclusive_create,
         });
         self.step = ClaimStep::Written;
         Ok(Next::Call(IoCall::Write(writes)))

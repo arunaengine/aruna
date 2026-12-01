@@ -15,8 +15,8 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{CurrentVersionPointer, UserAccess};
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DirectoryWitness, FileIdentity, HandleIdentity, LiveHandle, NfsMountTarget,
-    RetireReason, VfsBootState, VfsHandleRow, VfsKey, VfsRecord, encode_handle_id,
+    BucketScope, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity, LiveHandle,
+    NfsMountTarget, RetireReason, VfsBootState, VfsHandleRow, VfsKey, VfsRecord, encode_handle_id,
 };
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
@@ -148,6 +148,7 @@ fn live(key: &str, identity: HandleIdentity) -> LiveHandle {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: None,
     }
 }
 
@@ -282,6 +283,7 @@ fn claim() -> HandleClaim {
         key: "a.txt".to_string(),
         identity: HandleIdentity::File(FileIdentity::Committed { life_id: id(4) }),
         mode: 0o644,
+        exclusive_create: None,
     }
 }
 
@@ -314,6 +316,7 @@ fn claim_allocates_durably() {
         handle_id: 1,
         cookie_id: 3,
         created: true,
+        exclusive_create: None,
     };
     assert_eq!(allocated, Next::Done(expected));
 }
@@ -333,6 +336,7 @@ fn claim_finds_existing() {
         handle_id: 5,
         cookie_id: 9,
         created: false,
+        exclusive_create: None,
     };
     assert_eq!(found, Next::Done(expected));
 }
@@ -363,6 +367,89 @@ fn claim_retires_stale() {
     ));
 }
 
+/// The exclusive create of the binding `id(13)` with the verifier `seed`.
+fn created_by(seed: u8) -> ExclusiveCreate {
+    ExclusiveCreate {
+        mount_id: id(13),
+        verifier: [seed; 8],
+    }
+}
+
+/// A claim of `a.txt` stepped past its rows to the read of the handle 5 the name holds.
+fn claiming(claim: HandleClaim) -> ClaimHandleOperation {
+    let mut operation = ClaimHandleOperation::new(claim, 11, 50);
+    operation.first().unwrap();
+    let name = Value::from(encode_handle_id(5).to_vec());
+    let rows = vec![Some(name), None, Some(head(2, Some(4))), None];
+    operation.next(IoResult::Values(rows)).unwrap();
+    operation
+}
+
+fn written_live(turn: Result<Next<HandleAllocation>, VfsError>) -> LiveHandle {
+    let Ok(Next::Call(IoCall::Write(writes))) = turn else {
+        panic!("expected the allocation rows, got {turn:?}");
+    };
+    match VfsHandleRow::from_bytes(&writes[1].2).unwrap() {
+        VfsHandleRow::Live(live) => live,
+        other => panic!("a live handle row, got {other:?}"),
+    }
+}
+
+// A new row keeps the exclusive create that made its file, so a fresh server finds it again.
+#[test]
+fn claim_keeps_exclusive() {
+    let exclusive = HandleClaim {
+        exclusive_create: Some(created_by(1)),
+        ..claim()
+    };
+    let mut operation = ClaimHandleOperation::new(exclusive, 11, 50);
+    operation.first().unwrap();
+    let boot = VfsBootState::default().to_bytes().unwrap();
+    let rows = vec![None, Some(Value::from(boot)), Some(head(2, Some(4))), None];
+    let live = written_live(operation.next(IoResult::Values(rows)));
+    assert_eq!(live.exclusive_create, Some(created_by(1)));
+    let Ok(Next::Done(allocated)) = operation.next(IoResult::Done) else {
+        panic!("expected the allocation");
+    };
+    assert_eq!(allocated.exclusive_create, Some(created_by(1)));
+}
+
+// An existing row answers with the create that made it, whatever the claim brings.
+#[test]
+fn existing_keeps_exclusive() {
+    let mut operation = claiming(claim());
+    let kept = LiveHandle {
+        exclusive_create: Some(created_by(1)),
+        ..live("a.txt", claim().identity)
+    };
+    let row = Value::from(VfsHandleRow::Live(kept).to_bytes().unwrap());
+    let Ok(Next::Done(found)) = operation.next(IoResult::Values(vec![Some(row)])) else {
+        panic!("expected the existing handle");
+    };
+    assert_eq!((found.handle_id, found.created), (5, false));
+    assert_eq!(found.exclusive_create, Some(created_by(1)));
+}
+
+// A file deleted and created again has a new life; its new handle never keeps the old create.
+#[test]
+fn new_life_forgets() {
+    let mut operation = claiming(claim());
+    let old = HandleIdentity::File(FileIdentity::Committed { life_id: id(8) });
+    let replaced = LiveHandle {
+        exclusive_create: Some(created_by(1)),
+        ..live("a.txt", old)
+    };
+    let row = Value::from(VfsHandleRow::Live(replaced).to_bytes().unwrap());
+    let live = written_live(operation.next(IoResult::Values(vec![Some(row)])));
+    assert_eq!(live.identity, claim().identity);
+    assert_eq!(live.exclusive_create, None);
+    let Ok(Next::Done(allocated)) = operation.next(IoResult::Done) else {
+        panic!("expected the new allocation");
+    };
+    assert!(allocated.created);
+    assert_eq!(allocated.exclusive_create, None);
+}
+
 #[test]
 fn claim_refuses_change() {
     let mut operation = ClaimHandleOperation::new(claim(), 11, 50);
@@ -389,6 +476,7 @@ fn allocation_syncs_first() {
         handle_id: 1,
         cookie_id: 3,
         created: true,
+        exclusive_create: None,
     };
     // The id leaves only after a sync, and the permit goes after the outcome.
     assert_eq!(

@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind, NfsMountBinding,
-    NfsMountTarget,
+    BucketScope, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity, HandleKind,
+    NfsMountBinding, NfsMountTarget,
 };
 use aruna_core::vfs_effects::{InstanceSummary, ShareMode, VfsProtocol};
 use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
@@ -56,6 +56,8 @@ pub(super) struct Claimed {
     pub handle_id: u64,
     pub cookie_id: u64,
     pub probe: Probe,
+    /// The exclusive create the handle row keeps.
+    pub exclusive_create: Option<ExclusiveCreate>,
 }
 
 /// The bucket and incarnation every handle of a binding belongs to.
@@ -509,12 +511,14 @@ impl ArunaNfsBackend {
             key: key.to_string(),
             identity: probe.identity.clone(),
             mode: display_mode(binding, probe.kind),
+            exclusive_create: None,
         };
         let allocation = drive(AllocateHandleOperation::new(claim), &self.context).await?;
         Ok(Claimed {
             handle_id: allocation.handle_id,
             cookie_id: allocation.cookie_id,
             probe,
+            exclusive_create: allocation.exclusive_create,
         })
     }
 

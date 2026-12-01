@@ -23,7 +23,8 @@ use aruna_core::structs::storage::blob::{
     BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, VersionKey,
 };
 use aruna_core::structs::storage::vfs::{
-    BucketScope, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind, StageOwner, StageScope,
+    BucketScope, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity, HandleKind,
+    StageOwner, StageScope,
 };
 use aruna_core::types::Key;
 use aruna_core::vfs_effects::{
@@ -110,6 +111,8 @@ pub struct VfsOpenOperation {
     witnessing: bool,
     /// The directory's own witness, the same for every caller whatever child admits them.
     canonical: Option<DirectoryWitness>,
+    /// Kept with the handle of a file this open creates.
+    exclusive_create: Option<ExclusiveCreate>,
 }
 
 impl VfsOpenOperation {
@@ -134,7 +137,14 @@ impl VfsOpenOperation {
             probe_more: false,
             witnessing: false,
             canonical: None,
+            exclusive_create: None,
         }
+    }
+
+    /// Keeps the NFS exclusive create with the handle of a file this open creates.
+    pub fn with_exclusive_create(mut self, exclusive: Option<ExclusiveCreate>) -> Self {
+        self.exclusive_create = exclusive;
+        self
     }
 
     fn call(&mut self, step: OpenStep, call: IoCall) -> OpenTurn {
@@ -401,6 +411,7 @@ impl VfsOpenOperation {
             key: self.input.key.clone(),
             identity: self.identity.clone().ok_or(VfsError::NotFound)?,
             mode: self.input.mode,
+            exclusive_create: self.exclusive_create.filter(|_| created),
         };
         let claim = ClaimHandleOperation::new(claim, change, self.now_ms);
         let seed = self.input.open_id.to_bytes();

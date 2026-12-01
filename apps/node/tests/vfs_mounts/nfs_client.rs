@@ -344,6 +344,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NfsClient<S> {
         name: &str,
         mode: Share,
     ) -> TestResult<(Stateid, Vec<u8>)> {
+        self.open_with(parent, name, mode, None).await
+    }
+
+    /// Creates `name` in `parent` with EXCLUSIVE4 under `verifier`, as a retry sends it again.
+    pub(crate) async fn create_exclusive(
+        &mut self,
+        parent: &[u8],
+        name: &str,
+        verifier: [u8; 8],
+    ) -> TestResult<(Stateid, Vec<u8>)> {
+        self.open_with(parent, name, CREATOR, Some(verifier)).await
+    }
+
+    async fn open_with(
+        &mut self,
+        parent: &[u8],
+        name: &str,
+        mode: Share,
+        verifier: Option<[u8; 8]>,
+    ) -> TestResult<(Stateid, Vec<u8>)> {
         let owner = ulid::Ulid::generate().to_bytes();
         let compound = self.sequenced().putfh(parent);
         let compound = compound.op(NfsOp4::Open, |ops| {
@@ -352,10 +372,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NfsClient<S> {
             }
             ops.put_u64(0);
             ops.put_opaque(&owner);
-            // OPEN4_CREATE with UNCHECKED4 and no attributes, or OPEN4_NOCREATE.
-            let create: &[u32] = if mode.create { &[1, 0, 0, 0] } else { &[0] };
-            for value in create {
-                ops.put_u32(*value);
+            // OPEN4_CREATE with EXCLUSIVE4 and its verifier, or with UNCHECKED4 and no
+            // attributes, or OPEN4_NOCREATE.
+            match (mode.create, verifier) {
+                (true, Some(verifier)) => {
+                    ops.put_u32(1);
+                    ops.put_u32(2);
+                    ops.put_fixed(&verifier);
+                }
+                (true, None) => {
+                    for value in [1, 0, 0, 0] {
+                        ops.put_u32(value);
+                    }
+                }
+                (false, _) => ops.put_u32(0),
             }
             ops.put_u32(0);
             ops.put_string(name);

@@ -92,6 +92,7 @@ async fn table_bucket_scenario() -> TestResult<()> {
         let location = tables_are_created(&seed, &tenant).await?;
         run_step("s3_writes_confined", s3_writes_confined(&tenant, &location)).await?;
         run_step("commits_move_pointer", commits_move_pointer(&seed, &tenant)).await?;
+        run_step("stale_drop_refused", stale_drop_refused(&seed, &tenant)).await?;
         let missing = missing_files_refused(&seed, &tenant, &location);
         run_step("missing_files_refused", missing).await?;
         run_step(
@@ -105,6 +106,8 @@ async fn table_bucket_scenario() -> TestResult<()> {
         )
         .await?;
         run_step("files_round_trip", files_round_trip(&seed, &tenant)).await?;
+        let partitioned = partitioned_import_refused(&seed, &tenant);
+        run_step("partitioned_import_refused", partitioned).await?;
         run_step("strangers_are_refused", strangers_are_refused(&seed)).await?;
         run_step(
             "policies_deny_catalog",
@@ -283,6 +286,40 @@ async fn files_round_trip(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
         let (status, error) = call(seed, token, (Method::DELETE, &path), None).await?;
         assert_eq!(status, StatusCode::NO_CONTENT, "{table}: {error}");
     }
+    let (status, error) = call(seed, token, (Method::DELETE, &namespace), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    Ok(())
+}
+
+/// An append to a partitioned table is refused before its converted data file is stored.
+async fn partitioned_import_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let token = tenant.token.as_str();
+    let namespace = format!("{CATALOG}/namespaces/layouts");
+    let body = json!({ "namespace": ["layouts"] });
+    let path = format!("{CATALOG}/namespaces");
+    let (status, error) = call(seed, token, (Method::POST, &path), Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{error}");
+    let spec = json!({ "spec-id": 0, "fields": [
+        { "source-id": 2, "field-id": 1000, "name": "site", "transform": "identity" }
+    ]});
+    let body = json!({ "name": "by_site", "schema": schema(), "partition-spec": spec });
+    let tables = format!("{namespace}/tables");
+    let (status, created) = call(seed, token, (Method::POST, &tables), Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let location = created["metadata"]["location"]
+        .as_str()
+        .ok_or("no location")?;
+    let root = location.strip_prefix("s3://lake/").ok_or("no table root")?;
+    let import = format!("/data/buckets/{LAKE}/tables/layouts/by_site/import");
+    let file = ("sites.csv", b"id,site\n1,north\n".to_vec());
+    let append = [("options", json!({ "mode": "append" }))];
+    let (status, error) = upload(seed, token, &import, file, &append).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let listed = (tenant.s3.list_objects_v2().bucket(LAKE)).prefix(format!("{root}/data/"));
+    assert_eq!(listed.send().await?.key_count(), Some(0));
+    let table = format!("{tables}/by_site");
+    let (status, error) = call(seed, token, (Method::DELETE, &table), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     let (status, error) = call(seed, token, (Method::DELETE, &namespace), None).await?;
     assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     Ok(())
@@ -518,6 +555,33 @@ async fn commits_move_pointer(seed: &SeedNode, tenant: &Tenant) -> TestResult<()
     let moved = json!({ "updates": [{ "action": "set-location", "location": "s3://other/t" }] });
     let (status, _) = call(seed, &tenant.token, (Method::POST, &path), Some(moved)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+/// A drop naming a table that was replaced meanwhile is refused and leaves the replacement.
+async fn stale_drop_refused(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let token = tenant.token.as_str();
+    let tables = format!("{CATALOG}/namespaces/sensors/tables");
+    let table = format!("{tables}/scratch");
+    let body = json!({ "name": "scratch", "schema": schema() });
+    let (status, first) = call(seed, token, (Method::POST, &tables), Some(body.clone())).await?;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first = first["metadata"]["table-uuid"].as_str().ok_or("no uuid")?;
+    let named = |uuid: &str| format!("{table}?expectedTableUuid={uuid}");
+    let (status, error) = call(seed, token, (Method::DELETE, &named(first)), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    let (status, second) = call(seed, token, (Method::POST, &tables), Some(body)).await?;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    let second = second["metadata"]["table-uuid"].as_str().ok_or("no uuid")?;
+    assert_ne!(first, second);
+    let (status, error) = call(seed, token, (Method::DELETE, &named(first)), None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(error["error"]["type"], "CommitFailedException");
+    let (status, loaded) = call(seed, token, (Method::GET, &table), None).await?;
+    assert_eq!(status, StatusCode::OK, "{loaded}");
+    assert_eq!(loaded["metadata"]["table-uuid"], second);
+    let (status, error) = call(seed, token, (Method::DELETE, &table), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
     Ok(())
 }
 

@@ -164,6 +164,7 @@ fn publish_receipt_advances() {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: None,
     };
     let turn = operation.next(IoResult::Values(vec![
         row(&VfsHandleRow::Live(file.clone())),

@@ -103,6 +103,8 @@ pub struct TokenQuery {
 pub struct ListUsersQuery {
     pub limit: Option<usize>,
     pub start_after: Option<String>,
+    /// Keeps users whose name, user id or any attribute value contains this text.
+    pub q: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -1133,12 +1135,15 @@ request policies are evaluated as well and may deny a read the role grant alone 
 - Every entry is the full user document including its attributes.
 - Pagination is cursor based: `next_start_after` repeats the last returned user id, and its absence
   means the end of the listing was reached.
+- `q` keeps only users whose name, user id or any attribute value contains it, ignoring case.
+  Private names and attributes such as email addresses match too. A blank `q` lists every user.
 
 **Limits**
 - `limit` defaults to 100 and is clamped into 1 to 1000."#,
     params(
         ("limit" = Option<usize>, Query, description = "Page size; defaults to 100 and is clamped into 1 to 1000"),
-        ("start_after" = Option<String>, Query, description = "Exclusive cursor: the `next_start_after` of the previous page; omit it to start at the first user")
+        ("start_after" = Option<String>, Query, description = "Exclusive cursor: the `next_start_after` of the previous page; omit it to start at the first user"),
+        ("q" = Option<String>, Query, description = "Case-insensitive text matched against each user's name, user id and attribute values, private ones included; blank or omitted lists every user")
     ),
     responses(
         (
@@ -1190,6 +1195,7 @@ pub async fn list_users(
             self_realm_id: realm_id,
             limit,
             start_after: query.start_after,
+            query: query.q,
         }),
         &state.get_ctx(),
     )

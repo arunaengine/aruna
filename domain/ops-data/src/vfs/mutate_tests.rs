@@ -75,6 +75,7 @@ fn handle_row(kind: HandleKind) -> Value {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: None,
     };
     Value::from(VfsHandleRow::Live(live).to_bytes().unwrap())
 }
@@ -491,6 +492,7 @@ fn replaced_rows(token: Option<Value>) -> Vec<Option<Value>> {
         attribute_change: 1,
         cookie_id: 9,
         detached: None,
+        exclusive_create: None,
     };
     let handle = Value::from(VfsHandleRow::Live(live).to_bytes().unwrap());
     vec![

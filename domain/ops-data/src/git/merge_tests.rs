@@ -197,6 +197,33 @@ fn outer_merge_resolves() {
     assert_eq!(answer, Ok(Next::Done(merged)));
 }
 
+/// An outer merge of the draft that expects `seen` as the draft's head, stepped to its resolve.
+fn expecting(seen: &str) -> MergeOperation {
+    let mut run = merge(&git_node(), &auth(), id(), "draft", "main", options(None))
+        .with_expected_source(Some(seen.to_string()));
+    assert!(asks_child(&run.first()));
+    let refs = [("refs/heads/main", "target"), (DRAFT, "moved")];
+    assert!(asks_child(&run.next(opened(&refs))));
+    run
+}
+
+// A draft that moved while main stayed put refuses the merge before anything is written.
+#[test]
+fn stale_source_refused() {
+    let mut run = expecting("seen");
+    let moved = child(Ok::<_, GitError>("moved".to_string()));
+    assert_eq!(run.next(moved), Err(GitError::Stale));
+    assert_eq!(run.step, MergeStep::Resolve);
+}
+
+#[test]
+fn current_source_merges() {
+    let mut run = expecting("moved");
+    let moved = child(Ok::<_, GitError>("moved".to_string()));
+    assert!(asks_child(&run.next(moved)));
+    assert_eq!(run.step, MergeStep::Merge);
+}
+
 #[test]
 fn snapshot_branch_refused() {
     let mut run = into(&[], "aruna", None);

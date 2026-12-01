@@ -48,11 +48,14 @@ pub struct EditDraft {
 }
 
 #[derive(Deserialize, ToSchema)]
-#[schema(example = json!({"into":"main","message":"Merge the new assay"}))]
+#[schema(example = json!({"into":"main","message":"Merge the new assay","expected_source":"0d3f2c9a5b7e41c8a6f0e2d4b9c1a7e5f3d8b2c6"}))]
 pub struct MergeBranch {
     /// Target branch, usually `main`.
     pub into: String,
     pub message: Option<String>,
+    /// Expected head version of the source branch; a moved source is refused with 412.
+    #[serde(default)]
+    pub expected_source: Option<String>,
 }
 
 fn merge_view(merged: Merged) -> MergeView {
@@ -218,7 +221,7 @@ pub async fn edit(
 
 #[utoipa::path(post, path = "/metadata/{document_id}/branches/{name}/merge", tag = "metadata/versions",
     security(("bearer_auth" = [])), summary = "Merge a branch",
-    description = "Merges a branch into another branch, usually `main`.\n\n**Authentication**: realm bearer token with WRITE on the metadata document.\n\n**Behavior**: a merge into `main` also updates the live metadata document, as a push to main does. When both branches changed the same metadata property to different values, or the same non-metadata file, nothing changes and 409 lists them; edit the branch to the wanted values and merge again. `If-Match` names the expected head of the target branch.",
+    description = "Merges a branch into another branch, usually `main`.\n\n**Authentication**: realm bearer token with WRITE on the metadata document.\n\n**Behavior**: a merge into `main` also updates the live metadata document, as a push to main does. When both branches changed the same metadata property to different values, or the same non-metadata file, nothing changes and 409 lists them; edit the branch to the wanted values and merge again. `If-Match` names the expected head of the target branch and `expected_source` the expected head of the source branch; 412 when either moved.",
     params(("document_id" = String, Path, description = "Metadata document ID"),
            ("name" = String, Path, description = "URL-encoded source branch name"),
            ("If-Match" = Option<String>, Header, description = "Expected head version of the target branch")),
@@ -228,7 +231,7 @@ pub async fn edit(
               (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 409, description = "Conflicting properties or files", body = MergeConflictView),
-              (status = 412, description = "The target branch moved")))]
+              (status = 412, description = "The source or target branch moved")))]
 pub async fn merge(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
@@ -246,7 +249,8 @@ pub async fn merge(
             message: request.message,
             expected: expected(&headers),
         },
-    );
+    )
+    .with_expected_source(request.expected_source);
     let result = drive(merge, &state.get_ctx()).await;
     Ok(match result {
         Ok(merged) => Json(merge_view(merged)).into_response(),

@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::structs::storage::vfs::{
-    DetachReason, DirectoryWitness, FileIdentity, HandleIdentity, HandleKind, NfsMountBinding,
-    NfsStageRecord, StageBase, StageDisposition, StageOwner,
+    DetachReason, DirectoryWitness, ExclusiveCreate, FileIdentity, HandleIdentity, HandleKind,
+    NfsMountBinding, NfsStageRecord, StageBase, StageDisposition, StageOwner,
 };
 use aruna_core::vfs_effects::{
     ByteLock, ByteRange, InstanceSummary, ReadLockCheck, VfsFailure, VfsProtocol,
@@ -59,6 +59,19 @@ pub(super) fn replay_matches(
 ) -> Result<(), NfsStat4> {
     match current {
         Ok(current) if current == expected => Ok(()),
+        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
+        Err(error) => Err(status_of(error)),
+    }
+}
+
+/// An exclusive create that found its name taken is a retry only when the handle row keeps
+/// the same binding and verifier; any other file is a different one.
+pub(super) fn replayed_create(
+    expected: ExclusiveCreate,
+    claimed: Result<(ObjectRef, Option<ExclusiveCreate>), VfsError>,
+) -> Result<ObjectRef, NfsStat4> {
+    match claimed {
+        Ok((object, kept)) if kept == Some(expected) => Ok(object),
         Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
         Err(error) => Err(status_of(error)),
     }
@@ -958,6 +971,8 @@ impl ArunaNfsBackend {
             CreateMode::Exclusive(verifier) => Some(verifier),
             CreateMode::Unchecked | CreateMode::Guarded => None,
         };
+        let mount_id = binding.mount_id;
+        let exclusive = verifier.map(|verifier| ExclusiveCreate { mount_id, verifier });
         let remembered = (binding.mount_id, key.clone());
         let replay = self
             .tables
@@ -998,10 +1013,32 @@ impl ArunaNfsBackend {
             mount_id: binding.mount_id,
             stage_scope: stage_scope(&binding.access_key),
         };
-        let opened = drive(VfsOpenOperation::new(input), &self.context).await;
-        let opened = opened.map_err(status_of)?;
+        let open = VfsOpenOperation::new(input).with_exclusive_create(exclusive);
+        let opened = match (drive(open, &self.context).await, exclusive) {
+            // After a restart only the handle row still knows which create made the file.
+            (Err(VfsError::Exists), Some(expected)) => {
+                let claimed = self.claim(binding, &key, Some(HandleKind::File)).await;
+                let claimed = claimed.map(|claimed| {
+                    let object = self.object_ref(binding, claimed.handle_id);
+                    (object, claimed.exclusive_create)
+                });
+                let object = replayed_create(expected, claimed)?;
+                let kept = (expected.verifier, object);
+                self.tables.lock().exclusive.insert(remembered, kept);
+                return Ok(CreateReply {
+                    object,
+                    created: false,
+                    change: ChangeInfo {
+                        atomic: false,
+                        before,
+                        after: before,
+                    },
+                });
+            }
+            (opened, _) => opened.map_err(status_of)?,
+        };
         let settled = self
-            .settle_create(binding, (&key, open_id, share), &opened, change)
+            .settle_create(binding, (&key, open_id, share), &opened, change, exclusive)
             .await;
         let (object, slot) = match settled {
             Ok(settled) => settled,
@@ -1044,6 +1081,7 @@ impl ArunaNfsBackend {
         (key, open_id, share): (&str, Ulid, &ShareRequest),
         opened: &OpenResult,
         change: &AttributeChange,
+        exclusive: Option<ExclusiveCreate>,
     ) -> Result<(ObjectRef, OpenSlot), NfsStat4> {
         let modes = (share.access | share::WRITE, share.deny);
         let handle_id = match opened.handle {
@@ -1054,6 +1092,7 @@ impl ArunaNfsBackend {
                     key: key.to_string(),
                     identity: opened.identity.clone(),
                     mode: display_mode(binding, HandleKind::File),
+                    exclusive_create: exclusive.filter(|_| opened.created),
                 };
                 let allocated = drive(AllocateHandleOperation::new(claim), &self.context).await;
                 allocated.map_err(status_of)?.handle_id
