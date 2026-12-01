@@ -285,3 +285,128 @@ async fn registers_with_userinfo() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn admin_keeps_email() {
+    // The initial administrator keeps the address the provider verified and can get emails.
+    use crate::auth::{OidcIdentity, UnrestrictedAuth};
+    use crate::routes::emails::{EmailRequest, set_email};
+    use aruna_core::document::DocumentTarget;
+    use aruna_core::effects::{Effect, StorageEffect};
+    use aruna_core::handle::Handle;
+    use aruna_core::onboarding::{
+        OnboardingMode, OnboardingPurpose, OnboardingSecret, OnboardingSecretRecord,
+    };
+    use aruna_core::structs::execution::email::{RealmEmailProfile, SmtpTls};
+    use aruna_core::structs::identity::auth::AuthContext;
+    use aruna_ops_identity::document_repository::GetConfigOperation;
+    use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+    use axum::Json;
+    use axum::response::IntoResponse;
+
+    let (_dir, storage) = crate::tests::routes::test_storage();
+    let context = Arc::new(aruna_runner::testing::test_context(storage));
+    let realm_key = generate_signing_key();
+    let realm_id = RealmId::from_bytes(realm_key.verifying_key().to_bytes());
+    let node_id = iroh::SecretKey::generate().public();
+    let actor = Actor {
+        node_id,
+        user_id: UserId::nil(realm_id),
+        realm_id,
+    };
+    drive(
+        CreateRealmOperation::new(CreateRealmConfig {
+            actor: actor.clone(),
+            realm_description: "Realm".to_string(),
+            oidc_providers: Vec::new(),
+            node_location: None,
+            node_weight: None,
+            node_labels: Default::default(),
+        }),
+        &context,
+    )
+    .await
+    .unwrap();
+    let mut config = drive(GetConfigOperation::new(realm_id), &context)
+        .await
+        .unwrap();
+    config.email = Some(RealmEmailProfile {
+        revision: Ulid::generate(),
+        host: "smtp.example.org".to_string(),
+        port: None,
+        tls: SmtpTls::Starttls,
+        username: None,
+        from: "aruna@example.org".to_string(),
+        password: None,
+        changed_by: actor.user_id,
+        changed_at_ms: 1,
+    });
+    let target = DocumentTarget::RealmConfig { realm_id };
+    let write = StorageEffect::Write {
+        key_space: target.storage_keyspace().to_string(),
+        key: target.storage_key(),
+        value: config.to_bytes(&actor).unwrap().into(),
+        txn_id: None,
+    };
+    context
+        .storage_handle
+        .send_effect(Effect::Storage(write))
+        .await;
+    let enrollment_id = Ulid::generate();
+    let secret = OnboardingSecret {
+        seed_url: "http://127.0.0.1:3000".to_string(),
+        enrollment_id,
+        secret: [11u8; 32],
+        mode: OnboardingMode::Server,
+        realm_id,
+        purpose: OnboardingPurpose::InitialAdministrator,
+    };
+    let record = OnboardingSecretRecord {
+        enrollment_id,
+        secret_hash: secret.secret_hash(),
+        mode: OnboardingMode::Server,
+        purpose: OnboardingPurpose::InitialAdministrator,
+        expires_at: u64::MAX,
+        claimed_node_id: None,
+    };
+    let create = CreateSecretOperation::new(CreateSecretInput { record });
+    drive(create, &context).await.unwrap();
+    let state = Arc::new(
+        crate::server::state::ServerState::new(
+            context.clone(),
+            realm_id,
+            node_id,
+            NodeCapabilities::management_node(realm_key).unwrap(),
+            true,
+            None,
+            aruna_runner::jobs::runtime::JobsRuntime::new(),
+        )
+        .await,
+    );
+
+    let identity = OidcIdentity {
+        issuer: "https://idp.example".to_string(),
+        subject_id: "first-admin".to_string(),
+        display_name: Some("Ada".to_string()),
+        auth_time: None,
+        email: Some("ada@example.org".to_string()),
+        verified_email: Some("ada@example.org".to_string()),
+    };
+    let user_id = UserId::local(Ulid::generate(), realm_id);
+    let encoded = secret.encode().unwrap();
+    let admin = super::register_admin(&state, encoded, identity, user_id, "Ada".to_string())
+        .await
+        .unwrap();
+    let auth = AuthContext {
+        user_id: admin.user_id,
+        realm_id,
+        path_restrictions: None,
+        session: None,
+    };
+    let request = Json(EmailRequest {
+        address: "ada@example.org".to_string(),
+        categories: ["share.upload".to_string()].into(),
+    });
+    let set = set_email(State(state), UnrestrictedAuth(auth), request).await;
+    assert_eq!(set.unwrap().into_response().status(), StatusCode::OK);
+}
