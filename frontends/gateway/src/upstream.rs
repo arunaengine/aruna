@@ -116,13 +116,10 @@ impl Upstream {
             };
             match response.status() {
                 StatusCode::NOT_FOUND => {}
-                status if status.is_success() => {
-                    let decision = response
-                        .json::<Decision>()
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    return Ok(Some(Answer { decision, node }));
-                }
+                status if status.is_success() => match response.json::<Decision>().await {
+                    Ok(decision) => return Ok(Some(Answer { decision, node })),
+                    Err(error) => failure = Some(error.to_string()),
+                },
                 status => failure = Some(format!("unexpected status {status}")),
             }
         }
