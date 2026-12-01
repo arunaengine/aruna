@@ -95,8 +95,8 @@ impl PresenceSnapshot {
 
 type RefreshAnswer = Option<Result<Vec<DhtEntry>, String>>;
 
-/// One realm's refresh. Its answer, also an empty or failed one, serves readers for
-/// `PRESENCE_FRESH` after it finished, so a fruitless lookup is not repeated back to back.
+/// One realm's refresh. A failed answer serves readers for `PRESENCE_FRESH` after
+/// it finished, so a failing lookup is not repeated back to back.
 struct RefreshState {
     send: watch::Sender<RefreshAnswer>,
     finished: Option<Instant>,
@@ -221,13 +221,15 @@ impl RealmPresenceCache {
         self.refreshing.lock().remove(&realm_id);
     }
 
-    /// Keeps an answered refresh for reuse; one that ended without an answer is forgotten.
+    /// Keeps a failed refresh briefly for `PRESENCE_FRESH`; successful and cancelled
+    /// refreshes clear the slot so fresh snapshots or newly announced peers are served
+    /// right away.
     fn finish(&self, realm_id: RealmId, now: Instant) {
         let mut refreshing = self.refreshing.lock();
         let Some(slot) = refreshing.get_mut(&realm_id) else {
             return;
         };
-        if slot.send.borrow().is_some() {
+        if matches!(&*slot.send.borrow(), Some(Err(_))) {
             slot.finished = Some(now);
         } else {
             refreshing.remove(&realm_id);
@@ -566,7 +568,7 @@ async fn run_get(
     }
 }
 
-/// Fresh reads join one refresh or reuse the answer of one that just finished. Fan-out can use
+/// Fresh reads join an in-flight refresh or reuse one that just failed. Fan-out can use
 /// active candidates from a stale snapshot.
 async fn serve_presence(
     ctx: &NetEffectContext,
@@ -1103,8 +1105,8 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reuses_empty_answer() {
-        // A lookup that found nobody is not repeated back to back by fresh readers.
+    async fn skips_empty_refresh() {
+        // An empty refresh clears the slot so a peer announced right after is not hidden.
         let cache = RealmPresenceCache::default();
         let tasks = TaskTracker::new();
         let shutdown = CancellationToken::new();
@@ -1121,17 +1123,6 @@ mod tests {
         tasks.close();
         tasks.wait().await;
 
-        tokio::time::advance(PRESENCE_FRESH).await;
-        let PresenceServe::Stale {
-            refresh: false,
-            pending,
-            ..
-        } = cache.claim_slot(realm_id, Instant::now(), Vec::new())
-        else {
-            panic!("expected the finished empty answer");
-        };
-        assert_eq!(*pending.borrow(), Some(Ok(Vec::new())));
-        tokio::time::advance(Duration::from_secs(1)).await;
         assert!(matches!(
             cache.claim_slot(realm_id, Instant::now(), Vec::new()),
             PresenceServe::Stale { refresh: true, .. }
