@@ -617,6 +617,10 @@ struct ChildSummary {
     stdout: Option<String>,
     stderr: Option<String>,
     outputs: Vec<OutputObject>,
+    /// The child job ended as a failure, whatever its exit code says.
+    failed: bool,
+    /// Why the child job failed, as its result or record states it.
+    error: Option<String>,
 }
 
 impl ChildSummary {
@@ -639,6 +643,10 @@ impl ChildSummary {
                 .and_then(|result| result.stderr.as_ref())
                 .map(|tail| tail.as_str().to_owned()),
             outputs: projection.outputs.as_slice().to_vec(),
+            failed: projection.state == LogicalJobState::Failed,
+            error: result
+                .and_then(|result| result.message.as_ref())
+                .map(|message| message.as_str().to_owned()),
         }
     }
 
@@ -664,6 +672,8 @@ impl ChildSummary {
             stdout,
             stderr,
             outputs,
+            failed: record.state == JobState::Failed,
+            error: (record.last_error.as_ref()).map(|error| error.message.clone()),
         }
     }
 }
@@ -1434,6 +1444,21 @@ impl RunTaskOperation {
                 .cloned()
                 .unwrap_or_else(|| fallback.cloned().unwrap_or_default().into_bytes())
         };
+        // A failed child that left no exit code of its own ran no script to its end.
+        if summary.failed && (!files.contains_key("exit") || exit_code == Some(0)) {
+            let error = (summary.error.clone()).unwrap_or_else(|| "the child job failed".into());
+            let mut task = self.record(RunState::Failed);
+            task.child_job_id = Some(summary.job_id);
+            task.error = Some(error.clone());
+            task.finished_at_ms = Some(self.now_ms);
+            let finished = TaskFinished {
+                exit_code: exit_code.filter(|code| *code != 0),
+                error: Some(error),
+                retryable: false,
+                ..TaskFinished::default()
+            };
+            return self.change(task, TaskStep::Finished(Box::new(finished)));
+        }
         let manifest_raw = files
             .get("manifest")
             .map(|bytes| String::from_utf8_lossy(bytes));

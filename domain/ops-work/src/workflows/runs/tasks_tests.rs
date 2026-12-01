@@ -307,3 +307,54 @@ fn reads_remote_outputs() {
         assert_eq!(next_page, expected_next);
     }
 }
+
+// A child job that failed before its script wrote an exit code ends the task with the job's own
+// error; the exit code 0 of the wrapper never turns it into a success without outputs.
+#[test]
+fn reports_failed_child() {
+    use aruna_core::structs::execution::job::family::{PhysicalExecutionResult, ResultMessage};
+
+    let fixture = Family::new([1; 32]);
+    let executor = node(2);
+    let mut ran = projection(&fixture, executor, Vec::new());
+    ran.state = LogicalJobState::Failed;
+    ran.executions[0].state = PhysicalExecutionState::Failed;
+    ran.executions[0].result = Some(PhysicalExecutionResult {
+        exit_code: Some(0),
+        output_digest: None,
+        message: Some(ResultMessage::new("input staging failed".into()).unwrap()),
+        stdout: None,
+        stderr: None,
+    });
+    let summary = ChildSummary::from_projection(&ran);
+    assert!(summary.failed);
+    assert_eq!(summary.error.as_deref(), Some("input staging failed"));
+
+    for files in [
+        BTreeMap::new(),
+        BTreeMap::from([("exit".to_owned(), b"0\n".to_vec())]),
+    ] {
+        let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+        let summary = ChildSummary::from_projection(&ran);
+        let _ = task.collected(summary, files).unwrap();
+        let TaskStep::Finished(ref finished) = task.step else {
+            panic!("expected a finished task, got {:?}", task.step);
+        };
+        assert_eq!(finished.error.as_deref(), Some("input staging failed"));
+        assert!(!finished.retryable);
+        assert_eq!(finished.exit_code, None);
+        assert!(finished.outputs.is_empty());
+    }
+
+    // The script's own non-zero exit code still counts as the task's result.
+    let mut task = RunTaskOperation::new(sample_run(), ingress(), Box::new(start_task()));
+    let files = BTreeMap::from([("exit".to_owned(), b"3\n".to_vec())]);
+    let _ = task.collected(summary, files).unwrap();
+    let TaskStep::Finished(ref finished) = task.step else {
+        panic!("expected a finished task, got {:?}", task.step);
+    };
+    assert_eq!(
+        (finished.exit_code, finished.error.as_deref()),
+        (Some(3), None)
+    );
+}
