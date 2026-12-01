@@ -93,6 +93,9 @@ fn import_refused(error: ImportError) -> ServerError {
             ServerError::Refused(StatusCode::FORBIDDEN, "import_denied", message)
         }
         ImportError::NoBucket => ServerError::NotFound,
+        ImportError::OtherNode => {
+            ServerError::Refused(StatusCode::CONFLICT, "import_other_node", message)
+        }
         ImportError::Conflict => {
             ServerError::Refused(StatusCode::CONFLICT, "import_conflict", message)
         }
@@ -375,14 +378,16 @@ async fn pull_artifact(
 - The caller needs WRITE on the destination bucket and metadata path, and the deny-only policies
   of operation `federation.import` must allow it.
 - The intent names this realm's current descriptor digest, the caller, the destination, the size
-  limit and the nonce, and lives 24 hours. It is not renewable."#,
+  limit and the nonce, and lives 24 hours. It is not renewable.
+- The destination names this node, which holds the bucket. Only this node accepts the push and
+  the import of the intent; another node answers 409 with code `import_other_node`."#,
     request_body(
         content = ImportIntentRequest,
         example = json!({ "group_id": "01JGR0VP0123456789ABCDEFGH", "bucket": "lab", "prefix": "imports", "metadata_path": "datasets/run", "max_bytes": 1073741824, "nonce": "<hex sha256 of the browser secret>" })
     ),
     responses(
         (status = 200, description = "The signed import intent", body = serde_json::Value,
-            example = json!({ "payload": { "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], "descriptor_digest": "<hex>", "principal": { "user_ulid": "01JDNA0123456789ABCDEFGHJK", "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }, "destination": { "group_id": "01JGR0VP0123456789ABCDEFGH", "bucket": "lab", "prefix": "imports", "metadata_path": "datasets/run" }, "max_bytes": 1073741824, "nonce": "<hex>", "issued_at": 1791000000, "expires_at": 1791086400, "intent_id": "01J1NTENT0123456789ABCDEFG" }, "signer": "Realm", "signature": "<hex>" })),
+            example = json!({ "payload": { "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31], "descriptor_digest": "<hex>", "principal": { "user_ulid": "01JDNA0123456789ABCDEFGHJK", "realm_id": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }, "destination": { "node_id": "1f2e3d4c5b6a79880f1e2d3c4b5a69780f1e2d3c4b5a69780f1e2d3c4b5a6978", "group_id": "01JGR0VP0123456789ABCDEFGH", "bucket": "lab", "prefix": "imports", "metadata_path": "datasets/run" }, "max_bytes": 1073741824, "nonce": "<hex>", "issued_at": 1791000000, "expires_at": 1791086400, "intent_id": "01J1NTENT0123456789ABCDEFG" }, "signer": "Realm", "signature": "<hex>" })),
         (status = 400, description = "A malformed nonce, id, bucket, prefix or path", body = ErrorResponse),
         (status = 403, description = "WRITE or a policy denied the import (code `import_denied`), or federation is not set up (code `federation_disabled`)", body = ErrorResponse),
         (status = 404, description = "The destination bucket does not exist", body = ErrorResponse)
@@ -412,6 +417,7 @@ pub async fn create_intent(
     };
     let metadata = parse_import_metadata(metadata, limits.key_bytes)?;
     let destination = ImportDestination {
+        node_id: state.get_node_id(),
         group_id: metadata.group_id,
         bucket: target.bucket,
         prefix: target.prefix,
@@ -449,8 +455,8 @@ pub async fn create_intent(
 binds the call to the portal that requested the intent.
 
 **Behavior**
-- The intent must name this realm's current descriptor and the secret; the grant must be signed
-  by its source realm for this intent. WRITE and the `federation.import` policies are checked
+- The intent must name this realm's current descriptor, this node and the secret; the grant must
+  be signed by its source realm for this intent. WRITE and the `federation.import` policies are checked
   again, and on every step of the import job. An intent issued before a credential cutoff of its
   principal is refused.
 - When an earlier push or pull of the same import key left an upload on this node, it is used
@@ -472,7 +478,7 @@ binds the call to the portal that requested the intent.
             example = json!({ "job_id": "01JJ0B0123456789ABCDEFGH1J", "created": true, "owner_node_url": "https://b.example.org/api/v1", "status_url": "https://b.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGH1J", "report_url": "https://b.example.org/api/v1/compute/jobs/01JJ0B0123456789ABCDEFGH1J/report" })),
         (status = 400, description = "A malformed secret", body = ErrorResponse),
         (status = 403, description = "The caller is not the intent's principal, the intent or grant was refused (code `transfer_rejected`), WRITE or a policy denied the import (code `import_denied`), or the source refused the pull (code `source_refused`)", body = ErrorResponse),
-        (status = 409, description = "The import key is bound to a different plan, or to another transfer, owner or artifact (code `import_conflict`)", body = ErrorResponse),
+        (status = 409, description = "The import key is bound to a different plan, or to another transfer, owner or artifact (code `import_conflict`), or the intent names another node of this realm (code `import_other_node`)", body = ErrorResponse),
         (status = 502, description = "The source realm could not be reached, failed or was busy (code `pull_unreachable`) or sent another artifact (code `artifact_mismatch`)", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))

@@ -399,6 +399,7 @@ mod tests {
                     descriptor_digest: String::new(),
                     principal: record.principal,
                     destination: aruna_core::transfer::ImportDestination {
+                        node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
                         group_id: Ulid::nil(),
                         bucket: "lab".to_string(),
                         prefix: String::new(),

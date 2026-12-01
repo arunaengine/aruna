@@ -56,6 +56,8 @@ pub enum ImportError {
     Unbound,
     #[error("the destination bucket does not exist")]
     NoBucket,
+    #[error("the intent names another node of this realm as the destination")]
+    OtherNode,
     #[error("the import key is bound to another transfer")]
     Conflict,
     #[error("the import waits for a fresh intent and grant")]
@@ -336,6 +338,10 @@ impl Operation for AuthorizeImportOperation {
     type Error = ImportError;
 
     fn first(&mut self) -> Result<Next<()>, ImportError> {
+        // Buckets are node-local, so another node's bucket of the same name never takes it.
+        if self.destination.node_id != self.node_id {
+            return Err(ImportError::OtherNode);
+        }
         let bucket = GetBucketOperation::new(self.destination.bucket.clone());
         Ok(Next::Call(IoCall::child(bucket)))
     }
@@ -990,6 +996,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn other_node_refused() {
+        // A push or import that reached another node of the realm stops before any read.
+        let auth = spec(Ulid::nil()).auth_context;
+        let destination = record().intent.payload.destination;
+        let other = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let mut operation = AuthorizeImportOperation::new(auth, destination, None, other);
+        assert_eq!(operation.first(), Err(ImportError::OtherNode));
+    }
+
+    #[test]
     fn import_refusals_map() {
         let mut missing = authorizing();
         let answer = missing.next(child::<BucketInfo, _>(Err(GetBucketError::NotFound)));
@@ -1236,6 +1252,7 @@ pub(crate) mod tests {
             descriptor_digest: aruna_core::handoff::descriptor_digest(&descriptor()).unwrap(),
             principal: principal(),
             destination: ImportDestination {
+                node_id: node(),
                 group_id: Ulid::from_bytes([1; 16]),
                 bucket: "lab".to_string(),
                 prefix: "imports".to_string(),

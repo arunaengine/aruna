@@ -251,6 +251,7 @@ fn intent(fixture: &Fixture, principal: UserId) -> Signed<ImportIntent> {
         descriptor_digest: descriptor_digest(descriptor).unwrap(),
         principal,
         destination: ImportDestination {
+            node_id: state.get_node_id(),
             group_id: fixture.group,
             bucket: "lab".to_string(),
             prefix: "imports".to_string(),
@@ -525,6 +526,45 @@ async fn bound_upload_confirmed() {
     )
     .await;
     assert_eq!(bound, Ok(first));
+}
+
+#[tokio::test]
+async fn other_node_refused() {
+    // Another node of the realm with a bucket of the same name stores and imports nothing.
+    let fixture = fixture(true).await;
+    let mut payload = intent(&fixture, fixture.user).payload;
+    payload.destination.node_id = iroh::SecretKey::from_bytes(&[44; 32]).public();
+    let elsewhere = Signed::sign(payload, fixture.state.node_capabilities()).unwrap();
+    let grant_elsewhere = grant(&elsewhere, BODY);
+    let other = |error: Option<&ServerError>| {
+        matches!(
+            error,
+            Some(ServerError::Refused(
+                StatusCode::CONFLICT,
+                "import_other_node",
+                _
+            ))
+        )
+    };
+    let pushed = push(&fixture, &elsewhere, &grant_elsewhere).await;
+    let pushed = pushed.as_ref().err();
+    assert!(other(pushed), "{pushed:?}");
+    let key = import_key(&grant_elsewhere.payload, &elsewhere.payload.destination).unwrap();
+    let context = fixture.state.get_ctx();
+    let bound = drive(
+        BoundUploadOperation::new(fixture.user, &key),
+        context.as_ref(),
+    );
+    assert_eq!(bound.await, Ok(None), "no upload was bound");
+    let user = fixture.user;
+    let imported = import(&fixture, user, &elsewhere, &grant_elsewhere, SECRET).await;
+    let imported = imported.as_ref().err();
+    assert!(other(imported), "{imported:?}");
+
+    // The node the intent names accepts the same push.
+    let intent = intent(&fixture, fixture.user);
+    let grant = grant(&intent, BODY);
+    assert!(push(&fixture, &intent, &grant).await.is_ok());
 }
 
 #[tokio::test]

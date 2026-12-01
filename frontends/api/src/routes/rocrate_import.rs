@@ -149,7 +149,8 @@ a path-restricted delegated token are both refused.
   header `x-aruna-import-intent` and its own grant in `x-aruna-export-grant` (base64url JSON).
   Intent, grant, size and BLAKE3 are checked, and the upload belongs to the intent's principal.
   A repeated push of the same export returns the earlier upload; a push of another artifact for
-  the same import is refused with 409 and code `import_conflict`.
+  the same import is refused with 409 and code `import_conflict`. A push to another node than the
+  intent names is refused with 409 and code `import_other_node` before any byte is stored.
 - After an import used that upload, a repeated push still returns it, with `expires_at` set to
   the current time. Only a retry of that import with its idempotency key accepts it, and that
   retry returns the same job. An earlier upload that expired unused is replaced: the push stores
@@ -191,7 +192,7 @@ a path-restricted delegated token are both refused.
         ),
         (status = 400, description = "Content-Type is neither application/zip nor application/vnd.eln+zip", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm or is a path-restricted delegated token", body = ErrorResponse),
-        (status = 409, description = "A pushed export conflicts with the upload bound to its import (code `import_conflict`)", body = ErrorResponse),
+        (status = 409, description = "A pushed export conflicts with the upload bound to its import (code `import_conflict`), or its intent names another node (code `import_other_node`)", body = ErrorResponse),
         (status = 413, description = "The archive exceeds the node's direct-upload cap; the partial spool is discarded", body = ErrorResponse),
         (status = 503, description = "Upload capacity exhausted or blob storage unavailable; retryable", body = ErrorResponse)
     ),
