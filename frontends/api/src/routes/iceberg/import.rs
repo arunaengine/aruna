@@ -119,7 +119,11 @@ pub(crate) async fn import(
             let message = format!("table {namespace}.{table} does not exist");
             return Err(IcebergError::missing("NoSuchTableException", message).into());
         }
-        (Some((_, pointer)), _) => Some(current_schema(&metadata(&warehouse, pointer).await?)?),
+        (Some((_, pointer)), _) => {
+            let metadata = metadata(&warehouse, pointer).await?;
+            appendable(&metadata)?;
+            Some(current_schema(&metadata)?)
+        }
         (None, _) => None,
     };
     let task = QueryTask::ConvertTabular {
@@ -195,6 +199,31 @@ fn current_schema(metadata: &str) -> Result<String, IcebergError> {
     let schema = schemas.and_then(|all| all.iter().find(|schema| &schema["schema-id"] == current));
     let schema = schema.ok_or_else(|| internal("the table metadata names no current schema"))?;
     Ok(schema.to_string())
+}
+
+/// Refuses an append the commit could not take, before a data file is stored: imports append
+/// only to unpartitioned format version 2 tables. The commit checks the same again.
+fn appendable(metadata: &str) -> Result<(), IcebergError> {
+    let metadata: Value = serde_json::from_str(metadata).map_err(internal)?;
+    if metadata["format-version"] != 2 {
+        let message = "imports append only to format version 2 tables";
+        return Err(IcebergError::bad(message));
+    }
+    let default = &metadata["default-spec-id"];
+    let specs = metadata["partition-specs"].as_array();
+    let spec = specs.and_then(|all| all.iter().find(|spec| &spec["spec-id"] == default));
+    let fields = spec.and_then(|spec| spec["fields"].as_array());
+    // Void transforms partition nothing, as the commit's own check counts them.
+    let unpartitioned = fields.is_some_and(|fields| {
+        let void = |field: &Value| field["transform"] == "void";
+        fields.iter().all(void)
+    });
+    match unpartitioned {
+        true => Ok(()),
+        false => Err(IcebergError::bad(
+            "imports append only to unpartitioned tables",
+        )),
+    }
 }
 
 /// Creates the namespace marker; one created meanwhile by another request is used as it is.
@@ -314,5 +343,40 @@ mod tests {
             serde_json::from_str(&current_schema(&metadata.to_string()).unwrap()).unwrap();
         assert_eq!(schema["schema-id"], 1);
         assert!(current_schema(r#"{"current-schema-id": 3, "schemas": []}"#).is_err());
+    }
+
+    fn layout(version: u8, fields: Value) -> String {
+        json!({
+            "format-version": version,
+            "default-spec-id": 1,
+            "partition-specs": [
+                { "spec-id": 0, "fields": [] },
+                { "spec-id": 1, "fields": fields }
+            ]
+        })
+        .to_string()
+    }
+
+    // Only the default spec counts, and a void transform partitions nothing.
+    #[test]
+    fn unpartitioned_appends() {
+        assert!(appendable(&layout(2, json!([]))).is_ok());
+        let void = json!([{ "source-id": 1, "field-id": 1000, "name": "id", "transform": "void" }]);
+        assert!(appendable(&layout(2, void)).is_ok());
+    }
+
+    #[test]
+    fn partitioned_append_refused() {
+        let identity = json!([
+            { "source-id": 1, "field-id": 1000, "name": "id", "transform": "identity" }
+        ]);
+        let refused = appendable(&layout(2, identity)).expect_err("a partitioned table");
+        assert_eq!(refused.status, http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn version_one_refused() {
+        let refused = appendable(&layout(1, json!([]))).expect_err("a format version 1 table");
+        assert_eq!(refused.status, http::StatusCode::BAD_REQUEST);
     }
 }
