@@ -22,6 +22,9 @@ pub struct ListUsersInput {
     pub self_realm_id: RealmId,
     pub limit: usize,
     pub start_after: Option<String>,
+    /// Keeps users whose name, id or any attribute, private ones too, contains this text,
+    /// ignoring case; a blank text keeps every user.
+    pub query: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +80,8 @@ impl From<IoError> for ListUsersError {
 impl ListUsersOperation {
     pub fn new(mut input: ListUsersInput) -> Self {
         input.limit = input.limit.max(1);
+        let query = input.query.take().map(|query| query.trim().to_lowercase());
+        input.query = query.filter(|query| !query.is_empty());
         Self {
             input,
             users: Vec::new(),
@@ -84,12 +89,28 @@ impl ListUsersOperation {
     }
 
     fn page(&self, after: Option<Key>) -> IoCall {
+        let limit = self.input.limit.saturating_add(1);
+        // A search may skip most rows, so it reads larger pages.
+        let limit = match self.input.query {
+            Some(_) => limit.max(64),
+            None => limit,
+        };
         IoCall::Page {
             space: USER_KEYSPACE.to_string(),
             prefix: UserId::storage_prefix(self.input.self_realm_id),
             after,
-            limit: self.input.limit.saturating_add(1),
+            limit,
         }
+    }
+
+    fn wanted(&self, user: &User) -> bool {
+        let Some(query) = self.input.query.as_deref() else {
+            return true;
+        };
+        let found = |text: &str| text.to_lowercase().contains(query);
+        found(&user.name)
+            || found(&user.user_id.to_string())
+            || user.attributes.values().any(|value| found(value))
     }
 
     fn authorized(&mut self, event: Event) -> Result<Next<ListUsersOutput>, ListUsersError> {
@@ -152,7 +173,7 @@ impl Operation for ListUsersOperation {
                 continue;
             }
             let user = User::from_bytes(&value)?;
-            if user.user_id.realm_id == self.input.self_realm_id {
+            if user.user_id.realm_id == self.input.self_realm_id && self.wanted(&user) {
                 self.users.push(user);
             }
         }
@@ -177,6 +198,7 @@ mod pure_tests {
     use aruna_core::structs::identity::auth::{Actor, AuthContext};
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::identity::user::User;
+    use aruna_core::types::{Key, Value};
     use aruna_core::user::id::UserId;
     use ulid::Ulid;
 
@@ -203,6 +225,7 @@ mod pure_tests {
             self_realm_id: realm_id,
             limit,
             start_after,
+            query: None,
         }
     }
 
@@ -299,6 +322,122 @@ mod pure_tests {
             Ok(Next::Call(IoCall::Page { after: Some(key), .. }))
                 if key.as_ref() == start_after.to_storage_key().as_slice()
         ));
+    }
+
+    fn row(user: &User) -> (Key, Value) {
+        let realm_id = user.user_id.realm_id;
+        let bytes = user.to_bytes(&actor(realm_id, user.user_id)).unwrap();
+        (user.user_id.to_storage_key().into(), bytes.into())
+    }
+
+    /// A listing of `realm_id` searching `query`, authorized up to its first page.
+    fn searching(realm_id: RealmId, limit: usize, query: &str) -> ListUsersOperation {
+        let search = ListUsersInput {
+            query: Some(query.to_string()),
+            ..input(realm_id, limit, None)
+        };
+        let mut operation = ListUsersOperation::new(search);
+        operation.first().unwrap();
+        authorize(&mut operation).unwrap();
+        operation
+    }
+
+    fn private_user(realm_id: RealmId) -> User {
+        let mut private = user(realm_id, 2, "Ada Private");
+        let hidden = [
+            ("email", "ada@lab.example"),
+            ("profile.visibility.name", "private"),
+        ];
+        private.attributes = hidden
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        assert!(!private.field_public("name") && !private.field_public("email"));
+        private
+    }
+
+    // An admin finds users by private names and email addresses, ignoring case.
+    #[test]
+    fn search_reads_private() {
+        let realm_id = RealmId::from_bytes([8u8; 32]);
+        let private = private_user(realm_id);
+        let other = user(realm_id, 3, "bob");
+        for query in ["ada private", "ADA@LAB.example", " lab.EXAMPLE "] {
+            let mut operation = searching(realm_id, 10, query);
+            let page = IoResult::Page {
+                rows: vec![row(&private), row(&other)],
+                next: None,
+            };
+            let output = ListUsersOutput {
+                users: vec![private.clone()],
+                next_start_after: None,
+            };
+            assert_eq!(operation.next(page), Ok(Next::Done(output)), "{query}");
+        }
+    }
+
+    #[test]
+    fn search_finds_nothing() {
+        let realm_id = RealmId::from_bytes([9u8; 32]);
+        let mut operation = searching(realm_id, 10, "nobody");
+        let page = IoResult::Page {
+            rows: vec![row(&private_user(realm_id)), row(&user(realm_id, 3, "bob"))],
+            next: None,
+        };
+        let output = ListUsersOutput {
+            users: Vec::new(),
+            next_start_after: None,
+        };
+        assert_eq!(operation.next(page), Ok(Next::Done(output)));
+    }
+
+    // A search reads on past pages without matches and ends on the last user it returns.
+    #[test]
+    fn search_pages_exactly() {
+        let realm_id = RealmId::from_bytes([10u8; 32]);
+        let (first, skipped) = (user(realm_id, 2, "lab one"), user(realm_id, 3, "bob"));
+        let second = user(realm_id, 4, "Lab two");
+        let mut operation = searching(realm_id, 1, "LAB");
+        let after = Key::from(skipped.user_id.to_storage_key());
+        let page = IoResult::Page {
+            rows: vec![row(&first), row(&skipped)],
+            next: Some(after.clone()),
+        };
+        let scan = IoCall::Page {
+            space: aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+            prefix: UserId::storage_prefix(realm_id),
+            after: Some(after),
+            limit: 64,
+        };
+        assert_eq!(operation.next(page), Ok(Next::Call(scan)));
+        let page = IoResult::Page {
+            rows: vec![row(&second)],
+            next: None,
+        };
+        let output = ListUsersOutput {
+            users: vec![first.clone()],
+            next_start_after: Some(first.user_id.to_string()),
+        };
+        assert_eq!(operation.next(page), Ok(Next::Done(output)));
+    }
+
+    // A blank query lists every user with the pages of a plain listing.
+    #[test]
+    fn blank_query_lists() {
+        let realm_id = RealmId::from_bytes([11u8; 32]);
+        let mut operation = searching(realm_id, 1, "  ");
+        let bob = user(realm_id, 3, "bob");
+        let page = IoResult::Page {
+            rows: vec![row(&bob)],
+            next: None,
+        };
+        let output = ListUsersOutput {
+            users: vec![bob],
+            next_start_after: None,
+        };
+        assert_eq!(operation.next(page), Ok(Next::Done(output)));
+        let plain = ListUsersOperation::new(input(realm_id, 1, None));
+        assert_eq!(searching(realm_id, 1, "").input, plain.input);
     }
 
     #[test]

@@ -1425,6 +1425,7 @@ async fn policy_denies_reads() {
         axum::extract::Query(aruna_api::routes::access::users::ListUsersQuery {
             limit: None,
             start_after: None,
+            q: None,
         })
     };
 
