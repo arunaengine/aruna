@@ -123,7 +123,7 @@ async fn narrowed_grant_stops() {
     let base = created(&install, "").1;
     let narrowed = scoped(vec![format!("{base}/A/**")]);
     let caller = InstallCaller::new(&fixture.actor, &fixture.auth(), now);
-    let grants = SetGrants::new(caller, install.install_id, &narrowed);
+    let grants = SetGrants::new(caller, (install.install_id, None), &narrowed);
     drive(grants, &fixture.ctx).await.unwrap();
     journal(&fixture, &dataset(&install, "B/two", now)).await;
     worker(&fixture).claim(now).await.unwrap();

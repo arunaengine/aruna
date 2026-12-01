@@ -167,7 +167,7 @@ pub async fn set_grants(
     choices: &BTreeMap<String, Vec<String>>,
 ) -> Result<PluginInstall, InstallError> {
     drive(
-        SetGrants::new(caller(actor, auth), install_id, choices),
+        SetGrants::new(caller(actor, auth), (install_id, None), choices),
         ctx,
     )
     .await
@@ -182,7 +182,11 @@ pub async fn update_install(
     settings: Option<&Map<String, Value>>,
 ) -> Result<(PluginInstall, Vec<String>), InstallError> {
     let who = (caller(actor, auth), local_of(ctx));
-    drive(UpdateInstall::new(who, install_id, digest, settings), ctx).await
+    drive(
+        UpdateInstall::new(who, (install_id, None), digest, settings),
+        ctx,
+    )
+    .await
 }
 
 pub async fn pause_install(

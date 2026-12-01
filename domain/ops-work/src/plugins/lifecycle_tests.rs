@@ -10,7 +10,7 @@ use crate::plugins::grants::role_paths;
 use crate::plugins::test_support::{group_role, install_as, install_request};
 use aruna_core::structs::identity::admin_audit::AuditIndex;
 use aruna_core::structs::identity::auth::{PathRestriction, Permission as Access};
-use aruna_core::time::unix_timestamp_secs;
+use aruna_core::time::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_ops_identity::users::admin_audit::{AuditPageInput, AuditPageOperation};
@@ -99,6 +99,39 @@ async fn later_changes() {
     ];
     assert_eq!(actions.len(), expected.len(), "{actions:?}");
     assert!(expected.iter().all(|action| actions.contains(action)));
+}
+
+#[tokio::test]
+async fn refuses_stale_revision() {
+    let fixture = Fixture::new().await;
+    let (ctx, actor, auth) = (&fixture.ctx, &fixture.actor, fixture.auth());
+    let id = install_as(&fixture, &install_request(&fixture, None))
+        .await
+        .unwrap()
+        .install_id;
+    let digest = fixture.publish("0.2.0", "ef", needs_write()).await;
+    let before = fixture.installs().await;
+    let revision = before[0].revision;
+    let caller = || InstallCaller::new(actor, &auth, unix_timestamp_millis());
+    let local = ctx.net_handle.as_ref().map(|net| net.node_id());
+    let stale = || InstallError::Record(RecordError::Stale(Some(revision)));
+    let grants = SetGrants::new(caller(), (id, Some(revision + 1)), &no_write());
+    assert_eq!(drive(grants, ctx).await, Err(stale()));
+    let update = UpdateInstall::new((caller(), local), (id, Some(revision + 2)), &digest, None);
+    assert_eq!(drive(update, ctx).await.err(), Some(stale()));
+    assert_eq!(fixture.installs().await, before);
+
+    let grants = SetGrants::new(caller(), (id, Some(revision)), &no_write());
+    let narrowed = drive(grants, ctx).await.unwrap();
+    assert_ne!(narrowed.grants, before[0].grants);
+    let update = UpdateInstall::new(
+        (caller(), local),
+        (id, Some(narrowed.revision)),
+        &digest,
+        None,
+    );
+    let (updated, _) = drive(update, ctx).await.unwrap();
+    assert_eq!(updated.digest, digest);
 }
 
 #[tokio::test]
@@ -514,7 +547,7 @@ mod operations {
     fn grants_run_steps() {
         let install = fixtures::install();
         let id = install.install_id;
-        let mut change = SetGrants::new(fixtures::caller(), id, &BTreeMap::new());
+        let mut change = SetGrants::new(fixtures::caller(), (id, None), &BTreeMap::new());
         assert_eq!(change.hold_scope(), Some(HoldScope::PluginInstall(id)));
         assert!(is_child(&change.first()));
         assert!(is_child(&change.next(loaded(&install))));
@@ -526,7 +559,7 @@ mod operations {
 
         let mut removing = install;
         removing.state = InstallState::Removing;
-        let mut change = SetGrants::new(fixtures::caller(), id, &BTreeMap::new());
+        let mut change = SetGrants::new(fixtures::caller(), (id, None), &BTreeMap::new());
         change.first().unwrap();
         let refused = InstallError::State(InstallState::Removing.as_str());
         assert_eq!(change.next(loaded(&removing)), Err(refused));
@@ -537,7 +570,7 @@ mod operations {
         let install = fixtures::install();
         let who = (fixtures::caller(), Some(fixtures::node(3)));
         let id = install.install_id;
-        let mut update = UpdateInstall::new(who, id, &install.digest, None);
+        let mut update = UpdateInstall::new(who, (id, None), &install.digest, None);
         assert_eq!(update.hold_scope(), Some(HoldScope::PluginInstall(id)));
         assert!(is_child(&update.first()));
         assert!(is_child(&update.next(loaded(&install))));
