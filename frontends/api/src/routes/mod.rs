@@ -537,6 +537,10 @@ pub(crate) mod tests {
             "GET",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
         ),
+        (
+            "GET",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/export",
+        ),
         ("GET", "/data/groups/{group_id}/storage/imports/{import_id}"),
         (
             "GET",
@@ -746,6 +750,11 @@ pub(crate) mod tests {
         (
             "POST",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
+        ),
+        ("POST", "/data/buckets/{bucket}/tables/import/preview"),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/import",
         ),
         (
             "POST",
