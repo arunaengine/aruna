@@ -23,6 +23,7 @@ use crate::s3::util::{
     reject_sse,
 };
 use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::storage::backend_import::ObjectIfMatch;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess};
 use aruna_core::structs::storage::distribution::delegation::COPY_CONTEXT_HEADER;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -34,8 +35,9 @@ use aruna_ops_data::s3::object::member::read::MemberRead;
 use aruna_ops_data::transfer::read::{GetRoutedOperation, KeyedReadOperation, ObjectInfoOperation};
 use aruna_runner::driver::drive;
 use s3s::dto::{
-    GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectInput, GetObjectOutput,
-    HeadObjectInput, HeadObjectOutput, PartNumber, StreamingBlob,
+    ETag, ETagCondition, GetObjectAttributesInput, GetObjectAttributesOutput, GetObjectInput,
+    GetObjectOutput, HeadObjectInput, HeadObjectOutput, PartNumber, StreamingBlob, Timestamp,
+    TimestampFormat,
 };
 use s3s::{S3ErrorCode, S3Request, S3Response, S3Result, s3_error};
 use tracing::{debug, error};
@@ -77,8 +79,8 @@ pub(super) async fn get_object(
     }
     let requested_range = req.input.range;
     let part_number = requested_part(req.input.part_number, requested_range.is_some())?;
-    let if_match = req.input.if_match.clone();
-    let link_read = (requested_range, if_match.clone());
+    let conditions = ReadConditions::from(&req.input);
+    let link_read = (requested_range, conditions.clone());
     let version_id = parse_version_id(req.input.version_id)?;
     let bucket = req.input.bucket;
     let key = req.input.key;
@@ -216,11 +218,10 @@ pub(super) async fn get_object(
         result.last_refresh,
         None,
     );
-    if let Some(condition) = if_match.as_ref().map(super::writes::delete_if_match)
-        && !result.matches_if_match(&condition)
-    {
-        return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
-    }
+    // Decided before the body streams; a refused read drops the opened stream unread.
+    let held = |condition: &ObjectIfMatch| result.matches_if_match(condition);
+    let modified = response_fields.last_modified.as_ref();
+    conditions.check(held, response_fields.e_tag.as_ref(), modified)?;
     let blob = if let Some(refresh) = reference_refresh {
         attach_reference_refresh(result.blob, adapter.state.clone(), refresh)
     } else {
@@ -393,10 +394,10 @@ pub(super) async fn head_object(
             || req.input.sse_customer_key.is_some()
             || req.input.sse_customer_key_md5.is_some(),
     )?;
+    let conditions = ReadConditions::from(&req.input);
     let version_id = parse_version_id(req.input.version_id)?;
     let requested_range = req.input.range;
     let part_number = requested_part(req.input.part_number, requested_range.is_some())?;
-    let if_match = req.input.if_match.clone();
     let bucket = req.input.bucket.clone();
     let key = req.input.key.clone();
     let bucket_info = req.extensions.get::<BucketInfo>().cloned();
@@ -500,11 +501,9 @@ pub(super) async fn head_object(
         result.last_refresh,
         result.version_created_at,
     );
-    if let Some(condition) = if_match.as_ref().map(super::writes::delete_if_match)
-        && !result.matches_if_match(&condition, remote_info.as_ref())
-    {
-        return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
-    }
+    let held = |condition: &ObjectIfMatch| result.matches_if_match(condition, remote_info.as_ref());
+    let modified = response_fields.last_modified.as_ref();
+    conditions.check(held, response_fields.e_tag.as_ref(), modified)?;
     // A ranged or part HEAD describes exactly the bytes the same GET answers with.
     let part = match part_number {
         Some(number) => {
@@ -563,6 +562,84 @@ pub(super) async fn head_object(
     let mut response = S3Response::new(output);
     forward::reads::mark_stale(&mut response.headers, stale.as_slice());
     Ok(response)
+}
+
+/// The conditional headers of one GET or HEAD, decided in RFC 9110 section 13.2.2 order
+/// before any body, range or part is served.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ReadConditions {
+    pub(super) if_match: Option<ETagCondition>,
+    pub(super) if_none_match: Option<ETagCondition>,
+    pub(super) if_modified_since: Option<Timestamp>,
+    pub(super) if_unmodified_since: Option<Timestamp>,
+}
+
+impl From<&GetObjectInput> for ReadConditions {
+    fn from(input: &GetObjectInput) -> Self {
+        Self {
+            if_match: input.if_match.clone(),
+            if_none_match: input.if_none_match.clone(),
+            if_modified_since: input.if_modified_since.clone(),
+            if_unmodified_since: input.if_unmodified_since.clone(),
+        }
+    }
+}
+
+impl From<&HeadObjectInput> for ReadConditions {
+    fn from(input: &HeadObjectInput) -> Self {
+        Self {
+            if_match: input.if_match.clone(),
+            if_none_match: input.if_none_match.clone(),
+            if_modified_since: input.if_modified_since.clone(),
+            if_unmodified_since: input.if_unmodified_since.clone(),
+        }
+    }
+}
+
+impl ReadConditions {
+    /// `held` answers `If-Match` for the version; `etag` and `modified` are what its answer
+    /// carries. A failed precondition answers 412, an unchanged version 304.
+    pub(super) fn check(
+        &self,
+        held: impl FnOnce(&ObjectIfMatch) -> bool,
+        etag: Option<&ETag>,
+        modified: Option<&Timestamp>,
+    ) -> S3Result<()> {
+        // Dates compare as the Last-Modified header shows them, in whole seconds.
+        let modified = modified.and_then(whole_seconds);
+        let matched = (self.if_match.as_ref())
+            .map(|condition| held(&super::writes::delete_if_match(condition)));
+        match (matched, &self.if_unmodified_since) {
+            (Some(false), _) => {
+                return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
+            }
+            (None, Some(since)) if modified.as_ref().is_some_and(|time| time > since) => {
+                return Err(s3_error!(
+                    PreconditionFailed,
+                    "The object was modified after If-Unmodified-Since"
+                ));
+            }
+            _ => {}
+        }
+        let unchanged = match (&self.if_none_match, &self.if_modified_since) {
+            (Some(ETagCondition::Any), _) => true,
+            (Some(ETagCondition::ETag(tag)), _) => etag.is_some_and(|etag| etag.weak_cmp(tag)),
+            (None, Some(since)) => modified.as_ref().is_some_and(|time| time <= since),
+            (None, None) => false,
+        };
+        match unchanged {
+            true => Err(s3_error!(NotModified)),
+            false => Ok(()),
+        }
+    }
+}
+
+/// `time` as an HTTP date carries it, in whole seconds.
+fn whole_seconds(time: &Timestamp) -> Option<Timestamp> {
+    let mut text = Vec::new();
+    time.format(TimestampFormat::HttpDate, &mut text).ok()?;
+    let text = std::str::from_utf8(&text).ok()?;
+    Timestamp::parse(TimestampFormat::HttpDate, text).ok()
 }
 
 /// The part a GET or HEAD asks for; S3 refuses it together with a `Range`.
@@ -629,13 +706,86 @@ impl ArunaS3Service {
 #[cfg(test)]
 mod tests {
     use super::super::writes::delete_if_match;
-    use super::{PartSelection, parts_count, read_range, requested_part};
+    use super::{PartSelection, ReadConditions, parts_count, read_range, requested_part};
     use crate::s3::service::reference_etag;
     use aruna_core::structs::execution::source_access::SourceMetadata;
     use aruna_core::structs::storage::object_read::ObjectRangeRequest;
     use s3s::S3ErrorCode;
-    use s3s::dto::{ETag, ETagCondition, Range};
+    use s3s::dto::{ETag, ETagCondition, Range, Timestamp};
     use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn conditions_keep_precedence() {
+        // If-Match, else If-Unmodified-Since; then If-None-Match, else If-Modified-Since.
+        // Dates count in the whole seconds the Last-Modified header shows.
+        let etag = ETag::Strong("abc".to_string());
+        let at = |millis| Timestamp::from(UNIX_EPOCH + Duration::from_millis(millis));
+        let modified = at(100_500);
+        let outcome = |conditions: ReadConditions, held: bool| {
+            let checked = conditions.check(|_| held, Some(&etag), Some(&modified));
+            checked.err().map(|error| error.code().clone())
+        };
+        let tag = |value: &str| Some(ETagCondition::ETag(ETag::Strong(value.to_string())));
+        let (failed, unchanged) = (
+            Some(S3ErrorCode::PreconditionFailed),
+            Some(S3ErrorCode::NotModified),
+        );
+        let none = ReadConditions::default();
+        assert_eq!(outcome(none.clone(), true), None);
+
+        let mismatch = ReadConditions {
+            if_match: tag("other"),
+            ..none.clone()
+        };
+        assert_eq!(outcome(mismatch, false), failed);
+        let earlier = ReadConditions {
+            if_unmodified_since: Some(at(99_000)),
+            ..none.clone()
+        };
+        assert_eq!(outcome(earlier.clone(), true), failed);
+        let same_second = ReadConditions {
+            if_unmodified_since: Some(at(100_000)),
+            ..none.clone()
+        };
+        assert_eq!(outcome(same_second, true), None);
+        let held = ReadConditions {
+            if_match: Some(ETagCondition::Any),
+            ..earlier
+        };
+        assert_eq!(outcome(held, true), None);
+
+        let weak = ETagCondition::ETag(ETag::Weak("abc".to_string()));
+        for matching in [weak, ETagCondition::Any] {
+            let conditions = ReadConditions {
+                if_none_match: Some(matching),
+                ..none.clone()
+            };
+            assert_eq!(outcome(conditions, true), unchanged);
+        }
+        let since = ReadConditions {
+            if_modified_since: Some(at(100_000)),
+            ..none.clone()
+        };
+        assert_eq!(outcome(since.clone(), true), unchanged);
+        let before = ReadConditions {
+            if_modified_since: Some(at(99_000)),
+            ..none.clone()
+        };
+        assert_eq!(outcome(before, true), None);
+        let other = ReadConditions {
+            if_none_match: tag("other"),
+            ..since
+        };
+        assert_eq!(outcome(other, true), None);
+
+        let both = ReadConditions {
+            if_match: tag("other"),
+            if_none_match: Some(ETagCondition::Any),
+            ..none
+        };
+        assert_eq!(outcome(both, false), failed);
+    }
 
     #[test]
     fn part_request_checked() {

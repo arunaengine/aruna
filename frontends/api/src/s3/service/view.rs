@@ -5,6 +5,7 @@
 
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::JobRecord;
+use aruna_core::structs::storage::backend_import::ObjectIfMatch;
 use aruna_ops_data::s3::object::visible::is_sealed;
 use aruna_ops_work::jobs::workflow::input_view::{
     LoadViewOperation, LoadedView, MAX_VIEW_KEYS, ReadManifestOperation, ShowNodeOperation,
@@ -22,7 +23,7 @@ use s3s::dto::{
 use s3s::{S3Response, S3Result, s3_error};
 
 use super::object::object_range_request;
-use super::reads::requested_part;
+use super::reads::{ReadConditions, requested_part};
 use super::{ArunaS3Service, URL_ENCODE_SET};
 
 /// The run whose input view a request reads; the access check sets it.
@@ -243,9 +244,12 @@ impl ArunaS3Service {
             }));
         }
         let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
-        if !matches(input.if_match.as_ref(), entry) {
-            return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
-        }
+        let held = |_: &ObjectIfMatch| matches(input.if_match.as_ref(), entry);
+        let (etag, modified) = (
+            ETag::Strong(entry.etag()),
+            Self::view_modified(&loaded.record),
+        );
+        ReadConditions::from(&input).check(held, Some(&etag), Some(&modified))?;
         self.head_entry(&loaded, entry).await.map_err(view_error)?;
         let slice = (input.range.map(object_range_request))
             .map(|range| range.resolve(entry.captured.bytes))
@@ -286,9 +290,12 @@ impl ArunaS3Service {
             }));
         }
         let entry = Self::view_entry(&loaded.entries, &input.key, input.version_id.as_deref())?;
-        if !matches(input.if_match.as_ref(), entry) {
-            return Err(s3_error!(PreconditionFailed, "The ETag does not match"));
-        }
+        let held = |_: &ObjectIfMatch| matches(input.if_match.as_ref(), entry);
+        let (etag, modified) = (
+            ETag::Strong(entry.etag()),
+            Self::view_modified(&loaded.record),
+        );
+        ReadConditions::from(&input).check(held, Some(&etag), Some(&modified))?;
         let resolved = input
             .range
             .map(object_range_request)

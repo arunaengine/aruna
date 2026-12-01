@@ -12,7 +12,7 @@ use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{
     BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier,
     VersioningConfiguration,
@@ -104,7 +104,8 @@ async fn version_listing_scenario() -> TestResult<()> {
     result
 }
 
-/// Runs the multipart steps on one complete seed; each step owns its group and bucket.
+/// Runs the multipart and conditional read steps on one complete seed; each step owns its group
+/// and bucket.
 #[tokio::test]
 async fn multipart_upload_scenario() -> TestResult<()> {
     let seed = spawn_complete_seed().await?;
@@ -115,6 +116,7 @@ async fn multipart_upload_scenario() -> TestResult<()> {
             multipart_listing_updates(&seed),
         )
         .await?;
+        run_step("conditional_reads", conditional_reads(&seed)).await?;
         Ok(())
     }
     .await;
@@ -863,4 +865,137 @@ async fn multipart_listing_updates(seed: &SeedNode) -> TestResult<()> {
         Ok(())
     }
     .await
+}
+
+/// The conditional headers of one read.
+#[derive(Clone, Debug, Default)]
+struct ReadHeaders {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+    modified_since: Option<DateTime>,
+    unmodified_since: Option<DateTime>,
+}
+
+/// The HTTP status of one answer; the SDK hides it in a success.
+fn answer_status<T, E>(result: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> Option<u16> {
+    match result {
+        Ok(_) => Some(200),
+        Err(error) => error.raw_response().map(|answer| answer.status().as_u16()),
+    }
+}
+
+/// The statuses a GET and a HEAD of `key` answer with `headers`.
+async fn read_statuses(
+    client: &S3Client,
+    (bucket, key): (&str, &str),
+    headers: &ReadHeaders,
+) -> (Option<u16>, Option<u16>) {
+    let get = (client.get_object().bucket(bucket).key(key))
+        .set_if_match(headers.if_match.clone())
+        .set_if_none_match(headers.if_none_match.clone())
+        .set_if_modified_since(headers.modified_since)
+        .set_if_unmodified_since(headers.unmodified_since)
+        .send()
+        .await;
+    let head = (client.head_object().bucket(bucket).key(key))
+        .set_if_match(headers.if_match.clone())
+        .set_if_none_match(headers.if_none_match.clone())
+        .set_if_modified_since(headers.modified_since)
+        .set_if_unmodified_since(headers.unmodified_since)
+        .send()
+        .await;
+    (answer_status(&get), answer_status(&head))
+}
+
+async fn conditional_reads(seed: &SeedNode) -> TestResult<()> {
+    // GET and HEAD weigh all four validators alike, in RFC 9110 order, in whole seconds.
+    let bucket = "s3-ops-conditional-reads";
+    let key = "notes.txt";
+    let client = s3_group(seed, bucket).await?;
+    client.create_bucket().bucket(bucket).send().await?;
+    let body = ByteStream::from_static(b"conditional");
+    (client.put_object().bucket(bucket).key(key).body(body))
+        .send()
+        .await?;
+    let head = client.head_object().bucket(bucket).key(key).send().await?;
+    let same = Some(head.e_tag().ok_or("no ETag")?.to_string());
+    let modified = *head.last_modified().ok_or("no Last-Modified")?;
+    let earlier = DateTime::from_secs(modified.secs() - 3600);
+    let other = Some("\"other\"".to_string());
+    let none = ReadHeaders::default();
+    let cases = [
+        (
+            ReadHeaders {
+                if_none_match: same.clone(),
+                ..none.clone()
+            },
+            304,
+        ),
+        (
+            ReadHeaders {
+                if_none_match: other.clone(),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                modified_since: Some(modified),
+                ..none.clone()
+            },
+            304,
+        ),
+        (
+            ReadHeaders {
+                modified_since: Some(earlier),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                unmodified_since: Some(earlier),
+                ..none.clone()
+            },
+            412,
+        ),
+        (
+            ReadHeaders {
+                unmodified_since: Some(modified),
+                ..none.clone()
+            },
+            200,
+        ),
+        // If-Match decides over If-Unmodified-Since, If-None-Match over If-Modified-Since.
+        (
+            ReadHeaders {
+                if_match: same.clone(),
+                unmodified_since: Some(earlier),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                if_none_match: other.clone(),
+                modified_since: Some(modified),
+                ..none.clone()
+            },
+            200,
+        ),
+        // A failed precondition answers before an unchanged object does.
+        (
+            ReadHeaders {
+                if_match: other,
+                if_none_match: same,
+                ..none
+            },
+            412,
+        ),
+    ];
+    for (headers, expected) in cases {
+        let answered = read_statuses(&client, (bucket, key), &headers).await;
+        assert_eq!(answered, (Some(expected), Some(expected)), "{headers:?}");
+    }
+    Ok(())
 }

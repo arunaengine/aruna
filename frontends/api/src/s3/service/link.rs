@@ -25,6 +25,7 @@ use s3s::{S3Response, S3Result, s3_error};
 
 use super::ArunaS3Service;
 use super::object::object_range_request;
+use super::reads::ReadConditions;
 use crate::s3::error::IntoS3Error;
 
 pub(in crate::s3::service) fn link_error(error: LinkError) -> s3s::S3Error {
@@ -100,14 +101,14 @@ impl ArunaS3Service {
         (access, admitted): (&UserAccess, Option<&AuthContext>),
         bucket: &str,
         linked: &(VersionSourceBinding, SourceMetadata),
-        (range, if_match): (Option<s3s::dto::Range>, Option<ETagCondition>),
+        (range, conditions): (Option<s3s::dto::Range>, ReadConditions),
     ) -> S3Result<S3Response<GetObjectOutput>> {
         let (binding, recorded) = linked;
         let target = LinkTarget::of(binding, self.realm_id)
             .ok_or_else(|| s3_error!(InternalError, "The link record is malformed"))?;
         let caller = self.link_caller(access, bucket, admitted).await;
-        let conditional = matches!(if_match, Some(ETagCondition::ETag(_)));
-        let held = if_match.as_ref().is_none_or(|condition| {
+        let conditional = matches!(conditions.if_match, Some(ETagCondition::ETag(_)));
+        let held = conditions.if_match.as_ref().is_none_or(|condition| {
             super::writes::delete_if_match(condition).matches(recorded.etag.as_deref())
         });
         if !held {
@@ -137,6 +138,10 @@ impl ArunaS3Service {
         let read = ReadTargetOperation::new(&caller, &target, self.link_node(), asked)
             .require_bound(conditional);
         let blob = drive(read, &self.state).await.map_err(link_error)?;
+        let e_tag =
+            (recorded.etag.as_ref()).map(|etag| ETag::Strong(etag.trim_matches('"').to_string()));
+        // If-Match held above; the other validators decide once the target admitted the read.
+        conditions.check(|_| true, e_tag.as_ref(), None)?;
         let length = match &resolved {
             Some(resolved) => resolved.content_length,
             None => i64::try_from(recorded.content_length).unwrap_or(i64::MAX),
@@ -149,10 +154,7 @@ impl ArunaS3Service {
                 .as_ref()
                 .map(|resolved| resolved.content_range.clone()),
             content_type: recorded.content_type.clone(),
-            e_tag: recorded
-                .etag
-                .clone()
-                .map(|etag| ETag::Strong(etag.trim_matches('"').to_string())),
+            e_tag,
             ..Default::default()
         };
         Ok(match resolved.is_some() {
