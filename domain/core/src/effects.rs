@@ -1462,6 +1462,8 @@ pub struct DhtGetOptions {
     /// Realm whose bounded-stale presence snapshot may answer this read. Every
     /// other read always reaches the DHT.
     pub presence: Option<RealmId>,
+    /// Wait for a refresh when the presence snapshot is stale.
+    pub fresh_presence: bool,
 }
 
 impl DhtGetOptions {
@@ -1470,6 +1472,7 @@ impl DhtGetOptions {
             deadline,
             completion: DhtCompletion::Exhaustive,
             presence: None,
+            fresh_presence: false,
         }
     }
 
@@ -1481,6 +1484,7 @@ impl DhtGetOptions {
                 publisher,
             },
             presence: None,
+            fresh_presence: false,
         }
     }
 

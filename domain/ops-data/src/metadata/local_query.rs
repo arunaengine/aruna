@@ -18,6 +18,7 @@ use spargebra::{Query, SparqlParser};
 use tracing::{debug_span, field};
 
 use crate::metadata::api::fanout_types::pattern_contains_service;
+use crate::metadata::entities::EntityScope;
 use crate::metadata::query_cache::{LocalScopeKind, ScopeDigest, graphs_digest, local_key};
 use crate::metadata::registry_cache::{Registry, RegistryReadOperation, cache_answer};
 use crate::metadata::span_timing::ReadTiming;
@@ -84,6 +85,7 @@ pub struct LocalQueryOperation {
     stamp: [u64; 2],
     key: [u8; 32],
     stage: QueryStage,
+    entities: Option<EntityScope>,
     timing: ReadTiming,
 }
 
@@ -101,8 +103,14 @@ impl LocalQueryOperation {
             stamp: [0; 2],
             key: [0; 32],
             stage: QueryStage::Stamp,
+            entities: None,
             timing: ReadTiming::default(),
         }
+    }
+
+    pub fn for_entities(mut self, scope: EntityScope) -> Self {
+        self.entities = Some(scope);
+        self
     }
 
     // The read's span ends with its result or error, as the handle's query span did.
@@ -224,7 +232,10 @@ impl LocalQueryOperation {
                 Ok(Next::Call(IoCall::child(scope)))
             }
             QueryStage::Scope => {
-                let visible = result.child::<VisibleRecords, MetadataError>()??.records;
+                let mut visible = result.child::<VisibleRecords, MetadataError>()??.records;
+                if let Some(scope) = &self.entities {
+                    visible.retain(|record| scope.allows(record));
+                }
                 self.timing.lap("authorization_ms");
                 self.lookup(visible)
             }

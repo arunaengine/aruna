@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use super::warehouse::ListQuery;
 use super::{Answer, CallerToken, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
 use crate::mcp::data::put_server_error;
@@ -143,29 +144,21 @@ pub(super) async fn list(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path((prefix, namespace)): Path<(String, String)>,
+    Query(query): Query<ListQuery>,
 ) -> Answer<Json<Value>> {
     let warehouse = Warehouse::open(&state, &auth, &prefix).await?;
     let namespace = namespace_name(std::slice::from_ref(&namespace))?;
-    warehouse
-        .allow(&format!("{TABLES_PREFIX}{namespace}"), Permission::READ)
-        .await?;
-    if warehouse
-        .read(&namespace_key(namespace), None)
-        .await?
-        .is_none()
-    {
-        return Err(no_namespace(namespace));
+    warehouse.require_namespace(namespace).await?;
+    let (names, token) = warehouse.children(Some(namespace), query).await?;
+    let identifiers: Vec<_> = names
+        .into_iter()
+        .map(|table| json!({ "namespace": [namespace], "name": table }))
+        .collect();
+    let mut body = json!({ "identifiers": identifiers });
+    if let Some(token) = token {
+        body["next-page-token"] = token.into();
     }
-    let mut identifiers = Vec::new();
-    for table in warehouse
-        .children(&format!("{TABLES_PREFIX}{namespace}/"))
-        .await?
-    {
-        if valid_name(&table) && pointer(&warehouse, namespace, &table).await?.is_some() {
-            identifiers.push(json!({ "namespace": [namespace], "name": table }));
-        }
-    }
-    Ok(Json(json!({ "identifiers": identifiers })))
+    Ok(Json(body))
 }
 
 /// Creates a table at a location the server chooses, `_tables/<ns>/<table>/<table_uuid>`. The
@@ -202,6 +195,18 @@ pub(super) async fn create(
         let message = format!("{namespace}.{table} exists");
         return Err(IcebergError::conflict("AlreadyExistsException", message));
     }
+    let (pointer, json) = create_at(&warehouse, &token, (namespace, table), &request).await?;
+    loaded(&pointer.metadata_location, &json)
+}
+
+/// Creates `namespace.table` from a REST create `request` at a fresh table UUID: its first
+/// metadata create-only, then the pointer guarded on the namespace marker.
+pub(super) async fn create_at(
+    warehouse: &Warehouse<'_>,
+    token: &TokenGrant,
+    (namespace, table): (&str, &str),
+    request: &Value,
+) -> Answer<(TablePointer, String)> {
     let table_uuid = uuid::Uuid::new_v4().to_string();
     let root = table_root(namespace, table, &table_uuid);
     let task = QueryTask::CreateTable {
@@ -209,8 +214,8 @@ pub(super) async fn create(
         location: warehouse.location(root.trim_end_matches('/')),
         table_uuid: table_uuid.clone(),
     };
-    let built_output = run_catalog(&state, (&auth, &token), task).await?;
-    let (key, json) = built(&warehouse, built_output, &root)?;
+    let built_output = run_catalog(warehouse.state, (warehouse.auth, token), task).await?;
+    let (key, json) = built(warehouse, built_output, &root)?;
     let stored = warehouse.store(&key, json.clone().into_bytes(), |operation| {
         operation.create_only()
     });
@@ -225,12 +230,12 @@ pub(super) async fn create(
     let bytes = pointer.to_json().map_err(internal)?;
     let key = pointer_key(namespace, table);
     let put = warehouse.prepare(&key, bytes).await?;
-    let create = CreateTableOperation::new((&prefix, namespace, table), put);
-    let stored = drive(create, state.get_ctx().as_ref()).await;
+    let create = CreateTableOperation::new((&warehouse.bucket, namespace, table), put);
+    let stored = drive(create, warehouse.state.get_ctx().as_ref()).await;
     warehouse
         .finish(&key, &stored.map_err(catalog_error)?)
         .await;
-    loaded(&pointer.metadata_location, &json)
+    Ok((pointer, json))
 }
 
 pub(super) async fn load(
@@ -339,9 +344,33 @@ pub(super) async fn apply_at(
         operation.create_only()
     });
     stored.await?;
+    let read = TableRead {
+        head,
+        current,
+        before,
+    };
+    let moved = move_pointer(warehouse, token, (namespace, table), read, (&key, json)).await;
+    moved?.map_err(commit_error)
+}
+
+/// Moves the pointer read in `read` to the metadata file `key` holding `json`, retiring the
+/// replaced metadata file in the same transaction; a refused move is answered as it is.
+pub(super) async fn move_pointer(
+    warehouse: &Warehouse<'_>,
+    token: &TokenGrant,
+    (namespace, table): (&str, &str),
+    read: TableRead,
+    (key, json): (&str, String),
+) -> Answer<Result<(String, String), CommitTableError>> {
+    let TableRead {
+        head,
+        current,
+        before,
+    } = read;
+    let root = table_root(namespace, table, &current.table_uuid);
     let next = TablePointer {
         sequence_number: current.sequence_number + 1,
-        metadata_location: warehouse.location(&key),
+        metadata_location: warehouse.location(key),
         updated_at_ms: unix_timestamp_millis(),
         ..current.clone()
     };
@@ -367,11 +396,12 @@ pub(super) async fn apply_at(
     let pointer_file = pointer_key(namespace, table);
     let put = warehouse.prepare(&pointer_file, next.to_json().map_err(internal)?);
     let operation = CommitTableOperation::new((warehouse.scope(token), root), commit, put.await?);
-    let stored = drive(operation, warehouse.state.get_ctx().as_ref()).await;
-    warehouse
-        .finish(&pointer_file, &stored.map_err(commit_error)?)
-        .await;
-    Ok((next.metadata_location, json))
+    let stored = match drive(operation, warehouse.state.get_ctx().as_ref()).await {
+        Ok(stored) => stored,
+        Err(error) => return Ok(Err(error)),
+    };
+    warehouse.finish(&pointer_file, &stored).await;
+    Ok(Ok((next.metadata_location, json)))
 }
 
 #[derive(Debug, Deserialize)]

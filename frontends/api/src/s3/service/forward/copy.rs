@@ -19,6 +19,7 @@ use aruna_core::structs::storage::global_id::GlobalId;
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::structs::storage::origin::{OriginVersion, VersionOrigin};
 use aruna_ops_data::s3::object::get::{GetObjectInput, GetObjectResult};
+use aruna_ops_data::s3::object::member::read::Header;
 use aruna_ops_data::s3::object::member::write::CopyPath;
 use aruna_ops_data::s3::object::member::write::{
     CopyPathError, CopyPathOperation, answered_metadata, answered_policies, copy_headers,
@@ -155,8 +156,7 @@ impl ArunaS3Service {
         forward: &Forward,
         target: (String, String),
         read: MemberBody,
-        metadata: Option<HashMap<String, String>>,
-        create_only: bool,
+        (metadata, conditions): (Option<HashMap<String, String>>, Vec<Header>),
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let version = header(&read, "x-amz-version-id");
         let length = (read
@@ -177,9 +177,7 @@ impl ArunaS3Service {
             origin,
         };
         let mut headers = copy_headers(&metadata, length);
-        if create_only {
-            headers.push(("if-none-match".to_string(), "*".to_string()));
-        }
+        headers.extend(conditions);
         headers.extend(context_header(&context)?);
         self.send_copy(user, forward, target, (headers, read.stream), version)
             .await
@@ -238,7 +236,7 @@ impl ArunaS3Service {
         forward: &Forward,
         (bucket, key): (String, String),
         source: CopySource<'_>,
-        (metadata, create_only): (Option<HashMap<String, String>>, bool),
+        (metadata, conditions): (Option<HashMap<String, String>>, Vec<Header>),
         token: Option<&aruna_ops_data::transfer::read::TokenRead>,
     ) -> S3Result<S3Response<CopyObjectOutput>> {
         let (name, key_of) = (source.name.clone(), source.key.clone());
@@ -246,9 +244,7 @@ impl ArunaS3Service {
         let read = self.read_copy(source, token).await?;
         let version = read.resolved_version_id.or(read.version_id);
         let mut headers = copy_headers(metadata.as_ref().unwrap_or(&read.metadata), read.info.size);
-        if create_only {
-            headers.push(("if-none-match".to_string(), "*".to_string()));
-        }
+        headers.extend(conditions);
         let context = CopyContext {
             policies: read.source_policies.clone(),
             origin: version.and_then(|id| {

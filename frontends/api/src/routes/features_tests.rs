@@ -11,13 +11,14 @@ fn caller(state: &ServerState, user: UserId) -> RealmAuth {
     RealmAuth(state_auth(state, user).expect("a signed-in caller"))
 }
 
-fn policy(group: Ulid) -> FeaturePolicy {
+fn policy(group: Ulid) -> PolicyUpdate {
     let runs = FeatureSetting::Scoped {
         default: false,
         groups: BTreeMap::from([(group.to_string(), true)]),
     };
     let features = [("runs", runs), ("shares", FeatureSetting::ForcedOff)];
-    FeaturePolicy {
+    PolicyUpdate {
+        expected_revision: None,
         features: (features.into_iter())
             .map(|(name, setting)| (name.to_string(), setting))
             .collect(),
@@ -47,17 +48,43 @@ async fn admin_replaces_policy() {
     )
     .await
     .unwrap();
-    assert_eq!(stored, policy(group));
+    assert_eq!(stored.features, policy(group).features);
     let Json(read) = get_features(State(state.clone()), caller(&state, admin))
         .await
         .unwrap();
-    assert_eq!(read, policy(group));
+    assert_eq!(read, stored);
 
     // The older portal key follows the realm `runs` default.
     let Json(portal) = get_portal_features(State(state.clone()), caller(&state, admin))
         .await
         .unwrap();
     assert_eq!(portal.features.get("compute"), Some(&false));
+}
+
+#[tokio::test]
+async fn stale_policy_conflicts() {
+    let (_dir, state, admin) = admin_state().await;
+    let Json(original) = get_features(State(state.clone()), caller(&state, admin))
+        .await
+        .unwrap();
+    let mut update = policy(Ulid(1));
+    update.expected_revision = Some(original.revision);
+    let Json(saved) = set_features(
+        State(state.clone()),
+        caller(&state, admin),
+        Json(update.clone()),
+    )
+    .await
+    .unwrap();
+    update.features.clear();
+    let error = set_features(State(state.clone()), caller(&state, admin), Json(update))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ServerError::Conflict(_)));
+    let Json(current) = get_features(State(state.clone()), caller(&state, admin))
+        .await
+        .unwrap();
+    assert_eq!(current, saved);
 }
 
 #[tokio::test]

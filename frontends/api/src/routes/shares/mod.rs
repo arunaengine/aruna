@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::routes::inventory::InventoryQuery;
 use std::sync::Arc;
 
 use aruna_clock::unix_timestamp_secs;
@@ -177,6 +178,8 @@ pub struct ShareDetails {
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct ShareList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub shares: Vec<ShareInfo>,
 }
 
@@ -461,22 +464,37 @@ pub async fn create_share(
 **Authentication**: realm bearer token without path restrictions.
 
 **Behavior**
+- The filter applies to each scanned page. An empty filtered page can carry a next cursor.
 - Tokens are not listed; read one link to copy its token again.
 - `downloads`, `uploads` and `last_access_at` are counted with each access log entry, so the
   list needs no log reads."#,
+    params(InventoryQuery),
     responses(
         (status = 200, description = "The caller's links", body = ShareList, example = json!({"shares": [{"id": "01JSHARE0123456789ABCDEFGH", "target": {"kind": "folder", "bucket": "project-data", "prefix": "results/"}, "mode": "read", "label": "Results for reviewers", "created_at": "2026-10-31T09:00:00Z", "expires_at": "2026-11-30T00:00:00Z", "password": true, "revoked_at": null, "status": "active", "downloads": 12, "uploads": 0, "last_access_at": "2026-10-31T10:00:00.000Z"}]})),
-        (status = 403, description = "The token is restricted or belongs to another realm", body = ErrorResponse)
+        (status = 403, description = "The token is restricted or belongs to another realm", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn list_shares(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<Json<ShareList>> {
-    let links = drive(ListSharesOperation::new(auth.user_id), &state.get_ctx())
-        .await
-        .map_err(store_error)?;
+    let mut links = drive(
+        ListSharesOperation::new(auth.user_id).window(page.after()?, page.limit() + 1),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(store_error)?;
+    let next_cursor = page.finish(&mut links, |row| row.id)?;
+    links.retain(|row| {
+        page.matches(&[
+            &row.label,
+            &row.id.to_string(),
+            row.target.bucket().unwrap_or_default(),
+        ])
+    });
     let uses = link_uses(&state, &links).await?;
     let now = unix_timestamp_secs();
     let shares = links
@@ -484,7 +502,10 @@ pub async fn list_shares(
         .zip(uses)
         .map(|(link, uses)| share_info(link, uses, now))
         .collect();
-    Ok(Json(ShareList { shares }))
+    Ok(Json(ShareList {
+        shares,
+        next_cursor,
+    }))
 }
 
 #[utoipa::path(

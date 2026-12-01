@@ -123,6 +123,7 @@ pub async fn set_portal_features(
             auth_context: auth,
             features: Some(request.features),
             policy: None,
+            expected_revision: None,
         }),
         &state.get_ctx(),
     )
@@ -150,6 +151,7 @@ impl From<SetPortalError> for ServerError {
             SetPortalError::Unauthorized | SetPortalError::NotManagementNode => {
                 ServerError::Forbidden
             }
+            SetPortalError::PolicyChanged => ServerError::Conflict(error.to_string()),
             SetPortalError::InvalidFeatures { reason } => ServerError::BadRequestReason(reason),
             SetPortalError::StorageError(StorageError::TransactionConflict) => {
                 ServerError::config_conflict()

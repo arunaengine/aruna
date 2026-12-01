@@ -98,7 +98,7 @@ async fn start() -> String {
         .route("/edge/v1/hosts/{host}", get(host))
         .route("/edge/v1/applets/{id}/versions/{version}/file", get(file))
         .route("/edge/v1/signin/redeem", post(redeem));
-    let node = serve(node).await;
+    let node = serve(Router::new().nest("/api/v1", node)).await;
     let settings = Settings {
         edge_key: KEY.to_string(),
         upstreams: vec![format!("http://{node}")],

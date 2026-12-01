@@ -15,6 +15,7 @@ use crate::distribution::guard::{GuardError, authority_reads, write_epoch};
 use crate::distribution::inventory::{
     AddedVersion, entry_of, stamp_head, stamp_version, version_written,
 };
+use crate::s3::object::head::{HeadMatch, match_head, match_location};
 use crate::s3::object::head_source::{
     HeadSourceError, HeadSourceInput, HeadSourceOperation, HeadSourceResult,
 };
@@ -44,6 +45,7 @@ use aruna_core::structs::execution::staging::{
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
+use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{
     BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo, CurrentVersionPointer, VersionKey,
 };
@@ -257,6 +259,7 @@ enum WriteState {
     Planned,
     Pointer,
     Current,
+    Match,
     Rows,
     Usage,
 }
@@ -284,7 +287,8 @@ pub struct WriteReferenceOperation {
     watch_present: bool,
     head_written: bool,
     rolled_back: bool,
-    create_only: bool,
+    condition: WritePrecondition,
+    matched_head: Option<BlobVersion>,
 }
 
 impl WriteReferenceOperation {
@@ -308,13 +312,25 @@ impl WriteReferenceOperation {
             watch_present: false,
             head_written: false,
             rolled_back: false,
-            create_only: false,
+            condition: WritePrecondition::default(),
+            matched_head: None,
         }
     }
 
-    pub fn with_create_only(mut self, create_only: bool) -> Self {
-        self.create_only = create_only;
+    pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
+        self.condition = condition;
         self
+    }
+
+    fn finish_current(&mut self, existing: Option<BlobVersion>) -> WriteNext {
+        let kept = self.write.preassigned_version_id.is_none()
+            && existing
+                .as_ref()
+                .is_some_and(|version| self.same_reference(version));
+        match self.pointer.as_ref().filter(|_| kept) {
+            Some(pointer) => self.finish((pointer.version_id, false)),
+            None => self.plan_rows(existing),
+        }
     }
 
     fn call(&mut self, state: WriteState, call: IoCall) -> WriteNext {
@@ -654,30 +670,46 @@ impl Operation for WriteReferenceOperation {
                         let row = VersionKey::new(&bucket, &key, pointer.version_id).to_bytes()?;
                         self.read(WriteState::Current, BLOB_VERSIONS_KEYSPACE, row)
                     }
+                    None if self.condition.if_match.is_some() => {
+                        Err(MaterializeReferenceError::PreconditionFailed)
+                    }
                     None => self.plan_rows(None),
                 }
             }
             WriteState::Current => {
                 let existing = Self::existing(result.value()?)?;
-                if self.create_only
+                if self.condition.create_only
                     && existing
                         .as_ref()
                         .is_some_and(|version| !version.is_deleted())
                 {
                     return Err(MaterializeReferenceError::PreconditionFailed);
                 }
-                let kept = (self.write.preassigned_version_id.is_none())
-                    .then(|| {
-                        existing
-                            .as_ref()
-                            .filter(|version| self.same_reference(version))
-                    })
-                    .flatten()
-                    .and(self.pointer.as_ref().map(|pointer| pointer.version_id));
-                match kept {
-                    Some(version_id) => self.finish((version_id, false)),
-                    None => self.plan_rows(existing),
+                if let Some(condition) = &self.condition.if_match {
+                    match match_head(existing.as_ref(), condition) {
+                        HeadMatch::Matched => {}
+                        HeadMatch::Refused => {
+                            return Err(MaterializeReferenceError::PreconditionFailed);
+                        }
+                        HeadMatch::Read(call) => {
+                            self.matched_head = existing;
+                            return self.call(WriteState::Match, call);
+                        }
+                    }
                 }
+                self.finish_current(existing)
+            }
+            WriteState::Match => {
+                let condition = self
+                    .condition
+                    .if_match
+                    .as_ref()
+                    .ok_or(StorageError::InvalidEffect)?;
+                if !match_location(condition, result.value()?) {
+                    return Err(MaterializeReferenceError::PreconditionFailed);
+                }
+                let existing = self.matched_head.take();
+                self.finish_current(existing)
             }
             WriteState::Rows => match result.event()? {
                 Event::Storage(
@@ -1686,6 +1718,96 @@ mod tests {
         );
         let current = IoResult::Values(vec![Some(version.to_bytes().unwrap().into())]);
         assert_eq!(operation.next(current), Ok(Next::Done((held, false))));
+    }
+
+    // `If-Match` keeps or replaces only a live head it matches; without a head it refuses.
+    #[test]
+    fn checks_head_etag() {
+        use aruna_core::structs::checksum::HASH_MD5;
+        use aruna_core::structs::storage::backend_import::ObjectIfMatch;
+        use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
+        use aruna_core::structs::storage::format::EncodingClass;
+
+        let refused = Err(MaterializeReferenceError::PreconditionFailed);
+        let held = Ulid::from_bytes([8; 16]);
+        let pointer = CurrentVersionPointer::new(held).to_bytes().unwrap();
+        let guarded = |condition| {
+            let mut operation = at_head();
+            operation.write.metadata.etag = Some("tag".to_string());
+            operation.condition = WritePrecondition {
+                create_only: false,
+                if_match: Some(condition),
+            };
+            operation
+        };
+        let mut operation = guarded(ObjectIfMatch::Any);
+        let absent = IoResult::Values(vec![None, None]);
+        assert_eq!(operation.next(absent).map(|_| ()), refused);
+
+        // The same reference as the head is kept when the condition holds.
+        for (condition, kept) in [
+            (ObjectIfMatch::Any, true),
+            (ObjectIfMatch::Strong("tag".to_string()), true),
+            (ObjectIfMatch::Strong("other".to_string()), false),
+            (ObjectIfMatch::Weak, false),
+        ] {
+            let mut operation = guarded(condition);
+            let stored = IoResult::Values(vec![Some(pointer.clone().into()), None]);
+            operation.next(stored).unwrap();
+            let version = BlobVersion::reference(
+                operation.write.version_source.clone(),
+                operation.write.metadata.clone(),
+                SystemTime::UNIX_EPOCH,
+                operation.write.user_id,
+                SystemTime::UNIX_EPOCH,
+            );
+            let current = IoResult::Values(vec![Some(version.to_bytes().unwrap().into())]);
+            match kept {
+                true => assert_eq!(operation.next(current), Ok(Next::Done((held, false)))),
+                false => assert_eq!(operation.next(current).map(|_| ()), refused),
+            }
+        }
+
+        // A stored head is compared by the MD5 of its location.
+        let location = BackendLocation {
+            backend: BackendRef::node_default(),
+            storage_class: None,
+            root: String::new(),
+            storage_bucket: String::new(),
+            backend_path: "object.txt".to_string(),
+            ulid: held,
+            format: Default::default(),
+            created_by: Default::default(),
+            created_at: SystemTime::UNIX_EPOCH,
+            staging: false,
+            partial: false,
+            blob_size: 1,
+            hashes: HashMap::from([(HASH_MD5.to_string(), vec![1u8; 16])]),
+        };
+        for (tag, replaced) in [(hex::encode([1u8; 16]), true), ("other".to_string(), false)] {
+            let mut operation = guarded(ObjectIfMatch::Strong(tag));
+            let stored = IoResult::Values(vec![Some(pointer.clone().into()), None]);
+            operation.next(stored).unwrap();
+            let version = BlobVersion::materialized(
+                [6u8; 32],
+                BackendRef::node_default(),
+                EncodingClass::Raw,
+                SystemTime::UNIX_EPOCH,
+                operation.write.user_id,
+                None,
+            );
+            let current = IoResult::Values(vec![Some(version.to_bytes().unwrap().into())]);
+            assert!(matches!(
+                operation.next(current),
+                Ok(Next::Call(IoCall::Read(_)))
+            ));
+            let read = IoResult::Values(vec![Some(location.to_bytes().unwrap().into())]);
+            let turn = operation.next(read);
+            match replaced {
+                true => assert!(turn.is_ok(), "{turn:?}"),
+                false => assert_eq!(turn.map(|_| ()), refused),
+            }
+        }
     }
 
     fn materialize_input() -> MaterializeReferenceInput {

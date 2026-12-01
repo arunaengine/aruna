@@ -945,7 +945,7 @@ Applet hosting is optional and stays off while `APPLETS_DOMAIN` is unset.
 
 When enabled, each applet runs on its own origin (`https://<slug>.<APPLETS_DOMAIN>`) behind the
 stateless `aruna-gateway` process, which fetches host decisions and pinned files from the node's
-`/edge/v1/*` routes using a shared edge key.
+`/api/v1/edge/v1/*` routes using a shared edge key.
 
 ### Use a dedicated registered domain
 
@@ -992,6 +992,10 @@ ARUNA_GATEWAY_LISTEN=0.0.0.0:8090
 # Set when a reverse proxy terminates TLS in front of the gateway:
 ARUNA_GATEWAY_TRUSTED_PROXY=172.18.0.2
 ```
+
+Each comma-separated `ARUNA_GATEWAY_UPSTREAMS` entry is a node URL. A bare origin such as
+`http://aruna:3000` gets the API path `/api/v1`; a URL with any other path is used as given. An
+entry with a query or fragment is refused at startup.
 
 ### Reverse proxy and TLS
 

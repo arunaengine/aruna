@@ -889,6 +889,35 @@ fn inherits_effective_refs() {
 }
 
 #[test]
+fn skips_inline_inputs() {
+    // A workflow task carries its script inline; only object inputs are captured.
+    let mut spec = spec(Vec::new());
+    spec.inputs.push(InputSelection {
+        source: InputSource::Inline {
+            bytes: b"echo hi".to_vec(),
+        },
+        source_node_id: None,
+        dest_key: "/uwe/task.sh".to_string(),
+        mode: InputMode::Mount,
+        container_path: Some("/uwe/task.sh".to_string()),
+        name: None,
+        description: None,
+    });
+    let record = JobRecord::new(
+        JobId::from_bytes([4; 16]),
+        JobPayload::Execution(spec.clone()),
+        UserId::local(Ulid::from_bytes([2; 16]), RealmId([1; 32])),
+        iroh::SecretKey::from_bytes(&[3; 32]).public(),
+        1,
+        1,
+        None,
+    );
+
+    assert_eq!(uncaptured_input(&spec, &record), None);
+    assert_eq!(input_refs(&spec, &record).unwrap(), Vec::new());
+}
+
+#[test]
 fn overlap_deduplicates() {
     let mut outputs = Vec::new();
     let mut keys = HashSet::new();

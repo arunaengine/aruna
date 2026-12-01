@@ -509,9 +509,10 @@ impl Operation for PutOutputOperation {
     }
 }
 
-/// The first input the job holds no captured form of.
+/// The first object input the job holds no captured form of; inline inputs are never captured.
 pub(super) fn uncaptured_input<'a>(spec: &'a ExecutionSpec, record: &JobRecord) -> Option<&'a str> {
     (spec.inputs.iter())
+        .filter(|input| !input.source.is_inline())
         .find(|input| {
             !(record.captured_inputs.iter())
                 .any(|captured| captured.destination_key == input.dest_key)

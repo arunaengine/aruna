@@ -1315,6 +1315,7 @@ fn validates_remote_drafts() {
         panic!("expected DraftReport");
     };
     assert!(report.check.ok);
+    assert_eq!(report.schema, Some(json!({})));
 
     // Conflicting sources and foreign-node bucket objects are rejected before I/O.
     let mut conflict = git_draft;

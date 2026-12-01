@@ -47,6 +47,7 @@ fn realm_search_sorts() {
     let searched = graph_call(MetadataEffect::SearchScope {
         records: vec![record(1), record(2)],
         exact: false,
+        watermark: None,
         query: "data".to_string(),
         limit: 5,
     });
@@ -108,7 +109,10 @@ fn reference_listing_describes() {
         )
     });
     targets.truncate(1);
-    let described = graph_call(MetadataEffect::DescribeHits { targets });
+    let described = graph_call(MetadataEffect::DescribeHits {
+        targets,
+        skipped: 0,
+    });
     assert_eq!(listing.next(visible), Ok(Next::Call(described)));
 }
 

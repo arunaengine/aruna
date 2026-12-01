@@ -82,6 +82,10 @@ const STREAM_BUF_BYTES: usize = 512 * 1024;
 const FETCH_RANGE_BYTES: u64 = 32 * 1024 * 1024;
 /// Execs per range before the output fails; each retry resumes at the last byte.
 const RANGE_TRIES: u32 = 5;
+/// Tries of a Job patch that a stale `resourceVersion` refused.
+const CONFLICT_ATTEMPTS: u32 = 5;
+/// The finalizer that keeps a Job until its attempt is tombstoned.
+const PROTECTION_FINALIZER: &str = "aruna-engine.org/attempt-protection";
 /// Bounds the termination evidence kept on a terminal status.
 const MAX_TERMINATION_DETAIL: usize = 2048;
 
@@ -837,51 +841,85 @@ impl KubernetesBackend {
             .map_err(kube_error)
     }
 
+    /// Sets the state annotation and, where Kubernetes accepts it, the suspend flag. A conflict
+    /// re-reads the Job and tries again, as another writer or the Job controller moved it.
     async fn patch_state(
         &self,
         context: &FenceContext,
         state: &str,
         suspend: bool,
     ) -> Result<Job, BackendError> {
-        let job = self.get_job(context).await?;
-        let patch = cas_patch(
-            &job,
-            vec![
-                (
-                    format!("/metadata/annotations/{}", escape_pointer(STATE_ANNOTATION)),
-                    json!(state),
-                ),
-                ("/spec/suspend".to_string(), json!(suspend)),
-            ],
-        )?;
-        self.jobs()
-            .patch(
-                &context.attempt.external_name(),
-                &PatchParams::default(),
-                &Patch::Json::<()>(patch),
-            )
-            .await
-            .map_err(kube_error)
+        let mut attempt = 1;
+        loop {
+            let job = self.get_job(context).await?;
+            // A finished Job refuses a change of its suspend flag.
+            let flip = match suspend {
+                true => !job_status(&job).is_terminal() && !job_suspended(&job),
+                false => job_suspended(&job),
+            };
+            if job_state(&job) == Some(state) && !flip {
+                return Ok(job);
+            }
+            let mut changes = vec![(
+                format!("/metadata/annotations/{}", escape_pointer(STATE_ANNOTATION)),
+                json!(state),
+            )];
+            if flip {
+                changes.push(("/spec/suspend".to_string(), json!(suspend)));
+            }
+            let patch = cas_patch(&job, changes)?;
+            let result = self
+                .jobs()
+                .patch(
+                    &context.attempt.external_name(),
+                    &PatchParams::default(),
+                    &Patch::Json::<()>(patch),
+                )
+                .await
+                .map_err(kube_error);
+            match result {
+                Err(BackendError::Conflict(_)) if attempt < CONFLICT_ATTEMPTS => attempt += 1,
+                result => return result,
+            }
+        }
     }
 
+    /// Removes only the attempt protection finalizer, re-reading the Job after a conflict.
     async fn strip_finalizer(&self, context: &FenceContext, job: &Job) -> Result<(), BackendError> {
-        if !job.metadata.finalizers.as_ref().is_some_and(|finalizers| {
-            finalizers
-                .iter()
-                .any(|finalizer| finalizer == "aruna-engine.org/attempt-protection")
-        }) {
-            return Ok(());
+        let mut job = job.clone();
+        let mut attempt = 1;
+        loop {
+            let finalizers = job.metadata.finalizers.clone().unwrap_or_default();
+            if !finalizers.iter().any(|name| name == PROTECTION_FINALIZER) {
+                return Ok(());
+            }
+            let kept: Vec<String> = (finalizers.into_iter())
+                .filter(|name| name != PROTECTION_FINALIZER)
+                .collect();
+            let patch = cas_patch(
+                &job,
+                vec![("/metadata/finalizers".to_string(), json!(kept))],
+            )?;
+            let result = self
+                .jobs()
+                .patch(
+                    &context.attempt.external_name(),
+                    &PatchParams::default(),
+                    &Patch::Json::<()>(patch),
+                )
+                .await
+                .map_err(kube_error);
+            match result {
+                Ok(_) | Err(BackendError::NotFound(_)) => return Ok(()),
+                Err(BackendError::Conflict(_)) if attempt < CONFLICT_ATTEMPTS => attempt += 1,
+                Err(error) => return Err(error),
+            }
+            job = match self.get_job(context).await {
+                Ok(job) => job,
+                Err(BackendError::NotFound(_)) => return Ok(()),
+                Err(error) => return Err(error),
+            };
         }
-        let patch = cas_patch(job, vec![("/metadata/finalizers".to_string(), json!([]))])?;
-        self.jobs()
-            .patch(
-                &context.attempt.external_name(),
-                &PatchParams::default(),
-                &Patch::Json::<()>(patch),
-            )
-            .await
-            .map(|_| ())
-            .map_err(kube_error)
     }
 
     async fn task_pods(&self, context: &FenceContext) -> Result<Vec<Pod>, BackendError> {
@@ -1258,11 +1296,7 @@ impl ExecutorBackend for KubernetesBackend {
             self.ensure_data(context, spec).await?;
         }
         match spec.staging_mode {
-            StagingMode::Files => {
-                self.ensure_pvc(context, manifest::workspace_bytes(spec))
-                    .await?;
-                self.stage(context, spec, cancel).await?;
-            }
+            StagingMode::Files => {}
             StagingMode::DirectS3 => self.ensure_secret(context, spec).await?,
             StagingMode::S3Mount => {
                 if !spec.s3_mounts.is_empty() {
@@ -1280,12 +1314,12 @@ impl ExecutorBackend for KubernetesBackend {
                         (None, false) => self.ensure_mounts(context, &layout).await?,
                     }
                 }
-                if needs_workspace(spec) {
-                    self.ensure_pvc(context, manifest::workspace_bytes(spec))
-                        .await?;
-                    self.stage(context, spec, cancel).await?;
-                }
             }
+        }
+        if needs_workspace(spec) {
+            self.ensure_pvc(context, manifest::workspace_bytes(spec))
+                .await?;
+            self.stage(context, spec, cancel).await?;
         }
         if cancel.is_cancelled() {
             return Err(BackendError::Cancelled);
@@ -1942,6 +1976,10 @@ fn job_uid(job: &Job) -> Result<String, BackendError> {
         .uid
         .clone()
         .ok_or_else(|| BackendError::Api("Job has no UID".to_string()))
+}
+
+fn job_suspended(job: &Job) -> bool {
+    (job.spec.as_ref()).is_some_and(|spec| spec.suspend == Some(true))
 }
 
 fn job_state(job: &Job) -> Option<&str> {
@@ -2620,6 +2658,145 @@ mod tests {
         );
     }
 
+    /// Requests as `(method, path, body)`, in their order.
+    type Requests = std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+    /// A fake API server that records each request with its body. The handler also gets how
+    /// many earlier requests used the same method.
+    fn body_client<F>(handler: F) -> (Client, Requests)
+    where
+        F: Fn(&str, &str, usize) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let handler = std::sync::Arc::new(handler);
+        let seen = Requests::default();
+        let recorder = seen.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let (handler, recorder) = (handler.clone(), recorder.clone());
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = body.collect_bytes().await.expect("read fake request");
+                let (method, path) = (parts.method.to_string(), parts.uri.path().to_string());
+                let earlier = {
+                    let mut seen = recorder.lock().expect("record request");
+                    let earlier = seen.iter().filter(|(known, ..)| *known == method).count();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    seen.push((method.clone(), path.clone(), text));
+                    earlier
+                };
+                let (status, body) = handler(&method, &path, earlier);
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(kube::client::Body::from(
+                            serde_json::to_vec(&body).expect("serialize fake response"),
+                        ))
+                        .expect("build fake response"),
+                )
+            }
+        });
+        (Client::new(service, "compute"), seen)
+    }
+
+    fn fake_backend(client: Client) -> KubernetesBackend {
+        KubernetesBackend {
+            client,
+            config: test_config(),
+            policies: Vec::new(),
+            server: String::new(),
+        }
+    }
+
+    fn patches(seen: &Requests) -> Vec<Value> {
+        (seen.lock().expect("read requests").iter())
+            .filter(|(method, ..)| method == "PATCH")
+            .map(|(.., body)| serde_json::from_str(body).expect("a JSON patch"))
+            .collect()
+    }
+
+    fn touches(patch: &Value, path: &str) -> bool {
+        (patch.as_array().expect("patch operations").iter())
+            .any(|operation| operation["path"] == path)
+    }
+
+    #[tokio::test]
+    async fn retries_stale_patch() {
+        // A stale resourceVersion fails the CAS test with 422; a fresh read then applies.
+        let (client, seen) = body_client(|method, _, earlier| match (method, earlier) {
+            ("GET", read) => {
+                let mut job = job_json("running");
+                job["metadata"]["resourceVersion"] = json!((read + 1).to_string());
+                (200, job)
+            }
+            ("PATCH", 0) => (422, status_json(422)),
+            ("PATCH", _) => (200, parked_job("cancelled")),
+            _ => (404, status_json(404)),
+        });
+
+        let job = fake_backend(client)
+            .patch_state(&context(), "cancelled", true)
+            .await
+            .unwrap();
+
+        assert_eq!(job_state(&job), Some("cancelled"));
+        let patches = patches(&seen);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[1][1]["value"], "2");
+        assert!(touches(&patches[1], "/spec/suspend"));
+    }
+
+    #[tokio::test]
+    async fn keeps_finished_suspend() {
+        // Kubernetes refuses a suspend change on a failed Job, so only the state changes.
+        let mut failed = job_json("running");
+        failed["status"] = json!({"conditions": [{"type": "Failed", "status": "True"}]});
+        let (client, seen) = body_client(move |method, _, _| match method {
+            "GET" => (200, failed.clone()),
+            "PATCH" => (200, job_json("tombstone")),
+            _ => (404, status_json(404)),
+        });
+
+        fake_backend(client)
+            .patch_state(&context(), "tombstone", true)
+            .await
+            .unwrap();
+
+        let patches = patches(&seen);
+        assert_eq!(patches.len(), 1);
+        assert!(!touches(&patches[0], "/spec/suspend"));
+        let state = format!("/metadata/annotations/{}", escape_pointer(STATE_ANNOTATION));
+        assert!(touches(&patches[0], &state));
+    }
+
+    #[tokio::test]
+    async fn strips_after_conflict() {
+        // A conflict re-reads the Job; only the attempt protection finalizer goes.
+        let guarded = |version: &str| {
+            let mut job = job_json("tombstone");
+            job["metadata"]["resourceVersion"] = json!(version);
+            job["metadata"]["finalizers"] = json!([PROTECTION_FINALIZER, "example.org/keep"]);
+            job
+        };
+        let fresh = guarded("2");
+        let (client, seen) = body_client(move |method, _, earlier| match (method, earlier) {
+            ("GET", _) => (200, fresh.clone()),
+            ("PATCH", 0) => (409, status_json(409)),
+            ("PATCH", _) => (200, job_json("tombstone")),
+            _ => (404, status_json(404)),
+        });
+        let stale: Job = serde_json::from_value(guarded("1")).expect("build job");
+
+        fake_backend(client)
+            .strip_finalizer(&context(), &stale)
+            .await
+            .unwrap();
+
+        let patches = patches(&seen);
+        assert_eq!(patches.len(), 2);
+        assert_eq!(patches[1][1]["value"], "2");
+        assert_eq!(patches[1][2]["value"], json!(["example.org/keep"]));
+    }
+
     #[tokio::test]
     async fn tombstones_absent_job() {
         // Cancel between ready and submit leaves no Job; terminal cleanup
@@ -3101,7 +3278,8 @@ mod tests {
             server: String::new(),
         };
         let context = context();
-        let spec = TaskSpec::new(context.attempt.clone(), "registry.example/task:latest");
+        let mut spec = TaskSpec::new(context.attempt.clone(), "registry.example/task:latest");
+        spec.output_paths.push("/output/a".to_string());
 
         let result = backend.submit(&context, &spec, &cancel).await;
 

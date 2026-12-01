@@ -82,9 +82,13 @@ async fn read_turns(
 }
 
 async fn list(state: &Arc<ServerState>, auth: &AuthContext) -> Vec<ChatHeadResponse> {
-    let (status, Json(body)) = list_chats(State(state.clone()), UnrestrictedAuth(auth.clone()))
-        .await
-        .unwrap();
+    let (status, Json(body)) = list_chats(
+        State(state.clone()),
+        UnrestrictedAuth(auth.clone()),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StatusCode::OK);
     body.chats
 }

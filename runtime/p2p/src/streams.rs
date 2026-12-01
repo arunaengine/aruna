@@ -15,10 +15,10 @@ use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, DuplexStream, ReadBuf};
-use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
+use tokio::sync::{Semaphore, SetOnce};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, field, info_span, trace, warn};
 
@@ -743,7 +743,7 @@ impl std::fmt::Debug for StreamsService {
 #[tracing::instrument(
     name = "iroh.stream.accept_loop",
     level = "debug",
-    skip(endpoint, dht_handler, stream_handler, shutdown)
+    skip(endpoint, dht_handler, stream_handler, shutdown, inbound_ready)
 )]
 pub async fn run_accept_loop(
     endpoint: Endpoint,
@@ -756,6 +756,7 @@ pub async fn run_accept_loop(
     document_sync: std::sync::Arc<DocumentSyncService>,
     inbound_admission: InboundAdmission,
     shutdown: CancellationToken,
+    inbound_ready: Arc<SetOnce<()>>,
 ) {
     let inbound_budget = Arc::new(InboundConnectionBudget::default());
     let handshake_budget = Arc::new(Semaphore::new(INBOUND_CONNECTION_LIMIT));
@@ -770,6 +771,8 @@ pub async fn run_accept_loop(
                 let document_sync = document_sync.clone();
                 let inbound_admission = inbound_admission.clone();
                 let inbound_budget = inbound_budget.clone();
+                let inbound_ready = inbound_ready.clone();
+                let shutdown = shutdown.clone();
                 let Ok(handshake_permit) = handshake_budget.clone().try_acquire_owned() else {
                     warn!("Dropping inbound Iroh connection: handshake limit reached");
                     incoming.refuse();
@@ -843,7 +846,24 @@ pub async fn run_accept_loop(
                         return;
                     }
 
-                    if known_peer {
+                    if alpn != Alpn::Dht {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return,
+                            _ = conn.closed() => return,
+                            ready = wait_ready(&inbound_ready, known_peer) => if !ready {
+                                warn!(
+                                    node_id = %peer_id,
+                                    timeout_ms = duration_ms(STREAM_IO_TIMEOUT),
+                                    "Dropping inbound Iroh connection: inbound streams not ready"
+                                );
+                                conn.close(0u32.into(), b"not ready");
+                                return;
+                            }
+                        }
+                    }
+
+                    if known_peer || inbound_admission.materialized() {
                         run_admitted(
                             conn,
                             alpn,
@@ -920,6 +940,18 @@ pub async fn run_accept_loop(
             }
         }
     }
+}
+
+/// Waits until this node serves inbound streams; `false` when an unknown peer, which holds a
+/// connection slot while it waits, waited `STREAM_IO_TIMEOUT` in vain.
+async fn wait_ready(ready: &SetOnce<()>, known_peer: bool) -> bool {
+    if known_peer {
+        ready.wait().await;
+        return true;
+    }
+    tokio::time::timeout(STREAM_IO_TIMEOUT, ready.wait())
+        .await
+        .is_ok()
 }
 
 async fn run_admitted(
@@ -1182,6 +1214,18 @@ mod tests {
         drop(first.pop());
         let mut retry = budget.acquire().expect("released global capacity");
         assert!(retry.admit(peer(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unknown_wait_bounded() {
+        // Only an unknown peer gives up waiting for inbound streams.
+        let ready = SetOnce::new();
+        assert!(!wait_ready(&ready, false).await);
+        let known = tokio::time::timeout(STREAM_IO_TIMEOUT * 2, wait_ready(&ready, true)).await;
+        assert!(known.is_err(), "a known peer keeps waiting");
+        ready.set(()).unwrap();
+        assert!(wait_ready(&ready, false).await);
+        assert!(wait_ready(&ready, true).await);
     }
 
     #[test]

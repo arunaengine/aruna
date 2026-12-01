@@ -14,7 +14,7 @@ use crossfire::TrySendError;
 use iroh::Endpoint;
 use iroh::endpoint::{RecvStream, SendStream};
 use parking_lot::RwLock;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, SetOnce, mpsc};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -199,6 +199,7 @@ pub(crate) fn spawn_accept_loop(
     document_sync: Arc<DocumentSyncService>,
     inbound_admission: streams::InboundAdmission,
     accept_shutdown: CancellationToken,
+    inbound_ready: Arc<SetOnce<()>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         streams::run_accept_loop(
@@ -208,6 +209,7 @@ pub(crate) fn spawn_accept_loop(
             document_sync,
             inbound_admission,
             accept_shutdown,
+            inbound_ready,
         )
         .await;
     })

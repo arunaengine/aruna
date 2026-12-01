@@ -14,9 +14,8 @@ use datafusion::parquet::errors::ParquetError;
 use iceberg::arrow::arrow_schema_to_schema;
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    DataFile, FormatVersion, ManifestContentType, ManifestFile, ManifestListWriter,
-    ManifestWriterBuilder, Operation, Schema, Snapshot, SnapshotReference, SnapshotRetention,
-    Summary, TableMetadata,
+    DataFile, ManifestContentType, ManifestFile, ManifestListWriter, ManifestWriterBuilder,
+    Operation, Schema, Snapshot, SnapshotReference, SnapshotRetention, Summary, TableMetadata,
 };
 use iceberg::table::Table;
 use iceberg::{MetadataLocation, TableUpdate};
@@ -49,12 +48,7 @@ pub async fn finish_commit(
 ) -> Result<QueryOutput, QueryError> {
     let table = open_table(store.clone(), input).await?;
     let metadata = table.metadata();
-    if metadata.format_version() != FormatVersion::V2 {
-        return Err(refused("table jobs commit to format version 2 tables"));
-    }
-    if !metadata.default_partition_spec().is_unpartitioned() {
-        return Err(refused("table jobs commit to unpartitioned tables"));
-    }
+    crate::catalog::check_job_target(metadata)?;
     let schema = metadata.current_schema().clone();
     let mut added = Vec::with_capacity(files.len());
     for file in files {

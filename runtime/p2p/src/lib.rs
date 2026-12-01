@@ -58,7 +58,7 @@ use async_trait::async_trait;
 use iroh::address_lookup::memory::MemoryLookup;
 use iroh::{Endpoint, EndpointAddr};
 use parking_lot::RwLock;
-use tokio::sync::{Mutex, Notify, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, Notify, SetOnce, broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{Span, debug, warn};
@@ -153,6 +153,7 @@ struct NetInner {
     peer_connectivity_tx: mpsc::Sender<PeerEvent>,
     inbound_handler: Arc<RwLock<Option<Arc<dyn InboundEventHandler>>>>,
     inbound_handler_registered: Arc<Notify>,
+    inbound_ready: Arc<SetOnce<()>>,
     inbound_tasks: TaskTracker,
     // Released at final network teardown, not at admission close: handlers
     // already accepted keep reaching this node while the writers drain.
@@ -828,6 +829,15 @@ impl NetHandle {
                     "{alpn} is not served by this node kind"
                 )));
             }
+            if !self.inner.inbound_ready.initialized() {
+                tokio::select! {
+                    biased;
+                    _ = self.inner.inbound_ready.wait() => {}
+                    _ = self.inner.accept_shutdown.cancelled() => {
+                        return Err(NetError::Stream("node no longer admits streams".to_string()));
+                    }
+                }
+            }
             let Some(loopback_streams) = self.inner.loopback_streams.lock().clone() else {
                 return Err(NetError::Stream(
                     "node no longer admits streams".to_string(),
@@ -937,6 +947,7 @@ impl NetHandle {
 
     pub fn set_inbound_handler(&self, handler: Arc<dyn InboundEventHandler>) {
         *self.inner.inbound_handler.write() = Some(handler);
+        let _ = self.inner.inbound_ready.set(());
         self.inner.inbound_handler_registered.notify_one();
     }
 

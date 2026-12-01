@@ -3,14 +3,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{DhtEffect, DhtGetOptions, Effect, NetEffect};
 use aruna_core::errors::DhtError;
-use aruna_core::events::{DhtEvent, Event, NetEvent};
+use aruna_core::events::{DhtEvent, Event, NetEvent, entry_is_fresh};
 use aruna_core::id::NodeId;
 use aruna_core::keys::realm_presence_key;
 use aruna_core::operation::Operation;
@@ -26,13 +26,13 @@ pub const REALM_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 /// connected and never grant membership, placement, or write authority.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RealmPresence {
-    nodes: HashSet<NodeId>,
+    expires: HashMap<NodeId, u64>,
     stale: bool,
 }
 
 impl RealmPresence {
-    pub fn new(nodes: HashSet<NodeId>, stale: bool) -> Self {
-        Self { nodes, stale }
+    pub fn new(expires: HashMap<NodeId, u64>, stale: bool) -> Self {
+        Self { expires, stale }
     }
 
     pub fn is_stale(&self) -> bool {
@@ -40,27 +40,37 @@ impl RealmPresence {
     }
 
     pub fn into_nodes(self) -> HashSet<NodeId> {
-        self.nodes
+        self.expires.into_keys().collect()
+    }
+
+    pub fn active_nodes(self, now_secs: u64) -> HashSet<NodeId> {
+        self.expires
+            .into_iter()
+            .filter(|&(_, expires)| entry_is_fresh(expires, now_secs))
+            .map(|(node, _)| node)
+            .collect()
     }
 }
 
 impl Deref for RealmPresence {
-    type Target = HashSet<NodeId>;
+    type Target = HashMap<NodeId, u64>;
 
     fn deref(&self) -> &Self::Target {
-        &self.nodes
+        &self.expires
     }
 }
 
 impl PartialEq<HashSet<NodeId>> for RealmPresence {
     fn eq(&self, other: &HashSet<NodeId>) -> bool {
-        self.nodes == *other
+        self.len() == other.len() && self.keys().all(|node| other.contains(node))
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct GetNodesOperation {
     realm_id: RealmId,
+    fresh: bool,
+    now_secs: u64,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -92,7 +102,16 @@ impl From<IoError> for GetNodesError {
 
 impl GetNodesOperation {
     pub fn new(realm_id: RealmId) -> Self {
-        Self { realm_id }
+        Self {
+            realm_id,
+            fresh: false,
+            now_secs: 0,
+        }
+    }
+
+    pub fn fresh(mut self) -> Self {
+        self.fresh = true;
+        self
     }
 }
 
@@ -100,13 +119,20 @@ impl Operation for GetNodesOperation {
     type Output = RealmPresence;
     type Error = GetNodesError;
 
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_secs = now_ms / 1000;
+    }
+
     fn first(&mut self) -> Result<Next<RealmPresence>, GetNodesError> {
         let get = Effect::Net(NetEffect::Dht(Box::new(DhtEffect::Get {
             key: realm_presence_key(&self.realm_id),
             realm_filter: Some(self.realm_id),
             // Multi-publisher presence must stay exhaustive; the driver enforces
             // the same budget the caller races this operation against.
-            options: DhtGetOptions::presence(REALM_DISCOVERY_TIMEOUT, self.realm_id),
+            options: DhtGetOptions {
+                fresh_presence: self.fresh,
+                ..DhtGetOptions::presence(REALM_DISCOVERY_TIMEOUT, self.realm_id)
+            },
         })));
         Ok(Next::Call(IoCall::Effect(Box::new(get))))
     }
@@ -117,7 +143,11 @@ impl Operation for GetNodesOperation {
         };
         match *event {
             Event::Net(NetEvent::Dht(DhtEvent::GetResult { values, stale, .. })) => {
-                let nodes = values.into_iter().map(|entry| entry.node_id).collect();
+                let nodes = values
+                    .into_iter()
+                    .filter(|entry| entry_is_fresh(entry.expires_at, self.now_secs))
+                    .map(|entry| (entry.node_id, entry.expires_at))
+                    .collect();
                 Ok(Next::Done(RealmPresence::new(nodes, stale)))
             }
             Event::Net(NetEvent::Dht(DhtEvent::Error { error })) => Err(error.into()),
@@ -149,15 +179,24 @@ mod pure_tests {
 
     fn presence(realm_id: RealmId, stale: bool) -> RealmPresence {
         let mut operation = GetNodesOperation::new(realm_id);
+        operation.stamp(1000);
         operation.first().unwrap();
         let answer = Event::Net(NetEvent::Dht(DhtEvent::GetResult {
             key: DhtKeyId::from_data(b"presence"),
-            values: vec![DhtEntry {
-                node_id: node(1),
-                realm_id,
-                value: Vec::new(),
-                expires_at: 0,
-            }],
+            values: vec![
+                DhtEntry {
+                    node_id: node(1),
+                    realm_id,
+                    value: Vec::new(),
+                    expires_at: 2,
+                },
+                DhtEntry {
+                    node_id: node(2),
+                    realm_id,
+                    value: Vec::new(),
+                    expires_at: 1,
+                },
+            ],
             stale,
         }));
         match operation.next(IoResult::Event(Box::new(answer))) {
@@ -169,7 +208,7 @@ mod pure_tests {
     #[test]
     fn requests_snapshot() {
         let realm_id = RealmId::from_bytes([4u8; 32]);
-        let mut operation = GetNodesOperation::new(realm_id);
+        let mut operation = GetNodesOperation::new(realm_id).fresh();
 
         let Ok(Next::Call(IoCall::Effect(effect))) = operation.first() else {
             panic!("expected a DHT lookup");
@@ -181,6 +220,7 @@ mod pure_tests {
                     dht.as_ref(),
                     DhtEffect::Get { options, .. }
                         if options.presence == Some(realm_id)
+                            && options.fresh_presence
                             && options.deadline == REALM_DISCOVERY_TIMEOUT
                             && options.completion == DhtCompletion::Exhaustive
                 )
@@ -196,7 +236,8 @@ mod pure_tests {
         assert!(!presence(realm_id, false).is_stale());
         let stale = presence(realm_id, true);
         assert!(stale.is_stale());
-        assert!(stale.contains(&node(1)));
+        assert_eq!(stale.get(&node(1)), Some(&2));
+        assert!(!stale.contains_key(&node(2)));
     }
 
     #[test]

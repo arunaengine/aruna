@@ -9,10 +9,11 @@ use super::{
 };
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
+use crate::routes::inventory::InventoryQuery;
 use crate::tests::storage_routing::setup_state;
 use aruna_core::structs::storage::backends::ImportRoot;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use ulid::Ulid;
@@ -26,6 +27,7 @@ async fn requires_group_admin() {
         State(test.state.clone()),
         RealmAuth(test.other_auth.clone()),
         Path(test.group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await;
 
@@ -162,6 +164,7 @@ async fn lists_empty_backends() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -188,6 +191,7 @@ async fn lists_import_roots() {
         State(state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -203,10 +207,28 @@ async fn lists_import_roots() {
             .unwrap()
             .contains("hidden-path")
     );
+    let page = |cursor| {
+        list_import_roots(
+            State(state.clone()),
+            RealmAuth(test.auth.clone()),
+            Path(test.group_id.to_string()),
+            Query(InventoryQuery {
+                cursor,
+                limit: Some(1),
+                q: None,
+            }),
+        )
+    };
+    let Json(first) = page(None).await.unwrap();
+    assert_eq!(first.roots, listed.roots[..1]);
+    let Json(last) = page(Some(first.next_cursor.unwrap())).await.unwrap();
+    assert_eq!(last.roots, listed.roots[1..]);
+    assert!(last.next_cursor.is_none());
     let denied = list_import_roots(
         State(state),
         RealmAuth(test.other_auth.clone()),
         Path(test.group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await;
     assert!(matches!(denied, Err(ServerError::Forbidden)));

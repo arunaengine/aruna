@@ -148,6 +148,10 @@ fn worker_errors_map() {
         status(QueryError::Failed("denied".into())),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert_eq!(
+        status(QueryError::InlineTooLarge { minimum: 2, cap: 1 }),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
     assert_eq!(status(QueryError::Busy), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(status(QueryError::Deadline), StatusCode::GATEWAY_TIMEOUT);
 }

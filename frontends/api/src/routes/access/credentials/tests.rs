@@ -239,9 +239,13 @@ async fn never_listed_null() {
         .await
         .unwrap();
 
-    let (_, Json(listed)) = list_s3_credentials(State(state), UnrestrictedAuth(auth))
-        .await
-        .unwrap();
+    let (_, Json(listed)) = list_s3_credentials(
+        State(state),
+        UnrestrictedAuth(auth),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
     let [entry] = listed.credentials.as_slice() else {
         panic!("expected one credential, got {:?}", listed.credentials);
     };
@@ -603,9 +607,13 @@ async fn list_rejects_scope() {
         assert_eq!(error.err(), Some(StatusCode::FORBIDDEN));
     }
 
-    let (status, Json(response)) = list_s3_credentials(State(state), UnrestrictedAuth(auth))
-        .await
-        .unwrap();
+    let (status, Json(response)) = list_s3_credentials(
+        State(state),
+        UnrestrictedAuth(auth),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(status, StatusCode::OK);
     assert!(response.credentials.is_empty());
 }

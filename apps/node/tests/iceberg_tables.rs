@@ -104,6 +104,7 @@ async fn table_bucket_scenario() -> TestResult<()> {
             collection_keeps_young(&seed, &tenant),
         )
         .await?;
+        run_step("files_round_trip", files_round_trip(&seed, &tenant)).await?;
         run_step("strangers_are_refused", strangers_are_refused(&seed)).await?;
         run_step(
             "policies_deny_catalog",
@@ -121,6 +122,170 @@ async fn table_bucket_scenario() -> TestResult<()> {
     .await;
     seed.shutdown().await;
     result
+}
+
+/// Posts a multipart form with `file` and the text `fields` below `/api/v1`.
+async fn upload(
+    seed: &SeedNode,
+    token: &str,
+    path: &str,
+    (name, bytes): (&str, Vec<u8>),
+    fields: &[(&str, Value)],
+) -> TestResult<(StatusCode, Value)> {
+    let mut form = reqwest::multipart::Form::new();
+    for (field, value) in fields {
+        let text = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_string);
+        form = form.text(field.to_string(), text);
+    }
+    let part = reqwest::multipart::Part::bytes(bytes).file_name(name.to_string());
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1{path}", seed.base_url))
+        .bearer_auth(token)
+        .multipart(form.part("file", part))
+        .send()
+        .await?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+/// Downloads an export below `/api/v1`: its status, media type, file name header and bytes.
+async fn download(
+    seed: &SeedNode,
+    token: &str,
+    path: &str,
+) -> TestResult<(StatusCode, String, String, Vec<u8>)> {
+    let response = reqwest::Client::new()
+        .get(format!("{}/api/v1{path}", seed.base_url))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let header = |name: reqwest::header::HeaderName| {
+        let value = response.headers().get(name).and_then(|v| v.to_str().ok());
+        value.unwrap_or_default().to_string()
+    };
+    let media = header(reqwest::header::CONTENT_TYPE);
+    let disposition = header(reqwest::header::CONTENT_DISPOSITION);
+    let status = response.status();
+    Ok((status, media, disposition, response.bytes().await?.to_vec()))
+}
+
+async fn files_round_trip(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {
+    let token = tenant.token.as_str();
+    let base = format!("/data/buckets/{LAKE}/tables");
+    let csv = b"plate,reading,taken\n2,1.5,2026-01-03\n1,0.5,2026-01-02\n".to_vec();
+    let preview = format!("{base}/import/preview");
+    let (status, previewed) =
+        upload(seed, token, &preview, ("plates.csv", csv.clone()), &[]).await?;
+    assert_eq!(status, StatusCode::OK, "{previewed}");
+    let types: Vec<_> = (previewed["columns"].as_array().ok_or("no columns")?.iter())
+        .map(|column| column["iceberg_type"].clone())
+        .collect();
+    assert_eq!(types, [json!("long"), json!("double"), json!("date")]);
+    assert_eq!(previewed["row_count"], 2);
+    let plain = "/data/buckets/plain/tables/import/preview";
+    let (status, _) = upload(seed, token, plain, ("plates.csv", csv.clone()), &[]).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = upload(seed, token, &preview, ("plates.txt", csv.clone()), &[]).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let import = format!("{base}/imports/plates/import");
+    let (status, _) = upload(seed, token, &import, ("plates.csv", csv.clone()), &[]).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "the namespace is missing");
+    let create = [(
+        "options",
+        json!({ "create_namespace": true, "sort_by": ["plate"], "lookup": ["plate"] }),
+    )];
+    let (status, created) =
+        upload(seed, token, &import, ("plates.csv", csv.clone()), &create).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(
+        (
+            &created["created_namespace"],
+            &created["created_table"],
+            &created["row_count"]
+        ),
+        (&json!(true), &json!(true), &json!(2))
+    );
+    let first_snapshot = created["snapshot_id"].as_i64().ok_or("no snapshot")?;
+    let (status, _) = upload(seed, token, &import, ("plates.csv", csv.clone()), &create).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "the table exists");
+    let append = [("options", json!({ "mode": "append" }))];
+    let tsv = b"plate\treading\n3\t2.5\n".to_vec();
+    let (status, appended) = upload(seed, token, &import, ("more.tsv", tsv), &append).await?;
+    assert_eq!(status, StatusCode::OK, "{appended}");
+    assert_eq!(appended["created_table"], false);
+    for (name, bytes) in [
+        ("bad.csv", "plate,unknown\n4,x\n"),
+        ("bad.csv", "plate\nabc\n"),
+    ] {
+        let file = (name, bytes.as_bytes().to_vec());
+        let (status, error) = upload(seed, token, &import, file, &append).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+    let oversized = vec![b'1'; (32 << 20) + 1];
+    let (status, _) = upload(seed, token, &import, ("big.csv", oversized), &append).await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let export = format!("{base}/imports/plates/export");
+    let (status, media, disposition, body) = download(seed, token, &export).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(media, "text/csv; charset=utf-8");
+    assert_eq!(disposition, "attachment; filename=\"imports_plates.csv\"");
+    let text = String::from_utf8(body)?;
+    assert!(text.starts_with("plate,reading,taken\n"), "{text}");
+    assert_eq!(text.lines().count(), 4, "{text}");
+    let path = format!("{export}?format=tsv&limit=1");
+    let (_, media, _, body) = download(seed, token, &path).await?;
+    assert_eq!(media, "text/tab-separated-values; charset=utf-8");
+    assert_eq!(String::from_utf8(body)?.lines().count(), 2);
+    let path = format!("{export}?snapshot_id={first_snapshot}");
+    let (_, _, _, body) = download(seed, token, &path).await?;
+    assert_eq!(String::from_utf8(body)?.lines().count(), 3);
+    let releases = format!("/api/v1{base}/imports/plates/releases");
+    let label = json!({ "label": "v1" });
+    let (status, released) = call(seed, token, (Method::POST, &releases), Some(label)).await?;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    let (_, _, _, body) = download(seed, token, &format!("{export}?release=v1")).await?;
+    assert_eq!(String::from_utf8(body)?.lines().count(), 4);
+    let (status, _, _, _) = download(seed, token, "/data/buckets/plain/tables/a/b/export").await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Exported files import again into new tables, with all their rows.
+    for (format, media, file) in [
+        (
+            "xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "p.xlsx",
+        ),
+        ("parquet", "application/vnd.apache.parquet", "p.parquet"),
+        (
+            "arrow_ipc",
+            "application/vnd.apache.arrow.stream",
+            "p.arrows",
+        ),
+    ] {
+        let path = format!("{export}?format={format}");
+        let (status, found, disposition, bytes) = download(seed, token, &path).await?;
+        assert_eq!((status, found.as_str()), (StatusCode::OK, media));
+        assert!(disposition.contains("imports_plates."), "{disposition}");
+        let target = format!("{base}/imports/from_{format}/import");
+        let either = [("options", json!({ "mode": "create_or_append" }))];
+        let (status, created) = upload(seed, token, &target, (file, bytes), &either).await?;
+        assert_eq!(status, StatusCode::CREATED, "{format}: {created}");
+        assert_eq!(created["row_count"], 3, "{format}");
+    }
+    // The imported tables drop like any other, so the namespace drops too.
+    let namespace = format!("{CATALOG}/namespaces/imports");
+    for table in ["plates", "from_xlsx", "from_parquet", "from_arrow_ipc"] {
+        let path = format!("{namespace}/tables/{table}");
+        let (status, error) = call(seed, token, (Method::DELETE, &path), None).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{table}: {error}");
+    }
+    let (status, error) = call(seed, token, (Method::DELETE, &namespace), None).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{error}");
+    Ok(())
 }
 
 async fn buckets_are_created(seed: &SeedNode, tenant: &Tenant) -> TestResult<()> {

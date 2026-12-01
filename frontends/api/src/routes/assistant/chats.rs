@@ -5,6 +5,7 @@
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::access::sessions::unix_rfc3339;
+use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::errors::StorageError;
@@ -49,6 +50,8 @@ pub struct ChatHeadResponse {
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 #[schema(as = ChatHeadListResponse)]
 pub struct ChatListResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub chats: Vec<ChatHeadResponse>,
 }
 
@@ -185,6 +188,7 @@ refused. Chats are self-scoped, so a caller reaches only their own.
 - Only the chat heads are listed; the turns of a chat are read by their own route.
 - A deleted chat is left out.
 - Chats live on the node that received them and are not replicated to the realm's other nodes."#,
+    params(InventoryQuery),
     responses(
         (status = 200, description = "The caller's live chats", body = ChatListResponse,
             example = json!({
@@ -200,21 +204,28 @@ refused. Chats are self-scoped, so a caller reaches only their own.
                     "revision": 7
                 }]
             })),
-        (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse)
+        (status = 403, description = "The token belongs to another realm or carries path restrictions", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn list_chats(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<ChatListResponse>)> {
-    let chats = drive(ListChatOperation::new(auth.user_id), &state.get_ctx())
+    let mut heads = drive(ListChatOperation::new(auth.user_id), &state.get_ctx())
         .await
-        .map_err(ServerError::from)?
-        .into_iter()
-        .map(head_response)
-        .collect();
-    Ok((StatusCode::OK, Json(ChatListResponse { chats })))
+        .map_err(ServerError::from)?;
+    heads.retain(|row| page.matches(&[&row.title, row.subject.as_deref().unwrap_or_default()]));
+    let next_cursor = page.page(&mut heads, |row| {
+        (std::cmp::Reverse(row.updated_at), row.chat_id.clone())
+    })?;
+    let chats = heads.into_iter().map(head_response).collect();
+    Ok((
+        StatusCode::OK,
+        Json(ChatListResponse { chats, next_cursor }),
+    ))
 }
 
 #[utoipa::path(

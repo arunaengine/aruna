@@ -20,7 +20,7 @@ use crate::mount::helper::{
     manual_hint, mount_share, unmount_share, write_credentials_file,
 };
 use crate::mount::s3_store::S3Source;
-use crate::mount::tunnel::{TunnelConfig, probe_tunnel, start_tunnel, validate_mount_url};
+use crate::mount::tunnel::{probe_tunnel, refreshing_tunnel, validate_mount_url};
 use crate::mount::{ResolvedDriver, SMB_PORT_BUILD, TargetOs, current_os, select_driver};
 use crate::remote::{self, Placement, RemotePath};
 use crate::transfer::{self, S3_REGION};
@@ -137,15 +137,14 @@ async fn run_smb(
     }
 
     validate_mount_url(node_api.base())?;
-    let token = node_api.token().ok_or(CliError::NotSignedIn)?.to_string();
+    let profile = context.profile()?;
+    let config = crate::config::Config::new(Some(context.config.dir.clone()))?;
     probe_tunnel(node_api).await?;
 
     let credential = acquire_credential(node_api, placement, target, args).await?;
-    let tunnel = match start_tunnel(TunnelConfig {
-        api_base: node_api.base().to_string(),
-        bearer_token: token,
-        bind_port: args.port,
-        read_only: args.read_only,
+    let tunnel_profile = profile.clone();
+    let tunnel = match refreshing_tunnel(node_api.base(), args.port, args.read_only, move || {
+        config.load_token(&tunnel_profile)
     })
     .await
     {
@@ -219,7 +218,10 @@ async fn run_smb(
         Ok(()) => {
             let _ = context.out.out.flush();
             match wait_mount_lifetime(credential.expires_at).await {
-                MountStop::Signal => detach_active_mount(active_mount.as_ref(), &spec, true).await,
+                MountStop::Signal => {
+                    detach_active_mount(active_mount.as_ref(), &spec, true, credential.expires_at)
+                        .await
+                }
                 MountStop::Expiring { expires_at } => {
                     eprintln!(
                         "warning: temporary SMB mount credential expires shortly; detaching mount cleanly. Re-run `aruna-cli mount` to remount or pass --access-key for a persistent key."
@@ -230,13 +232,21 @@ async fn run_smb(
         }
         Err(output_error) => {
             eprintln!("warning: failed to write mount status: {output_error}");
-            let detach_result = detach_active_mount(active_mount.as_ref(), &spec, false).await;
+            let detach_result =
+                detach_active_mount(active_mount.as_ref(), &spec, false, credential.expires_at)
+                    .await;
             detach_result.and(Err(output_error))
         }
     };
     drop(credentials_file);
     tunnel.stop().await;
-    cleanup_credential(node_api, &credential).await;
+    if credential.ephemeral {
+        let refreshed = context
+            .config
+            .load_token(&profile)
+            .and_then(|token| Api::new(node_api.base(), Some(token)));
+        cleanup_credential(refreshed.as_ref().unwrap_or(node_api), &credential).await;
+    }
     exit_result
 }
 
@@ -326,6 +336,7 @@ async fn detach_active_mount(
     active_mount: Option<&ActiveMount>,
     spec: &MountSpec,
     signaled_once: bool,
+    expires_at: Option<Instant>,
 ) -> Result<(), CliError> {
     let Some(active) = active_mount else {
         let manual = manual_cifs_mounts(spec);
@@ -336,6 +347,7 @@ async fn detach_active_mount(
         return detach_with(
             &target,
             signaled_once,
+            expires_at,
             || async move {
                 let remaining = manual_cifs_mounts(spec);
                 if remaining.is_empty() {
@@ -355,6 +367,7 @@ async fn detach_active_mount(
     detach_with(
         &target,
         signaled_once,
+        expires_at,
         || unmount_share(active),
         wait_for_shutdown,
     )
@@ -364,6 +377,7 @@ async fn detach_active_mount(
 async fn detach_with<U, UFut, W, WFut>(
     target: &str,
     mut signaled_once: bool,
+    expires_at: Option<Instant>,
     mut unmount: U,
     mut wait: W,
 ) -> Result<(), CliError>
@@ -382,22 +396,33 @@ where
                     eprintln!(
                         "warning: keeping tunnel and credentials alive; close open files and press Ctrl+C to retry unmount"
                     );
-                    wait().await;
-                    signaled_once = true;
-                    continue;
+                } else {
+                    eprintln!(
+                        "warning: press Ctrl+C again within {}s to force stop",
+                        FORCE_STOP_WINDOW.as_secs()
+                    );
                 }
                 let failed_at = Instant::now();
-                eprintln!(
-                    "warning: keeping tunnel and credentials alive; close open files and press Ctrl+C to retry, or press Ctrl+C again within {}s to force stop",
-                    FORCE_STOP_WINDOW.as_secs()
-                );
-                wait().await;
-                if failed_at.elapsed() <= FORCE_STOP_WINDOW {
+                if let Some(expiry) = expires_at {
+                    let detach_at = expiry
+                        .checked_sub(CREDENTIAL_DETACH_MARGIN)
+                        .unwrap_or(expiry);
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(detach_at.into()) => {
+                            return detach_expiring_with(target, expiry, EXPIRY_UNMOUNT_RETRY, unmount, wait).await;
+                        }
+                        _ = wait() => {}
+                    }
+                } else {
+                    wait().await;
+                }
+                if signaled_once && failed_at.elapsed() <= FORCE_STOP_WINDOW {
                     eprintln!(
                         "warning: forcing tunnel shutdown while {target} may still be mounted"
                     );
                     return Err(error);
                 }
+                signaled_once = true;
             }
         }
     }
@@ -727,6 +752,7 @@ mod tests {
         let outcome = detach_with(
             "/mnt/data",
             false,
+            None,
             || {
                 attempts += 1;
                 async move {
@@ -752,6 +778,7 @@ mod tests {
         let forced = detach_with(
             "/mnt/data",
             false,
+            None,
             || {
                 attempts += 1;
                 async { Err(CliError::usage("still busy")) }
@@ -765,6 +792,28 @@ mod tests {
         assert!(forced.is_err());
         assert_eq!(attempts, 2);
         assert_eq!(signals, 2);
+    }
+
+    #[tokio::test]
+    async fn busy_mount_expires() {
+        let mut attempts = 0;
+        let result = detach_with(
+            "/mnt/data",
+            true,
+            Some(Instant::now()),
+            || {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(CliError::usage("busy"))
+                } else {
+                    Ok(())
+                })
+            },
+            std::future::pending::<()>,
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(attempts, 2);
     }
 
     #[tokio::test]

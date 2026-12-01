@@ -20,6 +20,7 @@ use crate::user::id::UserId;
 
 pub mod api;
 pub mod protocol;
+pub mod rank;
 
 pub const MAX_TOKEN_LEN: usize = 4096;
 
@@ -1548,9 +1549,11 @@ pub enum MetadataEffect {
         exact: bool,
         query: String,
         limit: usize,
+        watermark: Option<rank::SearchWatermark>,
     },
     /// Describes one subject of each record's graph, as search hits of equal score.
     DescribeHits {
+        skipped: usize,
         targets: Vec<(MetadataRegistryRecord, String)>,
     },
 }

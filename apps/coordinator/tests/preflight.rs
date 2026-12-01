@@ -10,7 +10,9 @@ use aruna_workflow_contract::{ContractError, CoordinatorMode, PreflightKind, Pre
 use serde_json::{Value, json};
 
 use crate::host::FakeHost;
-use crate::workflows::{COMPOSED, CWL, FIXTURES, Fixture, REVERSE_TOOL, SHOUT_TOOL, source};
+use crate::workflows::{
+    COMPOSED, CWL, FIXTURES, Fixture, NEXTFLOW, REVERSE_TOOL, SHOUT_TOOL, source,
+};
 
 fn check(fixture: &Fixture) -> PreflightKind {
     PreflightKind::Check {
@@ -406,5 +408,74 @@ async fn refuses_order_checks() {
         host.preflight(missing).await,
         Err(ContractError::Invalid { .. })
     ));
+    host.shutdown().await.expect("a clean end");
+}
+
+/// A check of `main.nf` beside this `nextflow.config`, with the offline flag that the
+/// coordinator process sets in `main`.
+async fn offline_check(
+    host: &mut FakeHost,
+    config: &str,
+) -> Result<PreflightResult, ContractError> {
+    static OFFLINE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the standard library locks the environment, and this is the value every
+    // coordinator process holds.
+    OFFLINE.call_once(|| unsafe { std::env::set_var("NXF_OFFLINE", "true") });
+    let kind = PreflightKind::Check {
+        source: source(&[("main.nf", NEXTFLOW), ("nextflow.config", config)]),
+        language: Some(WorkflowLanguage::Nextflow),
+        entrypoint: "main.nf".into(),
+    };
+    // Far below the two minutes a dropped connection waits, so a hang fails the test.
+    tokio::time::timeout(std::time::Duration::from_secs(30), host.preflight(kind))
+        .await
+        .expect("the check ends without waiting on the network")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skips_guarded_includes() {
+    // Accepts connections and never answers, as dropped egress looks to a client.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let port = silent.local_addr().expect("an address").port();
+    let config = format!(
+        "includeConfig !System.getenv('NXF_OFFLINE') ? 'http://127.0.0.1:{port}/custom.config' \
+         : '/dev/null'\n"
+    );
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-offline").await;
+    let result = offline_check(&mut host, &config).await;
+    let Ok(PreflightResult::Check {
+        runnable,
+        report_json,
+        ..
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert!(runnable, "{report_json}");
+    assert!(errors(&report_json).is_empty(), "{report_json}");
+    host.shutdown().await.expect("a clean end");
+}
+
+/// The messages of the error problems of a check report.
+fn errors(report_json: &Value) -> Vec<&str> {
+    (report_json["problems"].as_array().into_iter().flatten())
+        .filter(|problem| problem["kind"] == "error")
+        .filter_map(|problem| problem["message"].as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refuses_remote_includes() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let port = silent.local_addr().expect("an address").port();
+    let config = format!("includeConfig 'http://127.0.0.1:{port}/custom.config'\n");
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Preflight, "pre-remote").await;
+    let result = offline_check(&mut host, &config).await;
+    let Ok(PreflightResult::Check { report_json, .. }) = result else {
+        panic!("{result:?}");
+    };
+    let errors = errors(&report_json);
+    assert_eq!(errors.len(), 1, "{report_json}");
+    assert!(errors[0].contains("no network access"), "{report_json}");
     host.shutdown().await.expect("a clean end");
 }

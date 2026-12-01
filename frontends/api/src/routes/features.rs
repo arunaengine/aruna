@@ -10,7 +10,7 @@ use aruna_core::structs::identity::features::{Feature, FeatureMode, resolve};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_ops_identity::realm::set_portal::{SetPortalConfig, SetPortalOperation};
+use aruna_ops_identity::realm::set_portal::{SetPortalConfig, SetPortalOperation, policy_revision};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Query, State};
@@ -35,6 +35,17 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct FeaturePolicy {
     pub features: BTreeMap<String, FeatureSetting>,
+    /// Digest of the stored feature map.
+    pub revision: String,
+}
+
+/// The feature map to store and the optional precondition for replacing it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PolicyUpdate {
+    pub features: BTreeMap<String, FeatureSetting>,
+    /// The revision returned when the caller read the policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
 }
 
 /// How the realm sets one feature.
@@ -82,7 +93,7 @@ pub struct FeatureState {
     path = "/system/realm/features",
     tag = "system/realm",
     summary = "Read the realm feature policy",
-    description = r#"Returns the stored realm feature policy with every group exception.
+    description = r#"Returns the stored realm feature policy with every group exception and its revision.
 
 **Authentication**: realm bearer token with READ on the realm configuration admin path.
 
@@ -94,7 +105,7 @@ pub struct FeatureState {
   `workflows`."#,
     responses(
         (status = 200, description = "The stored feature policy", body = FeaturePolicy,
-            example = json!({"features": {"runs": {"mode": "scoped", "default": true,
+            example = json!({"revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "features": {"runs": {"mode": "scoped", "default": true,
                 "groups": {"01JABCDEF0123456789ABCDEFG": false}}, "shares": {"mode": "forced_off"}}})),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse)
@@ -110,7 +121,7 @@ pub async fn get_features(
     let config = drive(GetConfigOperation::new(auth.realm_id), &state.get_ctx())
         .await
         .map_err(config_error)?;
-    Ok(Json(policy_body(&config.features)))
+    Ok(Json(policy_body(&config.features)?))
 }
 
 #[utoipa::path(
@@ -125,23 +136,25 @@ management node serves the call and every other node relays it to one.
 
 **Behavior**
 - The body replaces the stored map. A feature absent from it uses its built-in default.
+- Send the last read revision as `expected_revision` to reject stale changes with `409`.
+  Omitting it permits an unconditional replacement.
 - `forced_off` turns a feature off in the whole realm and ignores its group exceptions.
 - Turning a feature off deletes nothing: running work finishes and stored data stays readable,
   while new starts and writes are refused with `403 feature_disabled`."#,
     request_body(
-        content = FeaturePolicy,
+        content = PolicyUpdate,
         description = "The complete feature policy to store",
-        example = json!({"features": {"runs": {"mode": "scoped", "default": true,
+        example = json!({"expected_revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "features": {"runs": {"mode": "scoped", "default": true,
                 "groups": {"01JABCDEF0123456789ABCDEFG": false}}, "shares": {"mode": "forced_off"}}})
     ),
     responses(
         (status = 200, description = "The stored feature policy", body = FeaturePolicy,
-            example = json!({"features": {"runs": {"mode": "scoped", "default": true,
+            example = json!({"revision": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "features": {"runs": {"mode": "scoped", "default": true,
                 "groups": {"01JABCDEF0123456789ABCDEFG": false}}, "shares": {"mode": "forced_off"}}})),
         (status = 400, description = "An unknown feature key or a malformed group id", body = ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
-        (status = 409, description = "Another update of the realm configuration won the race; retry", body = ErrorResponse),
+        (status = 409, description = "The expected policy revision is stale or a concurrent config write conflicted", body = ErrorResponse),
         crate::openapi::RelayErrors
     ),
     security(("bearer_auth" = []))
@@ -149,23 +162,24 @@ management node serves the call and every other node relays it to one.
 pub async fn set_features(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
-    Json(request): Json<FeaturePolicy>,
+    Json(request): Json<PolicyUpdate>,
 ) -> ServerResult<Json<FeaturePolicy>> {
     let admin = policy_admin_path(state.get_realm_id());
     ensure_permission(&state, &auth, admin, Permission::WRITE).await?;
-    let policy = policy_modes(request)?;
+    let policy = policy_modes(request.features)?;
     let stored = drive(
         SetPortalOperation::new(SetPortalConfig {
             actor: actor(&state, &auth),
             auth_context: auth,
             features: None,
             policy: Some(policy),
+            expected_revision: request.expected_revision,
         }),
         &state.get_ctx(),
     )
     .await
     .map_err(ServerError::from)?;
-    Ok(Json(policy_body(&stored.features)))
+    Ok(Json(policy_body(&stored.features)?))
 }
 
 #[utoipa::path(
@@ -271,7 +285,9 @@ fn config_error(error: GetConfigError) -> ServerError {
     }
 }
 
-fn policy_body(features: &BTreeMap<Feature, FeatureMode>) -> FeaturePolicy {
+fn policy_body(features: &BTreeMap<Feature, FeatureMode>) -> ServerResult<FeaturePolicy> {
+    let revision =
+        policy_revision(features).map_err(|error| ServerError::InternalError(error.into()))?;
     let features = (features.iter())
         .map(|(feature, mode)| {
             let setting = match mode {
@@ -286,12 +302,14 @@ fn policy_body(features: &BTreeMap<Feature, FeatureMode>) -> FeaturePolicy {
             (feature.name().to_string(), setting)
         })
         .collect();
-    FeaturePolicy { features }
+    Ok(FeaturePolicy { features, revision })
 }
 
-fn policy_modes(body: FeaturePolicy) -> ServerResult<BTreeMap<Feature, FeatureMode>> {
+fn policy_modes(
+    features: BTreeMap<String, FeatureSetting>,
+) -> ServerResult<BTreeMap<Feature, FeatureMode>> {
     let mut modes = BTreeMap::new();
-    for (name, setting) in body.features {
+    for (name, setting) in features {
         let feature = Feature::from_name(&name)
             .ok_or_else(|| ServerError::BadRequestReason(format!("unknown feature `{name}`")))?;
         let mode = match setting {

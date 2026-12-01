@@ -1,8 +1,19 @@
-//! Tests how a WES run request maps to a workflow run request.
+//! Tests WES service metadata and how WES requests map to workflow runs.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+
+#[tokio::test]
+async fn names_engine_version() {
+    let Json(info) = service_info().await;
+    assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+    // The engine is the pinned uwe crate, never the Aruna release.
+    let engine = &info.workflow_engine_versions["uwe"];
+    assert_eq!(engine, env!("UWE_VERSION"));
+    assert!(!engine.is_empty());
+    assert_ne!(engine, env!("CARGO_PKG_VERSION"));
+}
 
 fn form(url: &str, parameters: Option<Value>) -> WesRunRequest {
     WesRunRequest {

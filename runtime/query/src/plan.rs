@@ -7,13 +7,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use aruna_core::id::NodeId;
-use aruna_core::query::{
-    FileFormat, IcebergInput, InputTable, JobPlan, PlannedInput, QueryError, QueryOutput,
-};
+use aruna_core::query::{IcebergInput, InputTable, JobPlan, PlannedInput, QueryError, QueryOutput};
 use futures::TryStreamExt;
 use object_store::ObjectStore;
 
-use crate::catalog::{open_table, read_error, table_files};
+use crate::catalog::{check_job_target, open_table, read_error, table_files};
 use crate::job::{JOB_PROTOCOL, JobSource, JobSpec, JobTable, JobTask, StagedInput};
 use crate::wire::WireTask;
 
@@ -86,17 +84,23 @@ impl Planner {
                 }
             }
             None => {
+                let first = table.files.first();
+                let first = first.ok_or_else(|| refused("a table names no file"))?;
+                let shape = (first.format, first.compression);
                 let mut indexes = Vec::with_capacity(table.files.len());
                 for file in &table.files {
-                    if file.format != FileFormat::Parquet {
-                        return Err(refused("query jobs read Parquet files and Iceberg tables"));
+                    if (file.format, file.compression) != shape {
+                        return Err(refused(
+                            "the files of one table must share a format and compression",
+                        ));
                     }
                     let object = (file.bucket.as_str(), file.key.as_str());
                     indexes.push(self.add(object, file.version_id.clone()));
                 }
                 JobSource::Files {
                     indexes,
-                    format: FileFormat::Parquet,
+                    format: shape.0,
+                    compression: shape.1,
                 }
             }
         };
@@ -138,6 +142,7 @@ pub async fn plan_job(
             target_bytes,
         } => {
             let table = open_table(stores(&target.bucket)?, target).await?;
+            check_job_target(table.metadata())?;
             let schema = table.metadata().current_schema();
             let named = sort_by.iter().chain(lookup);
             if let Some(missing) = named
@@ -190,6 +195,7 @@ async fn scan_plan(
     planner: &mut Planner,
 ) -> Result<ScanPlan, QueryError> {
     let table = open_table(stores(&input.bucket)?, input).await?;
+    check_job_target(table.metadata())?;
     let base = table.metadata().current_snapshot_id();
     let base = base.ok_or_else(|| refused("the table has no snapshot to compact"))?;
     let scan = table.scan().snapshot_id(base).build().map_err(broken)?;

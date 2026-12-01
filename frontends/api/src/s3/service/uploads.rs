@@ -620,13 +620,19 @@ pub(super) async fn complete_multipart_upload(
         explicit: checksum_request.checksum_type_declared,
     };
     let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
+    let if_match = req
+        .input
+        .if_match
+        .as_ref()
+        .map(super::writes::delete_if_match);
     let request = CompletionRequest::new(
         &completed_parts,
         &checksum_request.expected,
         declared,
         object_size,
     )
-    .with_create_only(create_only);
+    .with_create_only(create_only)
+    .with_if_match(if_match.clone());
     let mut operation = CompleteUploadOperation::new(CompleteUploadInput {
         bucket: req.input.bucket.clone(),
         key: req.input.key.clone(),
@@ -657,9 +663,15 @@ pub(super) async fn complete_multipart_upload(
     if create_only {
         operation = operation.create_only();
     }
+    if let Some(condition) = if_match.clone() {
+        operation = operation.with_if_match(condition);
+    }
     // A table file is written once; a retried completion gets the version it published.
     if let Some(table) = req.extensions.get::<TableWrite>().copied() {
-        operation = operation.with_table(table).create_only().with_receipt();
+        operation = operation.with_table(table).create_only();
+        if if_match.is_none() {
+            operation = operation.with_receipt();
+        }
     }
     // A query result goes only to a key without history, and only while its intent is open.
     let result_scope = (req.extensions.get::<QueryGrant>()).and_then(|grant| grant.write.clone());

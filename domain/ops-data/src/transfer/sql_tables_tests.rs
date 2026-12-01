@@ -145,6 +145,43 @@ fn prefixes_list_fully() {
 }
 
 #[test]
+fn skips_directory_markers() {
+    use aruna_core::structs::execution::source_access::SourceMetadata;
+
+    let check = |size| {
+        let mut admit = operation(vec![("t", prefix("runs/"))]);
+        admit.next(bucket()).unwrap();
+        let mut marker = object("runs/");
+        marker.source_metadata = Some(SourceMetadata {
+            content_length: size,
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            source_version: None,
+            digests: Default::default(),
+        });
+        let turn = admit.next(child(Ok::<_, ListBucketError>(ListBucketResult {
+            objects: vec![marker, object("runs/a.csv.gz")],
+            common_prefixes: Vec::new(),
+            continuation_token: None,
+        })));
+        (admit, turn)
+    };
+    let (mut admit, turn) = check(0);
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+    let Ok(Next::Done(admitted)) = admit.next(allowed()) else {
+        panic!("only the real file requires authorization");
+    };
+    assert_eq!(admitted.keys, [ReadReach::File("runs/a.csv.gz".into())]);
+    assert_eq!(
+        admitted.tables[0].files[0].compression,
+        FileCompression::Gzip
+    );
+    let (_, turn) = check(1);
+    assert!(matches!(turn, Err(AdmitTablesError::Invalid(_))));
+}
+
+#[test]
 fn odd_sources_refused() {
     // An empty prefix, mixed compressions, a bad key or an unknown format refuse.
     let mut empty = operation(vec![("t", prefix("runs/"))]);

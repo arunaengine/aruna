@@ -71,6 +71,8 @@ impl Operation for GetBackendOperation {
 /// listing never walks another's records.
 #[derive(Debug, PartialEq)]
 pub struct ListBackendsOperation {
+    limit: usize,
+    after: Option<Key>,
     group_id: GroupId,
     found: Vec<GroupStorage>,
 }
@@ -78,9 +80,17 @@ pub struct ListBackendsOperation {
 impl ListBackendsOperation {
     pub fn new(group_id: GroupId) -> Self {
         Self {
+            limit: usize::MAX,
+            after: None,
             group_id,
             found: Vec::new(),
         }
+    }
+
+    pub fn window(mut self, after: Option<Ulid>, limit: usize) -> Self {
+        self.after = after.map(|id| super::index_key(self.group_id, id));
+        self.limit = limit;
+        self
     }
 
     fn page(&self, after: Option<Key>) -> Next<Vec<GroupStorage>> {
@@ -88,7 +98,7 @@ impl ListBackendsOperation {
             space: BACKEND_INDEX_KEYSPACE.to_string(),
             prefix: index_prefix(self.group_id),
             after,
-            limit: LIST_PAGE_SIZE,
+            limit: LIST_PAGE_SIZE.min(self.limit.saturating_sub(self.found.len())),
         })
     }
 }
@@ -98,7 +108,7 @@ impl Operation for ListBackendsOperation {
     type Error = GroupQueryError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        Ok(self.page(None))
+        Ok(self.page(self.after.clone()))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, Self::Error> {
@@ -113,8 +123,8 @@ impl Operation for ListBackendsOperation {
             }
         }
         Ok(match next {
-            Some(after) => self.page(Some(after)),
-            None => Next::Done(std::mem::take(&mut self.found)),
+            Some(after) if self.found.len() < self.limit => self.page(Some(after)),
+            _ => Next::Done(std::mem::take(&mut self.found)),
         })
     }
 }

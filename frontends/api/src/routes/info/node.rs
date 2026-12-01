@@ -265,11 +265,12 @@ pub enum NodeKindInfo {
 #[schema(as = RealmNodeConnectionStatus)]
 pub enum RealmConnectionStatus {
     Connected,
+    /// A fresh realm lookup answered without this node. Not evidence that it is down.
     Configured,
     /// A device that reached this node recently. Not a connection: it is what
     /// this node itself saw, and only this node saw it.
     Seen,
-    /// Presence does not describe this node: a device publishes none.
+    /// The realm lookup failed, timed out or was stale, or a device has no recent contact.
     Unknown,
 }
 
@@ -286,7 +287,7 @@ impl From<&RealmNodeKind> for NodeKindInfo {
 pub(super) fn map_realm_nodes(
     state: &ServerState,
     config: &RealmConfigDocument,
-    present_nodes: HashSet<aruna_core::id::NodeId>,
+    present_nodes: Option<HashSet<aruna_core::id::NodeId>>,
     node_info_docs: BTreeMap<
         aruna_core::id::NodeId,
         aruna_core::structs::storage::node_info::NodeInfoDocument,
@@ -308,7 +309,12 @@ pub(super) fn map_realm_nodes(
             // statement about it, not even on the device's own node.
             let is_device = matches!(kind, NodeKindInfo::User);
             let present = !is_device
-                && (is_current || parsed.is_some_and(|node_id| present_nodes.contains(&node_id)));
+                && (is_current
+                    || parsed.is_some_and(|node_id| {
+                        present_nodes
+                            .as_ref()
+                            .is_some_and(|nodes| nodes.contains(&node_id))
+                    }));
             let placement = parsed
                 .and_then(|node_id| config.placement_entry(node_id))
                 .map(|entry| NodePlacementResponse {
@@ -345,7 +351,10 @@ pub(super) fn map_realm_nodes(
                     (true, true, _) => RealmConnectionStatus::Seen,
                     (true, false, _) => RealmConnectionStatus::Unknown,
                     (false, _, true) => RealmConnectionStatus::Connected,
-                    (false, _, false) => RealmConnectionStatus::Configured,
+                    (false, _, false) if present_nodes.is_some() => {
+                        RealmConnectionStatus::Configured
+                    }
+                    (false, _, false) => RealmConnectionStatus::Unknown,
                 },
                 last_seen_ms,
                 display_name: shown.name,
@@ -358,40 +367,48 @@ pub(super) fn map_realm_nodes(
         .collect()
 }
 
-/// Stale presence is candidate data, so it may not report a peer as connected;
-/// only the local node stays present until a fresh lookup confirms the rest.
+/// Stale presence is candidate data, so it confirms no peer either way and
+/// counts as no answer; only the local node then stays present.
 pub(super) fn presence_nodes(
     presence: RealmPresence,
     local: aruna_core::id::NodeId,
-) -> HashSet<aruna_core::id::NodeId> {
+    now_secs: u64,
+) -> Option<HashSet<aruna_core::id::NodeId>> {
     if presence.is_stale() {
-        return HashSet::from([local]);
+        return None;
     }
-    let mut nodes = presence.into_nodes();
+    let mut nodes = presence.active_nodes(now_secs);
     nodes.insert(local);
-    nodes
+    Some(nodes)
 }
 
-pub(super) async fn load_realm_presence(state: &ServerState) -> HashSet<aruna_core::id::NodeId> {
+/// The fresh realm presence, or `None` when the lookup failed, timed out or was stale.
+pub(super) async fn load_realm_presence(
+    state: &ServerState,
+) -> Option<HashSet<aruna_core::id::NodeId>> {
     // A realm with offline nodes must degrade to local-only presence rather
     // than stall the dashboard.
     let discovery = tokio::time::timeout(
         REALM_DISCOVERY_TIMEOUT,
         drive(
-            GetNodesOperation::new(state.get_realm_id()),
+            GetNodesOperation::new(state.get_realm_id()).fresh(),
             &state.get_ctx(),
         ),
     )
     .await;
     match discovery {
-        Ok(Ok(presence)) => presence_nodes(presence, state.get_node_id()),
+        Ok(Ok(presence)) => presence_nodes(
+            presence,
+            state.get_node_id(),
+            aruna_clock::unix_timestamp_secs(),
+        ),
         Ok(Err(error)) => {
             warn!(error = %error, "realm node discovery failed for realm info response");
-            HashSet::from([state.get_node_id()])
+            None
         }
         Err(_) => {
             warn!("realm node discovery timed out for realm info response");
-            HashSet::from([state.get_node_id()])
+            None
         }
     }
 }

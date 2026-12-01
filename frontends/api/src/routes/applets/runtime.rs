@@ -15,6 +15,7 @@ use aruna_ops_work::applets::intake::{IntakeOperation, Visit, applet_auth};
 use aruna_ops_work::applets::reads::LoadAppletOperation;
 use aruna_ops_work::applets::runs::{
     RunInput, VisitRunOperation, VisitorRunOperation, VisitorRunsOperation, run_request,
+    workflow_grant,
 };
 use aruna_ops_work::applets::{AppletAccessOperation, Need};
 use aruna_runner::driver::drive;
@@ -143,7 +144,8 @@ pub struct SessionBody {
     pub previewer: bool,
     /// Uploads and form submissions are taken.
     pub can_submit: bool,
-    /// The granted workflow can be started.
+    /// The granted workflow can be started: Workflows is on and, where needed, this node runs
+    /// sandboxed public work, as a start checks.
     pub can_run: bool,
     /// The most bytes one upload may hold.
     pub upload_bytes: Option<u64>,
@@ -183,6 +185,11 @@ pub async fn session(
     let applet = &caller.applet;
     let account = applet_auth(applet, state.get_realm_id()).is_some();
     let can_submit = account && applet.grants.submissions.is_some();
+    let can_run = can_submit
+        && workflow_grant(applet).is_ok()
+        && run_allowed(&state, applet, caller.visit.guest)
+            .await
+            .is_ok();
     let caps = caps(applet, caller.visit.guest);
     let upload_bytes = match (&applet.guests, caller.visit.guest) {
         (Some(policy), true) => Some(policy.file_bytes),
@@ -195,7 +202,7 @@ pub async fn session(
         user_id: caller.user_id,
         previewer: caller.previewer,
         can_submit,
-        can_run: can_submit && applet.grants.start.is_some(),
+        can_run,
         upload_bytes,
         caps: CapsBody {
             hourly: caps.hourly,
@@ -464,20 +471,7 @@ pub async fn start_run(
     Json(body): Json<RunRequestBody>,
 ) -> ServerResult<(StatusCode, Json<RunBody>)> {
     let caller = caller(&state, &headers, &id).await?;
-    crate::features::require(
-        &state,
-        aruna_core::structs::identity::features::Feature::Workflows,
-        Some(caller.applet.group_id),
-    )
-    .await?;
-    if caller.visit.guest || caller.applet.access == Access::Public {
-        let backends = drive(SandboxOperation, &state.get_ctx())
-            .await
-            .map_err(applet_error)?;
-        if !public_ready(&backends) {
-            return Err(ServerError::Forbidden);
-        }
-    }
+    run_allowed(&state, &caller.applet, caller.visit.guest).await?;
     let mut inputs = Vec::with_capacity(body.inputs.len());
     for input in body.inputs {
         let version_id = Ulid::from_string(&input.version_id)
@@ -495,6 +489,22 @@ pub async fn start_run(
         .with_disabled_features(state.disabled_features());
     let admitted = drive(start, &state.get_ctx()).await.map_err(applet_error)?;
     Ok((StatusCode::ACCEPTED, Json(run_body(&admitted.record))))
+}
+
+/// Workflows must be on for the applet's group, and a guest or any visitor of a public applet
+/// needs every backend of this node to declare a kernel sandbox and public work.
+async fn run_allowed(state: &ServerState, applet: &Applet, guest: bool) -> ServerResult<()> {
+    let workflows = aruna_core::structs::identity::features::Feature::Workflows;
+    crate::features::require(state, workflows, Some(applet.group_id)).await?;
+    if guest || applet.access == Access::Public {
+        let backends = drive(SandboxOperation, &state.get_ctx())
+            .await
+            .map_err(applet_error)?;
+        if !public_ready(&backends) {
+            return Err(ServerError::Forbidden);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, IntoParams)]
@@ -576,9 +586,7 @@ async fn visitor_record(
 ) -> ServerResult<aruna_core::structs::execution::workflow_run::WorkflowRunRecord> {
     let run_id = Ulid::from_string(run).map_err(|_| ServerError::NotFound)?;
     let read = VisitorRunOperation::new(&caller.applet, caller.visit.clone(), run_id);
-    drive(read, &state.get_ctx())
-        .await
-        .map_err(|_| ServerError::NotFound)
+    drive(read, &state.get_ctx()).await.map_err(applet_error)
 }
 
 #[utoipa::path(
@@ -667,4 +675,128 @@ pub async fn run_results(
         })
         .collect();
     Ok(Json(files))
+}
+
+#[cfg(test)]
+mod tests {
+    use aruna_compute::registry::ExecutorRegistry;
+    use aruna_core::applet::record::{Embedding, Grants, Lifecycle};
+    use aruna_core::effects::StorageEffect;
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+    use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
+    use aruna_core::structs::identity::features::{Feature, FeatureMode};
+    use aruna_core::user::id::UserId;
+    use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowHost};
+    use aruna_ops_work::applets::AppletError;
+
+    use super::*;
+    use crate::routes::applets::realm_config;
+    use crate::tests::realms::admin_state;
+    use crate::tests::routes::test_state;
+
+    struct Idle;
+
+    #[async_trait::async_trait]
+    impl WorkflowHost for Idle {
+        async fn serve(&self, effect: WorkflowEffect) -> WorkflowAnswer {
+            effect.unavailable()
+        }
+    }
+
+    fn sample_applet(state: &ServerState, admin: UserId, access: Access) -> Applet {
+        Applet {
+            applet_id: Ulid::generate(),
+            group_id: Ulid::generate(),
+            name: "Bakta".into(),
+            slug: "bakta".into(),
+            host: "bakta.apps.example.net".into(),
+            repository: None,
+            host_node: state.get_node_id(),
+            lifecycle: Lifecycle::Live,
+            access,
+            live: Some(1),
+            versions: Vec::new(),
+            drafts: Vec::new(),
+            grants: Grants::default(),
+            embedding: Embedding::default(),
+            guests: None,
+            domains: Vec::new(),
+            pending: None,
+            account: None,
+            role_id: None,
+            visitor_salt: [0; 32],
+            created_by: admin,
+            created_at_ms: 0,
+            revision: 1,
+            automations: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_needs_gates() {
+        // `session` reports `can_run` from the same gate a start passes. The node runs workflows
+        // but has no backend, so none declares a sandbox for public work.
+        let (_dir, base, admin) = admin_state().await;
+        let mut context = (*base.get_ctx()).clone();
+        let registry = ExecutorRegistry::new().with_workflow(Arc::new(Idle));
+        context.compute_handle = Some(Arc::new(registry));
+        let user_node = NodeCapabilities::user_node(base.get_realm_id()).unwrap();
+        let (realm_id, node_id) = (base.get_realm_id(), base.get_node_id());
+        let state = test_state(Arc::new(context), realm_id, node_id, user_node).await;
+        let members = sample_applet(&state, admin, Access::GroupMembers);
+        let public = sample_applet(&state, admin, Access::Public);
+        let mut config = realm_config(&state).await.unwrap();
+        let actor = Actor {
+            node_id: state.get_node_id(),
+            user_id: admin,
+            realm_id: state.get_realm_id(),
+        };
+        let on = FeatureMode::Scoped {
+            default: true,
+            groups: Default::default(),
+        };
+        config.features.insert(Feature::Runs, on.clone());
+        for (enabled, mode) in [(false, FeatureMode::ForcedOff), (true, on)] {
+            config.features.insert(Feature::Workflows, mode);
+            let written = state
+                .get_ctx()
+                .storage_handle
+                .send_storage_effect(StorageEffect::Write {
+                    key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                    key: state.get_realm_id().as_bytes().to_vec().into(),
+                    value: config.to_bytes(&actor).unwrap().into(),
+                    txn_id: None,
+                })
+                .await;
+            assert!(matches!(
+                written,
+                Event::Storage(StorageEvent::WriteResult { .. })
+            ));
+            let answer = run_allowed(&state, &members, false).await;
+            match enabled {
+                true => assert!(answer.is_ok(), "{answer:?}"),
+                false => assert!(matches!(answer, Err(ServerError::FeatureOff(..)))),
+            }
+            for (applet, guest) in [(&public, false), (&members, true)] {
+                let answer = run_allowed(&state, applet, guest).await;
+                let refused = match enabled {
+                    true => matches!(answer, Err(ServerError::Forbidden)),
+                    false => matches!(answer, Err(ServerError::FeatureOff(..))),
+                };
+                assert!(refused, "{answer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn storage_not_missing() {
+        // A failed run read is a server fault, never a missing run.
+        let error = applet_error(AppletError::Storage("disk".into()));
+        assert!(matches!(error, ServerError::InternalError(_)));
+        assert!(matches!(
+            applet_error(AppletError::NotFound),
+            ServerError::NotFound
+        ));
+    }
 }

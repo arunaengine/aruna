@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "aruna"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-admission",
  "aruna-api",
@@ -661,7 +661,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-admission"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "governor",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "ahash",
  "aruna-admission",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-blob"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-cli"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "apple-native-keyring-store",
  "aruna-plugin-contract",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-clock"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "nix",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -896,7 +896,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute-helper"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "rustix",
  "serde_json",
@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-config"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -927,7 +927,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-core"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -981,7 +981,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "subtle",
  "thiserror 2.0.21",
@@ -999,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-doctor"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "ahash",
  "aruna",
@@ -1039,7 +1039,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-egress"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1075,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-gateway"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-kpabe"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aes-gcm 0.11.1",
  "bls12_381_plus",
@@ -1105,14 +1105,14 @@ dependencies = [
  "rand_core 0.10.1",
  "serde_json",
  "sha2 0.10.9",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "zeroize",
 ]
 
 [[package]]
 name = "aruna-kpabe-wasm"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-kpabe",
  "blake3",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-nfs"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-admission",
  "aruna-clock",
@@ -1145,7 +1145,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-webpki",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-data"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-identity"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "aruna-p2p",
@@ -1240,7 +1240,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-work"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-blob",
  "aruna-compute",
@@ -1285,7 +1285,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "spareval",
  "tempfile",
  "thiserror 2.0.21",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-p2p"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1329,7 +1329,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-plugin-contract",
  "serde",
@@ -1339,13 +1339,13 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-contract"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "hex",
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "url",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-fixture"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-plugin",
  "serde_json",
@@ -1364,13 +1364,14 @@ dependencies = [
 
 [[package]]
 name = "aruna-query"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "aruna-core",
  "async-trait",
  "bytes",
+ "calamine",
  "datafusion",
  "flate2",
  "futures",
@@ -1380,6 +1381,7 @@ dependencies = [
  "object_store",
  "parquet",
  "percent-encoding",
+ "rust_xlsxwriter",
  "rustix",
  "serde",
  "serde_json",
@@ -1391,11 +1393,12 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
 name = "aruna-rdf-graph"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "chrono",
@@ -1418,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-registry"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1435,7 +1438,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -1449,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-runner"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1485,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-scheduler"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1499,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-smb"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -1520,7 +1523,7 @@ dependencies = [
  "md4",
  "parking_lot 0.13.0",
  "rc4",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -1533,7 +1536,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-storage"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1557,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-test-harness"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1589,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-vfs"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "bytes",
@@ -1605,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wasm-host"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-plugin-contract",
  "async-trait",
@@ -1635,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wire"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-core",
  "serde",
@@ -1644,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "aruna-compute",
  "aruna-core",
@@ -1660,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow-contract"
-version = "3.0.0-alpha.223"
+version = "3.0.0-alpha.224"
 dependencies = [
  "serde",
  "serde_json",
@@ -1841,6 +1844,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "atoi_simd"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3cdb3708a128e559a30fb830e8a77a5022ee6902806925c216658652b452a44"
+dependencies = [
+ "debug_unsafe",
+ "rustversion",
+]
+
+[[package]]
 name = "atomic-polyfill"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1979,7 +1992,7 @@ dependencies = [
  "lru 0.18.5",
  "percent-encoding",
  "regex-lite",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tracing",
  "url",
 ]
@@ -2027,7 +2040,7 @@ dependencies = [
  "hmac 0.13.0",
  "http",
  "percent-encoding",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "time",
  "tracing",
 ]
@@ -2060,7 +2073,7 @@ dependencies = [
  "md-5 0.11.0",
  "pin-project-lite",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tracing",
 ]
 
@@ -2816,6 +2829,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "calamine"
+version = "0.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9398389a38765d5f346e2c6fff6515d2b222b3d1578c1177bc2222e9e5f17710"
+dependencies = [
+ "atoi_simd",
+ "byteorder",
+ "cfb",
+ "chrono",
+ "codepage",
+ "encoding_rs",
+ "fast-float2",
+ "log",
+ "quick-xml 0.42.0",
+ "serde",
+ "zip",
+]
+
+[[package]]
 name = "cap-fs-ext"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2914,6 +2946,17 @@ name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
+
+[[package]]
+name = "cfb"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fef29b910ef2b9dbecc60168d1568d643c633b0518af970c17e83bd5f6e2c94f"
+dependencies = [
+ "fnv",
+ "uuid",
+ "web-time",
+]
 
 [[package]]
 name = "cfg-if"
@@ -3071,6 +3114,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "codepage"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bdff162541cd8b79de82e2edcc7eff3a8c2a6dc3d75152636028f96d93de3b26"
+dependencies = [
+ "encoding_rs",
 ]
 
 [[package]]
@@ -4184,7 +4236,7 @@ dependencies = [
  "num-traits",
  "rand 0.9.5",
  "regex",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -4541,6 +4593,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug_unsafe"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7eed2c4702fa172d1ce21078faa7c5203e69f5394d48cc436d25928394a867a2"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4815,7 +4873,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "subtle",
  "zeroize",
@@ -4854,7 +4912,7 @@ dependencies = [
  "html5ever",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tokio",
 ]
 
@@ -5061,6 +5119,12 @@ dependencies = [
  "dissimilar",
  "once_cell",
 ]
+
+[[package]]
+name = "fast-float2"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 
 [[package]]
 name = "fastcdc"
@@ -5833,7 +5897,7 @@ dependencies = [
  "hkdf 0.13.0",
  "hybrid-array",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "subtle",
  "x25519-dalek",
  "zeroize",
@@ -6943,7 +7007,7 @@ dependencies = [
  "rsa 0.10.0",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "simple_asn1",
  "zeroize",
@@ -8337,7 +8401,7 @@ dependencies = [
  "reqsign-core",
  "reqsign-file-read-tokio",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "uuid",
 ]
 
@@ -8738,7 +8802,7 @@ dependencies = [
  "oxsdatatypes",
  "rand 0.9.5",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
@@ -8800,7 +8864,7 @@ dependencies = [
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -8814,7 +8878,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -9228,7 +9292,7 @@ dependencies = [
  "libc",
  "pkcs8 0.11.0",
  "rustix",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "shake",
  "thiserror 2.0.21",
  "tracing",
@@ -9746,6 +9810,7 @@ version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
+ "encoding_rs",
  "memchr",
  "serde",
 ]
@@ -10201,7 +10266,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "windows-sys 0.61.2",
 ]
 
@@ -10372,7 +10437,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sse-stream",
  "thiserror 2.0.21",
  "tokio",
@@ -10465,7 +10530,7 @@ dependencies = [
  "pkcs1 0.8.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature 3.0.0",
  "spki 0.8.1",
  "zeroize",
@@ -10601,6 +10666,15 @@ dependencies = [
  "serde",
  "serde_json",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "rust_xlsxwriter"
+version = "0.105.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eedbb371a442ed16337a70bcbe143a1a4a2ecea6b0339dd0a62aa763a10604a"
+dependencies = [
+ "zip",
 ]
 
 [[package]]
@@ -10805,7 +10879,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "std-next",
  "subtle",
@@ -10873,7 +10947,7 @@ dependencies = [
  "jiff 0.2.46",
  "nom 8.0.0",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "smallvec",
  "std-next",
  "thiserror 2.0.21",
@@ -11296,9 +11370,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -11523,7 +11597,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "sha1 0.11.0",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sparesults",
  "spargebra",
  "sparopt",

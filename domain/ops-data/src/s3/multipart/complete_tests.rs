@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::*;
 use aruna_core::calls::ChildOutcome;
 use aruna_core::structs::checksum::{
-    HASH_BLAKE3, HASH_CRC32, HASH_CRC32C, HASH_CRC64NVME, HASH_SHA256,
+    HASH_BLAKE3, HASH_CRC32, HASH_CRC32C, HASH_CRC64NVME, HASH_MD5, HASH_SHA256,
 };
 use aruna_core::structs::storage::multipart::{
     BackendUpload, COMPLETION_LEASE_MS, MultipartChecksumHint,
@@ -2191,6 +2191,50 @@ fn refuses_live_object() {
 
         assert_eq!(turn.err(), Some(CompleteUploadError::ObjectExists));
         assert!(child.abort().is_empty());
+    }
+}
+
+/// The finalize child of a completion guarded by `If-Match`, at its liveness read.
+fn if_match_child(condition: ObjectIfMatch) -> CompleteUploadOperation {
+    let input = receipt_input();
+    let mut parent = CompleteUploadOperation::new(input.clone()).with_if_match(condition);
+    parent.upload_record = Some(open_upload_record(&input));
+    parent.composed_location = Some(hashed(composed_location(Ulid::from_parts(8, 8))));
+    let mut child = parent.finalize_child();
+    child.state = CompleteUploadState::ReadLivenessVersion;
+    child
+}
+
+#[test]
+fn checks_destination_etag() {
+    // `If-Match` publishes only over a live head whose ETag matches; a missing head, a delete
+    // marker, a weak tag and another strong tag all refuse.
+    let refused = Some(CompleteUploadError::PreconditionFailed);
+    let mut child = if_match_child(ObjectIfMatch::Any);
+    child.state = CompleteUploadState::ReadObjectLookup;
+    assert_eq!(child.next(values(vec![None, None])).err(), refused);
+    let mut child = if_match_child(ObjectIfMatch::Any);
+    assert_eq!(child.next(values(vec![head_version(true)])).err(), refused);
+    let mut child = if_match_child(ObjectIfMatch::Weak);
+    assert_eq!(child.next(values(vec![head_version(false)])).err(), refused);
+    let mut child = if_match_child(ObjectIfMatch::Any);
+    let turn = child.next(values(vec![head_version(false)]));
+    assert_eq!(written(&turn)[0].0, BLOB_HEAD_KEYSPACE);
+
+    let md5 = [1u8; 16];
+    let mut location = composed_location(Ulid::from_parts(7, 7));
+    location.hashes.insert(HASH_MD5.to_string(), md5.to_vec());
+    let stored = Some(Value::from(location.to_bytes().unwrap()));
+    for (tag, matched) in [(hex::encode(md5), true), ("other".to_string(), false)] {
+        let mut child = if_match_child(ObjectIfMatch::Strong(tag));
+        let turn = child.next(values(vec![head_version(false)]));
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Read(_)))), "{turn:?}");
+        assert_eq!(child.state, CompleteUploadState::ReadLivenessLocation);
+        let turn = child.next(values(vec![stored.clone()]));
+        match matched {
+            true => assert_eq!(written(&turn)[0].0, BLOB_HEAD_KEYSPACE),
+            false => assert_eq!(turn.err(), refused),
+        }
     }
 }
 

@@ -18,6 +18,7 @@ use super::api::read_types::ApiQueryMode;
 
 pub const SEARCH_PAGE_SIZE: usize = 25;
 pub const SEARCH_MAX_PAGE: usize = 100;
+pub const SEARCH_DEPTH: usize = craqle::MAX_SEARCH_LIMIT;
 pub const MAX_PAGINATION_DEPTH: usize = 1000;
 
 const SEARCH_CURSOR_VERSION: u8 = 2;
@@ -25,14 +26,8 @@ const SEARCH_CURSOR_VERSION: u8 = 2;
 // issues an unexpectedly large continuation.
 const MAX_RESUME_NODES: usize = 64;
 
-/// Sort key of the last hit emitted on a page, used as the exact resume point in
-/// the merged, deduplicated ordering.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SearchWatermark {
-    pub score: f32,
-    pub graph_iri: String,
-    pub subject_iri: String,
-}
+pub use aruna_core::metadata::rank::SearchWatermark;
+use aruna_core::metadata::rank::rank_order;
 
 /// Signed, query-bound continuation envelope. Serialized with postcard and
 /// base64url so it stays compact and URL-safe; `payload` holds query fields.
@@ -341,26 +336,6 @@ pub fn merge_search_hits(hits: Vec<MetadataSearchHit>) -> Vec<MetadataSearchHit>
     hits
 }
 
-// Must mirror craqle's hit order or watermarks can skip hits at fetch boundaries.
-fn rank_order(left: (f32, &str, &str), right: (f32, &str, &str)) -> Ordering {
-    right
-        .0
-        .total_cmp(&left.0)
-        .then_with(|| stable_hit_key(left.1, left.2).cmp(&stable_hit_key(right.1, right.2)))
-        .then_with(|| left.1.cmp(right.1))
-        .then_with(|| left.2.cmp(right.2))
-}
-
-// Same tie-break key craqle hashes from the graph and subject of a hit.
-fn stable_hit_key(graph_iri: &str, subject_iri: &str) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(graph_iri.len() as u64).to_be_bytes());
-    hasher.update(graph_iri.as_bytes());
-    hasher.update(&(subject_iri.len() as u64).to_be_bytes());
-    hasher.update(subject_iri.as_bytes());
-    *hasher.finalize().as_bytes()
-}
-
 pub(super) fn compare_hits(left: &MetadataSearchHit, right: &MetadataSearchHit) -> Ordering {
     rank_order(
         (left.score, &left.graph_iri, &left.subject_iri),
@@ -474,7 +449,7 @@ pub fn resume_fetch_limit(
         Some(position) => *position as usize,
         None => resume.values().copied().max().unwrap_or(0) as usize,
     };
-    (base + page_size).min(max_depth)
+    base.saturating_add(page_size).min(max_depth)
 }
 
 fn hit_after_watermark(hit: &MetadataSearchHit, watermark: &SearchWatermark) -> bool {

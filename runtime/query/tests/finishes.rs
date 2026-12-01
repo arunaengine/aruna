@@ -265,3 +265,88 @@ async fn planned_jobs_finish() {
     assert_eq!(scan_ids(&ingested).await, vec![1, 3, 4, 6, 8, 9]);
     assert_eq!(operation(&ingested), Operation::Append);
 }
+
+/// A workbook whose second sheet holds `id` and `name` rows; its first sheet is empty.
+fn workbook(rows: &[(i64, &str)]) -> Vec<u8> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    workbook.add_worksheet();
+    let sheet = workbook.add_worksheet();
+    sheet.write_string(0, 0, "id").unwrap();
+    sheet.write_string(0, 1, "name").unwrap();
+    for (offset, (id, name)) in rows.iter().enumerate() {
+        let row = offset as u32 + 1;
+        sheet.write_number(row, 0, *id as f64).unwrap();
+        sheet.write_string(row, 1, *name).unwrap();
+    }
+    workbook.save_to_buffer().unwrap()
+}
+
+fn arrow_file(id: i64, name: &str) -> Vec<u8> {
+    let schema = Arc::new(arrow_schema::Schema::new(vec![
+        arrow_schema::Field::new("id", DataType::Int64, false),
+        arrow_schema::Field::new("name", DataType::Utf8, true),
+    ]));
+    let ids: ArrayRef = Arc::new(Int64Array::from(vec![id]));
+    let names: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![name]));
+    let batch = arrow_array::RecordBatch::try_new(schema.clone(), vec![ids, names]).unwrap();
+    let mut buffer = Vec::new();
+    let mut writer =
+        datafusion::arrow::ipc::writer::FileWriter::try_new(&mut buffer, &schema).unwrap();
+    writer.write(&batch).unwrap();
+    writer.finish().unwrap();
+    drop(writer);
+    buffer
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingests_every_format() {
+    // Text, compressed text, Arrow IPC and XLSX sources are planned with their format and
+    // compression, cast into the table's schema and appended.
+    let store = Arc::new(InMemory::new());
+    let raw = Arc::new(InMemory::new());
+    let (catalog, _) = deleted_table(&store).await;
+    let mut table = catalog.table().clone();
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut gzip, b"id,name\n12,c\n").unwrap();
+    let sources: [(&str, Vec<u8>, i64); 6] = [
+        ("in/a.csv", b"id,name\n10,a\n".to_vec(), 10),
+        ("in/b.tsv", b"name\tid\nb\t11\n".to_vec(), 11),
+        ("in/c.csv.gz", gzip.finish().unwrap(), 12),
+        (
+            "in/d.jsonl",
+            b"{\"id\": 13, \"name\": \"d\"}\n".to_vec(),
+            13,
+        ),
+        ("in/e.arrow", arrow_file(14, "e"), 14),
+        ("in/f.xlsx", workbook(&[(15, "f")]), 15),
+    ];
+    let mut expected = scan_ids(&table).await;
+    for (key, bytes, id) in sources {
+        raw.put(&Path::from(key), bytes.into()).await.unwrap();
+        let (format, compression) = FileFormat::of_key(key).unwrap();
+        let source = InputTable {
+            alias: "incoming".to_string(),
+            files: vec![InputFile {
+                bucket: "raw".to_string(),
+                key: key.to_string(),
+                version_id: None,
+                format,
+                compression,
+            }],
+            iceberg: None,
+        };
+        let plan = JobPlan::Ingest {
+            source,
+            target: input(&table),
+            sort_by: vec!["id".to_string()],
+            lookup: Vec::new(),
+            target_bytes: 1 << 20,
+        };
+        let stores = [(BUCKET, store.clone()), ("raw", raw.clone())];
+        table = round_trip(stores, &table, plan).await;
+        expected.push(id);
+        let mut found = scan_ids(&table).await;
+        found.sort_unstable();
+        assert_eq!(found, expected, "{key}");
+    }
+}

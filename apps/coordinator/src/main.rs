@@ -33,8 +33,11 @@ fn main() -> ExitCode {
     }
     let secrets_file = folder.join("secrets.json");
     // SAFETY: no other thread runs yet; the runtime starts below. uwe reads the Nextflow secret
-    // store only from the process environment.
-    unsafe { std::env::set_var("NXF_SECRETS_FILE", &secrets_file) };
+    // store and the offline flag of configs only from the process environment.
+    unsafe {
+        std::env::set_var("NXF_SECRETS_FILE", &secrets_file);
+        std::env::set_var("NXF_OFFLINE", "true");
+    }
     let socket_path = std::env::var_os(SESSION_SOCKET_ENV)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);

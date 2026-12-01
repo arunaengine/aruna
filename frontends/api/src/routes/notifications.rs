@@ -6,6 +6,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::auth::{ValidatedBearer, ensure_permission_with};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{decode_cursor, encode_cursor};
+use crate::routes::inventory::InventoryQuery;
 use crate::routes::notification_calls::{
     self, create_for_user, delete_for_user, list_for_user, mark_for_user, resolve_user_holder,
     unread_for_user,
@@ -187,6 +188,8 @@ pub struct WatchResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct WatchListResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub watches: Vec<WatchResponse>,
 }
 
@@ -1179,11 +1182,12 @@ user's own subscriptions and a path-restricted token is refused.
   so its owner can still see it and delete it to release quota.
 
 **Limits**
-- The list is complete and unpaginated, because a user may hold at most 50 watches."#,
+- A user may hold at most 50 watches. The filter matches visible prefixes and watch ids."#,
+    params(InventoryQuery),
     responses(
         (
             status = 200,
-            description = "Every watch subscription owned by the caller",
+            description = "One page of the caller's watch subscriptions",
             body = WatchListResponse,
             example = json!({
                 "watches": [
@@ -1207,21 +1211,34 @@ user's own subscriptions and a path-restricted token is refused.
         (status = 401, description = "Missing, malformed or expired bearer token", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm or carries path restrictions", body = ErrorResponse),
         (status = 502, description = "The inbox holder was reached but did not answer; the caller may retry", body = ErrorResponse),
-        (status = 503, description = "No inbox holder is currently available, or this node has no realm network handle to reach it; the caller may retry", body = ErrorResponse)
+        (status = 503, description = "No inbox holder is currently available, or this node has no realm network handle to reach it; the caller may retry", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
 pub async fn list_watches(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
+    Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<WatchListResponse>)> {
     let subscriptions =
         notification_calls::list_watches(&state.get_ctx(), state.get_node_id(), auth.user_id)
             .await
             .map_err(|error| map_watch_error(error, "list_watches"))?;
 
-    let watches = subscriptions.iter().map(watch_response).collect();
-    Ok((StatusCode::OK, Json(WatchListResponse { watches })))
+    let mut watches: Vec<_> = subscriptions
+        .iter()
+        .map(watch_response)
+        .filter(|row| page.matches(&[&row.id, &row.path_prefix]))
+        .collect();
+    let next_cursor = page.page(&mut watches, |row| row.id.clone())?;
+    Ok((
+        StatusCode::OK,
+        Json(WatchListResponse {
+            watches,
+            next_cursor,
+        }),
+    ))
 }
 
 #[utoipa::path(

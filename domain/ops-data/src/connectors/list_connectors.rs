@@ -48,6 +48,8 @@ impl From<IoError> for ListSourceError {
 
 #[derive(Debug, PartialEq)]
 pub struct ListSourceOperation {
+    limit: usize,
+    after: Option<Key>,
     input: ListSourceInput,
     connectors: Vec<SourceConnector>,
 }
@@ -55,9 +57,18 @@ pub struct ListSourceOperation {
 impl ListSourceOperation {
     pub fn new(input: ListSourceInput) -> Self {
         Self {
+            limit: usize::MAX,
+            after: None,
             input,
             connectors: Vec::new(),
         }
+    }
+
+    pub fn window(mut self, after: Option<ulid::Ulid>, limit: usize) -> Self {
+        self.after = after
+            .map(|id| crate::connectors::repository::source_connector_key(self.input.group_id, id));
+        self.limit = limit;
+        self
     }
 
     fn page(&self, after: Option<Key>) -> Next<ListSourceResult> {
@@ -65,7 +76,7 @@ impl ListSourceOperation {
             space: SOURCE_INDEX_KEYSPACE.to_string(),
             prefix: source_connector_prefix(self.input.group_id),
             after,
-            limit: LIST_CONNECTOR_SIZE,
+            limit: LIST_CONNECTOR_SIZE.min(self.limit.saturating_sub(self.connectors.len())),
         })
     }
 }
@@ -75,7 +86,7 @@ impl Operation for ListSourceOperation {
     type Error = ListSourceError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ListSourceError> {
-        Ok(self.page(None))
+        Ok(self.page(self.after.clone()))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ListSourceError> {
@@ -84,8 +95,8 @@ impl Operation for ListSourceOperation {
             self.connectors.push(SourceConnector::from_bytes(&value)?);
         }
         Ok(match next {
-            Some(after) => self.page(Some(after)),
-            None => Next::Done(ListSourceResult {
+            Some(after) if self.connectors.len() < self.limit => self.page(Some(after)),
+            _ => Next::Done(ListSourceResult {
                 connectors: std::mem::take(&mut self.connectors),
             }),
         })

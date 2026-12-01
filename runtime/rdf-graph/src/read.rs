@@ -134,7 +134,7 @@ impl GraphHandle {
         &self,
         scope: ReadScope,
         query: String,
-        limit: usize,
+        (limit, watermark): (usize, Option<&aruna_core::metadata::rank::SearchWatermark>),
         keep: impl Fn(&str) -> bool,
         span: &Span,
     ) -> Result<Vec<(SearchHit, Properties)>, MetadataError> {
@@ -162,13 +162,28 @@ impl GraphHandle {
             .filter(|hit| keep(&hit.graph_id))
             .take(limit)
             .collect::<Vec<_>>();
+        // Keep earlier identities for replica deduplication without rereading their RDF properties.
+        let eligible = |hit: &SearchHit| {
+            watermark.is_none_or(|mark| mark.precedes(hit.score, &hit.graph_id, &hit.subject_iri))
+        };
         let targets = hits
             .iter()
+            .filter(|hit| eligible(hit))
             .map(|hit| (hit.graph_id.clone(), hit.subject_iri.clone()))
-            .collect::<Vec<_>>();
-        let properties = self.describe(scope, targets, span).await;
+            .collect();
+        let mut properties = self.describe(scope, targets, span).await.into_iter();
         warn_slow_call("search", None, started.elapsed());
-        Ok(hits.into_iter().zip(properties).collect())
+        Ok(hits
+            .into_iter()
+            .map(|hit| {
+                let description = if eligible(&hit) {
+                    properties.next().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (hit, description)
+            })
+            .collect())
     }
 
     /// Describes each `(graph_iri, subject_iri)` in parallel chunks. Results align with

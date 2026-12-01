@@ -116,8 +116,8 @@ pub fn input_file(
     }
     let (format, compression) = FileFormat::of_key(key).ok_or_else(|| {
         invalid(format!(
-            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv or .jsonl, \
-             text optionally .gz or .zst"
+            "`{key}` names no supported format: .parquet, .arrow, .csv, .tsv, .jsonl or \
+             .xlsx, text optionally .gz or .zst"
         ))
     })?;
     Ok(InputFile {
@@ -221,7 +221,22 @@ impl AdmitTablesOperation {
         let (prefix, format) = self.prefix.clone().ok_or(IoError::Unfinished)?;
         let files = &mut self.current.as_mut().ok_or(IoError::Unfinished)?.files;
         for object in page.objects {
-            let key = object.head.key.clone();
+            let key = object.head.key;
+            if key.ends_with('/')
+                && object
+                    .location
+                    .as_ref()
+                    .map(|location| location.blob_size)
+                    .or_else(|| {
+                        object
+                            .source_metadata
+                            .as_ref()
+                            .map(|metadata| metadata.content_length)
+                    })
+                    == Some(0)
+            {
+                continue;
+            }
             let compression = match FileFormat::of_key(&key) {
                 Some((found, compression)) if found == format => compression,
                 _ => FileCompression::None,

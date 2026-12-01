@@ -35,6 +35,7 @@ use aruna_core::structs::execution::source_access::SourceMetadata;
 use aruna_core::structs::execution::staging::{StagingStrategy, VersionSourceBinding};
 use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{BackendLocation, BucketInfo};
 use aruna_core::structs::storage::bucket_metadata::strip_release_keys;
 use aruna_core::structs::storage::encryption::BucketEncryption;
@@ -348,7 +349,7 @@ pub struct CopyObjectOperation {
     progress: Option<PulledBytes>,
     token: Option<TokenRead>,
     allow_downgrade: bool,
-    create_only: bool,
+    condition: WritePrecondition,
     stamp: CopyStamp,
     step: CopyStep,
 }
@@ -362,7 +363,7 @@ impl CopyObjectOperation {
             progress: None,
             token: None,
             allow_downgrade: false,
-            create_only: false,
+            condition: WritePrecondition::default(),
             stamp: CopyStamp {
                 version: None,
                 fresh: Ulid::nil(),
@@ -378,9 +379,8 @@ impl CopyObjectOperation {
         self
     }
 
-    /// Refuses the copy with `PreconditionFailed` when the destination already has a live head.
-    pub fn with_create_only(mut self, create_only: bool) -> Self {
-        self.create_only = create_only;
+    pub fn with_condition(mut self, condition: WritePrecondition) -> Self {
+        self.condition = condition;
         self
     }
 
@@ -461,7 +461,7 @@ impl CopyObjectOperation {
                 modified,
                 stamp,
                 self.allow_downgrade,
-                self.create_only,
+                self.condition.clone(),
             );
             return Ok(Next::Call(IoCall::child(keep)));
         }
@@ -479,7 +479,7 @@ impl CopyObjectOperation {
                 location,
                 modified,
                 stamp.now_ms,
-                self.create_only,
+                self.condition.clone(),
             )?;
             return Ok(Next::Call(IoCall::child(alias)));
         }
@@ -494,7 +494,7 @@ impl CopyObjectOperation {
             progress: self.progress.take(),
             token: self.token.take(),
             allow_downgrade: self.allow_downgrade,
-            create_only: self.create_only,
+            condition: self.condition.clone(),
             dest_encrypted: false,
             pinned_version,
             modified,
@@ -584,7 +584,7 @@ struct CopyBytesOperation {
     progress: Option<PulledBytes>,
     token: Option<TokenRead>,
     allow_downgrade: bool,
-    create_only: bool,
+    condition: WritePrecondition,
     dest_encrypted: bool,
     pinned_version: Option<Ulid>,
     modified: Option<SystemTime>,
@@ -685,8 +685,11 @@ impl CopyBytesOperation {
         if let Some(gate) = self.gate.take() {
             put = put.with_gate(gate);
         }
-        if self.create_only {
+        if self.condition.create_only {
             put = put.create_only();
+        }
+        if let Some(condition) = self.condition.if_match.take() {
+            put = put.with_if_match(condition);
         }
         self.step = BytesStep::Put;
         Ok(Next::Call(IoCall::child(put)))
@@ -821,7 +824,7 @@ impl AliasSealedOperation {
         location: BackendLocation,
         modified: Option<SystemTime>,
         now_ms: u64,
-        create_only: bool,
+        condition: WritePrecondition,
     ) -> Result<Self, CopyObjectError> {
         let source_version_id = head
             .version_id
@@ -842,7 +845,7 @@ impl AliasSealedOperation {
             quota_ceiling: input.quota_ceiling,
             job_id: input.job_id,
         })
-        .with_create_only(create_only);
+        .with_condition(condition);
         Ok(Self {
             realm_id: input.realm_id,
             now_ms,
@@ -959,7 +962,7 @@ struct KeepReferenceOperation {
     modified: Option<SystemTime>,
     stamp: CopyStamp,
     allow_downgrade: bool,
-    create_only: bool,
+    condition: WritePrecondition,
     metadata: Option<SourceMetadata>,
     source_version_id: Option<Ulid>,
     admitting: bool,
@@ -972,7 +975,7 @@ impl KeepReferenceOperation {
         modified: Option<SystemTime>,
         stamp: CopyStamp,
         allow_downgrade: bool,
-        create_only: bool,
+        condition: WritePrecondition,
     ) -> Self {
         Self {
             input: Some(input),
@@ -981,7 +984,7 @@ impl KeepReferenceOperation {
             modified,
             stamp,
             allow_downgrade,
-            create_only,
+            condition,
             metadata: None,
             admitting: false,
         }
@@ -1017,7 +1020,7 @@ impl KeepReferenceOperation {
         };
         let now = UNIX_EPOCH + Duration::from_millis(self.stamp.now_ms);
         let write = WriteReferenceOperation::new(write, now, self.stamp.fresh)
-            .with_create_only(self.create_only);
+            .with_condition(self.condition.clone());
         Ok(Next::Call(IoCall::child(write)))
     }
 }

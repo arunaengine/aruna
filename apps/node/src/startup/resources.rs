@@ -645,7 +645,7 @@ async fn fill(
     acquired
         .jobs_runtime
         .set_disabled(config.disabled_features.clone());
-    // Bind compute reconciliation before startup recovery.
+    // Release inbound application streams after local storage recovery and before task recovery.
     initialize_net_holder(
         driver_ctx.clone(),
         config.rocrate_limits.clone(),

@@ -155,11 +155,12 @@ pub(crate) fn worker_error(error: QueryError) -> CommitTableError {
     match error {
         QueryError::Busy | QueryError::Deadline | QueryError::Unavailable(_) => retry(error),
         QueryError::Conflict(_) => CommitTableError::Conflict,
-        QueryError::Refused(_) | QueryError::Failed(_) | QueryError::Taken(_) => {
-            CommitTableError::Invalid(format!(
-                "the table names files that cannot be read: {error}"
-            ))
-        }
+        QueryError::Refused(_)
+        | QueryError::Failed(_)
+        | QueryError::Taken(_)
+        | QueryError::InlineTooLarge { .. } => CommitTableError::Invalid(format!(
+            "the table names files that cannot be read: {error}"
+        )),
     }
 }
 

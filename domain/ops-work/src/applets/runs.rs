@@ -40,6 +40,19 @@ pub struct RunInput {
     pub version_id: Ulid,
 }
 
+pub fn workflow_grant(applet: &Applet) -> Result<(Ulid, u32), AppletError> {
+    match &applet.grants.start {
+        Some(StartGrant::Workflow {
+            workflow_id,
+            version,
+        }) => Ok((*workflow_id, *version)),
+        Some(StartGrant::Tool { .. }) => Err(AppletError::Conflict(
+            "a tool grant cannot start runs yet; grant a workflow instead".into(),
+        )),
+        None => Err(AppletError::Forbidden),
+    }
+}
+
 /// The visitor's own folder in the submission folder, ending in `/`.
 fn visitor_folder(applet: &Applet, visit: &Visit) -> Result<(String, String), AppletError> {
     let folder = (applet.grants.submissions.as_ref()).ok_or_else(|| {
@@ -60,18 +73,7 @@ pub fn run_request(
     values: Value,
     inputs: Vec<RunInput>,
 ) -> Result<RunRequest, AppletError> {
-    let (workflow_id, version) = match &applet.grants.start {
-        Some(StartGrant::Workflow {
-            workflow_id,
-            version,
-        }) => (*workflow_id, *version),
-        Some(StartGrant::Tool { .. }) => {
-            return Err(AppletError::Conflict(
-                "a tool grant cannot start runs yet; grant a workflow instead".into(),
-            ));
-        }
-        None => return Err(AppletError::Forbidden),
-    };
+    let (workflow_id, version) = workflow_grant(applet)?;
     let (bucket, folder) = visitor_folder(applet, visit)?;
     let mut pinned = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -514,6 +516,7 @@ mod tests {
             tool_id: "bakta".into(),
             version: "1".into(),
         });
+        assert!(workflow_grant(&applet).is_err());
         assert!(matches!(
             start(&applet, "bakta/ab/x"),
             Err(AppletError::Conflict(_))

@@ -24,7 +24,7 @@ use crate::metadata::forward::write::read_error;
 use crate::metadata::identifier_lookup::{IdentifierLookupOperation, IdentifierQuery};
 use crate::metadata::local_query::LocalQueryOperation;
 use crate::metadata::read_peer::{PeerReader, ReadPeerOperation, SearchPeerOperation};
-use crate::metadata::search_cursor::MAX_PAGINATION_DEPTH;
+use crate::metadata::search_cursor::SEARCH_DEPTH;
 use crate::metadata::text_search::LocalSearchOperation;
 use crate::s3::bucket::local_search::LocalBucketSearch;
 use crate::s3::bucket::search::{SearchBucketsError, SearchBucketsInput};
@@ -264,18 +264,16 @@ impl CallerReadOperation {
                     query,
                     limit,
                     group_id,
+                    watermark,
                     ..
                 },
                 auth,
             ) => {
-                let ask = (query, limit.clamp(1, MAX_PAGINATION_DEPTH));
+                let ask = (query, limit.clamp(1, SEARCH_DEPTH));
                 let scope = (graph_iris, group_id);
-                IoCall::child(LocalSearchOperation::new(
-                    (realm_id, auth),
-                    scope,
-                    ask,
-                    None,
-                ))
+                IoCall::child(
+                    LocalSearchOperation::new((realm_id, auth), scope, ask, None).after(watermark),
+                )
             }
             (
                 Message::FilteredSearchGraphs {
@@ -285,19 +283,18 @@ impl CallerReadOperation {
                     predicate_iri,
                     object_iri,
                     group_id,
+                    watermark,
                     ..
                 },
                 auth,
             ) => {
-                let ask = (query, limit.clamp(1, MAX_PAGINATION_DEPTH));
+                let ask = (query, limit.clamp(1, SEARCH_DEPTH));
                 let scope = (graph_iris, group_id);
                 let reference = Some((predicate_iri, object_iri));
-                IoCall::child(LocalSearchOperation::new(
-                    (realm_id, auth),
-                    scope,
-                    ask,
-                    reference,
-                ))
+                IoCall::child(
+                    LocalSearchOperation::new((realm_id, auth), scope, ask, reference)
+                        .after(watermark),
+                )
             }
             (Message::ReferencePreflight { request, .. }, auth) => {
                 self.stage = ReadStage::Endpoint(auth, request);

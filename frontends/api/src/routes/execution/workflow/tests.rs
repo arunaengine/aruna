@@ -341,6 +341,22 @@ async fn refuses_bad_imports() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    let files = json!({"language": "cwl",
+        "files": [{"path": "hello.cwl", "content": CWL}],
+        "entrypoint": "hello.cwl"});
+    let (status, checked) = node
+        .call(
+            &node.owner,
+            "POST",
+            "/compute/workflows/validate",
+            Some(files),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(
+        checked["schema"],
+        json!({"type": "object", "required": ["message"]})
+    );
 
     // Without a workflow runtime the node has the feature off.
     let offline = self::node(None).await;
@@ -502,6 +518,7 @@ async fn serves_tool_catalog() {
         (StatusCode::OK, &json!({"wir_version": "1"}))
     );
     assert_eq!(checked["graph"]["complete"], true);
+    assert!(checked.get("schema").is_none(), "{checked}");
 
     let (status, _) = node
         .call(

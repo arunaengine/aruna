@@ -107,9 +107,10 @@ async fn prepare_and_run(
     }
     settings.run_id = Some(run_id);
     settings.host_executor = Some(HostExecutor::new(Arc::new(backend)));
-    settings.host_storage = vec![HostStorage::new(Arc::new(CoordinatorStorage::new(
-        rpc.clone(),
-    )))];
+    settings.host_storage.insert(
+        0,
+        HostStorage::new(Arc::new(CoordinatorStorage::new(rpc.clone()))),
+    );
     settings.run_store = Some(store.clone());
     settings.journal_store = Some(Arc::new(MemoryJournal::new()));
     settings.pinned_images = payload.pinned_images.into_iter().collect();

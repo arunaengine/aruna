@@ -91,6 +91,8 @@ jobs:
     name: Build instrumented node tests
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
 
     steps:
       - name: Check out repository

@@ -12,6 +12,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::auth::extract;
 use crate::error::{ServerError, ServerResult};
+use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use crate::tests::routes::{seed_realm_auth, test_state, test_storage};
 use crate::tests::users::foreign_auth;
@@ -622,6 +623,7 @@ async fn directory_requires_realm() {
                 State(state.clone()),
                 Extension(auth.clone()),
                 Path(group_id.clone()),
+                axum::extract::Query(Default::default()),
             )
             .await
             .map(|_| ()),
@@ -717,6 +719,7 @@ async fn joins_member_names() {
         State(state.clone()),
         Extension(Some(member_auth(owner))),
         Path(group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -728,6 +731,21 @@ async fn joins_member_names() {
         .find(|member| member.user_id == owner.to_string())
         .unwrap();
     assert_eq!(member.name.as_deref(), Some("Owner"));
+    let lookup = |q: &str| {
+        list_group_members(
+            State(state.clone()),
+            Extension(Some(member_auth(owner))),
+            Path(group_id.to_string()),
+            Query(InventoryQuery {
+                q: Some(q.to_owned()),
+                limit: Some(1),
+                cursor: None,
+            }),
+        )
+    };
+    let (_, Json(found)) = lookup("OwNeR").await.unwrap();
+    assert_eq!(found.members[0].user_id, owner.to_string());
+    assert!(lookup("absent").await.unwrap().1.members.is_empty());
     assert!(member.admin, "the group creator holds the admin role");
 }
 
@@ -742,6 +760,7 @@ async fn unresolved_member_none() {
         State(state),
         Extension(Some(member_auth(owner))),
         Path(group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();

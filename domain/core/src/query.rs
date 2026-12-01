@@ -198,6 +198,8 @@ pub enum FileFormat {
     Csv,
     Tsv,
     JsonLines,
+    /// The sheets of an Excel workbook; one sheet is read as a table.
+    Xlsx,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,10 +225,11 @@ impl FileFormat {
             "csv" => Self::Csv,
             "tsv" | "tab" => Self::Tsv,
             "jsonl" | "ndjson" => Self::JsonLines,
+            "xlsx" => Self::Xlsx,
             _ => return None,
         };
-        // Parquet and Arrow IPC compress inside the file.
-        let wrapped = matches!(format, Self::Parquet | Self::ArrowIpc);
+        // Parquet, Arrow IPC and XLSX compress inside the file.
+        let wrapped = matches!(format, Self::Parquet | Self::ArrowIpc | Self::Xlsx);
         (!wrapped || compression == FileCompression::None).then_some((format, compression))
     }
 }
@@ -267,6 +270,8 @@ pub enum ResultFormat {
     ArrowIpc,
     Parquet,
     Csv,
+    Tsv,
+    Xlsx,
 }
 
 /// Where a materialized result goes; the grant's result scope allows exactly this key.
@@ -324,6 +329,49 @@ pub enum QueryTask {
         base_snapshot_id: Option<i64>,
         replaced: Vec<String>,
     },
+    /// The columns, row count and first rows of an uploaded tabular file.
+    PreviewTabular {
+        #[serde(with = "crate::query::base64_bytes")]
+        data: Vec<u8>,
+        format: FileFormat,
+        compression: FileCompression,
+        /// The XLSX sheet to read; the first sheet with cells when absent.
+        sheet: Option<String>,
+        has_header: bool,
+        sample_rows: u64,
+    },
+    /// An uploaded tabular file as one Parquet data file of a table: a new table's schema
+    /// when `target_schema_json` is absent, else cast to that Iceberg schema.
+    ConvertTabular {
+        #[serde(with = "crate::query::base64_bytes")]
+        data: Vec<u8>,
+        format: FileFormat,
+        compression: FileCompression,
+        sheet: Option<String>,
+        has_header: bool,
+        target_schema_json: Option<String>,
+        column_overrides: Vec<ColumnOverride>,
+        sort_by: Vec<String>,
+        lookup: Vec<String>,
+    },
+}
+
+/// One column of an uploaded file with the Arrow type read and the Iceberg type it maps to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferredColumn {
+    pub name: String,
+    /// An Iceberg primitive type, such as `long`, or `unsupported` for a nested column.
+    pub iceberg_type: String,
+    pub arrow_type: String,
+    pub nullable: bool,
+}
+
+/// A caller's choice for one column of a new table: its Iceberg type or that it is required.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnOverride {
+    pub name: String,
+    pub iceberg_type: Option<String>,
+    pub nullable: Option<bool>,
 }
 
 /// One data file a finished job stored in its table, by `s3://` location and size.
@@ -412,6 +460,24 @@ pub enum QueryOutput {
         snapshot_id: i64,
         manifests: Vec<ManifestBytes>,
     },
+    /// What an uploaded file holds, with its sheets when it is a workbook.
+    TabularPreview {
+        format: FileFormat,
+        compression: FileCompression,
+        sheets: Vec<String>,
+        selected_sheet: Option<String>,
+        columns: Vec<InferredColumn>,
+        row_count: u64,
+        rows: Vec<serde_json::Value>,
+    },
+    /// An uploaded file as Parquet whose fields carry the ids of the Iceberg schema it names.
+    ConvertedParquet {
+        schema_json: String,
+        #[serde(with = "crate::query::base64_bytes")]
+        parquet_bytes: Vec<u8>,
+        row_count: u64,
+        columns: Vec<InferredColumn>,
+    },
 }
 
 /// What a query job is planned from: its tables as the node admitted them.
@@ -475,6 +541,8 @@ pub enum QueryError {
     /// The worker could not start, or ended without an answer.
     #[error("the query worker is unavailable: {0}")]
     Unavailable(String),
+    #[error("the inline result framing needs {minimum} bytes, above the {cap} byte limit")]
+    InlineTooLarge { minimum: u64, cap: u64 },
 }
 
 /// Capacity classes that share the worker budget; catalog and maintenance work keep their own
@@ -544,6 +612,10 @@ mod tests {
                 Some((FileFormat::ArrowIpc, FileCompression::None)),
             ),
             ("t.parquet.gz", None),
+            ("Book.XLSX", Some((FileFormat::Xlsx, FileCompression::None))),
+            ("t.xlsx.gz", None),
+            ("t.xlsx.zst", None),
+            ("t.xls", None),
             ("t.txt", None),
             ("noext", None),
         ];

@@ -22,6 +22,7 @@ use aruna_core::query::QueryGrant;
 
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::storage::backend_import::WritePrecondition;
 use aruna_core::structs::storage::blob::{BucketInfo, UserAccess, object_permission_path};
 use aruna_core::structs::storage::origin::VersionOrigin;
 use aruna_core::structs::storage::table_bucket::TableWrite;
@@ -314,6 +315,14 @@ pub(super) async fn copy_object(
     let dest_bucket_info = req.extensions.get::<BucketInfo>().cloned();
 
     let (source_bucket, source_key, source_version_id) = parse_copy_source(&req.input.copy_source)?;
+    let condition = WritePrecondition {
+        create_only: req
+            .input
+            .if_none_match
+            .as_ref()
+            .is_some_and(ETagCondition::is_any),
+        if_match: req.input.if_match.as_ref().map(delete_if_match),
+    };
     // A link copy writes a link to the source's exact version instead of a copy.
     let mode = req
         .headers
@@ -321,7 +330,13 @@ pub(super) async fn copy_object(
     if mode.and_then(|value| value.to_str().ok()) == Some("link") {
         let source = (source_bucket, source_key, source_version_id);
         return adapter
-            .copy_link(&req, &user_access, dest_bucket_info.as_ref(), source)
+            .copy_link(
+                &req,
+                &user_access,
+                dest_bucket_info.as_ref(),
+                source,
+                condition,
+            )
             .await;
     }
     let source_extras = req
@@ -367,13 +382,19 @@ pub(super) async fn copy_object(
         req.input.copy_source_if_modified_since.as_ref(),
         req.input.copy_source_if_unmodified_since.as_ref(),
     )?;
-    let create_only = (req.input.if_none_match.as_ref()).is_some_and(|tag| tag.is_any());
     let token = adapter.token_read(&req.extensions);
     // A destination another member coordinates takes the copy there.
     if let Some(forward) = adapter
         .forward_target(&req.extensions, dest_bucket_info.as_ref(), &dest_key)
         .await?
     {
+        let mut headers = Vec::new();
+        if condition.create_only {
+            headers.push(("if-none-match".to_string(), "*".to_string()));
+        }
+        if let Some(tag) = req.input.if_match.as_ref() {
+            headers.push(("if-match".to_string(), format_etag_condition(tag)));
+        }
         return match adapter
             .copy_path(
                 &source_bucket_info,
@@ -405,7 +426,7 @@ pub(super) async fn copy_object(
                         &forward,
                         target,
                         source,
-                        (metadata, create_only),
+                        (metadata, headers),
                         token.as_ref(),
                     )
                     .await
@@ -426,7 +447,7 @@ pub(super) async fn copy_object(
                 });
                 let target = (dest_bucket, dest_key);
                 adapter
-                    .relay_copy(&user_access, &forward, target, read, metadata, create_only)
+                    .relay_copy(&user_access, &forward, target, read, (metadata, headers))
                     .await
             }
             CopyPath::Delegate => {
@@ -493,7 +514,7 @@ pub(super) async fn copy_object(
             node_routing(&adapter.state),
         )
         .with_token(token)
-        .with_create_only(create_only),
+        .with_condition(condition),
         &adapter.state,
     )
     .await

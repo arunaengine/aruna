@@ -52,6 +52,18 @@ pub(super) fn owner_number(owner: &OwnerKey) -> u64 {
     u64::from_be_bytes(number)
 }
 
+/// A retry may reopen only the durable handle saved with its verifier.
+pub(super) fn replay_matches(
+    expected: ObjectRef,
+    current: Result<ObjectRef, VfsError>,
+) -> Result<(), NfsStat4> {
+    match current {
+        Ok(current) if current == expected => Ok(()),
+        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
+        Err(error) => Err(status_of(error)),
+    }
+}
+
 /// The writer number of an open the backend holds for itself.
 fn open_number(open_id: Ulid) -> u64 {
     open_id.0 as u64
@@ -947,13 +959,19 @@ impl ArunaNfsBackend {
             CreateMode::Unchecked | CreateMode::Guarded => None,
         };
         let remembered = (binding.mount_id, key.clone());
-        let replay = verifier.is_some()
-            && self.tables.lock().exclusive.get(&remembered) == verifier.as_ref();
-        if replay {
-            let claimed = self.claim(binding, &key, Some(HandleKind::File)).await;
-            let claimed = claimed.map_err(status_of)?;
+        let replay = self
+            .tables
+            .lock()
+            .exclusive
+            .get(&remembered)
+            .filter(|(saved, _)| Some(*saved) == verifier)
+            .map(|(_, object)| *object);
+        if let Some(object) = replay {
+            let current = self.claim(binding, &key, Some(HandleKind::File)).await;
+            let current = current.map(|claimed| self.object_ref(binding, claimed.handle_id));
+            replay_matches(object, current)?;
             return Ok(CreateReply {
-                object: self.object_ref(binding, claimed.handle_id),
+                object,
                 created: false,
                 change: ChangeInfo {
                     atomic: false,
@@ -995,7 +1013,10 @@ impl ArunaNfsBackend {
         if opened.created
             && let Some(verifier) = verifier
         {
-            self.tables.lock().exclusive.insert(remembered, verifier);
+            self.tables
+                .lock()
+                .exclusive
+                .insert(remembered, (verifier, object));
         }
         let created = (object, share.owner.clone());
         let replaced = self.tables.lock().created.insert(created, slot);

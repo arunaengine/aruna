@@ -9,9 +9,11 @@ use aruna_ops_work::automations::firing_reads::ListEventsOperation;
 use aruna_ops_work::automations::start::{ManualStart, StartEventsOperation, StartManualOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -137,17 +139,40 @@ pub async fn start_automation(
     }
 }
 
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct EventQuery {
+    /// Event id returned by the preceding page.
+    pub cursor: Option<String>,
+    /// Number of events in a forward page, clamped to 1 through 500.
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum EventList {
+    Recent(Vec<KeptEventBody>),
+    Page {
+        items: Vec<KeptEventBody>,
+        next_cursor: Option<String>,
+    },
+}
+
 #[utoipa::path(
     get,
     path = "/compute/automations/{automation_id}/events",
     tag = "automations",
     summary = "List kept automation events",
-    description = r#"Lists matched events held while the automation was paused or capped, newest first.
+    description = r#"Lists matched events held while the automation was paused or capped.
 
-**Authentication**: realm bearer token with READ on the automation's group."#,
-    params(("automation_id" = String, Path, description = "Automation ULID")),
+**Authentication**: realm bearer token with READ on the automation's group.
+
+**Behavior**
+- Without query parameters the response is the most recent 100 events, newest first.
+- Set `limit` to page all events in ascending event id order. Pass `next_cursor` to continue."#,
+    params(("automation_id" = String, Path, description = "Automation ULID"), EventQuery),
     responses(
-        (status = 200, description = "Kept matched events, newest first", body = Vec<KeptEventBody>, example = json!([{
+        (status = 200, description = "Recent events or one forward page", body = EventList, example = json!([{
             "event_id": "01K8W4B0000000000000000000",
             "kind": "data_uploaded",
             "resource": "reads/run1/a.fastq",
@@ -164,7 +189,8 @@ pub async fn start_automation(
                 "size_bytes": 1024
             }
         }])),
-        (status = 404, description = "Not found", body = ErrorResponse)
+        (status = 404, description = "Not found", body = ErrorResponse),
+        (status = 400, description = "Invalid page cursor or limit", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -172,15 +198,39 @@ pub async fn list_events(
     State(state): State<Arc<ServerState>>,
     RealmAuth(auth): RealmAuth,
     Path(id): Path<String>,
-) -> ServerResult<Json<Vec<KeptEventBody>>> {
+    Query(query): Query<EventQuery>,
+) -> ServerResult<Json<EventList>> {
     let id = path_id(&id)?;
-    let operation = ListEventsOperation::new(&auth, id, state.get_node_id(), 100);
-    let events = drive(operation, &state.get_ctx())
+    let paged = query.cursor.is_some() || query.limit.is_some();
+    let limit = if paged {
+        super::limit(query.limit)
+    } else {
+        100
+    };
+    let mut operation = ListEventsOperation::new(&auth, id, state.get_node_id(), limit);
+    if paged {
+        let after = query
+            .cursor
+            .as_deref()
+            .map(|id| param_id(id, "cursor"))
+            .transpose()?;
+        operation = operation.window(after);
+    }
+    let mut events = drive(operation, &state.get_ctx())
         .await
         .map_err(auto_error)?;
-    Ok(Json(
-        events.iter().map(KeptEventBody::from_domain).collect(),
-    ))
+    let more = events.len() > limit;
+    events.truncate(limit);
+    let next_cursor = events
+        .last()
+        .filter(|_| more)
+        .map(|row| row.event_id.to_string());
+    let items = events.iter().map(KeptEventBody::from_domain).collect();
+    Ok(Json(if paged {
+        EventList::Page { items, next_cursor }
+    } else {
+        EventList::Recent(items)
+    }))
 }
 
 #[utoipa::path(

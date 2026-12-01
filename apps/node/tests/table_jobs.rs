@@ -160,6 +160,7 @@ fn job_files(ids: &[i64]) -> TestResult<Vec<(String, Vec<u8>)>> {
                 source: JobSource::Files {
                     indexes: vec![0],
                     format: FileFormat::Parquet,
+                    compression: Default::default(),
                 },
             },
             sort_by: vec!["id".to_string()],

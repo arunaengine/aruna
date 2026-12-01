@@ -18,7 +18,8 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:8090";
 pub struct Settings {
     /// The key the node expects in `X-Aruna-Edge-Key`.
     pub edge_key: String,
-    /// Node API base URLs, asked in order for a host decision.
+    /// Node URLs, asked in order for a host decision. A bare origin gets `/api/v1`; any other
+    /// path is kept as given. A query or fragment is refused.
     pub upstreams: Vec<String>,
     pub listen: SocketAddr,
     /// A proxy in front whose `X-Forwarded-For` names the client.
@@ -59,8 +60,12 @@ impl Settings {
         if upstreams.is_empty() {
             return Err(invalid("ARUNA_GATEWAY_UPSTREAMS names no node URL"));
         }
-        if let Some(base) = upstreams.iter().find(|base| url::Url::parse(base).is_err()) {
-            return Err(invalid(&format!("upstream {base} is not a URL")));
+        for base in &upstreams {
+            let url = url::Url::parse(base)
+                .map_err(|_| invalid(&format!("upstream {base} is not a URL")))?;
+            if url.query().is_some() || url.fragment().is_some() {
+                return Err(invalid(&format!("upstream {base} has a query or fragment")));
+            }
         }
         let listen = (lookup("ARUNA_GATEWAY_LISTEN").unwrap_or(DEFAULT_LISTEN.to_string()))
             .parse()
@@ -119,6 +124,13 @@ mod tests {
         assert!(!format!("{settings:?}").contains("secret"));
         assert!(read(&[("ARUNA_GATEWAY_UPSTREAMS", "http://node:8080")]).is_err());
         assert!(read(&[("APPLETS_EDGE_KEY", "secret")]).is_err());
+        for base in ["http://node:8080/?a=b", "http://node:8080#top"] {
+            let pairs = [
+                ("APPLETS_EDGE_KEY", "secret"),
+                ("ARUNA_GATEWAY_UPSTREAMS", base),
+            ];
+            assert!(read(&pairs).is_err(), "{base}");
+        }
         let bad_cache = [
             ("APPLETS_EDGE_KEY", "secret"),
             ("ARUNA_GATEWAY_UPSTREAMS", "http://node:8080"),

@@ -32,7 +32,7 @@ use super::search_types::{MetadataSearchExecution, MetadataSearchRequest};
 use super::{ApiQueryMode, DISTRIBUTED_QUERY_DEADLINE, MetadataApiError, MetadataReadError};
 use crate::metadata::profile::validation::equivalent_profile_iris;
 use crate::metadata::search_cursor::{
-    MAX_PAGINATION_DEPTH, NodeSearchResult, SEARCH_MAX_PAGE, SEARCH_PAGE_SIZE, SearchCursor,
+    NodeSearchResult, SEARCH_DEPTH, SEARCH_MAX_PAGE, SEARCH_PAGE_SIZE, SearchCursor,
     SearchCursorError, SearchWatermark, blank_signature, merge_search_hits, paginate,
     query_fingerprint, resume_fetch_limit,
 };
@@ -56,6 +56,7 @@ pub(super) enum SearchTarget {
 /// What one node searches for.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SearchAsk {
+    watermark: Option<SearchWatermark>,
     pub(super) graph_iris: Option<Vec<String>>,
     pub(super) query: String,
     pub(super) group_id: Option<GroupId>,
@@ -107,7 +108,8 @@ impl NodeSearchOperation {
                     (graph_iris, group_id),
                     (query, limit),
                     reference,
-                );
+                )
+                .after(self.ask.watermark.clone());
                 return Ok(IoCall::child(search));
             }
             SearchTarget::Remote { node, auth_token } => (*node, auth_token.clone()),
@@ -115,6 +117,7 @@ impl NodeSearchOperation {
         let message = match profile {
             Some(object_iri) => MetadataTransportMessage::FilteredSearchGraphs {
                 auth_token,
+                watermark: self.ask.watermark.clone(),
                 graph_iris,
                 query,
                 limit,
@@ -124,6 +127,7 @@ impl NodeSearchOperation {
             },
             None => MetadataTransportMessage::SearchGraphs {
                 auth_token,
+                watermark: self.ask.watermark.clone(),
                 graph_iris,
                 query,
                 limit,
@@ -193,7 +197,7 @@ struct SearchCalls {
 
 impl SearchCalls {
     fn search(&self, node: NodeId, target: SearchTarget) -> Effect {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, MAX_PAGINATION_DEPTH);
+        let limit = resume_fetch_limit(&self.resume, node, self.page_size, SEARCH_DEPTH);
         let search = NodeSearchOperation::new(target, self.ask.clone(), limit, self.deadline_ms);
         Effect::SubOperation(boxed_suboperation(search, |result| {
             Event::Child(ChildOutcome::new(result))
@@ -353,6 +357,7 @@ impl MetadataSearchOperation {
             auth: request.auth.clone(),
             auth_token: fanout_bearer(request.bearer_token.as_deref()),
             ask: SearchAsk {
+                watermark: self.watermark.clone(),
                 graph_iris: request.graph_iris.clone(),
                 query: request.query.clone(),
                 group_id: request.group_id,
@@ -388,7 +393,7 @@ impl MetadataSearchOperation {
             })
             .collect();
         let watermark = self.watermark.take();
-        let page = paginate(results, watermark, self.page_size, MAX_PAGINATION_DEPTH);
+        let page = paginate(results, watermark, self.page_size, SEARCH_DEPTH);
         let Some(next) = page.next else {
             return Ok(Next::Done(MetadataSearchExecution {
                 hits: page.hits,
@@ -690,6 +695,39 @@ mod call_tests {
     }
 
     #[test]
+    fn deep_page_resumes() {
+        let mut search = started(request(ApiQueryMode::Local, 1, None));
+        search.first().unwrap();
+        let mut hits: Vec<_> = (0..1002)
+            .map(|index| hit(&format!("item-{index}"), (1002 - index) as f32))
+            .collect();
+        let boundary = hits[998].clone();
+        search.watermark = Some(SearchWatermark {
+            score: boundary.score,
+            graph_iri: boundary.graph_iri,
+            subject_iri: boundary.subject_iri,
+        });
+        search
+            .next(fanout(vec![(node(1), (hits[..1000].to_vec(), 1000))]))
+            .unwrap();
+        let SearchStage::Sign(unsigned) = &search.stage else {
+            panic!("expected continuation beyond 1000");
+        };
+        assert_eq!(unsigned.cursor.resume_positions()[&node(1)], 1000);
+        let mark = unsigned.cursor.payload.watermark.clone();
+        search.watermark = Some(mark);
+        let expected = hits[1000].clone();
+        let parts = vec![(node(1), (std::mem::take(&mut hits), 1002))];
+        search
+            .paged((parts, MetadataFanoutStats::default()))
+            .unwrap();
+        let SearchStage::Sign(unsigned) = &search.stage else {
+            panic!("expected next page");
+        };
+        assert_eq!(unsigned.hits, [expected]);
+    }
+
+    #[test]
     fn unsigned_cursor_fails() {
         let mut search = started(request(ApiQueryMode::Local, 1, None));
         search.first().unwrap();
@@ -753,6 +791,7 @@ mod call_tests {
     #[test]
     fn filtered_search_merges() {
         let ask = SearchAsk {
+            watermark: None,
             graph_iris: None,
             query: "reads".to_string(),
             group_id: None,
@@ -773,6 +812,7 @@ mod call_tests {
     #[test]
     fn remote_asks_peer() {
         let ask = SearchAsk {
+            watermark: None,
             graph_iris: None,
             query: "reads".to_string(),
             group_id: None,

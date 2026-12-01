@@ -5,7 +5,9 @@
 use std::cmp::Reverse;
 
 use aruna_core::automation::firing::{Firing, FiringState};
-use aruna_core::automation::keys::{FIRING_ROW, firing_key, firing_prefix, index_key, kept_prefix};
+use aruna_core::automation::keys::{
+    FIRING_ROW, firing_key, firing_prefix, index_key, kept_key, kept_prefix,
+};
 use aruna_core::automation::record::{Automation, KeptEvent};
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::id::NodeId;
@@ -222,6 +224,8 @@ pub struct ListEventsOperation {
     id: Ulid,
     local: NodeId,
     limit: usize,
+    paged: bool,
+    after: Option<Ulid>,
     authorized: bool,
     found: Vec<KeptEvent>,
 }
@@ -234,8 +238,17 @@ impl ListEventsOperation {
             local,
             limit: limit.clamp(1, 500),
             authorized: false,
+            paged: false,
+            after: None,
             found: Vec::new(),
         }
+    }
+
+    /// Reads one forward index page and one lookahead event.
+    pub fn window(mut self, after: Option<Ulid>) -> Self {
+        self.paged = true;
+        self.after = after;
+        self
     }
 
     fn page(&self, after: Option<Key>) -> Next<Vec<KeptEvent>> {
@@ -243,7 +256,7 @@ impl ListEventsOperation {
             space: AUTOMATIONS_KEYSPACE.to_string(),
             prefix: kept_prefix(self.id),
             after,
-            limit: 256,
+            limit: if self.paged { self.limit + 1 } else { 256 },
         })
     }
 }
@@ -261,11 +274,14 @@ impl Operation for ListEventsOperation {
         if !self.authorized {
             result.child::<Automation, AutomationError>()??;
             self.authorized = true;
-            return Ok(self.page(None));
+            return Ok(self.page(self.after.map(|id| kept_key(self.id, id))));
         }
         let (rows, next) = result.page()?;
         for (_, value) in rows {
             self.found.push(KeptEvent::from_bytes(&value)?);
+        }
+        if self.paged {
+            return Ok(Next::Done(std::mem::take(&mut self.found)));
         }
         if let Some(after) = next {
             return Ok(self.page(Some(after)));

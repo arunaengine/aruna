@@ -106,6 +106,7 @@ impl GraphHandle {
                 exact,
                 query,
                 limit,
+                watermark,
             } => {
                 let by_graph: HashMap<String, MetadataRegistryRecord> = (records.into_iter())
                     .map(|record| (record.graph_iri.clone(), record))
@@ -128,7 +129,15 @@ impl GraphHandle {
                 let started = Instant::now();
                 let keep = |graph_iri: &str| by_graph.contains_key(graph_iri);
                 let scope = self.scope_of(graphs, exact);
-                let result = self.search(scope, query.clone(), limit, keep, &span).await;
+                let result = self
+                    .search(
+                        scope,
+                        query.clone(),
+                        (limit, watermark.as_ref()),
+                        keep,
+                        &span,
+                    )
+                    .await;
                 record_elapsed_ms(&span, "elapsed_ms", started);
                 match result {
                     Ok(hits) => {
@@ -148,16 +157,21 @@ impl GraphHandle {
                     }
                 }
             }
-            MetadataEffect::DescribeHits { targets } => {
+            MetadataEffect::DescribeHits { targets, skipped } => {
                 let graphs = (targets.iter())
                     .map(|(record, _)| record.graph_iri.clone())
                     .collect::<HashSet<_>>();
-                let pairs = (targets.iter())
+                let pairs = targets
+                    .iter()
+                    .skip(skipped)
                     .map(|(record, subject)| (record.graph_iri.clone(), subject.clone()))
                     .collect();
                 let scope = ReadScope::Graphs(graphs.into_iter().collect());
                 let properties = self.describe(scope, pairs, &span).await;
-                let hits = (targets.into_iter().zip(properties))
+                let descriptions = std::iter::repeat_with(Vec::new)
+                    .take(skipped)
+                    .chain(properties);
+                let hits = (targets.into_iter().zip(descriptions))
                     .map(|((record, subject_iri), properties)| MetadataSearchHit {
                         document_id: record.document_id.to_string(),
                         group_id: record.group_id.to_string(),

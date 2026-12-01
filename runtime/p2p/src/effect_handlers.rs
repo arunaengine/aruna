@@ -2,17 +2,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aruna_clock::unix_timestamp_secs;
 use aruna_core::admin_documents::AdminDocumentEvent;
 use aruna_core::effects::{DhtEffect, DhtGetOptions, NetEffect, StreamEffect};
 use aruna_core::errors::{DhtError, StreamError};
 use aruna_core::events::{
     CatchUpEvent, DhtEntry, DhtEvent, ExecutionSignEvent, JobControlEvent, MetadataAnswer,
-    NetEvent, PeerRequestError, SnapshotSignEvent, StatementSignEvent, StreamEvent,
+    NetEvent, PeerRequestError, SnapshotSignEvent, StatementSignEvent, StreamEvent, entry_is_fresh,
 };
 use aruna_core::id::{DhtKeyId, hex_prefix};
 use aruna_core::metadata::MetadataError;
@@ -26,6 +27,7 @@ use aruna_core::structs::storage::read_grant::{ReadGrant, SignedGrant};
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokio::sync::Notify;
+use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -81,15 +83,34 @@ struct PresenceSnapshot {
     observed: Instant,
 }
 
+impl PresenceSnapshot {
+    fn active(&self, now: u64) -> Vec<DhtEntry> {
+        self.values
+            .iter()
+            .filter(|entry| entry_is_fresh(entry.expires_at, now))
+            .cloned()
+            .collect()
+    }
+}
+
+type RefreshAnswer = Option<Result<Vec<DhtEntry>, String>>;
+
+/// One realm's refresh. A failed answer serves readers for `PRESENCE_FRESH` after
+/// it finished, so a failing lookup is not repeated back to back.
+struct RefreshState {
+    send: watch::Sender<RefreshAnswer>,
+    finished: Option<Instant>,
+}
+
 /// Per-`NetHandle` realm-presence snapshots. Cached entries are discovery
 /// candidates: callers still filter them through the current realm config, and
 /// they never mark a peer connected or grant authority.
 #[derive(Clone, Default)]
 pub struct RealmPresenceCache {
     snapshots: Arc<Mutex<HashMap<RealmId, PresenceSnapshot>>>,
-    /// Realms with an in-flight background refresh, so stale readers start at most one.
+    /// Realms with an in-flight or recently finished refresh, so readers start at most one.
     /// Locked before `snapshots` whenever both are needed.
-    refreshing: Arc<Mutex<HashSet<RealmId>>>,
+    refreshing: Arc<Mutex<HashMap<RealmId, RefreshState>>>,
 }
 
 impl std::fmt::Debug for RealmPresenceCache {
@@ -107,6 +128,7 @@ enum PresenceServe {
         values: Vec<DhtEntry>,
         /// True for the reader that has to start the refresh.
         refresh: bool,
+        pending: watch::Receiver<RefreshAnswer>,
     },
     Cold,
 }
@@ -119,19 +141,23 @@ impl RealmPresenceCache {
                 return PresenceServe::Cold;
             };
             let age = now.saturating_duration_since(snapshot.observed);
-            if age <= PRESENCE_FRESH {
-                return PresenceServe::Fresh(snapshot.values.clone());
-            }
             if age > PRESENCE_MAX_STALE {
                 return PresenceServe::Cold;
             }
-            snapshot.values.clone()
+            let active = snapshot.active(unix_timestamp_secs());
+            if active.is_empty() {
+                return PresenceServe::Cold;
+            }
+            if age <= PRESENCE_FRESH {
+                return PresenceServe::Fresh(active);
+            }
+            active
         };
 
         self.claim_slot(realm_id, now, values)
     }
 
-    /// Joins or opens the single-flight slot for a stale read. The in-flight
+    /// Joins or opens the single-flight slot for a cache miss. The in-flight
     /// refresh may have stored and released since that read, so freshness is
     /// re-checked under this lock instead of starting a redundant refresh.
     fn claim_slot(&self, realm_id: RealmId, now: Instant, values: Vec<DhtEntry>) -> PresenceServe {
@@ -139,15 +165,40 @@ impl RealmPresenceCache {
         if let Some(fresh) = self.fresh(realm_id, now) {
             return PresenceServe::Fresh(fresh);
         }
-        let refresh = refreshing.insert(realm_id);
-        PresenceServe::Stale { values, refresh }
+        let joined = (refreshing.get(&realm_id))
+            .filter(|slot| {
+                (slot.finished).is_none_or(|finished| {
+                    now.saturating_duration_since(finished) <= PRESENCE_FRESH
+                })
+            })
+            .map(|slot| slot.send.subscribe());
+        let (pending, refresh) = match joined {
+            Some(pending) => (pending, false),
+            None => {
+                let (send, receive) = watch::channel(None);
+                let slot = RefreshState {
+                    send,
+                    finished: None,
+                };
+                refreshing.insert(realm_id, slot);
+                (receive, true)
+            }
+        };
+        PresenceServe::Stale {
+            values,
+            refresh,
+            pending,
+        }
     }
 
     fn fresh(&self, realm_id: RealmId, now: Instant) -> Option<Vec<DhtEntry>> {
         let snapshots = self.snapshots.lock();
         let snapshot = snapshots.get(&realm_id)?;
-        (now.saturating_duration_since(snapshot.observed) <= PRESENCE_FRESH)
-            .then(|| snapshot.values.clone())
+        if now.saturating_duration_since(snapshot.observed) > PRESENCE_FRESH {
+            return None;
+        }
+        let active = snapshot.active(unix_timestamp_secs());
+        (!active.is_empty()).then_some(active)
     }
 
     /// An empty answer holds no candidate to serve, so caching it would only
@@ -168,6 +219,21 @@ impl RealmPresenceCache {
 
     fn release(&self, realm_id: RealmId) {
         self.refreshing.lock().remove(&realm_id);
+    }
+
+    /// Keeps a failed refresh briefly for `PRESENCE_FRESH`; successful and cancelled
+    /// refreshes clear the slot so fresh snapshots or newly announced peers are served
+    /// right away.
+    fn finish(&self, realm_id: RealmId, now: Instant) {
+        let mut refreshing = self.refreshing.lock();
+        let Some(slot) = refreshing.get_mut(&realm_id) else {
+            return;
+        };
+        if matches!(&*slot.send.borrow(), Some(Err(_))) {
+            slot.finished = Some(now);
+        } else {
+            refreshing.remove(&realm_id);
+        }
     }
 }
 
@@ -502,9 +568,8 @@ async fn run_get(
     }
 }
 
-/// Serves realm presence from a young snapshot. A stale one returns immediately
-/// (stale-while-revalidate) while a single background refresh updates the cache,
-/// so callers never block waiting on dead or slow peers.
+/// Fresh reads join an in-flight refresh or reuse one that just failed. Fan-out can use
+/// active candidates from a stale snapshot.
 async fn serve_presence(
     ctx: &NetEffectContext,
     realm_id: RealmId,
@@ -512,30 +577,64 @@ async fn serve_presence(
     realm_filter: Option<RealmId>,
     options: DhtGetOptions,
 ) -> NetEvent {
-    match ctx.presence.serve(realm_id, Instant::now()) {
+    let now = Instant::now();
+    let served = match ctx.presence.serve(realm_id, now) {
+        PresenceServe::Cold => ctx.presence.claim_slot(realm_id, now, Vec::new()),
+        served => served,
+    };
+    match served {
         PresenceServe::Fresh(values) => NetEvent::Dht(DhtEvent::GetResult {
             key,
             values,
             stale: false,
         }),
-        PresenceServe::Stale { values, refresh } => {
+        PresenceServe::Stale {
+            values,
+            refresh,
+            mut pending,
+        } => {
             if refresh {
                 spawn_refresh(ctx, realm_id, key, realm_filter, options);
             }
-            NetEvent::Dht(DhtEvent::GetResult {
-                key,
-                values,
-                stale: true,
-            })
-        }
-        PresenceServe::Cold => {
-            let event = run_get(ctx.dht.as_ref(), key, realm_filter, options).await;
-            if let NetEvent::Dht(DhtEvent::GetResult { values, .. }) = &event {
-                ctx.presence.store(realm_id, values.clone(), Instant::now());
+            if !options.fresh_presence && !values.is_empty() {
+                return NetEvent::Dht(DhtEvent::GetResult {
+                    key,
+                    values,
+                    stale: true,
+                });
             }
-            event
+            let answer =
+                tokio::time::timeout(options.deadline, pending.wait_for(Option::is_some)).await;
+            match answer {
+                Ok(Ok(answer)) => match answer.as_ref() {
+                    Some(Ok(values)) => {
+                        let now = unix_timestamp_secs();
+                        let values = values
+                            .iter()
+                            .filter(|entry| entry_is_fresh(entry.expires_at, now))
+                            .cloned()
+                            .collect();
+                        NetEvent::Dht(DhtEvent::GetResult {
+                            key,
+                            values,
+                            stale: false,
+                        })
+                    }
+                    Some(Err(error)) => presence_error(error.clone()),
+                    None => presence_error("realm presence refresh stopped".into()),
+                },
+                Ok(Err(_)) => presence_error("realm presence refresh stopped".into()),
+                Err(_) => presence_error("realm presence refresh timed out".into()),
+            }
         }
+        PresenceServe::Cold => presence_error("realm presence refresh did not start".into()),
     }
+}
+
+fn presence_error(error: String) -> NetEvent {
+    NetEvent::Dht(DhtEvent::Error {
+        error: DhtError::Other(error),
+    })
 }
 
 fn spawn_refresh(
@@ -599,12 +698,14 @@ fn spawn_refresh_task<F, Fut>(
             presence: presence.clone(),
             realm_id,
         };
-        match refresh(shutdown).await {
-            Some(Ok(values)) => presence.store(realm_id, values, Instant::now()),
-            Some(Err(error)) => {
-                debug!(error = %error, "realm presence refresh failed; keeping the previous snapshot")
-            }
+        let answer = refresh(shutdown).await;
+        match &answer {
+            Some(Ok(values)) => presence.store(realm_id, values.clone(), Instant::now()),
+            Some(Err(error)) => debug!(error = %error, "realm presence refresh failed"),
             None => {}
+        }
+        if let Some(slot) = presence.refreshing.lock().get(&realm_id) {
+            slot.send.send_replace(answer);
         }
     });
 }
@@ -616,7 +717,7 @@ struct RefreshSlot {
 
 impl Drop for RefreshSlot {
     fn drop(&mut self) {
-        self.presence.release(self.realm_id);
+        self.presence.finish(self.realm_id, Instant::now());
     }
 }
 
@@ -871,7 +972,7 @@ mod tests {
             node_id: make_repeated_node(seed),
             realm_id,
             value: Vec::new(),
-            expires_at: 0,
+            expires_at: u64::MAX,
         }
     }
 
@@ -985,9 +1086,46 @@ mod tests {
         tasks.close();
         tasks.wait().await;
 
+        // The failure answers readers for a while instead of starting the lookup again.
+        let PresenceServe::Stale {
+            refresh: false,
+            values,
+            pending,
+        } = cache.serve(realm_id, Instant::now())
+        else {
+            panic!("expected the stale snapshot with the finished refresh");
+        };
+        assert_eq!(values[0].node_id, make_repeated_node(7));
+        assert_eq!(*pending.borrow(), Some(Err("offline".to_string())));
+        tokio::time::advance(PRESENCE_FRESH + Duration::from_secs(1)).await;
         assert!(matches!(
             cache.serve(realm_id, Instant::now()),
-            PresenceServe::Stale { refresh: true, values, .. } if values[0].node_id == make_repeated_node(7)
+            PresenceServe::Stale { refresh: true, .. }
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skips_empty_refresh() {
+        // An empty refresh clears the slot so a peer announced right after is not hidden.
+        let cache = RealmPresenceCache::default();
+        let tasks = TaskTracker::new();
+        let shutdown = CancellationToken::new();
+        let realm_id = RealmId::from_bytes([10u8; 32]);
+        let PresenceServe::Stale { refresh: true, .. } =
+            cache.claim_slot(realm_id, Instant::now(), Vec::new())
+        else {
+            panic!("expected the first reader to start the refresh");
+        };
+
+        spawn_refresh_task(&cache, &tasks, &shutdown, realm_id, |_| async {
+            Some(Ok(Vec::new()))
+        });
+        tasks.close();
+        tasks.wait().await;
+
+        assert!(matches!(
+            cache.claim_slot(realm_id, Instant::now(), Vec::new()),
+            PresenceServe::Stale { refresh: true, .. }
         ));
     }
 
@@ -1189,9 +1327,10 @@ mod tests {
             }) if values.len() == 1
         ));
         finish_tasks(&context).await;
+        // The failed refresh answers the next reader instead of starting another lookup.
         assert!(matches!(
             context.presence.serve(realm_id, Instant::now()),
-            PresenceServe::Stale { refresh: true, values, .. } if values.len() == 1
+            PresenceServe::Stale { refresh: false, values, .. } if values.len() == 1
         ));
     }
 
@@ -1236,7 +1375,13 @@ mod tests {
         assert!(matches!(put, NetEvent::Dht(DhtEvent::PutComplete { .. })));
         context.presence.store(
             realm_id,
-            vec![stale_entry(realm_id, 16)],
+            vec![
+                stale_entry(realm_id, 16),
+                DhtEntry {
+                    expires_at: 0,
+                    ..stale_entry(realm_id, 17)
+                },
+            ],
             Instant::now() - Duration::from_secs(20),
         );
 
@@ -1251,14 +1396,31 @@ mod tests {
                     stale: true,
                     values,
                     ..
-                }) if values[0].node_id == make_repeated_node(16)
+                }) if values.len() == 1 && values[0].node_id == make_repeated_node(16)
             ));
         }
         probe.started.notified().await;
         assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
+        let options = DhtGetOptions {
+            fresh_presence: true,
+            ..DhtGetOptions::presence(Duration::from_secs(4), realm_id)
+        };
+        let mut fresh = std::pin::pin!(serve_presence(
+            &context,
+            realm_id,
+            realm_presence_key(&realm_id),
+            Some(realm_id),
+            options,
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(fresh.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
         probe.release.notify_one();
+        let fresh = fresh.await;
         finish_tasks(&context).await;
-        let fresh = handle_net_effect(&context, presence_effect(realm_id)).await;
+        assert_eq!(probe.starts.load(Ordering::SeqCst), 1);
         assert!(matches!(
             fresh,
             NetEvent::Dht(DhtEvent::GetResult {

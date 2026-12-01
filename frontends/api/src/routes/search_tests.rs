@@ -436,6 +436,28 @@ async fn lists_bucket_pages() {
 }
 
 #[tokio::test]
+async fn continues_bucket_search() {
+    let fx = setup().await;
+    seed_bucket(&fx.state, &fx.actor, "beta-bucket", fx.groups[1]).await;
+    let mut params = SearchParams {
+        types: Some("buckets".to_string()),
+        limit: Some(1),
+        ..params("bucket")
+    };
+    let first = search(&fx, params.clone()).await.unwrap().buckets.unwrap();
+    assert_eq!(first.hits[0].bucket, "alpha-bucket");
+    params.cursor = Some(first.next_cursor.expect("more buckets"));
+    let second = search(&fx, params.clone()).await.unwrap().buckets.unwrap();
+    assert_eq!(second.hits[0].bucket, "beta-bucket");
+    if let Some(cursor) = second.next_cursor {
+        params.cursor = Some(cursor);
+        let end = search(&fx, params).await.unwrap().buckets.unwrap();
+        assert!(end.hits.is_empty());
+        assert!(end.next_cursor.is_none());
+    }
+}
+
+#[tokio::test]
 async fn policy_hides_bucket() {
     // A realm deny policy must hide the bucket from the dedicated route and
     // from the buckets section of the unified search alike.
@@ -635,7 +657,7 @@ async fn rejects_malformed_cursor() {
         },
     )
     .await;
-    assert!(matches!(result, Err(ServerError::BadRequest)));
+    assert_eq!(result.unwrap_err().status_code(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

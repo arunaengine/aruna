@@ -643,6 +643,9 @@ impl IntoS3Error for CompleteUploadError {
                 PreconditionFailed,
                 "An object exists at this key; If-None-Match: * allows only a new key"
             ),
+            CompleteUploadError::PreconditionFailed => {
+                s3_error!(PreconditionFailed, "The destination ETag did not match")
+            }
             CompleteUploadError::ReceiptMismatch => s3_error!(
                 PreconditionFailed,
                 "This upload was already completed with other parts"

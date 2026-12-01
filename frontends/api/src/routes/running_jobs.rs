@@ -29,6 +29,8 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NodeJobsResponse {
     pub jobs: Vec<NodeJobResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     /// Jobs the caller may not see in detail.
     pub hidden: u32,
 }
@@ -40,6 +42,10 @@ pub struct RunningJobsQuery {
     /// Comma-separated job kinds, such as `workflow_run`; `session` names notebook sessions and
     /// `execution` the runs that are not sessions.
     pub kind: Option<String>,
+    /// Opaque continuation from the preceding page on this node.
+    pub cursor: Option<String>,
+    /// Maximum jobs inspected per page, default 100 and clamped to 1 through 500.
+    pub limit: Option<usize>,
 }
 
 /// The value of `kind` that names notebook sessions.
@@ -124,6 +130,8 @@ impl From<RunningJobView> for NodeJobResponse {
   `hidden` 0.
 - `target` is a bucket with an optional key or prefix, or a dataset id. `progress` is present only
   while the job counts something; `total` is absent when the job has only a count.
+- Each page inspects jobs in start order. Hidden jobs count towards the page limit.
+  Continue even when the page only has hidden jobs. A node restart expires its cursors.
 - The list is a snapshot: a job may finish right after it is listed.
 - `kind` keeps only the named kinds, before `hidden` is counted: `session` names notebook
   sessions and `execution` the runs that are not sessions. An unknown kind is a 400.
@@ -171,8 +179,30 @@ pub async fn get_running_jobs(
     if let Some(kinds) = kinds {
         jobs.retain(|job| kinds.contains(&kind_name(job)));
     }
-    let response = visible_jobs(&state, auth.as_ref(), jobs).await?;
+    let next_cursor = job_page(&mut jobs, &query)?;
+    let mut response = visible_jobs(&state, auth.as_ref(), jobs).await?;
+    response.next_cursor = next_cursor;
     Ok((StatusCode::OK, Json(response)))
+}
+
+fn job_page(
+    jobs: &mut Vec<RunningJobView>,
+    query: &RunningJobsQuery,
+) -> ServerResult<Option<String>> {
+    let key = |job: &RunningJobView| (job.started_at_ms, job.kind.name().to_string(), job.job_id);
+    if let Some(cursor) = &query.cursor {
+        let after = aruna_runner::position::open_cursor(cursor).ok_or(ServerError::BadRequest)?;
+        jobs.retain(|job| key(job) > after);
+    }
+    jobs.sort_by_cached_key(key);
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    if jobs.len() <= limit {
+        return Ok(None);
+    }
+    jobs.truncate(limit);
+    let next = aruna_runner::position::seal_cursor(&key(&jobs[limit - 1]))
+        .ok_or_else(|| ServerError::InternalError("cannot seal job cursor".into()))?;
+    Ok(Some(next))
 }
 
 /// Grades each job for the caller with the realm admin check and the normal read check.
@@ -186,15 +216,24 @@ pub(crate) async fn visible_jobs(
     let auth = match (access, auth) {
         (InfoAccess::Public, _) | (_, None) => {
             let jobs = jobs.iter().map(NodeJobResponse::kind_only).collect();
-            return Ok(NodeJobsResponse { jobs, hidden: 0 });
+            return Ok(NodeJobsResponse {
+                jobs,
+                hidden: 0,
+                next_cursor: None,
+            });
         }
         (InfoAccess::Admin, Some(_)) => {
             let jobs = jobs.into_iter().map(NodeJobResponse::from).collect();
-            return Ok(NodeJobsResponse { jobs, hidden: 0 });
+            return Ok(NodeJobsResponse {
+                jobs,
+                hidden: 0,
+                next_cursor: None,
+            });
         }
         (InfoAccess::Realm, Some(auth)) => auth,
     };
     let mut response = NodeJobsResponse {
+        next_cursor: None,
         jobs: Vec::new(),
         hidden: 0,
     };

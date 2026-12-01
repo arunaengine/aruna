@@ -28,6 +28,7 @@ pub mod iceberg;
 pub mod identifiers;
 pub mod info;
 pub mod install_changes;
+pub mod inventory;
 pub mod link_routes;
 pub mod management_relay;
 pub mod metadata;
@@ -101,6 +102,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::text::router())
         .merge(storage::query::router())
         .merge(storage::tables::router())
+        .merge(storage::tabular::router())
         .merge(storage::table_jobs::router())
         .merge(storage::objects::router())
         .merge(storage::organize::router())
@@ -535,6 +537,10 @@ pub(crate) mod tests {
             "GET",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/inspect",
         ),
+        (
+            "GET",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/export",
+        ),
         ("GET", "/data/groups/{group_id}/storage/imports/{import_id}"),
         (
             "GET",
@@ -617,6 +623,7 @@ pub(crate) mod tests {
         ("GET", "/metadata/profile/validation/capabilities"),
         ("GET", "/metadata/references"),
         ("GET", "/metadata/search"),
+        ("GET", "/metadata/entities/search"),
         ("GET", "/metadata/{document_id}"),
         ("GET", "/metadata/{document_id}/profile/validation"),
         ("GET", "/metadata/{document_id}/pids"),
@@ -743,6 +750,11 @@ pub(crate) mod tests {
         (
             "POST",
             "/data/buckets/{bucket}/tables/{namespace}/{table}/collect",
+        ),
+        ("POST", "/data/buckets/{bucket}/tables/import/preview"),
+        (
+            "POST",
+            "/data/buckets/{bucket}/tables/{namespace}/{table}/import",
         ),
         (
             "POST",

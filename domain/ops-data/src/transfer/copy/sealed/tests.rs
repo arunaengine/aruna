@@ -4,7 +4,9 @@
 
 use super::*;
 use aruna_core::effects::StorageEffect;
-use aruna_core::keyspaces::COPY_OWNER_KEYSPACE;
+use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, COPY_OWNER_KEYSPACE};
+use aruna_core::structs::checksum::HASH_MD5;
+use aruna_core::structs::storage::backend_import::ObjectIfMatch;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::bucket_metadata::RELEASE_TAG;
 use aruna_core::structs::storage::encryption::BucketKeyRef;
@@ -318,6 +320,76 @@ async fn changed_source_refused() {
             .await
             .is_none()
     );
+}
+
+/// Seeds a live destination head whose stored location carries the MD5 `[1; 16]`.
+async fn seed_destination(storage: &StorageHandle) {
+    let version_id = Ulid::generate();
+    let head = BlobVersion::materialized(
+        [6u8; 32],
+        BackendRef::node_default(),
+        EncodingClass::Raw,
+        SystemTime::UNIX_EPOCH,
+        UserId::default(),
+        None,
+    );
+    let mut location = sealed_location();
+    location.hashes.insert(HASH_MD5.to_string(), vec![1u8; 16]);
+    let row = head.location_key().unwrap().to_bytes();
+    put(
+        storage,
+        BLOB_LOCATIONS_KEYSPACE,
+        row,
+        location.to_bytes().unwrap(),
+    )
+    .await;
+    let row = VersionKey::new("bucket", "copy", version_id)
+        .to_bytes()
+        .unwrap();
+    put(
+        storage,
+        BLOB_VERSIONS_KEYSPACE,
+        row,
+        head.to_bytes().unwrap(),
+    )
+    .await;
+    let row = BlobHeadKey::new("bucket", "copy").to_bytes().unwrap();
+    let pointer = CurrentVersionPointer::new(version_id).to_bytes().unwrap();
+    put(storage, BLOB_HEAD_KEYSPACE, row, pointer).await;
+}
+
+#[tokio::test]
+async fn checks_destination_etag() {
+    // `If-Match` copies only over a live destination whose stored ETag matches.
+    let location = sealed_location();
+    let archive = ArchiveKey::of(&location);
+    let source = BlobVersion::pending(archive, SystemTime::UNIX_EPOCH, UserId::default(), None);
+    for (seeded, condition, copies) in [
+        (false, ObjectIfMatch::Any, false),
+        (true, ObjectIfMatch::Weak, false),
+        (true, ObjectIfMatch::Strong("other".to_string()), false),
+        (true, ObjectIfMatch::Strong(hex::encode([1u8; 16])), true),
+        (true, ObjectIfMatch::Any, true),
+    ] {
+        let (_temp, context) = context();
+        let source_id = Ulid::generate();
+        seed(&context.storage_handle, source_id, &source).await;
+        if seeded {
+            seed_destination(&context.storage_handle).await;
+        }
+        let condition = WritePrecondition {
+            create_only: false,
+            if_match: Some(condition),
+        };
+        let copy = SealedCopyOperation::new(input(&location, source_id)).with_condition(condition);
+
+        let result = drive(copy, &context).await;
+
+        match copies {
+            true => assert!(result.is_ok(), "{result:?}"),
+            false => assert_eq!(result.err(), Some(SealedCopyError::PreconditionFailed)),
+        }
+    }
 }
 
 #[tokio::test]

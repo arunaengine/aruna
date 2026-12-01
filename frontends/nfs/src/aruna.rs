@@ -110,8 +110,8 @@ struct Tables {
     /// it over.
     created: HashMap<(ObjectRef, OwnerKey), OpenSlot>,
     cookies: CookieCache,
-    /// The verifier of an exclusive create, by mount and key, so a retry finds its file.
-    exclusive: HashMap<(Ulid, String), [u8; 8]>,
+    /// Exclusive create verifier and the durable handle of the file it created.
+    exclusive: HashMap<(Ulid, String), ([u8; 8], ObjectRef)>,
     locks: HashMap<(ObjectRef, OwnerKey), Vec<LockRange>>,
     write_verifier: Option<[u8; 8]>,
 }

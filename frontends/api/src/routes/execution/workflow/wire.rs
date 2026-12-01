@@ -365,6 +365,10 @@ pub struct ValidateResponse {
     /// The workflow lowered to wir, when it checks.
     #[schema(value_type = Option<Object>)]
     pub wir: Option<Value>,
+    /// The JSON Schema of the workflow's inputs, when the coordinator inspected its files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub schema: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]

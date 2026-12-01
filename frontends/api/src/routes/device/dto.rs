@@ -145,6 +145,8 @@ pub struct SyncedFolderView {
 
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct SyncedFolderList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub folders: Vec<SyncedFolderView>,
 }
 

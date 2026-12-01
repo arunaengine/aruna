@@ -271,23 +271,12 @@ impl PutObjectOperation {
             self.create_conflict = true;
         }
         if let Some(expected) = self.if_match.as_ref() {
-            if !self.was_live || matches!(expected, DeleteIfMatch::Weak) {
-                if !self.listed_write() {
-                    return Err(PutObjectError::PreconditionFailed);
+            match match_head(head.as_ref(), expected) {
+                HeadMatch::Matched => {}
+                HeadMatch::Read(call) => {
+                    return self.call(PutObjectState::ReadLivenessLocation, call);
                 }
-                self.precondition_failed = true;
-            } else if matches!(expected, DeleteIfMatch::Strong(_)) {
-                if let Some(location_key) = head.as_ref().and_then(BlobVersion::location_key) {
-                    let read = read_row(BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes());
-                    return self.call(PutObjectState::ReadLivenessLocation, read);
-                }
-                let ref_etag = match head.as_ref().map(|version| &version.state) {
-                    Some(BlobVersionState::Reference {
-                        cached_metadata, ..
-                    }) => cached_metadata.etag.as_deref(),
-                    _ => None,
-                };
-                if !expected.matches(ref_etag) {
+                HeadMatch::Refused => {
                     if !self.listed_write() {
                         return Err(PutObjectError::PreconditionFailed);
                     }
@@ -300,12 +289,11 @@ impl PutObjectOperation {
     }
 
     pub(super) fn liveness_location_read(&mut self, value: Option<Value>) -> Turn {
-        let actual = value
-            .and_then(|raw| BackendLocation::from_bytes(raw.as_ref()).ok())
-            .and_then(|location| location.hashes.get(HASH_MD5).map(hex::encode));
-        if let Some(expected) = self.if_match.as_ref()
-            && !expected.matches(actual.as_deref())
-        {
+        let expected = self
+            .if_match
+            .as_ref()
+            .ok_or(PutObjectError::InvalidOperationState)?;
+        if !match_location(expected, value) {
             if !self.listed_write() {
                 return Err(PutObjectError::PreconditionFailed);
             }

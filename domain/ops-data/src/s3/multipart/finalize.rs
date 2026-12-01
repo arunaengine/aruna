@@ -217,6 +217,9 @@ impl CompleteUploadOperation {
             let read = read_row(BLOB_VERSIONS_KEYSPACE, key.to_bytes()?);
             return self.call(CompleteUploadState::ReadLivenessVersion, read);
         }
+        if self.if_match.is_some() {
+            return self.match_refused();
+        }
         self.write_current_lookup(None)
     }
 
@@ -224,13 +227,46 @@ impl CompleteUploadOperation {
         let head = value.and_then(|value| BlobVersion::from_bytes(value.as_ref()).ok());
         self.was_live = head.as_ref().is_some_and(|version| !version.is_deleted());
         self.released_bytes = head
+            .as_ref()
             .and_then(|version| version.offered_size(&self.input.bucket, &self.input.key))
             .unwrap_or(0);
         if self.create_only && self.was_live {
             return Err(CompleteUploadError::ObjectExists);
         }
+        if let Some(condition) = &self.if_match {
+            match match_head(head.as_ref(), condition) {
+                HeadMatch::Matched => {}
+                HeadMatch::Refused => return self.match_refused(),
+                HeadMatch::Read(call) => {
+                    return self.call(CompleteUploadState::ReadLivenessLocation, call);
+                }
+            }
+        }
         let existing = self.existing_pointer.clone();
         self.write_current_lookup(existing.as_ref())
+    }
+
+    pub(super) fn match_read(&mut self, value: Option<Value>) -> Turn {
+        let condition = self
+            .if_match
+            .as_ref()
+            .ok_or(CompleteUploadError::InvalidOperationState)?;
+        if !match_location(condition, value) {
+            return self.match_refused();
+        }
+        let existing = self.existing_pointer.clone();
+        self.write_current_lookup(existing.as_ref())
+    }
+
+    fn match_refused(&mut self) -> Turn {
+        // Import recovery can already have published this version under the same guard.
+        if let Some(version) = self.version_id
+            && self.plain.as_ref().is_some_and(|target| target.listed)
+        {
+            self.refusal = Some(CompleteUploadError::PreconditionFailed);
+            return self.read_registered(version);
+        }
+        Err(CompleteUploadError::PreconditionFailed)
     }
 
     pub(super) fn write_current_lookup(

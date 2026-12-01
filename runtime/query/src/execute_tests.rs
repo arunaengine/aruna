@@ -11,6 +11,8 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use object_store::ObjectStoreExt;
 use object_store::memory::InMemory;
 
+use datafusion::arrow::ipc::reader::StreamReader;
+
 use crate::encode::encode_all;
 
 use super::*;
@@ -75,9 +77,59 @@ async fn worker(request: &WorkerRequest) -> Worker<'_> {
         .put(&Path::from("runs/more.csv.gz"), csv.into())
         .await
         .unwrap();
+    let workbook = crate::xlsx::write_all(&batch(vec![0]).schema(), &[batch(vec![4, 5, 6])]);
+    store
+        .put(&Path::from("runs/sheet.xlsx"), workbook.unwrap().into())
+        .await
+        .unwrap();
+    let ipc = encode_all(
+        &batch(vec![0]).schema(),
+        &[batch(vec![9])],
+        ResultFormat::ArrowIpc,
+    );
+    store
+        .put(&Path::from("runs/ids.arrow"), ipc.unwrap().into())
+        .await
+        .unwrap();
     let worker = Worker::new(request).unwrap();
     worker.bind("data", store);
     worker
+}
+
+#[tokio::test]
+async fn reads_workbook_files() {
+    // A workbook is read from its first sheet with cells; an Arrow IPC file by its footer.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    let worker = worker(&request).await;
+    let table = |alias: &str, key: &str, format| InputTable {
+        alias: alias.to_string(),
+        files: vec![input(key, format, FileCompression::None)],
+        iceberg: None,
+    };
+    let tables = vec![
+        table("sheet", "runs/sheet.xlsx", FileFormat::Xlsx),
+        table("arrow", "runs/ids.arrow", FileFormat::ArrowIpc),
+    ];
+    let statement = "SELECT id FROM sheet UNION ALL SELECT id FROM arrow ORDER BY id";
+    let answer = run(&worker, &sql(statement, tables, 1 << 20, None)).await;
+    let Ok(QueryOutput::Rows { data, .. }) = answer else {
+        panic!("expected rows, got {answer:?}");
+    };
+    let rows: serde_json::Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(
+        rows,
+        serde_json::json!([{"id": 4}, {"id": 5}, {"id": 6}, {"id": 9}])
+    );
+    let inspect = QueryTask::Inspect {
+        file: input("runs/sheet.xlsx", FileFormat::Xlsx, FileCompression::None),
+        offset: 1,
+        rows: 1,
+    };
+    let Ok(QueryOutput::Inspected(report)) = run(&worker, &inspect).await else {
+        panic!("expected a report");
+    };
+    assert_eq!(report.rows, [serde_json::json!({"id": 5, "name": "row 5"})]);
 }
 
 fn sql(text: &str, tables: Vec<InputTable>, cap: u64, target: Option<ResultTarget>) -> QueryTask {
@@ -218,6 +270,110 @@ async fn inline_cap_truncates() {
             "{format:?} {row_count}"
         );
         assert!(data.len() as u64 <= cap, "{format:?} {}", data.len());
+    }
+}
+
+const FORMATS: [ResultFormat; 6] = [
+    ResultFormat::Json,
+    ResultFormat::ArrowIpc,
+    ResultFormat::Csv,
+    ResultFormat::Tsv,
+    ResultFormat::Parquet,
+    ResultFormat::Xlsx,
+];
+
+/// The rows an encoded inline answer holds, read back in its format.
+fn decoded_rows(format: ResultFormat, data: &[u8]) -> usize {
+    match format {
+        ResultFormat::Json => serde_json::from_slice::<Vec<serde_json::Value>>(data)
+            .unwrap()
+            .len(),
+        ResultFormat::ArrowIpc => {
+            let reader = StreamReader::try_new(std::io::Cursor::new(data), None).unwrap();
+            reader.map(|batch| batch.unwrap().num_rows()).sum()
+        }
+        ResultFormat::Csv | ResultFormat::Tsv => data.iter().filter(|b| **b == b'\n').count() - 1,
+        ResultFormat::Parquet => {
+            let bytes = bytes::Bytes::copy_from_slice(data);
+            let reader =
+                datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                    bytes,
+                );
+            reader
+                .unwrap()
+                .build()
+                .unwrap()
+                .map(|batch| batch.unwrap().num_rows())
+                .sum()
+        }
+        ResultFormat::Xlsx => crate::xlsx::read(data, None, true)
+            .unwrap()
+            .batch
+            .num_rows(),
+    }
+}
+
+#[tokio::test]
+async fn files_fit_caps() {
+    // Every inline format holds all rows under a large cap; one byte less keeps a whole,
+    // readable file of fewer rows, never one cut short.
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    for format in FORMATS {
+        let request = &request;
+        let answer = |cap: u64| async move {
+            let worker = worker(request).await;
+            let task = QueryTask::Sql {
+                sql: "SELECT * FROM ids ORDER BY id".to_string(),
+                tables: vec![ids_table()],
+                inline_max_bytes: cap,
+                format,
+                target: None,
+            };
+            match run(&worker, &task).await {
+                Ok(QueryOutput::Rows {
+                    data,
+                    row_count,
+                    truncated,
+                    ..
+                }) => (data, row_count, truncated),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        let (full, rows, truncated) = answer(64 << 20).await;
+        assert_eq!((rows, truncated), (100, false), "{format:?}");
+        assert_eq!(decoded_rows(format, &full), 100, "{format:?}");
+        let cap = full.len() as u64 - 1;
+        let (data, rows, truncated) = answer(cap).await;
+        assert!(truncated && rows > 0 && rows < 100, "{format:?} {rows}");
+        assert!(data.len() as u64 <= cap, "{format:?}");
+        assert_eq!(decoded_rows(format, &data) as u64, rows, "{format:?}");
+    }
+    let tsv = encode_all(
+        &batch(vec![1]).schema(),
+        &[batch(vec![1])],
+        ResultFormat::Tsv,
+    );
+    assert_eq!(tsv.unwrap(), b"id\tname\n1\trow 1\n");
+}
+
+#[tokio::test]
+async fn limits_empty_framing() {
+    let spill = tempfile::tempdir().unwrap();
+    let request = request(&spill);
+    for format in FORMATS {
+        let worker = worker(&request).await;
+        let task = QueryTask::Sql {
+            sql: "SELECT * FROM ids WHERE FALSE".to_string(),
+            tables: vec![ids_table()],
+            inline_max_bytes: 1,
+            format,
+            target: None,
+        };
+        assert!(matches!(
+            run(&worker, &task).await,
+            Err(QueryError::InlineTooLarge { minimum, cap: 1 }) if minimum > 1
+        ));
     }
 }
 

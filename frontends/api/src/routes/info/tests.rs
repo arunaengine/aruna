@@ -51,7 +51,7 @@ use axum::body::Body;
 use axum::extract::{FromRequest, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::{Extension, Json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tempfile::{TempDir, tempdir};
 use tower::ServiceExt;
@@ -1912,17 +1912,99 @@ async fn rejects_zero_limits() {
 }
 
 #[test]
-fn stale_stays_configured() {
-    // A bounded-stale snapshot may not report a remote peer as connected.
+fn stale_keeps_local() {
+    // A bounded-stale snapshot is no answer, so it may not report a remote peer as connected.
     let local = iroh::SecretKey::from_bytes(&[41u8; 32]).public();
     let remote = iroh::SecretKey::from_bytes(&[42u8; 32]).public();
-    let nodes = HashSet::from([remote]);
+    let nodes = HashMap::from([(remote, 2)]);
 
-    let fresh = presence_nodes(RealmPresence::new(nodes.clone(), false), local);
+    let fresh = presence_nodes(RealmPresence::new(nodes.clone(), false), local, 1).unwrap();
     assert!(fresh.contains(&remote) && fresh.contains(&local));
+    let expired = presence_nodes(RealmPresence::new(nodes.clone(), false), local, 2);
+    assert_eq!(expired, Some(HashSet::from([local])));
 
-    let stale = presence_nodes(RealmPresence::new(nodes, true), local);
-    assert_eq!(stale, HashSet::from([local]));
+    let stale = presence_nodes(RealmPresence::new(nodes, true), local, 1);
+    assert_eq!(stale, None);
+}
+
+#[tokio::test]
+async fn unresolved_peer_unknown() {
+    use aruna_core::structs::identity::realm::RealmNodeKind;
+
+    let (state, realm_id, owner, _tempdir) = setup_management_state().await;
+    let local = state.get_node_id();
+    let remote = iroh::SecretKey::from_bytes(&[42; 32]).public();
+    let mut config = drive(
+        aruna_ops_identity::document_repository::GetConfigOperation::new(realm_id),
+        &state.get_ctx(),
+    )
+    .await
+    .unwrap();
+    config.ensure_node(remote, RealmNodeKind::Server);
+    let actor = Actor {
+        node_id: local,
+        user_id: owner,
+        realm_id,
+    };
+    let written = state
+        .get_ctx()
+        .storage_handle
+        .send_storage_effect(StorageEffect::Write {
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key: realm_id.as_bytes().to_vec().into(),
+            value: config.to_bytes(&actor).unwrap().into(),
+            txn_id: None,
+        })
+        .await;
+    assert!(matches!(
+        written,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+
+    for auth in [Some(admin_auth(realm_id, owner)), None] {
+        let (_, Json(info)) = get_realm_info(State(state.clone()), Extension(auth))
+            .await
+            .unwrap();
+        for (node, status, present) in [
+            (local, RealmConnectionStatus::Connected, true),
+            (remote, RealmConnectionStatus::Unknown, false),
+        ] {
+            let entry = info
+                .nodes
+                .iter()
+                .find(|entry| entry.node_id == node.to_string())
+                .unwrap();
+            assert_eq!(entry.connection_status, status);
+            assert_eq!(entry.present, present);
+        }
+    }
+
+    // An answered lookup without the peer leaves it configured; no answer leaves it unknown.
+    for (lookup, status) in [
+        (
+            Some(HashSet::from([local])),
+            RealmConnectionStatus::Configured,
+        ),
+        (None, RealmConnectionStatus::Unknown),
+    ] {
+        let nodes = map_realm_nodes(
+            &state,
+            &config,
+            lookup,
+            BTreeMap::new(),
+            &BTreeMap::new(),
+            &aruna_ops_identity::realm::node_name::NodeDisplays::default(),
+            0,
+        );
+        for node in nodes {
+            let (expected, present) = match node.node_id == local.to_string() {
+                true => (RealmConnectionStatus::Connected, true),
+                false => (status, false),
+            };
+            assert_eq!(node.connection_status, expected);
+            assert_eq!(node.present, present);
+        }
+    }
 }
 
 #[tokio::test]
@@ -1950,7 +2032,7 @@ async fn device_never_connected() {
     let nodes = map_realm_nodes(
         &state,
         &config,
-        present,
+        Some(present),
         BTreeMap::new(),
         &BTreeMap::new(),
         &aruna_ops_identity::realm::node_name::NodeDisplays::default(),
@@ -2002,7 +2084,7 @@ async fn reports_device_seen() {
     let nodes = map_realm_nodes(
         &state,
         &config,
-        HashSet::new(),
+        Some(HashSet::new()),
         BTreeMap::new(),
         &contacts,
         &aruna_ops_identity::realm::node_name::NodeDisplays::default(),

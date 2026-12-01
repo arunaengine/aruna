@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{JobTargetResponse, NodeJobsResponse, kind_filter, kind_name, visible_jobs};
+use super::{
+    JobTargetResponse, NodeJobsResponse, RunningJobsQuery, job_page, kind_filter, kind_name,
+    visible_jobs,
+};
 use crate::server::state::ServerState;
 use crate::tests::routes::{seed_group_docs, test_storage};
 use aruna_core::jobs::{JobKind, JobTarget, RunningJobView};
@@ -200,6 +203,25 @@ async fn creator_sees_job() {
         .unwrap();
     assert!(response.jobs.is_empty());
     assert_eq!(response.hidden, 3);
+}
+
+#[tokio::test]
+async fn resumes_finished_job() {
+    let fixture = fixture().await;
+    let mut jobs = node_jobs(&fixture);
+    let mut page = RunningJobsQuery {
+        limit: Some(1),
+        ..Default::default()
+    };
+    page.cursor = job_page(&mut jobs, &page).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let first = jobs[0].job_id;
+    let mut later = node_jobs(&fixture);
+    later.retain(|job| job.job_id != first);
+    let remaining = later.len();
+    assert!(job_page(&mut later, &page).unwrap().is_some());
+    assert!(remaining > later.len());
+    assert_ne!(later[0].job_id, first);
 }
 
 #[tokio::test]

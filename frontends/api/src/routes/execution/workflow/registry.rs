@@ -312,7 +312,7 @@ pub async fn delete_workflow(
 - `uwe` lowers `uwe_yaml` with the catalog tools of `group_id` and answers the wir when it checks.
 - Any other language checks `files`, `git` (public HTTPS repository fetched through the egress
   screen) or `objects` (bucket objects read under the caller's READ) and inspects them for the
-  graph.
+  graph and the JSON Schema of its inputs as `schema`.
 - A workflow the coordinator cannot read answers 200 with `ok: false` and the reason.
 
 **Errors**
@@ -364,5 +364,6 @@ pub async fn validate_workflow(
         check: report.check.into(),
         graph: report.graph.map(Into::into),
         wir: report.wir,
+        schema: report.schema,
     }))
 }

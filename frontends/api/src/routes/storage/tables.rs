@@ -498,7 +498,7 @@ pub async fn collect_table(
 pub struct TableIngestRequest {
     /// The bucket the source is read from.
     pub source_bucket: String,
-    /// One Parquet key, every Parquet object below a prefix, or an Iceberg table.
+    /// One key, every object of one format below a prefix, or an Iceberg table.
     pub source: TableSource,
     /// Columns the rows are sorted by, so row group statistics prune lookups.
     #[serde(default)]
@@ -589,15 +589,19 @@ async fn table_job(
     path = "/data/buckets/{bucket}/tables/{namespace}/{table}/ingest",
     tag = "data/tables",
     summary = "Ingest files into a table",
-    description = r#"Appends the rows of Parquet files to an Iceberg table through a compute job.
+    description = r#"Appends the rows of tabular files to an Iceberg table through a compute job.
 
 **Authentication**: realm bearer token with READ on the source, WRITE on the table, the workspace
 bucket and the table's group.
 
 **Behavior**
+- The source is Parquet, Arrow IPC, CSV, TSV, JSON Lines or XLSX files, text also gzip or zstd
+  compressed, or an Iceberg table. The files of one source share a format and compression.
+- An XLSX file is read from its first sheet with cells, the first row naming the columns.
 - The job is pinned by the server to the table's node; a node without an executor refuses it.
 - The rows are sorted by `sort_by`, written in the table's schema with Bloom filters on `lookup`,
   and appended in one snapshot once the job finished, at most once however often it is retried.
+- Columns are matched by name and cast to the table's types; every table column must be present.
 - A `vault_locked` bucket is refused."#,
     params(
         ("bucket" = String, Path, description = "Table bucket name"),

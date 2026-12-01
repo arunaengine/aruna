@@ -177,6 +177,7 @@ async fn owner_manages_links() {
     let Json(listed) = list_shares(
         State(node.state.clone()),
         UnrestrictedAuth(node.owner.clone()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -200,6 +201,7 @@ async fn owner_manages_links() {
     let Json(stranger_list) = list_shares(
         State(node.state.clone()),
         UnrestrictedAuth(node.stranger.clone()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -602,6 +604,7 @@ async fn owner_sees_counts() {
     let Json(listed) = list_shares(
         State(node.state.clone()),
         UnrestrictedAuth(node.owner.clone()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();

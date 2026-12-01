@@ -661,6 +661,15 @@ impl InboundEventHandler for HoldingInboundHandler {
 }
 
 pub(crate) async fn test_net_handle() -> Result<(NetHandle, TempDir)> {
+    let (handle, temp_dir) = unregistered_handle().await?;
+    handle.set_inbound_handler(Arc::new(HoldingInboundHandler {
+        streams: tokio::sync::Mutex::new(Vec::new()),
+        received: tokio::sync::Mutex::new(None),
+    }));
+    Ok((handle, temp_dir))
+}
+
+async fn unregistered_handle() -> Result<(NetHandle, TempDir)> {
     let temp_dir = tempfile::tempdir().map_err(|e| NetError::Io(e.to_string()))?;
     let storage = aruna_storage::storage::memory::MemoryStorage::open();
     let handle = NetHandle::new(
@@ -674,11 +683,6 @@ pub(crate) async fn test_net_handle() -> Result<(NetHandle, TempDir)> {
         storage,
     )
     .await?;
-    handle.set_inbound_handler(Arc::new(HoldingInboundHandler {
-        streams: tokio::sync::Mutex::new(Vec::new()),
-        received: tokio::sync::Mutex::new(None),
-    }));
-
     Ok((handle, temp_dir))
 }
 
@@ -849,7 +853,15 @@ async fn refuses_predecessor_alpn() -> Result<()> {
 
 #[tokio::test]
 async fn loopback_reaches_handler() -> Result<()> {
-    let (handle, _dir) = test_net_handle().await?;
+    use std::future::Future;
+
+    let (handle, _dir) = unregistered_handle().await?;
+    let mut opening = std::pin::pin!(handle.open_stream(handle.node_id(), Alpn::Bao));
+    std::future::poll_fn(|cx| {
+        assert!(opening.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
     let (received, receipt) = tokio::sync::oneshot::channel();
     let holding = Arc::new(HoldingInboundHandler {
         streams: tokio::sync::Mutex::new(Vec::new()),
@@ -857,7 +869,7 @@ async fn loopback_reaches_handler() -> Result<()> {
     });
     handle.set_inbound_handler(holding.clone());
 
-    let mut outbound = handle.open_stream(handle.node_id(), Alpn::Bao).await?;
+    let mut outbound = opening.await?;
     outbound
         .0
         .write_all(b"manifest")

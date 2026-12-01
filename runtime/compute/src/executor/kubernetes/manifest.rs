@@ -823,9 +823,8 @@ pub fn mount_buckets(layout: &StageLayout) -> Vec<String> {
 }
 
 pub fn needs_workspace(spec: &TaskSpec) -> bool {
-    spec.staging_mode == StagingMode::Files
-        || (spec.staging_mode == StagingMode::S3Mount
-            && (!spec.output_paths.is_empty() || !spec.inputs.is_empty()))
+    matches!(spec.staging_mode, StagingMode::Files | StagingMode::S3Mount)
+        && (!spec.output_paths.is_empty() || !spec.inputs.is_empty())
 }
 
 pub fn secret_name(name: &str) -> String {
@@ -1099,6 +1098,7 @@ mod tests {
     #[test]
     fn granted_matches_manifest() {
         let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
+        spec.output_paths.push("/output/a".to_string());
         spec.resources.ram_bytes = Some(2_048);
         spec.resources.max_walltime = Some(std::time::Duration::from_millis(1_500));
         let mut config = config();
@@ -1196,15 +1196,22 @@ mod tests {
 
     #[test]
     fn runs_without_workspace() {
-        let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
-        spec.staging_mode = StagingMode::S3Mount;
-        let layout = StageLayout::from_spec(&spec).unwrap();
-        let job = job_manifest(&context(), &spec, &config(), &layout).unwrap();
-        let pod = job.spec.unwrap().template.spec.unwrap();
+        for (mode, session) in [(StagingMode::Files, true), (StagingMode::S3Mount, false)] {
+            let mut spec = TaskSpec::new(context().attempt, "registry.example/task:latest");
+            spec.staging_mode = mode;
+            spec.session = session;
+            let layout = StageLayout::from_spec(&spec).unwrap();
+            let job = job_manifest(&context(), &spec, &config(), &layout).unwrap();
+            let pod = job.spec.unwrap().template.spec.unwrap();
 
-        assert!(pod.volumes.unwrap_or_default().is_empty());
-        assert!(pod.init_containers.unwrap_or_default().is_empty());
-        assert!(pod.containers[0].startup_probe.is_none());
+            assert!(pod.volumes.unwrap_or_default().is_empty());
+            assert!(pod.init_containers.unwrap_or_default().is_empty());
+            assert!(pod.containers[0].startup_probe.is_none());
+            assert_eq!(
+                granted_resources(&spec, &config()).unwrap().workspace_bytes,
+                None
+            );
+        }
     }
 
     #[test]

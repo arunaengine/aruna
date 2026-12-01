@@ -112,6 +112,65 @@ mod coverage {
         Ok(answer)
     }
 
+    #[tokio::test]
+    async fn live_namespace_blocks() {
+        use crate::mcp::data::{WriteObjectInput, store_text};
+        use crate::tests::distributed::{bucket_info, write};
+        use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
+        use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, namespace_key};
+
+        let node = node_state().await;
+        let namespace = WriteObjectInput {
+            bucket: BUCKET.into(),
+            key: namespace_key("lab"),
+            text: "{}".into(),
+            content_type: None,
+            node_id: None,
+        };
+        store_text(
+            &node.state,
+            &node.owner,
+            &bucket_info(node.group_id, None),
+            namespace,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let table = TableBucket {
+            incarnation: 1,
+            created_at_ms: 0,
+            created_by: node.owner.user_id,
+        };
+        write(
+            &node.state,
+            TABLE_BUCKET_KEYSPACE,
+            bucket_key(BUCKET),
+            table.to_bytes().unwrap(),
+        )
+        .await;
+        let preview = delete_preview(
+            State(node.state.clone()),
+            RealmAuth(node.owner.clone()),
+            axum::extract::Path(BUCKET.into()),
+            Json(DeleteImpactRequest {
+                kind: "bucket".into(),
+                key: String::new(),
+                limit: None,
+                after: None,
+                filter: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        for error in [preflight(&node, &node.owner).await.unwrap_err(), preview] {
+            assert!(
+                matches!(error, ServerError::Refused(StatusCode::CONFLICT, "table_bucket", ref reason)
+                if reason.contains("live namespace") && !reason.contains("lab")),
+                "{error:?}"
+            );
+        }
+    }
+
     /// An ordinary bucket's references are not evaluated; a distributed bucket asks the set's
     /// postings on the metadata nodes.
     #[tokio::test]

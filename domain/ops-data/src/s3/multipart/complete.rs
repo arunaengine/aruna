@@ -8,6 +8,7 @@ use crate::distribution::inventory::{
 };
 use crate::s3::multipart::create::storage_current;
 use crate::s3::multipart::target::{StatusCheck, UploadTargetError, validate_upload};
+use crate::s3::object::head::{HeadMatch, match_head, match_location};
 use crate::s3::object::put::abe::{abe_reads, keyed, located_rows, parse_abe};
 use crate::s3::purge_fence::{
     PurgeFenceError, check_fence_row, check_published, fence_key, publication_rows,
@@ -46,7 +47,7 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use aruna_core::structs::storage::abe::{AbeError, ObjectEnvelope};
-use aruna_core::structs::storage::backend_import::PlainPath;
+use aruna_core::structs::storage::backend_import::{ObjectIfMatch, PlainPath};
 use aruna_core::structs::storage::blob::{
     ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
     BlobVersion, BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ResolvedBackend,
@@ -147,6 +148,7 @@ pub enum CompleteUploadState {
     WriteBlobLocation,
     ReadObjectLookup,
     ReadLivenessVersion,
+    ReadLivenessLocation,
     WriteBlobHead,
     DeleteWatch,
     WritePathIndex,
@@ -259,6 +261,8 @@ pub enum CompleteUploadError {
     UsageRebuilding,
     #[error("an object exists at this key")]
     ObjectExists,
+    #[error("the destination ETag did not match")]
+    PreconditionFailed,
     #[error("the upload was completed with other parts")]
     ReceiptMismatch,
     #[error("the key's head changed since it was expected")]
@@ -430,6 +434,8 @@ pub struct CompleteUploadOperation {
     rolled_back: bool,
     /// Refuses to replace a live object (`If-None-Match: *`).
     create_only: bool,
+    if_match: Option<ObjectIfMatch>,
+    refusal: Option<CompleteUploadError>,
     /// Commits a receipt with the publication and replays it for a retry.
     receipt: bool,
     /// The head the caller saw, `None` for no head; another head refuses the completion.
@@ -507,6 +513,8 @@ impl CompleteUploadOperation {
             watch_present: false,
             rolled_back: false,
             create_only: false,
+            if_match: None,
+            refusal: None,
             receipt: false,
             expected_head: None,
             row_fence: None,
@@ -540,6 +548,12 @@ impl CompleteUploadOperation {
     /// Publishes a query result only while its expiry intent stays open.
     pub fn with_result_fence(mut self, fence: ResultFence) -> Self {
         self.row_fence = Some(RowFence::for_result(fence));
+        self
+    }
+
+    /// Checks the destination ETag in the publication transaction.
+    pub fn with_if_match(mut self, condition: ObjectIfMatch) -> Self {
+        self.if_match = Some(condition);
         self
     }
 
@@ -1173,6 +1187,7 @@ impl CompleteUploadOperation {
         child.written_intent = self.written_intent.clone();
         child.version_origin = self.version_origin.clone();
         child.create_only = self.create_only;
+        child.if_match.clone_from(&self.if_match);
         child.receipt = self.receipt;
         child.expected_head = self.expected_head;
         child.row_fence = self.row_fence.clone();
@@ -1192,11 +1207,13 @@ impl CompleteUploadOperation {
             Ok(result) => return Ok(self.finished(result)),
             Err(error) => error,
         };
-        // A refused create-only completion leaves its file behind, so its intent is marked
-        // refused first, and an import never publishes the file.
-        if error == CompleteUploadError::ObjectExists
-            && let Some(turn) = self.mark_refused_intent()
+        // Mark the intent before a refused completion can be recovered as an import.
+        if matches!(
+            error,
+            CompleteUploadError::ObjectExists | CompleteUploadError::PreconditionFailed
+        ) && let Some(turn) = self.mark_refused_intent()
         {
+            self.refusal = Some(error);
             return turn;
         }
         self.state = CompleteUploadState::Error;
@@ -1305,7 +1322,10 @@ impl Operation for CompleteUploadOperation {
             CompleteUploadState::SyncRefusedIntent => {
                 result.done()?;
                 self.state = CompleteUploadState::Error;
-                Err(CompleteUploadError::ObjectExists)
+                Err(self
+                    .refusal
+                    .take()
+                    .unwrap_or(CompleteUploadError::InvalidOperationState))
             }
             CompleteUploadState::Finalize => self.finalized(result),
             CompleteUploadState::FinalizeBackoff => match result {
@@ -1333,6 +1353,7 @@ impl Operation for CompleteUploadOperation {
             }
             CompleteUploadState::ReadObjectLookup => self.object_lookup_read(result.values()?),
             CompleteUploadState::ReadLivenessVersion => self.liveness_read(result.value()?),
+            CompleteUploadState::ReadLivenessLocation => self.match_read(result.value()?),
             CompleteUploadState::WriteBlobHead => {
                 result.done()?;
                 self.head_written()
@@ -1421,6 +1442,7 @@ impl Operation for CompleteUploadOperation {
                 | CompleteUploadError::UploadNotOpen
                 | CompleteUploadError::CompletionInProgress
                 | CompleteUploadError::ObjectExists
+                | CompleteUploadError::PreconditionFailed
                 | CompleteUploadError::ReceiptMismatch
                 | CompleteUploadError::HeadChanged
                 | CompleteUploadError::FenceTaken

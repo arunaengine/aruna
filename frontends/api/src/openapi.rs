@@ -127,6 +127,10 @@ impl Modify for SecurityAddon {
                 SecurityScheme::Http(Http::new(HttpAuthScheme::Basic)),
             );
             components.add_security_scheme(
+                "edge_key",
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Aruna-Edge-Key"))),
+            );
+            components.add_security_scheme(
                 "share_token",
                 SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
                     "Authorization",
@@ -190,6 +194,12 @@ fn add_transport_responses(openapi: &mut utoipa::openapi::OpenApi) {
             let Some(operation) = operation else {
                 continue;
             };
+            if path.starts_with("/edge/v1/") {
+                operation.security = Some(vec![SecurityRequirement::new(
+                    "edge_key",
+                    std::iter::empty::<String>(),
+                )]);
+            }
             if requires_bearer(operation) {
                 operation
                     .responses

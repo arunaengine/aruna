@@ -797,8 +797,8 @@ so a caller never learns of a group it may not read, and the user directory sear
 - Documents set `truncated` when paging stopped at the server-side depth cap, groups when the
   per-hit visibility scan hit its round cap with matches still pending.
 - Paging is per section and only for a single-type request: pass the section's `next_cursor` back
-  as `cursor`, and a missing `next_cursor` means that section is exhausted. The buckets section has
-  no continuation token.
+  as `cursor`, and a missing `next_cursor` means that section is exhausted.
+- A bucket cursor continues the same query across nodes.
 - A document cursor is a signed token bound to the exact query and filters, a group cursor is the
   last returned group id as a ULID, and a user cursor is the last returned user id in its
   `ulid@realm` form."#,
@@ -870,7 +870,7 @@ so a caller never learns of a group it may not read, and the user directory sear
                 }
             })
         ),
-        (status = 400, description = "Query shorter than 2 characters, unknown type, malformed group id, or a cursor that is unsupported, sent with more than one type, or does not match the original query", body = ErrorResponse),
+        (status = 400, description = "Query shorter than 2 characters, unknown type, malformed group id, or a cursor that is malformed, sent with more than one type, or does not match the original query", body = ErrorResponse),
         (status = 403, description = "Token belongs to another realm", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
@@ -905,8 +905,6 @@ pub(crate) async fn run_unified(
             parse_group_id(cursor)?;
         } else if types.users {
             UserId::from_string(cursor).map_err(|_| ServerError::BadRequest)?;
-        } else if types.buckets {
-            return Err(ServerError::BadRequest);
         }
     }
     let q = params.q.trim().to_string();
@@ -931,7 +929,15 @@ pub(crate) async fn run_unified(
             params.cursor.clone(),
             params.mode.clone(),
         ),
-        run_buckets(state, auth, types.buckets, &q, bearer, limit),
+        run_buckets(
+            state,
+            auth,
+            types.buckets,
+            &q,
+            bearer,
+            limit,
+            params.cursor.clone()
+        ),
         run_groups(state, auth, types.groups, &q, limit, params.cursor.clone()),
         run_users(state, auth, types.users, &q, limit, params.cursor.clone()),
     );
@@ -951,6 +957,7 @@ async fn run_buckets(
     query: &str,
     bearer_token: Option<String>,
     limit: usize,
+    cursor: Option<String>,
 ) -> ServerResult<Option<BucketsSection>> {
     if !requested {
         return Ok(None);
@@ -967,7 +974,7 @@ async fn run_buckets(
                 extras: None,
                 limit: limit.min(MAX_BUCKET_LIMIT),
                 group_id: None,
-                cursor: None,
+                cursor,
                 target_nodes: None,
                 database: false,
             },

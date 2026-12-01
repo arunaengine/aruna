@@ -363,6 +363,8 @@ pub struct DraftReport {
     pub check: CheckReport,
     pub graph: Option<GraphView>,
     pub wir: Option<Value>,
+    /// The JSON Schema of the workflow's inputs, when the coordinator inspected it.
+    pub schema: Option<Value>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -545,6 +547,7 @@ impl Operation for ValidateDraftOperation {
                         complete: true,
                     }),
                     wir: lowering.wir_json,
+                    schema: None,
                 }))
             }
             DraftStage::Git(explicit) => {
@@ -587,11 +590,13 @@ impl Operation for ValidateDraftOperation {
             }
             DraftStage::Inspect => {
                 match preflight_answer(result)? {
-                    Ok(PreflightResult::Inspect { graph, .. }) => {
+                    Ok(PreflightResult::Inspect { form_json, graph }) => {
                         self.report.graph = Some(GraphView {
                             graph,
                             complete: false,
                         });
+                        let schema = &form_json["schema"];
+                        self.report.schema = (!schema.is_null()).then(|| schema.clone());
                     }
                     Ok(_) => return Err(super::unexpected("PreflightResult::Inspect")),
                     Err(error @ WorkflowError::Refused(_)) => {

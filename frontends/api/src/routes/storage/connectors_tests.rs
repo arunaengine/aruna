@@ -55,6 +55,7 @@ async fn connector_crud_redacts() {
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
         Path(test.group_id.to_string()),
+        axum::extract::Query(Default::default()),
     )
     .await
     .unwrap();
@@ -62,6 +63,41 @@ async fn connector_crud_redacts() {
     assert_eq!(listed.connectors.len(), 1);
     assert!(listed.connectors[0].has_secret_config);
 
+    let (_, Json(second)) = create_source_connector(
+        State(test.state.clone()),
+        RealmAuth(test.auth.clone()),
+        Path(test.group_id.to_string()),
+        Json(CreateConnectorRequest {
+            name: "Archive".into(),
+            kind: ApiConnectorKind::S3,
+            public_config: HashMap::from([
+                ("bucket".into(), "archive".into()),
+                ("skip_signature".into(), "true".into()),
+                ("endpoint".into(), "https://s3.example.org".into()),
+            ]),
+            secret_config: HashMap::new(),
+            connector_id: Some(Ulid::from(u128::MAX).to_string()),
+        }),
+    )
+    .await
+    .unwrap();
+    let page = |cursor| {
+        list_source_connectors(
+            State(test.state.clone()),
+            RealmAuth(test.auth.clone()),
+            Path(test.group_id.to_string()),
+            Query(InventoryQuery {
+                cursor,
+                limit: Some(1),
+                q: Some("ARCH".into()),
+            }),
+        )
+    };
+    let (_, Json(first)) = page(None).await.unwrap();
+    assert!(first.connectors.is_empty());
+    let (_, Json(last)) = page(Some(first.next_cursor.unwrap())).await.unwrap();
+    assert_eq!(last.connectors, [second]);
+    assert!(last.next_cursor.is_none());
     let (_, Json(fetched)) = get_source_connector(
         State(test.state.clone()),
         RealmAuth(test.auth.clone()),
