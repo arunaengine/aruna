@@ -36,7 +36,8 @@ use crate::sync::outbox::record::{
 };
 use aruna_core::placement::target_placement_ref;
 
-/// The profile a realm admin enters. A missing password keeps the stored one for the same username.
+/// The profile a realm admin enters. A missing password keeps the stored one only for the same
+/// username and mail server (host, port and TLS mode).
 #[derive(Debug, PartialEq)]
 pub struct EmailInput {
     pub host: String,
@@ -83,7 +84,7 @@ pub enum SetEmailError {
     NotManagementNode,
     #[error("invalid email profile: {reason}")]
     InvalidProfile { reason: String },
-    #[error("a new or changed username needs a password")]
+    #[error("a new or changed username or mail server needs a password")]
     PasswordRequired,
     #[error("operation did not finish")]
     NotFinished,
@@ -254,7 +255,8 @@ impl EmailWrite {
         Ok((operations, profile))
     }
 
-    /// Seals a new password under a new revision, or keeps the stored one for the same username.
+    /// Seals a new password under a new revision, or keeps the stored one for the same username
+    /// and mail server, so a changed server never receives the old secret.
     fn password(
         &mut self,
         input: &EmailInput,
@@ -267,7 +269,12 @@ impl EmailWrite {
                 reason: "a password needs a username".to_string(),
             }),
             (Some(username), None) => current
-                .filter(|current| current.username.as_ref() == Some(username))
+                .filter(|current| {
+                    current.username.as_ref() == Some(username)
+                        && current.host == input.host.trim()
+                        && current.port == input.port
+                        && current.tls == input.tls
+                })
                 .and_then(|current| current.password)
                 .map(Some)
                 .ok_or(SetEmailError::PasswordRequired),

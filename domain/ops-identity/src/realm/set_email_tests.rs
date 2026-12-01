@@ -146,6 +146,40 @@ async fn stores_profile_entry() {
 }
 
 #[tokio::test]
+async fn server_change_refused() {
+    // A missing password stays with the same username only while the mail server is unchanged.
+    let ctx = memory_context();
+    let actor = actor(1);
+    seed(&ctx, &actor, RealmNodeKind::Management).await;
+    let stored = set(&ctx, &actor, Some(input(Some("mailer"), Some("secret-1"))))
+        .await
+        .unwrap()
+        .unwrap();
+    let changes: [fn(&mut EmailInput); 3] = [
+        |profile| profile.host = "smtp.other.example".to_string(),
+        |profile| profile.port = Some(465),
+        |profile| profile.tls = SmtpTls::Tls,
+    ];
+    for change in changes {
+        let mut profile = input(Some("mailer"), None);
+        change(&mut profile);
+        let refused = set(&ctx, &actor, Some(profile)).await;
+        assert_eq!(refused, Err(SetEmailError::PasswordRequired));
+    }
+
+    let mut sender = input(Some("mailer"), None);
+    sender.host = " smtp.example.org ".to_string();
+    sender.from = "Lab <lab@example.org>".to_string();
+    let kept = set(&ctx, &actor, Some(sender)).await.unwrap().unwrap();
+    assert_eq!(kept.password, stored.password);
+    assert_eq!(kept.from, "Lab <lab@example.org>");
+    let config = drive(GetConfigOperation::new(actor.realm_id), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(opened(&config), vec![b"secret-1".to_vec()]);
+}
+
+#[tokio::test]
 async fn refuses_server_node() {
     let ctx = memory_context();
     let actor = actor(1);
