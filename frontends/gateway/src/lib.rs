@@ -89,7 +89,7 @@ impl Gateway {
     }
 
     /// The decision for a normalized host, from the cache or the node.
-    async fn decide(&self, host: &str) -> Result<Option<Arc<Answer>>, reqwest::Error> {
+    async fn decide(&self, host: &str) -> Result<Option<Arc<Answer>>, String> {
         if let Some(cached) = self.hosts.get(host, Instant::now()) {
             return Ok(cached);
         }
