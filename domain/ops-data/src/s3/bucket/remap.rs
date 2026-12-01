@@ -243,6 +243,7 @@ fn input(scope: &RemapScope, pairs: Vec<(String, String)>, apply: bool) -> Renam
     RenameInput {
         realm_id: scope.realm_id,
         node_id: scope.node_id,
+        auth: scope.access.auth().clone(),
         group_id: scope.group_id,
         bucket: scope.bucket.clone(),
         from: String::new(),

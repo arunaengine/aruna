@@ -6,6 +6,7 @@ use crate::s3::bucket::checked_rename::AuthorizedRenameOperation;
 use crate::tests::calls::record_node as node;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::backend_import::{ExternalObject, object_key};
 use aruna_core::structs::storage::blob::{
@@ -31,10 +32,21 @@ pub(crate) fn rule() -> BackendImport {
     crate::testing::import_rule()
 }
 
+/// The caller of a rename, which only the release check reads.
+fn caller() -> AuthContext {
+    AuthContext {
+        user_id: aruna_core::user::id::UserId::local(Ulid::from_parts(2, 2), realm()),
+        realm_id: realm(),
+        path_restrictions: None,
+        session: None,
+    }
+}
+
 fn input(from: &str, to: &str, keys: Option<Vec<&str>>, apply: bool) -> RenameInput {
     RenameInput {
         realm_id: realm(),
         node_id: node(4),
+        auth: caller(),
         group_id: group(),
         bucket: BUCKET.to_string(),
         from: from.to_string(),
@@ -205,6 +217,8 @@ async fn row(context: &DriverContext, path: &str) -> ImportedObject {
 #[tokio::test]
 async fn renames_into_folder() {
     let (_directory, context) = setup().await;
+    // The release check of a rename reads the group's authorization document.
+    access(&context).await;
     let (v1, v2, v3) = (
         Ulid::from_parts(10, 1),
         Ulid::from_parts(11, 1),
@@ -738,6 +752,7 @@ pub(crate) async fn store_job(
 async fn renames_shared_imports() {
     // Identical imports share the first file's location; the second keeps its own row.
     let (_directory, context) = setup().await;
+    access(&context).await;
     let (v1, v2) = (Ulid::from_parts(10, 1), Ulid::from_parts(11, 1));
     object(&context, "x", &[v1], false).await;
     object(&context, "y", &[v2], false).await;
@@ -949,4 +964,77 @@ fn replicating_bucket_refused() {
         operation.next(related),
         Err(RenameError::Conflict(_))
     ));
+}
+
+/// Steps the rename of `a/x` with `versions`, the last one current, up to its release check.
+fn pin_checked(versions: &[Ulid]) -> RenameKeysOperation {
+    let mut operation = started(input("a/", "b/", Some(vec!["a/x"]), true));
+    let mut turn = operation.next(bucket_rows(Some(plain_bucket(group())), None));
+    let head = CurrentVersionPointer::new(*versions.last().unwrap());
+    let head = Value::from(head.to_bytes().unwrap());
+    loop {
+        let scanned = operation.scan.as_ref().map(|scan| scan.kind);
+        let result = match turn {
+            Ok(Next::Call(IoCall::Child(_))) if operation.state == RenameState::Pins => {
+                return operation;
+            }
+            Ok(Next::Call(IoCall::Page { .. })) if scanned == Some(ScanKind::Versions(0)) => {
+                let rows = (versions.iter())
+                    .map(|id| {
+                        let row = version(1).to_bytes().unwrap();
+                        (Key::from(version_key("a/x", *id)), Value::from(row))
+                    })
+                    .collect();
+                IoResult::Page { rows, next: None }
+            }
+            Ok(Next::Call(IoCall::Page { .. })) => IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            },
+            Ok(Next::Call(IoCall::Read(_))) if operation.state == RenameState::Heads => {
+                IoResult::Values(vec![Some(head.clone()), None, None, None])
+            }
+            Ok(Next::Call(IoCall::Read(reads))) => IoResult::Values(vec![None; reads.len()]),
+            other => panic!("unexpected turn before the release check: {other:?}"),
+        };
+        turn = operation.next(result);
+    }
+}
+
+fn pins(result: Result<(Vec<bool>, ReleaseGuards), PinnedError>) -> IoResult {
+    IoResult::Child(aruna_core::calls::ChildOutcome::new(result))
+}
+
+#[test]
+fn pinned_versions_refused() {
+    // A release pins the older version of `a/x`, so its rows never move.
+    let (old, current) = (Ulid::from_parts(10, 1), Ulid::from_parts(11, 1));
+    let refused = pin_checked(&[old, current]).next(pins(Ok((vec![true, false], Vec::new()))));
+    let pinned = PinnedError::Version {
+        key: "a/x".to_string(),
+        version_id: old,
+    };
+    assert_eq!(refused, Err(RenameError::Pinned(pinned)));
+    let down = PinnedError::Unchecked("a release crate could not be read".to_string());
+    let unchecked = pin_checked(&[old, current]).next(pins(Err(down.clone())));
+    assert_eq!(unchecked, Err(RenameError::Pinned(down)));
+
+    // Free versions move once the transaction reads the release marker as the check did.
+    let marker = Key::from(vec![7]);
+    let guard = (BUCKET_RELEASE_KEYSPACE.to_string(), marker.clone(), None);
+    let mut operation = pin_checked(&[old, current]);
+    let read = operation.next(pins(Ok((vec![false, false], vec![guard.clone()]))));
+    let Ok(Next::Call(IoCall::Read(reads))) = read else {
+        panic!("expected the release marker read: {read:?}");
+    };
+    assert_eq!(reads, vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker)]);
+    let moved = operation.next(IoResult::Values(vec![None]));
+    assert!(matches!(moved, Ok(Next::Call(IoCall::Delete(_)))));
+    // A release published since the check changed the marker: nothing moves.
+    let mut operation = pin_checked(&[old, current]);
+    operation
+        .next(pins(Ok((vec![false, false], vec![guard]))))
+        .unwrap();
+    let raced = operation.next(IoResult::Values(vec![Some(Value::from(vec![1]))]));
+    assert!(matches!(raced, Err(RenameError::Conflict(_))), "{raced:?}");
 }
