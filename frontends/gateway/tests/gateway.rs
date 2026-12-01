@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aruna_gateway::settings::Settings;
@@ -99,9 +101,14 @@ async fn start() -> String {
         .route("/edge/v1/applets/{id}/versions/{version}/file", get(file))
         .route("/edge/v1/signin/redeem", post(redeem));
     let node = serve(Router::new().nest("/api/v1", node)).await;
+    gateway(vec![format!("http://{node}")]).await
+}
+
+/// A gateway asking `upstreams` in order; returns its base URL.
+async fn gateway(upstreams: Vec<String>) -> String {
     let settings = Settings {
         edge_key: KEY.to_string(),
-        upstreams: vec![format!("http://{node}")],
+        upstreams,
         listen: "127.0.0.1:0".parse().expect("address"),
         trusted_proxy: None,
         host_cache: NonZeroUsize::new(16).expect("non-zero"),
@@ -508,4 +515,51 @@ async fn guests_stay_private() {
     assert_eq!(second.status(), StatusCode::OK);
     assert_eq!(header(&second, CACHE_CONTROL), "private, no-cache");
     assert!(cookie(&second, "__Host-aruna-guest").is_empty());
+}
+
+async fn uncached_on_status(down_status: StatusCode) {
+    let down = Arc::new(AtomicBool::new(true));
+    let other = Router::new().route(
+        "/edge/v1/hosts/{host}",
+        get(|| async { StatusCode::NOT_FOUND }),
+    );
+    let other = serve(Router::new().nest("/api/v1", other)).await;
+    let flag = down.clone();
+    let decide = move |headers: HeaderMap, name: Path<String>| async move {
+        match flag.load(Ordering::SeqCst) {
+            true => down_status.into_response(),
+            false => host(headers, name).await,
+        }
+    };
+    let hosting = Router::new()
+        .route("/edge/v1/hosts/{host}", get(decide))
+        .route("/edge/v1/applets/{id}/versions/{version}/file", get(file));
+    let hosting = serve(Router::new().nest("/api/v1", hosting)).await;
+    let upstreams = if down_status.is_redirection() {
+        vec![format!("http://{hosting}"), format!("http://{other}")]
+    } else {
+        vec![format!("http://{other}"), format!("http://{hosting}")]
+    };
+    let base = gateway(upstreams).await;
+    for _ in 0..2 {
+        let failed = visit(&base, "pub.apps.test", "/", &[]).await;
+        assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    }
+    down.store(false, Ordering::SeqCst);
+    let page = visit(&base, "pub.apps.test", "/", &[]).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.text().await.expect("body"), PAGE);
+}
+
+// A node without the host answers 404 while the hosting node fails: the gateway reports the
+// outage without caching an absence, and serves the applet once the hosting node recovers.
+#[tokio::test]
+async fn host_outage_uncached() {
+    uncached_on_status(StatusCode::INTERNAL_SERVER_ERROR).await;
+}
+
+// A 3xx answer from an upstream node counts as a failure rather than an absent host.
+#[tokio::test]
+async fn redirect_stays_uncached() {
+    uncached_on_status(StatusCode::FOUND).await;
 }

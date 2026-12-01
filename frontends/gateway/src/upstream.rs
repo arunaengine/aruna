@@ -101,32 +101,34 @@ impl Upstream {
         format!("{path}?{}", query.finish())
     }
 
-    /// Asks each node in order; the first that knows the host answers. `None` means no node
-    /// serves it, and an error means no node could say.
-    pub async fn decide(&self, host: &str) -> Result<Option<Answer>, reqwest::Error> {
+    /// Asks each node in order; the first that knows the host answers. `None` means every node
+    /// said it serves no such host, and an error means at least one node could not say.
+    pub async fn decide(&self, host: &str) -> Result<Option<Answer>, String> {
         let mut failure = None;
-        let mut missing = false;
         for node in 0..self.bases.len() {
             let sent = self.request(node, Method::GET, &format!("/edge/v1/hosts/{host}"));
             let response = match sent.send().await {
                 Ok(response) => response,
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Some(error.to_string());
                     continue;
                 }
             };
             match response.status() {
-                StatusCode::NOT_FOUND => missing = true,
+                StatusCode::NOT_FOUND => {}
                 status if status.is_success() => {
-                    let decision = response.json::<Decision>().await?;
+                    let decision = response
+                        .json::<Decision>()
+                        .await
+                        .map_err(|error| error.to_string())?;
                     return Ok(Some(Answer { decision, node }));
                 }
-                _ => failure = response.error_for_status().err(),
+                status => failure = Some(format!("unexpected status {status}")),
             }
         }
-        match (missing, failure) {
-            (false, Some(error)) => Err(error),
-            _ => Ok(None),
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(None),
         }
     }
 }

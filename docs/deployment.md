@@ -1,225 +1,235 @@
-<!-- Production and pre-production deployment guide for Aruna v3 node operators. -->
+<!-- Deployment and operations guide for running and administering Aruna v3 nodes. -->
 <!-- Copyright (c) 2026 The Aruna Contributors -->
 <!-- SPDX-License-Identifier: MIT or Apache-2.0 -->
 
-# Production deployment guide
+# Deployment and operations guide
 
-This guide walks through deploying a persistent Aruna v3 node with Docker Compose, covering host
-preparation, release tags, networking, sign-in, storage, backups, and upgrades.
-
-Related guides:
-
-- [Operations guide](operations.md): day-to-day storage rules, encrypted buckets, NFS imports, the
-  global registry, and trust between nodes.
-- [`.env.example`](../.env.example): every environment variable with its default.
+This guide covers deploying, configuring, backing up, and upgrading a persistent Aruna v3 node.
+If you only want a temporary local test cluster on your laptop, start with `just preview` in the
+[README](../README.md). For the full list of environment variables and their defaults, see
+[`.env.example`](../.env.example).
 
 ## Contents
 
-- [Releases and image tags](#releases-and-image-tags)
+- [Releases and container images](#releases-and-container-images)
 - [Host sizing and preparation](#host-sizing-and-preparation)
-- [Public endpoints, DNS and firewall ports](#public-endpoints-dns-and-firewall-ports)
-- [Recommended deployment with Docker Compose](#recommended-deployment-with-docker-compose)
-- [Persistent directories and storage layout](#persistent-directories-and-storage-layout)
-- [Storage backends and quotas](#storage-backends-and-quotas)
+- [Networking: built-in HTTPS or a reverse proxy](#networking-built-in-https-or-a-reverse-proxy)
+- [Deploying with Docker Compose](#deploying-with-docker-compose)
 - [Identity provider (OIDC) setup](#identity-provider-oidc-setup)
-- [First start and initial admin bootstrap](#first-start-and-initial-admin-bootstrap)
-- [Backups and disaster recovery](#backups-and-disaster-recovery)
-- [Upgrades and migrations](#upgrades-and-migrations)
-- [Observability, compute and multi-node realms](#observability-compute-and-multi-node-realms)
+- [First start and claiming the first admin](#first-start-and-claiming-the-first-admin)
+- [Persistent directories, backups, and upgrades](#persistent-directories-backups-and-upgrades)
+- [Storage backends, external S3, and encryption](#storage-backends-external-s3-and-encryption)
 - [Native filesystem mounts (SMB and NFS)](#native-filesystem-mounts-smb-and-nfs)
+- [Monitoring and logs](#monitoring-and-logs)
+- [Compute, workflows, and multi-node realms](#compute-workflows-and-multi-node-realms)
 - [Applet hosting](#applet-hosting)
-- [Operator pre-flight checklist](#operator-pre-flight-checklist)
+- [Realm registry and trust between nodes](#realm-registry-and-trust-between-nodes)
+- [Launch checklist](#launch-checklist)
 
-## Releases and image tags
+## Releases and container images
 
-Aruna v3 is in public alpha (`v3.0.0-alpha.*`). Container images for `linux/amd64` are published
-on the GitHub Container Registry:
+Aruna v3 is in public alpha (`v3.0.0-alpha.*`). Container images for `linux/amd64` are published to
+the GitHub Container Registry:
 
 ```text
 ghcr.io/arunaengine/aruna:<tag>
 ```
 
-### What the image contains
+### What is inside the image
 
-The image uses a distroless Debian 13 runtime and contains no shell.
+The runtime image is a minimal Debian 13 container without a shell:
 
 | Path | Contents |
 | --- | --- |
-| `/run/aruna` | The node server (default entrypoint) |
+| `/run/aruna` | Node server (default entrypoint) |
 | `/run/aruna-doctor` | Maintenance CLI: backups, restores, migrations, admin recovery, and diagnostics |
 | `/run/iroh-doctor` | Peer-to-peer QUIC and relay diagnostics |
-| `/run/portal` | The web portal, included only in portal-qualified releases |
+| `/run/portal` | Web portal (present only in `-portal.*` image tags) |
 
-How the embedded portal is packaged:
+Tags of the form `v<version>-portal.<portal-tag>` bundle the web portal at `/run/portal` and set
+`PORTAL_DIR=/run/portal`, so `PORTAL_MODE=artifact` serves the frontend directly without fetching
+anything at startup. Headless tags omit `/run/portal`. To serve the portal from a headless image, set
+`PORTAL_ARTIFACT_URL` and `PORTAL_ARTIFACT_SHA256` so the node downloads and verifies the bundle on
+boot.
 
-- Releases that bundle a portal carry a `v<version>-portal.<portal-tag>` tag in
-  `release-images.json`.
-- Those images set `PORTAL_DIR=/run/portal`, so `PORTAL_MODE=artifact` serves the bundled portal
-  without downloading anything at startup.
-- Headless releases omit `/run/portal` and require `PORTAL_ARTIFACT_URL` and
-  `PORTAL_ARTIFACT_SHA256` to serve the portal.
+### Choosing a tag
 
-### Which tag to deploy
-
-| Use | Tag |
+| Use case | Tag |
 | --- | --- |
-| Persistent pre-production and production | A pinned release tag (`v3.0.0-alpha.210` or newer) from the [releases page](https://github.com/arunaengine/aruna/releases) |
-| Embedded portal (`PORTAL_MODE=artifact` without `PORTAL_ARTIFACT_URL`) | The portal-qualified tag `v<version>-portal.<portal-tag>`, or the pinned digest `reference`, from the release's `release-images.json` |
-| Short-lived evaluation only | The floating `v3` tag, which tracks the latest v3 release |
+| Persistent or production servers | Pinned release tag (`v3.0.0-alpha.210` or newer) from the [releases page](https://github.com/arunaengine/aruna/releases) |
+| Node with the bundled web portal | Portal-qualified tag `v<version>-portal.<portal-tag>`, or its pinned `reference` digest, from `release-images.json` |
+| Throwaway evaluation | Floating `v3` tag |
 
-- **Pin tags for controlled upgrades.** Pinning prevents a container recreation from pulling a
-  newer release before you have taken a backup and run `aruna-doctor migrate`.
-- **The `v3` tag can be headless.** It omits the portal whenever the latest release was published
-  without a portal tag.
-- **Match your clients.** Use [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
-  and `aruna-cli` versions that match the release your realm runs.
+Pin a concrete release tag on any server you plan to keep so an accidental `docker compose up` does
+not upgrade the binary before you take a backup and run `aruna-doctor migrate`. Note that the
+floating `v3` tag can be headless: whenever a backend release ships without a new frontend build,
+`v3` omits `/run/portal`. Also keep [Aruna Desktop](https://github.com/arunaengine/aruna-desktop/releases)
+and `aruna-cli` aligned with the server release running on your realm.
 
-To look up the portal-qualified tag and digest of a release, query its `release-images.json`:
+To find the portal-qualified tag and pinned digest for a given release:
 
 ```bash
 curl -fsSL https://github.com/arunaengine/aruna/releases/download/v3.0.0-alpha.210/release-images.json \
   | jq -er '.images[] | select(.name == "aruna" and any(.tags[]; contains("-portal."))) | (.tags[] | select(contains("-portal."))), .reference'
 ```
 
-### Build the image yourself
+### Building the image from source
 
-Build from a tagged commit when you need optional compile-time features or want to audit the build:
+Build from a tagged checkout if you need optional compile-time features such as `slurm`, or want
+to inspect what goes into the binary:
 
 ```bash
 docker build -t aruna:local .
 ```
 
-A source build omits the web portal unless you supply it in one of three ways:
-
-- stage a built [website](https://github.com/arunaengine/website) bundle in `.portal-embed` before
-  running `docker build`,
-- run `bash scripts/build_images.sh --portal <portal tag> aruna`, which downloads a portal
-  release, checks its SHA-256, and embeds it in the image,
-- set `PORTAL_MODE=artifact` with `PORTAL_ARTIFACT_URL` and `PORTAL_ARTIFACT_SHA256` so the node
-  fetches a signed release archive at startup.
+A plain source build skips the web portal unless you either stage a built
+[website](https://github.com/arunaengine/website) bundle in `.portal-embed` before running
+`docker build`, run `bash scripts/build_images.sh --portal <portal tag> aruna` (which fetches the
+release, verifies its SHA-256 checksum, and embeds it), or keep the image headless and set
+`PORTAL_MODE=artifact`, `PORTAL_ARTIFACT_URL`, and `PORTAL_ARTIFACT_SHA256` in your environment
+file.
 
 ## Host sizing and preparation
 
-A persistent single node runs on a Linux VM (such as Debian 13 or Ubuntu LTS) with
-Docker Engine and the Docker Compose plugin.
+A typical node runs on a Linux VM (Debian 13 or Ubuntu LTS) with Docker Engine and the Docker
+Compose plugin installed. Plan for 4 vCPUs and 8 GiB RAM for a small pilot, or 8 to 16 vCPUs and
+16 to 32+ GiB RAM once you handle concurrent S3 uploads, metadata search traffic, and larger
+database caches (add headroom if you run local Docker compute jobs).
 
-| Resource | Recommendation |
-| --- | --- |
-| CPU and RAM | 4 vCPUs and 8 GiB RAM for small pilot nodes; 8 to 16 vCPUs and 16 to 32+ GiB RAM for concurrent S3 transfers, metadata indexing, and database caching. Plan for more if you enable local container compute. |
-| Disk | Put persistent data on a dedicated filesystem, such as `/srv/aruna`. |
-| Time | Run NTP (`systemd-timesyncd` or `chrony`) on every node. |
+Place persistent state on a dedicated volume such as `/srv/aruna`. Put the database (`DATABASE_DIR`)
+on fast local SSD/NVMe separate from file storage (`CONTENT_DIR` or external S3) so database backups
+stay small and fast. Leave free disk space on `SPOOL_PATH` (default `DATABASE_DIR/spool`): importing
+a large RO-Crate dataset temporarily uses roughly twice the size of the crate. Keep NTP active
+(`systemd-timesyncd` or `chrony`) on every node, because Aruna rejects metadata events whose clock
+skew exceeds `MAX_CLOCK_SKEW_SECS` (default 300 seconds).
 
-### Disk layout
+Before going live, adjust two Fjall database settings in your environment file. Set
+`ARUNA_FJALL_PERSIST_MODE=sync_all`: by default Aruna uses `buffer` for higher write throughput,
+which can drop the last few writes on a sudden power loss. On machines with 16 to 32+ GiB RAM, also
+consider raising `ARUNA_FJALL_CACHE_MIB` from its `256` MiB default to `2048` or `4096` to reduce
+disk reads on busy nodes.
 
-- Keep the database (`DATABASE_DIR`) separate from object storage (`CONTENT_DIR` or external S3
-  backends) where possible so database backups stay small and fast.
-- Leave headroom on `SPOOL_PATH` (default `DATABASE_DIR/spool`): importing a large RO-Crate dataset
-  temporarily requires roughly twice the dataset's size.
+If you are setting up an internal test or pre-production realm with public URLs and do not want it
+listed in `https://registry.aruna-engine.org`, set `FEDERATION_REGISTRY_URL=` (empty) before the
+first start. See [Realm registry](#realm-registry) for details.
 
-### Clock
+## Networking: built-in HTTPS or a reverse proxy
 
-Aruna rejects metadata events whose timestamps drift by more than `MAX_CLOCK_SKEW_SECS` (default
-300 seconds).
+An Aruna node exposes three HTTP interfaces (the web portal, the REST/Git/MCP API, and the S3 API),
+plus an internal health listener (`3002`) and a peer-to-peer QUIC socket (`3001/udp`). Users can also
+push and pull dataset repositories over HTTPS with an access token and store large files in Git LFS;
+see the [native Git guide](../scripts/arc-native/README.md).
 
-### Database durability and cache
+Decide how TLS is terminated before writing your Compose file. Option A terminates TLS inside the
+`aruna` container on port `8443` without a reverse proxy; Option B lets an existing proxy terminate
+TLS and forwards plain HTTP to three separate ports (`3003`, `3000`, `1337`).
 
-- **Durability.** Set `ARUNA_FJALL_PERSIST_MODE=sync_all` for pre-production and production so
-  every committed write syncs data and metadata to disk before returning. The default (`buffer`)
-  favors throughput and can lose the last few writes on sudden power loss.
-- **Cache.** `ARUNA_FJALL_CACHE_MIB` defaults to `256` MiB. On hosts with 16 to 32+ GiB RAM,
-  raising it to `2048` or `4096` reduces disk reads for metadata and object lookups.
+```text
+Option A: Built-in native HTTPS (no reverse proxy needed)
+  Clients --443/tcp (HTTPS)--+
+  Clients ---80/tcp (308) ---+--> aruna [8443 TLS / 8080 redirect]
+                                     +-- Host == PORTAL_PUBLIC_URL --> portal (3003 internal)
+                                     +-- Host == API_PUBLIC_URL    --> REST/MCP/Git (3000 internal)
+                                     +-- Host == S3_PUBLIC_URL     --> S3 (1337 internal)
 
-### Registry opt-out for private pilots
+Option B: Reverse proxy TLS + three separate plain HTTP routes
+  Clients --443/tcp (TLS proxy: Nginx / Caddy / Traefik / K8s Ingress)
+             +-- portal host --> http://aruna:3003  (portal)
+             +-- API host    --> http://aruna:3000  (REST / Git / MCP / SMB tunnel)
+             +-- S3 host     --> http://aruna:1337  (S3 + *.s3.*)
 
-A realm with public `API_PUBLIC_URL` and `PORTAL_PUBLIC_URL` addresses registers its public summary
-in `https://registry.aruna-engine.org`: realm ID, name, URLs, and aggregate counts.
+Independent of Option A vs B (always direct to the node container):
+  Peers / Desktop --3001/udp (QUIC)--------------> aruna:3001/udp (cannot go via HTTP proxy)
+  Localhost only  --127.0.0.1:3002/tcp (HTTP)----> aruna:3002 (/healthz, /readyz, /metrics)
+```
 
-To keep a pre-production node unlisted, set `FEDERATION_REGISTRY_URL=` (empty) **before its first
-start**.
-
-## Public endpoints, DNS and firewall ports
-
-A node exposes up to four network interfaces plus an internal operations listener.
+| | Option A: Built-in HTTPS (`8443`) | Option B: Reverse proxy TLS |
+| --- | --- | --- |
+| When to pick it | Dedicated VM without an existing proxy or ingress controller | Nginx, Caddy, Traefik, or Kubernetes Ingress already terminates TLS |
+| Public host ports | `443:8443` (plus optional `80:8080` for `308` HTTP-to-HTTPS redirect) | Proxy owns `443`/`80`; container ports `3000`, `1337`, `3003` stay on loopback or a private proxy network |
+| Native HTTPS env vars | Set `HTTPS_SOCKET_ADDRESS=0.0.0.0:8443`, `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` (optional `HTTPS_CA_PATH`, `REDIRECT_SOCKET_ADDRESS`) | Leave all `HTTPS_*` and `REDIRECT_SOCKET_ADDRESS` variables unset |
+| Proxy trust | Leave `TRUSTED_PROXIES` unset | Set `TRUSTED_PROXIES` to your proxy IP/CIDR (for example `127.0.0.1/32,172.18.0.0/16`) |
+| `PORTAL_SOCKET_ADDRESS` | Keep `127.0.0.1:3003` (served inside the process over `8443`) | Bind where the proxy can reach it (`0.0.0.0:3003` inside Docker) |
+| Internal plain ports (`3000`, `1337`) | Stay open only inside the container or Docker network for compute jobs; do not publish to host | Bound to `127.0.0.1` or a shared proxy network for upstream routes |
 
 ### DNS hostnames
 
-Give each public HTTP service its own DNS hostname. [Native HTTPS](operations.md#native-https)
-requires distinct hostnames because a single TLS listener routes requests by SNI and the `Host`
-header, and S3 claims every subdomain below its host.
+Give each public HTTP service its own DNS hostname. Even behind a reverse proxy this keeps cookies,
+CORS, and S3 bucket subdomains clean; with built-in HTTPS it is strictly required because Aruna
+routes connections on `8443` by TLS SNI hostname and `Host` header, and S3 claims every subdomain
+under `S3_HOST`.
 
-If your institution delegates a subdomain such as `rdm.example.org`, this layout works well:
+For an institutional subdomain like `rdm.example.org`:
 
 | Service | Example hostname | DNS record | TLS certificate SAN |
 | :--- | :--- | :--- | :--- |
-| Web portal | `rdm.example.org` | `A` / `AAAA` to node | `rdm.example.org` |
-| REST, Git and MCP API | `api.rdm.example.org` | `A` / `AAAA` to node | `api.rdm.example.org` |
-| S3 API (path-style) | `s3.rdm.example.org` | `A` / `AAAA` to node | `s3.rdm.example.org` |
+| Web portal | `rdm.example.org` | `A` / `AAAA` | `rdm.example.org` |
+| REST, Git, MCP, and SMB tunnel | `api.rdm.example.org` | `A` / `AAAA` | `api.rdm.example.org` |
+| S3 API (path-style) | `s3.rdm.example.org` | `A` / `AAAA` | `s3.rdm.example.org` |
 | S3 API (virtual-hosted, optional) | `*.s3.rdm.example.org` | Wildcard `A` / `AAAA` | `*.s3.rdm.example.org` |
 
 > [!NOTE]
-> Virtual-hosted S3 URLs (`https://<bucket>.s3.rdm.example.org/<key>`) need a wildcard DNS record
-> and a wildcard TLS certificate for `*.s3.rdm.example.org`.
->
-> - A wildcard certificate covers single-label bucket names only.
-> - Buckets with dots in their names always use path-style requests
->   (`https://s3.rdm.example.org/<bucket>/<key>`).
-> - Without a wildcard certificate, configure S3 clients for path-style addressing.
+> Virtual-hosted S3 URLs (`https://<bucket>.s3.rdm.example.org/<key>`) need both a wildcard DNS
+> record and a wildcard certificate covering `*.s3.rdm.example.org`. A wildcard certificate only
+> matches single-label bucket names, so buckets containing dots always fall back to path-style URLs
+> (`https://s3.rdm.example.org/<bucket>/<key>`). If you do not have a wildcard certificate, leave
+> S3 clients in path-style mode.
 
-### Network port matrix
+Under Option A (built-in HTTPS), `API_PUBLIC_URL`, `S3_PUBLIC_URL`, and `PORTAL_PUBLIC_URL` must all
+be bare `https://` origins with DNS hostnames and no path, query, or userinfo (an explicit port is
+allowed). `S3_HOST` must match the hostname (and port, if non-default) of `S3_PUBLIC_URL`. Clients
+connecting by raw IP address send no SNI hostname and are refused on `8443`, so always point health
+probes at port `3002`.
+
+### Complete port matrix
 
 | Purpose | Container port | Host exposure | Protocol | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| Native HTTPS (portal, REST, MCP, S3) | `8443` | Public (`443:8443`) | TCP | Recommended standalone setup. Clients must connect by hostname; IP addresses are refused. |
-| HTTP-to-HTTPS redirect (optional) | `8080` | Public (`80:8080`) | TCP | Returns `308` to configured HTTPS origins. Do not rely on it for S3 clients. |
-| Peer-to-peer federation (Iroh QUIC) | `3001` | Public (`3001:3001/udp`) | **UDP** | Node-to-node and Aruna Desktop sync. Cannot pass through an HTTP reverse proxy. |
-| REST API, Swagger UI, Git, MCP | `3000` | Reverse proxy only | TCP | Do not publish directly when using native HTTPS. |
-| S3 API | `1337` | Reverse proxy or compute only | TCP | Do not publish directly when using native HTTPS. |
-| Web portal | `3003` | Reverse proxy only | TCP | Can stay on `127.0.0.1:3003` under native HTTPS. |
-| Embedded SMB 3.1.1 (optional) | `445` | LAN or VPN only (`445:445`) | TCP | Off unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. For public access without opening port 445, enable `ARUNA_VFS_SMB_TUNNEL=enabled` over HTTPS (`443`). |
-| Embedded NFSv4.1 over TLS (optional) | `2049` | LAN, VPN or cluster (`2049:2049`) | TCP | Off unless `ARUNA_VFS_NFS_LISTEN_ADDR` is set. Needs TLS certificates and enrolled client hosts. |
-| Health probes and Prometheus metrics | `3002` | **Loopback only** (`127.0.0.1:3002`) | TCP | **Unauthenticated.** Never expose it to the public network. |
+| Native HTTPS (portal, API, S3) | `8443` | Public (`443:8443`) | TCP | Active only when `HTTPS_SOCKET_ADDRESS` is set (Option A). |
+| HTTP-to-HTTPS redirect | `8080` | Public (`80:8080`) | TCP | Optional under Option A (`REDIRECT_SOCKET_ADDRESS`). Returns `308`; configure S3 clients with `https://` directly. |
+| Plain REST API, Swagger, Git, MCP | `3000` | Proxy only | TCP | Route `api.rdm.example.org` here in Option B. Keep off public internet in Option A. |
+| Plain S3 API | `1337` | Proxy / compute only | TCP | Route `s3.rdm.example.org` (and `*.s3.*`) here in Option B. Job containers can reach it over Docker network. |
+| Plain web portal | `3003` | Proxy only | TCP | Route `rdm.example.org` here in Option B (`PORTAL_SOCKET_ADDRESS=0.0.0.0:3003`). |
+| Peer-to-peer federation (Iroh QUIC) | `3001` | Public (`3001:3001/udp`) | UDP | Node-to-node sync and Aruna Desktop. **Cannot pass through an HTTP reverse proxy.** |
+| Embedded SMB 3.1.1 (optional) | `445` | LAN or VPN only | TCP | Disabled unless `ARUNA_VFS_SMB_LISTEN_ADDR` is set. Use `ARUNA_VFS_SMB_TUNNEL=enabled` over HTTPS `443` instead of exposing `445`. |
+| Embedded NFSv4.1 over TLS (optional) | `2049` | LAN, VPN, or cluster only | TCP | Disabled unless `ARUNA_VFS_NFS_LISTEN_ADDR` is set. Never expose on the public internet. |
+| Health probes and Prometheus metrics | `3002` | Loopback only (`127.0.0.1:3002`) | TCP | **Unauthenticated.** Never publish `3002` on a public interface. |
 
-### Peer-to-peer networking and outbound access
+### Peer-to-peer (QUIC) and outbound firewall rules
 
-Aruna uses [Iroh](https://www.iroh.computer/) over QUIC (`P2P_SOCKET_ADDRESS`, default port
-`3001/udp`) for node-to-node replication, federated transfers, and Aruna Desktop device sync.
+Nodes replicate metadata, transfer files between nodes, and sync with Aruna Desktop over
+[Iroh](https://www.iroh.computer/) QUIC on `3001/udp`. Open `3001/udp` inbound on host and campus
+firewalls so peer nodes and Desktop clients connect directly without relaying traffic. When a client
+sits behind strict NAT or blocked UDP, Iroh falls back to outbound TLS/QUIC through the default n0
+relay servers plus any URLs in `P2P_ADDITIONAL_RELAY_URLS`, though direct `3001/udp` is much faster.
 
-- **Open inbound UDP `3001`** on the host and campus firewall so peer nodes and desktop clients
-  can open direct, encrypted QUIC connections.
-- **Relay fallback.** When a firewall or symmetric NAT blocks direct UDP, Iroh falls back to
-  outbound HTTPS or QUIC relays using the default n0 relays plus any listed in
-  `P2P_ADDITIONAL_RELAY_URLS`. Direct connections are faster and avoid relay bandwidth limits, so
-  open `3001/udp` on server nodes.
-- **Allow outbound TCP `443`** from the node to:
-  - your OIDC identity provider (discovery document and JWKS endpoint),
-  - Iroh relay servers (for peer discovery and relay fallback),
-  - external S3 backends, Zenodo or InvenioRDM, and the global realm registry (if enabled).
-- **Verify P2P connectivity** after startup with `/run/aruna-doctor iroh check` or
-  `/run/iroh-doctor`.
+After starting the node, check peer reachability with `/run/aruna-doctor iroh check` or
+`/run/iroh-doctor`. Also allow outbound `443/tcp` from the node to:
 
-## Recommended deployment with Docker Compose
+- your OIDC identity provider (discovery document and JWKS keys)
+- Iroh relay servers (peer discovery and fallback transport)
+- external S3 storage, Zenodo or InvenioRDM (if used), and the global realm registry (if enabled)
 
-Choose between two TLS setups:
+## Deploying with Docker Compose
 
-| Setup | Choose it when |
-| --- | --- |
-| **Option A: native HTTPS** (recommended) | A dedicated VM has no ingress controller yet. Fewer moving parts, clean streaming S3 uploads, and no reverse-proxy buffering issues. |
-| **Option B: reverse proxy** | Your site already terminates TLS on a shared Nginx, Caddy, HAProxy, or Kubernetes ingress. |
-
-### Prepare host directories
-
-Create a persistent directory tree under `/srv/aruna`:
+Start by creating the host directory layout under `/srv/aruna`:
 
 ```bash
 sudo mkdir -p /srv/aruna/{config,data,blobs,backups,tls,legal}
 sudo chmod 700 /srv/aruna/config /srv/aruna/data /srv/aruna/backups
 ```
 
-### Option A: Docker Compose with native HTTPS (recommended)
+Aruna reads configuration from process environment variables first, falling back to `.env` in its
+working directory (`/run/.env` inside the container). Process variables override `.env`. On an empty
+`DATABASE_DIR`, the node creates its realm and node keys automatically at startup, so there are no
+keys to pre-generate. As a safety guard, the node refuses to boot if the repository's sample demo
+keys are present.
 
-**1. Create `/srv/aruna/config/aruna.env`** (mode `0600`):
+### Option A: Docker Compose with built-in HTTPS (recommended)
 
-```bash
+**1. Create `/srv/aruna/config/aruna.env`** (set mode `0600`):
+
+```dotenv
 # Core storage paths inside the container
 DATABASE_DIR=/data
 CONTENT_DIR=/blobs
@@ -227,43 +237,43 @@ SPOOL_PATH=/data/spool
 ARUNA_FJALL_PERSIST_MODE=sync_all
 ARUNA_FJALL_CACHE_MIB=2048
 
-# Internal plain listeners (not published on the host in native HTTPS mode)
+# Internal plain listeners (kept private inside the container)
 SOCKET_ADDRESS=0.0.0.0:3000
 S3_ADDRESS=0.0.0.0:1337
 PORTAL_SOCKET_ADDRESS=127.0.0.1:3003
 OPS_SOCKET_ADDRESS=0.0.0.0:3002
 P2P_SOCKET_ADDRESS=0.0.0.0:3001
 
-# Native HTTPS listener and HTTP redirect
+# Built-in HTTPS on 8443 and HTTP->HTTPS redirect on 8080
 HTTPS_SOCKET_ADDRESS=0.0.0.0:8443
 HTTPS_CERTIFICATE_PATH=/tls/fullchain.pem
 HTTPS_KEY_PATH=/tls/privkey.pem
 REDIRECT_SOCKET_ADDRESS=0.0.0.0:8080
 
-# Public endpoints (distinct DNS hostnames required for native HTTPS)
+# Public origins (distinct DNS hostnames required in built-in HTTPS mode)
 API_PUBLIC_URL=https://api.rdm.example.org
 S3_PUBLIC_URL=https://s3.rdm.example.org
 S3_HOST=s3.rdm.example.org
 PORTAL_PUBLIC_URL=https://rdm.example.org
 CORS_ALLOWED_ORIGINS=https://rdm.example.org
 
-# Web portal (uses embedded /run/portal from a portal-qualified image; add PORTAL_ARTIFACT_URL and
-# PORTAL_ARTIFACT_SHA256 when deploying a headless image)
+# Web portal (uses embedded /run/portal on -portal.* image tags;
+# add PORTAL_ARTIFACT_URL and PORTAL_ARTIFACT_SHA256 for headless images)
 PORTAL_MODE=artifact
 PORTAL_LANDING=enabled
 
 # Realm identity and metadata
 REALM_DESCRIPTION="Example Research Data Realm"
-# Set empty before first start to keep a private/pre-production realm out of the global registry:
+# Set empty before first start to stay off https://registry.aruna-engine.org:
 FEDERATION_REGISTRY_URL=
 
-# Identity provider (OIDC) - replace with your provider's values
+# Identity provider (OIDC) - adjust to your provider
 OIDC_PROVIDER_IDS=main
 OIDC_MAIN_ISSUER=https://id.example.org/realms/aruna
 OIDC_MAIN_AUDIENCE=aruna-api
 OIDC_MAIN_DISCOVERY_URL=https://id.example.org/realms/aruna/.well-known/openid-configuration
 
-# Compute (keep disabled until needed)
+# Compute is disabled until configured
 ARUNA_COMPUTE_EXECUTOR=none
 
 # Logging
@@ -276,8 +286,8 @@ RUST_LOG=info
 ```yaml
 services:
   aruna:
-    # Copy the portal-qualified tag or pinned digest reference from the release's release-images.json
-    # (or use ghcr.io/arunaengine/aruna:v3.0.0-alpha.210 for headless or PORTAL_ARTIFACT_URL setups).
+    # Copy the portal-qualified tag or digest from the release's release-images.json
+    # (or use ghcr.io/arunaengine/aruna:v3.0.0-alpha.210 if headless or using PORTAL_ARTIFACT_URL).
     image: ghcr.io/arunaengine/aruna:v3.0.0-alpha.210-portal.<portal-tag>
     container_name: aruna
     restart: unless-stopped
@@ -299,237 +309,149 @@ services:
       # - /srv/aruna/legal:/etc/aruna/legal:ro
 ```
 
-**3. Install the certificates:**
+**3. Install your TLS certificates:**
 
-- Place the leaf certificate followed by its intermediates in `/srv/aruna/tls/fullchain.pem`, and
-  the private key in `/srv/aruna/tls/privkey.pem`.
-- For a private or institutional CA outside public root stores, mount the CA certificate and set
-  `HTTPS_CA_PATH=/tls/ca.pem`.
-- Mount the **directory** (`/srv/aruna/tls:/tls:ro`) instead of single files so atomic renames
-  during renewal are visible inside the container.
+Place the leaf certificate first and any intermediates after it in `/srv/aruna/tls/fullchain.pem`,
+and place a single private key in `/srv/aruna/tls/privkey.pem`. If your certificate is signed by a
+private institutional CA outside public trust stores, put its root certificate in
+`/srv/aruna/tls/ca.pem` and set `HTTPS_CA_PATH=/tls/ca.pem`.
 
-**4. Reload certificates on renewal.** Aruna checks for renewed certificates every hour and
-immediately on `SIGHUP`. In your ACME or certbot deploy hook, write updated files atomically into
-`/srv/aruna/tls/` and run:
+At startup, Aruna verifies that the key matches the certificate, the chain is valid and unexpired,
+and all configured hostnames (`API_PUBLIC_URL`, `S3_PUBLIC_URL`, `PORTAL_PUBLIC_URL`) appear on the
+certificate; startup aborts if any check fails. Mount `/srv/aruna/tls:/tls:ro` as a directory rather
+than individual files so atomic renames by `certbot` or `acme.sh` become visible inside the
+container without restarting it. The optional redirect listener (`8080`) returns `308` to your
+configured HTTPS origin while preserving path and query, or `400` for unknown hosts; point S3
+clients straight at `https://` rather than relying on redirects.
+
+**4. Reload certificates on `SIGHUP`:**
+
+Aruna checks certificate files once per hour and immediately on `SIGHUP`. If a renewed pair fails
+validation, the node logs why and keeps serving the existing pair in memory. In your ACME or certbot
+deploy hook, signal the container after replacing the files atomically:
 
 ```bash
 docker kill --signal=HUP aruna
 ```
 
-### Option B: Docker Compose behind an existing reverse proxy
+### Option B: Docker Compose behind a reverse proxy
 
-Use this when Nginx, Caddy, Traefik, or a site load balancer terminates TLS on ports 80 and 443.
+Use this layout if Nginx, Caddy, Traefik, or a campus ingress already owns ports `80` and `443`:
 
-**1. Leave native HTTPS disabled.** Keep `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH`,
-`HTTPS_KEY_PATH`, `HTTPS_CA_PATH`, and `REDIRECT_SOCKET_ADDRESS` **unset** in `aruna.env`.
+1. Keep `HTTPS_SOCKET_ADDRESS`, `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH`, `HTTPS_CA_PATH`, and
+   `REDIRECT_SOCKET_ADDRESS` unset in `aruna.env`. If `HTTPS_SOCKET_ADDRESS` is unset, none of the
+   other `HTTPS_*` variables may be set.
+2. Set `PORTAL_SOCKET_ADDRESS=0.0.0.0:3003` and list your proxy's IP or Docker subnet in
+   `TRUSTED_PROXIES` (for example `TRUSTED_PROXIES=127.0.0.1/32,172.18.0.0/16`) so Aruna accepts
+   `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` for rate limiting and generated
+   links.
+3. Publish the three plain HTTP ports (`3000`, `1337`, `3003`) to loopback or your proxy network,
+   alongside `127.0.0.1:3002` and public `3001/udp`:
 
-**2. Trust the proxy.** Set `PORTAL_SOCKET_ADDRESS=0.0.0.0:3003` and set `TRUSTED_PROXIES` to the
-proxy's IP or CIDR (for example `TRUSTED_PROXIES=127.0.0.1/32,172.18.0.0/16`) so Aruna honors
-`X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` for rate limiting and client URLs.
+   ```yaml
+   ports:
+     - "127.0.0.1:3000:3000"   # API host upstream
+     - "127.0.0.1:1337:1337"   # S3 host upstream
+     - "127.0.0.1:3003:3003"   # Portal host upstream
+     - "127.0.0.1:3002:3002"   # Local health & metrics
+     - "3001:3001/udp"         # Direct P2P QUIC (never proxied)
+   ```
 
-**3. Publish internal ports safely.** Bind `3000`, `1337`, and `3003` on loopback or only on the
-shared proxy Docker network. Keep `3001/udp` published directly on the host:
+4. Route each hostname to its upstream port (`rdm.example.org` to `3003`, `api.rdm.example.org` to
+   `3000`, and `s3.rdm.example.org` plus optional `*.s3.rdm.example.org` to `1337`). Here is an
+   Nginx virtual host for S3:
 
-```yaml
-ports:
-  - "127.0.0.1:3000:3000"
-  - "127.0.0.1:1337:1337"
-  - "127.0.0.1:3003:3003"
-  - "127.0.0.1:3002:3002"
-  - "3001:3001/udp"
+   ```nginx
+   # S3 virtual host (s3.rdm.example.org and optional *.s3.rdm.example.org)
+   server {
+       listen 443 ssl http2;
+       server_name s3.rdm.example.org *.s3.rdm.example.org;
+
+       client_max_body_size 0;
+       proxy_request_buffering off;
+       proxy_buffering off;
+       proxy_http_version 1.1;
+       proxy_read_timeout 1800s;
+       proxy_send_timeout 1800s;
+
+       location / {
+           proxy_pass http://127.0.0.1:1337;
+           proxy_set_header Host $http_host;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_set_header X-Forwarded-Host $http_host;
+       }
+   }
+   ```
+
+Forward the original `Host` header intact (`$http_host` in Nginx), because S3 Signature V4 signs
+`Host` and Aruna pairs it with `S3_HOST` to extract virtual-hosted bucket names. On S3 routes,
+disable `client_max_body_size` and proxy buffering so large uploads are not rejected with `413` or
+spooled to disk at the proxy first. For the REST API (`3000`) and portal (`3003`), pass
+`proxy_http_version 1.1`, `Host`, `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host`,
+turn off `proxy_buffering` on `/mcp`, file downloads, and table exports so responses stream as they
+arrive, and allow WebSocket `Upgrade` and `Connection` headers on `/api/v1/data/vfs/smb/tunnel` with
+a generous read timeout if the SMB tunnel is enabled.
+
+### Web portal and legal links
+
+When `PORTAL_MODE=artifact` is enabled, the node needs `PORTAL_SOCKET_ADDRESS`, `API_PUBLIC_URL`,
+and the portal origin inside `CORS_ALLOWED_ORIGINS`.
+
+By default `PORTAL_LANDING=enabled` shows the landing page at `/`; set `PORTAL_LANDING=disabled` to
+send visitors directly into the app at `/`. To render imprint, privacy, and terms links in the
+portal footer, set `PORTAL_LEGAL` to a single-line JSON array in display order where each entry has a
+`label` and either an `https://` `url` or a `file` path to a local UTF-8 Markdown document (read once
+at startup, kept to a few KiB, requiring a container restart after edits). Startup stops with an
+error naming `PORTAL_LEGAL` if the JSON is invalid, a label is empty, a file is missing, unreadable,
+or non-UTF-8, a plain `http://` URL is used, or an entry specifies both or neither source. Both
+`PORTAL_LANDING` and `PORTAL_LEGAL` are ignored unless `PORTAL_MODE=artifact`.
+
+```dotenv
+# Mix external URLs and local Markdown files served inside the portal:
+PORTAL_LEGAL='[{"label":"Imprint","file":"/etc/aruna/legal/imprint.md"},{"label":"Privacy","url":"https://example.org/privacy"}]'
 ```
-
-**4. Configure the proxy for S3 and large streaming transfers.** Example Nginx directives:
-
-```nginx
-# S3 virtual host (s3.rdm.example.org and optional *.s3.rdm.example.org)
-server {
-    listen 443 ssl http2;
-    server_name s3.rdm.example.org *.s3.rdm.example.org;
-
-    client_max_body_size 0;
-    proxy_request_buffering off;
-    proxy_buffering off;
-    proxy_http_version 1.1;
-    proxy_read_timeout 1800s;
-    proxy_send_timeout 1800s;
-
-    location / {
-        proxy_pass http://127.0.0.1:1337;
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $http_host;
-    }
-}
-```
-
-Key proxy requirements:
-
-- **Preserve the `Host` header (`$http_host`).** S3 Signature V4 signs `Host`, and Aruna pairs it
-  with `S3_HOST` to parse virtual-hosted bucket names.
-- **Disable buffering and body-size caps for S3.** Otherwise Nginx spools multi-gigabyte uploads to
-  temporary disk or rejects them with `413 Request Entity Too Large`.
-- **REST API and portal.** Forward `api.rdm.example.org` to `127.0.0.1:3000` and `rdm.example.org`
-  to `127.0.0.1:3003` with `proxy_http_version 1.1`, `Host`, `X-Forwarded-For`,
-  `X-Forwarded-Proto`, and `X-Forwarded-Host`. Set `proxy_buffering off;` on `/mcp` and on download
-  and export routes so streaming responses are not buffered.
-
-## Persistent directories and storage layout
-
-Knowing what lives in each directory ensures complete backups and keeps node keys safe.
-
-| Host path (example) | Container path or variable | Contents | Persistent? | In `aruna-doctor backup`? |
-| :--- | :--- | :--- | :--- | :--- |
-| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main Fjall database, **node and realm keys**, user, group, bucket and object metadata, roles, tokens, sync metadata | **Critical** | **Yes** (`main/`) |
-| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF metadata graph (`craqle/store`) and Tantivy search index | **Critical** | **Yes** (`craqle/store`; the search index rebuilds) |
-| `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group and user documents (Irokle) | **Critical** | **Yes** (`document-sync/`) |
-| `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | **Critical** | **Yes** (`git`) |
-| `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for the default local filesystem backend | **Critical** | **No, back up separately** |
-| `/srv/aruna/data/spool` | `SPOOL_PATH` | Temporary files during imports and large transfers | Transient | No |
-| `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` (default `<DATABASE_DIR>/vfs-stage`) | Active and retained local write checkpoints for SMB and NFS mounts | Persistent while mounts are active | No |
-| `/srv/aruna/data/backup.sock` | `<DATABASE_DIR>/backup.sock` | Live backup Unix socket, created while running | Transient | No |
-| `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node environment file and optional `backends.toml` | **Critical** | No (back up with host config) |
-| `/srv/aruna/tls` | `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` | TLS certificate chain and private key (native HTTPS) | Config | No (managed by ACME or PKI) |
-| `/srv/aruna/legal` | `PORTAL_LEGAL` files | Optional Markdown legal pages (imprint, privacy, terms) | Config | No (back up with host config) |
-| `/srv/aruna/compute-state` | `ARUNA_COMPUTE_STATE_ROOT` | Active compute workspaces and Apptainer SIF cache (when enabled) | Transient | No |
-
-> [!CAUTION]
-> The node identity key in `DATABASE_DIR` protects secrets stored in the database, such as
-> external storage credentials and access tokens, and authenticates this node to its peers.
->
-> - Protect `DATABASE_DIR` and `aruna-doctor` backup files with restricted permissions
->   (`0700` / `0600`).
-> - Never restore a node without its database backup.
-
-## Storage backends and quotas
-
-By default, Aruna stores file bytes in `CONTENT_DIR` (or `DATABASE_DIR/blobstore`).
-
-To add external storage or custom policies, mount a TOML file and set
-`BLOB_BACKENDS_PATH=/etc/aruna/backends.toml`. It can configure:
-
-- external S3 storage, such as Ceph RGW, MinIO, or institutional S3,
-- tiered storage classes and routing rules,
-- per-backend quotas and retention policies,
-- local or NFS folders that groups can import in place.
-
-### Rules for `backends.toml`
-
-- Every `[backend.<name>]` entry **must** set `multipart_bucket`.
-- **Exactly one** backend must set `default = true`.
-- Keep S3 credentials out of the file. Pass them via `BLOB_BACKEND_<NAME>_ACCESS_KEY_ID` and
-  `BLOB_BACKEND_<NAME>_SECRET_ACCESS_KEY`, where `<NAME>` is the backend name in upper case with
-  every non-alphanumeric character replaced by `_`.
-- `[compute.<name>]` tables are reserved for later use and rejected at startup; configure compute
-  through the `ARUNA_COMPUTE_EXECUTOR` environment variables instead.
-
-### Example `backends.toml`
-
-```toml
-# Default local filesystem backend with a 150 GiB quota
-[backend.local]
-type = "filesystem"
-default = true
-class = "standard"
-root = "/blobs"
-multipart_bucket = "uploaded-parts"
-quota_bytes = 161061273600
-cleanup = "reclaim"          # "reclaim" (default) or "retain"
-reclaim_after_secs = 86400   # grace period in seconds before unreferenced bytes are deleted
-
-# Optional external S3 backend (e.g. institutional Ceph RGW / MinIO)
-# Provide BLOB_BACKEND_ARCHIVE_S3_ACCESS_KEY_ID and BLOB_BACKEND_ARCHIVE_S3_SECRET_ACCESS_KEY in env.
-[backend.archive-s3]
-type = "s3"
-class = "archive"
-allow_tenants = true
-endpoint = "https://object.example.org"
-region = "eu-central-1"
-bucket_prefix = "aruna-archive-"
-max_bucket_size = 100000
-multipart_bucket = "aruna-archive-multipart"
-force_path_style = true
-cleanup = "retain"           # archive / WORM tiers should keep bytes
-
-# Optional operator routing rules (first match wins)
-[[routing]]
-bucket = "long-term-archive"
-target = { class = "archive" }
-
-# Optional local or NFSv4 folders that listed groups may import in place
-# [import_root.shared-lab]
-# path = "/mnt/nfs/shared-lab"   # path inside the container
-# groups = ["01JABCDEF0123456789ABCDEFG"]
-# writable = false
-
-# Optional node-level egress restrictions for tenant-configured external storage
-[egress]
-serve_group_backends = true
-deny = ["169.254.0.0/16"]
-```
-
-Related sections in the operations guide:
-
-- [Local and NFS folders](operations.md#local-and-nfs-folders): NFSv4 mount options (`hard`,
-  locking on, `sync` export).
-- [Your own storage](operations.md#your-own-storage): group-managed S3 buckets.
 
 ## Identity provider (OIDC) setup
 
-Aruna authenticates users with OpenID Connect (OIDC), then issues short-lived realm bearer tokens
-(up to 24 hours) along with API and S3 sessions.
+Aruna authenticates users with OpenID Connect (OIDC), verifies JWT signatures directly against your
+identity provider's JWKS (no client secret is ever configured on Aruna), and issues its own
+short-lived realm bearer tokens (up to 24 hours) as well as API and S3 sessions.
 
-Aruna never stores an OIDC client secret; it verifies signed JWTs directly against your provider's
-JWKS.
+Running Keycloak in front of institutional SSO (DFN-AAI, eduGAIN, Shibboleth SAML, Life Science AAI,
+LDAP/AD, GitHub, ORCID) is often the simplest path: you can create local admin accounts on day one
+and plug in upstream identity brokers later without changing Aruna's `OIDC_*` variables or existing
+user accounts. Authentik, Dex, Microsoft Entra ID, Life Science AAI, and other standards-compliant
+providers also work directly as long as the client and token claims match below.
 
-### Choose a provider
-
-- **Recommended: a dedicated Keycloak instance.** Run Keycloak alongside Aruna, or reuse an
-  institutional Keycloak standalone or as an identity broker. This gets you running fastest:
-  1. Start immediately with local test and admin accounts in a dedicated Keycloak realm while you
-     verify portal sign-in, S3, backups, and workflows.
-  2. Connect institutional SSO later (DFN-AAI, eduGAIN, Shibboleth SAML, Life Science AAI, LDAP or
-     Active Directory, GitHub, or ORCID) as upstream identity providers inside Keycloak without
-     changing Aruna's `OIDC_*` settings or existing user links.
-- **Direct institutional OIDC provider.** Connect directly to any standards-compliant OIDC
-  provider (institutional Keycloak, Authentik, Dex, Entra ID, Life Science AAI, and others) that
-  meets the token requirements below.
-
-### OIDC client settings
-
-Create a **public OIDC client** at your identity provider. See
-[`scripts/keycloak/realm-import/aruna-realm.json`](../scripts/keycloak/realm-import/aruna-realm.json)
-for a complete working reference.
+Create a public OIDC client (see [`scripts/keycloak/realm-import/aruna-realm.json`](../scripts/keycloak/realm-import/aruna-realm.json)
+for a complete working example):
 
 | Setting | Value |
 | --- | --- |
-| Client ID | For example `aruna-api`. Must match `OIDC_<ID>_AUDIENCE`. |
-| Client type | Public (client authentication off, no client secret) |
-| Flow | Authorization Code Flow (Standard Flow) with **PKCE (`S256`)** |
-| Direct Access Grants | Enable to bootstrap the first admin with `aruna-doctor create-token`. Without it, follow [Path B](#path-b-without-direct-access-grants). |
-| Valid redirect URIs | `https://<your-portal-host>/*` (for example `https://rdm.example.org/*`), plus `aruna://auth/callback` for [Aruna Desktop](https://github.com/arunaengine/aruna-desktop) |
-| Web origins (CORS at the IdP) | `https://<your-portal-host>`, plus `tauri://localhost` and `http://tauri.localhost` for Aruna Desktop |
-| Scopes | `openid`, `profile`, `email` |
+| Client ID | Matches `OIDC_<ID>_AUDIENCE` (for example `aruna-api`). |
+| Client type | Public (`client authentication` off, no secret). |
+| Login flow | Authorization Code Flow with PKCE (`S256`). |
+| Direct Access Grants | Not needed for portal or Desktop sign-in. Enable only if you run a headless server without a portal and want `aruna-doctor create-token` to exchange a username and password on the CLI. |
+| Valid redirect URIs | `https://<your-portal-host>/*` (for example `https://rdm.example.org/*`), plus `aruna://auth/callback` if users connect with [Aruna Desktop](https://github.com/arunaengine/aruna-desktop). |
+| Web origins | `https://<your-portal-host>`, plus `tauri://localhost` and `http://tauri.localhost` for Aruna Desktop. |
+| Scopes | `openid`, `profile`, `email`. |
 
-### Token claims Aruna checks
+Incoming OIDC tokens must pass these checks:
 
-- **Signature.** An asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, or
-  `EdDSA`), with a `kid` header present in the provider's JWKS (`jwks_uri` from discovery).
-- **Issuer.** `iss` must equal both `OIDC_<ID>_ISSUER` and the discovery document's `issuer`
-  exactly.
-- **Audience.** `aud` must contain `OIDC_<ID>_AUDIENCE`. If `aud` is an array with multiple
-  entries, `azp` must also equal `OIDC_<ID>_AUDIENCE`. In Keycloak, add an Audience protocol mapper
-  if your client does not receive its own client ID in `aud`.
-- **Subject and time.** A non-empty `sub`, a valid `exp`, and (if present) a valid `nbf`.
-- **Optional profile claims** for display and account matching: `name`, `preferred_username`,
-  `given_name`, `family_name`, `email` with `email_verified` (`true`), and `auth_time`.
+- Signature uses an asymmetric algorithm (`RS256/384/512`, `PS256/384/512`, `ES256/384`, or
+  `EdDSA`) with a `kid` published at the provider's `jwks_uri`.
+- `iss` matches both `OIDC_<ID>_ISSUER` and the discovery document's `issuer` string
+  character-for-character.
+- `aud` includes `OIDC_<ID>_AUDIENCE`; if `aud` is a multi-value array, `azp` must also equal
+  `OIDC_<ID>_AUDIENCE` (in Keycloak, add an Audience mapper if the client ID is missing from `aud`).
+- Non-empty `sub`, valid `exp`, and valid `nbf` (when present).
+- Profile claims (`name`, `preferred_username`, `given_name`, `family_name`, `email`,
+  `email_verified` as `true`, and `auth_time`) populate display names and match existing accounts.
 
-### Multiple providers and portal login chooser
+To offer more than one identity provider, list IDs in `OIDC_PROVIDER_IDS`:
 
-Configure multiple providers by comma-separating their IDs in `OIDC_PROVIDER_IDS`:
-
-```bash
+```dotenv
 OIDC_PROVIDER_IDS=main,campus
 OIDC_MAIN_ISSUER=https://id.example.org/realms/aruna
 OIDC_MAIN_AUDIENCE=aruna-api
@@ -539,12 +461,12 @@ OIDC_CAMPUS_AUDIENCE=aruna-portal
 OIDC_CAMPUS_DISCOVERY_URL=https://sso.campus.example.org/oidc/.well-known/openid-configuration
 ```
 
-To customize sign-in buttons or pass Keycloak `kc_idp_hint` parameters to brokered identity
-providers, set `PORTAL_LOGIN` to a single line of JSON (see `.env.example` for the schema).
+If you want custom sign-in buttons or Keycloak `kc_idp_hint` links on the portal chooser, configure
+`PORTAL_LOGIN` as a single line of JSON (see [`.env.example`](../.env.example)).
 
-## First start and initial admin bootstrap
+## First start and claiming the first admin
 
-**1. Start the node** and confirm it initializes a realm and reports ready:
+**1. Start the node** and wait until `/readyz` returns HTTP 200:
 
 ```bash
 cd /srv/aruna
@@ -553,12 +475,16 @@ docker compose logs -f aruna
 curl -sf http://127.0.0.1:3002/readyz && echo "READY"
 ```
 
-When starting with an empty `DATABASE_DIR` (and `ONBOARDING_SECRET` unset), Aruna generates its
-realm and node keys and initializes a new realm.
+With an empty `DATABASE_DIR` and `ONBOARDING_SECRET` unset, Aruna generates its realm and node keys
+and creates a new realm. To join an existing realm instead, set `ONBOARDING_SECRET` before that
+first boot; changing `ONBOARDING_SECRET` later has no effect on an already initialized node.
 
-**2. Generate the bootstrap secret.** This one-time secret lets your first user claim realm
-administrator rights. Because the embedded database allows only one writer at a time, stop the
-container briefly:
+**2. Get the one-time admin onboarding secret:**
+
+Anyone who can authenticate at your identity provider can register as a regular user, so Aruna
+protects initial administrator elevation with a one-time secret printed only on the host and never
+written to container logs. Because the embedded database allows a single writer at a time, stop the
+container briefly to run `aruna-doctor recover-admin`, then start it again:
 
 ```bash
 cd /srv/aruna
@@ -567,11 +493,29 @@ SECRET=$(docker compose run --rm --no-deps aruna /run/aruna-doctor recover-admin
 docker compose start aruna
 ```
 
-**3. Claim admin rights** using Path A or Path B.
+**3. Claim admin by signing in through the browser (recommended):**
 
-### Path A: with Direct Access Grants
+When the web portal or Aruna Desktop is available, you do not need `aruna-doctor create-token`,
+Direct Access Grants, or raw `curl` calls. Sign in using a local OIDC provider configured on this
+node rather than federated login from another Aruna realm.
 
-Use `aruna-doctor create-token` when your identity provider allows password grants:
+In the web portal, open `https://<your-portal-host>/app/settings` while signed out, expand
+**Advanced: API connection**, paste the secret into **Onboarding secret (first admin, optional)**,
+and click **Sign in** in the Settings **Not signed in** card, then complete login at your OIDC
+provider.
+
+In Aruna Desktop, open the welcome sign-in screen, expand **First user on a fresh realm?**, paste
+the secret into **Onboarding secret**, and click **Sign in**.
+
+Your normal browser OIDC sign-in creates or updates your account, consumes the secret, and grants
+realm administrator privileges. This also works if you already signed in once as a plain user before
+retrieving the secret.
+
+**Fallback for headless servers (no portal):**
+
+If your node runs headless without a portal, you can claim the admin account from the command line.
+
+If Direct Access Grants are enabled on your OIDC client:
 
 ```bash
 read -rsp "OIDC password: " ARUNA_OIDC_PASSWORD && echo
@@ -582,57 +526,53 @@ docker exec -e ARUNA_OIDC_PASSWORD aruna /run/aruna-doctor create-token \
 unset ARUNA_OIDC_PASSWORD SECRET
 ```
 
-- The last line of output is an Aruna realm administrator bearer token.
-- Signing in to the portal with the same OIDC account gives you full realm admin access.
-- Afterward, you can turn off Direct Access Grants on the OIDC client if you no longer need
-  `aruna-doctor create-token`.
+The last line prints a realm administrator bearer token.
 
-### Path B: without Direct Access Grants
-
-Use this flow when your identity provider permits browser sign-in only:
-
-1. Obtain an OIDC ID token (or a JWT access token with a matching `aud`) for the admin user, using
-   either a standard Authorization Code + PKCE sign-in or a brokered Keycloak local admin account.
-2. Register the user with the bootstrap secret:
-
-   ```bash
-   curl -sf -X POST https://api.rdm.example.org/api/v1/access/users/register \
-     -H "Authorization: Bearer $OIDC_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d "{\"onboarding_secret\": \"$SECRET\"}"
-   ```
-
-3. Sign in to the portal (`https://rdm.example.org`) with that account, or exchange the OIDC token
-   for an Aruna token via `GET https://api.rdm.example.org/api/v1/access/token`.
-
-## Backups and disaster recovery
-
-A complete recovery plan backs up **three** things:
-
-| What | How |
-| --- | --- |
-| Node database, metadata graph, sync state, and Git repositories | `aruna-doctor backup` |
-| File bytes | Copy `CONTENT_DIR`, and back up any external storage backends in `BLOB_BACKENDS_PATH` |
-| Configuration | Copy `/srv/aruna/config/aruna.env`, `backends.toml`, and `legal/` |
-
-### Automated live database backup (no downtime)
-
-`aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` on a running node. It:
-
-- takes one consistent snapshot across all Fjall stores and Git repositories,
-- verifies its BLAKE3 checksum,
-- writes it atomically to a new file (refusing to overwrite an existing one).
+Without Direct Access Grants, obtain an OIDC ID token (or JWT access token with matching `aud`) for
+your admin user, pass the secret to `/access/users/register`, and exchange it for an Aruna token:
 
 ```bash
-STAMP=$(date -u +%Y%m%dT%H%M%SZ)
-docker exec aruna /run/aruna-doctor backup /data "/backups/aruna-${STAMP}.bak"
+curl -sf -X POST https://api.rdm.example.org/api/v1/access/users/register \
+  -H "Authorization: Bearer $OIDC_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "{\"onboarding_secret\": \"$SECRET\"}"
+
+curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
+  https://api.rdm.example.org/api/v1/access/token
 ```
 
-Schedule this daily or more often using a systemd timer or cron job. Right afterward, back up
-`/srv/aruna/blobs` incrementally (with `restic`, `borg`, or `rsync` to off-host storage) alongside
-`/srv/aruna/config`.
+## Persistent directories, backups, and upgrades
 
-Example script `/usr/local/sbin/aruna-backup.sh`:
+### Directory layout
+
+| Host path | Container path / variable | Contents | In `aruna-doctor backup` |
+| :--- | :--- | :--- | :--- |
+| `/srv/aruna/data` | `/data` (`DATABASE_DIR`) | Main Fjall DB, node and realm keys, users, groups, buckets, object metadata, tokens, sync state | Yes (`main/`) |
+| `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
+| `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group, and user documents | Yes (`document-sync/`) |
+| `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
+| `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (back up separately) |
+| `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` | Open writes and retained checkpoints for SMB/NFS mounts | No |
+| `/srv/aruna/data/spool` | `SPOOL_PATH` | Temporary files during imports and large transfers | No |
+| `/srv/aruna/data/backup.sock` | `<DATABASE_DIR>/backup.sock` | Unix socket for live backups while running | No |
+| `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node config file and `backends.toml` | No (back up with host config) |
+| `/srv/aruna/tls` | `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` | TLS chain and private key (Option A) | No |
+| `/srv/aruna/legal` | `PORTAL_LEGAL` files | Optional Markdown legal documents | No |
+| `/srv/aruna/compute-state` | `ARUNA_COMPUTE_STATE_ROOT` | Active job workspaces and Apptainer SIF cache | No |
+
+> [!CAUTION]
+> The node identity key stored inside `DATABASE_DIR` encrypts stored secrets (such as external
+> storage credentials and tokens) and proves this node's identity to peers. Keep `DATABASE_DIR`
+> and backup archives `0700`/`0600`, and never restore a node without its database backup.
+
+### Live database backups (no downtime)
+
+A complete backup covers three things: the database snapshot (`aruna-doctor backup`), the stored
+file bytes (`CONTENT_DIR` plus any external S3 backends), and `/srv/aruna/config`.
+
+While the node is running, `aruna-doctor backup` connects to `<DATABASE_DIR>/backup.sock` (Unix
+only), writes an atomic snapshot across all Fjall stores and Git repos, verifies its BLAKE3
+checksum, and refuses to overwrite an existing destination file:
 
 ```bash
 #!/usr/bin/env bash
@@ -641,35 +581,24 @@ set -euo pipefail
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 BACKUP_FILE="/srv/aruna/backups/aruna-${STAMP}.bak"
 
-# 1. Live consistent database + metadata + Git snapshot
+# 1. Live database, metadata graph, and Git snapshot
 docker exec aruna /run/aruna-doctor backup /data "/backups/aruna-${STAMP}.bak"
 chmod 600 "$BACKUP_FILE"
 
-# 2. Ship DB snapshot, blob directory and config to encrypted off-host storage
-# Replace with your institution's backup tool (restic, borg, rsync, etc.):
+# 2. Ship DB snapshot, blobs, and config to encrypted off-host storage
 # restic backup "$BACKUP_FILE" /srv/aruna/blobs /srv/aruna/config
 
-# 3. Retain the last 14 local snapshots
+# 3. Prune local snapshots older than 14 days
 find /srv/aruna/backups -maxdepth 1 -name 'aruna-*.bak' -mtime +14 -delete
 ```
 
-### Cold full backup (before upgrades or hardware moves)
+For an offline backup (such as before a hardware move), stop the container and copy `/srv/aruna/data`,
+`/srv/aruna/blobs`, and `/srv/aruna/config` together with `rsync -aHAX`.
 
-When downtime is acceptable, stop the node and copy `/srv/aruna/data`, `/srv/aruna/blobs`, and
-`/srv/aruna/config` together for an exact point-in-time copy of everything on disk:
+### Restoring from backup
 
-```bash
-cd /srv/aruna
-docker compose stop aruna
-rsync -aHAX --delete /srv/aruna/data /srv/aruna/blobs /srv/aruna/config /mnt/offhost-backup/aruna/
-docker compose start aruna
-```
-
-### Restore from a backup
-
-1. Restore the file bytes to `/srv/aruna/blobs`, or check that external S3 backends are reachable.
-2. Restore the database snapshot into a **new** directory that does not exist yet (such as
-   `/srv/aruna/data-restored`):
+1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable).
+2. Restore the database archive into a new, non-existent folder:
 
    ```bash
    docker run --rm \
@@ -678,153 +607,226 @@ docker compose start aruna
      /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bak /srv/aruna/data-restored
    ```
 
-3. Move the restored directory into `/srv/aruna/data`, keeping the old directory aside until the
-   storage check below passes. Then start the node with `docker compose up -d`.
-4. On startup, Aruna queues a storage check for every bucket. Query
-   `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm that no object version is missing
-   its backing file.
+3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until
+   verified) and start the node with `docker compose up -d`.
+4. On boot, Aruna runs a backing-file check across every bucket. Call
+   `GET /api/v1/data/buckets/{bucket}/storage/check` to confirm nothing is missing.
 
-Practice a restore periodically on a staging host or into a temporary directory.
+### Upgrading to a new pinned release
 
-## Upgrades and migrations
-
-Follow these steps to move from one pinned tag to the next:
-
-1. **Read the release notes** for configuration changes and breaking changes between the two tags.
-2. **Take a fresh backup** while the node runs:
+1. Check the release notes for any new or changed environment variables.
+2. Take a live backup:
 
    ```bash
    docker exec aruna /run/aruna-doctor backup /data "/backups/pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ).bak"
    ```
 
-3. **Update the tag** in `/srv/aruna/compose.yaml` and pull the new image:
+3. Update the pinned tag in `/srv/aruna/compose.yaml` and pull the image (`docker compose pull aruna`).
+4. Stop the container and run `migrate` (safe to re-run):
 
    ```bash
    cd /srv/aruna
-   docker compose pull aruna
-   ```
-
-4. **Stop the node and run the migration** with the new image. Running `migrate` more than once is
-   safe:
-
-   ```bash
    docker compose stop aruna
    docker compose run --rm --no-deps aruna /run/aruna-doctor migrate /data
    ```
 
-5. **Start the new version** and check its health:
+5. Start the node (`docker compose up -d`), check `http://127.0.0.1:3002/readyz`, and run
+   `docker exec aruna /run/aruna-doctor info`. Keep the pre-upgrade backup until you are satisfied
+   with the new version.
 
-   ```bash
-   docker compose up -d
-   curl -sf http://127.0.0.1:3002/readyz && echo "READY"
-   docker exec aruna /run/aruna-doctor info
-   ```
+## Storage backends, external S3, and encryption
 
-6. **Keep the pre-upgrade backup** until the new version has run without issues.
+### Node storage backends (`backends.toml`)
 
-## Observability, compute and multi-node realms
+Without a `backends.toml` file, Aruna stores file bytes in `CONTENT_DIR` (or `DATABASE_DIR/blobstore`).
+To configure multiple storage tiers, external S3 backends (Ceph RGW, MinIO, institutional S3),
+routing policies, or local/NFS import roots, mount a TOML file and set
+`BLOB_BACKENDS_PATH=/etc/aruna/backends.toml`.
 
-### Health checks, metrics and logs
+Startup enforces a few rules on `backends.toml`:
 
-Health endpoints on port `3002` (loopback only):
+- Every `[backend.<name>]` block must set `multipart_bucket`.
+- Exactly one backend must set `default = true`.
+- Never place S3 credentials in the TOML file; pass `BLOB_BACKEND_<NAME>_ACCESS_KEY_ID` and
+  `BLOB_BACKEND_<NAME>_SECRET_ACCESS_KEY` in `aruna.env`, with `<NAME>` uppercased and
+  non-alphanumeric characters turned into `_` (`archive-s3` becomes
+  `BLOB_BACKEND_ARCHIVE_S3_ACCESS_KEY_ID`).
+- `[compute.<name>]` sections are rejected at startup; configure compute via `ARUNA_COMPUTE_*`
+  variables instead.
 
-| Endpoint | Use |
+```toml
+[backend.local]
+type = "filesystem"
+default = true
+class = "standard"
+root = "/blobs"
+multipart_bucket = "uploaded-parts"
+quota_bytes = 161061273600
+cleanup = "reclaim"          # "reclaim" (default) or "retain"
+reclaim_after_secs = 86400   # grace window before unreferenced blobs are deleted
+
+[backend.archive-s3]
+type = "s3"
+class = "archive"
+allow_tenants = true
+endpoint = "https://object.example.org"
+region = "eu-central-1"
+bucket_prefix = "aruna-archive-"
+max_bucket_size = 100000
+multipart_bucket = "aruna-archive-multipart"
+force_path_style = true
+cleanup = "retain"
+
+[[routing]]
+bucket = "long-term-archive"
+target = { class = "archive" }
+
+# [import_root.shared-lab]
+# path = "/mnt/nfs/shared-lab"   # path inside container
+# groups = ["01JABCDEF0123456789ABCDEFG"]
+# writable = false
+
+[egress]
+serve_group_backends = true
+deny = ["169.254.0.0/16"]
+```
+
+### Group-managed S3 storage ("Your own storage")
+
+Group admins can register their own S3 endpoint and credentials under the group's **Storage** tab
+without setting up rules yet, then attach buckets in either of two ways.
+
+A default rule (`PUT /data/groups/{group_id}/storage/routing`) sends new uploads for all buckets in
+the group into one external S3 bucket under Aruna's own object layout, without scanning existing
+files in that bucket. At most one default rule can exist per group. Selecting **Use as default** on
+Aruna node storage moves new uploads back to the node while leaving existing files in place until
+moved explicitly via `/data/buckets/{bucket}/storage/move` (not yet supported for encrypted buckets).
+
+Linked buckets (`/data/groups/{group_id}/storage/imports`) map an Aruna bucket or folder to an
+external S3 bucket or folder in both directions: import runs index pre-existing objects, new uploads
+land under their own names, and Aruna never deletes files from the external bucket. Two linked rules
+cannot overlap inside the same bucket or reuse the default rule's bucket, and external storage paths
+are capped at 1024 bytes. Running `/data/buckets/{bucket}/storage/check` flags entries whose backing
+file disappeared, and cleanup removes those dangling entries.
+
+### Referenced files vs. snapshots
+
+When importing from external storage or another node, Aruna stores each file either as a snapshot
+(copying the bytes into its own storage so upstream edits do not affect it) or as a reference
+(recording where the file lives along with its size, ETag, timestamp, and checksums, and streaming
+bytes on demand).
+
+`HEAD` requests behave differently depending on the source: on an external storage reference `HEAD`
+answers from recorded metadata without calling the upstream server, whereas on a cross-node Aruna
+reference `HEAD` contacts the source node directly.
+
+If `GET` detects that the upstream source file changed, Aruna records a new version and serves it (up
+to 100 automatic advances per reference, after which reads fail with `409 ReferenceAdvanceExhausted`).
+Reading a modified file that fails its recorded checksum returns `412 PreconditionFailed` (range
+reads verify the full-object checksum first when verification is required). Older `versionId` reads
+whose underlying external file moved or changed return `404 NoSuchVersion`.
+
+| Response | Meaning |
 | --- | --- |
-| `GET /healthz` (or `/health`) | Liveness probe |
-| `GET /readyz` (or `/ready`) | Readiness probe. Returns `200` once storage, network, and listeners are ready. |
-| `GET /metrics` | Prometheus scrape endpoint |
+| `404 NoSuchKey` | File missing across all configured sources |
+| `403 AccessDenied` | Source denied the read |
+| `503 ServiceUnavailable` | Source unreachable, failing, or changing mid-read (retryable) |
 
-- **Prometheus and alerts.** Scrape and alert rule examples:
-  [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml) and
-  [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml).
-- **Logs and traces.** Set `LOG_FORMAT=json` for log shippers (Loki, OpenSearch, systemd journal)
-  and tune verbosity with `RUST_LOG` (default `info`). Export traces with
-  `OTEL_EXPORTER_OTLP_ENDPOINT`.
-- **Node diagnostics.** While running, inspect the node with `/run/aruna-doctor info` (pass
-  `--token` or set `ARUNA_TOKEN` for topology and backend details). While stopped, run
-  `/run/aruna-doctor report --database-path /data`.
+### Local and NFS folders imported in place
 
-### Compute executors
+To let specific groups import an existing local directory or NFS mount without copying bytes first,
+bind-mount the folder into the container and add an `[import_root.<name>]` block to `backends.toml`
+while still keeping a default `[backend.<name>]`. Listed groups see only the root name (never host
+filesystem paths) via `GET /data/groups/{group_id}/storage/import-roots` and attach an `fs` storage
+naming that root plus an optional subfolder such as `raw/2026/`.
 
-Keep `ARUNA_COMPUTE_EXECUTOR=none` during initial installation.
+An `fs` storage only works as the source of linked import rules, not as a group default rule; a
+`writable = false` root requires another writable storage for new uploads. Aruna skips special files
+and never follows symlinks outside the root. A missing directory logs a warning at startup rather
+than blocking boot in case a mount arrives late, and `[egress] serve_group_backends = false` hides
+these storages as well.
 
-To run GA4GH TES jobs or Jupyter notebooks on the node, choose `docker`, `apptainer`, `kubernetes`,
-or `slurm` (the `slurm` executor requires a build with the `slurm` feature enabled).
+When backing `[import_root.*]` with NFS shares, mount NFSv4 with `hard` and locking enabled (avoid
+`soft` and `nolock`), export with `sync`, and make sure hard links work because Aruna stages
+temporary files and links or renames them into place. Schedule large initial scans during quiet hours
+since new or modified files are hashed once.
 
-When using `docker`:
+### Encrypted buckets
 
-- Mount the host Docker socket.
-- Check that `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET` (default `172.30.255.0/24`) does not overlap
-  with host or campus networks.
-- Set `ARUNA_COMPUTE_S3_URL` if job containers reach S3 at a different address from
-  `S3_PUBLIC_URL`.
+Group admins can turn on bucket encryption in the portal or via
+`PUT /data/buckets/{bucket}/storage/encryption`, sealing newly uploaded files with that bucket's key:
 
-### Workflows
+| Mode | Behavior |
+| --- | --- |
+| `node_managed` | The node keeps the key and opens the bucket automatically after restarts so S3 and jobs work unattended. |
+| `vault_locked` | No key stays on disk. A key holder must unlock the bucket in the portal; the key remains in memory only until locked again, timeout, or node restart. |
 
-Workflows require both a compute executor and a workflow coordinator:
+The bucket creator, current group admins, and explicitly granted users each hold a sealed copy of
+the bucket key. Keep at least two key holders (or one with a recovery key) so nobody is locked out.
+While a bucket is `vault_locked`, uploads, listings, metadata queries, and portal downloads for users
+with an explicit file or folder grant continue to work, whereas plain S3 clients, compute jobs,
+cross-bucket copies, and moves require an unlocked bucket and otherwise fail with `403 AccessDenied`
+and header `x-aruna-bucket-locked: true`.
 
-- Set `ARUNA_WORKFLOW_COORDINATOR_IMAGE` to the `aruna-coordinator` image of the same release (for
-  example `ghcr.io/arunaengine/aruna-coordinator:v<version>`). Without it, the node runs no
-  workflows.
-- The coordinator image runs on the compute executor. Without an executor, the node logs a warning
-  and leaves workflows disabled.
-- For development, `ARUNA_WORKFLOW_COORDINATOR_BIN` names a local coordinator binary and runs
-  without a compute executor.
+A key holder can also mint an S3 credential scoped to currently unlocked buckets by passing
+`encrypted_buckets` to `POST /access/credentials`. Store the returned `session_token` immediately as
+`aws_session_token` (`~/.aws/credentials`): it is never stored on the node, only works with signed
+requests (not presigned URLs), and stops working if revoked, rotated, or the issuer loses key-holder
+status. Existing token grants can be listed via `GET /data/buckets/{bucket}/storage/encryption/tokens`.
 
-### Realm features
+Over S3, encrypted buckets report `AES256`, and `PutBucketEncryption` with `AES256` enables
+`node_managed` encryption; disabling encryption is REST-only, and KMS or SSE-C headers are rejected.
+Note the scope of bucket encryption: turning encryption on does not overwrite prior plaintext uploads,
+existing backups, or freed disk blocks; deleting files does not scrub blocks; job scratch folders and
+logs created outside encrypted buckets remain unencrypted; and plaintext content hashes remain stored
+for deduplication.
 
-A realm admin can toggle features for the realm or individual groups in the portal or via
-`PUT /api/v1/system/realm/features`.
-
-- Applets and automations stay off until a realm admin enables them. Automations also depend on
-  workflows.
-- Operators can permanently disable features on a node with `ARUNA_DISABLED_FEATURES`
-  (comma-separated keys; see `.env.example`). Realm settings cannot re-enable them there, and an
-  unknown key stops startup.
-
-### Growing to a multi-node realm
-
-Additional infrastructure nodes join an existing realm using a one-time onboarding secret generated
-by a realm administrator in the portal or via the API.
-
-1. Prepare the new node with an **empty** `DATABASE_DIR` and set `ONBOARDING_SECRET=<secret>` in
-   `aruna.env` **before its first start**.
-2. Optionally set `ARUNA_NODE_LOCATION`, `ARUNA_NODE_WEIGHT`, and `ARUNA_NODE_LABELS` (`k=v,...`)
-   before first start to configure its placement attributes.
-3. Start the node. Once it has synced and joined the realm, remove `ONBOARDING_SECRET` from
-   `aruna.env` (it is read on first start only).
+On cross-node copies, encrypted targets seal incoming bytes on arrival; when both source and target
+buckets are encrypted, the source node re-grants files directly without handing over its bucket key.
+Locked source buckets pause outgoing sync until unlocked, and unencrypted targets only accept
+encrypted copies when a key holder explicitly passes `plaintext: true`.
 
 ## Native filesystem mounts (SMB and NFS)
 
-A node can expose local buckets, folders, and compute job workspaces as network folders over
-**SMB 3.1.1** and **NFSv4.1**. Both servers are built into the node and stay off until you enable
-them.
+Aruna nodes include built-in SMB 3.1.1 and NFSv4.1 servers so workstations, Linux hosts, and
+Kubernetes workers can mount ordinary local buckets, folders, or read-only compute job input views
+(`in-<job-id>`) as native directories. Both servers are disabled by default until configured.
 
-| Mode | For | Sign-in |
+| Mode | Use when | Authentication |
 | --- | --- | --- |
-| **SMB HTTPS tunnel** (`ARUNA_VFS_SMB_TUNNEL=enabled`) | Researchers mounting buckets over the public internet without a VPN or open port `445` | Authenticated `aruna-cli mount` WebSocket (`GET /api/v1/data/vfs/smb/tunnel`) over HTTPS (`443`), serving loopback SMB 3.1.1 on `127.0.0.1` for macOS, Linux, and Windows 11 24H2+; older Windows builds use native Windows Cloud Files (`--driver cloud-files`) over S3 |
-| **Direct SMB 3.1.1** (`ARUNA_VFS_SMB_LISTEN_ADDR`) | Trusted campus networks or VPNs without `aruna-cli` | An Aruna S3 access key and secret key issued on this node |
-| **NFSv4.1 over mTLS** (`ARUNA_VFS_NFS_LISTEN_ADDR`) | Linux servers, HPC login and compute nodes, Kubernetes worker pools | Each client machine is enrolled once with its client certificate and allowed CIDRs, then bound to buckets, folders, or read-only job input views |
+| SMB over HTTPS tunnel (`ARUNA_VFS_SMB_TUNNEL=enabled`) | Desktop users over the public internet with no VPN and no port `445` | `aruna-cli mount` opens an authenticated WebSocket (`GET /api/v1/data/vfs/smb/tunnel`) over HTTPS (`443`) to a loopback SMB 3.1.1 mount (or Cloud Files on older Windows 10/11) |
+| Direct SMB 3.1.1 (`ARUNA_VFS_SMB_LISTEN_ADDR`) | Trusted campus LANs or VPNs without installing `aruna-cli` | Local Aruna S3 access key as username and secret key as password |
+| NFSv4.1 over mTLS (`ARUNA_VFS_NFS_LISTEN_ADDR`) | Linux servers, HPC login/compute nodes, Kubernetes CSI | Host Ed25519 certificate (mTLS) plus source IP CIDR allowlist; `AUTH_SYS` UID/GID values are ignored |
 
-### Node configuration
+### How writes and permissions work
 
-Add the settings you need to `/srv/aruna/config/aruna.env`:
+Open writes stream into `ARUNA_VFS_STAGE_DIR` (`<DATABASE_DIR>/vfs-stage`, bounded by
+`ARUNA_VFS_NODE_STAGE_BYTES` defaulting to 4 GiB and `ARUNA_VFS_GROUP_STAGE_BYTES` defaulting to 1
+GiB) and publish as normal object versions once the last writer closes the file. Keep
+`ARUNA_VFS_STAGE_DIR` on persistent local disk rather than `tmpfs`: if publishing fails because of a
+full group quota or a permission change while open, the node keeps the staged checkpoint for
+`ARUNA_VFS_STAGE_RETENTION_SECS` (default 7 days; stale tombstones
+`ARUNA_VFS_TOMBSTONE_RETENTION_SECS`, default 24 hours) and retries in the background.
 
-```bash
-# Public-safe SMB 3.1.1 over authenticated HTTPS WebSocket (/api/v1/data/vfs/smb/tunnel)
-# Works standalone without opening port 445, or alongside ARUNA_VFS_SMB_LISTEN_ADDR
+Permissions are checked live against the S3 key, user account, group roles, and bucket lock state, so
+revoking an S3 key or locking a `vault_locked` bucket cuts off active mounts immediately.
+
+### Enabling mounts on the node
+
+Add only the modes you want to `aruna.env`:
+
+```dotenv
+# SMB over authenticated HTTPS WebSocket (safe for public users without opening port 445)
 ARUNA_VFS_SMB_TUNNEL=enabled
 
-# Optional direct SMB 3.1.1 listener (LAN / VPN only)
+# Direct SMB 3.1.1 (campus LAN or VPN only)
 # ARUNA_VFS_SMB_LISTEN_ADDR=0.0.0.0:445
 
-# Enable NFSv4.1 over TLS (certificate and key are required on non-loopback addresses)
+# NFSv4.1 over TLS (LAN, VPN, or cluster only; certificate and key required on non-loopback)
 ARUNA_VFS_NFS_LISTEN_ADDR=0.0.0.0:2049
 ARUNA_VFS_NFS_CERTIFICATE_PATH=/tls/nfs-fullchain.pem
 ARUNA_VFS_NFS_KEY_PATH=/tls/nfs-privkey.pem
 
-# Staging folder and space limits for open writes and retained checkpoints
-# Defaults: <DATABASE_DIR>/vfs-stage, 4 GiB node cap, 1 GiB per-group cap
 ARUNA_VFS_STAGE_DIR=/vfs-stage
 ARUNA_VFS_NODE_STAGE_BYTES=17179869184
 ARUNA_VFS_GROUP_STAGE_BYTES=4294967296
@@ -835,145 +837,111 @@ ARUNA_VFS_PEER_CONNECTIONS=16
 ARUNA_VFS_PRINCIPAL_OPERATIONS=1024
 ```
 
-In `/srv/aruna/compose.yaml`, publish only the ports you enabled, restrict them to your campus
-network, VPN, or cluster subnet, and mount a persistent local directory for `ARUNA_VFS_STAGE_DIR`
-if it sits outside `/data`:
-
-```yaml
-    ports:
-      - "445:445"     # SMB 3.1.1 (restrict in firewall to LAN / VPN)
-      - "2049:2049"   # NFSv4.1 over TLS (restrict in firewall to LAN / VPN / cluster)
-    volumes:
-      - /srv/aruna/vfs-stage:/vfs-stage
-```
-
-### Security and storage notes
+In `compose.yaml`, publish `445:445` and/or `2049:2049` only on private interfaces and mount
+`/srv/aruna/vfs-stage:/vfs-stage` when `ARUNA_VFS_STAGE_DIR` lives outside `/data`.
 
 > [!WARNING]
-> **Never expose ports 445 or 2049 to the open internet.** Even though SMB 3.1.1 uses encryption
-> and signing and NFSv4.1 requires mTLS plus CIDR allowlists, keep direct ports `445` and `2049`
-> behind campus firewalls or a VPN.
+> Never expose port `445` or `2049` to the open internet. Always keep direct SMB and NFS behind
+> campus firewalls or a VPN, and use `ARUNA_VFS_SMB_TUNNEL=enabled` over HTTPS `443` for offsite
+> users. (`ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT=enabled` is accepted only on `127.0.0.1` and `::1` for
+> local development.)
 
-- **HTTPS tunnel for public workstations.** Enable `ARUNA_VFS_SMB_TUNNEL=enabled` so workstation
-  mounts ride over HTTPS port `443` behind your existing TLS and bearer-token authentication. When
-  terminating TLS in Nginx or Caddy in front of the REST API, forward HTTP/1.1 WebSocket `Upgrade`
-  and `Connection` headers on `/api/v1/data/vfs/smb/tunnel` with a generous idle read timeout.
-- **NFS requires TLS.** The node refuses to start NFS without `ARUNA_VFS_NFS_CERTIFICATE_PATH` and
-  `ARUNA_VFS_NFS_KEY_PATH`. `ARUNA_VFS_NFS_LOOPBACK_CLEARTEXT=enabled` is accepted only on
-  loopback addresses (`127.0.0.1` or `::1`), for local development.
-- **Keep `ARUNA_VFS_STAGE_DIR` on persistent local disk.** Open edits are staged there until
-  closed and recovered across restarts. Use fast local storage with headroom above
-  `ARUNA_VFS_NODE_STAGE_BYTES`.
-- **Group cap.** `ARUNA_VFS_GROUP_STAGE_BYTES` must not exceed `ARUNA_VFS_NODE_STAGE_BYTES`.
-- **Shared admission limits.** SMB and NFS share the node's IP and principal rate limits with REST
-  and S3, alongside their own `ARUNA_VFS_PEER_CONNECTIONS` and `ARUNA_VFS_PRINCIPAL_OPERATIONS`
-  caps.
+### Client setup
 
-### Public workstation mounts via `aruna-cli mount`
-
-With `ARUNA_VFS_SMB_TUNNEL=enabled` on the node, signed-in users can mount a bucket locally on any
-desktop OS with no administrator privileges and no open port `445`:
+For offsite workstations using `aruna-cli mount`:
 
 ```bash
-# macOS, Linux, Windows 11 24H2+: opens a loopback SMB 3.1.1 tunnel over HTTPS
-# Windows 10 and older Windows 11 builds: automatically uses Windows Cloud Files over S3
 aruna-cli mount my-bucket
-
-# Optional explicit mountpoint, read-only mode, or driver override:
 aruna-cli mount my-bucket ~/Aruna/my-bucket --read-only
-aruna-cli mount my-bucket Z: --driver smb                # Windows 11 24H2+
+aruna-cli mount my-bucket Z: --driver smb                       # Windows 11 24H2+
 aruna-cli mount my-bucket C:\Users\me\Aruna\my-bucket --driver cloud-files
 ```
 
-When `--access-key` and `--secret-key` are omitted, `aruna-cli mount` mints an ephemeral credential
-or S3 session automatically and revokes it on Ctrl-C.
+When `--access-key` and `--secret-key` are omitted, `aruna-cli` opens an ephemeral S3 session and
+revokes it on exit.
 
-### Connect direct SMB clients (LAN or VPN)
+For direct SMB on a LAN or VPN, connect to `smb://<node-host>/<bucket>` (macOS),
+`\\<node-host>\<bucket>` (Windows), or `mount -t cifs //<node-host>/<bucket> /mnt/aruna -o vers=3.1.1,seal,username=<access-key>,password=<secret-key>`
+on Linux. Job inputs are exposed read-only under `in-<job-id>`.
 
-Create a local S3 access key on the target node (in the portal or via the REST API), then mount a
-bucket using the access key as username and the secret key as password:
+NFSv4.1 hosts, mounts, and stage recovery routes:
 
-| System | Address |
+| Task | Route / command |
 | --- | --- |
-| macOS (Finder, Connect to Server) | `smb://<node-host>/<bucket>` |
-| Windows (File Explorer or `net use`) | `\\<node-host>\<bucket>` |
+| Enroll, inspect, rotate, or revoke client host | `POST /data/nfs/hosts`, `GET /data/nfs/hosts`, `GET\|PUT\|DELETE /data/nfs/hosts/{host_id}` |
+| Create, list, or revoke mount binding (`host_id`, `access_key`, `group_id`, `bucket`+`prefix` or `job_id`) | `POST /data/nfs/mounts`, `GET /data/nfs/mounts`, `GET\|DELETE /data/nfs/mounts/{mount_id}` |
+| Mount on Linux client | `mount -t nfs4 -o vers=4.1,xprtsec=mtls <node-host>:/m/<mount_id> /mnt/aruna` |
+| List, publish, or discard retained stages | `GET /data/buckets/{bucket}/nfs/stages`, `POST .../stages/{stage_id}/publish`, `DELETE .../stages/{stage_id}` |
 
-On Linux:
+For Kubernetes CSI compute mounts (`ARUNA_COMPUTE_EXECUTOR=kubernetes`), set
+`ARUNA_COMPUTE_K8S_SHARE_HOST`, `ARUNA_COMPUTE_K8S_SHARE_DRIVER` (`smb` or `nfs`),
+`ARUNA_COMPUTE_K8S_SHARE_INPUTS=true`, `ARUNA_COMPUTE_K8S_SHARE_SESSIONS=true`, and (for NFS)
+`ARUNA_COMPUTE_K8S_NFS_HOST_ID`.
 
-```bash
-mount -t cifs //<node-host>/<bucket> /mnt/aruna \
-  -o vers=3.1.1,seal,username=<access-key>,password=<secret-key>
-```
+## Monitoring and logs
 
-A compute job's captured inputs can also be mounted read-only at `//<node-host>/in-<job-id>`
-(lowercase job ID).
+Port `3002` (loopback only, unauthenticated) exposes three HTTP endpoints:
 
-### Connect NFS clients (Linux servers and HPC)
+- `GET /healthz` (`/health`) for container liveness
+- `GET /readyz` (`/ready`), returning `200` once storage, network, and listeners are ready
+- `GET /metrics` for Prometheus scraping
 
-1. **Enroll the client host** once via `POST /data/nfs/hosts`, providing its Ed25519 certificate
-   or public key, proof of possession, and allowed source CIDRs.
-2. **Create a mount binding** via `POST /data/nfs/mounts`, naming `host_id`, an S3 `access_key`,
-   `group_id`, and either a `bucket` (with an optional folder `prefix`) or a read-only `job_id`.
-3. **Mount the returned `<mount_id>`** using NFSv4.1 with mutual TLS:
+Example Prometheus scrape and alert rules are in [`scripts/observability/prometheus.yml`](../scripts/observability/prometheus.yml)
+and [`scripts/observability/alerts.yml`](../scripts/observability/alerts.yml). Set `LOG_FORMAT=json`
+and `RUST_LOG` (`info` by default) for log shippers, and `OTEL_EXPORTER_OTLP_ENDPOINT` for
+OpenTelemetry traces. Run `/run/aruna-doctor info` (pass `--token` or `ARUNA_TOKEN` to inspect realm
+topology) on a live node, or `/run/aruna-doctor report --database-path /data` when stopped.
 
-   ```bash
-   mount -t nfs4 -o vers=4.1,xprtsec=mtls <node-host>:/m/<mount_id> /mnt/aruna
-   ```
+## Compute, workflows, and multi-node realms
 
-### Kubernetes compute mounts
+### Compute executors, workflows, and realm features
 
-With `ARUNA_COMPUTE_EXECUTOR=kubernetes`, job input views and interactive session workspaces can
-be mounted through standard Kubernetes SMB (`smb.csi.k8s.io`) or NFS (`nfs.csi.k8s.io`) CSI
-drivers instead of S3:
+Leave `ARUNA_COMPUTE_EXECUTOR=none` until compute infrastructure is ready, then pick `docker`,
+`apptainer`, `kubernetes`, or `slurm` (which requires a binary built with the `slurm` feature). Under
+`docker`, mount the host Docker socket, confirm `ARUNA_COMPUTE_DOCKER_SESSION_SUBNET`
+(`172.30.255.0/24`) does not overlap local networks, and set `ARUNA_COMPUTE_S3_URL` if job
+containers reach S3 on an internal address.
 
-```bash
-ARUNA_COMPUTE_K8S_SHARE_HOST=node.rdm.example.org
-ARUNA_COMPUTE_K8S_SHARE_DRIVER=nfs          # "smb" or "nfs"
-ARUNA_COMPUTE_K8S_SHARE_INPUTS=true
-ARUNA_COMPUTE_K8S_SHARE_SESSIONS=true
-# Required only when ARUNA_COMPUTE_K8S_SHARE_DRIVER=nfs:
-ARUNA_COMPUTE_K8S_NFS_HOST_ID=<enrolled-worker-pool-host-ulid>
-```
+Workflow execution requires both an active compute executor and `ARUNA_WORKFLOW_COORDINATOR_IMAGE`
+pointing to the matching `ghcr.io/arunaengine/aruna-coordinator:v<version>` image (or
+`ARUNA_WORKFLOW_COORDINATOR_BIN` in local development).
 
-For NFS host rotation, mount revocation, and recovery of retained stages, see
-[Native filesystem mounts (SMB and NFS)](operations.md#native-filesystem-mounts-smb-and-nfs) in
-the operations guide.
+Realm admins enable or disable portal and node features in the portal or via
+`PUT /api/v1/system/realm/features` (applets and automations are disabled by default; automations
+require workflows). Node operators can hard-disable features per node with `ARUNA_DISABLED_FEATURES`.
+
+### Adding nodes to a realm
+
+1. Mint a one-time server onboarding secret as a realm admin in the portal or via the API.
+2. On the new node with an empty `DATABASE_DIR`, set `ONBOARDING_SECRET=<secret>` plus optional
+   `ARUNA_NODE_LOCATION`, `ARUNA_NODE_WEIGHT`, and `ARUNA_NODE_LABELS` (`k=v,...`) before boot.
+3. Start the node, wait for sync to complete, and remove `ONBOARDING_SECRET` from `aruna.env` once
+   it has joined.
 
 ## Applet hosting
 
-Applet hosting is optional and stays off while `APPLETS_DOMAIN` is unset.
+Applet hosting is disabled when `APPLETS_DOMAIN` is unset. When enabled, each applet loads from its
+own origin (`https://<slug>.<APPLETS_DOMAIN>`) served by the stateless `aruna-gateway` binary, which
+calls the node's `/api/v1/edge/v1/*` routes using a shared edge secret.
 
-When enabled, each applet runs on its own origin (`https://<slug>.<APPLETS_DOMAIN>`) behind the
-stateless `aruna-gateway` process, which fetches host decisions and pinned files from the node's
-`/api/v1/edge/v1/*` routes using a shared edge key.
+### Use a separate registered domain
 
-### Use a dedicated registered domain
+Host applets on a different registered domain from your portal, API, S3, and OIDC provider (just as
+GitHub separates `github.io` from `github.com`): if your node runs under `example.org`, set
+`APPLETS_DOMAIN=apps.example.net`. Because browsers scope cookies and `SameSite` by registered
+domain, sharing a parent domain would let applet scripts interfere with portal or IdP sessions.
+Startup fails if `APPLETS_DOMAIN` shares its last two DNS labels with `APPLETS_PORTAL_ORIGIN`,
+`PORTAL_PUBLIC_URL`, `API_PUBLIC_URL`, `S3_PUBLIC_URL`, `S3_HOST`, or any configured OIDC host.
 
-Serve applets from a **separate registered domain**, the way GitHub serves Pages on `github.io`
-instead of `github.com`. If your portal, API, S3, and OIDC provider live under `example.org`, set
-`APPLETS_DOMAIN=apps.example.net` and avoid subdomains of `example.org`.
+If `APPLETS_CUSTOM_DOMAINS=true`, custom domains must have at least three DNS labels, sit outside
+`APPLETS_DOMAIN`, pass `_aruna-verify.<host>` TXT and IP verification, and not share a registered
+domain with node or IdP hosts.
 
-- **Reason.** Browsers scope parent-domain cookies (`Domain=...`) and `SameSite` checks by
-  registered domain, covering all of its hostnames. Applet code hosted on a subdomain of the
-  portal or identity provider could set cookies for the parent domain, and its requests to sibling
-  services would count as same-site.
-- **Startup check.** The node refuses to start if `APPLETS_DOMAIN` shares its last two DNS labels
-  with `APPLETS_PORTAL_ORIGIN`, `PORTAL_PUBLIC_URL`, `API_PUBLIC_URL`, `S3_PUBLIC_URL`, `S3_HOST`,
-  or any configured OIDC issuer or discovery host.
-- **Custom domains.** When `APPLETS_CUSTOM_DOMAINS=true`, each custom domain must:
-  - have at least three DNS labels,
-  - lie outside `APPLETS_DOMAIN`,
-  - pass the `_aruna-verify.<host>` TXT and IP checks,
-  - avoid sharing a registered domain with the node's portal, API, S3, or OIDC hosts.
+### Configuration and proxy rules
 
-  A verified custom domain still shares cookie and `SameSite` scope with its own parent domain, so
-  groups should avoid pointing applets at subdomains of sensitive institutional zones.
+Node (`aruna.env`):
 
-### Node and gateway settings
-
-On the node (`aruna.env`):
-
-```bash
+```dotenv
 APPLETS_DOMAIN=apps.example.net
 APPLETS_EDGE_KEY_SHA256=<64-hex-sha256-of-APPLETS_EDGE_KEY>
 APPLETS_PORTAL_ORIGIN=https://rdm.example.org
@@ -983,52 +951,78 @@ APPLETS_EMBEDDING=false
 APPLETS_MAX_ORIGINS=8
 ```
 
-On the gateway (`aruna-gateway`):
+Gateway (`aruna-gateway`):
 
-```bash
+```dotenv
 APPLETS_EDGE_KEY=<random-shared-secret>
 ARUNA_GATEWAY_UPSTREAMS=http://aruna:3000
 ARUNA_GATEWAY_LISTEN=0.0.0.0:8090
-# Set when a reverse proxy terminates TLS in front of the gateway:
+# When a reverse proxy terminates TLS in front of the gateway:
 ARUNA_GATEWAY_TRUSTED_PROXY=172.18.0.2
 ```
 
-Each comma-separated `ARUNA_GATEWAY_UPSTREAMS` entry is a node URL. A bare origin such as
-`http://aruna:3000` gets the API path `/api/v1`; a URL with any other path is used as given. An
-entry with a query or fragment is refused at startup.
+Each comma-separated entry in `ARUNA_GATEWAY_UPSTREAMS` accepts either a bare node origin such as
+`http://aruna:3000` (which appends `/api/v1` automatically) or an explicit path used as written;
+entries containing queries or fragments fail startup.
 
-### Reverse proxy and TLS
+Terminate TLS for `*.<APPLETS_DOMAIN>` at your reverse proxy and forward requests to `aruna-gateway`
+with the original `Host` header. For Caddy `on_demand_tls` with custom domains, point the ask check
+at `http://<gateway>:8090/_edge/tls-check`. Block `/_edge/*` from external traffic on your public
+ingress so `/_edge/health` and `/_edge/tls-check` stay internal. When `APPLETS_DOMAIN` is set, the
+node automatically extends the portal's `frame-src` CSP to allow `blob: https://*.<APPLETS_DOMAIN>`
+in builder previews.
 
-- **TLS.** Terminate TLS for `*.<APPLETS_DOMAIN>` with a wildcard certificate and forward requests
-  to `aruna-gateway` with the original `Host` header.
-- **On-demand TLS.** If you enable custom domains with on-demand TLS (such as Caddy
-  `on_demand_tls`), point the proxy's internal ask check at
-  `http://<gateway>:8090/_edge/tls-check`.
-- **Keep `/_edge/*` internal.** Never expose `/_edge/health` or `/_edge/tls-check` through your
-  public ingress. The gateway rejects browser requests to `/_edge/tls-check`, and blocking
-  `/_edge/*` at the proxy also stops external probes from checking which hosts exist.
-- **Portal previews.** When `APPLETS_DOMAIN` is set, the node extends the portal's `frame-src` CSP
-  to `blob: https://*.<APPLETS_DOMAIN>`, allowing builder previews to load while custom domains
-  and other external frames stay blocked.
+## Realm registry and trust between nodes
 
-## Operator pre-flight checklist
+### Realm registry
 
-Verify each item before opening a new deployment to users:
+Public realms register themselves in `https://registry.aruna-engine.org` every 6 hours unless opted
+out. The signed payload carries only public realm metadata (realm ID, name, description,
+`API_PUBLIC_URL`, `PORTAL_PUBLIC_URL`) and three counts (datasets, groups, configured nodes).
 
-- [ ] `compose.yaml` pins a specific release tag (avoiding the floating `v3` tag).
-- [ ] The host clock is synchronized with NTP.
-- [ ] `ARUNA_FJALL_PERSIST_MODE=sync_all` and an appropriate `ARUNA_FJALL_CACHE_MIB` are set.
-- [ ] DNS records and valid TLS certificates are in place for the portal, API, and S3 (plus
-      `*.s3.*` for virtual-hosted S3), with renewal wired to `SIGHUP` or the reverse proxy.
-- [ ] The firewall allows inbound `443/tcp` (and optional `80/tcp`) plus `3001/udp`, while
-      `3002/tcp` is bound to loopback only and unreachable externally.
-- [ ] If SMB (`445/tcp`) or NFS (`2049/tcp`) mounts are enabled, both ports are restricted to
-      trusted networks or a VPN, NFS TLS certificates are installed, and `ARUNA_VFS_STAGE_DIR` is
-      on persistent local disk with enough space.
-- [ ] The OIDC client is public, uses PKCE `S256`, has a matching `aud`, and lists the portal
-      (plus optional `aruna://auth/callback`) redirect URIs.
-- [ ] `FEDERATION_REGISTRY_URL` is set to empty for private or pre-production deployments.
-- [ ] The first admin is registered, and portal sign-in plus S3 upload and download work.
-- [ ] Scheduled `aruna-doctor backup` plus file and config backups are running, and a test restore
-      has succeeded.
-- [ ] Optional quick check of the image itself: `bash scripts/alpha_check.sh --image <your pinned image>`.
+When a management node boots with no federation settings yet and public HTTP/HTTPS URLs, registration
+enables automatically (loopback/private addresses and local `just` clusters are skipped). To keep a
+deployment private, set `FEDERATION_REGISTRY_URL=` (empty) before its very first boot, or provide
+your own registry URL. Later, realm admins can update or withdraw registration via
+`PUT /api/v1/system/realm/federation`: disabling registration sends up to three withdrawal notices,
+and clearing the registry URL lets the entry expire after 72 hours.
+
+### Trust between nodes
+
+When nodes read, copy, or forward requests for users, the receiving node always enforces local
+authorization:
+
+| Sender | What it can do |
+| --- | --- |
+| Infrastructure nodes | May assert which user a read, copy, or forwarded request acts for; the receiving node independently checks that user's permissions and path restrictions. |
+| User devices | May act only for their configured owner node identity. Devices never push copies to other nodes and never learn where other replicas live. |
+| Forwarded bearer tokens | Any configured node (including a device) may forward a user's valid bearer token (for example during search or metadata fan-out). The receiver validates the token directly. |
+
+> [!WARNING]
+> Because a configured infrastructure node can assert requests for any user in its realm, protect
+> node keys in `DATABASE_DIR` with the same care as realm admin credentials.
+
+Reference updates remain tied to the original sending node and source, requests from unknown nodes
+or foreign realms are rejected before data reads, and users from federated realms only hold roles
+explicitly granted to them locally.
+
+## Launch checklist
+
+Verify before inviting users:
+
+- [ ] `compose.yaml` pins a specific release tag (not floating `v3`).
+- [ ] NTP is active (`chrony` or `systemd-timesyncd`).
+- [ ] `ARUNA_FJALL_PERSIST_MODE=sync_all` and `ARUNA_FJALL_CACHE_MIB` are set.
+- [ ] DNS records and TLS certificates cover the portal, API, and S3 (plus `*.s3.*` if using
+      virtual-hosted S3), with renewal wired to `SIGHUP` (Option A) or your reverse proxy (Option B).
+- [ ] Firewall allows `443/tcp` (and optional `80/tcp`) plus `3001/udp`; `3002/tcp` stays loopback-only
+      and `3000`/`1337`/`3003` are not exposed publicly if using Option A or behind a local proxy.
+- [ ] If SMB (`445/tcp`) or NFS (`2049/tcp`) is enabled, ports are firewalled to trusted networks or
+      VPN, NFS TLS certificates exist, and `ARUNA_VFS_STAGE_DIR` sits on persistent local disk.
+- [ ] OIDC client is public, uses PKCE `S256`, sets matching `aud`, and lists portal plus optional
+      `aruna://auth/callback` redirect URIs.
+- [ ] `FEDERATION_REGISTRY_URL` is empty if keeping a private or pilot deployment unlisted.
+- [ ] The first realm admin has signed in and verified portal login plus an S3 upload/download.
+- [ ] `aruna-doctor backup`, `CONTENT_DIR` backups, and config backups run on schedule and a test
+      restore has succeeded.
+- [ ] Optional image check: `bash scripts/alpha_check.sh --image <your pinned image>`.

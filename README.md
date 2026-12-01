@@ -174,8 +174,8 @@ docker pull ghcr.io/arunaengine/aruna:v3
 ```
 
 The `v3` tag tracks the latest v3 release. For a persistent server, pin a specific release tag. See
-the [production deployment guide](docs/deployment.md#releases-and-image-tags) for tag details, the
-embedded portal, and building the image from source.
+the [deployment and operations guide](docs/deployment.md#releases-and-container-images) for tag details,
+embedded portals, and building images from source.
 
 **2. Configure the node.** Create `aruna.env` and substitute your OIDC provider's values (see
 [`.env.example`](.env.example) for every variable and its default):
@@ -217,31 +217,30 @@ and exposes these endpoints:
 | S3 | `http://127.0.0.1:1337` |
 | Health and metrics | `http://127.0.0.1:3002` (unauthenticated; keep it bound to loopback) |
 
-**4. Create the first admin token.** The embedded database allows only one writer at a time, so
-stop the container briefly to generate the bootstrap secret:
+**4. Claim the first realm admin.** Generate the one-time onboarding secret on the host (stopping
+the container briefly so only one writer touches the embedded database):
 
 ```bash
 docker stop aruna
 SECRET=$(docker run --rm -v aruna-data:/data -v "$PWD/aruna.env:/run/.env:ro" \
   ghcr.io/arunaengine/aruna:v3 /run/aruna-doctor recover-admin | tail -n 1)
 docker start aruna
+```
 
+If you run a portal (or connect with Aruna Desktop), open **Settings > Advanced: API connection**
+while signed out, paste `$SECRET` into **Onboarding secret (first admin, optional)**, and click the
+**Sign in** button inside Settings. On a headless node like the minimal Docker setup above with
+Direct Access Grants enabled on your OIDC client, you can also mint an admin token on the CLI:
+
+```bash
 export ARUNA_OIDC_PASSWORD='<password of your OIDC user>'
 docker exec -e ARUNA_OIDC_PASSWORD aruna /run/aruna-doctor create-token \
   --oidc-username <your OIDC user> --bootstrap-secret "$SECRET"
 ```
 
-The last line of output is your admin token. Because `create-token` uses the OIDC password grant,
-your OIDC client must allow Direct Access Grants.
-
-**5. Production setup, backups, and upgrades.**
-
-- [Production deployment guide](docs/deployment.md): release pinning, Docker Compose with native
-  HTTPS or a reverse proxy, DNS and firewall ports, OIDC, storage backends, network folders,
-  applets, backups (`aruna-doctor backup`), and upgrades (`aruna-doctor migrate`).
-- [Node administration guide](docs/operations.md): day-to-day configuration, restore, encrypted
-  buckets, your own storage, local and NFS imports, network folders, the realm registry, and trust
-  between nodes.
+**5. Running a persistent server.** See the [deployment and operations guide](docs/deployment.md) for
+Docker Compose setups (built-in HTTPS or behind a reverse proxy), OIDC configuration, storage
+backends, backups, and upgrades.
 
 #### Run a local test realm
 
@@ -267,8 +266,7 @@ host networking), run `just local`.
   [glossary](https://v3.aruna-engine.org/app/docs/v1/glossary) fit together.
 - [Swagger UI](https://api.node-1.v3.aruna-engine.org/swagger-ui/): full REST API reference.
 - [CLI guide](apps/cli/README.md): installing, signing in, and using `aruna-cli`.
-- [Production deployment guide](docs/deployment.md): running a persistent server node.
-- [Node administration guide](docs/operations.md): managing nodes, storage, backups, and trust.
+- [Deployment and operations guide](docs/deployment.md): deploying, configuring, backing up, and administering a node.
 - [Native Git guide](scripts/arc-native/README.md): working with datasets as Git repositories.
 - [Plugin guide](plugins/PLUGIN_GUIDE.md): writing, publishing, and installing plugins.
 - [Repository structure](REPO_STRUCTURE.md): how the source code is organized.

@@ -32,6 +32,7 @@ use aruna_workflow_contract::preflight::{
 };
 use aruna_workflow_contract::settings::ArunaStepSettings;
 use aruna_workflow_contract::{ContractError, PreflightKind, PreflightResult};
+use jsonptr::PointerBuf;
 use serde_json::{Map, Value};
 use tracing::warn;
 use ulid::Ulid;
@@ -420,14 +421,27 @@ pub(crate) fn merge_run_inputs(
             None => super::data::address_of(bucket, key, Some(version)),
         }))
     };
+    let mut merged = Value::Object(values);
     for (name, pin) in inputs {
         let value = match &pin {
             Value::Array(pins) => Value::Array(pins.iter().filter_map(address).collect()),
             other => address(other).unwrap_or(Value::Null),
         };
-        values.insert(name, value);
+        // A name starting with `/` is an RFC 6901 pointer to the field or list entry it pins.
+        let pointer = match name.starts_with('/') {
+            true => {
+                PointerBuf::parse(name.as_str()).map_err(|error| pointer_error(&name, &error))?
+            }
+            false => PointerBuf::from_tokens([name.as_str()]),
+        };
+        (pointer.assign(&mut merged, value)).map_err(|error| pointer_error(&name, &error))?;
     }
-    Ok(Value::Object(values))
+    Ok(merged)
+}
+
+/// The error for an input name that is not a valid pointer into the run's values.
+fn pointer_error(name: &str, error: &dyn std::fmt::Display) -> CatalogError {
+    CatalogError::Invalid(format!("input pointer {name:?} is invalid: {error}"))
 }
 
 /// Rewrites unversioned remote `aruna://` or `s3://` URIs in `value` to RFC 3986 `node@bucket`

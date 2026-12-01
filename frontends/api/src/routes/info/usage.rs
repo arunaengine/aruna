@@ -59,25 +59,22 @@ pub struct UsageResponse {
     pub quota: Option<GroupQuotaStatus>,
 }
 
-/// Per-group quota status derived from the realm quota config. Attached only to
-/// the group usage endpoint; `/info/usage` and the plain constructors leave it
-/// `None` so their output is unchanged.
+/// Realm-wide charged bytes and effective limits for group usage and statistics.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GroupQuotaStatus {
+    /// Logical bytes plus replica bytes when the realm charges replicas to this group.
+    pub used_bytes: u64,
     /// Effective pre-grace group quota (override else default). `None` = unlimited.
     pub quota_bytes: Option<u64>,
     /// Enforced hard cap (quota x grace). `None` = unlimited.
     pub ceiling_bytes: Option<u64>,
     pub warn_threshold_percent: u32,
-    /// True when the group's realm-wide `logical_bytes` has reached the
-    /// fractional `quota_bytes * warn_threshold_percent / 100` threshold; always
-    /// false when unlimited.
+    /// True when `used_bytes` reaches the warning threshold for a finite quota.
     pub warning: bool,
 }
 
 impl GroupQuotaStatus {
-    /// Builds the status from the realm quota config and the group's realm-wide
-    /// `logical_bytes`, the same counter the put-object `QuotaGate` enforces.
+    /// Evaluates the warning against the bytes charged to this group across the realm.
     pub fn resolve(
         quota: &QuotaConfig,
         group_id: &aruna_core::types::GroupId,
@@ -92,6 +89,7 @@ impl GroupQuotaStatus {
             None => false,
         };
         Self {
+            used_bytes: group_logical_bytes,
             quota_bytes,
             ceiling_bytes: quota.effective_group_ceiling(group_id),
             warn_threshold_percent: quota.warn_threshold_percent,

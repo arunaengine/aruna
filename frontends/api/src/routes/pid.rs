@@ -702,6 +702,8 @@ pub(crate) struct LookupMatchView {
 #[schema(as = PidLookupResponse)]
 pub(crate) struct LookupView {
     pub(crate) matches: Vec<LookupMatchView>,
+    /// True when some realm node did not answer, so more matches may exist.
+    pub(crate) incomplete: bool,
 }
 
 impl From<IdentifierMatch> for LookupMatchView {
@@ -730,6 +732,7 @@ impl From<IdentifierMatch> for LookupMatchView {
 - `pid` is present once the document's w3id identifier is active.
 - Every node answers the same way: the lookup asks all realm nodes, because each node indexes
   only the mappings it holds.
+- `incomplete` is true when some node did not answer, so more matches may exist.
 
 **Errors**
 - 404 when no readable document holds the identifier, so private documents stay hidden.
@@ -741,7 +744,8 @@ impl From<IdentifierMatch> for LookupMatchView {
                 "document_id": "01JMETADATA0123456789ABCDE",
                 "pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
                 "origin": "published"
-            }]
+            }],
+            "incomplete": false
         })),
         (status = 400, description = "Unknown kind or malformed value", body = ErrorResponse),
         (status = 404, description = "No readable document holds the identifier", body = ErrorResponse),
@@ -779,12 +783,21 @@ pub(crate) async fn lookup_identifier(
     let (matches, incomplete) = drive(lookup, state.get_ctx().as_ref())
         .await
         .map_err(ServerError::from)?;
+    lookup_view(matches, incomplete).map(Json)
+}
+
+/// The lookup answer: found matches with whether some node did not answer, or an error.
+pub(crate) fn lookup_view(
+    matches: Vec<IdentifierMatch>,
+    incomplete: bool,
+) -> ServerResult<LookupView> {
     match (matches.is_empty(), incomplete) {
         (true, true) => Err(ServerError::ServiceUnavailable),
         (true, false) => Err(ServerError::NotFound),
-        (false, _) => Ok(Json(LookupView {
+        (false, incomplete) => Ok(LookupView {
             matches: matches.into_iter().map(LookupMatchView::from).collect(),
-        })),
+            incomplete,
+        }),
     }
 }
 

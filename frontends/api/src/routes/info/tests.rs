@@ -511,6 +511,7 @@ fn quota_warning_unlimited() {
 
     // Finite default quota, usage below the 850-byte warn threshold.
     let below = super::GroupQuotaStatus::resolve(&quota, &group, 800);
+    assert_eq!(below.used_bytes, 800);
     assert_eq!(below.quota_bytes, Some(1_000));
     assert_eq!(below.ceiling_bytes, Some(1_100));
     assert_eq!(below.warn_threshold_percent, 85);
@@ -518,10 +519,12 @@ fn quota_warning_unlimited() {
 
     // At the threshold the warning fires.
     let at = super::GroupQuotaStatus::resolve(&quota, &group, 850);
+    assert_eq!(at.used_bytes, 850);
     assert!(at.warning);
 
     // An override with quota_bytes: None is unlimited and never warns.
     let unlimited = super::GroupQuotaStatus::resolve(&quota, &unlimited_group, u64::MAX);
+    assert_eq!(unlimited.used_bytes, u64::MAX);
     assert_eq!(unlimited.quota_bytes, None);
     assert_eq!(unlimited.ceiling_bytes, None);
     assert!(!unlimited.warning);
