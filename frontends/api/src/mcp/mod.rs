@@ -25,13 +25,18 @@ use std::sync::Arc;
 
 mod applets;
 pub(crate) mod automations;
+mod buckets;
 mod compute;
 mod context;
 pub(crate) mod data;
 mod forward;
 mod metadata;
+mod notebooks;
+mod objects;
+mod plugins;
 mod prompts;
 mod resources;
+mod secrets;
 mod workflows;
 
 const MCP_BODY_LIMIT: usize = 4 * 1024 * 1024;
@@ -65,15 +70,26 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(state: Arc<ServerState>) -> Self {
-        let mut tool_router = context::toolset();
-        tool_router.merge(compute::toolset());
-        tool_router.merge(applets::toolset());
-        tool_router.merge(automations::toolset());
-        tool_router.merge(data::toolset());
-        tool_router.merge(metadata::toolset());
-        tool_router.merge(workflows::toolset());
+        let tool_router = toolsets();
         Self { state, tool_router }
     }
+}
+
+/// Every tool the server serves; the schema tests check this same set.
+fn toolsets() -> ToolRouter<McpServer> {
+    let mut tool_router = context::toolset();
+    tool_router.merge(compute::toolset());
+    tool_router.merge(applets::toolset());
+    tool_router.merge(automations::toolset());
+    tool_router.merge(data::toolset());
+    tool_router.merge(metadata::toolset());
+    tool_router.merge(workflows::toolset());
+    tool_router.merge(buckets::toolset());
+    tool_router.merge(objects::toolset());
+    tool_router.merge(notebooks::toolset());
+    tool_router.merge(secrets::toolset());
+    tool_router.merge(plugins::toolset());
+    tool_router
 }
 
 #[rmcp::tool_handler(router = self.tool_router)]
@@ -264,6 +280,15 @@ pub(crate) fn caller(
     parts
 }
 
+/// The refusal of a tool call that must be refused.
+#[cfg(test)]
+pub(crate) fn refused<T>(result: Result<T, CallToolResult>) -> CallToolResult {
+    match result {
+        Ok(_) => panic!("the tool call was not refused"),
+        Err(error) => error,
+    }
+}
+
 fn error_result(body: crate::error::ErrorResponse) -> CallToolResult {
     let text = body.error.clone();
     let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
@@ -347,13 +372,7 @@ mod tests {
     use serde_json::Value;
 
     fn all_tools() -> Vec<rmcp::model::Tool> {
-        let mut router = super::context::toolset();
-        router.merge(super::compute::toolset());
-        router.merge(super::automations::toolset());
-        router.merge(super::data::toolset());
-        router.merge(super::metadata::toolset());
-        router.merge(super::workflows::toolset());
-        router.list_all()
+        super::toolsets().list_all()
     }
 
     fn is_schema_object(value: &Value) -> bool {
@@ -452,6 +471,31 @@ mod tests {
             missing.is_empty(),
             "MCP input properties without a description: {missing:?}"
         );
+    }
+
+    #[test]
+    fn deletes_are_destructive() {
+        let tools = all_tools();
+        let hint = |name: &str| {
+            let tool = tools.iter().find(|tool| tool.name == name);
+            let annotations = tool.and_then(|tool| tool.annotations.as_ref());
+            annotations.and_then(|annotations| annotations.destructive_hint)
+        };
+        for name in [
+            "delete_dataset",
+            "delete_object",
+            "move_object",
+            "automation_delete",
+        ] {
+            assert_eq!(hint(name), Some(true), "{name}");
+        }
+        for name in ["list_user_secrets", "list_group_secrets", "get_profile"] {
+            assert_eq!(hint(name), Some(false), "{name}");
+        }
+        // Approval stays a human decision on the REST surface.
+        for tool in &tools {
+            assert!(!tool.name.contains("approve"), "{}", tool.name);
+        }
     }
 
     #[test]
