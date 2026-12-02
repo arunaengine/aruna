@@ -90,7 +90,7 @@ impl From<IoError> for CreateServiceError {
 type ServiceTurn = Result<Next<User>, CreateServiceError>;
 
 /// Checks that the caller administers the group's service accounts, then writes the account in
-/// one write transaction.
+/// one write transaction that reruns after a lost conflict.
 #[derive(Debug, PartialEq)]
 pub struct CreateServiceOperation {
     config: CreateServiceConfig,
@@ -141,8 +141,10 @@ impl Operation for CreateServiceOperation {
             return Err(CreateServiceError::Unauthorized);
         }
         self.authorized = true;
-        let write = ServiceWrite::new(self.config.clone(), self.guard);
-        Ok(Next::Call(IoCall::child(write)))
+        let (config, guard) = (self.config.clone(), self.guard);
+        let seed = self.config.user_id.to_bytes();
+        let build = move || ServiceWrite::new(config.clone(), guard);
+        Ok(Next::Call(IoCall::retry_with(build, &seed)))
     }
 }
 
@@ -333,5 +335,49 @@ impl Operation for ServiceWrite {
                 self.committed()
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aruna_core::calls::ChildOutcome;
+    use aruna_core::structs::identity::realm::RealmId;
+    use ulid::Ulid;
+
+    #[test]
+    fn retries_commit_conflict() {
+        // A concurrent sync write that wins the commit reruns the whole write.
+        let conflict = CreateServiceError::from(IoError::Conflict);
+        assert!(ServiceWrite::is_conflict(&conflict));
+        let realm_id = RealmId::from_bytes([2; 32]);
+        let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
+        let actor = Actor {
+            node_id: iroh::SecretKey::from_bytes(&[3; 32]).public(),
+            user_id,
+            realm_id,
+        };
+        let config = CreateServiceConfig {
+            auth_context: AuthContext::new(user_id, realm_id),
+            actor,
+            group_id: Ulid::from_bytes([5; 16]),
+            name: "Nightly import".to_string(),
+            user_id,
+            install: None,
+        };
+        assert_eq!(
+            ServiceWrite::new(config.clone(), None).transaction(),
+            TransactionMode::Write
+        );
+        let mut operation = CreateServiceOperation::new(config);
+        assert!(matches!(
+            operation.first(),
+            Ok(Next::Call(IoCall::Child(_)))
+        ));
+        let checked = ChildOutcome::new(Ok::<_, ServiceCheckError>(None::<User>));
+        let Ok(Next::Call(call)) = operation.next(IoResult::Child(checked)) else {
+            panic!("an allowed caller starts the write");
+        };
+        assert!(format!("{call:?}").contains("RetrySubOperation"));
     }
 }
