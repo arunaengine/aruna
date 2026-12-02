@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::data::{ReadObjectInput, read_text};
+use super::data::{ReadObjectInput, ReadObjectOutput, read_text};
 use super::{
     JsonPayload, McpServer, authorize_tool, bad_request, empty_extras, explained, internal_error,
     parse_ulid, request_auth, server_error, tool_extras,
@@ -40,6 +40,17 @@ pub struct IdInput {
     /// Bare metadata document ULID from search, profile listing, or dataset creation.
     /// Do not pass the permission-path form or a graph IRI.
     pub id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ProfileInput {
+    /// The Profile's bare 26-character document ULID, its path `profiles/<slug>`, or the slug
+    /// alone. A path or slug resolves to the Profile visible at that path.
+    pub id: String,
+    /// Optional group ULID holding the Profile, to pick one when several groups keep a Profile
+    /// at the same path. Ignored for a document ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -187,7 +198,7 @@ impl McpServer {
     }
 
     #[tool(
-        description = "Read one Profile and return its raw RO-Crate together with every embedded SHACL Turtle rule, including rules stored as separate objects. Call list_profiles for a valid id. Read the Turtle to learn which properties a conforming crate must carry, then check a draft with validate_dataset. A document outside `profiles/` answers Not found.",
+        description = "Read one Profile by document id, by its path profiles/<slug> or by the slug, and return its raw RO-Crate with every SHACL Turtle rule (shacl_turtle), every mode.json artifact (mode_json, application/json) and every JSON Schema artifact (schema_json, application/schema+json), including artifacts stored as separate objects on any node. Call list_profiles for valid ids. Read the rules to learn what a conforming crate must carry, then check a draft with validate_dataset. A document outside `profiles/` answers Not found.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -197,11 +208,15 @@ impl McpServer {
     pub async fn get_profile(
         &self,
         Extension(parts): Extension<http::request::Parts>,
-        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<IdInput>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ProfileInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
+        let extras = tool_extras("get_profile", &input)?;
+        let id = IdInput {
+            id: profile_id(self, &auth, (&input.id, input.group_id.as_deref())).await?,
+        };
         let bearer = request_bearer(&parts);
-        let (record, crate_value) = load_raw(self, &auth, bearer, &input, "get_profile").await?;
+        let (record, crate_value) = load_raw(self, &auth, bearer, &id, "get_profile").await?;
         if !record.document_path.starts_with("profiles/") {
             return Err(explained(
                 crate::error::ServerError::NotFound,
@@ -209,40 +224,15 @@ impl McpServer {
                  list_profiles for Profile ids or get_dataset for a plain document",
             ));
         }
-        let mut turtle = Vec::new();
-        let mut artifact_urls = Vec::new();
-        collect_turtle(&crate_value, &mut turtle, &mut artifact_urls);
-        for artifact_url in artifact_urls {
-            let (bucket, key) = artifact_location(&artifact_url).ok_or_else(|| {
-                bad_request(format!(
-                    "Profile Turtle contentUrl is not an S3 object URL: {artifact_url}"
-                ))
-            })?;
-            let artifact = read_text(
-                self,
-                &auth,
-                ReadObjectInput {
-                    node_id: None,
-                    bucket,
-                    key,
-                    offset: None,
-                    max_bytes: Some(1024 * 1024),
-                },
-                tool_extras("get_profile", &input)?,
-            )
-            .await?;
-            if artifact.truncated {
-                return Err(server_error(crate::error::ServerError::PayloadTooLarge(
-                    "Profile Turtle exceeds 1 MiB".to_string(),
-                )));
-            }
-            if !turtle.iter().any(|text| text == &artifact.text) {
-                turtle.push(artifact.text);
-            }
-        }
+        let call = (&parts, &auth, &extras);
+        let turtle = self.artifacts(call, &crate_value, Artifact::Turtle).await?;
+        let mode = self.artifacts(call, &crate_value, Artifact::Mode).await?;
+        let schema = self.artifacts(call, &crate_value, Artifact::Schema).await?;
         Ok(Json(JsonPayload(json!({
             "profile": crate_value,
             "shacl_turtle": turtle,
+            "mode_json": mode.iter().map(|text| json_text(text)).collect::<Vec<_>>(),
+            "schema_json": schema.iter().map(|text| json_text(text)).collect::<Vec<_>>(),
         }))))
     }
 
@@ -596,6 +586,53 @@ impl McpServer {
     }
 }
 
+impl McpServer {
+    /// The texts of every `kind` artifact of a Profile crate, inline or stored as an object on
+    /// whichever node holds its bucket.
+    async fn artifacts(
+        &self,
+        (parts, auth, extras): (
+            &http::request::Parts,
+            &AuthContext,
+            &aruna_core::request_policy::PolicyRequestExtras,
+        ),
+        crate_value: &Value,
+        kind: Artifact,
+    ) -> Result<Vec<String>, CallToolResult> {
+        let mut texts = Vec::new();
+        let mut artifact_urls = Vec::new();
+        collect_artifacts(crate_value, kind, &mut texts, &mut artifact_urls);
+        for artifact_url in artifact_urls {
+            let (bucket, key) = artifact_location(&artifact_url).ok_or_else(|| {
+                bad_request(format!(
+                    "Profile artifact contentUrl is not an S3 object URL: {artifact_url}"
+                ))
+            })?;
+            let node = self.bucket_node((parts, auth), &bucket, None, &key).await?;
+            let read = ReadObjectInput {
+                node_id: node.map(|node_id| node_id.to_string()),
+                bucket,
+                key,
+                offset: None,
+                max_bytes: Some(1024 * 1024),
+            };
+            let artifact: ReadObjectOutput = match node {
+                Some(node_id) => self.forward(parts, node_id, "read_object", &read).await?,
+                None => read_text(self, auth, read, extras.clone()).await?,
+            };
+            if artifact.truncated {
+                return Err(server_error(crate::error::ServerError::PayloadTooLarge(
+                    "Profile artifact exceeds 1 MiB".to_string(),
+                )));
+            }
+            if !texts.iter().any(|text| text == &artifact.text) {
+                texts.push(artifact.text);
+            }
+        }
+        Ok(texts)
+    }
+}
+
 /// The REST parsers answer a malformed id or crate with a bare "Bad request",
 /// which leaves a tool caller nothing to correct.
 fn parse_document(id: &str) -> Result<Ulid, CallToolResult> {
@@ -858,35 +895,127 @@ pub(crate) async fn load_raw(
     ))
 }
 
-fn collect_turtle(value: &Value, turtle: &mut Vec<String>, artifact_urls: &mut Vec<String>) {
+/// A kind of Profile artifact the crate names by its encoding format.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Artifact {
+    Turtle,
+    Mode,
+    Schema,
+}
+
+impl Artifact {
+    fn matches(self, object: &serde_json::Map<String, Value>) -> bool {
+        let format = (object.get("encodingFormat").map(Value::to_string)).unwrap_or_default();
+        let named = |suffix: &str| {
+            ["@id", "name", "contentUrl"].iter().any(|field| {
+                (object.get(*field).and_then(resource_id))
+                    .is_some_and(|text| text.ends_with(suffix))
+            })
+        };
+        let json = format.contains("application/json");
+        match self {
+            Self::Turtle => format.contains("text/turtle"),
+            Self::Mode => json && named("mode.json"),
+            Self::Schema => {
+                format.contains("application/schema+json") || (json && named("schema.json"))
+            }
+        }
+    }
+}
+
+fn collect_artifacts(
+    value: &Value,
+    kind: Artifact,
+    texts: &mut Vec<String>,
+    artifact_urls: &mut Vec<String>,
+) {
     match value {
         Value::Object(object) => {
-            let is_turtle = object
-                .get("encodingFormat")
-                .is_some_and(|value| value.to_string().contains("text/turtle"));
-            if is_turtle
-                && let Some(text) = object.get("text").and_then(Value::as_str)
-                && !turtle.iter().any(|existing| existing == text)
+            let matched = kind.matches(object);
+            let text = object.get("text").and_then(Value::as_str);
+            if matched
+                && let Some(text) = text
+                && !texts.iter().any(|existing| existing == text)
             {
-                turtle.push(text.to_string());
+                texts.push(text.to_string());
             }
-            if is_turtle
-                && object.get("text").and_then(Value::as_str).is_none()
+            if matched
+                && text.is_none()
                 && let Some(url) = object.get("contentUrl").and_then(resource_id)
                 && !artifact_urls.iter().any(|existing| existing == url)
             {
                 artifact_urls.push(url.to_string());
             }
             for value in object.values() {
-                collect_turtle(value, turtle, artifact_urls);
+                collect_artifacts(value, kind, texts, artifact_urls);
             }
         }
         Value::Array(values) => {
             for value in values {
-                collect_turtle(value, turtle, artifact_urls);
+                collect_artifacts(value, kind, texts, artifact_urls);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// A JSON artifact's text as JSON, or as the text itself when it does not parse.
+fn json_text(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
+}
+
+/// The slug of a Profile path or slug, without the `profiles/` prefix.
+fn profile_slug(id: &str) -> Result<&str, CallToolResult> {
+    let slug = id.trim_start_matches('/');
+    let slug = slug
+        .strip_prefix("profiles/")
+        .unwrap_or(slug)
+        .trim_matches('/');
+    if slug.is_empty() || slug.contains('/') {
+        return Err(bad_request(
+            "a Profile slug is one non-empty path segment such as microscopy, alone or as \
+             profiles/microscopy",
+        ));
+    }
+    Ok(slug)
+}
+
+/// The document id of a Profile named by its id, its `profiles/<slug>` path or its slug.
+async fn profile_id(
+    server: &McpServer,
+    auth: &AuthContext,
+    (id, group_id): (&str, Option<&str>),
+) -> Result<String, CallToolResult> {
+    if crate::metadata::parse_document_id(id).is_ok() {
+        return Ok(id.to_string());
+    }
+    let path = format!("profiles/{}", profile_slug(id)?);
+    let group_id = group_id.map(parse_group).transpose()?;
+    let query = crate::metadata::model::ListMetadataQuery {
+        group_id: group_id.map(|group_id| group_id.to_string()),
+        path_prefix: Some(path.clone()),
+        include: None,
+        limit: Some(1_000),
+        offset: Some(0),
+        order: None,
+    };
+    let listed = crate::metadata::run_document_list(&server.state, Some(auth.clone()), query, None)
+        .await
+        .map_err(server_error)?;
+    let found = (listed.documents.iter())
+        .filter(|document| document.document_path == path)
+        .map(|document| (document.document_id.clone(), document.group_id.clone()))
+        .collect::<Vec<_>>();
+    match found.as_slice() {
+        [(document_id, _)] => Ok(document_id.clone()),
+        [] => Err(explained(
+            crate::error::ServerError::NotFound,
+            format!("no Profile at {path} is visible to the caller; call list_profiles"),
+        )),
+        _ => Err(bad_request(format!(
+            "several groups hold a Profile at {path}: {found:?} as (document_id, group_id); pass \
+             group_id or the document id"
+        ))),
     }
 }
 
@@ -1028,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn collects_turtle() {
+    fn collects_artifacts() {
         let crate_value = json!({
             "@graph": [
                 { "encodingFormat": "text/turtle", "text": "@prefix ex: <x> ." },
@@ -1038,9 +1167,29 @@ mod tests {
         });
         let mut turtle = Vec::new();
         let mut urls = Vec::new();
-        collect_turtle(&crate_value, &mut turtle, &mut urls);
+        collect_artifacts(&crate_value, Artifact::Turtle, &mut turtle, &mut urls);
         assert_eq!(turtle, vec!["@prefix ex: <x> .".to_string()]);
         assert_eq!(urls, vec!["s3://rules/shapes.ttl".to_string()]);
+
+        // mode.json is named by its id or name, JSON Schema by its own media type.
+        let crate_value = json!({
+            "@graph": [
+                { "@id": "#mode", "name": "mode.json", "encodingFormat": "application/json",
+                  "text": "{\"mode\":\"strict\"}" },
+                { "@id": "#other", "name": "other.json", "encodingFormat": "application/json",
+                  "text": "{}" },
+                { "@id": "s3://rules/schema.json", "encodingFormat": "application/schema+json",
+                  "contentUrl": "s3://rules/schema.json" }
+            ]
+        });
+        let (mut mode, mut urls) = (Vec::new(), Vec::new());
+        collect_artifacts(&crate_value, Artifact::Mode, &mut mode, &mut urls);
+        assert_eq!(mode, vec!["{\"mode\":\"strict\"}".to_string()]);
+        assert!(urls.is_empty());
+        let (mut schema, mut urls) = (Vec::new(), Vec::new());
+        collect_artifacts(&crate_value, Artifact::Schema, &mut schema, &mut urls);
+        assert!(schema.is_empty());
+        assert_eq!(urls, vec!["s3://rules/schema.json".to_string()]);
     }
 
     #[test]
@@ -1055,6 +1204,14 @@ mod tests {
         );
         assert_eq!(artifact_location("s3://bucket/"), None);
         assert_eq!(artifact_location("ftp://host/bucket/key"), None);
+    }
+
+    #[test]
+    fn profile_slug_forms() {
+        assert_eq!(profile_slug("profiles/microscopy").ok(), Some("microscopy"));
+        assert_eq!(profile_slug("/microscopy/").ok(), Some("microscopy"));
+        assert!(profile_slug("profiles/").is_err());
+        assert!(profile_slug("a/b").is_err());
     }
 
     #[test]
@@ -1361,7 +1518,11 @@ mod authorization_tests {
         };
         let read = server.get_dataset(caller(), id(open)).await;
         assert!(read.expect("a public document reads").0.0["raw"].is_object());
-        let profile = server.get_profile(caller(), id(open)).await;
+        let open_id = ProfileInput {
+            id: open.to_string(),
+            group_id: None,
+        };
+        let profile = server.get_profile(caller(), Parameters(open_id)).await;
         assert!(profile.expect("a public Profile reads").0.0["profile"].is_object());
         let listed = server.list_profiles(caller()).await;
         let listed = listed.expect("a public Profile lists").0.0.to_string();
