@@ -40,8 +40,8 @@ async fn keys(server: &McpServer, node: &Node) -> Vec<String> {
         .collect()
 }
 
-fn copy_input(source: &str, dest: &str) -> CopyObjectToolInput {
-    CopyObjectToolInput {
+fn copy_input(source: &str, dest: &str) -> CopyInput {
+    CopyInput {
         source_bucket: BUCKET.to_string(),
         source_key: source.to_string(),
         source_version_id: None,
@@ -67,7 +67,7 @@ async fn object_tools_apply() {
     let moved = server.move_object(owner(), Parameters(copy_input("b.md", "moved/b.md")));
     let moved = moved.await.unwrap().0;
     assert!(moved.deleted.delete_marker);
-    let delete = DeleteObjectToolInput {
+    let delete = DeleteInput {
         bucket: BUCKET.to_string(),
         key: "c.md".to_string(),
         node_id: None,

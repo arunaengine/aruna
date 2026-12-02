@@ -31,7 +31,7 @@ use rmcp::{schemars, tool, tool_router};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct DeleteObjectToolInput {
+pub struct DeleteInput {
     /// Bucket name as `list_buckets` reports it, without an `s3://` prefix or a key.
     pub bucket: String,
     /// Object key inside the bucket, relative, with no leading slash; `list_objects` lists them.
@@ -42,7 +42,7 @@ pub struct DeleteObjectToolInput {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct CopyObjectToolInput {
+pub struct CopyInput {
     /// Bucket of the object to copy; an ordinary bucket on the destination bucket's node.
     pub source_bucket: String,
     /// Key of the object to copy, relative, with no leading slash.
@@ -109,7 +109,7 @@ impl McpServer {
     pub async fn delete_object(
         &self,
         Extension(parts): Extension<http::request::Parts>,
-        Parameters(input): Parameters<DeleteObjectToolInput>,
+        Parameters(input): Parameters<DeleteInput>,
     ) -> Result<Json<DeletedObject>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let named = input.node_id.as_deref();
@@ -150,7 +150,7 @@ impl McpServer {
     pub async fn copy_object(
         &self,
         Extension(parts): Extension<http::request::Parts>,
-        Parameters(input): Parameters<CopyObjectToolInput>,
+        Parameters(input): Parameters<CopyInput>,
     ) -> Result<Json<CopiedObject>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let named = input.node_id.as_deref();
@@ -175,7 +175,7 @@ impl McpServer {
     pub async fn move_object(
         &self,
         Extension(parts): Extension<http::request::Parts>,
-        Parameters(input): Parameters<CopyObjectToolInput>,
+        Parameters(input): Parameters<CopyInput>,
     ) -> Result<Json<MovedObject>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let named = input.node_id.as_deref();
@@ -241,7 +241,7 @@ impl McpServer {
     async fn copy_places(
         &self,
         auth: &AuthContext,
-        input: &CopyObjectToolInput,
+        input: &CopyInput,
         extras: PolicyRequestExtras,
     ) -> Result<(BucketInfo, BucketInfo), CallToolResult> {
         validate_key(&input.source_key)?;
@@ -321,7 +321,7 @@ impl McpServer {
     async fn copy_here(
         &self,
         auth: &AuthContext,
-        input: &CopyObjectToolInput,
+        input: &CopyInput,
         (source, dest): (&BucketInfo, &BucketInfo),
     ) -> Result<CopiedObject, CallToolResult> {
         let source_version_id = (input.source_version_id.as_deref())
