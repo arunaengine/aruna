@@ -342,7 +342,8 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked -p aruna-cli
-          rustc -vV | grep -qx "host: ${{ matrix.target }}"
+          host="$(rustc -vV | awk '/^host: / { print $2 }')"
+          test "$host" = "${{ matrix.target }}"
 
       - name: Package the CLI
         shell: bash
