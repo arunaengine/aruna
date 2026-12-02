@@ -21,7 +21,7 @@ pub enum ComputeConfig {
     Disabled,
     Docker(DockerConfig),
     Apptainer(ApptainerConfig),
-    Kubernetes(KubernetesConfig),
+    Kubernetes(Box<KubernetesConfig>),
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +176,9 @@ pub struct KubernetesConfig {
     /// Kubeconfig file and context of the cluster; neither set infers the client as before.
     pub kubeconfig: Option<PathBuf>,
     pub context: Option<String>,
+    /// The node that runs this backend, stamped on its workflow coordinator Jobs so its next
+    /// start reaps the ones it left behind; `None` stamps nothing.
+    pub owner_node: Option<String>,
 }
 
 impl Default for KubernetesConfig {
@@ -201,6 +204,7 @@ impl Default for KubernetesConfig {
             envelope: ResourceEnvelope::default(),
             kubeconfig: None,
             context: None,
+            owner_node: None,
         }
     }
 }

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_compute::registry::WorkspaceEndpoint;
-use tracing::info;
+use tracing::{info, warn};
 
 use super::settings::{
     compute_s3_endpoint, kubernetes_s3_access, kubernetes_workspace, session_s3_port,
@@ -61,6 +61,7 @@ pub(super) async fn build(
             envelope: settings
                 .envelope
                 .expect("a selected kubernetes backend has an envelope"),
+            owner_node: Some(config.node_id.to_string()),
             ..aruna_compute::executor::config::KubernetesConfig::default()
         },
     )
@@ -75,6 +76,11 @@ pub(super) async fn build(
         .apply_network()
         .await
         .map_err(|error| ComputeBuildError::Unavailable(error.to_string()))?;
+    // Before the workflow runtime starts coordinators, so none of this process's own is reaped.
+    match backend.sweep_stale_coordinators().await {
+        Ok(reaped) => info!(reaped, "Swept stale workflow coordinator Jobs"),
+        Err(error) => warn!(%error, "Stale workflow coordinator Jobs were not swept"),
+    }
     info!(
         local_only = workspace.is_none(),
         "Kubernetes executor backend enabled"

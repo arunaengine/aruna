@@ -39,8 +39,21 @@ fn parse_slow_threshold(value: Option<&str>) -> Duration {
     )
 }
 
+/// Long-poll and event-stream routes stay open by design, so their duration is no slowness.
+const STREAMING_ROUTES: &[&str] = &[
+    "/edge/v1/notices",
+    "/system/notifications/stream",
+    "/compute/workflow-runs/{run_id}/events",
+];
+
 fn is_slow_request(elapsed: Duration, threshold: Duration) -> bool {
     elapsed >= threshold
+}
+
+/// Whether the matched route template, with or without the `/api/v1` prefix, is a streaming one.
+fn is_streaming_route(matched: &str) -> bool {
+    let route = matched.strip_prefix("/api/v1").unwrap_or(matched);
+    STREAMING_ROUTES.contains(&route)
 }
 
 struct HeaderExtractor<'a>(&'a HeaderMap);
@@ -127,6 +140,7 @@ pub async fn request_tracing_middleware(
     let status_code = response.status().as_u16();
     emit_request_completed(&span, "http", status_code, started);
     let route_key = format!("{method} {metric_op}");
+    let streaming = is_streaming_route(&metric_op);
     HTTP_LATENCY.record(&route_key, elapsed, Instant::now());
     let metrics = state.metrics();
     metrics
@@ -144,7 +158,7 @@ pub async fn request_tracing_middleware(
             op: metric_op,
         })
         .observe(elapsed.as_secs_f64());
-    if is_slow_request(elapsed, slow_request_threshold()) {
+    if is_slow_request(elapsed, slow_request_threshold()) && !streaming {
         let _guard = span.enter();
         warn!(
             event = "request.slow",
@@ -428,5 +442,44 @@ mod tests {
         assert!(!is_slow_request(Duration::from_millis(499), threshold));
         assert!(is_slow_request(Duration::from_millis(500), threshold));
         assert!(is_slow_request(Duration::from_millis(750), threshold));
+    }
+
+    // The middleware sees nested route templates; only the streaming ones skip the slow warning.
+    #[tokio::test]
+    async fn streaming_routes_skipped() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::routing::get;
+        use tower::ServiceExt;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let inner = Router::new()
+            .route("/edge/v1/notices", get(|| async {}))
+            .route("/system/notifications/stream", get(|| async {}))
+            .route("/compute/workflow-runs/{run_id}/events", get(|| async {}))
+            .route("/compute/workflow-runs/{run_id}", get(|| async {}))
+            .layer(axum::middleware::from_fn(
+                move |request: Request, next: Next| {
+                    let matched = request.extensions().get::<MatchedPath>();
+                    let matched = matched.map(|matched| matched.as_str().to_string());
+                    record.lock().unwrap().push(matched.unwrap_or_default());
+                    next.run(request)
+                },
+            ));
+        let app = Router::new().nest("/api/v1", inner);
+        let uris = [
+            "/api/v1/edge/v1/notices",
+            "/api/v1/system/notifications/stream",
+            "/api/v1/compute/workflow-runs/r1/events",
+            "/api/v1/compute/workflow-runs/r1",
+        ];
+        for uri in uris {
+            let request = http::Request::get(uri).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(response.status().is_success(), "{uri}");
+        }
+        let seen = seen.lock().unwrap().clone();
+        let streaming: Vec<bool> = seen.iter().map(|route| is_streaming_route(route)).collect();
+        assert_eq!(streaming, [true, true, true, false], "{seen:?}");
     }
 }

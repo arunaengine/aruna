@@ -160,6 +160,8 @@ pub(crate) struct ComputeSetup {
     pub(crate) registry: Option<Arc<ExecutorRegistry>>,
     /// The Docker session bridge gateway, resolved with the backend settings.
     pub(crate) session_s3: Option<std::net::SocketAddr>,
+    /// The workflow runtime in the registry, which the node shutdown ends.
+    pub(crate) workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
 }
 
 impl ComputeSettings {
@@ -194,12 +196,16 @@ pub(crate) async fn build_registry(
     let result = match &settings.backend {
         BackendSettings::None => {
             // A local coordinator binary runs without a backend, for development and tests.
-            let registry = (settings.workflow.binary.is_some())
-                .then(|| with_workflow(ExecutorRegistry::new(), &settings.workflow, None))
-                .map(Arc::new);
+            let built = (settings.workflow.binary.is_some())
+                .then(|| with_workflow(ExecutorRegistry::new(), &settings.workflow, None));
+            let (registry, workflow) = match built {
+                Some((registry, workflow)) => (Some(Arc::new(registry)), workflow),
+                None => (None, None),
+            };
             return Ok(ComputeSetup {
                 registry,
                 session_s3,
+                workflow,
             });
         }
         BackendSettings::Docker(docker) => build_docker(settings, docker, config).await,
@@ -209,44 +215,49 @@ pub(crate) async fn build_registry(
         }
         BackendSettings::Slurm(slurm) => build_slurm(settings, slurm, config).await,
     };
-    let registry = match result {
+    let (registry, workflow) = match result {
         Ok((backend, workspace)) => {
             let registry = ExecutorRegistry::new().with_workspace(
                 aruna_core::compute::backend::DEFAULT_BACKEND,
                 backend.clone(),
                 workspace,
             );
-            Some(Arc::new(with_workflow(
-                registry,
-                &settings.workflow,
-                Some(backend),
-            )))
+            let (registry, workflow) = with_workflow(registry, &settings.workflow, Some(backend));
+            (Some(Arc::new(registry)), workflow)
         }
         Err(error) if settings.optional && optional_tolerates(&error) => {
             warn!(reason = %compute_error_message(error), "Compute executor unavailable; running without compute");
-            None
+            (None, None)
         }
         Err(error) => return Err(compute_error_message(error)),
     };
     Ok(ComputeSetup {
         registry,
         session_s3,
+        workflow,
     })
 }
 
-/// Attaches the workflow runtime the settings name, which runs its coordinators on `backend`.
+/// Attaches the workflow runtime the settings name, which runs its coordinators on `backend`,
+/// and returns it too.
 fn with_workflow(
     registry: ExecutorRegistry,
     settings: &aruna_workflow::WorkflowSettings,
     backend: Option<Arc<dyn aruna_compute::executor::ExecutorBackend>>,
-) -> ExecutorRegistry {
+) -> (
+    ExecutorRegistry,
+    Option<Arc<aruna_workflow::WorkflowRuntime>>,
+) {
     match aruna_workflow::WorkflowRuntime::configured(settings, backend) {
-        Some(runtime) => registry.with_workflow(Arc::new(runtime)),
+        Some(runtime) => {
+            let runtime = Arc::new(runtime);
+            (registry.with_workflow(runtime.clone()), Some(runtime))
+        }
         None if settings.enabled() => {
             warn!("The workflow coordinator image needs a compute backend; workflows stay off");
-            registry
+            (registry, None)
         }
-        None => registry,
+        None => (registry, None),
     }
 }
 

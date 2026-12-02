@@ -13,7 +13,7 @@ use aruna_workflow_contract::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::transport::{Attempt, crashed};
+use crate::transport::{Attempt, AttemptGuard, crashed};
 
 /// The reading half of a channel.
 pub struct FrameReader {
@@ -29,7 +29,7 @@ pub struct FrameWriter {
 pub struct Connection {
     reader: FrameReader,
     writer: FrameWriter,
-    guard: Box<dyn Send>,
+    guard: Box<dyn AttemptGuard>,
 }
 
 impl FrameWriter {
@@ -74,12 +74,20 @@ impl Connection {
     }
 
     /// The halves and the guard, so a session reads and writes at the same time.
-    pub fn into_parts(self) -> (FrameReader, FrameWriter, Box<dyn Send>) {
+    pub fn into_parts(self) -> (FrameReader, FrameWriter, Box<dyn AttemptGuard>) {
         (self.reader, self.writer, self.guard)
     }
 
     pub async fn send(&mut self, message: &HostToCoordinator) -> Result<(), WorkflowError> {
         self.writer.send(message).await
+    }
+
+    /// Asks the coordinator to stop, then ends the attempt and waits for it.
+    pub async fn close(mut self) {
+        if let Err(error) = self.writer.send(&HostToCoordinator::Shutdown).await {
+            tracing::debug!(%error, "the coordinator did not take the shutdown");
+        }
+        self.guard.close().await;
     }
 
     pub async fn receive(&mut self) -> Result<Option<CoordinatorToHost>, WorkflowError> {

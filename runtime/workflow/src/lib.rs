@@ -13,4 +13,4 @@ pub use channel::Connection;
 pub use pool::PreflightPool;
 pub use runtime::WorkflowRuntime;
 pub use settings::{ContainerLimits, WorkflowSettings};
-pub use transport::{Attempt, ContainerTransport, CoordinatorTransport, LocalBinary};
+pub use transport::{Attempt, AttemptGuard, ContainerTransport, CoordinatorTransport, LocalBinary};

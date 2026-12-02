@@ -22,8 +22,8 @@ pub struct ListUsersInput {
     pub self_realm_id: RealmId,
     pub limit: usize,
     pub start_after: Option<String>,
-    /// Keeps users whose name, id or any attribute, private ones too, contains this text,
-    /// ignoring case; a blank text keeps every user.
+    /// Keeps users whose name, id or any attribute key or value, private ones too, contains
+    /// this text, ignoring case; a blank text keeps every user.
     pub query: Option<String>,
 }
 
@@ -110,7 +110,7 @@ impl ListUsersOperation {
         let found = |text: &str| text.to_lowercase().contains(query);
         found(&user.name)
             || found(&user.user_id.to_string())
-            || user.attributes.values().any(|value| found(value))
+            || (user.attributes.iter()).any(|(key, value)| found(key) || found(value))
     }
 
     fn authorized(&mut self, event: Event) -> Result<Next<ListUsersOutput>, ListUsersError> {
@@ -370,6 +370,28 @@ mod pure_tests {
             };
             let output = ListUsersOutput {
                 users: vec![private.clone()],
+                next_start_after: None,
+            };
+            assert_eq!(operation.next(page), Ok(Next::Done(output)), "{query}");
+        }
+    }
+
+    // A search matches an attribute key, an attribute value, the name and the user id.
+    #[test]
+    fn search_matches_fields() {
+        let realm_id = RealmId::from_bytes([12u8; 32]);
+        let mut target = user(realm_id, 2, "Grace Hopper");
+        target.attributes = [("orcid".to_string(), "0000-0002-1825-0097".to_string())].into();
+        let other = user(realm_id, 3, "bob");
+        let id = target.user_id.to_string().to_uppercase();
+        for query in ["ORCID", "1825-0097", "grace hop", id.as_str()] {
+            let mut operation = searching(realm_id, 10, query);
+            let page = IoResult::Page {
+                rows: vec![row(&target), row(&other)],
+                next: None,
+            };
+            let output = ListUsersOutput {
+                users: vec![target.clone()],
                 next_start_after: None,
             };
             assert_eq!(operation.next(page), Ok(Next::Done(output)), "{query}");
