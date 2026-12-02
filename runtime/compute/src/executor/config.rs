@@ -21,7 +21,7 @@ pub enum ComputeConfig {
     Disabled,
     Docker(DockerConfig),
     Apptainer(ApptainerConfig),
-    Kubernetes(KubernetesConfig),
+    Kubernetes(Box<KubernetesConfig>),
 }
 
 #[derive(Clone, Debug)]
