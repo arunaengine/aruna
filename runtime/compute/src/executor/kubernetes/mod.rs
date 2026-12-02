@@ -50,6 +50,7 @@ use super::{BackendCaps, ExecutorBackend, SessionChannel, digest_pinned};
 mod manifest;
 mod session;
 mod status;
+mod sweep;
 
 use manifest::csi::{self, ShareSource};
 use manifest::{
@@ -68,6 +69,10 @@ pub const EPOCH_ANNOTATION: &str = "aruna-engine.org/attempt-epoch";
 pub const GENERATION_ANNOTATION: &str = "aruna-engine.org/controller-generation";
 pub const STATE_ANNOTATION: &str = "aruna-engine.org/state";
 pub const ROLE_LABEL: &str = "aruna-engine.org/role";
+/// The node whose workflow coordinator a Job runs.
+pub const OWNER_ANNOTATION: &str = "aruna-engine.org/owner-node";
+/// Job id prefix of workflow coordinator attempts.
+pub const COORDINATOR_PREFIX: &str = "wf-";
 const DEFAULT_WORKSPACE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// Bounds one helper listing response; the helper enforces the same bound.
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;

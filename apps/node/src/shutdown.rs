@@ -120,6 +120,8 @@ pub struct NodeShutdown {
     pub https: Option<aruna_api::https::listener::HttpsHandle>,
     /// The loopback S3 listener of query workers; it stops after workers, jobs and timers.
     pub query: Option<crate::startup::query::QueryListener>,
+    /// The workflow runtime; its coordinators end after the jobs that drive them drained.
+    pub workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
     /// The monitoring refresher owner. Its sampler is cancelled and awaited
     /// before storage closes; the ops HTTP task above stays separate.
     pub monitoring: Option<Arc<MonitoringState>>,
@@ -330,6 +332,16 @@ impl NodeShutdown {
             .is_some_and(|report| report.released == 0 && report.skipped == 0);
         if let Some(job_report) = job_report {
             info!(?job_report, "Shutdown: job runtime drained");
+        }
+
+        // 5b. Workflow coordinators end with the jobs that drove them, waiting for their removal.
+        if let Some(workflow) = self.workflow.as_ref() {
+            phase(
+                "workflow",
+                writer_budget(budget.remaining()),
+                workflow.shutdown(),
+            )
+            .await;
         }
 
         // 6. Stop the queue-lag sampler and await it before storage closes: its
@@ -641,6 +653,7 @@ mod tests {
             nfs: None,
             https: None,
             query: None,
+            workflow: None,
             monitoring: None,
             task_handle: TaskHandle::new(),
             jobs_runtime: JobsRuntime::new(),

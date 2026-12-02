@@ -31,7 +31,28 @@ const OFFLINE_ENV: &str = "NXF_OFFLINE";
 pub struct Attempt {
     pub reader: Pin<Box<dyn AsyncRead + Send>>,
     pub writer: Pin<Box<dyn AsyncWrite + Send>>,
-    pub guard: Box<dyn Send>,
+    pub guard: Box<dyn AttemptGuard>,
+}
+
+/// Ends a coordinator attempt: a drop ends it in the background, `close` ends it and waits,
+/// so the drop has nothing left to do. The default `close` is the drop.
+pub trait AttemptGuard: Send {
+    fn close(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        drop(self);
+        Box::pin(std::future::ready(()))
+    }
+}
+
+impl AttemptGuard for () {}
+
+impl AttemptGuard for tokio::process::Child {
+    fn close(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            if let Err(error) = self.kill().await {
+                tracing::debug!(%error, "the coordinator process had ended");
+            }
+        })
+    }
 }
 
 /// Starts coordinator attempts; tests give a scripted one.
@@ -130,27 +151,43 @@ impl ContainerTransport {
     }
 }
 
-/// Stops and removes the container of an attempt once its channel is dropped.
+/// Stops and removes the container of an attempt once its channel is dropped, unless `close`
+/// already did.
 struct ContainerGuard {
     backend: Arc<dyn ExecutorBackend>,
     fence: FenceContext,
+    closed: bool,
+}
+
+impl ContainerGuard {
+    async fn end(backend: Arc<dyn ExecutorBackend>, fence: FenceContext) {
+        if let Err(error) = backend.cancel(&fence).await {
+            tracing::debug!(%error, "the coordinator was not running any more");
+        }
+        if let Err(error) = backend.cleanup(&fence).await {
+            tracing::warn!(%error, "the coordinator container was not removed");
+        }
+    }
 }
 
 impl Drop for ContainerGuard {
     fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             tracing::warn!(attempt = %self.fence.attempt.external_name(), "no runtime ends the coordinator");
             return;
         };
         let (backend, fence) = (self.backend.clone(), self.fence.clone());
-        runtime.spawn(async move {
-            if let Err(error) = backend.cancel(&fence).await {
-                tracing::debug!(%error, "the coordinator was not running any more");
-            }
-            if let Err(error) = backend.cleanup(&fence).await {
-                tracing::warn!(%error, "the coordinator container was not removed");
-            }
-        });
+        runtime.spawn(Self::end(backend, fence));
+    }
+}
+
+impl AttemptGuard for ContainerGuard {
+    fn close(mut self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.closed = true;
+        Box::pin(Self::end(self.backend.clone(), self.fence.clone()))
     }
 }
 
@@ -174,6 +211,7 @@ impl CoordinatorTransport for ContainerTransport {
         let guard = ContainerGuard {
             backend: self.backend.clone(),
             fence: fence.clone(),
+            closed: false,
         };
         let submitted = self
             .backend
@@ -242,7 +280,132 @@ pub(crate) fn crashed(message: String) -> WorkflowError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aruna_core::compute::AttemptPhase;
+    use aruna_core::compute::{
+        AttemptPhase, CancelEvidence, ExecutorKind, LogLimits, LogTails, NOBODY, ReconcileEvidence,
+        TaskOutput, TombstoneEvidence, TombstoneSpec, UserSpec,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the cancels and cleanups a guard asks for.
+    #[derive(Default)]
+    struct Counting {
+        cancels: AtomicUsize,
+        cleanups: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ExecutorBackend for Counting {
+        fn kind(&self) -> ExecutorKind {
+            ExecutorKind::Kubernetes
+        }
+        fn run_identity(&self) -> UserSpec {
+            NOBODY
+        }
+        async fn health(&self) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn resolve_image(
+            &self,
+            image: &str,
+            _cancel: &CancellationToken,
+        ) -> Result<String, BackendError> {
+            Ok(image.to_string())
+        }
+        async fn fence(&self, _context: &FenceContext) -> Result<(), BackendError> {
+            Ok(())
+        }
+        async fn submit(
+            &self,
+            _context: &FenceContext,
+            _spec: &TaskSpec,
+            _cancel: &CancellationToken,
+        ) -> Result<AttemptStatus, BackendError> {
+            unimplemented!()
+        }
+        async fn stage(
+            &self,
+            _context: &FenceContext,
+            _spec: &TaskSpec,
+            _cancel: &CancellationToken,
+        ) -> Result<(), BackendError> {
+            unimplemented!()
+        }
+        async fn unsuspend(
+            &self,
+            _context: &FenceContext,
+            _cancel: &CancellationToken,
+        ) -> Result<AttemptStatus, BackendError> {
+            unimplemented!()
+        }
+        async fn status(&self, _context: &FenceContext) -> Result<AttemptStatus, BackendError> {
+            unimplemented!()
+        }
+        async fn cancel(&self, _context: &FenceContext) -> Result<CancelEvidence, BackendError> {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+            Ok(CancelEvidence::AlreadyGone)
+        }
+        async fn fetch_logs(
+            &self,
+            _context: &FenceContext,
+            _limits: &LogLimits,
+        ) -> Result<LogTails, BackendError> {
+            unimplemented!()
+        }
+        async fn fetch_output(
+            &self,
+            _context: &FenceContext,
+            _path: &str,
+        ) -> Result<TaskOutput, BackendError> {
+            unimplemented!()
+        }
+        async fn reconcile(&self, _context: &FenceContext) -> ReconcileEvidence {
+            ReconcileEvidence::Absent
+        }
+        async fn tombstone(
+            &self,
+            _context: &FenceContext,
+            _spec: &TombstoneSpec,
+        ) -> Result<TombstoneEvidence, BackendError> {
+            unimplemented!()
+        }
+        async fn cleanup(&self, _context: &FenceContext) -> Result<(), BackendError> {
+            self.cleanups.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn guard(backend: &Arc<Counting>) -> Box<dyn AttemptGuard> {
+        Box::new(ContainerGuard {
+            backend: backend.clone(),
+            fence: FenceContext {
+                attempt: AttemptRef::new("wf-test", 1),
+                attempt_epoch: 1,
+                controller_generation: 1,
+            },
+            closed: false,
+        })
+    }
+
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    // A closed guard ends its attempt once and leaves nothing to its drop; a dropped one still
+    // ends it in the background.
+    #[tokio::test]
+    async fn close_disarms_drop() {
+        let backend = Arc::new(Counting::default());
+        guard(&backend).close().await;
+        settle().await;
+        assert_eq!(backend.cancels.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.cleanups.load(Ordering::SeqCst), 1);
+        drop(guard(&backend));
+        settle().await;
+        assert_eq!(backend.cancels.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.cleanups.load(Ordering::SeqCst), 2);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn reports_failed_attempt() {

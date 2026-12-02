@@ -13,6 +13,7 @@ use aruna_workflow_contract::{
     encode_message,
 };
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 use crate::channel::Connection;
 use crate::transport::CoordinatorTransport;
@@ -103,10 +104,34 @@ impl PreflightPool {
             Err(_) => return Err(self.timed_out()),
         };
         worker.served += 1;
-        if worker.served < self.recycle_after {
-            self.idle().push(worker);
+        // Checked under the idle lock, so a shutdown that drained the pool sees every worker.
+        let closing = {
+            let mut idle = self.idle();
+            match (self.permits.is_closed(), worker.served < self.recycle_after) {
+                (true, _) => Some(worker),
+                (false, true) => {
+                    idle.push(worker);
+                    None
+                }
+                (false, false) => None,
+            }
+        };
+        if let Some(worker) = closing {
+            worker.connection.close().await;
         }
         result.map_err(WorkflowError::Refused)
+    }
+
+    /// Refuses new requests and ends every idle coordinator, waiting for each. A request in
+    /// flight ends its coordinator when it returns.
+    pub async fn shutdown(&self) {
+        self.permits.close();
+        let idle = std::mem::take(&mut *self.idle());
+        let mut closing = JoinSet::new();
+        for worker in idle {
+            closing.spawn(worker.connection.close());
+        }
+        closing.join_all().await;
     }
 
     /// Starts and greets a new coordinator within the request timeout.

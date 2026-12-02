@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,18 +12,39 @@ use aruna_compute::executor::ExecutorBackend;
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_workflow_contract::{CoordinatorMode, HostToCoordinator};
 use async_trait::async_trait;
+use tokio::task::JoinSet;
 
 use crate::channel::{Connection, FrameReader, FrameWriter};
 use crate::pool::PreflightPool;
 use crate::settings::WorkflowSettings;
-use crate::transport::{ContainerTransport, CoordinatorTransport, LocalBinary};
+use crate::transport::{AttemptGuard, ContainerTransport, CoordinatorTransport, LocalBinary};
 
 /// An open run or report session: each half of its channel locks on its own, so a send never
 /// waits for a pending receive. The guard ends the attempt with the last handle.
 struct Session {
     reader: tokio::sync::Mutex<FrameReader>,
     writer: tokio::sync::Mutex<FrameWriter>,
-    _guard: Mutex<Box<dyn Send>>,
+    guard: Mutex<Option<Box<dyn AttemptGuard>>>,
+}
+
+impl Session {
+    /// Asks the coordinator to stop unless a send holds the writer, then ends the attempt and
+    /// waits for it.
+    async fn end(&self) {
+        let guard = self
+            .guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Ok(mut writer) = self.writer.try_lock()
+            && let Err(error) = writer.send(&HostToCoordinator::Shutdown).await
+        {
+            tracing::debug!(%error, "the coordinator did not take the shutdown");
+        }
+        if let Some(guard) = guard {
+            guard.close().await;
+        }
+    }
 }
 
 /// Answers `Effect::Workflow` for the runner.
@@ -30,6 +52,8 @@ pub struct WorkflowRuntime {
     pool: PreflightPool,
     transport: Arc<dyn CoordinatorTransport>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Set by `shutdown` under the sessions lock; no session opens after it.
+    closed: AtomicBool,
     timeout: Duration,
 }
 
@@ -45,6 +69,7 @@ impl WorkflowRuntime {
             pool,
             transport,
             sessions: Mutex::new(HashMap::new()),
+            closed: AtomicBool::new(false),
             timeout: settings.request_timeout,
         }
     }
@@ -71,6 +96,21 @@ impl WorkflowRuntime {
         &self.pool
     }
 
+    /// Ends the preflight pool and every open session, waiting for their coordinators to end.
+    /// Later requests and opens are refused.
+    pub async fn shutdown(&self) {
+        let open: Vec<Arc<Session>> = {
+            let mut sessions = self.sessions();
+            self.closed.store(true, Ordering::SeqCst);
+            sessions.drain().map(|(_, session)| session).collect()
+        };
+        let mut closing = JoinSet::new();
+        for session in open {
+            closing.spawn(async move { session.end().await });
+        }
+        tokio::join!(self.pool.shutdown(), closing.join_all());
+    }
+
     async fn open(
         &self,
         session: String,
@@ -88,12 +128,22 @@ impl WorkflowRuntime {
                 seconds: self.timeout.as_secs(),
             })??;
         let (reader, writer, guard) = connection.into_parts();
-        let open = Session {
+        let open = Arc::new(Session {
             reader: tokio::sync::Mutex::new(reader),
             writer: tokio::sync::Mutex::new(writer),
-            _guard: Mutex::new(guard),
+            guard: Mutex::new(Some(guard)),
+        });
+        let replaced = {
+            let mut sessions = self.sessions();
+            match self.closed.load(Ordering::SeqCst) {
+                true => None,
+                false => Some(sessions.insert(session.clone(), open.clone())),
+            }
         };
-        let replaced = self.sessions().insert(session.clone(), Arc::new(open));
+        let Some(replaced) = replaced else {
+            open.end().await;
+            return Err(WorkflowError::Unavailable);
+        };
         if replaced.is_some() {
             tracing::warn!(%session, "a coordinator session was opened again; the old one ends");
         }

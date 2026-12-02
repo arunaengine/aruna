@@ -69,6 +69,8 @@ pub struct NodeResources {
     /// settings; listener assembly consumes this instead of rereading the
     /// environment.
     pub(crate) session_s3: Option<std::net::SocketAddr>,
+    /// The workflow runtime, whose coordinators the shutdown ends.
+    pub(crate) workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
     /// The bound loopback socket of query workers, served with the other listeners.
     pub(crate) query: Option<crate::startup::query::PendingQuery>,
     pub(crate) monitoring: Arc<MonitoringState>,
@@ -96,6 +98,7 @@ struct Acquired {
     task_queues: Option<TaskQueues>,
     usage_counters_rebuilt: bool,
     session_s3: Option<std::net::SocketAddr>,
+    workflow: Option<Arc<aruna_workflow::WorkflowRuntime>>,
     query: Option<crate::startup::query::PendingQuery>,
 }
 
@@ -122,6 +125,7 @@ impl Acquired {
             task_queues: None,
             usage_counters_rebuilt: false,
             session_s3: None,
+            workflow: None,
             query: None,
         }
     }
@@ -147,6 +151,7 @@ impl Acquired {
             nfs: None,
             https: None,
             query: None,
+            workflow: self.workflow,
             monitoring: self.monitoring,
             task_handle: self.task_handle,
             jobs_runtime: self.jobs_runtime,
@@ -189,6 +194,7 @@ impl Acquired {
                 .expect("acquisition builds the task queues"),
             usage_counters_rebuilt: self.usage_counters_rebuilt,
             session_s3: self.session_s3,
+            workflow: self.workflow,
             query: self.query,
             monitoring: self
                 .monitoring
@@ -551,6 +557,7 @@ async fn fill(
         .await
         .map_err(std::io::Error::other)?;
     acquired.session_s3 = compute.session_s3;
+    acquired.workflow = compute.workflow;
     let compute_handle = compute.registry;
     checkpoint(StartupStage::Compute)?;
     stopped(stop)?;

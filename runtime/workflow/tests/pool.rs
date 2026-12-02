@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use aruna_core::workflow::{WorkflowAnswer, WorkflowEffect, WorkflowError, WorkflowHost};
 use aruna_workflow::{
-    Attempt, Connection, CoordinatorTransport, WorkflowRuntime, WorkflowSettings,
+    Attempt, AttemptGuard, Connection, CoordinatorTransport, WorkflowRuntime, WorkflowSettings,
 };
 use aruna_workflow_contract::preflight::WorkflowSource;
 use aruna_workflow_contract::{
@@ -36,6 +36,8 @@ enum Script {
 struct Scripted {
     scripts: Mutex<Vec<Script>>,
     started: AtomicUsize,
+    /// Guards ended through `close` rather than a drop.
+    closed: Arc<AtomicUsize>,
 }
 
 impl Scripted {
@@ -46,6 +48,7 @@ impl Scripted {
         Arc::new(Self {
             scripts: Mutex::new(scripts),
             started: AtomicUsize::new(0),
+            closed: Arc::new(AtomicUsize::new(0)),
         })
     }
 }
@@ -132,17 +135,25 @@ impl CoordinatorTransport for Scripted {
         Ok(Attempt {
             reader: Box::pin(reader),
             writer: Box::pin(writer),
-            guard: Box::new(AbortOnDrop(task)),
+            guard: Box::new(AbortOnDrop(task, self.closed.clone())),
         })
     }
 }
 
-/// Ends the scripted coordinator with its channel, as a killed process would.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Ends the scripted coordinator with its channel, as a killed process would, and counts the
+/// guards ended through `close`.
+struct AbortOnDrop(tokio::task::JoinHandle<()>, Arc<AtomicUsize>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+impl AttemptGuard for AbortOnDrop {
+    fn close(self: Box<Self>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(()))
     }
 }
 
@@ -284,6 +295,47 @@ async fn drives_run_sessions() {
     };
     assert_eq!(runtime.serve(close).await, WorkflowAnswer::Closed(Ok(())));
     let gone = runtime.serve(receive()).await;
+    let unknown = WorkflowError::UnknownSession("run-1".into());
+    assert_eq!(gone, WorkflowAnswer::Received(Err(unknown)));
+}
+
+// A shutdown closes every idle preflight worker and open session through its guard, and the
+// runtime refuses later requests and opens.
+#[tokio::test]
+async fn shutdown_closes_workers() {
+    let transport = Scripted::new(&[]);
+    let runtime = WorkflowRuntime::new(transport.clone(), &settings(10));
+    let (first, second) = tokio::join!(
+        runtime.pool().request(request()),
+        runtime.pool().request(request())
+    );
+    assert_eq!((first, second), (Ok(tools(1)), Ok(tools(1))));
+    let open = |session: &str| WorkflowEffect::Open {
+        session: session.into(),
+        mode: CoordinatorMode::Run,
+        run_id: session.into(),
+        claim_token_digest: "digest".into(),
+    };
+    assert_eq!(
+        runtime.serve(open("run-1")).await,
+        WorkflowAnswer::Opened(Ok(()))
+    );
+    assert_eq!(transport.started.load(Ordering::SeqCst), 3);
+    runtime.shutdown().await;
+    assert_eq!(transport.closed.load(Ordering::SeqCst), 3);
+    let refused = runtime.pool().request(request()).await;
+    assert_eq!(refused, Err(WorkflowError::Unavailable));
+    let late = runtime.serve(open("run-2")).await;
+    assert_eq!(
+        late,
+        WorkflowAnswer::Opened(Err(WorkflowError::Unavailable))
+    );
+    assert_eq!(transport.closed.load(Ordering::SeqCst), 4);
+    let gone = runtime
+        .serve(WorkflowEffect::Receive {
+            session: "run-1".into(),
+        })
+        .await;
     let unknown = WorkflowError::UnknownSession("run-1".into());
     assert_eq!(gone, WorkflowAnswer::Received(Err(unknown)));
 }

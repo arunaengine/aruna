@@ -16,7 +16,10 @@ use kube::api::DynamicObject;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{EPOCH_ANNOTATION, GENERATION_ANNOTATION, ROLE_LABEL, STATE_ANNOTATION};
+use super::{
+    COORDINATOR_PREFIX, EPOCH_ANNOTATION, GENERATION_ANNOTATION, OWNER_ANNOTATION, ROLE_LABEL,
+    STATE_ANNOTATION,
+};
 use crate::executor::config::{KubedalCache, KubernetesConfig};
 use crate::executor::staging::StageLayout;
 use crate::executor::{digest_pinned, enforced_limit};
@@ -56,7 +59,12 @@ pub fn job_manifest(
         }
         .to_string(),
     );
-    let annotations = annotations(context, "active", layout, spec)?;
+    let mut annotations = annotations(context, "active", layout, spec)?;
+    if let Some(owner) = config.owner_node.as_ref()
+        && context.attempt.job_id.starts_with(COORDINATOR_PREFIX)
+    {
+        annotations.insert(OWNER_ANNOTATION.to_string(), owner.clone());
+    }
     let mut volumes = Vec::new();
     let mut mounts = Vec::new();
     let mut init = Vec::new();
@@ -1886,6 +1894,31 @@ mod tests {
             job.spec.unwrap().template.metadata.unwrap().labels.unwrap()["aruna-engine.org/network"],
             "task"
         );
+    }
+
+    // Only a workflow coordinator Job carries the owner node; other Jobs stay unmarked.
+    #[test]
+    fn stamps_coordinator_owner() {
+        let config = KubernetesConfig {
+            owner_node: Some("node-a".to_string()),
+            ..config()
+        };
+        let owner = |context: &FenceContext| {
+            let spec = TaskSpec::new(context.attempt.clone(), "registry.example/task:latest");
+            let layout = StageLayout::from_spec(&spec).unwrap();
+            let job = job_manifest(context, &spec, &config, &layout).unwrap();
+            job.metadata
+                .annotations
+                .unwrap()
+                .get(OWNER_ANNOTATION)
+                .cloned()
+        };
+        let coordinator = FenceContext {
+            attempt: AttemptRef::new("wf-01abc", 1),
+            ..context()
+        };
+        assert_eq!(owner(&coordinator), Some("node-a".to_string()));
+        assert_eq!(owner(&context()), None);
     }
 
     #[test]
