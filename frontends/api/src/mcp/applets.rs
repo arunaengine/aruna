@@ -123,6 +123,31 @@ fn payload<T: Serialize>(value: T) -> Result<Json<JsonPayload>, CallToolResult> 
     Ok(Json(JsonPayload(value)))
 }
 
+async fn applet_state(
+    server: &McpServer,
+    parts: &http::request::Parts,
+    tool_name: &str,
+    input: RevisionInput,
+    pause: bool,
+) -> Result<Json<JsonPayload>, CallToolResult> {
+    let auth = server
+        .checked(parts, tool_name, &input, Permission::WRITE)
+        .await?;
+    let body = wire::RevisionBody {
+        expected_revision: input.expected_revision,
+    };
+    let state = State(server.state.clone());
+    let auth = UnrestrictedAuth(auth);
+    let path = Path(input.applet_id);
+    let body = axum::Json(body);
+    let applet = match pause {
+        true => lifecycle::pause(state, auth, path, body).await,
+        false => lifecycle::resume(state, auth, path, body).await,
+    }
+    .map_err(server_error)?;
+    payload(applet.0)
+}
+
 pub(crate) fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
     McpServer::applet_router()
 }
@@ -495,21 +520,7 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RevisionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = self
-            .checked(&parts, "applet_pause", &input, Permission::WRITE)
-            .await?;
-        let body = wire::RevisionBody {
-            expected_revision: input.expected_revision,
-        };
-        let applet = lifecycle::pause(
-            State(self.state.clone()),
-            UnrestrictedAuth(auth),
-            Path(input.applet_id),
-            axum::Json(body),
-        )
-        .await
-        .map_err(server_error)?;
-        payload(applet.0)
+        applet_state(self, &parts, "applet_pause", input, true).await
     }
 
     #[tool(
@@ -525,20 +536,6 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RevisionInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = self
-            .checked(&parts, "applet_resume", &input, Permission::WRITE)
-            .await?;
-        let body = wire::RevisionBody {
-            expected_revision: input.expected_revision,
-        };
-        let applet = lifecycle::resume(
-            State(self.state.clone()),
-            UnrestrictedAuth(auth),
-            Path(input.applet_id),
-            axum::Json(body),
-        )
-        .await
-        .map_err(server_error)?;
-        payload(applet.0)
+        applet_state(self, &parts, "applet_resume", input, false).await
     }
 }
