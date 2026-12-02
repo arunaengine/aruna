@@ -8,7 +8,7 @@ use crate::auth::RealmAuth;
 use crate::error::ServerResult;
 use crate::routes::execution::workflow::run_wire::TaskLogQuery;
 use crate::routes::execution::workflow::wire::WorkflowQuery;
-use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, versions};
+use crate::routes::execution::workflow::{plan, registry, reports, runs, tasks, tools, versions};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use axum::extract::{Path, Query, State};
 use rmcp::Json;
@@ -68,6 +68,65 @@ pub struct TaskInput {
     /// For `read_task_logs`: the byte offset to read from, 0 when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct VersionBodyInput {
+    /// The workflow's bare 26-character ULID, from `list_workflows` or `create_workflow`.
+    pub workflow_id: String,
+    /// The JSON body of POST /compute/workflows/{workflow_id}/versions; the tool description
+    /// names its fields.
+    pub body: JsonPayload,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ListRunsInput {
+    /// Optional filter: only this group's runs, as its bare 26-character ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// Optional filter on the run state, such as `running`, `succeeded` or `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Optional filter: only runs of this workflow, as its bare 26-character ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<String>,
+    /// Optional filter: only runs this automation started, as its bare 26-character ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation_id: Option<String>,
+    /// Optional filter: only runs this automation firing started, as its bare ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firing_id: Option<String>,
+    /// The `next_cursor` of the page before; omit it for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Runs per page, 50 when left out, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ListToolsInput {
+    /// Optional filter: only this group's tools, as its bare 26-character ULID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// Optional filter: a workflow language, `container` or `other`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Optional filter: an EDAM format a port of the tool takes or gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    /// Optional filter: `curated`, `imported` or `unchecked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation: Option<String>,
+    /// Optional words of the tool's id, title or description, in any case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    /// The `next_cursor` of the page before; omit it for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Tools per page, 50 when left out, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
 }
 
 pub(crate) fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
@@ -292,15 +351,147 @@ impl McpServer {
         let path = Path((input.run_id, input.task_id));
         payload(tasks::task_logs(self.handler_state(), RealmAuth(auth), path, Query(query)).await)
     }
+
+    #[tool(
+        description = "List the workflow runs the caller may read, newest first, with run_id, group, workflow, version, state, node and times. Optional filters narrow by group, state, workflow, automation or automation firing; pass the answer's next_cursor as cursor for the next page. Read one run with get_workflow_run.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn list_workflow_runs(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<ListRunsInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(&parts, "list_workflow_runs", &input, Permission::READ)
+            .await?;
+        let query = Query(query_of(&input)?);
+        payload(runs::list_runs(self.handler_state(), RealmAuth(auth), query).await)
+    }
+
+    #[tool(
+        description = "List the tools of the workflow tool catalog the caller may read: tool_id, version, title, language, group, curation, image and the input and output ports. Without group_id every group the caller reads is listed. Optional filters narrow by language, EDAM format, curation and words; pass the answer's next_cursor as cursor for the next page.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn list_workflow_tools(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<ListToolsInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(&parts, "list_workflow_tools", &input, Permission::READ)
+            .await?;
+        let query = Query(query_of(&input)?);
+        payload(tools::list_tools(self.handler_state(), RealmAuth(auth), query).await)
+    }
+
+    #[tool(
+        description = "Store a new workflow with its first version in a group. The body is that of POST /compute/workflows: group_id, name, optionally description, language and visibility (`group` or `public`), and one source: uwe_yaml, upload (entrypoint and files with path and content), objects (bucket, prefix or keys, entrypoint) or git (url, revision, path, entrypoint). Check the source with validate_workflow first. Answers workflow_id and version.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn create_workflow(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<BodyInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(&parts, "create_workflow", &input, Permission::WRITE)
+            .await?;
+        let body = axum::Json(body_of(input.body)?);
+        let created = registry::create_workflow(self.handler_state(), RealmAuth(auth), body);
+        payload(created.await.map(|(_, body)| body))
+    }
+
+    #[tool(
+        description = "Publish a new version of an existing workflow from a new source. The body is that of POST /compute/workflows/{workflow_id}/versions: one source as for create_workflow (uwe_yaml, upload, objects or git) of the workflow's language, and an optional message. Answers the new version number; earlier versions stay as they are.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn publish_workflow_version(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<VersionBodyInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(
+                &parts,
+                "publish_workflow_version",
+                &input,
+                Permission::WRITE,
+            )
+            .await?;
+        let body = axum::Json(body_of(input.body)?);
+        let path = Path(input.workflow_id);
+        let created = versions::create_version(self.handler_state(), RealmAuth(auth), path, body);
+        payload(created.await.map(|(_, body)| body))
+    }
+
+    #[tool(
+        description = "Resume an ended workflow run whose coordinator node became unreachable: a new run of the same lineage starts on this node and reuses the cached results of finished tasks. Only the run's owner or a realm admin may resume it. Answers the new queued run; follow it with get_workflow_run.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn resume_workflow_run(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<RunInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(&parts, "resume_workflow_run", &input, Permission::WRITE)
+            .await?;
+        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
+        let path = Path(input.run_id);
+        let resumed = runs::resume_run(self.handler_state(), RealmAuth(auth), bearer, path);
+        payload(resumed.await.map(|(_, body)| body))
+    }
+
+    #[tool(
+        description = "Repeat an ended workflow run: a new run of the same lineage starts with the same workflow version, values, inputs and output, and every task runs again without reusing earlier results. Answers the new queued run; follow it with get_workflow_run.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn repeat_workflow_run(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        Parameters(input): Parameters<RunInput>,
+    ) -> ToolResult {
+        let auth = self
+            .checked(&parts, "repeat_workflow_run", &input, Permission::WRITE)
+            .await?;
+        let bearer = axum::extract::Extension(super::compute::request_bearer(&parts));
+        let path = Path(input.run_id);
+        let repeated = runs::repeat_run(self.handler_state(), RealmAuth(auth), bearer, path);
+        payload(repeated.await.map(|(_, body)| body))
+    }
 }
 
 impl McpServer {
-    fn handler_state(&self) -> State<std::sync::Arc<crate::server::state::ServerState>> {
+    pub(super) fn handler_state(&self) -> State<std::sync::Arc<crate::server::state::ServerState>> {
         State(self.state.clone())
     }
 
     /// The caller, once the realm deny policies allow the tool; the handler checks the rest.
-    async fn checked<T: Serialize>(
+    pub(super) async fn checked<T: Serialize>(
         &self,
         parts: &http::request::Parts,
         tool: &str,
@@ -319,6 +510,12 @@ impl McpServer {
 /// The REST body a tool passes on, refused with the route's own field names.
 fn body_of<T: DeserializeOwned>(body: JsonPayload) -> Result<T, CallToolResult> {
     serde_json::from_value(body.0).map_err(|error| bad_request(format!("body: {error}")))
+}
+
+/// The input read as the matching REST query, refused with the query's own field names.
+fn query_of<Q: DeserializeOwned>(input: &impl Serialize) -> Result<Q, CallToolResult> {
+    let value = serde_json::to_value(input).map_err(internal_error)?;
+    serde_json::from_value(value).map_err(bad_request)
 }
 
 fn value<T: Serialize>(
