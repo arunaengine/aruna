@@ -77,7 +77,8 @@ pub struct EmailProfileRequest {
     pub tls: TlsMode,
     /// SMTP login; sent together with `password`, or alone to keep the stored password.
     pub username: Option<String>,
-    /// Never returned or logged. Missing keeps the stored password while `username` is unchanged.
+    /// Never returned or logged. Missing keeps the stored password while `username`, `host`,
+    /// `port` and `tls` are unchanged.
     pub password: Option<String>,
     /// Sender of every notification email, such as `Aruna <aruna@example.org>`.
     pub from: String,
@@ -190,14 +191,16 @@ management node serves the call and every other node relays it to one.
 **Behavior**
 - Replaces the profile with a new revision. Nodes fetch a new password on their next email.
 - `username` and `password` come together. A missing `password` keeps the stored one while the
-  username is unchanged; a new or changed username needs a password.
+  username, host, port and TLS mode are unchanged; a new or changed username or mail server needs
+  a password.
 - The password is sealed in the realm vault with a key every holder of the realm signing key
   can derive. Server nodes fetch it from a management node and cache it.
 - Nodes that held the password, removed nodes and former management nodes included, keep what
   they had: change the password at the mail provider to revoke it.
 
 **Errors**
-- 400 when the host or sender address is invalid, or a password comes without a username."#,
+- 400 when the host or sender address is invalid, a password comes without a username, or a new
+  or changed username or mail server comes without a password."#,
     request_body(content = EmailProfileRequest, example = json!({
         "host": "smtp.example.org", "port": 587, "tls": "starttls",
         "username": "aruna", "password": "app-password", "from": "Aruna <aruna@example.org>"
@@ -205,7 +208,7 @@ management node serves the call and every other node relays it to one.
     responses(
         (status = 200, description = "The stored profile, without the password", body = EmailProfileView,
             example = json!({"host": "smtp.example.org", "port": 587, "tls": "starttls", "username": "aruna", "from": "Aruna <aruna@example.org>", "has_password": true, "revision": "01JBX7Y3S5M3Q8Y1V9K2T4R6P0", "changed_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1@realm", "changed_at_ms": 1762160400000u64})),
-        (status = 400, description = "Invalid host or sender, a password without username, or a changed username without password", body = ErrorResponse),
+        (status = 400, description = "Invalid host or sender, a password without username, or a changed username or mail server without password", body = ErrorResponse),
         (status = 403, description = "Caller is not a realm config admin", body = ErrorResponse),
         (status = 404, description = "This node holds no configuration document for its realm", body = ErrorResponse),
         (status = 409, description = "Another update of the realm configuration won the race; retry", body = ErrorResponse),

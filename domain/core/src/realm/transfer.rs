@@ -12,6 +12,7 @@ use url::Url;
 use crate::calls::IoError;
 use crate::federation::{FederationError, RealmDescriptor, Signable, Signed, valid_federation_url};
 use crate::handoff::{HANDOFF_SKEW_SECS, descriptor_digest, secret_nonce};
+use crate::id::NodeId;
 use crate::structs::identity::realm::RealmId;
 use crate::types::GroupId;
 use crate::user::id::UserId;
@@ -24,6 +25,8 @@ pub const MAX_TRANSFER_SECS: u64 = 24 * 3600;
 /// Where the destination realm stores the import: payload bucket and prefix, metadata path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportDestination {
+    /// The node that issued the intent and holds the bucket; buckets are node-local.
+    pub node_id: NodeId,
     pub group_id: GroupId,
     pub bucket: String,
     /// Normalized: no leading or trailing slash.

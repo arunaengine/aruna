@@ -502,3 +502,76 @@ async fn purge_keeps_pinned() {
     };
     assert!(!message.contains("6.0"), "{message}");
 }
+
+/// Drops the bucket's queued copies to the peer, as once they were sent; a rename waits for them.
+async fn copies_sent(node: &Node) {
+    use aruna_core::events::{Event, StorageEvent};
+    use aruna_core::structs::storage::replication_queue::queued_prefixes;
+    let context = node.state.get_ctx();
+    for (space, prefix) in queued_prefixes(BUCKET).unwrap() {
+        let list = StorageEffect::Iter {
+            key_space: space.to_string(),
+            prefix: Some(prefix.into()),
+            start: None,
+            limit: 10_000,
+            txn_id: None,
+        };
+        let listed = context.storage_handle.send_storage_effect(list).await;
+        let Event::Storage(StorageEvent::IterResult { values, .. }) = listed else {
+            panic!("the copy queue is listed: {listed:?}");
+        };
+        let deletes = (values.into_iter())
+            .map(|(key, _)| (space.to_string(), key))
+            .collect();
+        let delete = StorageEffect::BatchDelete {
+            deletes,
+            txn_id: None,
+        };
+        context.storage_handle.send_storage_effect(delete).await;
+    }
+}
+
+#[tokio::test]
+async fn rename_keeps_pinned() {
+    use crate::auth::UnrestrictedAuth;
+    use crate::routes::storage::rename::{RenameRequest, rename_keys};
+
+    let node = node_state().await;
+    store(&node, "db/a.fasta", ">a").await;
+    store(&node, "other/c.fasta", ">c").await;
+    let doi = "https://doi.org/10.5281/zenodo.1";
+    let release = publish(&node, &node.owner, request(doi)).await.unwrap();
+    copies_sent(&node).await;
+    let pinned = origin(&node, "db/a.fasta").await.version_id;
+    let rename = |from: &str, to: &str, key: &str| {
+        rename_keys(
+            State(node.state.clone()),
+            UnrestrictedAuth(node.owner.clone()),
+            Path(BUCKET.to_string()),
+            Json(RenameRequest {
+                from: from.to_string(),
+                to: to.to_string(),
+                keys: vec![key.to_string()],
+            }),
+        )
+    };
+
+    let refused = rename("db/", "moved/", "db/a.fasta").await;
+    let Err(ServerError::Conflict(message)) = refused else {
+        panic!("a pinned version keeps its key: {refused:?}");
+    };
+    assert!(message.contains("pinned by a release"), "{message}");
+    // The key, its pinned version and the release stay as they were.
+    let kept = origin(&node, "db/a.fasta").await;
+    assert_eq!(kept.version_id, pinned);
+    assert_eq!(kept.releases.len(), 1);
+    let listed = files(&node, &node.owner, &release.version_id, params(None, None))
+        .await
+        .unwrap();
+    assert_eq!(listed.files[0].key, "db/a.fasta");
+    assert_eq!(listed.files[0].version_id, pinned);
+
+    // A key no release pins still moves.
+    let Json(moved) = rename("other/", "moved/", "other/c.fasta").await.unwrap();
+    assert_eq!(moved.items[0].to, "moved/c.fasta");
+}

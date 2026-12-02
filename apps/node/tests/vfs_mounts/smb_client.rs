@@ -25,6 +25,7 @@ pub(crate) const DELETE: u32 = 0x0001_0000;
 pub(crate) const WRITER: u32 = READ_DATA | WRITE_DATA | READ_ATTRIBUTES | DELETE;
 pub(crate) const FILE_OPEN: u32 = 1;
 pub(crate) const FILE_CREATE: u32 = 2;
+pub(crate) const FILE_OPEN_IF: u32 = 3;
 pub(crate) const DIRECTORY: u32 = 0x0000_0001;
 pub(crate) const NOT_DIRECTORY: u32 = 0x0000_0040;
 /// The largest READ or WRITE payload one credit pays for.

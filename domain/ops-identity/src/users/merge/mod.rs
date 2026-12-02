@@ -217,6 +217,8 @@ enum MergeState {
     Cutoff,
     /// The cutoff of a merge, written first inside the merge transaction.
     JoinedCutoff,
+    /// The merged account's vault, read again after the cutoff inside the merge transaction.
+    RecheckVault,
     ReadDocuments,
     ScanGroups,
     ReadDetails,
@@ -274,6 +276,8 @@ pub struct MergeUsersOperation {
     pages: PrefixPages,
     revocation: Option<Revocation>,
     marks: Option<DueMarks>,
+    /// Payload digests of the merged account's vault that the checks found on the survivor.
+    vault: Vec<[u8; 32]>,
     now_ms: u64,
     ids: IdMint,
 }
@@ -294,6 +298,7 @@ impl MergeUsersOperation {
             pages: PrefixPages::new(AUTH_KEYSPACE, Vec::new(), SCAN_PAGE),
             revocation: None,
             marks: None,
+            vault: Vec::new(),
             now_ms: 0,
             ids: IdMint::default(),
         }
@@ -389,6 +394,7 @@ impl MergeUsersOperation {
         self.state = MergeState::Transaction;
         let write = Self {
             phase: Phase::Write,
+            vault: self.vault.clone(),
             ..Self::new(self.config.clone())
         };
         Next::Call(IoCall::child(write))
@@ -638,6 +644,7 @@ impl MergeUsersOperation {
                 if !merged.iter().all(|digest| held.contains(digest)) {
                     return Err(MergeError::VaultPresent);
                 }
+                self.vault = merged;
                 Ok(self.transaction())
             }
             (MergeState::Cutoff, result) => {
@@ -671,6 +678,17 @@ impl MergeUsersOperation {
                     .outcome()
                     .and_then(|revoked| revoked.result())
                     .map_err(cutoff)?;
+                self.state = MergeState::RecheckVault;
+                let token = self.config.merged_token.clone();
+                Ok(Next::Call(self.read_vault(self.merged_id(), token)))
+            }
+            (MergeState::RecheckVault, IoResult::Event(event)) => {
+                // A device of the merged account may have saved since the checks; its new
+                // payload would be stranded once the account is deactivated.
+                let held = Self::vault_held(*event)?;
+                if !held.iter().all(|digest| self.vault.contains(digest)) {
+                    return Err(MergeError::VaultPresent);
+                }
                 Ok(self.read_documents())
             }
             (MergeState::ReadDocuments, IoResult::Values(values)) => self.accept_documents(values),

@@ -1,5 +1,5 @@
 //! SMB 3.1.1 mounts end to end: streamed writes published by FLUSH, renames and deletes (also
-//! create-time delete-on-close) that keep implicit parents, locks, and S3 key revocation.
+//! create-time delete-on-close) keeping implicit parents, locks, case collisions, key revocation.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -8,7 +8,7 @@ use std::future::Future;
 use aruna_smb::messages::{LOCK_EXCLUSIVE, LOCK_IMMEDIATE, LOCK_UNLOCK};
 use aruna_smb::status;
 
-use super::smb_client::{DELETE, DIRECTORY, FILE_CREATE, FILE_OPEN, NOT_DIRECTORY};
+use super::smb_client::{DELETE, DIRECTORY, FILE_CREATE, FILE_OPEN, FILE_OPEN_IF, NOT_DIRECTORY};
 use super::smb_client::{READ_ATTRIBUTES, READ_DATA, SmbClient, WRITER};
 use super::{BUCKET, Mounts};
 use crate::shared::{TestResult, WAIT_CAP, wait_until};
@@ -102,6 +102,45 @@ async fn roundtrip_steps(mounts: &Mounts) -> TestResult<()> {
         mounts.missing("target.bin").await,
         "the delete-on-close removed the object"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn smb_ambiguous_spelling() -> TestResult<()> {
+    let mounts = Mounts::start(true, None).await?;
+    let result = spelling_steps(&mounts).await;
+    mounts.shutdown().await;
+    result
+}
+
+/// Two S3 keys that differ only in case leave a third SMB spelling nothing to open or create,
+/// while each exact spelling still opens its own object.
+async fn spelling_steps(mounts: &Mounts) -> TestResult<()> {
+    let address = mounts.smb.ok_or("no SMB listener")?;
+    mounts.put("Notes.txt", b"first").await?;
+    mounts.put("NOTES.TXT", b"second").await?;
+    let mut client = SmbClient::login(address, &mounts.keys, BUCKET).await?;
+    let folded = client
+        .create("notes.txt", WRITER, FILE_OPEN_IF, NOT_DIRECTORY)
+        .await?;
+    assert_eq!(
+        folded.status(),
+        status::NAME_COLLISION,
+        "an ambiguous spelling collides"
+    );
+    let listed = mounts.s3.list_objects_v2().bucket(BUCKET).send().await?;
+    let keys: Vec<&str> = (listed.contents().iter())
+        .filter_map(|object| object.key())
+        .collect();
+    assert_eq!(keys, ["NOTES.TXT", "Notes.txt"], "no third key was created");
+    for (name, data) in [("Notes.txt", &b"first"[..]), ("NOTES.TXT", &b"second"[..])] {
+        let file = client
+            .open(name, WRITER, FILE_OPEN_IF, NOT_DIRECTORY)
+            .await?;
+        assert_eq!(client.read_all(file, data.len()).await?, data);
+        client.close(file).await?;
+        assert_eq!(mounts.get(name).await?, data);
+    }
     Ok(())
 }
 

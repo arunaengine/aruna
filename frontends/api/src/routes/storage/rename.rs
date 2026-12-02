@@ -11,8 +11,9 @@ use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
 use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::bucket_permission_path;
-use aruna_ops_data::s3::bucket::checked_rename::AuthorizedRenameOperation;
 use aruna_ops_data::s3::bucket::rename::{RenameError, RenameInput, RenameItem, RenamePlan};
+use aruna_ops_data::transfer::pinned::PinnedError;
+use aruna_ops_data::transfer::rename::{AuthorizedRenameError, AuthorizedRenameOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -105,6 +106,18 @@ impl From<RenameError> for ServerError {
                 ServerError::Conflict("the bucket changed during the rename; try again".to_string())
             }
             other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<AuthorizedRenameError> for ServerError {
+    fn from(error: AuthorizedRenameError) -> Self {
+        match error {
+            AuthorizedRenameError::Rename(error) => error.into(),
+            AuthorizedRenameError::Pinned(error @ PinnedError::Unchecked(_)) => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
+            AuthorizedRenameError::Pinned(error) => ServerError::Conflict(error.to_string()),
         }
     }
 }
@@ -248,6 +261,8 @@ pub async fn preview_rename(
   sending the same rename again changes nothing.
 - A concurrent upload, delete or import of a selected key makes the rename fail without changes.
   An open multipart upload to an old or new key is a conflict.
+- A release keeps the versions it pins under their keys, so a rename of a key with a pinned
+  version answers 409. When the releases of the bucket cannot all be checked, it answers 503.
 - The rename is node-local; buckets on other nodes are not changed.
 
 **Limits**
@@ -280,7 +295,8 @@ pub async fn preview_rename(
         (status = 400, description = "Invalid folders, or keys outside `from`, repeated or too many", body = ErrorResponse),
         (status = 403, description = "No WRITE on the group admin path, the bucket or a key, or a restricted token", body = ErrorResponse),
         (status = 404, description = "Bucket not found on this node", body = ErrorResponse),
-        (status = 409, description = "A key has a conflict, or the bucket cannot be renamed now", body = ErrorResponse)
+        (status = 409, description = "A key has a conflict, a release pins a version of a key, or the bucket cannot be renamed now", body = ErrorResponse),
+        (status = 503, description = "The releases of the bucket could not all be checked", body = ErrorResponse)
     ),
     security(("bearer_auth" = []))
 )]
@@ -292,7 +308,8 @@ pub async fn rename_keys(
 ) -> ServerResult<Json<RenameResponse>> {
     let (auth, group_id) = authorize(&state, auth, &bucket).await?;
     let folders = (request.from, request.to);
-    let input = rename_input(&state, group_id, &bucket, folders, Some(request.keys));
+    let keys = Some(request.keys);
+    let input = rename_input(&state, group_id, &bucket, folders, keys);
     let plan = drive(
         AuthorizedRenameOperation::new(&auth, input),
         &state.get_ctx(),

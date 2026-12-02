@@ -2,10 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 use super::*;
-use crate::s3::bucket::checked_rename::AuthorizedRenameOperation;
 use crate::tests::calls::record_node as node;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
+use aruna_core::keyspaces::BUCKET_RELEASE_KEYSPACE;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::backend_import::{ExternalObject, object_key};
 use aruna_core::structs::storage::blob::{
@@ -31,7 +31,7 @@ pub(crate) fn rule() -> BackendImport {
     crate::testing::import_rule()
 }
 
-fn input(from: &str, to: &str, keys: Option<Vec<&str>>, apply: bool) -> RenameInput {
+pub(crate) fn input(from: &str, to: &str, keys: Option<Vec<&str>>, apply: bool) -> RenameInput {
     RenameInput {
         realm_id: realm(),
         node_id: node(4),
@@ -502,44 +502,6 @@ pub(crate) async fn access(context: &DriverContext) -> AuthContext {
 }
 
 #[tokio::test]
-async fn refuses_denied_keys() {
-    let (_directory, context) = setup().await;
-    let auth = access(&context).await;
-    let (v1, v2) = (Ulid::from_parts(10, 1), Ulid::from_parts(11, 1));
-    object(&context, "a/x", &[v1], false).await;
-    object(&context, "secret/y", &[v2], false).await;
-
-    let open = drive(
-        AuthorizedRenameOperation::new(&auth, input("a/", "b/", None, false)),
-        &context,
-    )
-    .await;
-    assert_eq!(open.unwrap().items.len(), 1);
-    // A denied old key or new key refuses the preview and the rename, and nothing moves.
-    let cases = [
-        input("", "archive/", None, false),
-        input("secret/", "open/", Some(vec!["secret/y"]), true),
-        input("a/", "secret/", None, false),
-        input("a/", "secret/", Some(vec!["a/x"]), true),
-    ];
-    for case in cases {
-        let result = drive(
-            AuthorizedRenameOperation::new(&auth, case.clone()),
-            &context,
-        )
-        .await;
-        assert_eq!(result, Err(RenameError::Forbidden), "{case:?}");
-    }
-    for key in ["a/x", "secret/y"] {
-        assert!(
-            get(&context, BLOB_HEAD_KEYSPACE, head_key(key))
-                .await
-                .is_some()
-        );
-    }
-}
-
-#[tokio::test]
 async fn refuses_nested_parts() {
     let (_directory, context) = setup().await;
     let head = CurrentVersionPointer::new(Ulid::from_parts(10, 1))
@@ -949,4 +911,113 @@ fn replicating_bucket_refused() {
         operation.next(related),
         Err(RenameError::Conflict(_))
     ));
+}
+
+/// Steps the rename of `a/x` with `versions`, the last one current, up to its release read or move.
+fn to_releases(
+    versions: &[Ulid],
+    fence: Option<RenameReleaseFence>,
+) -> (RenameKeysOperation, RenameTurn) {
+    let op = RenameKeysOperation::new(input("a/", "b/", Some(vec!["a/x"]), true));
+    let mut operation = match fence {
+        Some(fence) => op.with_release_fence(fence),
+        None => op,
+    };
+    assert!(matches!(
+        operation.first(),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    assert!(matches!(
+        operation.next(guarded(Ok(()))),
+        Ok(Next::Call(IoCall::Read(_)))
+    ));
+    let mut turn = operation.next(bucket_rows(Some(plain_bucket(group())), None));
+    let head = CurrentVersionPointer::new(*versions.last().unwrap());
+    let head = Value::from(head.to_bytes().unwrap());
+    loop {
+        if operation.state == RenameState::Releases
+            || matches!(turn, Ok(Next::Call(IoCall::Delete(_))) | Err(_))
+        {
+            return (operation, turn);
+        }
+        let scanned = operation.scan.as_ref().map(|scan| scan.kind);
+        let result = match turn {
+            Ok(Next::Call(IoCall::Page { .. })) if scanned == Some(ScanKind::Versions(0)) => {
+                let rows = (versions.iter())
+                    .map(|id| {
+                        let row = version(1).to_bytes().unwrap();
+                        (Key::from(version_key("a/x", *id)), Value::from(row))
+                    })
+                    .collect();
+                IoResult::Page { rows, next: None }
+            }
+            Ok(Next::Call(IoCall::Page { .. })) => IoResult::Page {
+                rows: Vec::new(),
+                next: None,
+            },
+            Ok(Next::Call(IoCall::Read(_))) if operation.state == RenameState::Heads => {
+                IoResult::Values(vec![Some(head.clone()), None, None, None])
+            }
+            Ok(Next::Call(IoCall::Read(reads))) => IoResult::Values(vec![None; reads.len()]),
+            other => panic!("unexpected turn before the release check: {other:?}"),
+        };
+        turn = operation.next(result);
+    }
+}
+
+#[test]
+fn release_fence_checked() {
+    let (old, current) = (Ulid::from_parts(10, 1), Ulid::from_parts(11, 1));
+    let marker: Key = release_marker(BUCKET).into();
+
+    // Unfenced rename checks the bucket release marker row and stops when present.
+    let (mut op, turn) = to_releases(&[old, current], None);
+    let Ok(Next::Call(IoCall::Read(reads))) = turn else {
+        panic!("expected release marker read: {turn:?}");
+    };
+    assert_eq!(
+        reads,
+        vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker.clone())]
+    );
+    assert!(matches!(
+        op.next(IoResult::Values(vec![Some(Value::from(vec![1]))])),
+        Err(RenameError::Conflict(_))
+    ));
+    let (mut op, _) = to_releases(&[old, current], None);
+    assert!(matches!(
+        op.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(IoCall::Delete(_)))
+    ));
+
+    // Fenced rename proceeds when guards match and every moved version was checked.
+    let checked = BTreeSet::from([("a/x".to_string(), old), ("a/x".to_string(), current)]);
+    let guard = (BUCKET_RELEASE_KEYSPACE.to_string(), marker.clone(), None);
+    let fence = RenameReleaseFence {
+        guards: vec![guard],
+        checked: checked.clone(),
+    };
+    let (mut op, turn) = to_releases(&[old, current], Some(fence.clone()));
+    let Ok(Next::Call(IoCall::Read(reads))) = turn else {
+        panic!("expected guarded release read: {turn:?}");
+    };
+    assert_eq!(reads, vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker)]);
+    assert!(matches!(
+        op.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(IoCall::Delete(_)))
+    ));
+
+    // A release published since the check changed the marker: nothing moves.
+    let (mut op, _) = to_releases(&[old, current], Some(fence.clone()));
+    assert!(matches!(
+        op.next(IoResult::Values(vec![Some(Value::from(vec![1]))])),
+        Err(RenameError::Conflict(_))
+    ));
+
+    // A moved version absent from the fence stops before deleting anything.
+    let partial = RenameReleaseFence {
+        guards: fence.guards,
+        checked: BTreeSet::from([("a/x".to_string(), current)]),
+    };
+    let (_, turn) = to_releases(&[old, current], Some(partial));
+    assert!(matches!(turn, Err(RenameError::Conflict(_))));
 }

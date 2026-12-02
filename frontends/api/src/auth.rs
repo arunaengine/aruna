@@ -74,15 +74,31 @@ pub struct OidcIdentity {
     pub verified_email: Option<String>,
 }
 
+/// Unverified claims that pick the provider; `validate` checks the token against it afterwards.
 #[derive(Debug, Clone)]
 pub struct OidcTokenSelector {
     pub issuer: String,
     pub audience: Vec<String>,
+    pub authorized_party: Option<String>,
 }
 
 impl OidcTokenSelector {
     pub fn matches_audience(&self, expected: &str) -> bool {
         self.audience.iter().any(|value| value == expected)
+    }
+
+    /// The provider for this token. Among several clients of one issuer that the token's
+    /// audience names, the one its `azp` names wins over configuration order.
+    pub fn select_provider<'a>(
+        &self,
+        providers: &'a [OidcProviderConfig],
+    ) -> Option<&'a OidcProviderConfig> {
+        let mut matching = providers.iter().filter(|provider| {
+            provider.issuer == self.issuer && self.matches_audience(&provider.audience)
+        });
+        let named = (matching.clone())
+            .find(|provider| self.authorized_party.as_deref() == Some(provider.audience.as_str()));
+        named.or_else(|| matching.next())
     }
 }
 
@@ -176,6 +192,7 @@ impl OidcValidator {
                 OidcAudience::Single(value) => vec![value],
                 OidcAudience::Multiple(values) => values,
             },
+            authorized_party: claims.azp,
         })
     }
 

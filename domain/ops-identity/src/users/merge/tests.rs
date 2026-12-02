@@ -415,6 +415,15 @@ fn writer(config: MergeUsersConfig) -> MergeUsersOperation {
 
 /// Answers the cutoff folded into the merge transaction, with `realm` as the realm config.
 fn cut_off(operation: &mut MergeUsersOperation, realm: Option<Value>) -> Turn {
+    let turn = staged_cutoff(operation, realm);
+    if operation.state != MergeState::RecheckVault {
+        return turn;
+    }
+    operation.next(vault(Ok(Vec::new())))
+}
+
+/// Answers the cutoff only, up to the vault read that follows it.
+fn staged_cutoff(operation: &mut MergeUsersOperation, realm: Option<Value>) -> Turn {
     let mut config = Some(read(vec![realm, None]));
     let mut turn = operation.first();
     while operation.state == MergeState::JoinedCutoff {
@@ -430,6 +439,41 @@ fn cut_off(operation: &mut MergeUsersOperation, realm: Option<Value>) -> Turn {
         turn = operation.next(result);
     }
     turn
+}
+
+#[test]
+fn late_save_refused() {
+    // The checks found payload 1 on the survivor; a device of the merged account then saved
+    // payload 5, acknowledged before the cutoff reached the holders.
+    let (checked, _) = vaults([1u8; 32], [1u8; 32]);
+    assert_eq!(checked.vault, vec![[1u8; 32]]);
+    let mut realm = RealmConfigDocument::new(REALM, Vec::new(), 3);
+    realm.ensure_node(node(), RealmNodeKind::Management);
+    let realm_bytes: Option<Value> = Some(realm.to_bytes(&actor(id(1))).unwrap().into());
+    let staged = |vault: Vec<[u8; 32]>| {
+        let mut operation = MergeUsersOperation {
+            vault,
+            ..writer(config(id(1), id(2)))
+        };
+        let turn = staged_cutoff(&mut operation, realm_bytes.clone());
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(operation.state, MergeState::RecheckVault);
+        operation
+    };
+
+    let mut operation = staged(checked.vault.clone());
+    let late = operation.next(vault(Ok(vec![[1u8; 32], [5u8; 32]])));
+    assert_eq!(late.err(), Some(MergeError::VaultPresent));
+
+    // A first save after the checks found no vault is refused the same way.
+    let mut operation = staged(Vec::new());
+    let late = operation.next(vault(Ok(vec![[5u8; 32]])));
+    assert_eq!(late.err(), Some(MergeError::VaultPresent));
+
+    let mut operation = staged(checked.vault);
+    let unchanged = operation.next(vault(Ok(vec![[1u8; 32]])));
+    assert!(matches!(unchanged, Ok(Next::Call(IoCall::Read(_)))));
+    assert_eq!(operation.state, MergeState::ReadDocuments);
 }
 
 #[test]

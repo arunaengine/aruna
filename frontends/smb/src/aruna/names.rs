@@ -56,6 +56,22 @@ pub(super) fn resume_of(cursor: Option<&str>) -> Result<ListResume, BackendError
     sealed.map(ListResume::Sealed).ok_or(BackendError::Invalid)
 }
 
+/// The entry among the case-insensitive matches of `wanted` that it names. Several spellings
+/// refuse with a collision, so no create adds one more beside them.
+pub(super) fn pick_child(
+    wanted: &str,
+    alike: Vec<VfsEntry>,
+) -> Result<Option<VfsEntry>, BackendError> {
+    let names = alike.iter().map(|entry| entry.name.as_str());
+    match resolve_name(wanted, names, VfsProtocol::Smb) {
+        Resolved::Exact(name) | Resolved::Folded(name) => {
+            Ok(alike.into_iter().find(|entry| entry.name == name))
+        }
+        Resolved::Ambiguous => Err(BackendError::Exists),
+        Resolved::Missing => Ok(None),
+    }
+}
+
 fn root_entry() -> VfsEntry {
     VfsEntry {
         name: String::new(),
@@ -89,7 +105,7 @@ impl ArunaSmbBackend {
     }
 
     /// The visible child of `directory` that `wanted` names. Folding needs the whole
-    /// directory, since several names may fold alike; an ambiguous fold names nothing.
+    /// directory, since several names may fold alike; an ambiguous fold is a collision.
     async fn find_child(
         &self,
         context: &VfsAccessContext,
@@ -116,13 +132,7 @@ impl ArunaSmbBackend {
                 break;
             }
         }
-        let names = alike.iter().map(|entry| entry.name.as_str());
-        match resolve_name(wanted, names, VfsProtocol::Smb) {
-            Resolved::Exact(name) | Resolved::Folded(name) => {
-                Ok(alike.into_iter().find(|entry| entry.name == name))
-            }
-            Resolved::Ambiguous | Resolved::Missing => Ok(None),
-        }
+        pick_child(wanted, alike)
     }
 
     /// Resolves every component in turn; a missing or file parent is a missing path.

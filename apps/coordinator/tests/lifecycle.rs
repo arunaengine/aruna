@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 
 use aruna_workflow_contract::message::{RunStartPayload, TaskState};
 use aruna_workflow_contract::preflight::{RunLogEntry, RunLogPage, WorkflowLanguage};
-use aruna_workflow_contract::{CoordinatorMode, HostToCoordinator, LiveWorkflowEvent};
+use aruna_workflow_contract::{
+    ContractError, CoordinatorMode, HostToCoordinator, LiveWorkflowEvent,
+};
 use serde_json::{Map, Value, json};
 
 use crate::host::{FakeHost, MockNode, TaskMode, drive_run};
@@ -295,13 +297,33 @@ async fn delivers_declared_outputs() {
 
     let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-deliver-fail").await;
     let mut failing = input_node();
-    failing.fail_delivery = Some("output bucket denied".into());
+    failing.fail_delivery = Some(ContractError::Denied {
+        message: "output bucket denied".into(),
+    });
     host.send(&HostToCoordinator::RunStart(composed_start(COMPOSED)))
         .await;
     let finished = drive_run(&mut host, &mut failing, None).await;
     assert!(!finished.success, "delivery refusal fails the run");
+    assert!(!finished.retryable, "a refusal is no fault of the host");
     let error = finished.error.unwrap_or_default();
     assert!(error.contains("output bucket denied"), "{error}");
+    assert!(host.receive().await.is_none());
+    host.finished().await.expect("a clean end");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_outage_retryable() {
+    // A storage outage of the host while outputs are delivered proves no workflow failure.
+    let (mut host, _) = FakeHost::greeted(CoordinatorMode::Run, "run-deliver-outage").await;
+    let mut failing = input_node();
+    failing.fail_delivery = Some(ContractError::internal("object storage unavailable"));
+    host.send(&HostToCoordinator::RunStart(composed_start(COMPOSED)))
+        .await;
+    let finished = drive_run(&mut host, &mut failing, None).await;
+    assert!(!finished.success && !finished.stopped);
+    assert!(finished.retryable, "the outage leaves the run retryable");
+    let error = finished.error.unwrap_or_default();
+    assert!(error.contains("object storage unavailable"), "{error}");
     assert!(host.receive().await.is_none());
     host.finished().await.expect("a clean end");
 }

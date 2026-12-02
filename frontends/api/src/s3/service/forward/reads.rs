@@ -130,6 +130,11 @@ fn content_length(body: &MemberBody) -> Option<i64> {
         .and_then(|value| value.parse().ok())
 }
 
+fn parts_count(body: &MemberBody) -> Option<i32> {
+    body.header("x-amz-mp-parts-count")
+        .and_then(|value| value.parse().ok())
+}
+
 /// The holder's GET answer as this node's, its body streamed through.
 pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetObjectOutput> {
     // A ranged answer carries no full-object checksum, as in S3.
@@ -149,6 +154,7 @@ pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetO
         e_tag: e_tag(&body),
         last_modified: last_modified(&body),
         metadata: user_metadata(&body),
+        parts_count: parts_count(&body),
         version_id: text(&body, "x-amz-version-id"),
         body: None,
         ..Default::default()
@@ -163,7 +169,7 @@ pub(in crate::s3::service) fn forwarded_get(body: MemberBody) -> S3Response<GetO
     }
 }
 
-/// The holder's HEAD answer as this node's.
+/// The holder's HEAD answer as this node's; a ranged or part answer keeps its Content-Range.
 pub(in crate::s3::service) fn forwarded_head(body: &MemberBody) -> S3Response<HeadObjectOutput> {
     S3Response::new(HeadObjectOutput {
         accept_ranges: text(body, "accept-ranges"),
@@ -174,10 +180,12 @@ pub(in crate::s3::service) fn forwarded_head(body: &MemberBody) -> S3Response<He
         checksum_sha256: text(body, "x-amz-checksum-sha256"),
         checksum_type: checksum_type(body),
         content_length: content_length(body),
+        content_range: text(body, "content-range"),
         content_type: text(body, "content-type"),
         e_tag: e_tag(body),
         last_modified: last_modified(body),
         metadata: user_metadata(body),
+        parts_count: parts_count(body),
         version_id: text(body, "x-amz-version-id"),
         ..Default::default()
     })
@@ -404,6 +412,13 @@ mod tests {
             output.checksum_type.as_ref().map(ChecksumType::as_str),
             Some("FULL_OBJECT")
         );
+    }
+
+    #[test]
+    fn partial_head_kept() {
+        let output = forwarded_head(&holder_answer(206)).output;
+        assert_eq!(output.content_length, Some(3));
+        assert_eq!(output.content_range.as_deref(), Some("bytes 0-2/10"));
     }
 
     #[test]

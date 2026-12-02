@@ -1,4 +1,5 @@
-//! Tests S3 bucket and object routes: versioning, deletes, version listing and multipart.
+//! Tests S3 bucket and object routes: versioning, deletes, version listing, multipart and part
+//! reads.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -10,8 +11,8 @@ use aruna_core::structs::storage::blob::group_permission_path;
 use aws_sdk_s3::Client as S3Client;
 use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::presigning::PresigningConfig;
-use aws_sdk_s3::primitives::ByteStream;
+use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
+use aws_sdk_s3::primitives::{ByteStream, DateTime};
 use aws_sdk_s3::types::{
     BucketVersioningStatus, CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier,
     VersioningConfiguration,
@@ -33,6 +34,21 @@ where
         .err()
         .and_then(|err| err.as_service_error().and_then(|inner| inner.code()))
         .map(ToOwned::to_owned)
+}
+
+/// Sends one presigned request unchanged, so a step sees the HTTP status the SDK hides.
+async fn send_presigned(request: PresignedRequest) -> TestResult<reqwest::Response> {
+    let method = reqwest::Method::from_bytes(request.method().as_bytes())?;
+    let mut builder = reqwest::Client::new().request(method, request.uri());
+    for (name, value) in request.headers() {
+        builder = builder.header(name, value);
+    }
+    Ok(builder.send().await?)
+}
+
+fn header_text(response: &reqwest::Response, name: &str) -> Option<String> {
+    let value = response.headers().get(name)?;
+    value.to_str().ok().map(str::to_string)
 }
 
 /// Runs the bucket steps on one complete seed; each step owns its group and bucket.
@@ -88,7 +104,8 @@ async fn version_listing_scenario() -> TestResult<()> {
     result
 }
 
-/// Runs the multipart steps on one complete seed; each step owns its group and bucket.
+/// Runs the multipart and conditional read steps on one complete seed; each step owns its group
+/// and bucket.
 #[tokio::test]
 async fn multipart_upload_scenario() -> TestResult<()> {
     let seed = spawn_complete_seed().await?;
@@ -99,6 +116,7 @@ async fn multipart_upload_scenario() -> TestResult<()> {
             multipart_listing_updates(&seed),
         )
         .await?;
+        run_step("conditional_reads", conditional_reads(&seed)).await?;
         Ok(())
     }
     .await;
@@ -769,6 +787,61 @@ async fn multipart_listing_updates(seed: &SeedNode) -> TestResult<()> {
         expected.extend_from_slice(&part_two);
         assert_eq!(bytes, expected);
 
+        // Part 2 is exactly its own bytes, after the larger part 1, on GET and HEAD alike.
+        let total = expected.len();
+        let part_range = format!("bytes {}-{}/{total}", part_one.len(), total - 1);
+        let presign = || PresigningConfig::expires_in(Duration::from_secs(120));
+        let get = client.get_object().bucket(bucket).key(key).part_number(2);
+        let head = client.head_object().bucket(bucket).key(key).part_number(2);
+        let answers = [
+            send_presigned(get.presigned(presign()?).await?).await?,
+            send_presigned(head.presigned(presign()?).await?).await?,
+        ];
+        for answer in &answers {
+            assert_eq!(answer.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+            let length = part_two.len().to_string();
+            assert_eq!(header_text(answer, "content-length"), Some(length));
+            assert_eq!(
+                header_text(answer, "content-range"),
+                Some(part_range.clone())
+            );
+            assert_eq!(
+                header_text(answer, "accept-ranges").as_deref(),
+                Some("bytes")
+            );
+            let parts = header_text(answer, "x-amz-mp-parts-count");
+            assert_eq!(parts.as_deref(), Some("2"));
+        }
+        let [get, _] = answers;
+        assert_eq!(get.bytes().await?.to_vec(), part_two);
+        let parsed = client.get_object().bucket(bucket).key(key).part_number(2);
+        assert_eq!(parsed.send().await?.parts_count(), Some(2));
+
+        // A part past the last one is unsatisfiable; a part with a Range is a bad request.
+        let missing = client.head_object().bucket(bucket).key(key).part_number(3);
+        let missing = send_presigned(missing.presigned(presign()?).await?).await?;
+        assert_eq!(missing.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+        let both = (client.get_object().bucket(bucket).key(key))
+            .part_number(1)
+            .range("bytes=0-1");
+        let both = send_presigned(both.presigned(presign()?).await?).await?;
+        assert_eq!(both.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // A ranged HEAD describes the slice it names, and refuses one past the end.
+        let ranged = (client.head_object().bucket(bucket).key(key)).range("bytes=0-9");
+        let ranged = send_presigned(ranged.presigned(presign()?).await?).await?;
+        assert_eq!(ranged.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            header_text(&ranged, "content-length").as_deref(),
+            Some("10")
+        );
+        let slice = format!("bytes 0-9/{total}");
+        assert_eq!(header_text(&ranged, "content-range"), Some(slice));
+        let beyond = client.head_object().bucket(bucket).key(key);
+        let beyond = beyond.range(format!("bytes={total}-"));
+        let beyond = send_presigned(beyond.presigned(presign()?).await?).await?;
+        assert_eq!(beyond.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+
         // The open upload is gone from the listing.
         let uploads_after = client
             .list_multipart_uploads()
@@ -792,4 +865,137 @@ async fn multipart_listing_updates(seed: &SeedNode) -> TestResult<()> {
         Ok(())
     }
     .await
+}
+
+/// The conditional headers of one read.
+#[derive(Clone, Debug, Default)]
+struct ReadHeaders {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+    modified_since: Option<DateTime>,
+    unmodified_since: Option<DateTime>,
+}
+
+/// The HTTP status of one answer; the SDK hides it in a success.
+fn answer_status<T, E>(result: &Result<T, aws_sdk_s3::error::SdkError<E>>) -> Option<u16> {
+    match result {
+        Ok(_) => Some(200),
+        Err(error) => error.raw_response().map(|answer| answer.status().as_u16()),
+    }
+}
+
+/// The statuses a GET and a HEAD of `key` answer with `headers`.
+async fn read_statuses(
+    client: &S3Client,
+    (bucket, key): (&str, &str),
+    headers: &ReadHeaders,
+) -> (Option<u16>, Option<u16>) {
+    let get = (client.get_object().bucket(bucket).key(key))
+        .set_if_match(headers.if_match.clone())
+        .set_if_none_match(headers.if_none_match.clone())
+        .set_if_modified_since(headers.modified_since)
+        .set_if_unmodified_since(headers.unmodified_since)
+        .send()
+        .await;
+    let head = (client.head_object().bucket(bucket).key(key))
+        .set_if_match(headers.if_match.clone())
+        .set_if_none_match(headers.if_none_match.clone())
+        .set_if_modified_since(headers.modified_since)
+        .set_if_unmodified_since(headers.unmodified_since)
+        .send()
+        .await;
+    (answer_status(&get), answer_status(&head))
+}
+
+async fn conditional_reads(seed: &SeedNode) -> TestResult<()> {
+    // GET and HEAD weigh all four validators alike, in RFC 9110 order, in whole seconds.
+    let bucket = "s3-ops-conditional-reads";
+    let key = "notes.txt";
+    let client = s3_group(seed, bucket).await?;
+    client.create_bucket().bucket(bucket).send().await?;
+    let body = ByteStream::from_static(b"conditional");
+    (client.put_object().bucket(bucket).key(key).body(body))
+        .send()
+        .await?;
+    let head = client.head_object().bucket(bucket).key(key).send().await?;
+    let same = Some(head.e_tag().ok_or("no ETag")?.to_string());
+    let modified = *head.last_modified().ok_or("no Last-Modified")?;
+    let earlier = DateTime::from_secs(modified.secs() - 3600);
+    let other = Some("\"other\"".to_string());
+    let none = ReadHeaders::default();
+    let cases = [
+        (
+            ReadHeaders {
+                if_none_match: same.clone(),
+                ..none.clone()
+            },
+            304,
+        ),
+        (
+            ReadHeaders {
+                if_none_match: other.clone(),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                modified_since: Some(modified),
+                ..none.clone()
+            },
+            304,
+        ),
+        (
+            ReadHeaders {
+                modified_since: Some(earlier),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                unmodified_since: Some(earlier),
+                ..none.clone()
+            },
+            412,
+        ),
+        (
+            ReadHeaders {
+                unmodified_since: Some(modified),
+                ..none.clone()
+            },
+            200,
+        ),
+        // If-Match decides over If-Unmodified-Since, If-None-Match over If-Modified-Since.
+        (
+            ReadHeaders {
+                if_match: same.clone(),
+                unmodified_since: Some(earlier),
+                ..none.clone()
+            },
+            200,
+        ),
+        (
+            ReadHeaders {
+                if_none_match: other.clone(),
+                modified_since: Some(modified),
+                ..none.clone()
+            },
+            200,
+        ),
+        // A failed precondition answers before an unchanged object does.
+        (
+            ReadHeaders {
+                if_match: other,
+                if_none_match: same,
+                ..none
+            },
+            412,
+        ),
+    ];
+    for (headers, expected) in cases {
+        let answered = read_statuses(&client, (bucket, key), &headers).await;
+        assert_eq!(answered, (Some(expected), Some(expected)), "{headers:?}");
+    }
+    Ok(())
 }

@@ -38,6 +38,7 @@ fn descriptor(seed: u8, issued_at: u64) -> Signed<RealmDescriptor> {
 
 fn destination() -> ImportDestination {
     ImportDestination {
+        node_id: iroh::SecretKey::from_bytes(&[8; 32]).public(),
         group_id: Ulid::from_bytes([1; 16]),
         bucket: "lab".to_string(),
         prefix: "imports".to_string(),
