@@ -161,6 +161,8 @@ impl CorsConfig {
                     HeaderName::from_static(INTENT_HEADER),
                     header::IF_MATCH,
                     header::IF_NONE_MATCH,
+                    HeaderName::from_static("idempotency-key"),
+                    HeaderName::from_static("last-event-id"),
                 ])
                 // The portal is always cross-origin now, so its retry backoff
                 // and download filenames depend on these being readable.
@@ -298,6 +300,43 @@ mod tests {
                 .unwrap(),
             "content-disposition,retry-after,content-range,accept-ranges,etag"
         );
+    }
+
+    #[tokio::test]
+    async fn preflight_allows_resume() {
+        use axum::{Router, body::Body, http::Request, routing::post};
+        use tower::ServiceExt;
+
+        let config = CorsConfig::new(vec!["http://portal.test".to_string()]);
+        let app = Router::new()
+            .route("/", post(|| async {}))
+            .layer(config.rest_layer().unwrap());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/")
+                    .header(header::ORIGIN, "http://portal.test")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "idempotency-key,last-event-id",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let allowed = response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let allowed: Vec<&str> = allowed.split(',').map(str::trim).collect();
+        assert!(allowed.contains(&"idempotency-key"));
+        assert!(allowed.contains(&"last-event-id"));
     }
 
     async fn rest_allow_origin(config: &CorsConfig, origin: &'static str) -> Option<String> {
