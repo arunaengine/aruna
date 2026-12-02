@@ -4,7 +4,6 @@
 
 pub mod audit_retry;
 pub mod catalog;
-pub mod checked_rename;
 pub mod commit;
 pub mod compression;
 pub mod cors;

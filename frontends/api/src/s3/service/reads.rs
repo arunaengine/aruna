@@ -574,25 +574,33 @@ pub(super) struct ReadConditions {
     pub(super) if_unmodified_since: Option<Timestamp>,
 }
 
+impl ReadConditions {
+    fn of(
+        etags: (&Option<ETagCondition>, &Option<ETagCondition>),
+        dates: (&Option<Timestamp>, &Option<Timestamp>),
+    ) -> Self {
+        Self {
+            if_match: etags.0.clone(),
+            if_none_match: etags.1.clone(),
+            if_modified_since: dates.0.clone(),
+            if_unmodified_since: dates.1.clone(),
+        }
+    }
+}
+
 impl From<&GetObjectInput> for ReadConditions {
     fn from(input: &GetObjectInput) -> Self {
-        Self {
-            if_match: input.if_match.clone(),
-            if_none_match: input.if_none_match.clone(),
-            if_modified_since: input.if_modified_since.clone(),
-            if_unmodified_since: input.if_unmodified_since.clone(),
-        }
+        let etags = (&input.if_match, &input.if_none_match);
+        let dates = (&input.if_modified_since, &input.if_unmodified_since);
+        Self::of(etags, dates)
     }
 }
 
 impl From<&HeadObjectInput> for ReadConditions {
     fn from(input: &HeadObjectInput) -> Self {
-        Self {
-            if_match: input.if_match.clone(),
-            if_none_match: input.if_none_match.clone(),
-            if_modified_since: input.if_modified_since.clone(),
-            if_unmodified_since: input.if_unmodified_since.clone(),
-        }
+        let etags = (&input.if_match, &input.if_none_match);
+        let dates = (&input.if_modified_since, &input.if_unmodified_since);
+        Self::of(etags, dates)
     }
 }
 

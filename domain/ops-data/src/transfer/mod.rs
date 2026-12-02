@@ -28,6 +28,7 @@ pub mod read;
 pub mod readable;
 mod refresh;
 pub mod release;
+pub mod rename;
 pub mod replica_shares;
 pub mod result_expiry;
 pub mod run_query;

@@ -307,11 +307,6 @@ impl BucketAccess {
         }
     }
 
-    /// The caller this access was loaded for.
-    pub fn auth(&self) -> &AuthContext {
-        &self.auth
-    }
-
     /// Whether the caller holds `permission`, by role and policy, on the bucket or one key.
     pub fn allows(&self, key: Option<&str>, permission: &Permission) -> bool {
         let path = match key {

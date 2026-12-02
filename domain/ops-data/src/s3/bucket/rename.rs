@@ -7,37 +7,34 @@ use crate::s3::bucket::write_guard::{BucketGuardError, BucketGuardOperation};
 use crate::s3::imports::cron::is_running;
 use crate::s3::imports::validate_folder;
 use crate::s3::purge_fence::fence_key;
-use crate::transfer::pinned::{PinnedError, ReleaseGuards, VersionPinsOperation};
-use crate::transfer::release::BucketScope;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::errors::{ConversionError, StorageError};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BACKEND_IMPORT_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    BROKEN_VERSION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COMPRESSION_MIGRATION_KEYSPACE,
-    IMPORTED_OBJECT_KEYSPACE, JOB_KEYSPACE, LINKED_JOB_KEYSPACE, MANAGED_COPY_KEYSPACE,
-    PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
+    BROKEN_VERSION_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_RELEASE_KEYSPACE,
+    COMPRESSION_MIGRATION_KEYSPACE, IMPORTED_OBJECT_KEYSPACE, JOB_KEYSPACE, LINKED_JOB_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, PATHS_INDEX_KEYSPACE, PURGE_FENCE_KEYSPACE, RELATIONSHIP_IN_KEYSPACE,
     RELATIONSHIP_OUT_KEYSPACE, RENAMED_ROW_KEYSPACE, S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::rows::values;
 use aruna_core::structs::execution::job::local::{JobRecord, job_record_key};
-use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::backend_import::{BackendImport, ImportedObject, object_key};
 use aruna_core::structs::storage::blob::{
     BackendLocation, BackendRef, BlobHeadKey, BlobVersion, BlobVersionState, BucketInfo,
     CurrentVersionPointer, HashIndex, ManagedCopyRecord, VersionKey, ensure_confined_path,
 };
+use aruna_core::structs::storage::bucket_metadata::release_marker;
 use aruna_core::structs::storage::format::{CompressionMigration, EncodingClass};
 use aruna_core::structs::storage::group_backend::MAX_KEY_LEN;
 use aruna_core::structs::storage::multipart::MultipartUpload;
-use aruna_core::structs::storage::release::MembershipQuery;
 use aruna_core::structs::storage::replication_queue::queued_prefixes;
 use aruna_core::structs::sync_relationship::sync_relationship_prefix;
 use aruna_core::types::{GroupId, Key, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use thiserror::Error;
 use ulid::Ulid;
@@ -53,12 +50,19 @@ const PAGE: usize = 256;
 /// Rows deleted under the old keys and rows written under the new ones.
 type RowMoves = (Vec<(String, Key)>, Vec<(String, Key, Value)>);
 
+/// Release rows verified before an applied rename, plus every `(key, version_id)` pair
+/// checked against those releases. Without this fence, an applied rename proceeds only when
+/// the bucket has no release marker row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RenameReleaseFence {
+    pub guards: Vec<(String, Key, Option<Value>)>,
+    pub checked: BTreeSet<(String, Ulid)>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RenameInput {
     pub realm_id: RealmId,
     pub node_id: NodeId,
-    /// The caller; the release check of a rename counts every release, also one it cannot read.
-    pub auth: AuthContext,
     /// The group the caller was authorized for; the bucket must still belong to it.
     pub group_id: GroupId,
     pub bucket: String,
@@ -116,9 +120,6 @@ pub enum RenameError {
     Storage(#[from] StorageError),
     #[error(transparent)]
     Conversion(#[from] ConversionError),
-    /// A release pins a moved version, or the releases could not all be checked.
-    #[error(transparent)]
-    Pinned(#[from] PinnedError),
     #[error("unexpected answer in state {0}")]
     Unexpected(&'static str),
 }
@@ -210,7 +211,6 @@ enum RenameState {
     Locations,
     Rows,
     Index,
-    Pins,
     Releases,
     Delete,
     Write,
@@ -223,8 +223,8 @@ pub struct RenameKeysOperation {
     input: RenameInput,
     state: RenameState,
     info: Option<BucketInfo>,
-    /// The release rows the pin check read, which the rename must still read alike.
-    guards: ReleaseGuards,
+    /// Release rows verified by the caller and the versions covered, else checked as empty.
+    release_fence: Option<RenameReleaseFence>,
     scans: VecDeque<Scan>,
     scan: Option<Scan>,
     rules: Vec<BackendImport>,
@@ -254,7 +254,7 @@ impl RenameKeysOperation {
             targets,
             state: RenameState::Bucket,
             info: None,
-            guards: Vec::new(),
+            release_fence: None,
             scans: VecDeque::new(),
             scan: None,
             rules: Vec::new(),
@@ -271,6 +271,12 @@ impl RenameKeysOperation {
             now_ms: 0,
             ids: IdMint::default(),
         }
+    }
+
+    /// Applies with release guards already verified by the caller for every moved version.
+    pub fn with_release_fence(mut self, fence: RenameReleaseFence) -> Self {
+        self.release_fence = Some(fence);
+        self
     }
 
     fn call(&mut self, state: RenameState, call: IoCall) -> RenameTurn {
@@ -854,65 +860,57 @@ impl RenameKeysOperation {
             return Err(RenameError::Conflict(conflicts.join("; ")));
         }
         self.plan = Some(plan);
-        self.check_pins()
+        self.check_releases()
     }
 
-    /// Every moved version as a release membership query, in item order.
-    fn pin_queries(&self) -> Vec<MembershipQuery> {
-        let versions = self
-            .items
-            .iter()
-            .zip(&self.found)
-            .flat_map(|(item, found)| {
-                (found.versions.iter()).map(|(key, _)| MembershipQuery {
-                    key: item.from.clone(),
-                    version_id: key.version_id,
-                })
+    /// Verifies inside the rename transaction that every moved version was checked against
+    /// unchanged release rows, or that an unfenced bucket has no release marker row.
+    fn check_releases(&mut self) -> RenameTurn {
+        if let Some(fence) = self.release_fence.as_ref() {
+            let covered = self.items.iter().zip(&self.found).all(|(item, found)| {
+                (found.versions.iter())
+                    .all(|(key, _)| fence.checked.contains(&(item.from.clone(), key.version_id)))
             });
-        versions.collect()
-    }
-
-    /// A move deletes the version rows under the old key, which would break a release that
-    /// pins one of them, so the rename refuses while a release pins any moved version.
-    fn check_pins(&mut self) -> RenameTurn {
-        let info = self.info.as_ref().ok_or(RenameError::Unexpected("Pins"))?;
-        let scope = BucketScope {
-            realm_id: self.input.realm_id,
-            node_id: self.input.node_id,
-            bucket: &self.input.bucket,
-            info,
-        };
-        let pins = VersionPinsOperation::new(scope, &self.input.auth, self.pin_queries());
-        self.call(RenameState::Pins, IoCall::child(pins))
-    }
-
-    fn pins_checked(&mut self, (pins, guards): (Vec<bool>, ReleaseGuards)) -> RenameTurn {
-        let pinned = self
-            .pin_queries()
-            .into_iter()
-            .zip(pins)
-            .find(|(_, pin)| *pin);
-        if let Some((query, _)) = pinned {
-            return Err(PinnedError::Version {
-                key: query.key,
-                version_id: query.version_id,
+            if !covered {
+                return self.conflict("the bucket changed during the rename; try again");
             }
-            .into());
+            if fence.guards.is_empty() {
+                return self.start_moves();
+            }
+            let reads = (fence.guards.iter())
+                .map(|(space, key, _)| (space.clone(), key.clone()))
+                .collect();
+            return self.call(RenameState::Releases, IoCall::Read(reads));
         }
-        let reads = (guards.iter())
-            .map(|(space, key, _)| (space.clone(), key.clone()))
-            .collect();
-        self.guards = guards;
+        let empty = self.found.iter().all(|found| found.versions.is_empty());
+        let distributed = (self.info.as_ref()).is_some_and(|info| info.distribution.is_some());
+        if empty || distributed {
+            return self.start_moves();
+        }
+        let marker = release_marker(&self.input.bucket).into();
+        let reads = vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker)];
         self.call(RenameState::Releases, IoCall::Read(reads))
     }
 
     /// The transaction reads the release rows as the pin check did, so a release published
     /// since fails the rename instead of losing a version it pins.
     fn releases_read(&mut self, values: Vec<Option<Value>>) -> RenameTurn {
-        let held = (self.guards.iter()).map(|(.., value)| value);
-        if !held.eq(values.iter()) {
-            return self.conflict("a release of the bucket changed during the rename; try again");
+        if let Some(fence) = self.release_fence.as_ref() {
+            let same = fence.guards.len() == values.len()
+                && (fence.guards.iter())
+                    .map(|(.., value)| value)
+                    .eq(values.iter());
+            if !same {
+                return self
+                    .conflict("a release of the bucket changed during the rename; try again");
+            }
+        } else if values.as_slice() != [None] {
+            return self.conflict("a release of the bucket may pin a moved key");
         }
+        self.start_moves()
+    }
+
+    fn start_moves(&mut self) -> RenameTurn {
         let (deletes, writes) = self.moves()?;
         self.writes = writes;
         self.heads_mutated = !self.changed_heads.is_empty();
@@ -1102,10 +1100,6 @@ impl Operation for RenameKeysOperation {
             RenameState::Locations => self.locations_read(result.values()?),
             RenameState::Rows => self.rows_read(result.values()?),
             RenameState::Index => self.index_read(result.values()?),
-            RenameState::Pins => {
-                let checked = result.child::<(Vec<bool>, ReleaseGuards), PinnedError>()?;
-                self.pins_checked(checked?)
-            }
             RenameState::Releases => self.releases_read(result.values()?),
             RenameState::Delete => {
                 result.done()?;
