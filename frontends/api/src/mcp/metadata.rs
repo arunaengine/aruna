@@ -1,5 +1,5 @@
-//! MCP metadata tools for profiles, dataset search, validation, writes, and SPARQL queries.
-//! They go through the shared metadata adapter instead of calling REST handlers.
+//! MCP metadata tools for profiles, dataset search, validation, writes, deletes and SPARQL
+//! queries. They go through the shared metadata adapter instead of calling REST handlers.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -24,6 +24,7 @@ use aruna_ops_data::metadata::api::references::ReferencesOperation;
 use aruna_ops_data::metadata::api::search_types::MetadataSearchRequest;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
 use aruna_ops_data::metadata::forward::routed::update::{DocumentUpdate, RouteUpdateOperation};
+use aruna_ops_data::metadata::forward::routed::write::RouteDeleteOperation;
 use aruna_ops_data::metadata::profile::validation::ProfileAssessOperation;
 use aruna_ops_identity::auth::request_authorization::AuthorizeDocumentOperation;
 use aruna_runner::driver::drive;
@@ -51,6 +52,36 @@ pub struct ProfileInput {
     /// at the same path. Ignored for a document ULID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct CreateProfileInput {
+    /// Owning group's bare 26-character ULID; the caller needs write permission on its
+    /// metadata. Call `list_groups` for the ids the caller may use.
+    pub group_id: String,
+    /// The Profile's slug, such as `microscopy`; it is stored at `profiles/<slug>`.
+    pub slug: String,
+    /// The Profile as one RO-Crate JSON-LD object with a top-level `@context` and a `@graph`
+    /// array. Its root declares the type `http://www.w3.org/ns/dx/prof/Profile` and its rules
+    /// are entities with `encodingFormat` `text/turtle` and the Turtle in `text`.
+    pub rocrate: JsonPayload,
+    /// Whether every realm user may read and use the Profile. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct UpdateProfileInput {
+    /// The Profile's bare 26-character document ULID, its path `profiles/<slug>`, or the slug.
+    pub id: String,
+    /// Optional group ULID holding the Profile, to pick one when a slug is ambiguous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    /// The complete replacement Profile crate; read the current one with `get_profile` first.
+    pub rocrate: JsonPayload,
+    /// New visibility for the Profile. Omit to keep the current one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -366,47 +397,28 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<CreateDatasetInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
-        let auth = request_auth(&parts)?;
-        let group_id = parse_group(&input.group_id)?;
-        let jsonld = stored_crate(self, &auth, &input.rocrate.0).await?;
-        let ctx = self.state.get_ctx();
-        let resolved = drive(
-            aruna_ops_data::git::location::resolve(ctx.node_id(), &auth, group_id, None),
-            &ctx,
-        )
-        .await
-        .map_err(crate::routes::metadata::documents::map_location_error)
-        .map_err(server_error)?;
-        let record = crate::metadata::run_create_metadata(
-            &self.state,
-            &auth,
-            tool_extras("create_dataset", &input)?,
-            request_bearer(&parts),
-            group_id,
-            input.path,
-            input.public.unwrap_or(false),
-            CreateDocumentPayload::RoCrate { jsonld },
-            None,
-        )
-        .await
-        .map_err(|error| match error {
-            crate::error::ServerError::BadRequest => bad_request(
-                "path must name a document inside the group, such as \
-                 datasets/mouse-liver-2026; it is empty once leading and trailing slashes are \
-                 trimmed",
-            ),
-            error => write_error(error),
-        })?;
-        drive(
-            aruna_ops_data::git::location::establish(ctx.node_id(), &auth, &record, resolved),
-            &ctx,
-        )
-        .await
-        .ok();
-        let summary = crate::metadata::model::MetadataDocumentSummary::from(&record);
-        Ok(Json(JsonPayload(
-            serde_json::to_value(summary).map_err(internal_error)?,
-        )))
+        let extras = tool_extras("create_dataset", &input)?;
+        self.create_document(&parts, input, extras).await
+    }
+
+    #[tool(
+        description = "Create a Profile: store an RO-Crate as a metadata document at profiles/<slug> in a group and return its registry summary with the new document_id. A Profile's root declares the type http://www.w3.org/ns/dx/prof/Profile and carries its SHACL rules as text/turtle entities; it may add mode.json and schema.json artifacts. Datasets name it in conformsTo as https://w3id.org/aruna/profile/<document_id>. Use update_profile to change an existing Profile.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    pub async fn create_profile(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<CreateProfileInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let extras = tool_extras("create_profile", &input)?;
+        let slug = profile_slug(&input.slug)?;
+        let document = CreateDatasetInput {
+            group_id: input.group_id,
+            path: format!("profiles/{slug}"),
+            rocrate: input.rocrate,
+            public: input.public,
+        };
+        self.create_document(&parts, document, extras).await
     }
 
     #[tool(
@@ -418,55 +430,81 @@ impl McpServer {
         Extension(parts): Extension<http::request::Parts>,
         rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ReplaceDatasetInput>,
     ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let extras = tool_extras("replace_dataset", &input)?;
+        self.replace_document(&parts, input, extras).await
+    }
+
+    #[tool(
+        description = "Replace one Profile's entire RO-Crate and optionally its visibility, found by document id, profiles/<slug> path or slug, and return the updated registry summary. The crate is replaced, not merged, so read the current one with get_profile and edit that. Datasets that conform to the Profile are checked against the new revision on their next write. A document outside profiles/ is refused.",
+        annotations(read_only_hint = false, destructive_hint = false)
+    )]
+    pub async fn update_profile(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<UpdateProfileInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let auth = request_auth(&parts)?;
+        let extras = tool_extras("update_profile", &input)?;
+        let id = profile_id(self, &auth, (&input.id, input.group_id.as_deref())).await?;
+        let record = crate::metadata::load_document_record(&self.state, parse_document(&id)?)
+            .await
+            .map_err(document_error)?;
+        if !record.document_path.starts_with("profiles/") {
+            return Err(explained(
+                crate::error::ServerError::BadRequest,
+                "that document is not stored under profiles/, so it is not a Profile; use \
+                 replace_dataset for a plain document",
+            ));
+        }
+        let document = ReplaceDatasetInput {
+            id,
+            rocrate: input.rocrate,
+            public: input.public,
+        };
+        self.replace_document(&parts, document, extras).await
+    }
+
+    #[tool(
+        description = "Delete one metadata document, a dataset or a Profile, by its document ULID: its RO-Crate graph is tombstoned and it leaves listings, search and queries shortly after. Needs write permission on the document's group. The objects a dataset names stay in their buckets. This cannot be undone.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    pub async fn delete_dataset(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<IdInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
         let auth = request_auth(&parts)?;
         let document_id = parse_document(&input.id)?;
-        let entities = crate::metadata::crate_entities(&input.rocrate.0);
-        crate::metadata::ensure_readable_files(&self.state, &auth, &entities)
-            .await
-            .map_err(files_error)?;
-        let extras = tool_extras("replace_dataset", &input)?;
+        let extras = tool_extras("delete_dataset", &input)?;
         let record =
             crate::metadata::local_write_record(&self.state, &auth, document_id, extras.clone())
                 .await
                 .map_err(update_error)?;
         if record.is_none() {
-            metadata_probe(self, &auth, "replace_dataset", extras).await?;
+            metadata_probe(self, &auth, "delete_dataset", extras).await?;
         }
-        crate::features::profile_write(&self.state, document_id)
+        let ctx = self.state.get_ctx();
+        let local_node = ctx.net_handle.as_ref().map(|net| net.node_id());
+        let token =
+            crate::metadata::forwarded_auth_token(request_bearer(&parts)).map_err(server_error)?;
+        let delete = RouteDeleteOperation::new(
+            (actor(&self.state, &auth), local_node),
+            record,
+            document_id,
+            token,
+        );
+        drive(delete, ctx.as_ref())
             .await
+            .map_err(ServerError::from)
             .map_err(update_error)?;
-        let normalized = crate::metadata::with_global_ids(&self.state, &input.rocrate.0)
-            .await
-            .map_err(server_error)?;
-        let jsonld = rocrate_json(&normalized)?;
-        let updated = aruna_runner::driver::drive(
-            RouteUpdateOperation::new(
-                (
-                    actor(&self.state, &auth),
-                    (self.state.get_ctx())
-                        .net_handle
-                        .as_ref()
-                        .map(|net| net.node_id()),
-                ),
-                (record.clone(), document_id),
-                DocumentUpdate {
-                    public: input.public,
-                    mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
-                    expected_revision: None,
-                    commit_message: None,
-                },
-                crate::metadata::forwarded_auth_token(request_bearer(&parts))
-                    .map_err(server_error)?,
-            ),
-            &self.state.get_ctx(),
-        )
-        .await
-        .map_err(ServerError::from)
-        .map_err(update_error)?;
-        let summary = crate::metadata::model::MetadataDocumentSummary::from(&updated);
-        Ok(Json(JsonPayload(
-            serde_json::to_value(summary).map_err(internal_error)?,
-        )))
+        Ok(Json(JsonPayload(json!({
+            "document_id": document_id.to_string(),
+            "deleted": true,
+        }))))
     }
 
     #[tool(
@@ -587,6 +625,114 @@ impl McpServer {
 }
 
 impl McpServer {
+    /// Creates a document as `create_dataset` does, under the calling tool's policy context.
+    async fn create_document(
+        &self,
+        parts: &http::request::Parts,
+        input: CreateDatasetInput,
+        extras: aruna_core::request_policy::PolicyRequestExtras,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let auth = request_auth(parts)?;
+        let group_id = parse_group(&input.group_id)?;
+        let jsonld = stored_crate(self, &auth, &input.rocrate.0).await?;
+        let ctx = self.state.get_ctx();
+        let resolved = drive(
+            aruna_ops_data::git::location::resolve(ctx.node_id(), &auth, group_id, None),
+            &ctx,
+        )
+        .await
+        .map_err(crate::routes::metadata::documents::map_location_error)
+        .map_err(server_error)?;
+        let record = crate::metadata::run_create_metadata(
+            &self.state,
+            &auth,
+            extras,
+            request_bearer(parts),
+            group_id,
+            input.path,
+            input.public.unwrap_or(false),
+            CreateDocumentPayload::RoCrate { jsonld },
+            None,
+        )
+        .await
+        .map_err(|error| match error {
+            crate::error::ServerError::BadRequest => bad_request(
+                "path must name a document inside the group, such as \
+                 datasets/mouse-liver-2026; it is empty once leading and trailing slashes are \
+                 trimmed",
+            ),
+            error => write_error(error),
+        })?;
+        drive(
+            aruna_ops_data::git::location::establish(ctx.node_id(), &auth, &record, resolved),
+            &ctx,
+        )
+        .await
+        .ok();
+        let summary = crate::metadata::model::MetadataDocumentSummary::from(&record);
+        Ok(Json(JsonPayload(
+            serde_json::to_value(summary).map_err(internal_error)?,
+        )))
+    }
+
+    /// Replaces a document's crate as `replace_dataset` does, under the calling tool's policy
+    /// context.
+    async fn replace_document(
+        &self,
+        parts: &http::request::Parts,
+        input: ReplaceDatasetInput,
+        extras: aruna_core::request_policy::PolicyRequestExtras,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let auth = request_auth(parts)?;
+        let document_id = parse_document(&input.id)?;
+        let entities = crate::metadata::crate_entities(&input.rocrate.0);
+        crate::metadata::ensure_readable_files(&self.state, &auth, &entities)
+            .await
+            .map_err(files_error)?;
+        let record =
+            crate::metadata::local_write_record(&self.state, &auth, document_id, extras.clone())
+                .await
+                .map_err(update_error)?;
+        if record.is_none() {
+            metadata_probe(self, &auth, "replace_dataset", extras).await?;
+        }
+        crate::features::profile_write(&self.state, document_id)
+            .await
+            .map_err(update_error)?;
+        let normalized = crate::metadata::with_global_ids(&self.state, &input.rocrate.0)
+            .await
+            .map_err(server_error)?;
+        let jsonld = rocrate_json(&normalized)?;
+        let updated = aruna_runner::driver::drive(
+            RouteUpdateOperation::new(
+                (
+                    actor(&self.state, &auth),
+                    (self.state.get_ctx())
+                        .net_handle
+                        .as_ref()
+                        .map(|net| net.node_id()),
+                ),
+                (record.clone(), document_id),
+                DocumentUpdate {
+                    public: input.public,
+                    mutation: UpdateDocumentMutation::ReplaceRoCrate { jsonld },
+                    expected_revision: None,
+                    commit_message: None,
+                },
+                crate::metadata::forwarded_auth_token(request_bearer(parts))
+                    .map_err(server_error)?,
+            ),
+            &self.state.get_ctx(),
+        )
+        .await
+        .map_err(ServerError::from)
+        .map_err(update_error)?;
+        let summary = crate::metadata::model::MetadataDocumentSummary::from(&updated);
+        Ok(Json(JsonPayload(
+            serde_json::to_value(summary).map_err(internal_error)?,
+        )))
+    }
+
     /// The texts of every `kind` artifact of a Profile crate, inline or stored as an object on
     /// whichever node holds its bucket.
     async fn artifacts(
@@ -1677,5 +1823,88 @@ mod authorization_tests {
             .await
             .expect("a group member may create a dataset");
         assert_eq!(created.0.0["group_id"], fixture.group_id.to_string());
+    }
+
+    fn profile_crate() -> Value {
+        let mut value = draft_crate("MCP Profile");
+        let graph = value["@graph"].as_array_mut().unwrap();
+        graph.push(json!({
+            "@id": "#mode", "@type": "CreativeWork", "name": "mode.json",
+            "encodingFormat": "application/json", "text": "{\"mode\":\"strict\"}"
+        }));
+        graph.push(json!({
+            "@id": "#schema", "@type": "CreativeWork", "name": "schema.json",
+            "encodingFormat": "application/schema+json", "text": "{\"type\":\"object\"}"
+        }));
+        value
+    }
+
+    // A Profile made by create_profile reads by its slug and path with its JSON artifacts,
+    // update_profile refuses a plain dataset, and delete_dataset refuses a stranger.
+    #[tokio::test]
+    async fn profile_tools_apply() {
+        let fixture = fixture().await;
+        let server = &fixture.server;
+        let owner = || Extension(parts_with(Some(fixture.auth.clone())));
+        let create = CreateProfileInput {
+            group_id: fixture.group_id.to_string(),
+            slug: "mcp-modes".to_string(),
+            rocrate: JsonPayload(profile_crate()),
+            public: None,
+        };
+        let created = server.create_profile(owner(), Parameters(create)).await;
+        let created = created.expect("a group member may create a Profile").0.0;
+        assert_eq!(created["document_path"], "profiles/mcp-modes");
+        drain_metadata_background(&server.state).await;
+        for id in [
+            "mcp-modes",
+            "profiles/mcp-modes",
+            created["document_id"].as_str().unwrap(),
+        ] {
+            let input = ProfileInput {
+                id: id.to_string(),
+                group_id: None,
+            };
+            let profile = server.get_profile(owner(), Parameters(input)).await;
+            let profile = profile.expect("the Profile reads by id, path and slug").0.0;
+            assert_eq!(profile["mode_json"], json!([{"mode": "strict"}]), "{id}");
+            assert_eq!(profile["schema_json"], json!([{"type": "object"}]), "{id}");
+        }
+        let missing = ProfileInput {
+            id: "no-such-profile".to_string(),
+            group_id: None,
+        };
+        let missing = server.get_profile(owner(), Parameters(missing)).await;
+        assert_eq!(
+            denied_body(missing, "no Profile at that path")["code"],
+            "Not found"
+        );
+
+        let plain = seed_document(&fixture, "datasets/mcp-plain").await;
+        let update = UpdateProfileInput {
+            id: plain.to_string(),
+            group_id: None,
+            rocrate: JsonPayload(profile_crate()),
+            public: None,
+        };
+        let refused = server.update_profile(owner(), Parameters(update)).await;
+        assert_eq!(
+            denied_body(refused, "a dataset is no Profile")["code"],
+            "Bad request"
+        );
+
+        let id = || {
+            Parameters(IdInput {
+                id: plain.to_string(),
+            })
+        };
+        let stranger = Extension(parts_with(Some(stranger(&fixture))));
+        let denied = server.delete_dataset(stranger, id()).await;
+        assert_eq!(
+            denied_body(denied, "a stranger may not delete")["code"],
+            "Forbidden"
+        );
+        let deleted = server.delete_dataset(owner(), id()).await;
+        assert_eq!(deleted.expect("the owner may delete").0.0["deleted"], true);
     }
 }
