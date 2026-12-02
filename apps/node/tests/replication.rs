@@ -2116,7 +2116,13 @@ async fn encrypted_sync_regrants() -> TestResult<()> {
             .json(&json!({"mode":"vault_locked","expected_generation":0}))
             .send()
             .await?;
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
+        let body_text = response.text().await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "enable vault_locked failed: {body_text}"
+        );
         // The unlocked target issues a scoped key at once; the read below happens while locked.
         let response = http
             .post(format!("{base}/api/v1/data/buckets/{target}/abe/requests"))

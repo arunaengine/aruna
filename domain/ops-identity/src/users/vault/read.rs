@@ -91,6 +91,7 @@ enum Stage {
     Config,
     Local,
     Fetch,
+    FallbackFetch,
 }
 
 type ReadTurn = Result<Next<VaultRecords>, ReadVaultError>;
@@ -102,6 +103,7 @@ pub struct ReadVaultOperation {
     config: ReadVaultConfig,
     stage: Stage,
     keys: Vec<UserKeyRecord>,
+    peer_holders: Vec<NodeId>,
 }
 
 impl ReadVaultOperation {
@@ -110,11 +112,21 @@ impl ReadVaultOperation {
             config,
             stage: Stage::Config,
             keys: Vec::new(),
+            peer_holders: Vec::new(),
         }
     }
 
     fn reads_heads(&self) -> bool {
         matches!(self.config.query, VaultQuery::Heads { .. })
+    }
+
+    fn fetch_call(&self, holders: HolderList<MAX_FETCH_HOLDERS>) -> IoCall {
+        IoCall::Child(fetch_child(&VaultFetchEffect {
+            holders,
+            user_id: self.config.user_id,
+            query: self.config.query.clone(),
+            deadline: self.config.deadline,
+        }))
     }
 
     fn route(&mut self, value: Option<Value>) -> ReadTurn {
@@ -138,22 +150,18 @@ impl ReadVaultOperation {
         };
         let plan = plan_target_placement(&config, &target, Default::default())?
             .ok_or(ReadVaultError::PlacementUnavailable)?;
+        let mut peer_holders = read_holder_sets(&config, &plan.placement)?;
+        peer_holders.retain(|holder| *holder != self.config.node_id);
+        peer_holders.truncate(MAX_FETCH_HOLDERS);
         if holds_placement(&config, &plan.placement, self.config.node_id) {
             self.stage = Stage::Local;
+            self.peer_holders = peer_holders;
             return Ok(Next::Call(page_call(user_id, self.reads_heads(), None)));
         }
-        let mut holders = read_holder_sets(&config, &plan.placement)?;
-        holders.retain(|holder| *holder != self.config.node_id);
-        holders.truncate(MAX_FETCH_HOLDERS);
-        let holders = HolderList::new(holders)
+        let holders = HolderList::new(peer_holders)
             .map_err(|_| ReadVaultError::Unavailable("the vault has no holder".to_string()))?;
         self.stage = Stage::Fetch;
-        Ok(Next::Call(IoCall::Child(fetch_child(&VaultFetchEffect {
-            holders,
-            user_id,
-            query: self.config.query.clone(),
-            deadline: self.config.deadline,
-        }))))
+        Ok(Next::Call(self.fetch_call(holders)))
     }
 
     /// Keeps the newest key records over every page; heads are bounded by one page.
@@ -165,10 +173,22 @@ impl ReadVaultOperation {
         };
         self.keys.extend(keys);
         retain_newest_keys(&mut self.keys);
-        Ok(match next {
-            Some(after) => Next::Call(page_call(self.config.user_id, false, Some(after))),
-            None => Next::Done(VaultRecords::Keys(std::mem::take(&mut self.keys))),
-        })
+        if let Some(after) = next {
+            return Ok(Next::Call(page_call(
+                self.config.user_id,
+                false,
+                Some(after),
+            )));
+        }
+        if self.keys.is_empty()
+            && let Ok(holders) = HolderList::new(std::mem::take(&mut self.peer_holders))
+        {
+            self.stage = Stage::FallbackFetch;
+            return Ok(Next::Call(self.fetch_call(holders)));
+        }
+        Ok(Next::Done(VaultRecords::Keys(std::mem::take(
+            &mut self.keys,
+        ))))
     }
 
     /// A fetched answer is accepted only for this user, realm and query, signed by its origin.
@@ -228,14 +248,29 @@ impl Operation for ReadVaultOperation {
                 self.route(value)
             }
             Stage::Local => self.local(result),
-            Stage::Fetch => match result.event()? {
-                Event::Net(NetEvent::VaultFetch(fetched)) => Ok(Next::Done(self.fetched(fetched)?)),
-                other => Err(ReadVaultError::UnexpectedEvent {
-                    state: "fetch".to_string(),
-                    expected: "Event::Net(NetEvent::VaultFetch)",
-                    got: other.label(),
-                }),
-            },
+            Stage::Fetch | Stage::FallbackFetch => {
+                let state = if self.stage == Stage::FallbackFetch {
+                    "fallback_fetch"
+                } else {
+                    "fetch"
+                };
+                match result.event()? {
+                    Event::Net(NetEvent::VaultFetch(fetched)) => match self.fetched(fetched) {
+                        Ok(records) => Ok(Next::Done(records)),
+                        Err(ReadVaultError::Unavailable(_) | ReadVaultError::Denied)
+                            if self.stage == Stage::FallbackFetch =>
+                        {
+                            Ok(Next::Done(VaultRecords::Keys(Vec::new())))
+                        }
+                        Err(error) => Err(error),
+                    },
+                    other => Err(ReadVaultError::UnexpectedEvent {
+                        state: state.to_string(),
+                        expected: "Event::Net(NetEvent::VaultFetch)",
+                        got: other.label(),
+                    }),
+                }
+            }
         }
     }
 }
@@ -758,6 +793,60 @@ mod tests {
         assert_eq!(
             operation.next(IoResult::Done),
             Err(MetadataReadError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn fallback_fetches_keys() {
+        // An empty local read asks peer holders so a fresh holder catches async-replicated keys.
+        let (mut operation, turn, _) = started(true, VaultQuery::Keys);
+        assert!(matches!(turn, Ok(Next::Call(IoCall::Page { .. }))));
+        let next = operation.next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        });
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        let secret = iroh::SecretKey::from_bytes(&[2; 32]);
+        let mut key = key_record(secret.public());
+        key.signature = Some(secret.sign(&key.signing_bytes().unwrap()));
+        let answer = VaultFetchEvent::Fetched {
+            holder: node(2),
+            records: Box::new(VaultRecords::Keys(vec![key.clone()])),
+        };
+        assert_eq!(
+            fetched(&mut operation, answer),
+            Ok(Next::Done(VaultRecords::Keys(vec![key])))
+        );
+    }
+
+    #[test]
+    fn fallback_handles_unavailable() {
+        // Quiet peers after an empty local read yield no keys; unsigned fetched keys stay refused.
+        let (mut operation, _, _) = started(true, VaultQuery::Keys);
+        let next = operation.next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        });
+        assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));
+        assert_eq!(
+            fetched(
+                &mut operation,
+                VaultFetchEvent::Unavailable("down".to_string()),
+            ),
+            Ok(Next::Done(VaultRecords::Keys(Vec::new())))
+        );
+        let (mut operation, _, _) = started(true, VaultQuery::Keys);
+        let _ = operation.next(IoResult::Page {
+            rows: Vec::new(),
+            next: None,
+        });
+        let answer = VaultFetchEvent::Fetched {
+            holder: node(2),
+            records: Box::new(VaultRecords::Keys(vec![key_record(node(2))])),
+        };
+        assert_eq!(
+            fetched(&mut operation, answer),
+            Err(ReadVaultError::ForeignRecords)
         );
     }
 }
