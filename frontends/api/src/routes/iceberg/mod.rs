@@ -15,7 +15,7 @@ mod warehouse;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Extension, FromRequestParts};
+use axum::extract::{Extension, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -26,7 +26,7 @@ use aruna_core::structs::storage::storage_purge::StoragePurgeScope;
 use aruna_ops_data::s3::bucket::table::ReadTableOperation;
 use aruna_runner::driver::drive;
 
-use crate::auth::ValidatedBearer;
+use crate::auth::{RealmAuth, ValidatedBearer};
 use crate::error::{ServerError, ServerResult};
 use crate::routes::storage::query::caller_token;
 use crate::server::state::ServerState;
@@ -103,6 +103,35 @@ pub(crate) async fn refuse_teardown(
         )));
     }
     Ok(())
+}
+
+/// One catalog page of table bucket `bucket`: its namespaces, or the tables of `namespace`.
+pub(crate) async fn catalog_page(
+    state: Arc<ServerState>,
+    auth: AuthContext,
+    (bucket, namespace): (String, Option<String>),
+    page_token: Option<String>,
+) -> ServerResult<serde_json::Value> {
+    let query = Query(warehouse::ListQuery {
+        page_token,
+        ..Default::default()
+    });
+    let (state, auth) = (State(state), RealmAuth(auth));
+    let listed = match namespace {
+        Some(namespace) => tables::list(state, auth, Path((bucket, namespace)), query).await,
+        None => namespaces::list(state, auth, Path(bucket), query).await,
+    };
+    Ok(listed?.0)
+}
+
+/// The current metadata of one table as the catalog loads it.
+pub(crate) async fn catalog_table(
+    state: Arc<ServerState>,
+    auth: AuthContext,
+    path: (String, String, String),
+) -> ServerResult<serde_json::Value> {
+    let loaded = tables::load(State(state), RealmAuth(auth), Path(path)).await?;
+    Ok(loaded.0)
 }
 
 /// The catalog routes, relative to `/iceberg/v1`.

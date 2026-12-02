@@ -299,7 +299,7 @@ async fn runs_and_visitors() {
 async fn mcp_tools_safe() {
     let tools = mcp_auto::toolset().list_all();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
-    assert_eq!(names.len(), 6, "{names:?}");
+    assert_eq!(names.len(), 12, "{names:?}");
     for name in &names {
         assert!(!name.contains("approve"), "agent must not approve: {name}");
         assert!(!name.contains("reject"), "agent must not reject: {name}");

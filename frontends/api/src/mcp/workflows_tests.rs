@@ -47,3 +47,43 @@ async fn serves_workflow_tools() {
     };
     assert_eq!(code(missing), "Not found");
 }
+
+// The run and tool lists answer pages, a refused source names its field, and an unknown run
+// cannot be repeated or resumed.
+#[tokio::test]
+async fn serves_lifecycle_tools() {
+    let node = node_state().await;
+    let server = McpServer::new(node.state.clone());
+    let owner = || Extension(caller(&node.owner));
+
+    let runs = ListRunsInput {
+        group_id: Some(node.group_id.to_string()),
+        ..ListRunsInput::default()
+    };
+    let runs = server.list_workflow_runs(owner(), Parameters(runs));
+    assert_eq!(runs.await.unwrap().0.0["items"], json!([]));
+    let tools = server.list_workflow_tools(owner(), Parameters(ListToolsInput::default()));
+    assert!(tools.await.unwrap().0.0["items"].is_array());
+    let curation = ListToolsInput {
+        curation: Some("trusted".to_string()),
+        ..ListToolsInput::default()
+    };
+    let refused = server.list_workflow_tools(owner(), Parameters(curation));
+    assert_eq!(code(crate::mcp::refused(refused.await)), "Bad request");
+
+    let body = BodyInput {
+        body: JsonPayload(json!({"group_id": node.group_id.to_string()})),
+    };
+    let refused = server.create_workflow(owner(), Parameters(body));
+    let refused = crate::mcp::refused(refused.await);
+    assert_eq!(code(refused.clone()), "Bad request");
+    assert!(format!("{:?}", refused.content).contains("name"));
+
+    let run = || RunInput {
+        run_id: ulid::Ulid::from_parts(9, 9).to_string(),
+    };
+    let repeated = server.repeat_workflow_run(owner(), Parameters(run()));
+    assert_eq!(code(crate::mcp::refused(repeated.await)), "Not found");
+    let resumed = server.resume_workflow_run(owner(), Parameters(run()));
+    assert_eq!(code(crate::mcp::refused(resumed.await)), "Not found");
+}

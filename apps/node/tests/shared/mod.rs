@@ -593,17 +593,21 @@ pub(crate) async fn create_account(
     group_id: &str,
 ) -> TestResult<String> {
     let client = reqwest::Client::new();
-    let created: serde_json::Value = client
+    let response = client
         .post(format!(
             "{base_url}/api/v1/access/groups/{group_id}/service-accounts"
         ))
         .bearer_auth(token)
         .json(&serde_json::json!({ "name": "eLabFTW" }))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let message = format!("unexpected create account status: {status} body={body}");
+        return Err(std::io::Error::other(message).into());
+    }
+    let created: serde_json::Value = response.json().await?;
     let account = created["id"].as_str().ok_or("no account id")?.to_string();
     client
         .post(format!(

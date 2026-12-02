@@ -1,5 +1,5 @@
-//! MCP tools that let an agent create an applet, edit, build and release its source, keep build
-//! drafts, and ask for approval. Agents never approve: every version they make stays private.
+//! MCP tools that let an agent create and list applets, edit, build and release their source,
+//! keep drafts, pause or resume them and ask for approval. Agents never approve applets.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -17,10 +17,13 @@ use serde::{Deserialize, Serialize};
 use super::{JsonPayload, McpServer, request_auth, server_error};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::routes::applets::{builds, lifecycle, node, records, source, wire};
+use aruna_core::structs::identity::auth::Permission;
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CreateInput {
+    /// The group's bare 26-character ULID; call `list_groups` for the ids the caller may use.
     pub group_id: String,
+    /// A human-readable applet name.
     pub name: String,
     /// One DNS label; the applet lives at `<slug>.<applet domain>`.
     pub slug: String,
@@ -30,11 +33,13 @@ pub struct CreateInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct AppletInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SourceInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
     /// A branch, tag or commit; main when absent.
     pub revision: Option<String>,
@@ -47,9 +52,11 @@ pub struct SourceInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CommitInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
     /// The main commit the change starts from, as applet_source answered it.
     pub base: String,
+    /// The commit message.
     pub message: String,
     /// Paths and their new UTF-8 text.
     #[serde(default)]
@@ -61,7 +68,9 @@ pub struct CommitInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ReleaseInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
+    /// A branch, tag or commit to release or build; main when absent.
     pub revision: Option<String>,
     /// The folder with the built HTML, CSS and JavaScript and an index.html.
     pub root: Option<String>,
@@ -69,7 +78,9 @@ pub struct ReleaseInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ApprovalInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
+    /// The private version number to approve, as `applet_get` lists it.
     pub version: u32,
     /// private, group_members or public.
     pub access: String,
@@ -80,14 +91,61 @@ pub struct ApprovalInput {
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct DraftInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
     pub applet_id: String,
     /// The build id applet_build or applet_drafts answered.
     pub build_id: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ListInput {
+    /// The group's bare 26-character ULID; call `list_groups` for the ids the caller may use.
+    pub group_id: String,
+    /// The `next_cursor` of the previous page; omit it for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// Applets per page, 50 when absent and at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct RevisionInput {
+    /// The applet's bare 26-character ULID, from `applet_list` or `applet_create`.
+    pub applet_id: String,
+    /// The `revision` the caller last read; a newer record refuses the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
 fn payload<T: Serialize>(value: T) -> Result<Json<JsonPayload>, CallToolResult> {
     let value = serde_json::to_value(value).map_err(super::internal_error)?;
     Ok(Json(JsonPayload(value)))
+}
+
+async fn applet_state(
+    server: &McpServer,
+    parts: &http::request::Parts,
+    tool_name: &str,
+    input: RevisionInput,
+    pause: bool,
+) -> Result<Json<JsonPayload>, CallToolResult> {
+    let auth = server
+        .checked(parts, tool_name, &input, Permission::WRITE)
+        .await?;
+    let body = wire::RevisionBody {
+        expected_revision: input.expected_revision,
+    };
+    let state = State(server.state.clone());
+    let auth = UnrestrictedAuth(auth);
+    let path = Path(input.applet_id);
+    let body = axum::Json(body);
+    let applet = match pause {
+        true => lifecycle::pause(state, auth, path, body).await,
+        false => lifecycle::resume(state, auth, path, body).await,
+    }
+    .map_err(server_error)?;
+    payload(applet.0)
 }
 
 pub(crate) fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
@@ -419,5 +477,65 @@ impl McpServer {
         .map_err(server_error)?;
         let catalogue = settings.0.building.map(|building| building.catalogue);
         payload(serde_json::json!({ "catalogue": catalogue }))
+    }
+
+    #[tool(
+        description = "List the applets of one group with lifecycle, access, serving state, versions and host. Pass the answer's next_cursor as cursor for the next page; read one applet with applet_get.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn applet_list(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<ListInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        let auth = self
+            .checked(&parts, "applet_list", &input, Permission::READ)
+            .await?;
+        let query = wire::AppletQuery {
+            group_id: input.group_id,
+            limit: input.limit,
+            cursor: input.cursor,
+        };
+        let listed =
+            records::list_applets(State(self.state.clone()), RealmAuth(auth), Query(query))
+                .await
+                .map_err(server_error)?;
+        payload(listed.0)
+    }
+
+    #[tool(
+        description = "Pause a live applet: its host stops serving it until it is resumed. The approved versions and grants stay as they are.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn applet_pause(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RevisionInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        applet_state(self, &parts, "applet_pause", input, true).await
+    }
+
+    #[tool(
+        description = "Resume a paused applet so its host serves the approved live version again. It never approves a version; only a person approves.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    pub async fn applet_resume(
+        &self,
+        Extension(parts): Extension<http::request::Parts>,
+        rmcp::handler::server::wrapper::Parameters(input): rmcp::handler::server::wrapper::Parameters<RevisionInput>,
+    ) -> Result<Json<JsonPayload>, CallToolResult> {
+        applet_state(self, &parts, "applet_resume", input, false).await
     }
 }
