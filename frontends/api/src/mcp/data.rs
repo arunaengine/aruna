@@ -900,7 +900,7 @@ impl McpServer {
         Ok(Json(output))
     }
 
-    async fn bucket_info(&self, bucket: &str) -> Result<BucketInfo, CallToolResult> {
+    pub(super) async fn bucket_info(&self, bucket: &str) -> Result<BucketInfo, CallToolResult> {
         drive(
             GetBucketOperation::new(bucket.to_string()),
             &self.state.get_ctx(),
@@ -1376,7 +1376,7 @@ pub(crate) async fn finish_put(
     }
 }
 
-fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {
+pub(super) fn object_error(error: crate::error::ServerError, action: &str) -> CallToolResult {
     match error {
         crate::error::ServerError::Forbidden => explained(
             error,
@@ -1401,7 +1401,7 @@ fn map_offered_error(error: OfferedDirectoryError) -> CallToolResult {
 
 /// The S3 key rule reads as an opaque `InvalidArgument`; a tool caller needs the
 /// shape a key must have.
-fn validate_key(key: &str) -> Result<(), CallToolResult> {
+pub(super) fn validate_key(key: &str) -> Result<(), CallToolResult> {
     crate::s3::util::validate_object_key(key).map_err(|error| {
         bad_request(format!(
             "key is not a valid object key ({}); pass a relative key such as \
@@ -1450,7 +1450,7 @@ pub(crate) fn map_bucket_error(error: GetBucketError) -> CallToolResult {
     }
 }
 
-fn map_get_error(error: GetObjectError) -> CallToolResult {
+pub(super) fn map_get_error(error: GetObjectError) -> CallToolResult {
     match error {
         GetObjectError::NoSuchKey
         | GetObjectError::NoSuchVersion
