@@ -430,4 +430,4 @@ fn entry_example() -> serde_json::Value {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

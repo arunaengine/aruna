@@ -24,10 +24,10 @@ use crate::server::state::ServerState;
 use crate::tests::routes::{test_state, test_storage};
 use aruna_runner::testing::test_context;
 
-const CANARY: &str = "canary-route-4e1";
+pub(crate) const CANARY: &str = "canary-route-4e1";
 
 /// A management node state with one realm admin; returns the admin's id.
-async fn setup_state() -> (TempDir, Arc<ServerState>, UserId) {
+pub(crate) async fn setup_state() -> (TempDir, Arc<ServerState>, UserId) {
     let (dir, storage) = test_storage();
     let context = Arc::new(test_context(storage));
     let signing_key = generate_signing_key();
@@ -61,7 +61,7 @@ async fn setup_state() -> (TempDir, Arc<ServerState>, UserId) {
     (dir, state, actor.user_id)
 }
 
-fn auth(state: &ServerState, user_id: UserId) -> AuthContext {
+pub(crate) fn auth(state: &ServerState, user_id: UserId) -> AuthContext {
     AuthContext {
         user_id,
         realm_id: state.get_realm_id(),
@@ -70,7 +70,7 @@ fn auth(state: &ServerState, user_id: UserId) -> AuthContext {
     }
 }
 
-fn create(name: &str) -> Json<CreateSecretRequest> {
+pub(crate) fn create(name: &str) -> Json<CreateSecretRequest> {
     Json(CreateSecretRequest {
         name: name.to_string(),
         kind: "bearer".to_string(),
