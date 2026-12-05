@@ -3,20 +3,29 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::fenced::{Fenced, FencedWrite};
-use super::*;
-use aruna_core::calls::IoCall;
+use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
+use crate::s3::object::head::{HeadMatch, match_head, match_location};
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::effects::{BlobEffect, Effect};
+use aruna_core::errors::{BlobError, ConversionError, StorageError};
+use aruna_core::events::{BlobEvent, Event};
 use aruna_core::keyspaces::{
-    BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, IMPORT_INTENT_KEYSPACE,
-    IMPORTED_OBJECT_KEYSPACE,
+    BACKEND_IMPORT_KEYSPACE, BACKEND_VERSION_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    IMPORT_INTENT_KEYSPACE, IMPORTED_OBJECT_KEYSPACE,
 };
+use aruna_core::rows::read_row;
 use aruna_core::structs::storage::backend_import::{
     ImportedObject, PlainPath, WriteIntent, WritePrecondition, import_key, intent_key, object_key,
     tagged_path, version_key,
 };
-use aruna_core::structs::storage::blob::ResolvedBackend;
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BlobHeadKey, BlobVersion, CurrentVersionPointer, ResolvedBackend,
+};
 use aruna_core::structs::storage::distribution::hint::mint_version;
 use aruna_core::structs::storage::routing::PlainTarget;
 use aruna_core::types::{Key, Value};
+use tracing::warn;
+use ulid::Ulid;
 
 /// The path a write takes, the backend it resolved to and the backend version it got.
 #[derive(Clone, Debug, PartialEq)]
@@ -669,18 +678,27 @@ pub fn version_row(written: &BackendLocation, version: &str) -> (String, Key, Va
 
 #[cfg(test)]
 mod tests {
+    use super::super::{PutObjectConfig, PutObjectInput, PutObjectResult};
     use super::*;
+
+    use crate::s3::object::delete::DeleteIfMatch;
     use crate::s3::object::put::test::{asked, event, read_spaces, values, written};
     use aruna_core::calls::ChildOutcome;
-    use aruna_core::keyspaces::{BLOB_LOCATIONS_KEYSPACE, DELETE_TRAIL_KEYSPACE};
-    use aruna_core::structs::checksum::HASH_BLAKE3;
+    use aruna_core::keyspaces::{
+        BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, DELETE_TRAIL_KEYSPACE,
+    };
+    use aruna_core::operation::Operation;
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::checksum::{HASH_BLAKE3, HASH_MD5};
+    use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::structs::storage::backend_import::{BackendImport, DEFAULT_PATTERN};
-    use aruna_core::structs::storage::blob::BackendRef;
-    use aruna_core::structs::storage::format::{StoredFormat, StoredLayout};
+    use aruna_core::structs::storage::blob::{BackendRef, BlobCleanupWork};
+    use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
     use aruna_core::structs::storage::routing::{
         BackendCatalog, GroupRoutingInputs, RoutingSnapshot, RoutingTarget,
     };
-    use std::collections::BTreeSet;
+    use aruna_core::user::id::UserId;
+    use std::collections::{BTreeSet, HashMap};
     use std::time::SystemTime;
 
     fn backend_id() -> Ulid {

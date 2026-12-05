@@ -2,9 +2,21 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
-use crate::s3::bucket::key::rows::audit_row;
+use super::{ChangeEncryptionOperation, ChangeError, ChangeResult, KeyChange};
+use crate::s3::bucket::key::rows::{Row, audit_row, generation_rows, group_bucket_key};
+use aruna_core::compute::SharedSecret;
+use aruna_core::keyspaces::{
+    BUCKET_KEY_KEYSPACE, GROUP_ENCRYPTED_KEYSPACE, TRANSITION_KEYSPACE, TRANSITION_QUEUE_KEYSPACE,
+};
+use aruna_core::structs::storage::encryption::{
+    BucketEncryption, EncryptionMode, KeyState, SealPlan, SealedCopy,
+};
+use aruna_core::structs::storage::holders::RecoveryState;
 use aruna_core::structs::storage::key_audit::{AuditAction, AuditOutcome, BucketAuditRecord};
+use aruna_core::structs::storage::transition::{
+    EncryptionTransition, TransitionKind, TransitionTarget,
+};
+use aruna_core::types::Key;
 
 impl ChangeEncryptionOperation {
     pub(super) fn rows(

@@ -4,22 +4,33 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::s3::usage::schedule_snapshot_publish;
+use crate::s3::write_cleanup::ReleaseWrite;
 use aruna_blob::blob::BlobHandler;
 use aruna_blob::blob::registry::{BackendRegistry, NodeBackend};
 use aruna_core::calls::ChildOutcome;
 use aruna_core::effects::StorageEffect;
 use aruna_core::egress::EgressPolicy;
-use aruna_core::keyspaces::{DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE, TABLE_BUCKET_KEYSPACE};
+use aruna_core::keyspaces::{
+    BLOB_HEAD_KEYSPACE, COPY_OWNER_KEYSPACE, DELETE_TRAIL_KEYSPACE, DHT_KEYSPACE,
+    PATHS_INDEX_KEYSPACE, STORAGE_BACKEND_KEYSPACE, TABLE_BUCKET_KEYSPACE,
+};
+use aruna_core::plugin_runs::SourceEvent;
 use aruna_core::structs::checksum::{ChecksumAlgorithm, HASH_BLAKE3};
-use aruna_core::structs::storage::blob::{Backend, BackendConfig, BackendRef, HashIndex};
+use aruna_core::structs::storage::blob::{
+    Backend, BackendConfig, BackendRef, BlobHeadKey, BlobLocationKey, HashIndex,
+};
 use aruna_core::structs::storage::format::{Compression, StoredFormat};
+use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::routing::{BackendCatalog, NodeRoutingRule, RoutingTarget};
+use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_p2p::NetHandle;
 use aruna_p2p::dht::storage::decode_entries;
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_storage::storage;
 use std::fs::{exists, read_to_string};
 use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 use tempfile::tempdir;
 
 fn count_files(path: &Path) -> usize {
