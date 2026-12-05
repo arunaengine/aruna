@@ -17,43 +17,34 @@ use aruna_core::keyspaces::{
     MATERIALIZATION_STATUS_KEYSPACE,
 };
 use aruna_core::metadata::{
-    ApplyRoCrateRequest, DeadLetterRecord, MaterializationState, MaterializationStatusRecord,
-    MetadataCrateRequest, MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload,
-    MetadataEventRecord, MetadataGraphPolicy, MetadataMaterializationRecord, MetadataRawRevision,
-    MetadataRequestDurability, ProfileValidationStatus, deterministic_materialization_actor,
+    DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataEffect,
+    MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord, MetadataGraphPolicy,
+    MetadataMaterializationRecord,
 };
 use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::repository::link::{link_change_entry, schedule_drain};
-use aruna_core::rows::values;
 use aruna_core::storage_entries::{
     capture_key, dead_letter_entry, dead_letter_key, document_job_entry, document_job_key,
-    document_job_prefix, event_log_key, materialization_job_entry, materialization_job_key,
-    materialization_status_entry, materialization_status_key, profile_validation_entry,
+    document_job_prefix, event_log_key, materialization_job_entry, materialization_status_entry,
+    materialization_status_key,
 };
 use aruna_core::task::TaskEvent;
 use aruna_core::telemetry::duration_ms;
 use aruna_core::types::{Key, Value};
 use byteview::ByteView;
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use ulid::Ulid;
 
-use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
 use crate::metadata::deletion_guard::metadata_call;
-use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
 use crate::metadata::topic_sync::GraphSyncOperation;
 use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
 use aruna_ops_identity::queue_backoff::{RETRY_BASE_MS, due_after, retry_delay_ms};
 
-use super::data_links::{DataLinkError, LinkRows};
-use super::iri_index::{MetadataIriError, ProjectRowsOperation};
-use super::profile::validation::{
-    MetadataProfilePreview, ProfileAssessOperation, render_verdict, violation_count,
-};
+use super::data_links::DataLinkError;
+use super::iri_index::MetadataIriError;
 use super::raw_events::RawReadError;
-use super::raw_revision::{
-    PrepareMergedOperation, PrepareRawOperation, RawEventPlan, RawStateCache,
-};
+use super::raw_revision::RawStateCache;
 
 const MATERIALIZATION_PAGE_SIZE: usize = 512;
 const MATERIALIZATION_BATCH_SIZE: usize = 512;

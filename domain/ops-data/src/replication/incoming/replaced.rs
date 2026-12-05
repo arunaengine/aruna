@@ -2,7 +2,23 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{IncomingVersionError, IncomingVersionOperation, IncomingVersionState, Turn};
+use crate::s3::abe_copies::copy_row;
+use aruna_core::calls::IoCall;
+use aruna_core::errors::StorageError;
+use aruna_core::keyspaces::{
+    ABE_ARCHIVE_KEYSPACE, ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_VERSION_KEYSPACE,
+    BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
+    OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE,
+};
+use aruna_core::structs::storage::abe::envelope_charge;
+use aruna_core::structs::storage::blob::{BlobLocationKey, BlobVersion, VersionKey};
+use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
+use aruna_core::structs::storage::encryption::BucketEncryption;
+use aruna_core::structs::storage::multipart::MultipartObjectKey;
+use aruna_core::types::{Key, Value};
+use aruna_ops_identity::placement::policy::gate::PolicyGateError;
+use std::time::{Duration, SystemTime};
 
 impl IncomingVersionOperation {
     pub(super) fn read_replaced_metadata(&mut self) -> Turn {

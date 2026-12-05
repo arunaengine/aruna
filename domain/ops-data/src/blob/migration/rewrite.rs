@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::s3::object::put::abe::keyed;
-use crate::s3::usage::{QuotaGate, StoredDelta, UsageCounterUpdate, UsageUpdateError};
+use crate::s3::usage::{QuotaGate, UsageCounterUpdate, UsageUpdateError};
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::{BlobError, ConversionError, StorageError};
@@ -12,9 +12,8 @@ use aruna_core::events::{BlobEvent, Event};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
-    BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE, MANAGED_COPY_KEYSPACE,
-    TRANSITION_CLEANUP_KEYSPACE, TRANSITION_KEYSPACE,
+    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, TRANSITION_KEYSPACE,
 };
 use aruna_core::managed_copy::{ManagedCopyError, check_old_copy};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -22,16 +21,14 @@ use aruna_core::rows::{StagedCall, outside_answer, read_row};
 use aruna_core::structs::identity::realm::{QuotaConfig, RealmId};
 use aruna_core::structs::storage::abe::{ObjectEnvelope, PendingCopy};
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BlobVersion, BlobVersionState, CopyOwner, ManagedCopyKey,
-    ManagedCopyRecord, ResolvedBackend, VersionKey,
+    ArchiveKey, BackendLocation, BlobVersion, BlobVersionState, ManagedCopyKey, ManagedCopyRecord,
+    ResolvedBackend, VersionKey,
 };
-use aruna_core::structs::storage::cleanup::{
-    ReclaimCandidate, ReclaimCandidateKey, schedule_cleanup_effect,
-};
+use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 use aruna_core::structs::storage::encryption::{
     BucketEncryption, BucketKeyError, BucketKeyRef, ReadLease,
 };
-use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionKind, cleanup_key};
+use aruna_core::structs::storage::transition::{EncryptionTransition, TransitionKind};
 use aruna_core::types::{GroupId, Key, Value};
 use std::time::SystemTime;
 use thiserror::Error;

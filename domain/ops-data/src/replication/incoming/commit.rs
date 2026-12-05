@@ -2,7 +2,52 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{
+    IncomingVersionError, IncomingVersionOperation, IncomingVersionState, PendingHeadTransition,
+    Turn,
+};
+use crate::connectors::root_record::{compact_version, root_write};
+use crate::distribution::inventory::{AddedVersion, InventoryChange, version_written};
+use crate::replication::error::ReplicationError;
+use crate::s3::object::put::abe::located_rows;
+use crate::s3::usage::{
+    QuotaGate, RowChange, StoredDelta, UsageCounterUpdate, schedule_snapshot_publish,
+};
+use aruna_core::blob_records::{dht_registration_effect, release_rows};
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::effects::{BlobEffect, Effect};
+use aruna_core::errors::{BlobError, ConversionError};
+use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent};
+use aruna_core::keyspaces::{
+    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE,
+    COPY_OWNER_KEYSPACE, OBJECT_METADATA_KEYSPACE, PENDING_CLAIM_KEYSPACE,
+    PENDING_LOCATION_KEYSPACE, STORAGE_BACKEND_KEYSPACE, SYNC_RECEIPT_KEYSPACE,
+};
+use aruna_core::managed_copy::{CopyRegistration, register_entry};
+use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::replication_protocol::VersionReplicationMessage;
+use aruna_core::structs::execution::table::searchable;
+use aruna_core::structs::storage::blob::{
+    ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
+    BlobVersion, BlobVersionState, CopyOrigin, CopyOwner, CurrentVersionPointer, VersionKey,
+    WriteOwner,
+};
+use aruna_core::structs::storage::distribution::OriginalEpoch;
+use aruna_core::structs::storage::distribution::inventory::{VersionEntry, logical_identity};
+use aruna_core::structs::storage::distribution::source_root::RootEntry;
+use aruna_core::structs::storage::group_backend::GroupStorage;
+use aruna_core::structs::storage::multipart::MultipartObjectKey;
+use aruna_core::structs::storage::replication::ReplicationItemKind;
+use aruna_core::structs::storage::replication_queue::{
+    LiveObligationRecord, live_obligation_entry, schedule_blob_drain,
+};
+use aruna_core::structs::storage::usage::UsageDelta;
+use aruna_core::structs::synced_folder::tagged_receipt;
+use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
+use aruna_core::types::{Key, Value};
+use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
+use tracing::{debug, warn};
+use ulid::Ulid;
 
 impl IncomingVersionOperation {
     /// Why this replica lands here, from what this node itself observed: an

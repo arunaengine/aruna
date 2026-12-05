@@ -9,7 +9,10 @@ use aruna_core::keyspaces::{
     DOCUMENT_IRI_KEYSPACE, IRI_INDEX_KEYSPACE, MATERIALIZATION_CAPTURE_KEYSPACE,
     RAW_REVISION_KEYSPACE,
 };
-use aruna_core::storage_entries::{create_event_entry, raw_revision_key};
+use aruna_core::metadata::{
+    MetadataRawRevision, MetadataRequestDurability, deterministic_materialization_actor,
+};
+use aruna_core::storage_entries::{create_event_entry, materialization_job_key, raw_revision_key};
 use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;

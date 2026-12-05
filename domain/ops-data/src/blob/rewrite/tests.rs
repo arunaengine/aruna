@@ -4,8 +4,11 @@
 
 use super::*;
 use aruna_core::effects::StorageEffect;
+use aruna_core::keyspaces::{
+    BLOB_RECLAIM_KEYSPACE, COPY_OWNER_KEYSPACE, TRANSITION_CLEANUP_KEYSPACE,
+};
 use aruna_core::structs::checksum::HASH_BLAKE3;
-use aruna_core::structs::storage::blob::BackendRef;
+use aruna_core::structs::storage::blob::{BackendRef, CopyOwner};
 use aruna_core::structs::storage::encryption::{
     BlockCipher, BlockKeys, BucketKeyRef, EncryptionMode, SealPlan,
 };

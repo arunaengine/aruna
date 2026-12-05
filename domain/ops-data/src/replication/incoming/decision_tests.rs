@@ -4,6 +4,7 @@
 
 use super::pure_tests::{make_manifest, make_reference_manifest};
 use super::*;
+use aruna_core::events::Event;
 use aruna_core::keyspaces::MANAGED_COPY_KEYSPACE;
 use aruna_core::structs::placement::policy::{PlacementSubject, VerifiedPolicy};
 use aruna_core::structs::storage::replication::ReplicationItemKind;
