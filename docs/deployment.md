@@ -551,11 +551,11 @@ curl -sf -H "Authorization: Bearer $OIDC_TOKEN" \
 | `/srv/aruna/data/craqle` | `CRAQLE_STORAGE_PATH` | RO-Crate RDF graph (`craqle/store`) and Tantivy search index | Yes (`craqle/store`; index rebuilds) |
 | `/srv/aruna/data/document-sync` | `DOCUMENT_SYNC_STORAGE_PATH` | Replicated realm, group, and user documents | Yes (`document-sync/`) |
 | `/srv/aruna/data/git` | `<DATABASE_DIR>/git` | Bare Git repositories for native Git and ARC datasets | Yes (`git`) |
-| `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (back up separately) |
+| `/srv/aruna/blobs` | `/blobs` (`CONTENT_DIR`, default `<DATABASE_DIR>/blobstore`) | Stored file bytes for local filesystem backend | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/data/vfs-stage` | `ARUNA_VFS_STAGE_DIR` | Open writes and retained checkpoints for SMB/NFS mounts | No |
 | `/srv/aruna/data/spool` | `SPOOL_PATH` | Temporary files during imports and large transfers | No |
 | `/srv/aruna/data/backup.sock` | `<DATABASE_DIR>/backup.sock` | Unix socket for live backups while running | No |
-| `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node config file and `backends.toml` | No (back up with host config) |
+| `/srv/aruna/config` | `/run/.env`, `BLOB_BACKENDS_PATH` | Node config file and `backends.toml` | No (in `aruna-doctor bundle`) |
 | `/srv/aruna/tls` | `HTTPS_CERTIFICATE_PATH`, `HTTPS_KEY_PATH` | TLS chain and private key (Option A) | No |
 | `/srv/aruna/legal` | `PORTAL_LEGAL` files | Optional Markdown legal documents | No |
 | `/srv/aruna/compute-state` | `ARUNA_COMPUTE_STATE_ROOT` | Active job workspaces and Apptainer SIF cache | No |
@@ -592,13 +592,52 @@ chmod 600 "$BACKUP_FILE"
 find /srv/aruna/backups -maxdepth 1 -name 'aruna-*.bak' -mtime +14 -delete
 ```
 
-For an offline backup (such as before a hardware move), stop the container and copy `/srv/aruna/data`,
-`/srv/aruna/blobs`, and `/srv/aruna/config` together with `rsync -aHAX`.
+### Quiesced node bundles (offline)
+
+Before a hardware move or a planned rebuild, stop the node and write one bundle file that holds
+the whole node: the main store (with the node identity and the keys derived from it),
+`craqle/store`, `document-sync`, the Git repositories, every file below `CONTENT_DIR`, `.env`, and
+`backends.toml` when the node has one. The file ends with entry counts and a BLAKE3 checksum.
+
+```bash
+cd /srv/aruna
+docker compose stop aruna
+docker compose run --rm --no-deps -v /srv/aruna/backups:/backups aruna \
+  /run/aruna-doctor bundle /data /backups/aruna-node.bundle \
+  --env-file /run/.env --backends-file /etc/aruna/backends.toml --content-dir /blobs
+docker compose up -d
+```
+
+The bundle command opens the node's stores itself and holds them until the file is written. A
+running node already holds them, so the command refuses to run while the node is up, and the node
+cannot start while a bundle is written. Leave out `--backends-file` when the node has no
+`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`. The command writes into an
+owner-only temporary file, checks the whole file, and only then publishes it under its name. It
+never replaces an existing file.
+
+`aruna-doctor restore` accepts a bundle like a live backup and builds the new directory in one
+step: the stores and Git repositories at its root, the blobs in `blobstore/`, and the
+configuration files in `config/`. It refuses a cut, corrupt, or incomplete bundle, and a bundle
+whose manifest names another node than its identity record. A refused restore leaves no target
+directory behind.
+
+The bundle covers one node at one instant. It does not cover:
+
+- Blobs on other backends: external S3, group storage, and further folders in `backends.toml`.
+- TLS certificates and keys, `PORTAL_LEGAL` files, `SPOOL_PATH`, `ARUNA_VFS_STAGE_DIR`, and
+  `ARUNA_COMPUTE_STATE_ROOT`.
+- Changes the rest of the realm made after the bundle was written. The restored node catches up
+  through document sync once it runs again.
+
+Stored blob locations name the blob folder they were written to. Restore the blobs to the same
+`CONTENT_DIR` path the node used before, and keep the other paths in the restored `.env`.
 
 ### Restoring from backup
 
-1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable).
-2. Restore the database archive into a new, non-existent folder:
+1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
+   `blobstore/` of the restored directory to the old `CONTENT_DIR` after step 2, and put
+   `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
+2. Restore the database archive or bundle into a new, non-existent folder:
 
    ```bash
    docker run --rm \
