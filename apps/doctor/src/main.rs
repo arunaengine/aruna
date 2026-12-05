@@ -5,6 +5,7 @@
 #![recursion_limit = "256"]
 
 use crate::backup::{backup, restore};
+use crate::bundle::{BundleSources, bundle};
 use crate::cli::{
     Cli, Commands, ExploreCommands, IrohCommands, MetadataCommands, PortalCommands,
     ReclaimCommands, TopicCommands, TopicsCommands,
@@ -28,6 +29,7 @@ use crate::tokens::{create_bootstrap_token, create_oidc_token, recover_initial_a
 use clap::Parser;
 
 mod backup;
+mod bundle;
 mod cli;
 mod error;
 mod explorer;
@@ -132,6 +134,22 @@ async fn main() -> Result<(), CliError> {
             database_dir,
             target_path,
         } => backup(database_dir, target_path).await?,
+        Commands::Bundle {
+            database_dir,
+            target_path,
+            env_file,
+            backends_file,
+            content_dir,
+        } => {
+            let content_dir = content_dir.unwrap_or_else(|| format!("{database_dir}/blobstore"));
+            let sources = BundleSources {
+                database_dir: database_dir.into(),
+                content_dir: content_dir.into(),
+                env_file: env_file.into(),
+                backends_file: backends_file.map(Into::into),
+            };
+            bundle(sources, target_path).await?
+        }
         Commands::Restore {
             backup_path,
             target_path,

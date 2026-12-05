@@ -993,7 +993,9 @@ fn node_documents<'k>(
 }
 
 /// The node state, with the realm and the secret the node derives its sealing keys from.
-fn node_state(db: &OptimisticTxDatabase) -> Result<Option<PersistedNodeState>, ExplorerError> {
+pub(crate) fn node_state(
+    db: &OptimisticTxDatabase,
+) -> Result<Option<PersistedNodeState>, ExplorerError> {
     let rows = db.keyspace(NODE_STATE_KEYSPACE, KeyspaceCreateOptions::default)?;
     let Some(value) = db.read_tx().get(&rows, NODE_STATE_KEY)? else {
         return Ok(None);
