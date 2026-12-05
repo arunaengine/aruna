@@ -2,12 +2,24 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::{OperationsTaskHandler, OutboxBarrier};
 use super::support::*;
 use super::*;
 use crate::tasks::incoming::restore::start_task_queues;
 use aruna_clock::testing::poll_until;
 use aruna_core::document::DocumentSyncPublish;
+use aruna_core::effects::Effect;
+use aruna_core::events::{Event, StorageEvent};
+use aruna_core::task::TaskKey;
+use aruna_ops_identity::sync::outbox::rotation::OutboxRotation;
+use aruna_ops_work::triggers::TimerMemory;
+use aruna_runner::driver::DriverContext;
+use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_runner::testing::freeze_clock;
+use aruna_scheduler::TaskHandle;
+use aruna_scheduler::shutdown::Shutdown;
+use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn outbox_upsert_revision() {

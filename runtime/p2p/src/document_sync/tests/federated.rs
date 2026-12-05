@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::node_to_peer;
 use super::*;
+use crate::error::NetError;
 use aruna_core::auth::{bearer_token_hash, user_cutoff_expiry, user_cutoff_hash};
 use aruna_core::join_request::{JoinDecision, JoinDecisionKind, JoinRequest};
 use aruna_core::keyspaces::FEDERATION_KEYSPACE;

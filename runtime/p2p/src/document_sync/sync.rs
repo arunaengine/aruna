@@ -2,8 +2,27 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
-use aruna_core::document::BATCH_TOPIC_LIMIT;
+use super::cursor::{
+    PeerTopicProbe, advance_cursor, applied_cursor_clock, classify_probe_responses, current_cursor,
+    finish_batch_sync, peer_endpoint_addr, remove_cursor, summary_is_empty,
+};
+use super::{
+    DocumentSyncService, PEER_SYNC_TIMEOUT, PeerSelection, SHARD_PROBE_CONCURRENCY,
+    ShardGenesisProbe, node_to_peer, select_sync_peers,
+};
+use crate::error::{NetError, Result};
+use ::irokle::sync::SyncMessage;
+use ::irokle::{Event as _, PeerId, Storage as _, TopicControl};
+use aruna_core::document::{BATCH_TOPIC_LIMIT, DocumentEvent};
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::id::{NodeId, short_display_id};
+use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
+use aruna_core::telemetry::duration_ms;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+use tokio::task::JoinSet;
+use tokio::time::timeout;
+use tracing::{debug, info, warn};
 
 impl DocumentSyncService {
     pub async fn sync_with_peers(

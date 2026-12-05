@@ -2,7 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::DocumentSyncService;
+use crate::error::{NetError, Result};
+use ::irokle::Storage as _;
+use aruna_core::id::NodeId;
+use std::collections::BTreeSet;
 
 impl DocumentSyncService {
     pub fn ensure_sync_topics(

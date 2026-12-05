@@ -2,7 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::DocumentSyncService;
 use super::*;
+use aruna_core::id::NodeId;
+use aruna_core::persistence::FjallPersistPolicy;
+use aruna_core::types::Value;
 
 #[tokio::test]
 async fn watch_origins_converge() {
