@@ -3,8 +3,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-#![allow(clippy::result_large_err)]
-
 pub mod identity;
 pub mod portal;
 pub mod settings;
