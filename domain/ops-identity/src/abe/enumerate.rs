@@ -2,10 +2,16 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
-use aruna_core::structs::storage::abe::ObjectEnvelope;
+use super::{KeyError, KeyOperation, KeyResult, KeyTurn, State};
+use aruna_core::calls::{IoCall, Next};
+use aruna_core::keyspaces::{ABE_ENVELOPE_KEYSPACE, ABE_VERSION_KEYSPACE, BLOB_HEAD_KEYSPACE};
+use aruna_core::rows::StagedCall;
+use aruna_core::structs::storage::abe::{AbeError, ObjectEnvelope};
+use aruna_core::structs::storage::abe_access::{KeyScope, MAX_WRITES};
 use aruna_core::structs::storage::blob::{BlobHeadKey, CurrentVersionPointer, VersionKey};
+use aruna_core::types::{Key, Value};
 use std::collections::BTreeMap;
+use ulid::Ulid;
 
 /// Current objects one enumeration scans under its prefix.
 const HEADS: usize = 1024;
@@ -124,14 +130,22 @@ impl KeyOperation {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{KeyAction, snapshot};
     use super::*;
     use crate::auth::permission_rules::{CollectedRole, PermissionRules};
+    use aruna_core::calls::IoResult;
     use aruna_core::compute::SecretBytes;
-    use aruna_core::effects::StorageEffect;
+    use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
+    use aruna_core::keyspaces::ABE_GRANT_KEYSPACE;
+    use aruna_core::operation::{Operation, TransactionMode};
     use aruna_core::request_policy::{PolicyKind, RequestPolicy};
-    use aruna_core::structs::identity::auth::{Permission, Role};
+
+    use aruna_core::structs::identity::auth::{AuthContext, Permission, Role};
     use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::structs::identity::user::vault::UserKeyRecord;
     use aruna_core::structs::storage::abe::{EnvelopePlan, create_envelope, create_parameters};
+    use aruna_core::structs::storage::abe_access::{GrantContext, KeyGrant, KeyIssuer, KeyRequest};
+    use aruna_core::structs::storage::blob::BucketInfo;
     use aruna_core::structs::storage::encryption::BucketKeyRef;
     use snapshot::Snapshot;
 

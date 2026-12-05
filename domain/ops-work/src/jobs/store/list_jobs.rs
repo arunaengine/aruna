@@ -2,11 +2,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::errors::ConversionError;
+use aruna_core::keyspaces::{JOB_INDEX_KEYSPACE, JOB_KEYSPACE};
 use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::local::{
+    JobRecord, job_owner_cursor, job_record_key, owner_index_prefix, parse_owner_key,
+};
+use aruna_core::types::{Key, Value};
+use aruna_core::user::id::UserId;
+use byteview::ByteView;
 use std::collections::VecDeque;
 use thiserror::Error;
+use tracing::warn;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum ListJobsError {
