@@ -476,7 +476,7 @@ objects.
         })),
         (status = 400, description = "The identifier is not one of the accepted forms, or its content hash, key encoding or version is malformed", body = DrsErrorPayload),
         (status = 403, description = "The caller presented a token but may not read the object, or the token belongs to another realm", body = DrsErrorPayload),
-        (status = 404, description = "No such object on this node, or an anonymous caller may not read it, which is deliberately indistinguishable", body = DrsErrorPayload),
+        (status = 404, description = "No such object here or, for an identifier another node owns, on that node; or an anonymous caller may not read it, which is deliberately indistinguishable", body = DrsErrorPayload),
         (status = 409, description = "More than one distributed bucket holds the version id, a node ARN names a distributed bucket's version this node's member does not hold, or a content hash names more objects than one lookup reads; use the global id", body = DrsErrorPayload),
         (status = 503, description = "The node owning the identifier could not answer within the request's probe budget, or has published no API URL to download from; the caller may retry", body = DrsErrorPayload)
     ),
@@ -787,13 +787,13 @@ no-store`) to the holder chosen to serve them. Bucket and prefix ids name no obj
         ("ticket" = Option<String>, Query, description = "Download ticket of the redirecting node; single use, never logged")
     ),
     responses(
-        (status = 200, description = "Object bytes, streamed inline with a `Content-Length` header"),
-        (status = 307, description = "Another node serves the bytes; `Location` is its pinned download URL"),
+        (status = 200, description = "Object bytes, streamed inline with a `Content-Length` header and no content type"),
+        (status = 307, description = "Another node serves the bytes; `Location` is its pinned download URL, with a download ticket for an authenticated caller, and the answer is never cached"),
         (status = 400, description = "The identifier is malformed or names no object", body = DrsErrorPayload),
         (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused", body = DrsErrorPayload),
-        (status = 404, description = "No such object, or an anonymous caller may not read it", body = DrsErrorPayload),
-        (status = 409, description = "More than one distributed bucket holds the version id", body = DrsErrorPayload),
-        (status = 503, description = "No holder could answer now; retry", body = DrsErrorPayload)
+        (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
+        (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
+        (status = 503, description = "Reference source is changing, no holder could answer within the probe budget, this pinned holder cannot serve, the node's download capacity is exhausted, or a token no ticket can carry must be sent to the named holder; retry", body = DrsErrorPayload)
     ),
     security((), ("bearer_auth" = []))
 )]
