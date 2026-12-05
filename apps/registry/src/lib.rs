@@ -81,6 +81,19 @@ impl RegistryState {
     fn admit_write(&self) -> Result<(), RegistryError> {
         self.writes.check().map_err(|_| RegistryError::RateLimited)
     }
+
+    /// Runs store work on the blocking pool, so Fjall locks and commits never hold a
+    /// request worker.
+    pub(crate) async fn with_store<T, F>(self: &Arc<Self>, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+    {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || work(&state.store))
+            .await
+            .map_err(|_| StoreError::Poisoned)?
+    }
 }
 
 #[derive(Debug, Error)]
@@ -243,11 +256,8 @@ async fn list_realms(
         .transpose()
         .map_err(|_| RegistryError::BadCursor)?;
     let limit = query.limit.unwrap_or(100).clamp(1, 1000);
-    // The store reads block, so they run on the blocking pool instead of a request worker.
-    let page = move || state.store.listing_page(now, after.as_deref(), limit);
-    let (listed, next) = tokio::task::spawn_blocking(page)
-        .await
-        .map_err(|_| RegistryError::Store(StoreError::Poisoned))??;
+    let page = move |store: &Store| store.listing_page(now, after.as_deref(), limit);
+    let (listed, next) = state.with_store(page).await?;
     let listings: Vec<_> = (listed.into_iter())
         .map(|(entry, admin, totals)| Listing::new(entry, now, admin.status, totals))
         .collect();
@@ -269,12 +279,15 @@ async fn get_realm(
 ) -> Result<Response, RegistryError> {
     let now = unix_timestamp_secs();
     let realm_id = parse_realm(&realm_id)?;
-    match state.store.entry(&realm_id, now)? {
+    let found = state.with_store(move |store| match store.entry(&realm_id, now)? {
         Some(entry) => {
-            let status = state.store.admin(&realm_id)?.status;
-            let totals = state.store.totals(&realm_id)?;
-            Ok(public(Listing::new(entry, now, status, totals)))
+            let status = store.admin(&realm_id)?.status;
+            Ok(Some((entry, status, store.totals(&realm_id)?)))
         }
+        None => Ok(None),
+    });
+    match found.await? {
+        Some((entry, status, totals)) => Ok(public(Listing::new(entry, now, status, totals))),
         None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
@@ -330,8 +343,9 @@ fn storage_unavailable(error: StoreError) -> Response {
 }
 
 /// Why a retired realm's ids answer 410, naming the realm by its last known name.
-pub(crate) fn retired_message(store: &Store, realm_id: &RealmId) -> String {
-    match store.names(realm_id).unwrap_or_default().last() {
+pub(crate) async fn retired_message(state: &Arc<RegistryState>, realm_id: RealmId) -> String {
+    let names = state.with_store(move |store| store.names(&realm_id)).await;
+    match names.unwrap_or_default().last() {
         Some(record) => format!("realm {} is retired", record.name),
         None => "realm is retired".to_string(),
     }
@@ -344,10 +358,13 @@ async fn resolve_id(State(state): State<Arc<RegistryState>>, uri: Uri) -> Respon
     let Some((realm_id, path)) = parse_tail(tail) else {
         return uncached(StatusCode::NOT_FOUND, None, "not an Aruna data id");
     };
-    match state.store.may_resolve(&realm_id) {
+    match state
+        .with_store(move |store| store.may_resolve(&realm_id))
+        .await
+    {
         Ok(ResolveGate::Allowed) => {}
         Ok(ResolveGate::Retired) => {
-            let message = retired_message(&state.store, &realm_id);
+            let message = retired_message(&state, realm_id).await;
             return uncached(StatusCode::GONE, None, message);
         }
         Ok(ResolveGate::Refused) => {
@@ -355,7 +372,11 @@ async fn resolve_id(State(state): State<Arc<RegistryState>>, uri: Uri) -> Respon
         }
         Err(error) => return storage_unavailable(error),
     }
-    let entry = match state.store.entry(&realm_id, unix_timestamp_secs()) {
+    let now = unix_timestamp_secs();
+    let entry = match state
+        .with_store(move |store| store.entry(&realm_id, now))
+        .await
+    {
         Ok(Some(entry)) => entry,
         Ok(None) => return uncached(StatusCode::NOT_FOUND, None, "realm not found"),
         Err(error) => return storage_unavailable(error),
@@ -377,9 +398,9 @@ async fn put_realm(
     check_registration(&realm_id, &signed)?;
     let now = unix_timestamp_secs();
     // Checked before the fetches too, so a replay costs no outbound requests.
-    state
-        .store
-        .check_issued(&realm_id, signed.payload.issued_at, now)?;
+    let issued_at = signed.payload.issued_at;
+    let check = move |store: &Store| store.check_issued(&realm_id, issued_at, now);
+    state.with_store(check).await?;
     let problems = {
         let _slot = state
             .verifications
@@ -394,9 +415,12 @@ async fn put_realm(
         verified: problems.is_empty(),
         problems,
     };
-    state.store.register(&realm_id, &entry, now)?;
-    let status = state.store.admin(&realm_id)?.status;
-    let totals = state.store.totals(&realm_id)?;
+    let stored = state.with_store(move |store| {
+        store.register(&realm_id, &entry, now)?;
+        let status = store.admin(&realm_id)?.status;
+        Ok((entry, status, store.totals(&realm_id)?))
+    });
+    let (entry, status, totals) = stored.await?;
     Ok(Json(Listing::new(entry, now, status, totals)))
 }
 
@@ -410,9 +434,11 @@ async fn put_totals(
     let realm_id = parse_realm(&realm_id)?;
     signed.verify(&realm_id)?;
     signed.payload.check().map_err(RegistryError::BadTotals)?;
+    let now = unix_timestamp_secs();
+    let totals = signed.payload;
     state
-        .store
-        .put_totals(&signed.payload, unix_timestamp_secs())?;
+        .with_store(move |store| store.put_totals(&totals, now))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -424,10 +450,10 @@ async fn delete_realm(
     state.admit_write()?;
     let realm_id = parse_realm(&realm_id)?;
     signed.verify(&realm_id)?;
-    let now = unix_timestamp_secs();
+    let (issued_at, now) = (signed.payload.issued_at, unix_timestamp_secs());
     state
-        .store
-        .withdraw(&realm_id, signed.payload.issued_at, now)?;
+        .with_store(move |store| store.withdraw(&realm_id, issued_at, now))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -20,7 +20,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::admin::{AdminState, AuditRecord};
-use crate::store::{NameRecord, StoreError, is_stale, leased};
+use crate::store::{NameRecord, Store, StoreError, is_stale, leased};
 use crate::verify::RouteProblem;
 use crate::{RegistryState, parse_realm};
 
@@ -215,12 +215,8 @@ async fn whoami(
     Ok(private(state.admin_auth.authorize(&headers)?))
 }
 
-fn admin_listing(
-    state: &RegistryState,
-    realm_id: RealmId,
-    now: u64,
-) -> Result<AdminListing, AdminApiError> {
-    let entry = state.store.stored_entry(&realm_id)?;
+fn admin_listing(store: &Store, realm_id: RealmId, now: u64) -> Result<AdminListing, StoreError> {
+    let entry = store.stored_entry(&realm_id)?;
     let entry = entry.as_ref();
     Ok(AdminListing {
         realm_id: realm_id.to_string(),
@@ -229,9 +225,9 @@ fn admin_listing(
         leased: entry.is_some_and(|entry| leased(entry, now)),
         verified: entry.is_some_and(|entry| entry.verified),
         stale: entry.is_some_and(|entry| is_stale(entry, now)),
-        admin: state.store.admin(&realm_id)?,
-        names: state.store.names(&realm_id)?,
-        totals: state.store.totals(&realm_id)?,
+        admin: store.admin(&realm_id)?,
+        names: store.names(&realm_id)?,
+        totals: store.totals(&realm_id)?,
         problems: entry
             .map(|entry| entry.problems.clone())
             .unwrap_or_default(),
@@ -245,13 +241,12 @@ async fn list_admin(
 ) -> Result<Response, AdminApiError> {
     state.admin_auth.authorize(&headers)?;
     let now = unix_timestamp_secs();
-    let listings = state
-        .store
-        .known_realms()?
-        .into_iter()
-        .map(|realm_id| admin_listing(&state, realm_id, now))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(private(listings))
+    let listings = state.with_store(move |store| {
+        (store.known_realms()?.into_iter())
+            .map(|realm_id| admin_listing(store, realm_id, now))
+            .collect::<Result<Vec<_>, _>>()
+    });
+    Ok(private(listings.await?))
 }
 
 /// Replaces the realm's admin state; the response is the stored state.
@@ -263,11 +258,9 @@ async fn set_admin(
 ) -> Result<Response, AdminApiError> {
     let admin = state.admin_auth.authorize(&headers)?;
     let realm_id = admin_realm(&realm_id)?;
-    let stored =
-        state
-            .store
-            .update_admin(&realm_id, next, &admin.subject, unix_timestamp_secs())?;
-    Ok(private(stored))
+    let now = unix_timestamp_secs();
+    let update = move |store: &Store| store.update_admin(&realm_id, next, &admin.subject, now);
+    Ok(private(state.with_store(update).await?))
 }
 
 async fn audit(
@@ -276,7 +269,10 @@ async fn audit(
     headers: HeaderMap,
 ) -> Result<Response, AdminApiError> {
     state.admin_auth.authorize(&headers)?;
-    let records: Vec<AuditRecord> = state.store.audit(&admin_realm(&realm_id)?)?;
+    let realm_id = admin_realm(&realm_id)?;
+    let records: Vec<AuditRecord> = state
+        .with_store(move |store| store.audit(&realm_id))
+        .await?;
     Ok(private(records))
 }
 
