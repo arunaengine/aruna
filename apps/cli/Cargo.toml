@@ -30,7 +30,6 @@ chrono = { workspace = true }
 clap = { workspace = true }
 dirs = { workspace = true }
 # Selects the pure Rust backend that zip's deflate support needs.
-flate2 = { workspace = true }
 futures-util = { workspace = true }
 hostname = { workspace = true }
 keyring-core = { workspace = true }
