@@ -1,13 +1,271 @@
-//! Shared test fixtures that lock process environment variables.
+//! Shared test fixtures: the process environment lock and a seeded node without incoming loops.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 pub(crate) mod fixtures {
-    use std::sync::OnceLock;
+    use crate::storage::load;
+    use aruna_api::server::state::ServerState;
+    use aruna_blob::blob::{BlobHandle, BlobHandler};
+    use aruna_config::Config;
+    use aruna_core::stream::BackendStream;
+    use aruna_core::structs::identity::auth::Actor;
+    use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
+    use aruna_core::structs::storage::format::Compression;
+    use aruna_core::user::id::UserId;
+    use aruna_ops_data::s3::access::create::{
+        CreateUserConfig, CreateUserOperation, DEFAULT_CREDENTIAL_TTL,
+    };
+    use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
+    use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
+    use aruna_ops_identity::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
+    use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
+    use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
+    use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
+    use aruna_p2p::NetHandle;
+    use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+    use aruna_runner::driver::{DriverContext, drive, node_routing};
+    use aruna_scheduler::TaskHandle;
+    use std::path::Path;
+    use std::sync::{Arc, OnceLock};
+    use std::time::SystemTime;
     use tokio::sync::Mutex;
+    use tokio_util::io::ReaderStream;
+    use ulid::Ulid;
+
+    pub(crate) const BUCKET: &str = "snapshot-bucket";
+    pub(crate) const OBJECT_KEY: &str = "hello.txt";
+    pub(crate) const OBJECT_DATA: &[u8] = b"tiny snapshot object";
 
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// The node settings of a test node on the store `database` and the blob folder `blobs`.
+    pub(crate) fn node_env(database: &Path, blobs: &Path) -> Vec<(&'static str, String)> {
+        let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
+        vec![
+            ("DATABASE_DIR", path(database)),
+            ("CONTENT_DIR", path(blobs)),
+            ("BLOB_BUCKET_PREFIX", "aruna_test".to_string()),
+            ("BLOB_MAX_BUCKET_SIZE", "100000".to_string()),
+            ("SOCKET_ADDRESS", "127.0.0.1:0".to_string()),
+            ("P2P_SOCKET_ADDRESS", "127.0.0.1:0".to_string()),
+            ("S3_HOST", "127.0.0.1:0".to_string()),
+            ("S3_ADDRESS", "127.0.0.1:0".to_string()),
+            ("OIDC_PROVIDER_IDS", "".to_string()),
+        ]
+    }
+
+    /// A node on the store and blob folder the environment names. No incoming loops are
+    /// started: a background writer would conflict the fixture.
+    pub(crate) struct TestNode {
+        pub config: Config,
+        pub context: Arc<DriverContext>,
+        pub net: NetHandle,
+        task: TaskHandle,
+        blob: BlobHandle,
+        server: ServerState,
+    }
+
+    /// The S3 credentials of the realm admin [`seed_node`] created.
+    pub(crate) struct Seeded {
+        pub access_key: String,
+        pub secret: String,
+    }
+
+    pub(crate) async fn start_node() -> TestNode {
+        let (config, storage_handle) = load().await.unwrap();
+        let task = TaskHandle::new();
+        let net = NetHandle::new(
+            NetConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
+                secret_key: Some(config.net_secret_key.clone()),
+                realm_id: config.realm_id,
+                peer_nodes: Vec::new(),
+                discovery_method: DiscoveryMethod::None,
+                relay_method: RelayMethod::None,
+                sync_storage_path: Some(config.sync_storage_path.clone()),
+                ..Default::default()
+            },
+            storage_handle.clone(),
+        )
+        .await
+        .unwrap();
+        let blob = BlobHandler::new(
+            BackendConfig {
+                backend_type: Backend::FileSystem,
+                bucket_prefix: config.blob_bucket_prefix.clone(),
+                max_bucket_size: config.blob_bucket_size,
+                multipart_bucket: config.blob_multipart_bucket.clone(),
+                root: config.blob_root.clone(),
+                service_config: std::collections::HashMap::new(),
+                timeouts: config.blob_timeout_config(),
+            },
+            storage_handle.clone(),
+            net.clone(),
+        )
+        .await
+        .unwrap();
+        let context = Arc::new(DriverContext {
+            storage_handle,
+            net_handle: Some(net.clone()),
+            blob_handle: Some(blob.clone()),
+            graph_handle: None,
+            task_handle: Some(task.clone()),
+            compute_handle: None,
+            outbound_handle: None,
+            vfs_handle: None,
+            jobs_runtime: None,
+            query_handle: None,
+        });
+        let server = ServerState::new(
+            context.clone(),
+            config.realm_id,
+            config.node_id,
+            config.node_capabilities.clone(),
+            false,
+            None,
+            aruna_runner::jobs::runtime::JobsRuntime::new(),
+        )
+        .await;
+        TestNode {
+            config,
+            context,
+            net,
+            task,
+            blob,
+            server,
+        }
+    }
+
+    impl TestNode {
+        pub(crate) async fn stop(self) {
+            drop(self.server);
+            drop(self.context);
+            drop(self.task);
+            drop(self.blob);
+            self.net.shutdown().await;
+        }
+    }
+
+    /// Creates the realm, its admin with S3 credentials sealed by the node key, a group, the
+    /// bucket [`BUCKET`] and the object [`OBJECT_KEY`] in it.
+    pub(crate) async fn seed_node(node: &TestNode) -> Seeded {
+        let config = &node.config;
+        let context = node.context.as_ref();
+        let admin = UserId::local(Ulid::generate(), config.realm_id);
+        let actor = Actor {
+            node_id: config.node_id,
+            user_id: admin,
+            realm_id: config.realm_id,
+        };
+        drive(
+            CreateRealmOperation::new(CreateRealmConfig {
+                actor: actor.clone(),
+                realm_description: "Snapshot Test Realm".to_string(),
+                oidc_providers: Vec::new(),
+                node_location: None,
+                node_weight: None,
+                node_labels: Default::default(),
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+        drive(
+            ClaimInitialOperation::new(ClaimInitialInput {
+                actor: actor.clone(),
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+        let group = drive(
+            CreateGroupOperation::new(CreateGroupConfig {
+                actor,
+                display_name: "Snapshot Test Group".to_string(),
+                owner_cap: None,
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+        let group_id = group.0.group_id;
+
+        let credentials = drive(
+            CreateUserOperation::new(
+                CreateUserConfig {
+                    user_identity: admin,
+                    group_id,
+                    expiry: SystemTime::now() + DEFAULT_CREDENTIAL_TTL,
+                    path_restrictions: None,
+                    issued_by: *config.node_id.as_bytes(),
+                },
+                node.net.credential_encryption_key(),
+            ),
+            context,
+        )
+        .await
+        .unwrap();
+
+        drive(
+            CreateBucketOperation::new(
+                BUCKET.to_string(),
+                BucketInfo {
+                    group_id,
+                    created_at: SystemTime::now(),
+                    created_by: admin,
+                    cors_configuration: None,
+                    storage_routing: Vec::new(),
+                    placement_policies: Vec::new(),
+                    placement_policy_generation: 0,
+                    compression: Compression::Off,
+                    distribution: None,
+                },
+            ),
+            context,
+        )
+        .await
+        .unwrap();
+        let routing = drive(
+            SnapshotOperation::new(
+                &node_routing(context),
+                group_id,
+                BucketRules::Named(BUCKET.to_string()),
+            ),
+            context,
+        )
+        .await
+        .unwrap();
+        let upload = drive(
+            PutObjectOperation::new(PutObjectConfig {
+                user_id: admin,
+                group_id,
+                realm_id: config.realm_id,
+                node_id: config.node_id,
+                request: PutObjectInput {
+                    bucket: BUCKET.to_string(),
+                    key: OBJECT_KEY.to_string(),
+                    content_length: Some(OBJECT_DATA.len() as u64),
+                    body: Some(BackendStream::new(ReaderStream::new(OBJECT_DATA))),
+                },
+                expected_checksums: vec![],
+                checksum_type: None,
+                version_source: None,
+                preassigned_version_id: None,
+                quota_ceiling: None,
+                exists: false,
+                routing,
+            }),
+            context,
+        )
+        .await
+        .unwrap();
+        assert_eq!(upload.location.blob_size, OBJECT_DATA.len() as u64);
+        Seeded {
+            access_key: credentials.0,
+            secret: credentials.1.expose().to_string(),
+        }
     }
 }
