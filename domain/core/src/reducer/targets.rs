@@ -154,28 +154,7 @@ impl AdminDocumentState {
             return BTreeMap::new();
         }
 
-        let active_roles = self.materialized_group_roles();
-
-        self.user_subject_ids
-            .iter()
-            .filter_map(|(path, version)| {
-                let role_id = group_assignment_role(path)?;
-                let user_id = version
-                    .value
-                    .as_ref()
-                    .and_then(|value| UserId::from_string(value).ok())?;
-
-                active_roles
-                    .contains(&role_id)
-                    .then_some((role_id, user_id))
-            })
-            .fold(BTreeMap::new(), |mut assignments, (role_id, user_id)| {
-                assignments
-                    .entry(role_id)
-                    .or_insert_with(BTreeSet::new)
-                    .insert(user_id);
-                assignments
-            })
+        self.role_assignments(self.materialized_group_roles(), group_assignment_role)
     }
 }
 
@@ -197,12 +176,18 @@ impl AdminDocumentState {
             return BTreeMap::new();
         }
 
-        let active_roles = self.materialized_realm_roles();
+        self.role_assignments(self.materialized_realm_roles(), realm_assignment_role)
+    }
 
+    fn role_assignments(
+        &self,
+        active_roles: BTreeSet<RoleId>,
+        role_of: fn(&str) -> Option<RoleId>,
+    ) -> BTreeMap<RoleId, BTreeSet<UserId>> {
         self.user_subject_ids
             .iter()
             .filter_map(|(path, version)| {
-                let role_id = realm_assignment_role(path)?;
+                let role_id = role_of(path)?;
                 let user_id = version
                     .value
                     .as_ref()
