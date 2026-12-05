@@ -34,7 +34,9 @@ use aruna_core::document::DocumentTarget;
 use aruna_core::effects::Effect;
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::realm::RealmId;
 
+use crate::sync::outbox::record::schedule_drain_effect;
 use crate::sync::replicate_documents::replicate_documents_effect;
 
 /// Reads a realm document and the reducer state of its admin target.
@@ -82,6 +84,24 @@ pub(crate) fn announce_call(actor: &Actor, document: DocumentTarget) -> Option<I
         Effect::SubOperation(child) => Some(IoCall::Child(child)),
         _ => None,
     }
+}
+
+/// What follows a realm authorization write.
+pub(crate) enum AfterWrite {
+    /// The admin events reached the outbox; a failed drain timer leaves it retryable.
+    Drain(IoCall),
+    Announce(IoCall),
+}
+
+/// The call after writing the realm authorization of `realm_id`; `None` when no announcement
+/// can be built.
+pub(crate) fn after_write(actor: &Actor, realm_id: RealmId, outbox: bool) -> Option<AfterWrite> {
+    if outbox {
+        let drain = IoCall::Effect(Box::new(schedule_drain_effect()));
+        return Some(AfterWrite::Drain(drain));
+    }
+    let document = DocumentTarget::RealmAuthorization { realm_id };
+    announce_call(actor, document).map(AfterWrite::Announce)
 }
 
 /// The outcome of [`announce_call`]: the failure reason, or the label of another answer.

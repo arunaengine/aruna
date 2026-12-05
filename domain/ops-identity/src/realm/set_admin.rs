@@ -24,9 +24,9 @@ use thiserror::Error;
 use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
+use crate::admin_roles::RoleScope;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::epoch_due::DueMarks;
-use crate::realm::assign_role::should_seed_role;
 use crate::realm::mutate_placement::is_management;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
@@ -237,7 +237,7 @@ impl SetAdminWrite {
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
         let mut admin_events = Vec::new();
-        if should_seed_role(&reducer_state, role_id) {
+        if RoleScope::Realm.needs_seed(&reducer_state, role_id) {
             admin_events.push(reducer_state.apply_operation(
                 actor,
                 AdminDocumentOperation::RealmRoleAdded { role_id },

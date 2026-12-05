@@ -7,6 +7,7 @@
 #![allow(clippy::large_enum_variant, clippy::result_large_err)]
 
 pub mod abe;
+mod admin_roles;
 pub mod auth;
 pub mod device_node;
 pub mod document_repository;

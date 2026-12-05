@@ -2,22 +2,18 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
-};
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::effects::Effect;
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE,
-};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
+    conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -29,6 +25,7 @@ use byteview::ByteView;
 use std::collections::HashSet;
 use thiserror::Error;
 
+use crate::admin_roles::{RoleScope, create_role};
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::auth::epoch_due::DueMarks;
 use crate::sync::notification_outbox::emit_notifications_effect;
@@ -393,21 +390,10 @@ impl RoleAddition {
         let group = Group::from_bytes(&group.ok_or(AddRoleError::GroupNotFound)?)?;
         self.group = Some(group);
         self.stage = Stage::Documents;
-        let target = AdminDocumentTarget::Group {
-            group_id: self.input.group_id,
-        };
-        let key: Key = self.input.group_id.to_bytes().into();
-        Ok(Next::Call(IoCall::Read(vec![
-            (AUTH_KEYSPACE.to_string(), key),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
-                ByteView::from(*self.input.actor.realm_id.as_bytes()),
-            ),
-        ])))
+        Ok(Next::Call(super::member_reads(
+            self.input.group_id,
+            self.input.actor.realm_id,
+        )))
     }
 
     fn emit_document_write(
@@ -439,8 +425,14 @@ impl RoleAddition {
         let mut reducer_state = previous_reducer_state
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
-        let admin_events =
-            apply_reducer_updates(&mut reducer_state, &self.input, &mut self.ids, self.now_ms)?;
+        let admin_events = create_role(
+            &mut reducer_state,
+            RoleScope::Group,
+            &self.input.actor,
+            &self.input.role,
+            &mut self.ids,
+            self.now_ms,
+        )?;
         let members_before = group_members(&auth_doc);
         let roles_before = auth_doc.roles.clone();
         materialize_group_role(&mut group, &mut auth_doc, &self.input.role, &reducer_state);
@@ -593,37 +585,6 @@ impl Operation for RoleAddition {
             },
         }
     }
-}
-
-fn apply_reducer_updates(
-    state: &mut AdminDocumentState,
-    input: &AddRoleConfig,
-    ids: &mut IdMint,
-    now_ms: u64,
-) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
-    let mut admin_events = Vec::new();
-    let event = state.apply_operation(
-        &input.actor,
-        AdminDocumentOperation::GroupRoleCreated {
-            role: AdminRoleDefinition::from(&input.role),
-        },
-        ids.mint(now_ms),
-    )?;
-    admin_events.push(event);
-
-    for user_id in crate::sorted_user_ids(&input.role.assigned_users) {
-        let event = state.apply_operation(
-            &input.actor,
-            AdminDocumentOperation::GroupAssignmentAdded {
-                role_id: input.role.role_id,
-                user_id,
-            },
-            ids.mint(now_ms),
-        )?;
-        admin_events.push(event);
-    }
-
-    Ok(admin_events)
 }
 
 fn materialize_group_role(

@@ -2,9 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
-};
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
@@ -20,11 +18,11 @@ use aruna_core::structs::identity::realm::{RealmAuthorizationDocument, RealmId};
 use byteview::ByteView;
 use thiserror::Error;
 
+use crate::admin_roles::{RoleScope, create_role};
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::realm::AfterWrite;
 use crate::realm::write_stage::{WriteStage, WriteStep};
-use crate::sync::outbox::record::{
-    new_identified_record, outbox_write_entry, schedule_drain_effect,
-};
+use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RealmRoleConfig {
@@ -151,24 +149,18 @@ impl RealmRoleOperation {
         result: IoResult,
     ) -> Result<Next<RealmAuthorizationDocument>, RealmRoleError> {
         let (document, outbox) = result.child::<WrittenRole, RealmRoleError>()??;
-        if outbox {
-            // A failed drain timer leaves the durable outbox retryable.
-            let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
-            return Ok(Next::Then {
+        match super::after_write(&self.input.actor, document.realm_id, outbox) {
+            Some(AfterWrite::Drain(drain)) => Ok(Next::Then {
                 output: document,
-                calls,
-            });
+                calls: vec![drain],
+            }),
+            Some(AfterWrite::Announce(announce)) => {
+                self.document = Some(document);
+                self.step = Step::Announce;
+                Ok(Next::Call(announce))
+            }
+            None => Err(RealmRoleError::NotFinished),
         }
-        let announce = super::announce_call(
-            &self.input.actor,
-            DocumentTarget::RealmAuthorization {
-                realm_id: document.realm_id,
-            },
-        );
-        let announce = announce.ok_or(RealmRoleError::NotFinished)?;
-        self.document = Some(document);
-        self.step = Step::Announce;
-        Ok(Next::Call(announce))
     }
 
     fn announced(
@@ -272,9 +264,11 @@ impl RoleWrite {
         let mut reducer_state = previous_reducer_state
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
-        let admin_events = apply_reducer_updates(
+        let admin_events = create_role(
             &mut reducer_state,
-            &self.input,
+            RoleScope::Realm,
+            &self.input.actor,
+            &self.input.role,
             &mut self.write.ids,
             self.write.now_ms,
         )?;
@@ -354,37 +348,6 @@ impl Operation for RoleWrite {
             WriteStep::Done => self.finish(),
         }
     }
-}
-
-fn apply_reducer_updates(
-    state: &mut AdminDocumentState,
-    input: &RealmRoleConfig,
-    ids: &mut IdMint,
-    now_ms: u64,
-) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
-    let mut admin_events = Vec::new();
-    let event = state.apply_operation(
-        &input.actor,
-        AdminDocumentOperation::RealmRoleCreated {
-            role: AdminRoleDefinition::from(&input.role),
-        },
-        ids.mint(now_ms),
-    )?;
-    admin_events.push(event);
-
-    for user_id in crate::sorted_user_ids(&input.role.assigned_users) {
-        let event = state.apply_operation(
-            &input.actor,
-            AdminDocumentOperation::RealmAssignmentAdded {
-                role_id: input.role.role_id,
-                user_id,
-            },
-            ids.mint(now_ms),
-        )?;
-        admin_events.push(event);
-    }
-
-    Ok(admin_events)
 }
 
 fn materialize_realm_role(

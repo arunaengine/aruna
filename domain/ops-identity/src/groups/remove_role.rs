@@ -9,14 +9,12 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, REALM_CONFIG_KEYSPACE,
-};
+use aruna_core::keyspaces::{AUTH_KEYSPACE, GROUP_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
 use aruna_core::rows::read_row;
 use aruna_core::storage_entries::{
-    conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
+    conflict_write_entries, reducer_state_entry, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
@@ -216,21 +214,10 @@ impl RoleRemoval {
         let group = Group::from_bytes(&group.ok_or(RemoveGroupError::GroupNotFound)?)?;
         self.group = Some(group);
         self.stage = Stage::Documents;
-        let target = AdminDocumentTarget::Group {
-            group_id: self.input.group_id,
-        };
-        let key: Key = self.input.group_id.to_bytes().into();
-        Ok(Next::Call(IoCall::Read(vec![
-            (AUTH_KEYSPACE.to_string(), key),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
-                ByteView::from(*self.input.actor.realm_id.as_bytes()),
-            ),
-        ])))
+        Ok(Next::Call(super::member_reads(
+            self.input.group_id,
+            self.input.actor.realm_id,
+        )))
     }
 
     fn emit_document_write(
