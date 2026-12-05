@@ -2,9 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
@@ -149,10 +150,7 @@ impl FjallStorage {
                     txn.durability(Some(persist_mode(self.persist_policy))),
                 )),
                 Err(_) => {
-                    self.transaction_cleanup
-                        .lock()
-                        .expect("transaction cleanup mutex poisoned")
-                        .remove(&txn_id);
+                    self.transaction_cleanup.lock().remove(&txn_id);
                     return StorageEvent::Error {
                         error: StorageError::TransactionConflict,
                     };
@@ -425,7 +423,7 @@ pub(super) fn reserve_txn(
 ) -> Result<Ulid, StorageError> {
     loop {
         let candidate = Ulid::generate();
-        let mut pending = cleanup.lock().expect("transaction cleanup mutex poisoned");
+        let mut pending = cleanup.lock();
         if pending.len() >= MAX_TRANSACTION_CLEANUP {
             return Err(StorageError::CleanupCapacity);
         }
@@ -444,7 +442,7 @@ pub(super) fn reserve_txn(
 
 /// True once a commit was queued or the transaction ended, so an abort must not run.
 pub(super) fn abort_blocked(cleanup: &Mutex<BTreeMap<Ulid, CleanupEntry>>, txn_id: Ulid) -> bool {
-    let pending = cleanup.lock().expect("transaction cleanup mutex poisoned");
+    let pending = cleanup.lock();
     pending.get(&txn_id).is_some_and(|entry| {
         matches!(
             entry.kind,
@@ -463,7 +461,7 @@ pub(super) fn commit_gate(
     txn_id: Ulid,
     open: bool,
 ) -> Option<StorageEvent> {
-    let mut pending = cleanup.lock().expect("transaction cleanup mutex poisoned");
+    let mut pending = cleanup.lock();
     let entry = pending.get_mut(&txn_id)?;
     let error = match entry.kind {
         CleanupKind::Abort | CleanupKind::Aborted => StorageError::TransactionConflict,

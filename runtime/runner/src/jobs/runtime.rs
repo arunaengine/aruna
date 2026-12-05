@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use aruna_core::heartbeat::RunningJobs;
 use aruna_core::jobs::{JobKind, RunningJobView};
@@ -149,8 +150,8 @@ impl JobsRuntime {
         self.disabled.get().cloned().unwrap_or_default()
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
-        self.state.lock().expect("runtime mutex poisoned")
+    fn state(&self) -> parking_lot::MutexGuard<'_, RuntimeState> {
+        self.state.lock()
     }
 
     pub fn running_count(&self) -> usize {

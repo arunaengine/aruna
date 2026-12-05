@@ -2,10 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -134,21 +135,13 @@ impl Store {
         &self,
         name: &str,
     ) -> Result<OptimisticTxKeyspace, StorageError> {
-        if let Some(ks) = self
-            .keyspaces
-            .read()
-            .expect("storage keyspace cache lock poisoned")
-            .get(name)
-        {
+        if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(ks.clone());
         }
 
         match self.db.keyspace(name, KeyspaceCreateOptions::default) {
             Ok(ks) => {
-                let mut keyspaces = self
-                    .keyspaces
-                    .write()
-                    .expect("storage keyspace cache lock poisoned");
+                let mut keyspaces = self.keyspaces.write();
                 Ok(keyspaces
                     .entry(name.to_string())
                     .or_insert_with(|| ks.clone())
@@ -163,12 +156,7 @@ impl Store {
         &self,
         name: &str,
     ) -> Result<Option<OptimisticTxKeyspace>, StorageError> {
-        if let Some(ks) = self
-            .keyspaces
-            .read()
-            .expect("storage keyspace cache lock poisoned")
-            .get(name)
-        {
+        if let Some(ks) = self.keyspaces.read().get(name) {
             return Ok(Some(ks.clone()));
         }
         match self.db.keyspace_exists(name) {
@@ -242,12 +230,7 @@ impl FjallStorage {
         self.cache.take(txn_id);
         // Dropping the last handle rolls the transaction back.
         self.txns.remove(&txn_id);
-        if let Some(entry) = self
-            .transaction_cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned")
-            .get_mut(&txn_id)
-        {
+        if let Some(entry) = self.transaction_cleanup.lock().get_mut(&txn_id) {
             entry.kind = CleanupKind::Aborted;
             entry.attempts = 0;
             entry.queued = false;
@@ -361,7 +344,6 @@ impl FjallStorage {
         let retry = self
             .transaction_cleanup
             .lock()
-            .expect("transaction cleanup mutex poisoned")
             .iter()
             .filter_map(|(txn_id, entry)| {
                 // Probe unknown commits with abort: open transactions abort, resolved ones return NotFound.

@@ -83,11 +83,7 @@ impl FjallStorage {
             storage.receive_loop(receivers);
             storage.close();
         });
-        sender
-            .worker
-            .lock()
-            .expect("storage worker mutex poisoned")
-            .replace(worker);
+        sender.worker.lock().replace(worker);
 
         Ok(sender)
     }

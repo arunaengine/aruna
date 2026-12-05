@@ -331,11 +331,7 @@ impl BlobHandle {
         // Register a mutation before any await so a concurrent close either
         // rejects it or drains it; the guard lives for the whole effect.
         let write = if blob_effect_mutates(&effect) {
-            let _close_guard = self
-                .handler
-                .close_lock
-                .read()
-                .expect("blob close lock poisoned");
+            let _close_guard = self.handler.close_lock.read();
             if self.handler.writes_closed() {
                 self.handler.rejected_writes.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -665,12 +661,12 @@ impl BlobHandler {
             stats_locks: Arc::default(),
             part_chains: Arc::default(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            close_lock: Arc::new(std::sync::RwLock::new(())),
+            close_lock: Arc::new(parking_lot::RwLock::new(())),
             rejected_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             writes_in_flight: Arc::new(AtomicUsize::new(0)),
             writes_drained: Arc::new(tokio::sync::Notify::new()),
             monitor_cancel: CancellationToken::new(),
-            monitor_task: Arc::new(StdMutex::new(None)),
+            monitor_task: Arc::new(parking_lot::Mutex::new(None)),
             unlocks: Arc::new(StdMutex::new(super::unlock::UnlockRegistry::new(
                 super::unlock::UNLOCKED_BUCKETS,
             ))),
@@ -693,16 +689,13 @@ impl BlobHandler {
                 _ = monitor_cancel.cancelled() => {}
             }
         });
-        *blob_handler
-            .monitor_task
-            .lock()
-            .expect("blob monitor task lock poisoned") = Some(monitor_task);
+        *blob_handler.monitor_task.lock() = Some(monitor_task);
 
         Ok(BlobHandle::new(blob_handler))
     }
 
     pub(super) fn close_writes(&self) {
-        let _guard = self.close_lock.write().expect("blob close lock poisoned");
+        let _guard = self.close_lock.write();
         self.closed.store(true, Ordering::SeqCst);
         // The monitor holds a handler clone; stop it so cleanup can release the
         // storage handle instead of leaving a detached task behind.
@@ -716,11 +709,7 @@ impl BlobHandler {
     pub(super) async fn drain_writes(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         self.monitor_cancel.cancel();
-        let monitor_task = self
-            .monitor_task
-            .lock()
-            .expect("blob monitor task lock poisoned")
-            .take();
+        let monitor_task = self.monitor_task.lock().take();
         if let Some(task) = monitor_task {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, task).await;

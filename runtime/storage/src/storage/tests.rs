@@ -31,10 +31,10 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
         bulk_channel: bulk_sender,
         priority: StoragePriority::Foreground,
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
-        transaction_cleanup: std::sync::Arc::new(std::sync::Mutex::new(
+        transaction_cleanup: std::sync::Arc::new(parking_lot::Mutex::new(
             std::collections::BTreeMap::new(),
         )),
-        worker: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        worker: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         secret_key: std::sync::Arc::new(std::sync::OnceLock::new()),
         vault_key: std::sync::Arc::new(std::sync::OnceLock::new()),
         database: std::sync::Arc::new(std::sync::OnceLock::new()),
@@ -224,7 +224,7 @@ async fn cleanup_waits_space() {
     });
     let (effect, ..) = receiver.recv().await.expect("filler effect");
     assert!(!super::handle::is_cleanup_write(&effect));
-    assert!(handle.transaction_cleanup.try_lock().is_ok());
+    assert!(handle.transaction_cleanup.try_lock().is_some());
     let (effect, response_tx, ..) = receiver.recv().await.expect("cleanup effect");
     assert!(super::handle::is_cleanup_write(&effect));
     assert!(response_tx.send(StorageEvent::WriteResult {
@@ -332,7 +332,7 @@ fn bulk_full_rejects() {
         store: super::worker::Store::new(db),
         persist_policy: FjallPersistPolicy::default(),
         txns: std::collections::HashMap::new(),
-        transaction_cleanup: std::sync::Arc::new(std::sync::Mutex::new(
+        transaction_cleanup: std::sync::Arc::new(parking_lot::Mutex::new(
             std::collections::BTreeMap::new(),
         )),
         metrics: std::sync::Arc::new(super::metrics::StorageMetrics::default()),
@@ -1054,7 +1054,7 @@ async fn owner_aborts_drop() {
 async fn abort_fence() {
     let (handle, _receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 1);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::CommitUnknown,
@@ -1079,7 +1079,7 @@ async fn abort_fence() {
 fn unknown_open_keeps() {
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 5);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1108,7 +1108,7 @@ async fn disconnected_clears_open() {
     let (handle, receivers) = StorageHandle::new();
     drop(receivers);
     let txn_id = Ulid::from_parts(1, 2);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1133,7 +1133,7 @@ fn delivery_aborts_start() {
     // Delivery can fail after the actor's liveness precheck.
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 3);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1163,7 +1163,7 @@ fn delivery_aborts_start() {
         StorageEffect::AbortTransaction { txn_id: got } if got == txn_id
     ));
     assert!(matches!(
-        handle.transaction_cleanup.lock().unwrap().get(&txn_id),
+        handle.transaction_cleanup.lock().get(&txn_id),
         Some(super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Abort,
             ..
@@ -1175,7 +1175,7 @@ fn delivery_aborts_start() {
 fn delivery_finishes_commit() {
     let (handle, _receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 4);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::CommitQueued,
@@ -1198,14 +1198,14 @@ fn delivery_finishes_commit() {
         "transaction_committed",
     );
 
-    assert!(handle.transaction_cleanup.lock().unwrap().is_empty());
+    assert!(handle.transaction_cleanup.lock().is_empty());
 }
 
 #[test]
 fn token_aborts_write() {
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 6);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1236,7 +1236,7 @@ fn token_aborts_write() {
 fn commit_aborts_open() {
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 7);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1320,8 +1320,8 @@ fn unknown_commit_runs() {
     let txn_id = Ulid::from_parts(3, 3);
     let txn = db.write_tx().unwrap();
     let transaction_cleanup =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    transaction_cleanup.lock().unwrap().insert(
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
+    transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::CommitUnknown,
@@ -1368,7 +1368,7 @@ fn unknown_commit_runs() {
         &event
     ));
     super::handle::finish_cleanup(&storage.transaction_cleanup, txn_id);
-    assert!(storage.transaction_cleanup.lock().unwrap().is_empty());
+    assert!(storage.transaction_cleanup.lock().is_empty());
 }
 
 #[test]
@@ -1382,8 +1382,8 @@ fn unknown_commit_retires() {
         .unwrap();
     let txn_id = Ulid::from_parts(3, 5);
     let transaction_cleanup =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    transaction_cleanup.lock().unwrap().insert(
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
+    transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::CommitUnknown,
@@ -1417,7 +1417,7 @@ fn unknown_commit_retires() {
         storage.retry_cleanup();
     }
 
-    assert!(storage.transaction_cleanup.lock().unwrap().is_empty());
+    assert!(storage.transaction_cleanup.lock().is_empty());
 }
 
 #[test]
@@ -1432,8 +1432,8 @@ fn retry_skips_queued() {
     let txn_id = Ulid::from_parts(3, 4);
     let txn = db.write_tx().unwrap();
     let transaction_cleanup =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    transaction_cleanup.lock().unwrap().insert(
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new()));
+    transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Abort,
@@ -1472,7 +1472,6 @@ fn retry_skips_queued() {
     storage
         .transaction_cleanup
         .lock()
-        .unwrap()
         .get_mut(&txn_id)
         .unwrap()
         .queued = false;
@@ -1484,7 +1483,7 @@ fn retry_skips_queued() {
 fn handoff_marks_queued() {
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 8);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1499,7 +1498,7 @@ fn handoff_marks_queued() {
         .try_recv()
         .expect("handoff should enqueue abort");
     assert!(matches!(
-        handle.transaction_cleanup.lock().unwrap().get(&txn_id),
+        handle.transaction_cleanup.lock().get(&txn_id),
         Some(entry) if entry.queued
     ));
 }
@@ -1536,7 +1535,7 @@ async fn commit_full_aborts() {
     // abortable instead of being fenced as possibly committed.
     let (handle, receivers) = small_handle(1);
     let txn_id = Ulid::from_parts(1, 9);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Open,
@@ -1579,7 +1578,7 @@ fn dropped_commit_unknown() {
     // reconciliation, never converted into an abort.
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 10);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::CommitQueued,
@@ -1603,7 +1602,7 @@ fn terminal_entry_frees() {
     // instead of aborting a transaction that already landed.
     let (handle, receivers) = StorageHandle::new();
     let txn_id = Ulid::from_parts(1, 11);
-    handle.transaction_cleanup.lock().unwrap().insert(
+    handle.transaction_cleanup.lock().insert(
         txn_id,
         super::handle::CleanupEntry {
             kind: super::handle::CleanupKind::Committed(1),
@@ -2543,14 +2542,7 @@ fn deletes_cross_threshold() {
                     &storage.compactor.active,
                     &storage.compactor.deleted,
                 );
-                assert!(
-                    storage
-                        .compactor
-                        .active
-                        .lock()
-                        .expect("compaction mutex")
-                        .is_empty()
-                );
+                assert!(storage.compactor.active.lock().is_empty());
                 Ok(())
             }),
         },
