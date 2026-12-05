@@ -791,6 +791,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "html5ever",
  "http",
  "http-body",
  "iroh-io",
