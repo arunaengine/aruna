@@ -3,17 +3,33 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::calls::{IoCall, IoResult, Next};
-use aruna_core::errors::AuthorizationError;
+use aruna_core::errors::{AuthorizationError, StorageError};
 use aruna_core::events::{Event, SubOperationEvent};
 use aruna_core::operation::Operation;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::types::{Key, KeySpace};
+use tracing::warn;
 
 use crate::auth::permission_rules::{read_rules, rule_reads};
 
 /// Maps any authorization sub-operation onto the shared result event.
 pub fn authorization_event(allowed: Result<bool, AuthorizationError>) -> Event {
     Event::SubOperation(SubOperationEvent::AuthorizationResult { allowed })
+}
+
+/// The verdict of a permission check for `subject`: a failed check denies, while a storage fault
+/// stays one, so the caller can retry it.
+pub fn check_verdict(
+    verdict: Result<bool, AuthorizationError>,
+    subject: &str,
+) -> Result<bool, StorageError> {
+    verdict.or_else(|error| {
+        warn!(error = %error, "{subject} authorization check failed");
+        match error {
+            AuthorizationError::StorageError(error) => Err(error),
+            _ => Ok(false),
+        }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
