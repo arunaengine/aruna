@@ -865,6 +865,31 @@ impl Topology {
         Ok(())
     }
 
+    /// [`Topology::await_config`] that also runs the placement reconciler on every
+    /// node each round, so barrier, proof and drain steps make progress.
+    pub async fn await_reconciled<F>(&mut self, label: &str, predicate: F) -> TestResult<()>
+    where
+        F: Fn(&RealmConfigDocument) -> bool,
+    {
+        let realm_id = self.realm_id;
+        let predicate = &predicate;
+        let nodes = &self.nodes;
+        wait_for_convergence::<_, _, Box<dyn std::error::Error>>(label, || async move {
+            reconcile_nodes(nodes, realm_id).await;
+            replicate_config(nodes, realm_id).await;
+            let mut pending = 0;
+            for node in nodes.iter().filter(|node| node.is_sync_eligible()) {
+                if !predicate(&read_realm_config(node, realm_id).await?) {
+                    pending += 1;
+                }
+            }
+            Ok(pending)
+        })
+        .await?;
+        self.config = read_realm_config(self.node(0), self.realm_id).await?;
+        Ok(())
+    }
+
     /// Spawns, meshes, announces, and registers one more node, then runs the production
     /// onboarding expansion: it publishes a map naming the joiner and starts a transition for
     /// every bucket that only grows.

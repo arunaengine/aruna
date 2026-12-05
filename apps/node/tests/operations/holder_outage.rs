@@ -1,0 +1,215 @@
+//! Tests two full turnovers with grace after one old holder becomes unreachable (#264).
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use crate::topology;
+
+use aruna_core::document::shard_topic_id;
+use aruna_core::id::NodeId;
+use aruna_core::placement::retained_departing_holder;
+use aruna_core::placement::transition::preview_transition;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::structs::placement::transition::TransitionLimits;
+use aruna_core::structured_id::StructuredId;
+use aruna_ops_data::metadata::create_document::mint_local_document;
+use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
+use irokle::storage::Storage;
+use ulid::Ulid;
+
+use crate::topology::{document_present, stop_node};
+use topology::{TestNode, TestResult, Topology, wait_until};
+
+const MANAGEMENT_NODES: usize = 6;
+const USER_NODES: usize = 0;
+const REPLICATION_FACTOR: u32 = 2;
+const SHARD_COUNT: u32 = 2;
+/// Nonzero, so a departing holder leaves only after its grace and its drain report. Long
+/// enough that the holder stopped right after it fences cannot report drained first.
+const GRACE_MS: u64 = 20_000;
+
+#[tokio::test]
+async fn outage_turnover_bounded() -> TestResult<()> {
+    let mut realm = Topology::spawn_sharded(
+        MANAGEMENT_NODES,
+        USER_NODES,
+        REPLICATION_FACTOR,
+        SHARD_COUNT,
+    )
+    .await?;
+    let group_id = realm.seed_group().await?;
+
+    let path = "datasets/outage";
+    let origin = realm.leading_node(group_id, path);
+    let document_id = mint_local_document(
+        &realm.config,
+        &realm.actor(origin),
+        group_id,
+        path,
+        &mut crate::fresh_ids(),
+        aruna_core::time::unix_timestamp_millis(),
+    )?
+    .as_ulid();
+    let placement = realm
+        .create_document(origin, group_id, document_id, path, "outage fixture")
+        .await?;
+    let first = realm.assert_holder(origin.node_id(), &placement);
+    for holder in &first {
+        let node = realm.find(*holder);
+        wait_until("document reaches holder", *holder, || {
+            document_present(node, group_id, document_id)
+        })
+        .await?;
+    }
+    let topic = shard_topic_id(realm.realm_id, &placement);
+    let genesis = topic_genesis(realm.find(first[0]), topic).expect("the holders share a genesis");
+
+    // Both old holders fence; then one goes away for good before its grace ends, so it
+    // can never report drained.
+    let bucket = placement.shard;
+    let (first_id, second) = start_turnover(&mut realm, &placement, &first).await?;
+    let fenced = first.clone();
+    realm
+        .await_reconciled("every old holder fences", move |config| {
+            config.transition(&first_id).is_none_or(|record| {
+                record.completion(bucket).is_some() || record.barrier_established(bucket, &fenced)
+            })
+        })
+        .await?;
+    let anchor = realm.node(0).node_id();
+    let dead = *first
+        .iter()
+        .find(|holder| **holder != anchor)
+        .expect("two holders include one besides node zero");
+    let live = *first
+        .iter()
+        .find(|holder| **holder != dead)
+        .expect("two holders include a live one");
+    let index = (realm.nodes.iter())
+        .position(|node| node.node_id() == dead)
+        .expect("the dead holder is a fixture node");
+    let dead_node = realm.nodes.remove(index);
+    stop_node(&dead_node).await;
+
+    // The live old holder serves the fenced history, so the bucket cuts over without force.
+    realm.await_transition(first_id).await?;
+    assert_eq!(realm.holders(&placement), second);
+    let record = (realm.config.transition(&first_id)).expect("the dead holder keeps the record");
+    assert!(
+        !record.drain_reported(bucket, dead),
+        "the holder stopped inside its grace"
+    );
+    for member in realm.members(&placement) {
+        assert!(
+            first.contains(&member) || second.contains(&member),
+            "member {member} is outside the first transition's sets"
+        );
+    }
+
+    // Past its grace the live holder reports drained and leaves. The dead one never
+    // reports, so it stays a retained publisher and keeps the record alive.
+    realm
+        .await_reconciled("the live old holder drains", move |config| {
+            config
+                .transition(&first_id)
+                .is_some_and(|record| record.drain_reported(bucket, live))
+        })
+        .await?;
+    assert!(retained_departing_holder(&realm.config, &placement, dead));
+    assert_eq!(sorted(realm.members(&placement)), joined(&second, dead));
+
+    // The second turnover moves on to the last two nodes. Its departing holders
+    // drain and leave; only the dead holder from the first one stays retained.
+    let (second_id, third) = start_turnover(&mut realm, &placement, &second).await?;
+    realm.await_transition(second_id).await?;
+    assert_eq!(realm.holders(&placement), third);
+    for member in realm.members(&placement) {
+        assert!(
+            member == dead || second.contains(&member) || third.contains(&member),
+            "member {member} is outside the named sets"
+        );
+    }
+    let departing = second.clone();
+    realm
+        .await_reconciled("the second old holders drain", move |config| {
+            config.transition(&second_id).is_none_or(|record| {
+                (departing.iter()).all(|holder| record.drain_reported(bucket, *holder))
+            })
+        })
+        .await?;
+    assert_eq!(sorted(realm.members(&placement)), joined(&third, dead));
+    assert!(realm.config.transition(&first_id).is_some());
+
+    // One topic and one history: the last holders serve the document on the first genesis.
+    assert_eq!(shard_topic_id(realm.realm_id, &placement), topic);
+    for holder in &third {
+        let node = realm.find(*holder);
+        wait_until("document survives both turnovers", *holder, || {
+            document_present(node, group_id, document_id)
+        })
+        .await?;
+        assert_eq!(topic_genesis(node, topic), Some(genesis));
+    }
+
+    realm.shutdown().await;
+    drop(dead_node);
+    Ok(())
+}
+
+/// Marks `fill` full, publishes the map and starts a disjoint hand-off of
+/// `placement` with a nonzero grace. Returns the transition and its targets.
+async fn start_turnover(
+    realm: &mut Topology,
+    placement: &PlacementRef,
+    fill: &[NodeId],
+) -> TestResult<(Ulid, Vec<NodeId>)> {
+    for node_id in fill {
+        let mut entry = (realm.config.placement_entry(*node_id).cloned())
+            .expect("every management node is mapped");
+        entry.full = true;
+        realm
+            .mutate(0, RealmPlacementMutation::UpsertNode(entry))
+            .await?;
+    }
+    let epoch = realm.publish_map(0).await?;
+    let preview = preview_transition(
+        &realm.config,
+        placement.strategy_id,
+        &[placement.shard],
+        epoch,
+    )?
+    .pop()
+    .expect("the preview covers the requested bucket");
+    assert!(preview.disjoint, "the fixture must swap every holder");
+    assert_eq!(preview.new_holders.len(), REPLICATION_FACTOR as usize);
+
+    let transition = realm
+        .start_transition(
+            0,
+            placement.strategy_id,
+            vec![placement.shard],
+            epoch,
+            TransitionLimits {
+                max_incomplete_buckets: 1,
+                grace_ms: GRACE_MS,
+            },
+        )
+        .await?;
+    Ok((transition, preview.new_holders))
+}
+
+fn topic_genesis(node: &TestNode, topic: irokle::TopicId) -> Option<irokle::OpId> {
+    (node.net.document_sync_node().storage().topic_state(&topic))
+        .expect("topic state reads")
+        .map(|state| state.genesis)
+}
+
+fn sorted(mut nodes: Vec<NodeId>) -> Vec<NodeId> {
+    nodes.sort_by_key(|node_id| *node_id.as_bytes());
+    nodes
+}
+
+fn joined(holders: &[NodeId], retained: NodeId) -> Vec<NodeId> {
+    let mut nodes = holders.to_vec();
+    nodes.push(retained);
+    sorted(nodes)
+}
