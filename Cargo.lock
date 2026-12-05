@@ -1029,6 +1029,7 @@ dependencies = [
  "ed25519-dalek",
  "fjall",
  "flate2",
+ "futures-util",
  "hex",
  "iroh",
  "irokle",
