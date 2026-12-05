@@ -6,9 +6,10 @@ use blake3::Hasher;
 use fjall::{Database, KeyspaceCreateOptions, Readable, Snapshot};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
+use tracing::warn;
 
 /// File name of the backup socket in the node's storage directory.
 pub const BACKUP_SOCKET: &str = "backup.sock";
@@ -197,6 +198,62 @@ impl<W: Write> SnapshotWriter<W> {
                 self.entry(&key, &value)?;
             }
             self.end_keyspace()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the files below `dir` in name order, keyed by relative path; a directory's key ends
+    /// with `/`. Names `skip` accepts and entries that vanish meanwhile are left out. `hold` runs
+    /// for each top level directory, and its value is kept while that directory is read.
+    pub fn tree<G>(
+        &mut self,
+        dir: &Path,
+        skip: fn(&str) -> bool,
+        hold: impl Fn(&str) -> G,
+    ) -> Result<(), SnapshotError> {
+        self.subtree(dir, "", skip, Some(&hold))
+    }
+
+    fn subtree<G>(
+        &mut self,
+        dir: &Path,
+        relative: &str,
+        skip: fn(&str) -> bool,
+        hold: Option<&dyn Fn(&str) -> G>,
+    ) -> Result<(), SnapshotError> {
+        let mut entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                warn!(path = %entry.path().display(), "Skipping a non UTF-8 path in the backup");
+                continue;
+            };
+            if skip(&name) {
+                continue;
+            }
+            let path = format!("{relative}{name}");
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            if file_type.is_dir() {
+                let _held = hold.map(|hold| hold(&name));
+                self.entry(format!("{path}/").as_bytes(), &[])?;
+                self.subtree::<G>(&entry.path(), &format!("{path}/"), skip, None)?;
+            } else if file_type.is_file() {
+                let file = match std::fs::File::open(entry.path()) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let len = file.metadata()?.len();
+                self.entry_from(path.as_bytes(), len, file)?;
+            }
         }
         Ok(())
     }
