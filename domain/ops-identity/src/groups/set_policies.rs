@@ -19,17 +19,17 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::{GroupId, Key, KeySpace, Value};
+use aruna_core::types::{GroupId, Value};
 use byteview::ByteView;
 use thiserror::Error;
-use tracing::warn;
 
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
-use crate::auth::epoch_due::DueMarks;
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
+use crate::groups::fenced_stage::{FencedStage, FencedStep};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
-use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,31 +148,13 @@ impl Operation for SetGroupOperation {
                 .child::<GroupAuthorizationDocument, SetGroupError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetGroupError::Unauthorized),
-            Err(error) => {
-                warn!(error = %error, "Group policy authorization check failed");
-                match error {
-                    AuthorizationError::StorageError(error) => Err(error.into()),
-                    _ => Err(SetGroupError::Unauthorized),
-                }
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Group policy")? {
+            return Err(SetGroupError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
-}
-
-/// What the group policy transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-    Marks,
 }
 
 /// Reads, validates and stores the group's policy set in one write transaction, takes the bucket
@@ -180,26 +162,18 @@ enum Stage {
 #[derive(Debug, PartialEq)]
 struct GroupPoliciesWrite {
     config: SetGroupConfig,
-    stage: Stage,
-    /// Bucket the authorization row publishes onto, read inside the write transaction.
-    fence: WriteFence,
+    write: FencedStage,
     document: Option<GroupAuthorizationDocument>,
-    deletes: Vec<(KeySpace, Key)>,
-    marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
 }
 
 impl GroupPoliciesWrite {
     fn new(config: SetGroupConfig) -> Self {
-        let marks = DueMarks::new(Some(config.group_id), 0);
         Self {
+            write: FencedStage::new(config.group_id),
             config,
-            stage: Stage::Read,
-            fence: Default::default(),
             document: None,
-            deletes: Vec::new(),
-            marks,
             ids: IdMint::default(),
             now_ms: 0,
         }
@@ -277,7 +251,7 @@ impl GroupPoliciesWrite {
             .unwrap_or(PlacementRef::NIL);
         let realm_id = self.config.actor.realm_id;
         if let Some(config) = realm_config.as_ref() {
-            self.fence.add(realm_id, config, [placement]);
+            self.write.fence.add(realm_id, config, [placement]);
         }
         let mut writes = vec![
             (
@@ -296,29 +270,13 @@ impl GroupPoliciesWrite {
             placement,
             false,
         )
-        .fenced_at(self.fence.generation(&realm_id, &placement));
+        .fenced_at(self.write.fence.generation(&realm_id, &placement));
         writes.push(outbox_write_entry(&record).map_err(ConversionError::from)?);
         writes.extend(conflict_write_entries(&reducer_state)?);
 
         self.document = Some(document);
-        self.deletes = stale_conflict_deletes;
-        self.stage = Stage::Write;
+        self.write.written(stale_conflict_deletes);
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    /// Takes the bucket's fence inside the transaction before committing, so a departing
-    /// holder's close rejects or conflicts this write.
-    fn after_writes(&mut self) -> Next<GroupAuthorizationDocument> {
-        if self.fence.is_empty() {
-            return self.marks();
-        }
-        self.stage = Stage::Fence;
-        Next::Call(IoCall::Read(self.fence.reads()))
-    }
-
-    fn marks(&mut self) -> Next<GroupAuthorizationDocument> {
-        self.stage = Stage::Marks;
-        Next::Call(self.marks.first())
     }
 
     /// A failed drain timer leaves the durable outbox retryable.
@@ -339,7 +297,7 @@ impl Operation for GroupPoliciesWrite {
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
+        self.write.marks.stamp(now_ms);
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -373,38 +331,13 @@ impl Operation for GroupPoliciesWrite {
         &mut self,
         result: IoResult,
     ) -> Result<Next<GroupAuthorizationDocument>, SetGroupError> {
-        match self.stage {
-            Stage::Read => {
-                let [document, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
+        match self.write.step(result)? {
+            FencedStep::Read([document, reducer, realm_config]) => {
                 self.emit_write_state(document, reducer, realm_config)
             }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                Ok(self.after_writes())
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(SetGroupError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(SetGroupError::PlacementFenced);
-                }
-                Ok(self.marks())
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
+            FencedStep::Call(call) => Ok(Next::Call(call)),
+            FencedStep::Fenced => Err(SetGroupError::PlacementFenced),
+            FencedStep::Done => self.finish(),
         }
     }
 }

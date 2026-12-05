@@ -21,20 +21,20 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::structs::identity::group::GroupAuthorizationDocument;
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::record::PlacementRef;
-use aruna_core::types::{GroupId, Key, KeySpace, RoleId};
+use aruna_core::types::{GroupId, RoleId};
 use aruna_core::user::id::UserId;
 use byteview::ByteView;
 use std::collections::HashSet;
 use thiserror::Error;
 
+use crate::admin_roles::RoleScope;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
-use crate::auth::epoch_due::DueMarks;
+use crate::groups::fenced_stage::{FencedStage, FencedStep};
 use crate::sync::notification_outbox::emit_notifications_effect;
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
 use aruna_core::notification_routing::{RoutingContext, route_resource_event};
-use aruna_core::placement::fence::WriteFence;
 use aruna_core::placement::target_placement_ref;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,45 +162,27 @@ impl Operation for RemoveFromOperation {
     }
 }
 
-/// What the member removal transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-    Marks,
-}
-
 /// Reads the group's documents, removes the assignments, takes the bucket fence and marks the
 /// group's key epochs due, in one write transaction.
 #[derive(Debug, PartialEq)]
 struct MemberRemoval {
     input: RemoveFromInput,
-    stage: Stage,
-    /// Bucket the authorization rows publish onto, read inside the write transaction.
-    fence: WriteFence,
+    write: FencedStage,
     written: Option<GroupAuthorizationDocument>,
     outbox: bool,
     was_member: bool,
-    deletes: Vec<(KeySpace, Key)>,
-    marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
 }
 
 impl MemberRemoval {
     fn new(input: RemoveFromInput) -> Self {
-        let marks = DueMarks::new(Some(input.group_id), 0);
         Self {
+            write: FencedStage::new(input.group_id),
             input,
-            stage: Stage::Read,
-            fence: Default::default(),
             written: None,
             outbox: false,
             was_member: false,
-            deletes: Vec::new(),
-            marks,
             ids: IdMint::default(),
             now_ms: 0,
         }
@@ -297,9 +279,9 @@ impl MemberRemoval {
             .unwrap_or(PlacementRef::NIL);
         let realm_id = self.input.actor.realm_id;
         if let Some(config) = realm_config.as_ref() {
-            self.fence.add(realm_id, config, [placement]);
+            self.write.fence.add(realm_id, config, [placement]);
         }
-        let generation = self.fence.generation(&realm_id, &placement);
+        let generation = self.write.fence.generation(&realm_id, &placement);
         for event in &admin_events {
             let record = new_identified_record(
                 event.event_id,
@@ -318,24 +300,8 @@ impl MemberRemoval {
         self.written = Some(auth_doc);
         self.outbox = !admin_events.is_empty();
         self.was_member = was_member;
-        self.deletes = conflict_delete_keys;
-        self.stage = Stage::Write;
+        self.write.written(conflict_delete_keys);
         Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    /// Takes the bucket's fence inside the transaction before committing, so a departing
-    /// holder's close rejects or conflicts this write.
-    fn after_writes(&mut self) -> Next<GroupAuthorizationDocument> {
-        if self.fence.is_empty() {
-            return self.marks();
-        }
-        self.stage = Stage::Fence;
-        Next::Call(IoCall::Read(self.fence.reads()))
-    }
-
-    fn marks(&mut self) -> Next<GroupAuthorizationDocument> {
-        self.stage = Stage::Marks;
-        Next::Call(self.marks.first())
     }
 
     /// The notice to the removed user when the change ended their membership.
@@ -356,7 +322,7 @@ impl MemberRemoval {
                     realm_auth: None,
                     realm_id: self.input.actor.realm_id,
                 },
-                self.marks.now(),
+                self.write.marks.now(),
                 &mut self.ids,
             );
             if let (false, Effect::SubOperation(child)) =
@@ -394,7 +360,7 @@ impl Operation for MemberRemoval {
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
+        self.write.marks.stamp(now_ms);
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -414,38 +380,13 @@ impl Operation for MemberRemoval {
         &mut self,
         result: IoResult,
     ) -> Result<Next<GroupAuthorizationDocument>, RemoveFromError> {
-        match self.stage {
-            Stage::Read => {
-                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
+        match self.write.step(result)? {
+            FencedStep::Read([auth_doc, reducer, realm_config]) => {
                 self.emit_auth_write(auth_doc, reducer, realm_config)
             }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                Ok(self.after_writes())
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(RemoveFromError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(RemoveFromError::PlacementFenced);
-                }
-                Ok(self.marks())
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
+            FencedStep::Call(call) => Ok(Next::Call(call)),
+            FencedStep::Fenced => Err(RemoveFromError::PlacementFenced),
+            FencedStep::Done => self.finish(),
         }
     }
 }
@@ -503,7 +444,7 @@ fn apply_reducer_updates(
 ) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
     let mut admin_events = Vec::new();
     for role_id in role_ids {
-        if should_seed_role(state, *role_id) {
+        if RoleScope::Group.needs_seed(state, *role_id) {
             let event = state.apply_operation(
                 actor,
                 AdminDocumentOperation::GroupRoleAdded { role_id: *role_id },
@@ -523,13 +464,6 @@ fn apply_reducer_updates(
     }
 
     Ok(admin_events)
-}
-
-fn should_seed_role(state: &AdminDocumentState, role_id: RoleId) -> bool {
-    !state.materialized_group_roles().contains(&role_id)
-        && !state
-            .conflicts
-            .contains_key(&format!("group.roles.{role_id}"))
 }
 
 #[cfg(test)]
