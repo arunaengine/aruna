@@ -7,7 +7,7 @@ use std::future::Future;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::pin::Pin;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aruna_core::compute::backend::RuntimeDestination;
 use aruna_core::compute::{
@@ -33,6 +33,7 @@ use kube::api::{
 };
 use kube::api::{DynamicObject, GroupVersionKind};
 use kube::discovery::Scope;
+use kube::runtime::wait::{await_condition, conditions};
 use kube::{Client, ResourceExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -628,58 +629,61 @@ impl KubernetesBackend {
         let params = DeleteParams {
             grace_period_seconds: Some(30),
             preconditions: Some(Preconditions {
-                uid: Some(uid),
+                uid: Some(uid.clone()),
                 resource_version: None,
             }),
             ..DeleteParams::default()
         };
         match self.pods().delete(&name, &params).await {
-            Ok(_) => self.wait_pod_gone(&name).await,
+            Ok(_) => self.wait_pod_gone(&name, &uid).await,
             Err(error) if api_code(&error) == Some(404) => Ok(()),
             Err(error) => Err(kube_error(error)),
         }
     }
 
-    async fn wait_pod_gone(&self, name: &str) -> Result<(), BackendError> {
-        let deadline = Instant::now() + self.config.pull_deadline;
-        loop {
-            match self.pods().get_opt(name).await.map_err(kube_error)? {
-                None => return Ok(()),
-                Some(_) if Instant::now() >= deadline => {
-                    return Err(BackendError::Timeout(format!(
-                        "Pod `{name}` did not terminate gracefully"
-                    )));
-                }
-                Some(_) => tokio::time::sleep(Duration::from_millis(250)).await,
-            }
+    /// Watches the deleted Pod until it is gone or replaced, bounded by the pull deadline.
+    async fn wait_pod_gone(&self, name: &str, uid: &str) -> Result<(), BackendError> {
+        let gone = await_condition(self.pods(), name, conditions::is_deleted(uid));
+        match tokio::time::timeout(self.config.pull_deadline, gone).await {
+            Ok(result) => result.map(drop).map_err(|error| watch_error(name, error)),
+            Err(_) => Err(BackendError::Timeout(format!(
+                "Pod `{name}` did not terminate gracefully"
+            ))),
         }
     }
 
+    /// Watches a helper Pod until it runs or ends, bounded by the pull deadline and `cancel`.
     async fn wait_pod(&self, name: &str, cancel: &CancellationToken) -> Result<Pod, BackendError> {
-        let deadline = Instant::now() + self.config.pull_deadline;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(BackendError::Cancelled);
+        let settled = |pod: Option<&Pod>| {
+            let phase = pod.and_then(|pod| pod.status.as_ref()?.phase.as_deref());
+            matches!(phase, Some("Running" | "Failed" | "Succeeded"))
+        };
+        let wait = await_condition(self.pods(), name, settled);
+        let waited = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(BackendError::Cancelled),
+            waited = tokio::time::timeout(self.config.pull_deadline, wait) => waited,
+        };
+        let pod = match waited {
+            Ok(result) => result.map_err(|error| watch_error(name, error))?,
+            Err(_) => {
+                return Err(BackendError::Timeout(format!(
+                    "helper Pod `{name}` did not mount its RWOP workspace"
+                )));
             }
-            let pod = self.pods().get(name).await.map_err(kube_error)?;
-            match pod
+        };
+        let running = |pod: &Pod| {
+            let phase = pod
                 .status
                 .as_ref()
-                .and_then(|status| status.phase.as_deref())
-            {
-                Some("Running") => return Ok(pod),
-                Some("Failed" | "Succeeded") => {
-                    return Err(BackendError::Api(format!(
-                        "helper Pod `{name}` terminated before use"
-                    )));
-                }
-                _ if Instant::now() >= deadline => {
-                    return Err(BackendError::Timeout(format!(
-                        "helper Pod `{name}` did not mount its RWOP workspace"
-                    )));
-                }
-                _ => tokio::time::sleep(Duration::from_millis(250)).await,
-            }
+                .and_then(|status| status.phase.as_deref());
+            phase == Some("Running")
+        };
+        match pod {
+            Some(pod) if running(&pod) => Ok(pod),
+            _ => Err(BackendError::Api(format!(
+                "helper Pod `{name}` terminated before use"
+            ))),
         }
     }
 
@@ -2373,6 +2377,10 @@ fn api_code(error: &kube::Error) -> Option<u16> {
     }
 }
 
+fn watch_error(name: &str, error: kube::runtime::wait::Error) -> BackendError {
+    BackendError::Api(format!("watching Pod `{name}` failed: {error}"))
+}
+
 fn kube_error(error: kube::Error) -> BackendError {
     match &error {
         kube::Error::Api(response) if response.code == 404 => {
@@ -2488,7 +2496,22 @@ mod tests {
         let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
             let handler = handler.clone();
             async move {
-                let (status, body) = handler(request.method().as_str(), request.uri().path());
+                let (method, path) = (request.method().as_str(), request.uri().path());
+                // A Pod watch lists by name first; answer it as the handler answers a get.
+                let name = (request.uri().query().unwrap_or_default().split('&'))
+                    .find_map(|pair| pair.strip_prefix("fieldSelector=metadata.name%3D"));
+                let (status, body) = match name {
+                    Some(name) => {
+                        let (status, pod) = handler(method, &format!("{path}/{name}"));
+                        let items = if status == 200 { vec![pod] } else { Vec::new() };
+                        let metadata = json!({"resourceVersion": "1"});
+                        (
+                            200,
+                            json!({"kind": "PodList", "metadata": metadata, "items": items}),
+                        )
+                    }
+                    None => handler(method, path),
+                };
                 Ok::<_, std::convert::Infallible>(
                     http::Response::builder()
                         .status(status)
