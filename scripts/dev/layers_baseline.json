@@ -8,7 +8,7 @@
     "group_cycle_modules": 0,
     "group_mutual_pairs": 0,
     "mixed_files": 0,
-    "near_duplicates": 11,
+    "near_duplicates": 0,
     "node_spawn_loops": 45,
     "operation_clocks": 0,
     "pure_async_refs": 0,

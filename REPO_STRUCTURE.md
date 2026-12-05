@@ -144,7 +144,7 @@ crates remain forbidden even as dev-dependencies. The current state:
 - Two trigger shell arms still run async code (`trigger_arms: 2`): `Alpn::Bao` and
   `Alpn::DocumentSync` in `apps/node/src/inbound.rs`.
 - Remaining baselines tracked in `scripts/dev/layers_baseline.json`:
-  `timer_handoffs: 2`, `node_spawn_loops: 45`, and `near_duplicates: 12`.
+  `timer_handoffs: 2` and `node_spawn_loops: 45`.
 
 ## Where new files live
 
