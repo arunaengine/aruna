@@ -84,7 +84,8 @@ impl Dataset {
 
     /// A property by its name in the entity, such as `publisher`.
     pub fn get(&self, name: &str) -> Option<Value> {
-        self.entity().remove(name)
+        self.field(name)
+            .or_else(|| self.properties.get(name).cloned())
     }
 
     pub fn set(&mut self, name: &str, value: impl Into<Value>) {
@@ -113,31 +114,24 @@ impl Dataset {
         }
     }
 
+    /// A standard field by its entity name; `None` when it is empty or not a standard field.
+    fn field(&self, name: &str) -> Option<Value> {
+        match name {
+            "name" => (!self.name.is_empty()).then(|| json!(self.name)),
+            "description" => (!self.description.is_empty()).then(|| json!(self.description)),
+            "keywords" => (!self.keywords.is_empty()).then(|| json!(self.keywords)),
+            "license" => self.license.as_ref().map(|license| json!(license)),
+            "identifier" => (!self.identifiers.is_empty()).then(|| json!(self.identifiers)),
+            _ => None,
+        }
+    }
+
     /// The entity as the fields now stand.
     fn entity(&self) -> Map<String, Value> {
         let mut entity = self.properties.clone();
-        let fields = [
-            ("name", (!self.name.is_empty()).then(|| json!(self.name))),
-            (
-                "description",
-                (!self.description.is_empty()).then(|| json!(self.description)),
-            ),
-            (
-                "keywords",
-                (!self.keywords.is_empty()).then(|| json!(self.keywords)),
-            ),
-            (
-                "license",
-                self.license.as_ref().map(|license| json!(license)),
-            ),
-            (
-                "identifier",
-                (!self.identifiers.is_empty()).then(|| json!(self.identifiers)),
-            ),
-        ];
         // An empty field is left out, so a save removes it.
-        for (name, value) in fields {
-            if let Some(value) = value {
+        for name in ["name", "description", "keywords", "license", "identifier"] {
+            if let Some(value) = self.field(name) {
                 entity.insert(name.into(), value);
             }
         }

@@ -53,6 +53,36 @@ fn fields_and_save() {
 }
 
 #[test]
+fn get_matches_entity() {
+    let _fake = seeded();
+    let mut dataset = get("D1").unwrap();
+    dataset.set("homepage", "https://example.org");
+    let names = [
+        "name",
+        "description",
+        "keywords",
+        "license",
+        "identifier",
+        "publisher",
+        "homepage",
+        "absent",
+    ];
+    for name in names {
+        assert_eq!(
+            dataset.get(name),
+            dataset.entity().get(name).cloned(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        dataset.get("description"),
+        None,
+        "an empty field reads as absent"
+    );
+    assert_eq!(dataset.get("license"), Some(json!("CC-BY-4.0")));
+}
+
+#[test]
 fn merge_cases() {
     // The host's own merge patch is tested against the same cases.
     let cases: Vec<(Value, Value, Value)> =
