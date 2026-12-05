@@ -3,7 +3,17 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::paths::REVOKED_TOKENS_PATH;
-use super::*;
+use super::{
+    AdminApplyStatus, AdminAttributeVersion, AdminDocumentState, RevocationCandidate,
+    RevocationGroup, RevocationIndex, RevocationPath,
+};
+use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocumentTarget};
+use crate::auth::{REVOCATION_GRACE_SECS, revocation_live, revocation_retained, valid_token_hash};
+use crate::id::NodeId;
+use crate::user::id::UserId;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 
 pub(super) fn expiry_threshold(expires_at: u64) -> u64 {
     expires_at.saturating_add(REVOCATION_GRACE_SECS)

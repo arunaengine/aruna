@@ -14,12 +14,19 @@ use super::paths::{
     user_attribute_path, user_subject_path,
 };
 use super::placement::overlay_placement;
-use super::*;
+use super::{AdminDocumentState, RevocationIndex};
+use crate::admin_documents::{
+    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget, AdminRoleDefinition,
+};
 use crate::document::DocumentTarget;
+use crate::id::NodeId;
 use crate::structs::identity::auth::Role;
 use crate::structs::identity::group::{Group, GroupAuthorizationDocument};
-use crate::structs::identity::realm::RealmAuthorizationDocument;
+use crate::structs::identity::realm::{RealmAuthorizationDocument, RealmConfigDocument, RealmId};
 use crate::structs::identity::user::User;
+use crate::types::RoleId;
+use crate::user::id::UserId;
+use ulid::Ulid;
 
 pub fn overlay_group_state(group: &mut Group, reducer_state: &AdminDocumentState) {
     if !reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)

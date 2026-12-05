@@ -2,11 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::super::placement::{transition_plan_value, transition_proof_value};
+use super::super::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation};
 use crate::reducer::placement::{
     transition_abort_path, transition_barrier_path, transition_drain_path, transition_force_path,
     transition_path, transition_proof_path, transition_stall_path,
 };
+use crate::structs::identity::realm::RealmId;
+use std::collections::BTreeSet;
 
 impl AdminDocumentState {
     pub(super) fn apply_transition(

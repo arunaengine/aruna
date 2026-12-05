@@ -4,8 +4,25 @@
 
 use super::identity::{JobExecutionClass, JobId, RETENTION_MS};
 use super::local::AttemptIntent;
-use super::*;
+use crate::compute::runtimes::{SESSION_RUNTIME_TAG, SESSION_TAG, SESSION_TAG_NOTEBOOK};
+use crate::errors::ConversionError;
+use crate::id::NodeId;
 use crate::plugin_installs::{InstallState, PluginInstall};
+use crate::structs::checksum::ChecksumAlgorithm;
+use crate::structs::execution::harvest::HarvestJobSpec;
+use crate::structs::execution::staging::StagingStrategy;
+use crate::structs::identity::auth::AuthContext;
+use crate::structs::identity::realm::RealmId;
+use crate::structs::persistent_id::MintPersistentSpec;
+use crate::structs::placement::policy::PlacementPolicyRef;
+use crate::structs::storage::blob::{BackendLocation, HiddenBlobKey};
+use crate::structs::storage::storage_purge::StoragePurgeSpec;
+use crate::types::GroupId;
+use crate::user::id::UserId;
+use byteview::ByteView;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use ulid::Ulid;
 
 /// How an input is exposed to the task. Reference modes stage a copy today; the
 /// non-copying durable binding waits on native reference reads.

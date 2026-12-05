@@ -6,7 +6,23 @@ use super::paths::{
     CONFIG_STRATEGY_PATH, JOB_FAMILY_PATH, binding_scope_key, decode_node_kind,
     normalized_strategy_binding, parse_config_node, placement_binding_value,
 };
-use super::*;
+use super::{AdminAttributeVersion, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentTarget};
+use crate::id::NodeId;
+use crate::structs::identity::realm::{RealmConfigDocument, RealmNodeKind};
+use crate::structs::placement::record::{
+    BandPool, BindingScope, HandleRange, NodePlacementEntry, PlacementBinding, PlacementOverride,
+    PlacementStrategy, StrategyBinding,
+};
+use crate::structs::placement::transition::{
+    BucketBarrier, BucketCompletion, BucketForceFinalize, CandidatePlacementMap, CompletionProof,
+    PlacementActivation, PlacementTransition, StallReport, TransitionPlan, TransitionStatus,
+};
+use crate::structured_id::PlacementHandle;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
+use ulid::Ulid;
 
 /// Materializes reducer-owned placement state and repairs dangling references with the lowest live
 /// strategy. `now_ms` prunes expired terminal transitions but never changes activation routing.

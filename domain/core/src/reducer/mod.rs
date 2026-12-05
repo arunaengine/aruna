@@ -2,10 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Included, Unbounded};
-use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -13,33 +10,14 @@ use ulid::Ulid;
 
 use crate::admin_documents::{
     AdminDocumentClock, AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation,
-    AdminDocumentTarget, AdminRoleDefinition,
+    AdminDocumentTarget,
 };
-use crate::auth::{REVOCATION_GRACE_SECS, revocation_live, revocation_retained, valid_token_hash};
+use crate::auth::valid_token_hash;
 use crate::id::NodeId;
 use crate::structs::identity::auth::Actor;
-use crate::structs::identity::realm::{
-    MetadataReplicationConfig, NodePlace, OidcProviderConfig, QuotaConfig, RealmConfigDocument,
-    RealmDiscoveryConfig, RealmId, RealmNodeKind, ReplicaQuota,
-};
-use crate::structs::placement::compute_config::RealmComputeConfig;
-use crate::structs::placement::record::{
-    BandPool, BindingScope, DocumentClass, HandleRange, MAX_SHARD_COUNT, NodePlacementEntry,
-    PlacementBinding, PlacementOverride, PlacementStrategy, StrategyBinding,
-};
-use crate::structs::placement::transition::{
-    BucketBarrier, BucketCompletion, BucketForceFinalize, CandidatePlacementMap, CompletionProof,
-    PlacementActivation, PlacementTransition, StallReport, TransitionPlan, TransitionStatus,
-};
-use crate::structs::storage::distribution::{MAX_CUTOFFS, PublisherCutoff};
-use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
-use crate::structs::storage::node_info::reserved_label;
-use crate::structured_id::PlacementHandle;
-use crate::types::RoleId;
+use crate::structs::placement::record::MAX_SHARD_COUNT;
 use crate::user::id::UserId;
-use crate::user::validation::{
-    UserAttributeError, validate_attribute_key, validate_attribute_value,
-};
+use crate::user::validation::UserAttributeError;
 
 mod apply;
 pub mod overlay;
@@ -49,10 +27,7 @@ pub mod revocation;
 mod snapshot;
 pub mod targets;
 
-use paths::{
-    GROUP_DELETED_PATH, USER_NAME_PATH, event_observes_dot, operation_paths, role_definition_value,
-};
-use placement::{candidate_map_value, transition_plan_value, transition_proof_value};
+use paths::{GROUP_DELETED_PATH, USER_NAME_PATH, event_observes_dot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminApplyStatus {

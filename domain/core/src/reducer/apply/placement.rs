@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::super::placement::candidate_map_value;
+use super::super::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation};
 use crate::reducer::paths::{
     CONFIG_STRATEGY_PATH, JOB_FAMILY_PATH, placement_entry_value, placement_override_value,
     placement_strategy_value, strategy_binding_value,
@@ -11,6 +13,10 @@ use crate::reducer::placement::{
     activation_path, candidate_map_path, placement_node_path, placement_override_path,
     placement_strategy_path, strategy_binding_path,
 };
+use crate::structs::identity::realm::RealmId;
+use crate::structs::placement::record::MAX_SHARD_COUNT;
+use crate::structs::storage::node_info::reserved_label;
+use std::collections::BTreeSet;
 
 impl AdminDocumentState {
     pub(super) fn apply_placement(

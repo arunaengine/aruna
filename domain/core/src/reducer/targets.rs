@@ -16,7 +16,20 @@ use super::paths::{
     realm_assignment_role, realm_discovery_value, realm_role_path, realm_user_path,
     secret_info_path, user_alias_path, user_attribute_path, user_subject_path,
 };
-use super::*;
+use super::{AdminAttributeVersion, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocumentTarget};
+use crate::id::NodeId;
+use crate::structs::identity::realm::{
+    MetadataReplicationConfig, NodePlace, OidcProviderConfig, QuotaConfig, RealmDiscoveryConfig,
+    RealmId, RealmNodeKind, ReplicaQuota,
+};
+use crate::structs::placement::compute_config::RealmComputeConfig;
+use crate::structs::storage::distribution::PublisherCutoff;
+use crate::types::RoleId;
+use crate::user::id::UserId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
 impl AdminDocumentState {
     pub fn materialized_user_name(&self) -> Option<String> {

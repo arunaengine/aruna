@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::super::paths::role_definition_value;
+use super::super::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation};
 
 impl AdminDocumentState {
     pub(super) fn apply_realm(
