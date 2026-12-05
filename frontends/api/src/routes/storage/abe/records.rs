@@ -263,7 +263,7 @@ fn unexpected() -> ServerError {
     request_body(content = RequestBody, example = json!({"scope":{"kind":"subtree","value":"foo/"}})),
     responses((status = 200, body = RecordView, description = "Node-issued grant", example = json!({"fields":{},"record":"AA==","aad":"AA=="})),
         (status = 202, body = RecordView, description = "Open request, waiting for an issuer or vault key", example = json!({"fields":{},"record":"AA==","aad":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid scope"), (status = 401, body = ErrorResponse, description = "Bearer token required"),
+        (status = 400, body = ErrorResponse, description = "Invalid scope"),
         (status = 403, body = ErrorResponse, description = "READ refused"), (status = 404, body = ErrorResponse, description = "Bucket missing"),
         (status = 409, body = ErrorResponse, description = "Stale request"), (status = 413, body = ErrorResponse, description = "Request limit"),
         (status = 422, body = ErrorResponse, description = "Scope or CEL policy cannot be compiled"),
@@ -333,7 +333,7 @@ async fn request_writes(
 - At most 64 records per page; pass `next_cursor` as `cursor` for the next page."#,
     params(("bucket" = String, Path, description = "Node-local S3 bucket name"),("cursor" = Option<String>, Query, description = "Opaque next_cursor from the previous page")),
     responses((status = 200, body = RecordList, description = "Bounded open requests", example = json!({"records":[],"next_cursor":null})),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"), (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
+        (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
         (status = 404, body = ErrorResponse, description = "Bucket missing"),
         (status = 503, body = ErrorResponse, description = "A due epoch raise or storage failed; retry")), security(("bearer_auth" = [])))]
 pub async fn open_requests(
@@ -376,7 +376,7 @@ pub async fn open_requests(
     params(("bucket" = String, Path, description = "Node-local S3 bucket name"),("request_id" = String, Path, description = "Key request ULID")),
     request_body(content = GrantBody, example = json!({"context":"AA==","enc":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","ciphertext":"AAAAAAAAAAAAAAAAAAAAAA=="})),
     responses((status = 200, body = RecordView, description = "Admitted grant", example = json!({"fields":{},"record":"AA==","aad":"AA=="})),
-        (status = 400, body = ErrorResponse, description = "Invalid encoding"), (status = 401, body = ErrorResponse, description = "Bearer token required"),
+        (status = 400, body = ErrorResponse, description = "Invalid encoding"),
         (status = 403, body = ErrorResponse, description = "Caller is no current issuer"), (status = 404, body = ErrorResponse, description = "Request missing"),
         (status = 409, body = ErrorResponse, description = "Stale binding"), (status = 413, body = ErrorResponse, description = "Grant too large or grant limit"),
         (status = 422, body = ErrorResponse, description = "Scope or CEL policy cannot be compiled"),
@@ -423,7 +423,7 @@ pub async fn publish_grant(
 - At most 64 records per page; pass `next_cursor` as `cursor` for the next page."#,
     params(("bucket" = String, Path, description = "Node-local S3 bucket name"),("cursor" = Option<String>, Query, description = "Opaque next_cursor from the previous page")),
     responses((status = 200, body = RecordList, description = "Own admitted grants", example = json!({"records":[],"next_cursor":null})),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"), (status = 403, body = ErrorResponse, description = "Restricted token"),
+        (status = 403, body = ErrorResponse, description = "Restricted token"),
         (status = 404, body = ErrorResponse, description = "Bucket missing")), security(("bearer_auth" = [])))]
 pub async fn own_grants(
     State(state): State<Arc<ServerState>>,
@@ -459,7 +459,7 @@ pub async fn own_grants(
 - A raise that was due after a lost READ scope is consumed by this one."#,
     params(("bucket" = String, Path, description = "Node-local S3 bucket name")),
     responses((status = 200, body = EpochView, description = "The new epoch", example = json!({"epoch":2})),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"), (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
+        (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
         (status = 404, body = ErrorResponse, description = "Bucket missing or not encrypted"), (status = 503, body = ErrorResponse, description = "A concurrent change or busy storage; retry")),
     security(("bearer_auth" = [])))]
 pub async fn raise_epoch(
@@ -492,7 +492,7 @@ pub async fn raise_epoch(
     request_body(content = RekeyBody, example = json!({"prefix":"foo/"})),
     responses((status = 200, body = RekeyView, description = "Pass progress", example = json!({"prefix":"foo/","epoch":3,"rekeyed":64,"done":false})),
         (status = 400, body = ErrorResponse, description = "Prefix is not empty and does not end in a slash"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"), (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
+        (status = 403, body = ErrorResponse, description = "Caller is no current key holder"),
         (status = 404, body = ErrorResponse, description = "Bucket missing or not encrypted"),
         (status = 409, body = ErrorResponse, description = "Another prefix is being re-keyed, a version is still pending, or the bucket key is locked here"),
         (status = 503, body = ErrorResponse, description = "A concurrent change or busy storage; retry")),

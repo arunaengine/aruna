@@ -87,7 +87,6 @@ Invalid queries return 400, with code not_supported for a repository kind withou
             "links": {"next": null}
         })),
         (status = 400, description = "Invalid query or repository response", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Connector access denied", body = ErrorResponse),
         (status = 404, description = "Connector not found", body = ErrorResponse),
         (status = 503, description = "Repository unavailable", body = ErrorResponse)
@@ -260,7 +259,6 @@ A kind without imports, a doi or url on a kind without search, or keep_updated o
             "report_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX/report"
         })),
         (status = 400, description = "Invalid transfer request or record name, or no record with this DOI", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Connector or destination access denied", body = ErrorResponse),
         (status = 404, description = "Destination or repository connector not found", body = ErrorResponse),
         (status = 409, description = "Job conflict or quota refusal", body = ErrorResponse),
@@ -389,7 +387,6 @@ Incomplete files, conflicting revisions or rejected metadata fail the job. An am
             "artifact_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX/artifacts/rocrate"
         })),
         (status = 400, description = "Missing personal repository token, invalid metadata or draft identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements (code requirements_unmet with findings)", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Crate or connector access denied", body = ErrorResponse),
         (status = 404, description = "Crate or connector not found", body = ErrorResponse),
         (status = 409, description = "Job conflict or quota refusal", body = ErrorResponse),

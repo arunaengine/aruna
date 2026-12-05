@@ -173,7 +173,6 @@ Kinds that only harvest, such as oai_pmh, are not listed."#,
                 "name": "Zenodo record", "shapes": ["@prefix sh: <http://www.w3.org/ns/shacl#> ."]}],
             "targets": [{"name": "record", "select": {"root": true}, "min": 1}]
         }])),
-        (status = 401, description = "Authentication required", body = ErrorResponse)
     ), security(("bearer_auth" = []))
 )]
 pub async fn list_kinds(_: UnrestrictedAuth) -> ServerResult<Json<Vec<RepositoryKindResponse>>> {
@@ -222,7 +221,6 @@ Invalid input returns 400, with code not_supported for a repository kind that ca
                 {"entity_id": "data.csv", "target": "file"}]
         })),
         (status = 400, description = "Invalid input, or a repository kind that cannot publish (code not_supported)", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Dataset or connector access denied", body = ErrorResponse),
         (status = 404, description = "Dataset or repository connector not found", body = ErrorResponse),
         (status = 503, description = "The requirements could not be checked", body = ErrorResponse)

@@ -58,7 +58,7 @@ impl StorageLocationRequest {
     params(("document_id" = String, Path, description = "Metadata document ID")),
     responses((status = 200, description = "Effective storage location", body = StorageLocation,
                example = json!({"bucket":"datasets-01jabcdef0123456789abcdefg","prefix":"01M000000000000000000000000/","default":true})),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node"),
               (status = 503, description = "Metadata storage unavailable")))]
 pub async fn get_location(
@@ -83,7 +83,7 @@ pub async fn get_location(
     responses((status = 200, description = "The chosen storage location", body = StorageLocation,
                example = json!({"bucket":"lab-data","prefix":"projects/liver/","default":false})),
               (status = 400, description = "Invalid bucket name or prefix"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document or bucket missing, or the document is not held by this node"),
               (status = 503, description = "Metadata storage unavailable")))]
 pub async fn put_location(

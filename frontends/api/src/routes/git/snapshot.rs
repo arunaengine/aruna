@@ -63,7 +63,7 @@ impl From<Layout> for RepositoryLayout {
     params(("document_id" = String, Path, description = "Metadata document ID")),
     responses((status = 200, description = "Repository and conversion status", body = RepositoryStatus,
                example = json!({"document_id":"01M000000000000000000000000","clone_url":"https://node.example/api/v1/git/01M000000000000000000000000.git","lfs_url":"https://node.example/api/v1/git/01M000000000000000000000000.git/info/lfs","bucket":"datasets-01jabcdef0123456789abcdefg","revision":"01M000000000000000000000001","commit":"1111111111111111111111111111111111111111","error":null,"refs":{"refs/heads/aruna":"1111111111111111111111111111111111111111","refs/heads/main":"1111111111111111111111111111111111111111"},"layout":"rocrate","storage_location":{"bucket":"datasets-01jabcdef0123456789abcdefg","prefix":"01M000000000000000000000000/","default":true},"pending":false})),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node"),
               (status = 503, description = "Metadata or conversion runtime unavailable")))]
 pub async fn repository_status(
@@ -116,7 +116,7 @@ pub struct RevisionQuery {
     responses((status = 200, description = "Exact commit and derived RO-Crate", body = Value,
                example = json!({"commit":"1111111111111111111111111111111111111111","rocrate":{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[{"@id":"ro-crate-metadata.json","@type":"CreativeWork","about":{"@id":"./"},"conformsTo":{"@id":"https://w3id.org/ro/crate/1.2"}},{"@id":"./","@type":"Dataset","additionalType":"Investigation","identifier":"arc-example","name":"ARC example","description":"Example investigation","datePublished":"2026-09-22","license":{"@id":"https://creativecommons.org/licenses/by/4.0/"}}]}})),
               (status = 400, description = "Revision has invalid ISA metadata"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 503, description = "Git revision or converter unavailable")))]
 pub async fn export_revision(
     State(state): State<Arc<ServerState>>,

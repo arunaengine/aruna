@@ -140,7 +140,7 @@ async fn base_url(state: &ServerState, id: Ulid) -> ServerResult<String> {
     params(("document_id" = String, Path, description = "Metadata document ID")),
     request_body(content = Vec<u8>, content_type = "application/x-aruna-git-push"),
     responses((status = 204, description = "Push recorded"), (status = 400, description = "Malformed push"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node"),
               (status = 409, description = "A changed path is locked by another user"),
               (status = 412, description = "A ref moved since the push started"),

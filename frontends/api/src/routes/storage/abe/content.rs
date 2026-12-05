@@ -55,7 +55,7 @@ fn read_error(error: GetObjectError) -> ServerError {
         ("Range" = Option<String>, Header, description = "One HTTP bytes range")),
     responses((status = 200, description = "Pinned plaintext stream", content_type = "application/octet-stream"),
         (status = 206, description = "Pinned plaintext range", content_type = "application/octet-stream"),
-        (status = 400, body = ErrorResponse, description = "Invalid encoding or range syntax"), (status = 401, body = ErrorResponse, description = "Bearer token required"),
+        (status = 400, body = ErrorResponse, description = "Invalid encoding or range syntax"),
         (status = 403, body = ErrorResponse, description = "READ refused or wrong object key"), (status = 404, body = ErrorResponse, description = "Version missing"),
         (status = 409, body = ErrorResponse, description = "Envelope pending, stale version, or a reference version its source no longer serves"),
         (status = 412, body = ErrorResponse, description = "The reference source no longer matches its recorded checksum"), (status = 416, body = ErrorResponse, description = "Range not satisfiable"),

@@ -442,7 +442,6 @@ fn retry_seed() -> [u8; 16] {
             "allowed_networks": ["10.0.0.0/8"], "worker_pool": false,
             "created_at_ms": 1764000000000u64, "revoked_at_ms": null})),
         (status = 400, body = ErrorResponse, description = "Malformed key, fingerprint, proof or network"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "The proof does not verify or names no listed key"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
@@ -484,7 +483,6 @@ pub async fn enroll_host(
                 "created_at_ms": 1764000000000u64, "revoked_at_ms": null}],
             "next_cursor": null})),
         (status = 400, body = ErrorResponse, description = "Malformed cursor"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
 pub async fn list_hosts(
@@ -512,7 +510,6 @@ pub async fn list_hosts(
             "allowed_networks": ["10.0.0.0/8"], "worker_pool": false,
             "created_at_ms": 1764000000000u64, "revoked_at_ms": null})),
         (status = 400, body = ErrorResponse, description = "Malformed host id"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 404, body = ErrorResponse, description = "No such host of the caller"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
@@ -546,7 +543,6 @@ pub async fn get_host(
             "allowed_networks": ["10.0.0.0/8"], "worker_pool": false,
             "created_at_ms": 1764000000000u64, "revoked_at_ms": null})),
         (status = 400, body = ErrorResponse, description = "Malformed id, key, fingerprint or proof"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Another owner's host, or the proof does not verify"),
         (status = 404, body = ErrorResponse, description = "No such live host"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
@@ -580,7 +576,6 @@ pub async fn rotate_host(
     params(("host_id" = String, Path, description = "Host id")),
     responses((status = 204, description = "The host is revoked"),
         (status = 400, body = ErrorResponse, description = "Malformed host id"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Another owner's host"),
         (status = 404, body = ErrorResponse, description = "No such live host"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
@@ -623,7 +618,6 @@ LIST on the bucket or folder, checked like the S3 request.
             "display_uid": 1000, "display_gid": 1000, "mode": 493,
             "created_at_ms": 1764000000000u64})),
         (status = 400, body = ErrorResponse, description = "Malformed id, prefix, network or mode"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Key, group or host not the caller's, or LIST refused"),
         (status = 404, body = ErrorResponse, description = "No such bucket or live host"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
@@ -724,7 +718,6 @@ pub async fn create_mount(
                 "mode": 365, "created_at_ms": 1764000000000u64}],
             "next_cursor": null})),
         (status = 400, body = ErrorResponse, description = "Malformed host id or cursor"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
 pub async fn list_mounts(
@@ -754,7 +747,6 @@ pub async fn list_mounts(
             "read_only": true, "allowed_networks": [], "display_uid": 1000,
             "display_gid": 1000, "mode": 365, "created_at_ms": 1764000000000u64})),
         (status = 400, body = ErrorResponse, description = "Malformed mount id"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 404, body = ErrorResponse, description = "No such binding of the caller"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
     security(("bearer_auth" = [])))]
@@ -776,7 +768,6 @@ pub async fn get_mount(
     params(("mount_id" = String, Path, description = "Mount binding id")),
     responses((status = 204, description = "The binding is deleted"),
         (status = 400, body = ErrorResponse, description = "Malformed mount id"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 404, body = ErrorResponse, description = "No such binding of the caller"),
         (status = 409, body = ErrorResponse, description = "A concurrent change conflicted"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable")),
@@ -816,7 +807,6 @@ local S3 keys with COPY access on the bucket.
                 "updated_at_ms": 1764000000000u64}],
             "next_cursor": null})),
         (status = 400, body = ErrorResponse, description = "Malformed cursor"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Not the caller's key, or no bucket admin"),
         (status = 404, body = ErrorResponse, description = "No such bucket"),
         (status = 422, body = ErrorResponse, description = "Distributed bucket"),
@@ -858,7 +848,6 @@ local S3 keys with COPY access on the bucket and PUT on the destination key.
     responses((status = 200, body = StagePublished, description = "The published version", example = json!({
             "version_id": "01JABCDEF0123456789ABCDEFK", "key": "recovered/raw/run-1.csv"})),
         (status = 400, body = ErrorResponse, description = "Malformed id or destination key"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Not the caller's key, no bucket admin, or PUT refused"),
         (status = 404, body = ErrorResponse, description = "No such bucket or retained stage"),
         (status = 409, body = ErrorResponse, description = "The stage generation or destination head changed"),
@@ -910,7 +899,6 @@ local S3 keys with COPY access on the bucket.
         ("generation" = u64, Query, description = "The stage generation the admin saw")),
     responses((status = 204, description = "The stage is deleted"),
         (status = 400, body = ErrorResponse, description = "Malformed stage id"),
-        (status = 401, body = ErrorResponse, description = "Bearer token required"),
         (status = 403, body = ErrorResponse, description = "Not the caller's key, or no bucket admin"),
         (status = 404, body = ErrorResponse, description = "No such bucket or retained stage"),
         (status = 409, body = ErrorResponse, description = "The stage generation changed"),

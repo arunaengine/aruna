@@ -574,7 +574,6 @@ An unknown dataset, or a connector that does not exist in the group, returns 404
     responses(
         (status = 201, description = "Link created and first push queued", body = RepositoryLinkResponse, example = json!(link_example())),
         (status = 400, description = "Invalid token, metadata or identifier, a repository kind that cannot publish (code not_supported), or unmet repository requirements", body = ErrorResponse, example = json!({"error": "the dataset does not meet the repository's requirements", "code": "requirements_unmet", "findings": [{"code": "constraint_violation", "severity": "violation", "focus_node": "./", "path": "(<http://schema.org/author> | <http://schema.org/creator>)", "rule": "http://www.w3.org/ns/shacl#minCount", "message": "The dataset needs creators; each person needs a name or family name and each organization a name.", "profile_revision": "builtin", "completeness": "complete"}]})),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Dataset or connector access denied", body = ErrorResponse),
         (status = 404, description = "Dataset or repository connector not found", body = ErrorResponse),
         (status = 409, description = "This node does not hold the dataset, or an enabled pull link follows the same record lineage", body = ErrorResponse),
@@ -702,7 +701,6 @@ Every holder of the dataset lists its links. owner_node_url names the node that 
     params(("document_id" = String, Path, description = "Metadata document identifier")),
     responses(
         (status = 200, description = "Links of the dataset", body = Vec<RepositoryLinkResponse>, example = json!([link_example()])),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Dataset access denied", body = ErrorResponse),
         (status = 404, description = "Dataset not found", body = ErrorResponse)
     ), security(("bearer_auth" = []))
