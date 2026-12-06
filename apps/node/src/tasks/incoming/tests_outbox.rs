@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::super::{OperationsTaskHandler, OutboxBarrier};
+use super::super::OperationsTaskHandler;
 use super::support::*;
 use super::*;
 use crate::tasks::incoming::restore::start_task_queues;
@@ -305,6 +305,8 @@ fn rotation_close_clears() {
 #[cfg(debug_assertions)]
 #[test]
 fn barrier_pins_once() {
+    use super::super::OutboxBarrier;
+
     let dir = tempdir().expect("temp dir");
     let marker = dir.path().join("outbox.barrier");
     let read = || std::fs::read_to_string(&marker).expect("read marker");
