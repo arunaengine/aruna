@@ -9,7 +9,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
-use tracing::warn;
 
 /// File name of the backup socket in the node's storage directory.
 pub const BACKUP_SOCKET: &str = "backup.sock";
@@ -91,6 +90,8 @@ pub struct SnapshotWriter<W: Write> {
     keyspace_count: u64,
     entry_count: u64,
     open_entries: Option<u64>,
+    #[cfg(unix)]
+    output_id: Option<(u64, u64)>,
 }
 
 impl<W: Write> SnapshotWriter<W> {
@@ -105,7 +106,20 @@ impl<W: Write> SnapshotWriter<W> {
             keyspace_count: 0,
             entry_count: 0,
             open_entries: None,
+            #[cfg(unix)]
+            output_id: None,
         })
+    }
+
+    /// Records the output file's filesystem identity so `tree` aborts if a captured path
+    /// resolves to the growing archive itself, such as through a bind mount or hard link.
+    pub fn exclude_output(&mut self, metadata: &std::fs::Metadata) {
+        #[cfg(unix)]
+        {
+            self.output_id = Some(file_identity(metadata));
+        }
+        #[cfg(not(unix))]
+        let _ = metadata;
     }
 
     pub fn begin_keyspace(&mut self, name: &str) -> Result<(), SnapshotError> {
@@ -229,8 +243,11 @@ impl<W: Write> SnapshotWriter<W> {
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                warn!(path = %entry.path().display(), "Skipping a non UTF-8 path in the backup");
-                continue;
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("non UTF-8 path {} in backup tree", entry.path().display()),
+                )
+                .into());
             };
             if skip(&name) {
                 continue;
@@ -251,8 +268,19 @@ impl<W: Write> SnapshotWriter<W> {
                     Err(error) if error.kind() == ErrorKind::NotFound => continue,
                     Err(error) => return Err(error.into()),
                 };
-                let len = file.metadata()?.len();
-                self.entry_from(path.as_bytes(), len, file)?;
+                let metadata = file.metadata()?;
+                #[cfg(unix)]
+                if self.output_id == Some(file_identity(&metadata)) {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "backup output file {} lies inside captured tree",
+                            entry.path().display()
+                        ),
+                    )
+                    .into());
+                }
+                self.entry_from(path.as_bytes(), metadata.len(), file)?;
             } else {
                 return Err(std::io::Error::new(
                     ErrorKind::Unsupported,
@@ -548,6 +576,12 @@ fn read_array<const N: usize>(input: &mut impl Read) -> Result<[u8; N], std::io:
     Ok(bytes)
 }
 
+#[cfg(unix)]
+fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -718,6 +752,56 @@ mod tests {
             .expect_err("symlinks must not be silently skipped");
         assert!(
             matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rejects_non_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir
+            .path()
+            .join(OsString::from_vec(vec![b'b', b'a', b'd', 0xff]));
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("kept.txt"), b"ok").unwrap();
+
+        let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
+        writer.begin_keyspace("content").unwrap();
+        let error = writer
+            .tree(dir.path(), |_| false, |_| ())
+            .expect_err("non UTF-8 entries must fail the backup");
+        assert!(
+            matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidData),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_output_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        let tree_dir = dir.path().join("tree");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tree_dir).unwrap();
+
+        let out_file = out_dir.join("out.partial");
+        let file = std::fs::File::create(&out_file).unwrap();
+        let meta = file.metadata().unwrap();
+        std::fs::hard_link(&out_file, tree_dir.join("alias.bundle")).unwrap();
+
+        let mut writer = SnapshotWriter::new(file, 1).unwrap();
+        writer.exclude_output(&meta);
+        writer.begin_keyspace("content").unwrap();
+        let error = writer
+            .tree(&tree_dir, |_| false, |_| ())
+            .expect_err("output file aliased into captured tree must fail");
+        assert!(
+            matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
             "unexpected error: {error}"
         );
     }

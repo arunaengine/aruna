@@ -67,7 +67,9 @@ pub fn write_bundle(
     }
     check_target_path(sources, target)?;
     publish_file(target, |file| {
+        let output_meta = file.metadata()?;
         let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
+        writer.exclude_output(&output_meta);
         writer.begin_keyspace(MANIFEST_KEYSPACE)?;
         writer.entry(NODE_KEY, &node)?;
         writer.end_keyspace()?;
@@ -76,7 +78,20 @@ pub fn write_bundle(
         }
         writer.begin_keyspace(GIT_KEYSPACE)?;
         let git = sources.database_dir.join("git");
-        writer.tree(&git, |name| name.ends_with(".lock"), |_| ())?;
+        match std::fs::symlink_metadata(&git) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(meta) if meta.file_type().is_dir() => {
+                writer.tree(&git, |name| name.ends_with(".lock"), |_| ())?;
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!("unsupported git root {}", git.display()),
+                )
+                .into());
+            }
+        }
         writer.end_keyspace()?;
         writer.begin_keyspace(CONTENT_KEYSPACE)?;
         writer.tree(&sources.content_dir, |_| false, |_| ())?;

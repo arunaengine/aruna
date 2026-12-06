@@ -376,7 +376,7 @@ fn bundles_moved_stores() {
     let dir = tempfile::tempdir().unwrap();
     let mut sources = stopped_node(dir.path());
     insert(
-        &OptimisticTxDatabase::builder(&sources.sync_path)
+        OptimisticTxDatabase::builder(&sources.sync_path)
             .open()
             .unwrap()
             .inner(),
@@ -417,4 +417,25 @@ fn bundles_moved_stores() {
         read_value(&metadata.store_database(), "bundle-test", b"state").unwrap(),
         b"fresh-meta"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_dangling_git() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = stopped_node(dir.path());
+    std::fs::remove_dir_all(sources.database_dir.join("git")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("missing-git"),
+        sources.database_dir.join("git"),
+    )
+    .unwrap();
+
+    let file = dir.path().join("node.bundle");
+    let error = write_bundle(&sources, &file).expect_err("dangling git symlink must fail");
+    assert!(
+        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+        "unexpected error: {error}"
+    );
+    assert!(!file.exists());
 }
