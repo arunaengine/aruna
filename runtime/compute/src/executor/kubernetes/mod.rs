@@ -2415,6 +2415,24 @@ fn remote_error(error: impl std::fmt::Display) -> BackendError {
     BackendError::Api(format!("Kubernetes exec: {error}"))
 }
 
+fn same_pod_uid(pod: &Pod, uid: Option<&str>) -> bool {
+    uid.is_none_or(|expected| pod.metadata.uid.as_deref() == Some(expected))
+}
+
+fn pod_settled(pod: Option<&Pod>, uid: Option<&str>) -> bool {
+    let Some(pod) = pod else {
+        return true;
+    };
+    if !same_pod_uid(pod, uid) {
+        return true;
+    }
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref());
+    matches!(phase, Some("Running" | "Failed" | "Succeeded"))
+}
+
 #[cfg(test)]
 mod tests {
     use aruna_core::compute::AttemptRef;
@@ -4177,22 +4195,4 @@ mod tests {
         assert!(!same_pod_uid(&pod(Some("uid-2"), "Running"), Some("uid-1")));
         assert!(same_pod_uid(&pod(Some("uid-1"), "Running"), Some("uid-1")));
     }
-}
-
-fn same_pod_uid(pod: &Pod, uid: Option<&str>) -> bool {
-    uid.is_none_or(|expected| pod.metadata.uid.as_deref() == Some(expected))
-}
-
-fn pod_settled(pod: Option<&Pod>, uid: Option<&str>) -> bool {
-    let Some(pod) = pod else {
-        return true;
-    };
-    if !same_pod_uid(pod, uid) {
-        return true;
-    }
-    let phase = pod
-        .status
-        .as_ref()
-        .and_then(|status| status.phase.as_deref());
-    matches!(phase, Some("Running" | "Failed" | "Succeeded"))
 }
