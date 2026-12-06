@@ -1308,7 +1308,14 @@ mod tests {
     /// A drain consults the eviction journal through the net handle, so a
     /// context without one never exercises that gate.
     async fn net_context(root: &Path) -> (Arc<DriverContext>, NetHandle) {
-        let storage_handle = aruna_storage::storage::memory::MemoryStorage::open();
+        net_over(root, aruna_storage::storage::memory::MemoryStorage::open()).await
+    }
+
+    /// A net over existing storage, with an eviction journal of its own under `root`.
+    async fn net_over(
+        root: &Path,
+        storage_handle: aruna_storage::storage::handle::StorageHandle,
+    ) -> (Arc<DriverContext>, NetHandle) {
         let net_handle = NetHandle::new(
             NetConfig {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
@@ -1834,6 +1841,91 @@ mod tests {
             ),
             "an unrelated bucket's eviction must not block the report"
         );
+    }
+
+    #[tokio::test]
+    async fn eviction_release_order() {
+        // A genesis tie-break lost during the hand-off: the fence closes first, the journal
+        // blocks the report, then its unfenced replacement rows do until they are delivered.
+        let directory = tempdir().unwrap();
+        let (context, net_handle) = net_context(directory.path()).await;
+        let realm_id = RealmId::from_bytes([68; 32]);
+        let (mut document, placement) = departing_config(realm_id);
+        store_config(&context, &document).await;
+        let pending = net_handle
+            .consume_eviction(local_eviction(&net_handle, placement))
+            .await
+            .expect("the eviction is journalled");
+        let step = |document: &RealmConfigDocument| {
+            let transition = &document.placement_transitions[0];
+            DrainStepOperation::new(realm_id, transition, &placement, node(1))
+        };
+
+        let journalled = drive(step(&document), &context).await.unwrap();
+        assert_eq!(
+            journalled,
+            StepPlan::Pending,
+            "the journal blocks the report"
+        );
+        assert_eq!(closed_generation(&context, realm_id, &placement).await, 1);
+
+        let reemit = crate::sync::evicted::ReemitEvictedOperation::new(node(1), pending.documents);
+        assert_eq!(drive(reemit, &context).await.unwrap().written, 1);
+        // The hand-off releases the entry once its rows commit: a fresh journal over the same rows.
+        let released = directory.path().join("released");
+        let (context, net_handle) = net_over(&released, context.storage_handle.clone()).await;
+        assert!(!net_handle.eviction_pending(&placement));
+        let replayed = drive(step(&document), &context).await.unwrap();
+        assert_eq!(
+            replayed,
+            StepPlan::Pending,
+            "a replacement row blocks the report although the fence closed before it"
+        );
+        assert!(aruna_core::placement::retained_departing_holder(
+            &document,
+            &placement,
+            node(1)
+        ));
+
+        let tails = drive(
+            crate::sync::document_outbox::OutboxTailsOperation::new(),
+            &context,
+        )
+        .await
+        .expect("the outbox scans");
+        let delivered = crate::sync::document_outbox::DeleteOutboxPlan {
+            keys: tails.into_iter().map(|(_, key)| key).collect(),
+        };
+        drive(
+            aruna_core::row_plan::PlanOperation::new(delivered),
+            &context,
+        )
+        .await
+        .expect("the rows are delivered");
+        let reported = drive(step(&document), &context).await.unwrap();
+        assert!(
+            matches!(
+                reported,
+                StepPlan::Ready(RealmPlacementMutation::ReportDrained { bucket: 0, reported_by, .. })
+                    if reported_by == node(1)
+            ),
+            "a delivered replay lets the holder report, got {reported:?}"
+        );
+
+        // Only the reduced report ends the retention and releases the record.
+        let transition = &mut document.placement_transitions[0];
+        transition
+            .drained
+            .push(aruna_core::structs::placement::transition::BucketDrain {
+                bucket: 0,
+                reported_by: node(1),
+            });
+        assert!(transition.released(u64::MAX));
+        assert!(!aruna_core::placement::retained_departing_holder(
+            &document,
+            &placement,
+            node(1)
+        ));
     }
 
     #[tokio::test]

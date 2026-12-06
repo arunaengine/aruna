@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aruna::inbound::{IncomingFixture, initialize_incoming_fixture, initialize_net_holder};
-use aruna::tasks::incoming::restore::start_task_queues;
+use aruna::tasks::incoming::restore::{install_task_queues, start_task_queues};
 use aruna_blob::blob::BlobHandler;
 use aruna_clock::testing::poll_until;
 use aruna_clock::unix_timestamp_millis;
@@ -47,6 +47,7 @@ use aruna_core::structs::placement::transition::TransitionLimits;
 use aruna_core::structs::storage::blob::{Backend, BackendConfig, group_permission_path};
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
+use aruna_core::task::TaskKey;
 use aruna_core::types::GroupId;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::metadata::create_document::{
@@ -698,6 +699,11 @@ impl Topology {
         .await
     }
 
+    /// Drives one placement reconciliation pass across all live nodes.
+    pub async fn reconcile_once(&self) {
+        reconcile_nodes(&self.nodes, self.realm_id).await;
+    }
+
     /// Drives the reconciler until `transition_id`'s record is released and
     /// pruned everywhere: past its grace that additionally means every
     /// departing holder's drain report has reduced.
@@ -851,6 +857,87 @@ impl Topology {
         let predicate = &predicate;
         let nodes = &self.nodes;
         wait_for_convergence::<_, _, Box<dyn std::error::Error>>(label, || async move {
+            replicate_config(nodes, realm_id).await;
+            let mut pending = 0;
+            for node in nodes.iter().filter(|node| node.is_sync_eligible()) {
+                if !predicate(&read_realm_config(node, realm_id).await?) {
+                    pending += 1;
+                }
+            }
+            Ok(pending)
+        })
+        .await?;
+        self.config = read_realm_config(self.node(0), self.realm_id).await?;
+        Ok(())
+    }
+
+    /// Suspends background task execution and placement timer runs on `node_id` while
+    /// keeping its network and stores active for realm config replication.
+    pub async fn hold_tasks(&self, node_id: NodeId) {
+        let Some(task_handle) = &self.find(node_id).context.task_handle else {
+            return;
+        };
+        task_handle.clear_inbound_handler().await;
+        let _ = task_handle
+            .abort_running_handlers(TaskKey::SyncPlacements {
+                realm_id: self.realm_id,
+                node_id,
+            })
+            .await;
+    }
+
+    /// Re-installs the inbound task handler on `node_id` after [`Topology::hold_tasks`].
+    pub async fn resume_tasks(&self, node_id: NodeId) {
+        let node = self.find(node_id);
+        let Some(task_handle) = node.context.task_handle.clone() else {
+            return;
+        };
+        let _ = install_task_queues(
+            node.context.clone(),
+            task_handle,
+            JobsRuntime::new_paused(),
+            RoCrateLimits::default(),
+        )
+        .await;
+    }
+
+    /// [`Topology::await_config`] that also runs the placement reconciler on every
+    /// node each round, so barrier, proof and drain steps make progress.
+    pub async fn await_reconciled<F>(&mut self, label: &str, predicate: F) -> TestResult<()>
+    where
+        F: Fn(&RealmConfigDocument) -> bool,
+    {
+        self.await_reconciled_impl(label, None, predicate).await
+    }
+
+    /// [`Topology::await_reconciled`] while skipping placement reconciliation on `skip`.
+    pub async fn await_reconciled_except<F>(
+        &mut self,
+        label: &str,
+        skip: NodeId,
+        predicate: F,
+    ) -> TestResult<()>
+    where
+        F: Fn(&RealmConfigDocument) -> bool,
+    {
+        self.await_reconciled_impl(label, Some(skip), predicate)
+            .await
+    }
+
+    async fn await_reconciled_impl<F>(
+        &mut self,
+        label: &str,
+        skip: Option<NodeId>,
+        predicate: F,
+    ) -> TestResult<()>
+    where
+        F: Fn(&RealmConfigDocument) -> bool,
+    {
+        let realm_id = self.realm_id;
+        let predicate = &predicate;
+        let nodes = &self.nodes;
+        wait_for_convergence::<_, _, Box<dyn std::error::Error>>(label, || async move {
+            reconcile_nodes_except(nodes, realm_id, skip).await;
             replicate_config(nodes, realm_id).await;
             let mut pending = 0;
             for node in nodes.iter().filter(|node| node.is_sync_eligible()) {
@@ -1315,26 +1402,39 @@ async fn reconcile_nodes(
     nodes: &[TestNode],
     realm_id: RealmId,
 ) -> Vec<aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome> {
-    join_all(nodes.iter().map(|node| {
-        let span = tracing::info_span!(
-            "node_pass",
-            node = %&node.node_id().to_string()[..8]
-        );
-        async move {
-            let started = std::time::Instant::now();
-            let outcome = tracing::Instrument::instrument(
+    reconcile_nodes_except(nodes, realm_id, None).await
+}
+
+async fn reconcile_nodes_except(
+    nodes: &[TestNode],
+    realm_id: RealmId,
+    skip: Option<NodeId>,
+) -> Vec<aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome> {
+    join_all(
+        nodes
+            .iter()
+            .filter(|node| skip != Some(node.node_id()))
+            .map(|node| {
+                let span = tracing::info_span!(
+                    "node_pass",
+                    node = %&node.node_id().to_string()[..8]
+                );
+                async move {
+                    let started = std::time::Instant::now();
+                    let outcome = tracing::Instrument::instrument(
                 async { aruna_runner::driver::drive(aruna_ops_identity::placement::process_placements::ReconcilePlacementsOperation::new(realm_id, node.node_id(), true), &node.context).await.unwrap_or_else(|_| aruna_ops_identity::placement::process_placements::PlacementReconcileOutcome::storage_failure()) },
                 span,
             )
             .await;
-            tracing::debug!(
-                node = %&node.node_id().to_string()[..8],
-                duration_ms = started.elapsed().as_millis() as u64,
-                "reconcile pass timing"
-            );
-            outcome
-        }
-    }))
+                    tracing::debug!(
+                        node = %&node.node_id().to_string()[..8],
+                        duration_ms = started.elapsed().as_millis() as u64,
+                        "reconcile pass timing"
+                    );
+                    outcome
+                }
+            }),
+    )
     .await
 }
 
