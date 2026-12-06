@@ -199,6 +199,7 @@ pub async fn patch_link(
 
 #[utoipa::path(
     delete, path = "/metadata/{document_id}/repository/links/{link_id}", tag = "metadata/repository",
+    operation_id = "delete_repository_link",
     summary = "Remove a repository link",
     description = r#"Removes the link together with its sealed token.
 

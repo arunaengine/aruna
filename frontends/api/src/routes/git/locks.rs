@@ -81,6 +81,7 @@ pub struct LockFilter {
 }
 
 #[utoipa::path(get, path = "/git/{repository}/info/lfs/locks", tag = "metadata/git",
+    operation_id = "list_lfs_locks",
     security(("bearer_auth" = []), ("basic_auth" = [])),
     summary = "List LFS file locks",
     description = "Lists current file locks as defined by the Git LFS locking API.\n\n**Authentication**: Aruna bearer token, directly or as an HTTP Basic password, with READ on the document.\n\n**Behavior**: results come from this holder's replicated lock state in one page.",

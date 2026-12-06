@@ -6,7 +6,7 @@ use crate::error::ErrorResponse;
 use serde_json::json;
 use utoipa::openapi::header::Header;
 use utoipa::openapi::response::{Response, ResponseBuilder};
-use utoipa::openapi::schema::{Object, Type};
+use utoipa::openapi::schema::{Object, OneOfBuilder, Schema, Type};
 use utoipa::openapi::security::{
     ApiKey, ApiKeyValue, Http, HttpAuthScheme, SecurityRequirement, SecurityScheme,
 };
@@ -96,7 +96,11 @@ Native Git/LFS also accepts HTTP Basic with an Aruna bearer token as the passwor
         (name = "access/users", description = "User operations"),
         (name = "access/devices", description = "User device administration")
     ),
-    modifiers(&SecurityAddon)
+    modifiers(&SecurityAddon),
+    components(schemas(
+        crate::routes::storage::tabular::ExportFormat,
+        crate::routes::search::ObjectMatchMode
+    ))
 )]
 struct BaseApiDoc;
 
@@ -207,11 +211,32 @@ fn add_transport_responses(openapi: &mut utoipa::openapi::OpenApi) {
                     .entry("401".to_string())
                     .or_insert_with(|| unauthorized_response().into());
             }
-            operation
+            let limited = operation
                 .responses
                 .responses
                 .entry("429".to_string())
                 .or_insert_with(|| rate_limit_response().into());
+            // A route with its own 429 body can still hit the transport rate limiter first.
+            if let RefOr::T(response) = limited {
+                response
+                    .headers
+                    .entry("Retry-After".to_string())
+                    .or_insert_with(|| RefOr::T(Header::new(Object::with_type(Type::String))));
+                if let Some(RefOr::T(content)) = response.content.get_mut("application/json")
+                    && !matches!(
+                        content.schema,
+                        Some(RefOr::Ref(ref reference))
+                            if reference.ref_location.ends_with("/ErrorResponse")
+                    )
+                    && let Some(existing) = content.schema.take()
+                {
+                    let combined = OneOfBuilder::new()
+                        .item(existing)
+                        .item(Ref::from_schema_name("ErrorResponse"))
+                        .build();
+                    content.schema = Some(Schema::OneOf(combined).into());
+                }
+            }
             if !crate::server::is_exempt(Some(path)) {
                 operation
                     .responses

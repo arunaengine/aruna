@@ -73,6 +73,7 @@ async fn writable(
 #[utoipa::path(
     post,
     path = "/applets/{applet_id}/request-approval",
+    operation_id = "request_applet_approval",
     tag = "applets",
     summary = "Ask for approval of a version",
     description = r#"Queues a version with the access, grants and embedding origins it should go live with.
@@ -267,6 +268,7 @@ pub async fn rollback(
 #[utoipa::path(
     post,
     path = "/applets/{applet_id}/pause",
+    operation_id = "pause_applet",
     tag = "applets",
     summary = "Pause a live applet",
     description = r#"Pauses a live applet until its owner resumes it; the feature switch never resumes it.
@@ -297,6 +299,7 @@ pub async fn pause(
 #[utoipa::path(
     post,
     path = "/applets/{applet_id}/resume",
+    operation_id = "resume_applet",
     tag = "applets",
     summary = "Resume a paused applet",
     description = r#"Serves a paused applet's live version again.

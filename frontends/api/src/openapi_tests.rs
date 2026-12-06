@@ -4,7 +4,7 @@
 
 use super::ApiDoc;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -1109,7 +1109,19 @@ fn rejects_flat_docs() {
 
 #[test]
 fn serializes_api_doc() {
-    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let openapi = ApiDoc::openapi();
+    if let Some(artifact) = std::env::var_os("ARUNA_OPENAPI_ARTIFACT") {
+        let artifact = std::path::PathBuf::from(artifact);
+        if let Some(parent) = artifact
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let full = serde_json::to_string_pretty(&openapi).unwrap() + "\n";
+        std::fs::write(&artifact, full).unwrap();
+    }
+    let doc = serde_json::to_value(openapi).unwrap();
     assert!(
         doc["openapi"]
             .as_str()
@@ -1183,4 +1195,58 @@ fn documents_pid_contract() {
     assert!(doc["paths"]["/pid/{document_id}"]["post"].is_null());
     let withdraw = &doc["paths"]["/pid/{document_id}"]["delete"];
     assert!(withdraw["responses"]["204"]["content"].is_null());
+}
+
+#[test]
+fn resolves_local_refs() {
+    fn check_refs(
+        node: &Value,
+        schemas: &serde_json::Map<String, Value>,
+        schemes: &serde_json::Map<String, Value>,
+    ) {
+        match node {
+            Value::Object(map) => {
+                if let Some(Value::String(reference)) = map.get("$ref") {
+                    if let Some(name) = reference.strip_prefix("#/components/schemas/") {
+                        assert!(schemas.contains_key(name), "missing schema ref {reference}");
+                    } else if let Some(name) =
+                        reference.strip_prefix("#/components/securitySchemes/")
+                    {
+                        assert!(
+                            schemes.contains_key(name),
+                            "missing security scheme ref {reference}"
+                        );
+                    } else {
+                        panic!("unexpected local ref {reference}");
+                    }
+                }
+                for value in map.values() {
+                    check_refs(value, schemas, schemes);
+                }
+            }
+            Value::Array(items) => items
+                .iter()
+                .for_each(|item| check_refs(item, schemas, schemes)),
+            _ => {}
+        }
+    }
+
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let schemas = doc["components"]["schemas"].as_object().unwrap();
+    let schemes = doc["components"]["securitySchemes"].as_object().unwrap();
+    check_refs(&doc, schemas, schemes);
+}
+
+#[test]
+fn unique_operation_ids() {
+    let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    for (op_name, value) in operations(&doc) {
+        let Some(operation_id) = value.get("operationId").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(first) = seen.insert(operation_id.to_string(), op_name.clone()) {
+            panic!("duplicate operationId `{operation_id}` on {first} and {op_name}");
+        }
+    }
 }

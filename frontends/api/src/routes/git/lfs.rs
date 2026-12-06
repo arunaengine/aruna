@@ -109,6 +109,7 @@ pub async fn batch(
 }
 
 #[utoipa::path(put, path = "/git/{repository}/info/lfs/objects/{oid}", tag = "metadata/git",
+    operation_id = "upload_lfs_object",
     security(("bearer_auth" = []), ("basic_auth" = [])),
     summary = "Upload a native LFS object",
     description = "Uploads and verifies one Git LFS object.\n\n**Authentication**: Aruna bearer token, directly or as an HTTP Basic password, with repository and destination-object WRITE.\n\n**Behavior**: the transfer uses Aruna quota, routing and checksum operations. SHA-256 and Content-Length must match before publication.",

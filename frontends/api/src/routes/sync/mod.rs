@@ -886,6 +886,7 @@ pub async fn update_sync(
 #[utoipa::path(
     post,
     path = "/data/sync/relationships/{id}/run",
+    operation_id = "run_sync_relationship",
     tag = "data/sync",
     summary = "Trigger a backfill run of an existing relationship",
     description = r#"Queues one backfill run over the whole scope of an existing relationship.

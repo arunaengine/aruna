@@ -232,6 +232,7 @@ pub async fn start_build(
 #[utoipa::path(
     get,
     path = "/applets/{applet_id}/drafts",
+    operation_id = "list_applet_drafts",
     tag = "applets",
     summary = "List an applet's drafts and the room left",
     description = r#"Lists the running and finished builds of an applet with their expiry and how many more may start.
@@ -344,6 +345,7 @@ pub async fn capture_draft(
 #[utoipa::path(
     delete,
     path = "/applets/{applet_id}/drafts/{build_id}",
+    operation_id = "delete_applet_draft",
     tag = "applets",
     summary = "Delete a draft",
     description = r#"Drops a draft, running or finished, and frees its room.

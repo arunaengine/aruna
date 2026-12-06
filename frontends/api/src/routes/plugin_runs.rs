@@ -511,6 +511,7 @@ pub async fn start(
 #[utoipa::path(
     get,
     path = "/plugin-installs/{id}/runs",
+    operation_id = "list_plugin_runs",
     tag = "plugins",
     summary = "List plugin runs",
     description = r#"Lists the install's runs, oldest first, without their log lines.
@@ -704,6 +705,7 @@ fn work_example() -> Value {
 #[utoipa::path(
     get,
     path = "/plugin-installs/{id}/runs/{run}",
+    operation_id = "get_plugin_run",
     tag = "plugins",
     summary = "Read a plugin run",
     description = r#"Reads one run with its outcome and log lines.

@@ -643,6 +643,7 @@ pub async fn start_duplicates(
 #[utoipa::path(
     get,
     path = "/data/groups/{group_id}/storage/imports/{import_id}/organize/job",
+    operation_id = "get_organize_job",
     tag = "data/storage",
     summary = "Show the long job of the rule's bucket",
     description = r#"Shows the running job of the rule's bucket on this node, else the one started last: a move of keys, a duplicate cleanup or a rename of linked files. `null` before any.

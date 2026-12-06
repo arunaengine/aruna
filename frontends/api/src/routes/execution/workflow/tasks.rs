@@ -39,6 +39,7 @@ pub(super) fn task_id(text: &str) -> Result<u64, ServerError> {
 #[utoipa::path(
     get,
     path = "/compute/workflow-runs/{run_id}/tasks",
+    operation_id = "list_workflow_tasks",
     tag = "compute/workflow-runs",
     summary = "List the tasks of a workflow run",
     description = r#"Lists the tasks of a run in task order, each with its newest attempt.
@@ -110,6 +111,7 @@ pub async fn list_tasks(
 #[utoipa::path(
     get,
     path = "/compute/workflow-runs/{run_id}/tasks/{task_id}",
+    operation_id = "get_workflow_task",
     tag = "compute/workflow-runs",
     summary = "Read a task of a workflow run",
     description = r#"Returns one task with its newest attempt, inputs and outputs.

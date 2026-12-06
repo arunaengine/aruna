@@ -741,6 +741,22 @@ redirected here stands in for the caller's bearer token.
         (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused; an anonymous caller gets 404 instead, so existence stays hidden", body = DrsErrorPayload),
         (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
         (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
+        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
+        (
+            status = 429,
+            description = "The caller's per-user or per-IP download slots are exhausted; retry",
+            body = DrsErrorPayload,
+            examples(
+                ("DRS download slot limit" = (
+                    summary = "Caller's concurrent download slots are exhausted",
+                    value = json!({"status_code": 429, "msg": "too many concurrent downloads"})
+                )),
+                ("Transport rate limit" = (
+                    summary = "Transport request rate limit exceeded",
+                    value = json!({"error": "too many requests", "code": "rate_limited"})
+                ))
+            )
+        ),
         (status = 503, description = "Reference source is changing, no holder could answer within the probe budget, this pinned holder cannot serve, the node's download capacity is exhausted, or a token no ticket can carry must be sent to the named holder; retry", body = DrsErrorPayload)
     ),
     security((), ("bearer_auth" = []))
@@ -793,6 +809,22 @@ no-store`) to the holder chosen to serve them. Bucket and prefix ids name no obj
         (status = 403, description = "An authenticated caller lacks READ, or the download ticket is refused", body = DrsErrorPayload),
         (status = 404, description = "No such object, an anonymous caller may not read it, or the recorded reference observation is no longer served by its source", body = DrsErrorPayload),
         (status = 409, description = "Reference binding reached its automatic advance limit, or more than one distributed bucket holds the version id", body = DrsErrorPayload),
+        (status = 412, description = "The recorded reference source no longer matches its checksum", body = DrsErrorPayload),
+        (
+            status = 429,
+            description = "The caller's per-user or per-IP download slots are exhausted; retry",
+            body = DrsErrorPayload,
+            examples(
+                ("DRS download slot limit" = (
+                    summary = "Caller's concurrent download slots are exhausted",
+                    value = json!({"status_code": 429, "msg": "too many concurrent downloads"})
+                )),
+                ("Transport rate limit" = (
+                    summary = "Transport request rate limit exceeded",
+                    value = json!({"error": "too many requests", "code": "rate_limited"})
+                ))
+            )
+        ),
         (status = 503, description = "Reference source is changing, no holder could answer within the probe budget, this pinned holder cannot serve, the node's download capacity is exhausted, or a token no ticket can carry must be sent to the named holder; retry", body = DrsErrorPayload)
     ),
     security((), ("bearer_auth" = []))

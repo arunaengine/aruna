@@ -156,6 +156,7 @@ pub async fn put_version(
 #[utoipa::path(
     post,
     path = "/plugin-installs/{id}/pause",
+    operation_id = "pause_plugin_install",
     tag = "plugins",
     summary = "Pause a plugin install",
     description = r#"Pauses an active plugin install, which then runs nothing and passes no call check.
@@ -190,6 +191,7 @@ pub async fn pause(
 #[utoipa::path(
     post,
     path = "/plugin-installs/{id}/resume",
+    operation_id = "resume_plugin_install",
     tag = "plugins",
     summary = "Resume a plugin install",
     description = r#"Makes a paused plugin install active again.

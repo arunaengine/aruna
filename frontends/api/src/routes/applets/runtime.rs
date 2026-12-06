@@ -261,6 +261,7 @@ async fn hand_in(
 #[utoipa::path(
     post,
     path = "/edge/v1/applets/{applet_id}/uploads",
+    operation_id = "upload_applet_file",
     tag = "applets",
     summary = "Take in a visitor's file",
     description = r#"Writes the request body as one file below the visitor's folder of the applet's submission folder.
@@ -441,6 +442,7 @@ fn run_body(record: &aruna_core::structs::execution::workflow_run::WorkflowRunRe
 #[utoipa::path(
     post,
     path = "/edge/v1/applets/{applet_id}/runs",
+    operation_id = "start_applet_run",
     tag = "applets",
     summary = "Start the applet's workflow for a visitor",
     description = r#"Starts the approved workflow version of the applet with the visitor's values and uploads.
@@ -532,6 +534,7 @@ pub struct RunPageBody {
 #[utoipa::path(
     get,
     path = "/edge/v1/applets/{applet_id}/runs",
+    operation_id = "list_applet_runs",
     tag = "applets",
     summary = "List a visitor's runs for an applet",
     description = r#"Lists runs started for this visitor by the applet or by an automation triggered by their submission.
@@ -592,6 +595,7 @@ async fn visitor_record(
 #[utoipa::path(
     get,
     path = "/edge/v1/applets/{applet_id}/runs/{run_id}",
+    operation_id = "get_applet_run_status",
     tag = "applets",
     summary = "Read a visitor's run",
     description = r#"Answers the state of a run the visitor started.

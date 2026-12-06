@@ -900,6 +900,7 @@ impl From<LocalExecutionError> for ServerError {
 #[utoipa::path(
     get,
     path = "/compute/jobs/{job_id}",
+    operation_id = "get_compute_job",
     tag = "compute/jobs",
     summary = "Read one job's status",
     description = r#"Returns one job's current status, with the replicated family view for a distributed execution job.

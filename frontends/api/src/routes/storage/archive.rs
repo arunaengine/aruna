@@ -243,6 +243,7 @@ pub async fn download_selection(
 #[utoipa::path(
     post,
     path = "/data/archives/links",
+    operation_id = "create_archive_link",
     tag = "data/storage",
     summary = "Get a download link for a ZIP",
     description = r#"Returns a single-use download URL for the ZIP of a selection, so a browser downloads it without the bearer token.

@@ -120,6 +120,22 @@ jobs:
           compression-level: 0
           retention-days: 1
 
+      # The same selection as the archive reuses its build.
+      - name: Generate the OpenAPI document
+        env:
+          ARUNA_OPENAPI_ARTIFACT: ${{ github.workspace }}/target/openapi.json
+        run: >-
+          cargo nextest run -p aruna-api -p aruna -p aruna-doctor
+          --lib --bins --tests --all-features --locked
+          -E 'package(aruna-api) & test(=openapi::tests::serializes_api_doc)'
+
+      - name: Upload the OpenAPI document
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: openapi
+          path: target/openapi.json
+          if-no-files-found: error
+
   tests-crates:
     name: crate tests (${{ matrix.shard }}/2)
     needs: test-build-crates
