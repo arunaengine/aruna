@@ -16,7 +16,7 @@ use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
 use irokle::storage::Storage;
 use ulid::Ulid;
 
-use crate::topology::{document_present, stop_node};
+use crate::topology::{document_present, read_realm_config, stop_node};
 use topology::{TestNode, TestResult, Topology, wait_until};
 
 const MANAGEMENT_NODES: usize = 6;
@@ -100,11 +100,17 @@ async fn outage_turnover_bounded() -> TestResult<()> {
         .expect("the dead holder is a fixture node");
     let dead_node = realm.nodes.remove(index);
     stop_node(&dead_node).await;
-    let still_open = (realm.config.transition(&first_id)).expect("the first transition stays live");
-    assert!(
-        still_open.completion(bucket).is_none(),
-        "the bucket must still await the held-back target proof when one old holder stops"
-    );
+    for node in &realm.nodes {
+        let config = read_realm_config(node, realm.realm_id).await?;
+        let still_open = config
+            .transition(&first_id)
+            .expect("the first transition stays live");
+        assert!(
+            still_open.completion(bucket).is_none(),
+            "node {} must still await the held-back target proof when one old holder stops",
+            node.node_id()
+        );
+    }
     realm.resume_tasks(held).await;
 
     // The live old holder serves the fenced history, so the bucket cuts over without force.
