@@ -2,7 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::auth::UnrestrictedAuth;
+use crate::auth::{TokenAuth, UnrestrictedAuth};
 use crate::auth::{
     ValidatedBearer, ensure_permission, permission_granted, require_unrestricted_auth,
 };
@@ -342,8 +342,7 @@ fn parse_member_id(user_id: &str) -> ServerResult<UserId> {
 
 /// Write endpoints mint their permission checks from the caller identity, so
 /// path-restricted (delegated) tokens must not reach them.
-fn require_unrestricted(auth: Option<AuthContext>) -> ServerResult<AuthContext> {
-    let auth = auth.ok_or(ServerError::Unauthorized)?;
+fn require_unrestricted(auth: AuthContext) -> ServerResult<AuthContext> {
     if auth.path_restrictions.is_some() {
         return Err(ServerError::Forbidden);
     }
@@ -484,17 +483,13 @@ realm's per-user group quota, from which WRITE on the realm group-admin path exe
 )]
 pub async fn create_group(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer_token): Extension<Option<ValidatedBearer>>,
     Json(request): Json<CreateGroupRequest>,
 ) -> ServerResult<(StatusCode, Json<CreateGroupResponse>)> {
-    let auth = require_unrestricted(auth)?;
     let realm_id = state.get_realm_id();
     let request_span = Span::current();
     request_span.record("group_name", field::display(&request.name));
-    if auth.realm_id != realm_id {
-        return Err(ServerError::Forbidden);
-    }
     // Checked before the forwarding branch so a user node answers the same 400
     // a management node does, instead of a forwarding failure.
     let name = normalize_group_name(&request.name).ok_or_else(|| {
@@ -784,12 +779,12 @@ because every realm member may look up any group in the realm.
 )]
 pub async fn get_group(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
 ) -> ServerResult<(StatusCode, Json<GroupInfoResponse>)> {
     Ok((
         StatusCode::OK,
-        Json(run_get_group(&state, auth, &group_id).await?),
+        Json(run_get_group(&state, Some(auth), &group_id).await?),
     ))
 }
 
@@ -884,15 +879,10 @@ administrative path or on the realm group-administration path.
 )]
 pub async fn update_group(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
     Json(request): Json<UpdateGroupRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupInfoResponse>)> {
-    let auth = require_unrestricted(auth)?;
-    let realm_id = state.get_realm_id();
-    if auth.realm_id != realm_id {
-        return Err(ServerError::Forbidden);
-    }
     let group_id = parse_group_id(&group_id)?;
     refuse_group_edit(&state).await?;
     ensure_group_admin(&state, &auth, group_id).await?;
@@ -984,14 +974,10 @@ prefix.
 )]
 pub async fn set_group_location(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
     Json(request): Json<GroupLocationRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupInfoResponse>)> {
-    let auth = require_unrestricted(auth)?;
-    if auth.realm_id != state.get_realm_id() {
-        return Err(ServerError::Forbidden);
-    }
     let group_id = parse_group_id(&group_id)?;
     let location = request
         .location
@@ -1059,14 +1045,10 @@ administrative path or on the realm group-administration path.
 )]
 pub async fn delete_group(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Extension(bearer): Extension<Option<ValidatedBearer>>,
     Path(group_id): Path<String>,
 ) -> ServerResult<StatusCode> {
-    let auth = require_unrestricted(auth)?;
-    if auth.realm_id != state.get_realm_id() {
-        return Err(ServerError::Forbidden);
-    }
     let group_id = parse_group_id(&group_id)?;
     let token = forwarded_bearer(bearer.as_ref().map(|bearer| bearer.as_str()))
         .map_err(ServerError::from)?;
@@ -1177,14 +1159,10 @@ carrying WRITE on the group's administrative path or on the realm group-administ
 )]
 pub async fn get_deletion_blockers(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
 ) -> ServerResult<Json<DeletionBlockersResponse>> {
     use aruna_core::structs::identity::group_delete::GroupDeletionError;
-    let auth = require_unrestricted(auth)?;
-    if auth.realm_id != state.get_realm_id() {
-        return Err(ServerError::Forbidden);
-    }
     let group_id = parse_group_id(&group_id)?;
     let ctx = state.get_ctx();
     let check = aruna_ops_identity::groups::deletion::check::CheckGroupOperation::new(
@@ -1363,12 +1341,12 @@ Membership is the only permission check, so a realm administrator who is not a m
 )]
 pub async fn get_group_usage(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
 ) -> ServerResult<(StatusCode, Json<crate::routes::info::UsageResponse>)> {
     Ok((
         StatusCode::OK,
-        Json(run_group_usage(&state, auth, &group_id).await?),
+        Json(run_group_usage(&state, Some(auth), &group_id).await?),
     ))
 }
 
@@ -1485,13 +1463,13 @@ member list is never exposed to a non-member.
 )]
 pub async fn list_group_members(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
     Path(group_id): Path<String>,
     Query(page): Query<InventoryQuery>,
 ) -> ServerResult<(StatusCode, Json<GroupMembersResponse>)> {
     Ok((
         StatusCode::OK,
-        Json(member_page(&state, auth, &group_id, &page).await?),
+        Json(member_page(&state, Some(auth), &group_id, &page).await?),
     ))
 }
 
@@ -1651,7 +1629,7 @@ administrative path for the user being added, so authority can be granted per me
 )]
 pub async fn add_group_member(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    TokenAuth(auth): TokenAuth,
     Path(group_id): Path<String>,
     Json(request): Json<AddMemberRequest>,
 ) -> ServerResult<(StatusCode, Json<GroupRolesResponse>)> {
@@ -1756,7 +1734,7 @@ permission; removing anyone else requires WRITE on the group's administrative pa
 )]
 pub async fn remove_group_member(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    TokenAuth(auth): TokenAuth,
     Path((group_id, user_id)): Path<(String, String)>,
     Query(query): Query<RemoveMemberQuery>,
 ) -> ServerResult<StatusCode> {
@@ -1831,7 +1809,7 @@ because the caller is the only user affected.
 )]
 pub async fn leave_group(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    TokenAuth(auth): TokenAuth,
     Path(group_id): Path<String>,
 ) -> ServerResult<StatusCode> {
     let auth = require_unrestricted(auth)?;
@@ -1923,7 +1901,7 @@ administrative path.
 )]
 pub async fn create_group_role(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    TokenAuth(auth): TokenAuth,
     Path(group_id): Path<String>,
     Json(request): Json<CreateRoleRequest>,
 ) -> ServerResult<(StatusCode, Json<CreatedRoleResponse>)> {
@@ -2055,7 +2033,7 @@ administrative path.
 )]
 pub async fn delete_group_role(
     State(state): State<Arc<ServerState>>,
-    Extension(auth): Extension<Option<AuthContext>>,
+    TokenAuth(auth): TokenAuth,
     Path((group_id, role_id)): Path<(String, String)>,
 ) -> ServerResult<StatusCode> {
     let auth = require_unrestricted(auth)?;

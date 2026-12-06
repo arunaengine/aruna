@@ -114,7 +114,6 @@ The shape matches the list entries. Tokens are never returned."#,
     ),
     responses(
         (status = 200, description = "The link", body = RepositoryLinkResponse, example = json!(link_example())),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Dataset access denied", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse)
     ), security(("bearer_auth" = []))
@@ -154,7 +153,6 @@ A metadata value that is not an object returns 400. auto_update on a push link, 
     responses(
         (status = 200, description = "The changed link", body = RepositoryLinkResponse, example = json!(link_example())),
         (status = 400, description = "Invalid metadata overrides, or settings of the other link direction", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin, or settings changed by someone else than the creator", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "The link is managed on its owner node", body = ErrorResponse)
@@ -217,7 +215,6 @@ Records and drafts in the repository stay. A running push is cancelled and stops
     ),
     responses(
         (status = 204, description = "Link and token removed"),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "The link is managed on its owner node", body = ErrorResponse)
@@ -259,7 +256,6 @@ A paused link, a dataset without a revision, a creator at the active job limit o
             "job_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
             "status_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX"
         })),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "Link paused, dataset revision unavailable, job limit reached, or the link is managed on its owner node", body = ErrorResponse),
@@ -313,7 +309,6 @@ A link without an open draft, a running push, a creator at the active job limit 
             "job_id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
             "status_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX"
         })),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 400, description = "The repository kind cannot publish drafts (code not_supported)", body = ErrorResponse),
         (status = 403, description = "Not the link creator", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
@@ -371,7 +366,6 @@ An empty token returns 400; a connector whose endpoint changed since the link wa
     responses(
         (status = 204, description = "Token replaced"),
         (status = 400, description = "Invalid token", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the link creator", body = ErrorResponse),
         (status = 404, description = "Dataset, link or connector not found", body = ErrorResponse),
         (status = 409, description = "Connector endpoint changed or the link is managed on its owner node", body = ErrorResponse)
@@ -432,7 +426,6 @@ A running push returns 409. A rejected token returns 409 with reason token_rejec
     responses(
         (status = 200, description = "The link with its new base", body = RepositoryLinkResponse, example = json!(link_example())),
         (status = 400, description = "The repository kind has no drafts to accept (code not_supported)", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "A push is running, the token was rejected, or the link is managed on its owner node", body = ErrorResponse),
@@ -494,7 +487,6 @@ A paused or push link, a dataset that already holds the latest version, a refuse
             "status_url": "https://node.example/api/v1/compute/jobs/01ARZ3NDEKTSV4RRFFQ69G5FAX"
         })),
         (status = 400, description = "The repository kind has no pull links (code not_supported)", body = ErrorResponse),
-        (status = 401, description = "Authentication required", body = ErrorResponse),
         (status = 403, description = "Not the creator or a group admin", body = ErrorResponse),
         (status = 404, description = "Dataset or link not found", body = ErrorResponse),
         (status = 409, description = "Nothing to pull, link paused or pushing, repository refused, job limit reached, or the link is managed on its owner node", body = ErrorResponse),

@@ -48,7 +48,34 @@ pub enum PaceError {
     Unrepresentable,
 }
 
-static BUCKETS: LazyLock<Mutex<HashMap<Ulid, Bucket>>> = LazyLock::new(Default::default);
+static BUCKETS: LazyLock<Mutex<Buckets>> = LazyLock::new(Default::default);
+
+/// How often a lookup drops idle buckets, so keys no task uses any more do not stay forever.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// The bucket of every key in use, and when idle ones were last dropped.
+#[derive(Default)]
+struct Buckets {
+    keys: HashMap<Ulid, Bucket>,
+    swept: Option<Instant>,
+}
+
+impl Buckets {
+    /// The key's bucket at `now`, after dropping idle buckets once per sweep period.
+    fn bucket(&mut self, key: Ulid, now: Instant) -> &mut Bucket {
+        let due =
+            (self.swept).is_none_or(|swept| now.saturating_duration_since(swept) >= SWEEP_EVERY);
+        if due {
+            self.keys.retain(|_, bucket| !idle(bucket, now));
+            self.swept = Some(now);
+        }
+        self.keys.entry(key).or_insert(Bucket {
+            tokens: 1.0,
+            at: now,
+            until: None,
+        })
+    }
+}
 
 /// Tokens refill at the rate up to one; a request may borrow ahead and waits for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,6 +92,14 @@ fn paused(bucket: &Bucket, now: Instant) -> Option<Duration> {
         .until
         .filter(|until| *until > now)
         .map(|until| until - now)
+}
+
+/// Whether the bucket acts as a fresh one at `now` for every rate: its pause is over, and even
+/// the slowest rate of one token a second has refilled every token reserved ahead.
+fn idle(bucket: &Bucket, now: Instant) -> bool {
+    let refill = Duration::try_from_secs_f64((1.0 - bucket.tokens).max(0.0));
+    let elapsed = now.saturating_duration_since(bucket.at);
+    paused(bucket, now).is_none() && refill.is_ok_and(|refill| elapsed >= refill)
 }
 
 /// Takes one token at `now` and returns how long the request waits for it.
@@ -119,11 +154,7 @@ pub(crate) fn answered(status: StatusCode, headers: &HeaderMap) -> Result<(), Pa
     let mut buckets = BUCKETS.lock().unwrap_or_else(|poison| poison.into_inner());
     let now = Instant::now();
     let until = now.checked_add(delay).ok_or(PaceError::Unrepresentable)?;
-    let bucket = (buckets.entry(key)).or_insert(Bucket {
-        tokens: 1.0,
-        at: now,
-        until: None,
-    });
+    let bucket = buckets.bucket(key, now);
     bucket.until = Some(bucket.until.map_or(until, |known| known.max(until)));
     Ok(())
 }
@@ -171,11 +202,7 @@ pub(crate) async fn turn() -> Result<(), PaceError> {
         let (wait, pause) = {
             let mut buckets = BUCKETS.lock().unwrap_or_else(|poison| poison.into_inner());
             let now = Instant::now();
-            let bucket = (buckets.entry(pace.key)).or_insert(Bucket {
-                tokens: 1.0,
-                at: now,
-                until: None,
-            });
+            let bucket = buckets.bucket(pace.key, now);
             match paused(bucket, now) {
                 Some(pause) => {
                     slot = None;
@@ -232,6 +259,47 @@ mod tests {
         };
         assert_eq!(take(&mut idle, 10, later), Duration::ZERO);
         assert_eq!(take(&mut idle, 10, later), Duration::from_millis(100));
+    }
+
+    // Idle buckets go at the next sweep; a sweep runs at most once per period.
+    #[test]
+    fn drops_idle_buckets() {
+        let start = Instant::now();
+        let (idle_key, next) = (Ulid::from_bytes([1; 16]), Ulid::from_bytes([2; 16]));
+        let mut buckets = Buckets::default();
+        buckets.bucket(idle_key, start);
+        buckets.bucket(next, start + Duration::from_secs(1));
+        assert!(buckets.keys.contains_key(&idle_key));
+        buckets.bucket(next, start + SWEEP_EVERY);
+        assert!(!buckets.keys.contains_key(&idle_key));
+        assert!(buckets.keys.contains_key(&next));
+    }
+
+    // A running pause and tokens reserved ahead keep their bucket across sweeps.
+    #[test]
+    fn keeps_active_buckets() {
+        let start = Instant::now();
+        let (paused_key, reserved, next) = (
+            Ulid::from_bytes([3; 16]),
+            Ulid::from_bytes([4; 16]),
+            Ulid::from_bytes([5; 16]),
+        );
+        let mut buckets = Buckets::default();
+        buckets.bucket(paused_key, start).until = Some(start + Duration::from_secs(3600));
+        let bucket = buckets.bucket(reserved, start);
+        for _ in 0..100 {
+            take(bucket, 1, start);
+        }
+        let first = start + SWEEP_EVERY;
+        buckets.bucket(next, first);
+        assert!(buckets.keys.contains_key(&paused_key));
+        assert_eq!(buckets.keys[&reserved].tokens, -99.0);
+        buckets.bucket(next, first + SWEEP_EVERY);
+        assert!(!buckets.keys.contains_key(&reserved));
+        assert_eq!(
+            buckets.keys[&paused_key].until,
+            Some(start + Duration::from_secs(3600))
+        );
     }
 
     #[test]

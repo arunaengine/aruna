@@ -118,21 +118,7 @@ impl ApptainerBackend {
             plan.layout.output_parents.insert(PathBuf::from(workdir));
         }
         let directory = self.state.attempt_dir(context);
-        let name = directory
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
-        let temp =
-            directory.with_file_name(format!("{}.{}.tmp", name, context.controller_generation));
-        let (target, staging) = (directory.clone(), temp.clone());
-        let guard = tokio::task::spawn_blocking(move || -> Result<ControlGuard, BackendError> {
-            remove_staging_temps(&target)?;
-            std::fs::create_dir_all(staging.join("workspace/root")).map_err(io_error)?;
-            std::fs::create_dir_all(staging.join("logs")).map_err(io_error)?;
-            Ok(guard)
-        })
-        .await
-        .map_err(|error| BackendError::Api(format!("Apptainer staging task failed: {error}")))??;
+        let (guard, temp) = stage_attempt(&directory, context.controller_generation, guard).await?;
         let layout_digest = plan.layout.digest();
         let binds = stage_files(&temp, plan).await?;
         let argv = command_argv(spec, &metadata)?;
@@ -165,21 +151,12 @@ impl ApptainerBackend {
             cpu_cores: u32::try_from(cores).unwrap_or(u32::MAX),
             isolated_network: spec.security.network == NetworkAccess::Isolated,
         };
-        tokio::task::spawn_blocking(move || -> Result<(ControlGuard, PathBuf), BackendError> {
+        let guard = commit_attempt(temp, directory.clone(), guard, move |temp| {
             write_json(&temp.join("attempt.json"), &record)?;
-            write_json(&temp.join("launch.json"), &launch)?;
-            sync_dir(&temp)?;
-            remove_tree(&directory)?;
-            std::fs::rename(&temp, &directory).map_err(io_error)?;
-            sync_dir(
-                directory
-                    .parent()
-                    .ok_or_else(|| BackendError::Api("attempt path has no parent".to_string()))?,
-            )?;
-            Ok((guard, directory))
+            write_json(&temp.join("launch.json"), &launch)
         })
-        .await
-        .map_err(|error| BackendError::Api(format!("Apptainer attempt task failed: {error}")))?
+        .await?;
+        Ok((guard, directory))
     }
 
     async fn spawn_supervisor(
@@ -846,10 +823,62 @@ async fn stage_files(directory: &Path, plan: StagePlan) -> Result<Vec<BindMount>
             writable: true,
         });
     }
-    File::open(&root)
-        .and_then(|directory| directory.sync_all())
-        .map_err(io_error)?;
+    let root = tokio::fs::File::open(&root).await.map_err(io_error)?;
+    root.sync_all().await.map_err(io_error)?;
     Ok(binds)
+}
+
+/// Clears stale temps and creates the empty staging tree on the blocking pool. `held`
+/// moves into the task, so a cancelled caller never releases it while files change.
+async fn stage_attempt<T: Send + 'static>(
+    directory: &Path,
+    generation: u64,
+    held: T,
+) -> Result<(T, PathBuf), BackendError> {
+    let name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let temp = directory.with_file_name(format!("{name}.{generation}.tmp"));
+    let (target, staging) = (directory.to_path_buf(), temp.clone());
+    let held = tokio::task::spawn_blocking(move || -> Result<T, BackendError> {
+        remove_staging_temps(&target)?;
+        std::fs::create_dir_all(staging.join("workspace/root")).map_err(io_error)?;
+        std::fs::create_dir_all(staging.join("logs")).map_err(io_error)?;
+        Ok(held)
+    })
+    .await
+    .map_err(|error| BackendError::Api(format!("attempt staging task failed: {error}")))??;
+    Ok((held, temp))
+}
+
+/// Writes and syncs the last files into `temp`, syncs `temp`, then removes any prior
+/// `directory` and renames `temp` over it before syncing the parent directory. A failure before
+/// publish keeps any earlier `directory` untouched; after removal, retry re-stages cleanly.
+async fn commit_attempt<T, F>(
+    temp: PathBuf,
+    directory: PathBuf,
+    held: T,
+    write: F,
+) -> Result<T, BackendError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<(), BackendError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || -> Result<T, BackendError> {
+        write(&temp)?;
+        sync_dir(&temp)?;
+        remove_tree(&directory)?;
+        std::fs::rename(&temp, &directory).map_err(io_error)?;
+        sync_dir(
+            directory
+                .parent()
+                .ok_or_else(|| BackendError::Api("attempt path has no parent".to_string()))?,
+        )?;
+        Ok(held)
+    })
+    .await
+    .map_err(|error| BackendError::Api(format!("attempt commit task failed: {error}")))?
 }
 
 fn command_argv(spec: &TaskSpec, metadata: &OciMetadata) -> Result<Vec<String>, BackendError> {
@@ -1422,6 +1451,50 @@ mod tests {
         assert!(!foreign.exists());
         assert!(directory.exists());
         assert!(sibling.exists());
+    }
+
+    #[tokio::test]
+    async fn commit_replaces_attempt() {
+        let root = tempdir().unwrap();
+        let directory = root.path().join("job-1");
+        let stale = root.path().join("job-1.2.tmp");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("old"), b"old").unwrap();
+        std::fs::create_dir_all(&stale).unwrap();
+
+        let (held, temp) = stage_attempt(&directory, 5, 7u8).await.unwrap();
+        assert!(!stale.exists());
+        assert!(temp.join("workspace/root").is_dir());
+        assert!(temp.join("logs").is_dir());
+        let held = commit_attempt(temp.clone(), directory.clone(), held, |temp| {
+            std::fs::write(temp.join("new"), b"new").map_err(io_error)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(held, 7);
+        assert!(!temp.exists());
+        assert!(!directory.join("old").exists());
+        assert_eq!(std::fs::read(directory.join("new")).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn keeps_old_attempt() {
+        // A failed write must leave the committed attempt untouched.
+        let root = tempdir().unwrap();
+        let directory = root.path().join("job-1");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("old"), b"old").unwrap();
+
+        let (held, temp) = stage_attempt(&directory, 5, ()).await.unwrap();
+        let result = commit_attempt(temp.clone(), directory.clone(), held, |_| {
+            Err(BackendError::Api("write failed".to_string()))
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert!(temp.is_dir());
+        assert_eq!(std::fs::read(directory.join("old")).unwrap(), b"old");
     }
 
     #[tokio::test]

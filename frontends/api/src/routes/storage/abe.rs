@@ -160,7 +160,7 @@ async fn read_envelope(
   a holder with the caller's token."#,
     params(("bucket" = String, Query, description = "Node-local S3 bucket name"), ("key" = String, Query, description = "Literal object key"), ("version_id" = String, Query, description = "Pinned version ULID")),
     responses((status = 200, body = EnvelopeView, description = "Envelope of the exact authorized version", example = json!({"version_id":"01JABCDEF0123456789ABCDEFG","context":{},"parameters":{},"envelope":{}})),
-        (status = 400, body = ErrorResponse, description = "Malformed version"), (status = 401, body = ErrorResponse, description = "Bearer token required"),
+        (status = 400, body = ErrorResponse, description = "Malformed version"),
         (status = 403, body = ErrorResponse, description = "READ refused"), (status = 404, body = ErrorResponse, description = "Version missing"), (status = 409, body = ErrorResponse, description = "Envelope pending or stale version"),
         (status = 503, body = ErrorResponse, description = "Storage unavailable, or no holder of the key's range answered")), security(("bearer_auth" = [])))]
 pub async fn envelope(

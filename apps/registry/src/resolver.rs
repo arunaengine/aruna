@@ -280,15 +280,21 @@ impl Resolver {
 
     /// A redirect to an approved realm's node route, without asking it about the id.
     async fn direct(&self, realm: RealmId, item: &Item, now: u64) -> Answer {
-        match self.registry.store.may_resolve(&realm) {
+        let gate = self
+            .registry
+            .with_store(move |store| store.may_resolve(&realm));
+        match gate.await {
             Ok(ResolveGate::Allowed) => {}
             Ok(ResolveGate::Retired) => {
-                return Answer::Gone(retired_message(&self.registry.store, &realm));
+                return Answer::Gone(retired_message(&self.registry, realm).await);
             }
             Ok(ResolveGate::Refused) => return Answer::NotFound("realm not approved"),
             Err(error) => return storage_failed(error),
         }
-        let entry = match self.registry.store.entry(&realm, now) {
+        let entry = self
+            .registry
+            .with_store(move |store| store.entry(&realm, now));
+        let entry = match entry.await {
             Ok(Some(entry)) => entry,
             Ok(None) => return Answer::NotFound("realm not publicly reachable"),
             Err(error) => return storage_failed(error),
@@ -413,11 +419,9 @@ impl Resolver {
 
     /// Each approved realm with a live lease, the default first.
     async fn realm_targets(&self, now: u64) -> Result<Vec<(RealmId, Entry)>, StoreError> {
-        // The store reads block, so they run on the blocking pool instead of a request worker.
-        let registry = Arc::clone(&self.registry);
-        let resolvable = tokio::task::spawn_blocking(move || registry.store.resolvable(now))
-            .await
-            .map_err(|_| StoreError::Poisoned)??;
+        let resolvable = (self.registry)
+            .with_store(move |store| store.resolvable(now))
+            .await?;
         let mut approved: Vec<_> = (resolvable.into_iter())
             .map(|entry| {
                 (

@@ -4,13 +4,13 @@
 
 use super::{
     AddMemberRequest, CreateGroupRequest, DataPathKind, DataPathsQuery, GroupInfoResponse,
-    UpdateGroupRequest, add_group_member, create_group, get_group, get_group_usage,
-    list_data_paths, list_group_members, run_get_group, run_group_members, run_group_usage,
+    UpdateGroupRequest, add_group_member, create_group, get_group_usage, list_data_paths,
+    list_group_members, member_page, run_get_group, run_group_members, run_group_usage,
     update_group,
 };
-use crate::auth::UnrestrictedAuth;
 use crate::auth::ValidatedBearer;
 use crate::auth::extract;
+use crate::auth::{TokenAuth, UnrestrictedAuth};
 use crate::error::{ServerError, ServerResult};
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
@@ -263,7 +263,7 @@ async fn update_config(
 async fn new_group(state: &Arc<ServerState>, user_id: UserId, name: &str) -> ServerResult<()> {
     create_group(
         State(state.clone()),
-        Extension(Some(member_auth(user_id))),
+        UnrestrictedAuth(member_auth(user_id)),
         Extension(Some(ValidatedBearer::new_for_test("token"))),
         Json(CreateGroupRequest {
             name: name.to_string(),
@@ -290,7 +290,7 @@ async fn device_refuses_add() {
 
     let error = add_group_member(
         State(state.clone()),
-        Extension(Some(member_auth(admin))),
+        TokenAuth(member_auth(admin)),
         Path(Ulid::generate().to_string()),
         Json(AddMemberRequest {
             user_id: admin.to_string(),
@@ -305,13 +305,13 @@ async fn device_refuses_add() {
 
 async fn rename(
     state: &Arc<ServerState>,
-    auth: Option<AuthContext>,
+    auth: AuthContext,
     group_id: Ulid,
     name: &str,
 ) -> ServerResult<GroupInfoResponse> {
     update_group(
         State(state.clone()),
-        Extension(auth),
+        UnrestrictedAuth(auth),
         Path(group_id.to_string()),
         Json(UpdateGroupRequest {
             display_name: name.to_string(),
@@ -329,7 +329,7 @@ async fn renames_group() {
     let (state, admin, _tempdir) = setup_admin_state().await;
     let group_id = seed_group(&state, admin).await;
 
-    let renamed = rename(&state, Some(member_auth(admin)), group_id, "  Platform  ")
+    let renamed = rename(&state, member_auth(admin), group_id, "  Platform  ")
         .await
         .unwrap();
     assert_eq!(renamed.display_name, "Platform");
@@ -349,7 +349,7 @@ async fn renames_foreign_group() {
     let owner = UserId::local(Ulid::generate(), state.get_realm_id());
     let group_id = seed_group(&state, owner).await;
 
-    let renamed = rename(&state, Some(member_auth(admin)), group_id, "Platform")
+    let renamed = rename(&state, member_auth(admin), group_id, "Platform")
         .await
         .unwrap();
     assert_eq!(renamed.display_name, "Platform");
@@ -361,22 +361,20 @@ async fn rename_refuses_stranger() {
     let group_id = seed_group(&state, admin).await;
     let stranger = UserId::local(Ulid::generate(), state.get_realm_id());
 
-    let error = rename(&state, Some(member_auth(stranger)), group_id, "Platform")
+    let error = rename(&state, member_auth(stranger), group_id, "Platform")
         .await
         .unwrap_err();
     assert!(matches!(error, ServerError::Forbidden));
-    assert!(matches!(
-        rename(&state, None, group_id, "Platform")
+    assert_eq!(
+        extract::<UnrestrictedAuth>(&state, None).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        extract::<UnrestrictedAuth>(&state, Some(foreign_auth()))
             .await
-            .unwrap_err(),
-        ServerError::Unauthorized
-    ));
-    assert!(matches!(
-        rename(&state, Some(foreign_auth()), group_id, "Platform")
-            .await
-            .unwrap_err(),
-        ServerError::Forbidden
-    ));
+            .err(),
+        Some(StatusCode::FORBIDDEN)
+    );
 }
 
 #[tokio::test]
@@ -386,7 +384,7 @@ async fn rename_rejects_name() {
 
     for name in ["   ".to_string(), "n".repeat(257)] {
         assert!(matches!(
-            rename(&state, Some(member_auth(admin)), group_id, &name)
+            rename(&state, member_auth(admin), group_id, &name)
                 .await
                 .unwrap_err(),
             ServerError::BadRequest
@@ -408,7 +406,7 @@ async fn device_refuses_rename() {
     })
     .await;
 
-    let error = rename(&state, Some(member_auth(admin)), group_id, "Platform")
+    let error = rename(&state, member_auth(admin), group_id, "Platform")
         .await
         .unwrap_err();
     assert!(matches!(error, ServerError::Conflict(reason) if reason.contains("through the realm")));
@@ -484,7 +482,7 @@ async fn create_needs_token() {
 
     let error = create_group(
         State(state.clone()),
-        Extension(Some(member_auth(admin))),
+        UnrestrictedAuth(member_auth(admin)),
         Extension(None),
         Json(CreateGroupRequest {
             name: "device".to_string(),
@@ -605,28 +603,15 @@ async fn directory_requires_realm() {
             ServerError::Forbidden
         };
         for result in [
-            get_group(
-                State(state.clone()),
-                Extension(auth.clone()),
-                Path(group_id.clone()),
-            )
-            .await
-            .map(|_| ()),
-            get_group_usage(
-                State(state.clone()),
-                Extension(auth.clone()),
-                Path(group_id.clone()),
-            )
-            .await
-            .map(|_| ()),
-            list_group_members(
-                State(state.clone()),
-                Extension(auth.clone()),
-                Path(group_id.clone()),
-                axum::extract::Query(Default::default()),
-            )
-            .await
-            .map(|_| ()),
+            run_get_group(&state, auth.clone(), &group_id)
+                .await
+                .map(|_| ()),
+            run_group_usage(&state, auth.clone(), &group_id)
+                .await
+                .map(|_| ()),
+            member_page(&state, auth.clone(), &group_id, &Default::default())
+                .await
+                .map(|_| ()),
         ] {
             assert_eq!(
                 result.unwrap_err().to_string(),
@@ -648,7 +633,7 @@ async fn nonmember_usage_denied() {
     assert!(matches!(
         get_group_usage(
             State(state),
-            Extension(Some(outsider)),
+            UnrestrictedAuth(outsider),
             Path(group_id.to_string()),
         )
         .await,
@@ -717,7 +702,7 @@ async fn joins_member_names() {
 
     let (status, Json(body)) = list_group_members(
         State(state.clone()),
-        Extension(Some(member_auth(owner))),
+        UnrestrictedAuth(member_auth(owner)),
         Path(group_id.to_string()),
         axum::extract::Query(Default::default()),
     )
@@ -734,7 +719,7 @@ async fn joins_member_names() {
     let lookup = |q: &str| {
         list_group_members(
             State(state.clone()),
-            Extension(Some(member_auth(owner))),
+            UnrestrictedAuth(member_auth(owner)),
             Path(group_id.to_string()),
             Query(InventoryQuery {
                 q: Some(q.to_owned()),
@@ -758,7 +743,7 @@ async fn unresolved_member_none() {
 
     let (status, Json(body)) = list_group_members(
         State(state),
-        Extension(Some(member_auth(owner))),
+        UnrestrictedAuth(member_auth(owner)),
         Path(group_id.to_string()),
         axum::extract::Query(Default::default()),
     )
@@ -1444,7 +1429,7 @@ async fn policy_denies_role() {
 
     let result = super::create_group_role(
         State(state.clone()),
-        Extension(Some(member_auth(owner))),
+        TokenAuth(member_auth(owner)),
         Path(group_id.to_string()),
         Json(super::CreateRoleRequest {
             name: "readers".to_string(),

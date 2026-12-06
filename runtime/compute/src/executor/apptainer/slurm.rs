@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use aruna_core::compute::backend::RuntimeDestination;
@@ -19,10 +18,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::state::{AttemptRecord, BindMount, StateRoot, read_json, read_optional, write_json};
+use super::state::{
+    AttemptRecord, BindMount, ControlGuard, StateRoot, read_json, read_optional, write_json,
+};
 use super::{
-    attempt_logs, declared_outputs, host_path, io_error, list_workspace, process_identity,
-    remove_staging_temps, remove_tree, stage_files, stream_file, validate_control, validate_spec,
+    attempt_logs, commit_attempt, declared_outputs, host_path, io_error, list_workspace,
+    process_identity, remove_staging_temps, remove_tree, stage_attempt, stage_files, stream_file,
+    validate_control, validate_spec,
 };
 use crate::executor::channel::ChannelStream;
 use crate::executor::config::SlurmConfig;
@@ -32,7 +34,7 @@ use crate::executor::{BackendCaps, ExecutorBackend, WorkerSite, digest_pinned, e
 #[path = "scheduler.rs"]
 mod scheduler;
 
-use scheduler::{Scheduler, env_script, job_phase, job_script, write_private};
+use scheduler::{Scheduler, env_script, job_phase, job_script, write_mode, write_private};
 
 /// Written before `sbatch`, so an interrupted submit is found again by the job's name.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,19 +145,13 @@ impl SlurmBackend {
     /// attempt directory into place.
     async fn prepare_attempt(
         &self,
+        guard: ControlGuard,
         context: &FenceContext,
         spec: &TaskSpec,
-    ) -> Result<PathBuf, BackendError> {
+    ) -> Result<(ControlGuard, PathBuf), BackendError> {
         let plan = StagePlan::from_spec(spec)?;
         let directory = self.state.attempt_dir(context);
-        let name = (directory.file_name())
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
-        let generation = context.controller_generation;
-        let temp = directory.with_file_name(format!("{name}.{generation}.tmp"));
-        remove_staging_temps(&directory)?;
-        std::fs::create_dir_all(temp.join("workspace/root")).map_err(io_error)?;
-        std::fs::create_dir_all(temp.join("logs")).map_err(io_error)?;
+        let (guard, temp) = stage_attempt(&directory, context.controller_generation, guard).await?;
         let layout_digest = plan.layout.digest();
         let binds = stage_files(&temp, plan).await?;
         // Binds name the temporary directory; the job sees the final one.
@@ -165,28 +161,28 @@ impl SlurmBackend {
                 ..bind
             })
             .collect();
-        write_private(&temp.join("env.sh"), &env_script(spec)?)?;
+        let env = env_script(spec)?;
         let script = job_script(&self.config.apptainer, spec, &binds, &directory);
-        std::fs::write(temp.join("job.sh"), script).map_err(io_error)?;
-        let mode = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(temp.join("job.sh"), mode).map_err(io_error)?;
         let record = AttemptRecord {
             attempt_epoch: context.attempt_epoch,
             pinned_image: spec.image.clone(),
             layout_digest,
             output_paths: spec.output_paths.clone(),
         };
-        write_json(&temp.join("attempt.json"), &record)?;
         // A minute of slack keeps a job submitted around midnight or a clock step findable.
         let since = chrono::Local::now() - chrono::Duration::minutes(1);
         let submit = SubmitRecord {
             job_name: job_name(context),
             since: since.format("%Y-%m-%dT%H:%M:%S").to_string(),
         };
-        write_json(&temp.join("submit.json"), &submit)?;
-        remove_tree(&directory)?;
-        std::fs::rename(&temp, &directory).map_err(io_error)?;
-        Ok(directory)
+        let guard = commit_attempt(temp, directory.clone(), guard, move |temp| {
+            write_private(&temp.join("env.sh"), &env)?;
+            write_mode(&temp.join("job.sh"), &script, 0o700)?;
+            write_json(&temp.join("attempt.json"), &record)?;
+            write_json(&temp.join("submit.json"), &submit)
+        })
+        .await?;
+        Ok((guard, directory))
     }
 }
 
@@ -314,7 +310,7 @@ impl ExecutorBackend for SlurmBackend {
             return Err(BackendError::Cancelled);
         }
         let limits = self.job_limits(spec)?;
-        let directory = self.prepare_attempt(context, spec).await?;
+        let (guard, directory) = self.prepare_attempt(guard, context, spec).await?;
         let scheduler = Scheduler::new(&self.config);
         let job_id = scheduler
             .submit(&job_name(context), &directory, &limits)

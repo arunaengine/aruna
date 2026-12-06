@@ -34,6 +34,7 @@ chrono = { workspace = true }
 futures = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
+html5ever = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 iroh-io = { workspace = true }

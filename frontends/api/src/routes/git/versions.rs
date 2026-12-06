@@ -352,7 +352,7 @@ fn comparison_view(comparison: Comparison) -> ComparisonView {
     params(("document_id" = String, Path, description = "Metadata document ID"), ListQuery),
     responses((status = 200, description = "One page of versions", body = VersionList),
               (status = 400, description = "Invalid branch or cursor"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document or branch missing, or not held by this node"),
               (status = 503, description = "Git storage unavailable")))]
 pub async fn list(
@@ -387,7 +387,7 @@ pub async fn list(
     params(("document_id" = String, Path, description = "Metadata document ID"),
            ("version" = String, Path, description = "Version, branch or tag")),
     responses((status = 200, description = "The version", body = VersionDetail),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Version missing"),
               (status = 503, description = "Git storage unavailable")))]
 pub async fn show(
@@ -415,7 +415,7 @@ pub async fn show(
     responses((status = 200, description = "Exact commit and derived RO-Crate", body = Value,
                example = json!({"commit":"1111111111111111111111111111111111111111","rocrate":{"@context":"https://w3id.org/ro/crate/1.2/context","@graph":[{"@id":"ro-crate-metadata.json","@type":"CreativeWork","about":{"@id":"./"},"conformsTo":{"@id":"https://w3id.org/ro/crate/1.2"}},{"@id":"./","@type":"Dataset","additionalType":"Investigation","identifier":"arc-example","name":"ARC example","description":"Example investigation","datePublished":"2026-09-22"}]}})),
               (status = 400, description = "The version has invalid ISA metadata"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 503, description = "Git storage or converter unavailable")))]
 pub async fn rocrate(
     State(state): State<Arc<ServerState>>,
@@ -439,7 +439,7 @@ pub async fn rocrate(
     description = "Lists the metadata entities and files that differ between two versions.\n\n**Authentication**: realm bearer token with READ on the metadata document.\n\n**Behavior**: entities are compared in the full metadata graph of each version: `aruna-metadata.json` when the version has it, as ARC snapshots do, otherwise its RO-Crate. Stored data entities are named by their repository path on both sides, so storing a file alone is no entity change. Property values compare as sets.",
     params(("document_id" = String, Path, description = "Metadata document ID"), CompareQuery),
     responses((status = 200, description = "Differences", body = ComparisonView),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "A version is missing"),
               (status = 503, description = "Git storage unavailable")))]
 pub async fn compare(
@@ -467,7 +467,7 @@ pub async fn compare(
     description = "Lists branch updates that lost a race between holders. They are kept instead of dropped.\n\n**Authentication**: realm bearer token with READ on the metadata document.",
     params(("document_id" = String, Path, description = "Metadata document ID")),
     responses((status = 200, description = "Kept conflicts", body = ConflictList),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node")))]
 pub async fn conflicts(
     State(state): State<Arc<ServerState>>,

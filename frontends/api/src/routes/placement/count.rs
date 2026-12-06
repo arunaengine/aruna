@@ -167,7 +167,6 @@ impl CoverageCountResponse {
             "rules_changed": false,
             "unreached": []
         })),
-        (status = 401, description = "Missing or invalid bearer token", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no READ on the realm-configuration path", body = ErrorResponse),
         (status = 404, description = "No bucket of that name is known to this node", body = ErrorResponse),
         (status = 409, description = "The coordinators hold different runs", body = ErrorResponse),
@@ -243,7 +242,6 @@ pub async fn get_coverage_count(
             "unreached": []
         })),
         (status = 400, description = "Only a relaying node names the run", body = ErrorResponse),
-        (status = 401, description = "Missing or invalid bearer token", body = ErrorResponse),
         (status = 403, description = "Token from another realm, or no READ on the realm-configuration path", body = ErrorResponse),
         (status = 404, description = "No bucket of that name is known to this node", body = ErrorResponse),
         (status = 409, description = "No node took the start", body = CoverageCountResponse, example = json!({

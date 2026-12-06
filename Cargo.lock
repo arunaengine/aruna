@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "aruna"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-admission",
  "aruna-api",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-admission"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "governor",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "ahash",
  "aruna-admission",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-blob"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -791,6 +791,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "html5ever",
  "http",
  "http-body",
  "iroh-io",
@@ -818,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-cli"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "apple-native-keyring-store",
  "aruna-plugin-contract",
@@ -854,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-clock"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "nix",
@@ -864,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -896,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-compute-helper"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "rustix",
  "serde_json",
@@ -906,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-config"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -939,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-core"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2",
@@ -999,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-doctor"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "ahash",
  "aruna",
@@ -1051,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-egress"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1076,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-gateway"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -1097,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-kpabe"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aes-gcm 0.11.1",
  "bls12_381_plus",
@@ -1113,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-kpabe-wasm"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-kpabe",
  "blake3",
@@ -1127,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-nfs"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-admission",
  "aruna-clock",
@@ -1159,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-data"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1207,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-identity"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "aruna-p2p",
@@ -1241,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-ops-work"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-blob",
  "aruna-compute",
@@ -1301,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-p2p"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1331,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-plugin-contract",
  "serde",
@@ -1341,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-contract"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "hex",
  "regex",
@@ -1357,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-plugin-fixture"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-plugin",
  "serde_json",
@@ -1366,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-query"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1400,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-rdf-graph"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "chrono",
@@ -1423,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-registry"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1454,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-runner"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-blob",
  "aruna-clock",
@@ -1490,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-scheduler"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "async-trait",
@@ -1504,7 +1505,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-smb"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -1538,7 +1539,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-storage"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-clock",
  "aruna-core",
@@ -1562,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-test-harness"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-blob",
  "aruna-core",
@@ -1594,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-vfs"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "bytes",
@@ -1610,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wasm-host"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-plugin-contract",
  "async-trait",
@@ -1640,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-wire"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-core",
  "serde",
@@ -1649,7 +1650,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "aruna-compute",
  "aruna-core",
@@ -1665,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-workflow-contract"
-version = "3.0.0-alpha.234"
+version = "3.0.0-alpha.235"
 dependencies = [
  "serde",
  "serde_json",

@@ -294,7 +294,7 @@ async fn list(
     params(("id" = Ulid, Path, description = "Group id")),
     request_body(content = CreateJoinRequest, example = json!({"message": "I would like to collaborate."})),
     responses((status = 201, body = JoinResponse, description = "Pending request", example = json!({"request_id":"01JABCDEF0123456789ABCDEFG","group_id":"01JABCDEF0123456789ABCDEFG","user_id":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","message":null,"status":"pending","decided_by":null,"decision_reason":null,"created_at":"2026-09-08T00:00:00+00:00","decided_at":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid message or id"), (status = 401, body = ErrorResponse, description = "Authentication required"),
+        (status = 400, body = ErrorResponse, description = "Invalid message or id"),
         (status = 403, body = ErrorResponse, description = "Restricted token or policy denial"), (status = 404, body = ErrorResponse, description = "Group not found"),
         (status = 409, body = ErrorResponse, description = "Already a member, concurrent change, or device node")), security(("bearer_auth" = [])))]
 async fn submit_join(
@@ -333,7 +333,7 @@ Realm and group request policies may deny.
 - Follow next_start_after for further pages; page size is clamped to 1 to 100."#,
     params(("id" = Ulid, Path, description = "Group id"), ("status" = Option<String>, Query, description = "Optional pending filter"), ("start_after" = Option<String>, Query, description = "Cursor from the previous page"), ("limit" = Option<usize>, Query, description = "Page size, 1 to 100")),
     responses((status = 200, body = JoinPage, description = "Membership requests", example = json!({"requests":[],"next_start_after":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid filter or cursor"), (status = 401, body = ErrorResponse, description = "Authentication required"), (status = 403, body = ErrorResponse, description = "Membership administration required")), security(("bearer_auth" = [])))]
+        (status = 400, body = ErrorResponse, description = "Invalid filter or cursor"), (status = 403, body = ErrorResponse, description = "Membership administration required")), security(("bearer_auth" = [])))]
 async fn list_joins(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
@@ -363,7 +363,7 @@ async fn list_joins(
 - Follow next_start_after until null; page size is clamped to 1 to 100."#,
     params(("status" = Option<String>, Query, description = "Optional pending filter"), ("start_after" = Option<String>, Query, description = "Cursor from the previous page"), ("limit" = Option<usize>, Query, description = "Page size, 1 to 100")),
     responses((status = 200, body = JoinPage, description = "Your membership requests", example = json!({"requests":[],"next_start_after":null})),
-        (status = 400, body = ErrorResponse, description = "Invalid cursor"), (status = 401, body = ErrorResponse, description = "Authentication required"), (status = 403, body = ErrorResponse, description = "Restricted token or policy denial")), security(("bearer_auth" = [])))]
+        (status = 400, body = ErrorResponse, description = "Invalid cursor"), (status = 403, body = ErrorResponse, description = "Restricted token or policy denial")), security(("bearer_auth" = [])))]
 async fn own_joins(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
@@ -385,7 +385,7 @@ Realm and group request policies may deny.
 - An approved or denied request cannot be withdrawn.
 - The withdrawal is committed and replicated as a signed group operation."#,
     params(("id" = Ulid, Path, description = "Group id"), ("request_id" = Ulid, Path, description = "Membership request id")),
-    responses((status = 204, description = "Withdrawn"), (status = 401, body = ErrorResponse, description = "Authentication required"), (status = 403, body = ErrorResponse, description = "Not the requester or policy denial"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Already decided, concurrent change, or device node")), security(("bearer_auth" = [])))]
+    responses((status = 204, description = "Withdrawn"), (status = 403, body = ErrorResponse, description = "Not the requester or policy denial"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Already decided, concurrent change, or device node")), security(("bearer_auth" = [])))]
 async fn withdraw_join(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,
@@ -413,7 +413,7 @@ Realm and group request policies may deny.
     params(("id" = Ulid, Path, description = "Group id"), ("request_id" = Ulid, Path, description = "Membership request id")),
     request_body(content = DecideJoinRequest, example = json!({"approve":true,"role_ids":[]})),
     responses((status = 200, body = JoinDecisionResponse, description = "Saved decision", example = json!({"request":{"request_id":"01JABCDEF0123456789ABCDEFG","group_id":"01JABCDEF0123456789ABCDEFG","user_id":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","message":null,"status":"approved","decided_by":"01JABCDEF0123456789ABCDEFG@YXJ1bmEtZXhhbXBsZS1yZWFsbS0wMDAwMDAwMDAwMDA","decision_reason":null,"created_at":"2026-09-08T00:00:00+00:00","decided_at":"2026-09-08T01:00:00+00:00"},"key_requests":[],"key_requests_complete":true,"key_requests_failed":[]})),
-        (status = 400, body = ErrorResponse, description = "Invalid roles or reason"), (status = 401, body = ErrorResponse, description = "Authentication required"), (status = 403, body = ErrorResponse, description = "Membership administration required"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Different terminal decision, concurrent change, or device node")), security(("bearer_auth" = [])))]
+        (status = 400, body = ErrorResponse, description = "Invalid roles or reason"), (status = 403, body = ErrorResponse, description = "Membership administration required"), (status = 404, body = ErrorResponse, description = "Request not found"), (status = 409, body = ErrorResponse, description = "Different terminal decision, concurrent change, or device node")), security(("bearer_auth" = [])))]
 async fn decide_join(
     State(state): State<Arc<ServerState>>,
     UnrestrictedAuth(auth): UnrestrictedAuth,

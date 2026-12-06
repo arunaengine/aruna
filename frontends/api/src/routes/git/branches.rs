@@ -70,7 +70,7 @@ fn merge_view(merged: Merged) -> MergeView {
     description = "Lists every branch with the version it points to.\n\n**Authentication**: realm bearer token with READ on the metadata document.",
     params(("document_id" = String, Path, description = "Metadata document ID")),
     responses((status = 200, description = "Branches", body = BranchList),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node")))]
 pub async fn branches(
     State(state): State<Arc<ServerState>>,
@@ -103,7 +103,7 @@ pub async fn branches(
     request_body = CreateBranch,
     responses((status = 201, description = "Branch created", body = NamedView),
               (status = 400, description = "Invalid or reserved name"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Start version missing"),
               (status = 409, description = "The branch already exists")))]
 pub async fn create_branch(
@@ -154,7 +154,7 @@ fn deleted(result: Result<Named, GitError>) -> Response {
            ("If-Match" = Option<String>, Header, description = "Expected head version")),
     responses((status = 204, description = "Branch deleted"),
               (status = 400, description = "Protected branch"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 412, description = "The branch moved")))]
 pub async fn delete_branch(
@@ -184,7 +184,7 @@ pub async fn delete_branch(
     request_body = EditDraft,
     responses((status = 200, description = "The branch's new head version", body = VersionView),
               (status = 400, description = "Protected branch or metadata that cannot become an ARC"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 409, description = "A changed file is locked by another user"),
               (status = 412, description = "The branch moved")))]
@@ -228,7 +228,7 @@ pub async fn edit(
     request_body = MergeBranch,
     responses((status = 200, description = "Merged", body = MergeView),
               (status = 400, description = "Target is protected or merged metadata cannot become an ARC"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Branch missing"),
               (status = 409, description = "Conflicting properties or files", body = MergeConflictView),
               (status = 412, description = "The source or target branch moved")))]
@@ -263,7 +263,7 @@ pub async fn merge(
     description = "Lists every tag and the version it names.\n\n**Authentication**: realm bearer token with READ on the metadata document.",
     params(("document_id" = String, Path, description = "Metadata document ID")),
     responses((status = 200, description = "Tags", body = TagList),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Document missing or not held by this node")))]
 pub async fn tags(
     State(state): State<Arc<ServerState>>,
@@ -288,7 +288,7 @@ pub async fn tags(
     request_body = CreateTag,
     responses((status = 201, description = "Tag created", body = NamedView),
               (status = 400, description = "Invalid name"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Version missing"),
               (status = 409, description = "The tag already exists")))]
 pub async fn create_tag(
@@ -316,7 +316,7 @@ pub async fn create_tag(
            ("name" = String, Path, description = "URL-encoded tag name"),
            ("If-Match" = Option<String>, Header, description = "Expected version of the tag")),
     responses((status = 204, description = "Tag deleted"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Tag missing"),
               (status = 412, description = "The tag names another version")))]
 pub async fn delete_tag(
@@ -345,7 +345,7 @@ pub async fn delete_tag(
            ("If-Match" = Option<String>, Header, description = "Expected head version of the branch")),
     responses((status = 200, description = "Merged", body = MergeView),
               (status = 400, description = "A kept tag, or merged metadata that cannot become an ARC"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Conflict missing"),
               (status = 409, description = "Conflicting properties or files", body = MergeConflictView),
               (status = 412, description = "The branch moved")))]
@@ -370,7 +370,7 @@ pub async fn merge_conflict(
     params(("document_id" = String, Path, description = "Metadata document ID"),
            ("id" = String, Path, description = "Conflict ID")),
     responses((status = 204, description = "Conflict discarded"),
-              (status = 401, description = "Authentication required"), (status = 403, description = "Access denied"),
+              (status = 403, description = "Access denied"),
               (status = 404, description = "Conflict missing")))]
 pub async fn discard_conflict(
     State(state): State<Arc<ServerState>>,
