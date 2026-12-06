@@ -63,19 +63,30 @@ async fn outage_turnover_bounded() -> TestResult<()> {
     let topic = shard_topic_id(realm.realm_id, &placement);
     let genesis = topic_genesis(realm.find(first[0]), topic).expect("the holders share a genesis");
 
-    // Both old holders fence; then one goes away for good before its grace ends, so it
-    // can never report drained.
+    // Hold one new target's placement reconciler until both old holders fence and one stops
+    // for good, so cutover cannot finish while both old holders are still reachable.
     let bucket = placement.shard;
-    let (first_id, second) = start_turnover(&mut realm, &placement, &first).await?;
+    let anchor = realm.node(0).node_id();
+    let (epoch, second) = prepare_turnover(&mut realm, &placement, &first).await?;
+    let held = *second
+        .iter()
+        .find(|holder| **holder != anchor)
+        .expect("two targets include one besides node zero");
+    realm.hold_tasks(held).await;
+    let first_id = begin_turnover(&mut realm, &placement, epoch).await?;
     let fenced = first.clone();
     realm
-        .await_reconciled("every old holder fences", move |config| {
-            config.transition(&first_id).is_none_or(|record| {
-                record.completion(bucket).is_some() || record.barrier_established(bucket, &fenced)
-            })
+        .await_reconciled_except("every old holder fences", held, move |config| {
+            config
+                .transition(&first_id)
+                .is_some_and(|record| record.barrier_established(bucket, &fenced))
         })
         .await?;
-    let anchor = realm.node(0).node_id();
+    let active = (realm.config.transition(&first_id)).expect("the first transition is active");
+    assert!(
+        active.completion(bucket).is_none(),
+        "held-back target must keep the bucket from cutting over early"
+    );
     let dead = *first
         .iter()
         .find(|holder| **holder != anchor)
@@ -89,6 +100,12 @@ async fn outage_turnover_bounded() -> TestResult<()> {
         .expect("the dead holder is a fixture node");
     let dead_node = realm.nodes.remove(index);
     stop_node(&dead_node).await;
+    let still_open = (realm.config.transition(&first_id)).expect("the first transition stays live");
+    assert!(
+        still_open.completion(bucket).is_none(),
+        "the bucket must still await the held-back target proof when one old holder stops"
+    );
+    realm.resume_tasks(held).await;
 
     // The live old holder serves the fenced history, so the bucket cuts over without force.
     realm.await_transition(first_id).await?;
@@ -116,10 +133,12 @@ async fn outage_turnover_bounded() -> TestResult<()> {
         .await?;
     assert!(retained_departing_holder(&realm.config, &placement, dead));
     assert_eq!(sorted(realm.members(&placement)), joined(&second, dead));
+    assert_topic_members(&realm, &second, topic, &joined(&second, dead)).await?;
 
     // The second turnover moves on to the last two nodes. Its departing holders
     // drain and leave; only the dead holder from the first one stays retained.
-    let (second_id, third) = start_turnover(&mut realm, &placement, &second).await?;
+    let (second_epoch, third) = prepare_turnover(&mut realm, &placement, &second).await?;
+    let second_id = begin_turnover(&mut realm, &placement, second_epoch).await?;
     realm.await_transition(second_id).await?;
     assert_eq!(realm.holders(&placement), third);
     for member in realm.members(&placement) {
@@ -137,6 +156,7 @@ async fn outage_turnover_bounded() -> TestResult<()> {
         })
         .await?;
     assert_eq!(sorted(realm.members(&placement)), joined(&third, dead));
+    assert_topic_members(&realm, &third, topic, &joined(&third, dead)).await?;
     assert!(realm.config.transition(&first_id).is_some());
 
     // One topic and one history: the last holders serve the document on the first genesis.
@@ -155,13 +175,12 @@ async fn outage_turnover_bounded() -> TestResult<()> {
     Ok(())
 }
 
-/// Marks `fill` full, publishes the map and starts a disjoint hand-off of
-/// `placement` with a nonzero grace. Returns the transition and its targets.
-async fn start_turnover(
+/// Marks `fill` full, publishes the map and previews the disjoint target set.
+async fn prepare_turnover(
     realm: &mut Topology,
     placement: &PlacementRef,
     fill: &[NodeId],
-) -> TestResult<(Ulid, Vec<NodeId>)> {
+) -> TestResult<(u64, Vec<NodeId>)> {
     for node_id in fill {
         let mut entry = (realm.config.placement_entry(*node_id).cloned())
             .expect("every management node is mapped");
@@ -181,8 +200,16 @@ async fn start_turnover(
     .expect("the preview covers the requested bucket");
     assert!(preview.disjoint, "the fixture must swap every holder");
     assert_eq!(preview.new_holders.len(), REPLICATION_FACTOR as usize);
+    Ok((epoch, preview.new_holders))
+}
 
-    let transition = realm
+/// Starts a transition of `placement` onto `epoch` with a nonzero grace.
+async fn begin_turnover(
+    realm: &mut Topology,
+    placement: &PlacementRef,
+    epoch: u64,
+) -> TestResult<Ulid> {
+    realm
         .start_transition(
             0,
             placement.strategy_id,
@@ -193,14 +220,43 @@ async fn start_turnover(
                 grace_ms: GRACE_MS,
             },
         )
-        .await?;
-    Ok((transition, preview.new_holders))
+        .await
 }
 
 fn topic_genesis(node: &TestNode, topic: irokle::TopicId) -> Option<irokle::OpId> {
     (node.net.document_sync_node().storage().topic_state(&topic))
         .expect("topic state reads")
         .map(|state| state.genesis)
+}
+
+fn actual_members(node: &TestNode, topic: irokle::TopicId) -> Option<Vec<[u8; 32]>> {
+    let state = (node.net.document_sync_node().storage().topic_state(&topic))
+        .expect("topic state reads")?;
+    let mut members: Vec<[u8; 32]> = state.members.iter().map(|peer| *peer.as_bytes()).collect();
+    members.sort_unstable();
+    Some(members)
+}
+
+async fn assert_topic_members(
+    realm: &Topology,
+    holders: &[NodeId],
+    topic: irokle::TopicId,
+    expected: &[NodeId],
+) -> TestResult<()> {
+    let mut want: Vec<[u8; 32]> = expected.iter().map(|node| *node.as_bytes()).collect();
+    want.sort_unstable();
+    for holder in holders {
+        let node = realm.find(*holder);
+        wait_until("shard topic removes drained peers", *holder, || async {
+            if actual_members(node, topic).as_ref() == Some(&want) {
+                return true;
+            }
+            realm.reconcile_once().await;
+            actual_members(node, topic).as_ref() == Some(&want)
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 fn sorted(mut nodes: Vec<NodeId>) -> Vec<NodeId> {
