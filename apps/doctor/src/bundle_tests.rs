@@ -90,6 +90,8 @@ fn stopped_node(root: &Path) -> BundleSources {
     std::fs::write(root.join("backends.toml"), "[backend.default]\n").unwrap();
     BundleSources {
         content_dir: data.join("blobstore"),
+        sync_path: data.join("document-sync"),
+        craqle_path: data.join("craqle"),
         database_dir: data,
         env_file: root.join(".env"),
         backends_file: Some(root.join("backends.toml")),
@@ -287,6 +289,8 @@ async fn restored_node_serves() {
     std::fs::write(dir.path().join(".env"), "DATABASE_DIR=/data\n").unwrap();
     let sources = BundleSources {
         database_dir: source.clone(),
+        sync_path: source.join("document-sync"),
+        craqle_path: source.join("craqle"),
         content_dir: blobs.clone(),
         env_file: dir.path().join(".env"),
         backends_file: None,
@@ -337,4 +341,80 @@ async fn restored_node_serves() {
     let metadata = CraqleNode::open(target.join("craqle")).unwrap();
     let value = read_value(&metadata.store_database(), "bundle-test", b"key");
     assert_eq!(value.unwrap(), b"metadata");
+}
+
+#[test]
+fn rejects_empty_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sources = stopped_node(dir.path());
+    let empty_sync = dir.path().join("empty-sync");
+    std::fs::create_dir_all(&empty_sync).unwrap();
+    sources.sync_path = empty_sync.clone();
+
+    let file = dir.path().join("node.bundle");
+    assert!(write_bundle(&sources, &file).is_err());
+    assert!(!empty_sync.join("version").exists());
+    assert!(!file.exists());
+}
+
+#[test]
+fn rejects_nested_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let sources = stopped_node(dir.path());
+    let file = sources.content_dir.join("nested.bundle");
+
+    let error = write_bundle(&sources, &file).expect_err("nested target must be rejected");
+    assert!(
+        matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput),
+        "unexpected error: {error}"
+    );
+    assert!(!leftovers(&sources.content_dir));
+}
+
+#[test]
+fn bundles_moved_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sources = stopped_node(dir.path());
+    insert(
+        &OptimisticTxDatabase::builder(&sources.sync_path)
+            .open()
+            .unwrap()
+            .inner(),
+        "bundle-test",
+        b"state",
+        b"stale",
+    );
+    let moved_sync = dir.path().join("moved-sync");
+    let sync = OptimisticTxDatabase::builder(&moved_sync).open().unwrap();
+    insert(sync.inner(), "bundle-test", b"state", b"fresh-sync");
+    drop(sync);
+    let moved_craqle = dir.path().join("moved-craqle");
+    let metadata = CraqleNode::open(&moved_craqle).unwrap();
+    insert(
+        &metadata.store_database(),
+        "bundle-test",
+        b"state",
+        b"fresh-meta",
+    );
+    drop(metadata);
+
+    sources.sync_path = moved_sync;
+    sources.craqle_path = moved_craqle;
+    let file = dir.path().join("moved.bundle");
+    write_bundle(&sources, &file).unwrap();
+
+    let target = dir.path().join("restored");
+    assert!(restore_backup(&file, &target).unwrap().bundle);
+    let sync = OptimisticTxDatabase::builder(target.join("document-sync"))
+        .open()
+        .unwrap();
+    assert_eq!(
+        read_value(sync.inner(), "bundle-test", b"state").unwrap(),
+        b"fresh-sync"
+    );
+    let metadata = CraqleNode::open(target.join("craqle")).unwrap();
+    assert_eq!(
+        read_value(&metadata.store_database(), "bundle-test", b"state").unwrap(),
+        b"fresh-meta"
+    );
 }

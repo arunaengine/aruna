@@ -611,9 +611,11 @@ docker compose up -d
 The bundle command opens the node's stores itself and holds them until the file is written. A
 running node already holds them, so the command refuses to run while the node is up, and the node
 cannot start while a bundle is written. Leave out `--backends-file` when the node has no
-`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`. The command writes into an
-owner-only temporary file, checks the whole file, and only then publishes it under its name. It
-never replaces an existing file.
+`backends.toml`; `--content-dir` defaults to `<DATABASE_DIR>/blobstore`, `--sync-path` to
+`<DATABASE_DIR>/document-sync`, and `--craqle-path` to `<DATABASE_DIR>/craqle`. Pass those flags
+whenever `CONTENT_DIR`, `DOCUMENT_SYNC_STORAGE_PATH`, or `CRAQLE_STORAGE_PATH` point elsewhere.
+The command writes into an owner-only temporary file, checks the whole file, and only then
+publishes it under its name. It never replaces an existing file.
 
 `aruna-doctor restore` accepts a bundle like a live backup and builds the new directory in one
 step: the stores and Git repositories at its root, the blobs in `blobstore/`, and the
@@ -630,20 +632,24 @@ The bundle covers one node at one instant. It does not cover:
   through document sync once it runs again.
 
 Stored blob locations name the blob folder they were written to. Restore the blobs to the same
-`CONTENT_DIR` path the node used before, and keep the other paths in the restored `.env`.
+`CONTENT_DIR` path the node used before, move `document-sync/` and `craqle/` back to any
+configured `DOCUMENT_SYNC_STORAGE_PATH` and `CRAQLE_STORAGE_PATH`, and keep those paths in the
+restored `.env`.
 
 ### Restoring from backup
 
 1. Restore `/srv/aruna/blobs` (or verify external S3 backends are reachable). For a bundle, move
-   `blobstore/` of the restored directory to the old `CONTENT_DIR` after step 2, and put
-   `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
-2. Restore the database archive or bundle into a new, non-existent folder:
+   `blobstore/` of the restored directory to the old `CONTENT_DIR` (and `document-sync/` or
+   `craqle/` to `DOCUMENT_SYNC_STORAGE_PATH` or `CRAQLE_STORAGE_PATH` if overridden) after step 2,
+   and put `config/.env` and `config/backends.toml` back to their host files in `/srv/aruna/config`.
+2. Restore the database archive (`.bak`) or bundle (`.bundle`) into a new, non-existent folder using
+   the same pinned image tag or digest that created it:
 
    ```bash
    docker run --rm \
      -v /srv/aruna:/srv/aruna \
-     ghcr.io/arunaengine/aruna:v3.0.0-alpha.210 \
-     /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bak /srv/aruna/data-restored
+     ghcr.io/arunaengine/aruna:<pinned-tag> \
+     /run/aruna-doctor restore /srv/aruna/backups/aruna-<timestamp>.bundle /srv/aruna/data-restored
    ```
 
 3. Move `/srv/aruna/data-restored` into `/srv/aruna/data` (keeping the old directory aside until

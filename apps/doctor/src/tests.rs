@@ -46,6 +46,11 @@ pub(crate) mod fixtures {
         let path = |path: &Path| path.to_str().expect("a UTF-8 test path").to_string();
         vec![
             ("DATABASE_DIR", path(database)),
+            ("CRAQLE_STORAGE_PATH", path(&database.join("craqle"))),
+            (
+                "DOCUMENT_SYNC_STORAGE_PATH",
+                path(&database.join("document-sync")),
+            ),
             ("CONTENT_DIR", path(blobs)),
             ("BLOB_BUCKET_PREFIX", "aruna_test".to_string()),
             ("BLOB_MAX_BUCKET_SIZE", "100000".to_string()),

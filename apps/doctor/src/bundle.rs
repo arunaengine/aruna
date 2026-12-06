@@ -29,6 +29,10 @@ pub(crate) const CONFIG_FILES: [&[u8]; 2] = [ENV_FILE.as_bytes(), BACKENDS_FILE.
 /// The files of one stopped node that a bundle covers.
 pub struct BundleSources {
     pub database_dir: PathBuf,
+    /// The document sync store (`DOCUMENT_SYNC_STORAGE_PATH`).
+    pub sync_path: PathBuf,
+    /// The Craqle metadata store root (`CRAQLE_STORAGE_PATH`).
+    pub craqle_path: PathBuf,
     /// The local blob folder (`CONTENT_DIR`).
     pub content_dir: PathBuf,
     pub env_file: PathBuf,
@@ -52,7 +56,7 @@ pub fn write_bundle(
     sources: &BundleSources,
     target: &Path,
 ) -> Result<(u64, SnapshotStats), SnapshotError> {
-    let stores = open_stores(&sources.database_dir)?;
+    let stores = open_stores(sources)?;
     let node = node_id(&stores[0])?;
     if !sources.content_dir.is_dir() {
         let missing = format!(
@@ -61,6 +65,7 @@ pub fn write_bundle(
         );
         return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
     }
+    check_target_path(sources, target)?;
     publish_file(target, |file| {
         let mut writer = SnapshotWriter::new(BufWriter::new(file), unix_now()?)?;
         writer.begin_keyspace(MANIFEST_KEYSPACE)?;
@@ -92,30 +97,69 @@ pub fn write_bundle(
     })
 }
 
+/// Rejects destinations inside any captured tree before `publish_file` creates a temp file.
+fn check_target_path(sources: &BundleSources, target: &Path) -> Result<(), SnapshotError> {
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let resolved_parent = std::fs::canonicalize(parent)?;
+    for root in [
+        &sources.database_dir,
+        &sources.sync_path,
+        &sources.craqle_path,
+        &sources.content_dir,
+    ] {
+        let Ok(resolved_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if resolved_parent.starts_with(&resolved_root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "bundle target {} lies inside captured source {}",
+                    target.display(),
+                    root.display()
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Opens the node, document sync and metadata stores in `PREFIXES` order. Fjall locks a store
 /// while it is open, so this fails on a running node and keeps the node from starting.
-fn open_stores(dir: &Path) -> Result<[OptimisticTxDatabase; 3], SnapshotError> {
-    let open = |path: PathBuf| {
-        if !path.is_dir() {
-            let missing = format!("node store {} is missing", path.display());
+fn open_stores(sources: &BundleSources) -> Result<[OptimisticTxDatabase; 3], SnapshotError> {
+    let open = |path: &Path| {
+        if !path.join("version").is_file() {
+            let missing = format!("node store {} is missing or uninitialized", path.display());
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, missing).into());
         }
-        match OptimisticTxDatabase::builder(&path).open() {
-            Err(fjall::Error::Locked) => Err(SnapshotError::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                format!(
-                    "node store {} is in use; stop the node first",
-                    path.display()
-                ),
-            ))),
-            opened => Ok(opened?),
+        let store = match OptimisticTxDatabase::builder(path).open() {
+            Err(fjall::Error::Locked) => {
+                return Err(SnapshotError::Io(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "node store {} is in use; stop the node first",
+                        path.display()
+                    ),
+                )));
+            }
+            opened => opened?,
+        };
+        if store.inner().list_keyspace_names().is_empty() {
+            return Err(SnapshotError::InvalidStructure(
+                "node store has no keyspaces",
+            ));
         }
+        Ok(store)
     };
-    let metadata = dir.join("craqle").join("store");
+    let metadata = sources.craqle_path.join("store");
     Ok([
-        open(dir.to_path_buf())?,
-        open(dir.join("document-sync"))?,
-        open(metadata)?,
+        open(&sources.database_dir)?,
+        open(&sources.sync_path)?,
+        open(&metadata)?,
     ])
 }
 

@@ -253,6 +253,15 @@ impl<W: Write> SnapshotWriter<W> {
                 };
                 let len = file.metadata()?.len();
                 self.entry_from(path.as_bytes(), len, file)?;
+            } else {
+                return Err(std::io::Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "unsupported entry {} in backup tree",
+                        entry.path().display()
+                    ),
+                )
+                .into());
             }
         }
         Ok(())
@@ -692,5 +701,24 @@ mod tests {
         let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
         writer.database_at(&second, &snapshots[1], "").unwrap();
         assert_eq!(writer.finish().unwrap().1.entry_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_tree_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kept.txt"), b"ok").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("kept.txt"), dir.path().join("link.txt"))
+            .unwrap();
+
+        let mut writer = SnapshotWriter::new(Vec::new(), 1).unwrap();
+        writer.begin_keyspace("content").unwrap();
+        let error = writer
+            .tree(dir.path(), |_| false, |_| ())
+            .expect_err("symlinks must not be silently skipped");
+        assert!(
+            matches!(error, SnapshotError::Io(ref io) if io.kind() == std::io::ErrorKind::Unsupported),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -140,10 +140,16 @@ async fn main() -> Result<(), CliError> {
             env_file,
             backends_file,
             content_dir,
+            sync_path,
+            craqle_path,
         } => {
             let content_dir = content_dir.unwrap_or_else(|| format!("{database_dir}/blobstore"));
+            let sync_path = sync_path.unwrap_or_else(|| format!("{database_dir}/document-sync"));
+            let craqle_path = craqle_path.unwrap_or_else(|| format!("{database_dir}/craqle"));
             let sources = BundleSources {
                 database_dir: database_dir.into(),
+                sync_path: sync_path.into(),
+                craqle_path: craqle_path.into(),
                 content_dir: content_dir.into(),
                 env_file: env_file.into(),
                 backends_file: backends_file.map(Into::into),

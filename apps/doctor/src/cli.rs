@@ -84,6 +84,12 @@ pub enum Commands {
         /// Local blob folder (`CONTENT_DIR`); defaults to `<database_dir>/blobstore`.
         #[arg(long)]
         content_dir: Option<String>,
+        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<database_dir>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<String>,
+        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<String>,
     },
     /// Build a new storage directory from a backup or bundle file. A bundle's blobs land in its
     /// `blobstore` and its configuration in its `config` folder. Start the node on that
