@@ -652,12 +652,16 @@ impl KubernetesBackend {
         }
     }
 
-    /// Watches a helper Pod until it runs or ends, bounded by the pull deadline and `cancel`.
-    async fn wait_pod(&self, name: &str, cancel: &CancellationToken) -> Result<Pod, BackendError> {
-        let settled = |pod: Option<&Pod>| {
-            let phase = pod.and_then(|pod| pod.status.as_ref()?.phase.as_deref());
-            matches!(phase, Some("Running" | "Failed" | "Succeeded"))
-        };
+    /// Watches a helper Pod until it runs, ends, disappears, or is replaced by another UID,
+    /// bounded by the pull deadline and `cancel`.
+    async fn wait_pod(
+        &self,
+        name: &str,
+        uid: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Pod, BackendError> {
+        let expected = uid.map(str::to_owned);
+        let settled = move |pod: Option<&Pod>| pod_settled(pod, expected.as_deref());
         let wait = await_condition(self.pods(), name, settled);
         let waited = tokio::select! {
             biased;
@@ -680,7 +684,13 @@ impl KubernetesBackend {
             phase == Some("Running")
         };
         match pod {
-            Some(pod) if running(&pod) => Ok(pod),
+            Some(pod) if same_pod_uid(&pod, uid) && running(&pod) => Ok(pod),
+            Some(pod) if !same_pod_uid(&pod, uid) => Err(BackendError::Api(format!(
+                "helper Pod `{name}` was replaced before use"
+            ))),
+            None => Err(BackendError::Api(format!(
+                "helper Pod `{name}` disappeared before use"
+            ))),
             _ => Err(BackendError::Api(format!(
                 "helper Pod `{name}` terminated before use"
             ))),
@@ -695,19 +705,20 @@ impl KubernetesBackend {
     ) -> Result<Pod, BackendError> {
         let pod = helper_pod(context, &self.config, role)?;
         let name = pod.name_any();
-        match self.pods().create(&PostParams::default(), &pod).await {
-            Ok(_) => self.wait_pod(&name, cancel).await,
+        let created = match self.pods().create(&PostParams::default(), &pod).await {
+            Ok(created) => created,
             Err(error) if api_code(&error) == Some(409) => {
                 let existing = self.pods().get(&name).await.map_err(kube_error)?;
                 self.delete_pod(&existing).await?;
                 self.pods()
                     .create(&PostParams::default(), &pod)
                     .await
-                    .map_err(kube_error)?;
-                self.wait_pod(&name, cancel).await
+                    .map_err(kube_error)?
             }
-            Err(error) => Err(kube_error(error)),
-        }
+            Err(error) => return Err(kube_error(error)),
+        };
+        self.wait_pod(&name, created.metadata.uid.as_deref(), cancel)
+            .await
     }
 
     /// The running fetch helper of this attempt, created once and reused by every
@@ -4135,4 +4146,53 @@ mod tests {
         };
         assert!(matches!(error, BackendError::InvalidSpec(_)));
     }
+
+    #[test]
+    fn checks_pod_uid() {
+        let pod = |uid: Option<&str>, phase: &str| Pod {
+            metadata: ObjectMeta {
+                uid: uid.map(str::to_owned),
+                ..Default::default()
+            },
+            status: Some(k8s_openapi::api::core::v1::PodStatus {
+                phase: Some(phase.to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(pod_settled(None, Some("uid-1")));
+        assert!(pod_settled(
+            Some(&pod(Some("uid-2"), "Running")),
+            Some("uid-1")
+        ));
+        assert!(!pod_settled(
+            Some(&pod(Some("uid-1"), "Pending")),
+            Some("uid-1")
+        ));
+        assert!(pod_settled(
+            Some(&pod(Some("uid-1"), "Running")),
+            Some("uid-1")
+        ));
+        assert!(!same_pod_uid(&pod(Some("uid-2"), "Running"), Some("uid-1")));
+        assert!(same_pod_uid(&pod(Some("uid-1"), "Running"), Some("uid-1")));
+    }
+}
+
+fn same_pod_uid(pod: &Pod, uid: Option<&str>) -> bool {
+    uid.is_none_or(|expected| pod.metadata.uid.as_deref() == Some(expected))
+}
+
+fn pod_settled(pod: Option<&Pod>, uid: Option<&str>) -> bool {
+    let Some(pod) = pod else {
+        return true;
+    };
+    if !same_pod_uid(pod, uid) {
+        return true;
+    }
+    let phase = pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref());
+    matches!(phase, Some("Running" | "Failed" | "Succeeded"))
 }

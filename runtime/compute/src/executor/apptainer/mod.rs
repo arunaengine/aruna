@@ -852,8 +852,9 @@ async fn stage_attempt<T: Send + 'static>(
     Ok((held, temp))
 }
 
-/// Writes the last files into `temp`, then renames it over `directory`. Both sides of the
-/// rename are synced, so a crash leaves either the old or the complete new attempt.
+/// Writes and syncs the last files into `temp`, syncs `temp`, then removes any prior
+/// `directory` and renames `temp` over it before syncing the parent directory. A failure before
+/// publish keeps any earlier `directory` untouched; after removal, retry re-stages cleanly.
 async fn commit_attempt<T, F>(
     temp: PathBuf,
     directory: PathBuf,

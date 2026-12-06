@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use aruna_core::compute::backend::RuntimeDestination;
@@ -35,7 +34,7 @@ use crate::executor::{BackendCaps, ExecutorBackend, WorkerSite, digest_pinned, e
 #[path = "scheduler.rs"]
 mod scheduler;
 
-use scheduler::{Scheduler, env_script, job_phase, job_script, write_private};
+use scheduler::{Scheduler, env_script, job_phase, job_script, write_mode, write_private};
 
 /// Written before `sbatch`, so an interrupted submit is found again by the job's name.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -170,7 +169,6 @@ impl SlurmBackend {
             layout_digest,
             output_paths: spec.output_paths.clone(),
         };
-        write_json(&temp.join("attempt.json"), &record)?;
         // A minute of slack keeps a job submitted around midnight or a clock step findable.
         let since = chrono::Local::now() - chrono::Duration::minutes(1);
         let submit = SubmitRecord {
@@ -179,9 +177,7 @@ impl SlurmBackend {
         };
         let guard = commit_attempt(temp, directory.clone(), guard, move |temp| {
             write_private(&temp.join("env.sh"), &env)?;
-            std::fs::write(temp.join("job.sh"), script).map_err(io_error)?;
-            let mode = std::fs::Permissions::from_mode(0o700);
-            std::fs::set_permissions(temp.join("job.sh"), mode).map_err(io_error)?;
+            write_mode(&temp.join("job.sh"), &script, 0o700)?;
             write_json(&temp.join("attempt.json"), &record)?;
             write_json(&temp.join("submit.json"), &submit)
         })

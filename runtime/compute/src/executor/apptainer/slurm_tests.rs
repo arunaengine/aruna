@@ -6,6 +6,7 @@ use super::scheduler::quote;
 use super::*;
 use aruna_core::compute::{AttemptRef, TaskInput};
 use bytes::Bytes;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
 const IMAGE: &str = "repo@sha256:0000000000000000000000000000000000000000000000000000000000000000";
