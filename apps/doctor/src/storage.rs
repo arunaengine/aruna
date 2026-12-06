@@ -317,44 +317,20 @@ pub(crate) fn ensure_target_path(target_db_path: &Path) -> Result<(), SnapshotEr
 
 #[cfg(test)]
 mod tests {
-    use super::load;
     use super::{
         ImportKeyspaceState, KeyspaceCreateOptions, OptimisticTxDatabase, TXN_BYTE_LIMIT,
         import_new_database, snapshot_database,
     };
-    use crate::tests::fixtures::env_lock;
-    use aruna_api::server::state::ServerState;
-    use aruna_blob::blob::BlobHandler;
+    use crate::tests::fixtures::{env_lock, node_env, seed_node, start_node};
     use aruna_core::keyspaces::{
         API_STATE_KEYSPACE, AUTH_KEYSPACE, GROUP_KEYSPACE, NODE_STATE_KEYSPACE,
         REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE, USER_ACCESS_KEYSPACE,
     };
-    use aruna_core::stream::BackendStream;
-    use aruna_core::structs::identity::auth::Actor;
-    use aruna_core::structs::storage::blob::{Backend, BackendConfig, BucketInfo};
-    use aruna_core::structs::storage::format::Compression;
     use aruna_core::testing::EnvGuard;
-    use aruna_ops_data::s3::access::create::{
-        CreateUserConfig, CreateUserOperation, DEFAULT_CREDENTIAL_TTL,
-    };
-    use aruna_ops_data::s3::bucket::create::CreateBucketOperation;
-    use aruna_ops_data::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectOperation};
-    use aruna_ops_identity::groups::create_group::{CreateGroupConfig, CreateGroupOperation};
-    use aruna_ops_identity::groups::routing::{BucketRules, SnapshotOperation};
-    use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
-    use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
-    use aruna_p2p::NetHandle;
-    use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
-    use aruna_runner::driver::{DriverContext, drive, node_routing};
-    use aruna_scheduler::TaskHandle;
     use aruna_storage::snapshot::SnapshotError;
     use fjall::Readable;
     use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::time::SystemTime;
     use tempfile::tempdir;
-    use tokio_util::io::ReaderStream;
-    use ulid::Ulid;
 
     // A bare keyspace name Fjall would refuse fails the import instead of panicking, and the
     // failed import leaves nothing at its destination, so it can be retried there.
@@ -423,217 +399,12 @@ mod tests {
         let restored_db_path = temp.path().join("restored-db");
         let blob_root = temp.path().join("blob-root");
 
-        let _env = EnvGuard::set(&[
-            (
-                "DATABASE_DIR",
-                source_db_path
-                    .to_str()
-                    .expect("invalid source path")
-                    .to_string(),
-            ),
-            (
-                "CONTENT_DIR",
-                blob_root.to_str().expect("invalid blob path").to_string(),
-            ),
-            ("BLOB_BUCKET_PREFIX", "aruna_test".to_string()),
-            ("BLOB_MAX_BUCKET_SIZE", "100000".to_string()),
-            ("SOCKET_ADDRESS", "127.0.0.1:0".to_string()),
-            ("P2P_SOCKET_ADDRESS", "127.0.0.1:0".to_string()),
-            ("S3_HOST", "127.0.0.1:0".to_string()),
-            ("S3_ADDRESS", "127.0.0.1:0".to_string()),
-            ("OIDC_PROVIDER_IDS", "".to_string()),
-        ]);
-
-        {
-            let (config, storage_handle) = load().await.unwrap();
-            let task_handle = TaskHandle::new();
-            let net_handle = NetHandle::new(
-                NetConfig {
-                    bind_addr: "127.0.0.1:0".parse().expect("valid bind addr"),
-                    secret_key: Some(config.net_secret_key.clone()),
-                    realm_id: config.realm_id,
-                    peer_nodes: Vec::new(),
-                    discovery_method: DiscoveryMethod::None,
-                    relay_method: RelayMethod::None,
-                    ..Default::default()
-                },
-                storage_handle.clone(),
-            )
-            .await
-            .unwrap();
-            let blob_handle = BlobHandler::new(
-                BackendConfig {
-                    backend_type: Backend::FileSystem,
-                    bucket_prefix: config.blob_bucket_prefix.clone(),
-                    max_bucket_size: config.blob_bucket_size,
-                    multipart_bucket: config.blob_multipart_bucket.clone(),
-                    root: config.blob_root.clone(),
-                    service_config: std::collections::HashMap::new(),
-                    timeouts: config.blob_timeout_config(),
-                },
-                storage_handle.clone(),
-                net_handle.clone(),
-            )
-            .await
-            .unwrap();
-            let context = Arc::new(DriverContext {
-                storage_handle: storage_handle.clone(),
-                net_handle: Some(net_handle.clone()),
-                blob_handle: Some(blob_handle.clone()),
-                graph_handle: None,
-                task_handle: Some(task_handle.clone()),
-                compute_handle: None,
-                outbound_handle: None,
-                vfs_handle: None,
-                jobs_runtime: None,
-                query_handle: None,
-            });
-            // No incoming loops are started: snapshot and restore are the
-            // subject, and a background writer would conflict the fixture.
-            let server_state = ServerState::new(
-                context.clone(),
-                config.realm_id,
-                config.node_id,
-                config.node_capabilities.clone(),
-                false,
-                None,
-                aruna_runner::jobs::runtime::JobsRuntime::new(),
-            )
-            .await;
-
-            let realm_admin =
-                aruna_core::user::id::UserId::local(Ulid::generate(), config.realm_id);
-            drive(
-                CreateRealmOperation::new(CreateRealmConfig {
-                    actor: Actor {
-                        node_id: config.node_id,
-                        user_id: realm_admin,
-                        realm_id: config.realm_id,
-                    },
-                    realm_description: "Snapshot Test Realm".to_string(),
-                    oidc_providers: Vec::new(),
-                    node_location: None,
-                    node_weight: None,
-                    node_labels: Default::default(),
-                }),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-
-            drive(
-                ClaimInitialOperation::new(ClaimInitialInput {
-                    actor: Actor {
-                        node_id: config.node_id,
-                        user_id: realm_admin,
-                        realm_id: config.realm_id,
-                    },
-                }),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-
-            let group = drive(
-                CreateGroupOperation::new(CreateGroupConfig {
-                    actor: Actor {
-                        node_id: config.node_id,
-                        user_id: realm_admin,
-                        realm_id: config.realm_id,
-                    },
-                    display_name: "Snapshot Test Group".to_string(),
-                    owner_cap: None,
-                }),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-
-            let credentials = drive(
-                CreateUserOperation::new(
-                    CreateUserConfig {
-                        user_identity: realm_admin,
-                        group_id: group.0.group_id,
-                        expiry: SystemTime::now() + DEFAULT_CREDENTIAL_TTL,
-                        path_restrictions: None,
-                        issued_by: *config.node_id.as_bytes(),
-                    },
-                    aruna_core::credential_encryption::CredentialEncryptionKey::random(),
-                ),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-            assert!(!credentials.0.is_empty());
-            assert!(!credentials.1.expose().is_empty());
-
-            let bucket_name = "snapshot-bucket".to_string();
-            drive(
-                CreateBucketOperation::new(
-                    bucket_name.clone(),
-                    BucketInfo {
-                        group_id: group.0.group_id,
-                        created_at: SystemTime::now(),
-                        created_by: realm_admin,
-                        cors_configuration: None,
-                        storage_routing: Vec::new(),
-                        placement_policies: Vec::new(),
-                        placement_policy_generation: 0,
-                        compression: Compression::Off,
-                        distribution: None,
-                    },
-                ),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-
-            let data = b"tiny snapshot object";
-            let routing = drive(
-                SnapshotOperation::new(
-                    &node_routing(context.as_ref()),
-                    group.0.group_id,
-                    BucketRules::Named(bucket_name.to_string()),
-                ),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-            let upload = drive(
-                PutObjectOperation::new(PutObjectConfig {
-                    user_id: realm_admin,
-                    group_id: group.0.group_id,
-                    realm_id: config.realm_id,
-                    node_id: config.node_id,
-                    request: PutObjectInput {
-                        bucket: bucket_name,
-                        key: "hello.txt".to_string(),
-                        content_length: Some(data.len() as u64),
-                        body: Some(BackendStream::new(ReaderStream::new(&data[..]))),
-                    },
-                    expected_checksums: vec![],
-                    checksum_type: None,
-                    version_source: None,
-                    preassigned_version_id: None,
-                    quota_ceiling: None,
-                    exists: false,
-                    routing,
-                }),
-                context.as_ref(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(upload.location.blob_size, data.len() as u64);
-
-            drop(server_state);
-            drop(context);
-            drop(task_handle);
-            drop(blob_handle);
-            net_handle.shutdown().await;
-            drop(net_handle);
-            drop(storage_handle);
-            drop(config);
-        }
+        let _env = EnvGuard::set(&node_env(&source_db_path, &blob_root));
+        let node = start_node().await;
+        let seeded = seed_node(&node).await;
+        assert!(!seeded.access_key.is_empty());
+        assert!(!seeded.secret.is_empty());
+        node.stop().await;
 
         copy_dir_all(&source_db_path, &snapshot_db_path).unwrap();
 

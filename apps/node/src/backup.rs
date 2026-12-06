@@ -2,16 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(unix)]
+use std::{io::ErrorKind, path::Path};
 
 use aruna_blob::git::GitStore;
 use aruna_storage::snapshot::{
     BACKUP_SOCKET, GIT_KEYSPACE, PREFIXES, SnapshotError, SnapshotStats, SnapshotWriter,
     consistent_snapshots,
 };
-use tracing::warn;
 #[cfg(unix)]
 use {
     aruna_runner::driver::DriverContext,
@@ -21,7 +22,7 @@ use {
     std::time::Duration,
     tokio::net::{UnixListener, UnixStream},
     tokio_util::sync::CancellationToken,
-    tracing::info,
+    tracing::{info, warn},
 };
 
 /// How long a backup write may make no progress before the client is dropped.
@@ -53,58 +54,14 @@ pub fn write_backup(
         writer.database_at(db, snapshot, prefix)?;
     }
     writer.begin_keyspace(GIT_KEYSPACE)?;
-    write_files(&mut writer, &sources.git_root, "", sources.git.as_deref())?;
+    let hold = |name: &str| {
+        let id = name.strip_suffix(".git")?.parse::<ulid::Ulid>().ok()?;
+        Some(sources.git.as_deref()?.hold_repository(id))
+    };
+    writer.tree(&sources.git_root, |name| name.ends_with(".lock"), hold)?;
     writer.end_keyspace()?;
     let (_, stats) = writer.finish()?;
     Ok(stats)
-}
-
-/// Writes the tree below `dir` in name order. Lock files and entries that vanish while the
-/// walk runs are skipped. A repository below `dir` is read while `git` holds it.
-fn write_files(
-    writer: &mut SnapshotWriter<impl Write>,
-    dir: &Path,
-    relative: &str,
-    git: Option<&GitStore>,
-) -> Result<(), SnapshotError> {
-    let mut entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries.collect::<Result<Vec<_>, _>>()?,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            warn!(path = %entry.path().display(), "Skipping a non UTF-8 path in the backup");
-            continue;
-        };
-        if name.ends_with(".lock") {
-            continue;
-        }
-        let path = format!("{relative}{name}");
-        let file_type = match entry.file_type() {
-            Ok(file_type) => file_type,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if file_type.is_dir() {
-            let id = name
-                .strip_suffix(".git")
-                .and_then(|id| id.parse::<ulid::Ulid>().ok());
-            let _held = git.zip(id).map(|(store, id)| store.hold_repository(id));
-            writer.entry(format!("{path}/").as_bytes(), &[])?;
-            write_files(writer, &entry.path(), &format!("{path}/"), None)?;
-        } else if file_type.is_file() {
-            let file = match std::fs::File::open(entry.path()) {
-                Ok(file) => file,
-                Err(error) if error.kind() == ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
-            let len = file.metadata()?.len();
-            writer.entry_from(path.as_bytes(), len, file)?;
-        }
-    }
-    Ok(())
 }
 
 /// Listens on `<storage>/backup.sock` and writes one backup to each connection, one at a

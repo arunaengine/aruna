@@ -69,8 +69,31 @@ pub enum Commands {
         database_dir: String,
         target_path: String,
     },
-    /// Build a new storage directory from a backup file. Start the node on that directory; it
-    /// then checks every bucket and lists versions whose blob is missing.
+    /// Write a quiesced bundle of the stopped node that uses `database_dir` to a new file: its
+    /// stores, Git repositories, local blobs, `.env`, optional `backends.toml` and identity.
+    /// Refuses while the node runs.
+    Bundle {
+        database_dir: String,
+        target_path: String,
+        /// The node's `.env` file.
+        #[arg(long)]
+        env_file: String,
+        /// The node's `backends.toml`, when it has one.
+        #[arg(long)]
+        backends_file: Option<String>,
+        /// Local blob folder (`CONTENT_DIR`); defaults to `<database_dir>/blobstore`.
+        #[arg(long)]
+        content_dir: Option<String>,
+        /// Document sync store (`DOCUMENT_SYNC_STORAGE_PATH`); defaults to `<database_dir>/document-sync`.
+        #[arg(long)]
+        sync_path: Option<String>,
+        /// Craqle metadata store root (`CRAQLE_STORAGE_PATH`); defaults to `<database_dir>/craqle`.
+        #[arg(long)]
+        craqle_path: Option<String>,
+    },
+    /// Build a new storage directory from a backup or bundle file. A bundle's blobs land in its
+    /// `blobstore` and its configuration in its `config` folder. Start the node on that
+    /// directory; it then checks every bucket and lists versions whose blob is missing.
     Restore {
         backup_path: String,
         target_path: String,
