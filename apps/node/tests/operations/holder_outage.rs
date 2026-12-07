@@ -13,7 +13,9 @@ use aruna_core::structs::placement::transition::TransitionLimits;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::create_document::mint_local_document;
 use aruna_ops_identity::realm::mutate_placement::RealmPlacementMutation;
+use irokle::net::IrohRuntimeConfig;
 use irokle::storage::Storage;
+use std::time::Duration;
 use ulid::Ulid;
 
 use crate::topology::{document_present, read_realm_config, stop_node};
@@ -23,17 +25,25 @@ const MANAGEMENT_NODES: usize = 6;
 const USER_NODES: usize = 0;
 const REPLICATION_FACTOR: u32 = 2;
 const SHARD_COUNT: u32 = 2;
-/// Nonzero, so a departing holder leaves only after its grace and its drain report. Long
-/// enough that the holder stopped right after it fences cannot report drained first.
-const GRACE_MS: u64 = 20_000;
+/// Nonzero, so a departing holder leaves only after its grace and its drain report. The
+/// stopped holder never sees a cutover to drain: the held-back target proves only after it stops.
+const GRACE_MS: u64 = 2_000;
+/// A dial to the stopped holder fails after this, not the 30 second default of
+/// `DOCUMENT_SYNC_CONNECT_TIMEOUT_SECS`, so each sync round that tries it stays short.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[tokio::test]
 async fn outage_turnover_bounded() -> TestResult<()> {
-    let mut realm = Topology::spawn_sharded(
+    let sync = IrohRuntimeConfig {
+        connect_timeout: CONNECT_TIMEOUT,
+        ..IrohRuntimeConfig::default()
+    };
+    let mut realm = Topology::spawn_with_sync(
         MANAGEMENT_NODES,
         USER_NODES,
         REPLICATION_FACTOR,
         SHARD_COUNT,
+        Some(sync),
     )
     .await?;
     let group_id = realm.seed_group().await?;

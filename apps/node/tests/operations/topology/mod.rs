@@ -81,6 +81,7 @@ use ed25519_dalek::SigningKey;
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use futures_util::future::join_all;
+use irokle::net::IrohRuntimeConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -152,6 +153,17 @@ impl Topology {
         replication_factor: u32,
         shard_count: u32,
     ) -> TestResult<Self> {
+        Self::spawn_with_sync(management, users, replication_factor, shard_count, None).await
+    }
+
+    /// [`Topology::spawn_sharded`] whose nodes run `sync` as their document-sync runtime.
+    pub async fn spawn_with_sync(
+        management: usize,
+        users: usize,
+        replication_factor: u32,
+        shard_count: u32,
+        sync: Option<IrohRuntimeConfig>,
+    ) -> TestResult<Self> {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_writer(std::io::stderr)
@@ -179,7 +191,7 @@ impl Topology {
             } else {
                 RealmNodeKind::User { owner: user_id }
             };
-            nodes.push(spawn_node(realm_id, kind).await?);
+            nodes.push(spawn_sync_node(realm_id, kind, sync.clone()).await?);
         }
         mesh(nodes.iter().map(|node| &node.net)).await;
 
@@ -1089,6 +1101,15 @@ impl Topology {
 }
 
 pub async fn spawn_node(realm_id: RealmId, kind: RealmNodeKind) -> TestResult<TestNode> {
+    spawn_sync_node(realm_id, kind, None).await
+}
+
+/// [`spawn_node`] with `sync` as the node's document-sync runtime, the default when `None`.
+pub async fn spawn_sync_node(
+    realm_id: RealmId,
+    kind: RealmNodeKind,
+    sync: Option<IrohRuntimeConfig>,
+) -> TestResult<TestNode> {
     let temp_dir = tempfile::tempdir()?;
     let storage = FjallStorage::open_test(temp_dir.path().to_str().ok_or("invalid temp path")?)?;
     let net = NetHandle::new(
@@ -1098,6 +1119,7 @@ pub async fn spawn_node(realm_id: RealmId, kind: RealmNodeKind) -> TestResult<Te
             discovery_method: DiscoveryMethod::None,
             relay_method: RelayMethod::None,
             sync_storage_path: Some(temp_dir.path().join("document-sync")),
+            document_sync_runtime: sync,
             ..NetConfig::default()
         },
         storage.clone(),
