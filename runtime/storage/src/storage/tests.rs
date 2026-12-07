@@ -906,7 +906,7 @@ async fn started_txn(
 
 // The worker retry may commit a timed-out commit ahead of its queued original, so it
 // must never run before effects the owner awaited, and the original must stay inert.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_keeps_order() {
     let dir = tempdir().unwrap();
     let (handle, receivers) = StorageHandle::new();
@@ -928,7 +928,7 @@ async fn retry_keeps_order() {
 
     let mut blocker = Box::pin(handle.send_storage_effect(keyed_write("blocker")));
     poll_queued(&mut blocker).await;
-    // The real request timeout elapses while this thread serves nothing.
+    // The request timeout elapses on paused time while this thread serves nothing.
     assert!(matches!(
         handle
             .send_storage_effect(StorageEffect::CommitTransaction { txn_id })

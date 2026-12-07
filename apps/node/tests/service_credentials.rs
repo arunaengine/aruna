@@ -88,7 +88,7 @@ async fn joiner_issues_credential() -> TestResult<()> {
     // The joiner refuses until the account and its role reached it.
     let mut refused = None;
     let issued = poll_until(WAIT_CAP, async || {
-        let short = match sign_token(&seed, seed.user_id, None, 15) {
+        let short = match sign_token(&seed, seed.user_id, None, 5) {
             Ok(short) => short,
             Err(error) => return Some(Err(error)),
         };

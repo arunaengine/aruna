@@ -390,8 +390,13 @@ fn event(kind: &str) -> Trigger {
     })
 }
 
+thread_local! {
+    // One runtime per test thread compiles the fixture once; each run gets a new instance.
+    static SHARED: Runtime = runtime();
+}
+
 async fn invoke(call: Invocation, broker: Arc<Recorder>) -> Result<Option<String>, InvokeError> {
-    invoke_on(&runtime(), call, broker).await
+    invoke_on(&SHARED.with(Runtime::clone), call, broker).await
 }
 
 async fn invoke_on(
@@ -997,7 +1002,7 @@ async fn wasi_calls_bounded() {
 
 /// Runs `call`; with `slow` the engine epoch ticks while its `slow` host call is pending.
 async fn run_fill(call: Invocation, slow: bool) -> Result<Option<String>, InvokeError> {
-    let (runtime, broker) = (runtime(), Arc::new(Recorder::default()));
+    let (runtime, broker) = (SHARED.with(Runtime::clone), Arc::new(Recorder::default()));
     let release = async {
         if slow {
             broker.blocked.notified().await;

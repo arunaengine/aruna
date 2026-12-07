@@ -4,12 +4,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::common::{limits, require};
+use crate::common::{build_example, limits, require};
 use aruna_plugin_contract::calls::{
     Created, Document, Entry, ErrorKind, FilePage, HostError, Intent, Listing, Method, ObjectInfo,
     ObjectPage, Response,
@@ -21,7 +20,6 @@ use aruna_wasm_host::broker::{
 };
 use aruna_wasm_host::host::wit::aruna::plugin::types::Trigger;
 use aruna_wasm_host::limits::RuntimeConfig;
-use aruna_wasm_host::package::build_project;
 use aruna_wasm_host::runtime::{Invocation, Runtime};
 
 const DATASET: &str = "01JD000000000000000000000C";
@@ -181,16 +179,15 @@ impl Broker for Team {
 #[ignore = "builds an example plugin with its language toolchain"]
 async fn enrols_tagged() {
     require("python", "uv");
-    let project =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins/examples/elabftw-python");
-    let built = build_project(&project).unwrap_or_else(|err| panic!("{err}"));
     let config = RuntimeConfig {
         max_artifact: 64 << 20,
         ceiling: limits(),
         ..RuntimeConfig::default()
     };
     let runtime = Runtime::new(config).unwrap();
-    let compiled = runtime.prepare(built.artifact).await.unwrap();
+    let artifact = build_example("elabftw-python", &runtime);
+    // A new build compiled the artifact on this runtime, so then this only reads its cache.
+    let compiled = runtime.prepare(artifact).await.unwrap();
     let settings = json!({
         "elab_url": "https://elab.example.org", "sync_user": 7, "bucket": "/r/g/lab/data/n/b",
         "prefix": "elabftw", "tag": "aruna", "aruna_url": "https://aruna.example.org"

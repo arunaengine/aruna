@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -23,10 +22,9 @@ use aruna_wasm_host::host::wit::aruna::plugin::types::{
     Failure, FailureKind, Trigger, WatchEvent, WebhookDelivery, WebhookRequest,
 };
 use aruna_wasm_host::limits::RuntimeConfig;
-use aruna_wasm_host::package::build_project;
 use aruna_wasm_host::runtime::{Compiled, Invocation, InvokeError, Runtime};
 
-use crate::common::{limits, require};
+use crate::common::{build_example, example_folder, limits, require};
 
 /// Items of one page of a fake listing.
 const PAGE: usize = 2;
@@ -692,33 +690,33 @@ struct Example {
     connections: BTreeSet<String>,
 }
 
-/// Builds `plugins/examples/<name>`; a missing toolchain fails the test.
+/// Builds `plugins/examples/<name>`, or reads an earlier build of the same inputs; a missing
+/// toolchain fails the test.
 async fn example(name: &str) -> Example {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/examples")
-        .join(name);
+    let project = example_folder(name);
     let (language, program) = match project {
         _ if project.join("Cargo.toml").is_file() => ("rust", "cargo"),
         _ if project.join("plugin.js").is_file() => ("javascript", "npx"),
         _ => ("python", "uv"),
     };
     require(language, program);
-    let built = tokio::task::spawn_blocking(move || build_project(&project))
-        .await
-        .unwrap();
-    let built = built.unwrap_or_else(|error| panic!("{name}: {error}"));
     let config = RuntimeConfig {
         max_artifact: 64 << 20,
         ceiling: limits(),
         ..RuntimeConfig::default()
     };
     let runtime = Runtime::new(config).unwrap();
-    let compiled = runtime.prepare(built.artifact).await.unwrap();
+    let (host, name) = (runtime.clone(), name.to_string());
+    let artifact = tokio::task::spawn_blocking(move || build_example(&name, &host))
+        .await
+        .unwrap();
+    // A new build compiled the artifact on this runtime, so then this only reads its cache.
+    let compiled = runtime.prepare(artifact).await.unwrap();
     Example {
         runtime,
+        permissions: compiled.manifest.requested(),
+        connections: compiled.manifest.connections.keys().cloned().collect(),
         compiled,
-        permissions: built.manifest.requested(),
-        connections: built.manifest.connections.keys().cloned().collect(),
     }
 }
 
