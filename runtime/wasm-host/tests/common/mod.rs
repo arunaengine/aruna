@@ -72,16 +72,19 @@ pub fn example_folder(name: &str) -> PathBuf {
     repository().join("plugins/examples").join(name)
 }
 
+/// The checkout the test runs in. nextest sets the variable at run time, so a test archive
+/// extracted elsewhere reads its own checkout.
 fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")), PathBuf::from);
+    manifest.join("../..")
 }
 
 /// Builds example `name` on `runtime`, or reads the artifact of an earlier build of the same
 /// inputs. Each test runs in its own process, so a lock per example lets one process build while
 /// the others wait; it also keeps two builds out of one project folder.
 pub fn build_example(name: &str, runtime: &Runtime) -> Vec<u8> {
-    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
-    let cache = target.join("plugin-example-cache");
+    let cache = repository().join("target/plugin-example-cache");
     std::fs::create_dir_all(&cache).unwrap();
     let slot = cache.join(name.replace('/', "-"));
     let lock = File::create(slot.with_extension("lock")).unwrap();
@@ -102,19 +105,22 @@ pub fn build_example(name: &str, runtime: &Runtime) -> Vec<u8> {
 
 /// The digest of the example's files and of the shared files.
 fn input_digest(project: &Path) -> String {
+    let root = repository();
     let mut inputs = Vec::new();
-    append(&mut inputs, project);
+    append(&mut inputs, &root, project);
     for path in SHARED {
-        append(&mut inputs, &repository().join(path));
+        append(&mut inputs, &root, &root.join(path));
     }
     ArtifactDigest::of(&inputs).to_string()
 }
 
-/// Appends every file below `path` in name order with its path and length, leaving out output.
-fn append(inputs: &mut Vec<u8>, path: &Path) {
+/// Appends every file below `path` in name order with its length and its path below `root`, so
+/// a moved checkout keeps its keys. Output is left out.
+fn append(inputs: &mut Vec<u8>, root: &Path, path: &Path) {
     if path.is_file() {
         let bytes = std::fs::read(path).unwrap();
-        inputs.extend_from_slice(path.to_string_lossy().as_bytes());
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        inputs.extend_from_slice(relative.to_string_lossy().as_bytes());
         inputs.push(0);
         inputs.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         inputs.extend_from_slice(&bytes);
@@ -127,7 +133,7 @@ fn append(inputs: &mut Vec<u8>, path: &Path) {
     for entry in entries {
         let name = entry.file_name().unwrap_or_default().to_string_lossy();
         if !OUTPUT.contains(&&*name) && !name.ends_with(".wasm") {
-            append(inputs, &entry);
+            append(inputs, root, &entry);
         }
     }
 }
