@@ -52,7 +52,7 @@ pub(crate) const MAX_COMMIT_MESSAGE: usize = 4096;
 
 /// Trims a commit message; an empty one means none. Refuses control characters other than
 /// line breaks and tabs, and messages over [`MAX_COMMIT_MESSAGE`] bytes.
-pub(crate) fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
+pub fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
     let Some(message) = message
         .as_deref()
         .map(str::trim)
@@ -77,7 +77,7 @@ pub(crate) fn commit_message(message: Option<String>) -> ServerResult<Option<Str
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_create_metadata(
+pub async fn run_create_metadata(
     state: &ServerState,
     auth: &AuthContext,
     extras: PolicyRequestExtras,
@@ -116,7 +116,7 @@ pub(crate) async fn run_create_metadata(
         })
 }
 
-pub(crate) fn map_references_response(
+pub fn map_references_response(
     execution: MetadataReferencesExecution,
 ) -> MetadataReferencesResponse {
     MetadataReferencesResponse {
@@ -141,13 +141,13 @@ fn map_reference_entry(entry: MetadataReferenceEntry) -> MetadataReferenceItem {
     }
 }
 
-pub(crate) fn parse_document_id(document_id: &str) -> ServerResult<Ulid> {
+pub fn parse_document_id(document_id: &str) -> ServerResult<Ulid> {
     MetaResourceId::parse(document_id)
         .map(|id| id.as_ulid())
         .map_err(|_| ServerError::BadRequest)
 }
 
-pub(crate) async fn run_document_list(
+pub async fn run_document_list(
     state: &ServerState,
     auth: Option<AuthContext>,
     query: ListMetadataQuery,
@@ -224,7 +224,7 @@ fn format_timestamp_ms(timestamp_ms: u64) -> String {
 }
 
 /// The crate or entity with objects of local distributed member buckets named by global id.
-pub(crate) async fn with_global_ids(state: &ServerState, value: &Value) -> ServerResult<Value> {
+pub async fn with_global_ids(state: &ServerState, value: &Value) -> ServerResult<Value> {
     use aruna_ops_data::metadata::global_entries::NormalizeEntriesOperation;
     let (realm_id, node_id) = (state.get_realm_id(), state.get_node_id());
     let normalize = NormalizeEntriesOperation::new(realm_id, node_id, value.clone());
@@ -234,7 +234,7 @@ pub(crate) async fn with_global_ids(state: &ServerState, value: &Value) -> Serve
     Ok(value)
 }
 
-pub(crate) fn serialize_jsonld_object(value: &Value) -> ServerResult<String> {
+pub fn serialize_jsonld_object(value: &Value) -> ServerResult<String> {
     if !value.is_object() {
         return Err(ServerError::BadRequest);
     }
@@ -300,7 +300,7 @@ impl From<UpdateDocumentError> for ServerError {
 }
 /// The caller's own bearer token, carried to the holder a write is forwarded to
 /// so it re-runs the same permission checks under the same authority.
-pub(crate) fn forwarded_auth_token(
+pub fn forwarded_auth_token(
     bearer_token: Option<ValidatedBearer>,
 ) -> ServerResult<Option<aruna_core::metadata::AuthToken>> {
     forwarded_bearer(bearer_token_string(bearer_token).as_deref()).map_err(ServerError::from)
@@ -347,7 +347,7 @@ impl From<MetadataApiError> for ServerError {
     }
 }
 
-pub(crate) fn map_query_mode(mode: Option<MetadataQueryMode>) -> Option<ApiQueryMode> {
+pub fn map_query_mode(mode: Option<MetadataQueryMode>) -> Option<ApiQueryMode> {
     mode.map(|mode| match mode {
         MetadataQueryMode::Local => ApiQueryMode::Local,
         MetadataQueryMode::Distributed => ApiQueryMode::Distributed,
@@ -358,7 +358,7 @@ pub fn bearer_token_string(bearer_token: Option<ValidatedBearer>) -> Option<Stri
     bearer_token.map(|carrier| carrier.as_str().to_string())
 }
 
-pub(crate) async fn ensure_metadata_scope(
+pub async fn ensure_metadata_scope(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,
@@ -385,7 +385,7 @@ async fn ensure_record_writable(
 }
 
 /// A restricted writer may name only objects it can read, since the ARC links them as the author.
-pub(crate) async fn ensure_readable_files(
+pub async fn ensure_readable_files(
     state: &ServerState,
     auth: &AuthContext,
     entities: &[serde_json::Value],
@@ -402,7 +402,7 @@ pub(crate) async fn ensure_readable_files(
 }
 
 /// The entities of a crate, or the single entity a route adds.
-pub(crate) fn crate_entities(value: &serde_json::Value) -> Vec<serde_json::Value> {
+pub fn crate_entities(value: &serde_json::Value) -> Vec<serde_json::Value> {
     match value["@graph"].as_array() {
         Some(graph) => graph.clone(),
         None => vec![value.clone()],
@@ -438,7 +438,7 @@ async fn ensure_device_owner(state: &ServerState, auth: &AuthContext) -> ServerR
     }
 }
 
-pub(crate) async fn local_write_record(
+pub async fn local_write_record(
     state: &ServerState,
     auth: &AuthContext,
     document_id: Ulid,
@@ -479,7 +479,7 @@ async fn ensure_permission(
     crate::auth::ensure_permission(state, &auth, path, required_permission).await
 }
 
-pub(crate) async fn load_document_record(
+pub async fn load_document_record(
     state: &ServerState,
     document_id: Ulid,
 ) -> ServerResult<MetadataRegistryRecord> {
@@ -493,7 +493,7 @@ pub(crate) async fn load_document_record(
 }
 type ReadError = aruna_core::errors::StorageReadError;
 
-pub(crate) fn map_export_view(view: &MetadataRoCrateView) -> OperationMetadataRoCrateExportView {
+pub fn map_export_view(view: &MetadataRoCrateView) -> OperationMetadataRoCrateExportView {
     match view {
         MetadataRoCrateView::Full => OperationMetadataRoCrateExportView::Full,
         MetadataRoCrateView::Summary => OperationMetadataRoCrateExportView::Summary,
@@ -502,7 +502,7 @@ pub(crate) fn map_export_view(view: &MetadataRoCrateView) -> OperationMetadataRo
     }
 }
 
-pub(crate) fn map_export_response(
+pub fn map_export_response(
     export: ExportMetadataResult,
     params: &RoCrateExportParams,
     view: MetadataRoCrateView,
@@ -656,7 +656,7 @@ fn rewrite_identifier_value(
     }
 }
 
-pub(crate) fn map_query_results(
+pub fn map_query_results(
     results: MetadataQueryResults,
     fanout_stats: MetadataFanoutStats,
 ) -> ServerResult<MetadataQueryResponse> {
@@ -686,7 +686,7 @@ pub(crate) fn map_query_results(
     })
 }
 
-pub(crate) fn map_search_hit(hit: MetadataSearchHit) -> SearchHitResponse {
+pub fn map_search_hit(hit: MetadataSearchHit) -> SearchHitResponse {
     SearchHitResponse {
         document_id: hit.document_id,
         group_id: hit.group_id,

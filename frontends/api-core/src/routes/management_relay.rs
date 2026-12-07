@@ -2,14 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::error::ServerError;
-use crate::routes::assistant::PROXY_BODY_LIMIT;
+use crate::auth::{ensure_permission, require_unrestricted_auth};
+use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::id::NodeId;
 use aruna_core::member_read::MemberMethod;
+use aruna_core::plugins::{MAX_ARTIFACT, MemoryPermit};
 use aruna_core::structs::central_assistant::SESSION_HEADER;
-use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::identity::auth::{AuthContext, Permission};
+use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_data::s3::object::member::rest;
+use aruna_ops_work::plugins::copies::ReserveMemory;
 use aruna_ops_work::relay::call::{
     NodeCall, RawHeader, RelayFailure, RelayReply, StartCallOperation,
 };
@@ -38,18 +41,22 @@ pub const RELAY_HOP_HEADER: HeaderName = HeaderName::from_static(rest::RELAY_HOP
 
 /// Realm membership changes rarely, so the resolved targets are reused inside
 /// this window instead of re-reading realm state per request.
-const MANAGEMENT_URL_TTL: Duration = Duration::from_secs(60);
+/// The largest assistant proxy body a node reads or relays.
+pub const PROXY_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+pub const MANAGEMENT_URL_TTL: Duration = Duration::from_secs(60);
 
 /// Management api urls this node last resolved, and when.
 #[derive(Debug, Default)]
 pub struct ManagementUrlCache {
-    urls: Vec<String>,
+    /// The management nodes' API URLs, as last read.
+    pub urls: Vec<String>,
     refreshed_at: Option<Instant>,
     /// Targets whose last connect failed, and when; they are tried last while fresh.
-    failed: BTreeMap<String, Instant>,
+    pub failed: BTreeMap<String, Instant>,
 }
 
-pub(crate) async fn relay_middleware(
+pub async fn relay_middleware(
     State(state): State<Arc<ServerState>>,
     request: Request,
     next: Next,
@@ -97,7 +104,7 @@ pub(crate) async fn relay_middleware(
 }
 
 /// The hop header a call came with, empty when it has none or it is no text.
-pub(crate) fn passed_text(headers: &HeaderMap) -> &str {
+pub fn passed_text(headers: &HeaderMap) -> &str {
     headers
         .get(RELAY_HOP_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -131,7 +138,7 @@ fn original_uri(request: &Request) -> Uri {
 }
 
 /// Sets `headers` on `response`, replacing what it holds under the same names.
-pub(crate) fn add_headers(response: &mut Response, headers: &[(String, String)]) {
+pub fn add_headers(response: &mut Response, headers: &[(String, String)]) {
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes());
         if let (Ok(name), Ok(value)) = (name, HeaderValue::from_str(value)) {
@@ -140,7 +147,7 @@ pub(crate) fn add_headers(response: &mut Response, headers: &[(String, String)])
     }
 }
 
-pub(crate) fn reply_status(reply: &RelayReply) -> StatusCode {
+pub fn reply_status(reply: &RelayReply) -> StatusCode {
     StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY)
 }
 
@@ -230,7 +237,7 @@ async fn relay(
             .get::<Option<AuthContext>>()
             .cloned()
             .flatten();
-        match crate::routes::plugins::read_upload(state, auth, request).await {
+        match read_upload(state, auth, request).await {
             Ok((_, body, memory)) => {
                 _memory = Some(memory);
                 body
@@ -265,7 +272,7 @@ async fn relay(
 
 /// Passes a call once to one named node, such as the receiver of a plugin install, and its
 /// answer back. A node without a published address or a call that would circle is refused.
-pub(crate) async fn relay_to_node(
+pub async fn relay_to_node(
     state: &Arc<ServerState>,
     node: NodeId,
     method: Method,
@@ -306,7 +313,7 @@ pub(crate) async fn relay_to_node(
 }
 
 /// Targets with a fresh failure move last; the order is kept otherwise.
-fn healthy_first(mut targets: Vec<String>, failed: &BTreeMap<String, Instant>) -> Vec<String> {
+pub fn healthy_first(mut targets: Vec<String>, failed: &BTreeMap<String, Instant>) -> Vec<String> {
     targets.sort_by_key(|target| is_fresh(failed.get(target).copied()));
     targets
 }
@@ -367,10 +374,35 @@ fn is_fresh(refreshed_at: Option<Instant>) -> bool {
     refreshed_at.is_some_and(|refreshed_at| refreshed_at.elapsed() < MANAGEMENT_URL_TTL)
 }
 
-#[cfg(test)]
-#[path = "management_relay_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "relay_routes_tests.rs"]
-mod test_routes;
+/// Reads an artifact upload only after the caller may publish and this node reserved memory for
+/// it; the permit is held until the caller drops it, also when the request is cancelled.
+pub async fn read_upload(
+    state: &ServerState,
+    auth: Option<AuthContext>,
+    request: Request,
+) -> ServerResult<(AuthContext, Bytes, MemoryPermit)> {
+    let auth = require_unrestricted_auth(state, auth)?;
+    // Request policies live at this boundary; the operation only checks roles.
+    let path = policy_admin_path(state.get_realm_id());
+    ensure_permission(state, &auth, path, Permission::WRITE).await?;
+    let too_large =
+        || ServerError::PayloadTooLarge(format!("the artifact exceeds {} MiB", MAX_ARTIFACT >> 20));
+    let declared = (request.headers().get(header::CONTENT_LENGTH))
+        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
+    if declared.is_some_and(|length| length > MAX_ARTIFACT) {
+        return Err(too_large());
+    }
+    let busy = || {
+        ServerError::ServiceUnavailableReason(
+            "artifact uploads use this node's memory; retry later".into(),
+        )
+    };
+    let reserve = ReserveMemory::new(declared.unwrap_or(MAX_ARTIFACT) as u64);
+    let reserved = drive(reserve, state.get_ctx().as_ref()).await;
+    let memory = reserved.ok().flatten().ok_or_else(busy)?;
+    let limit = declared.unwrap_or(MAX_ARTIFACT);
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| too_large())?;
+    Ok((auth, body, memory))
+}

@@ -4,7 +4,6 @@
 
 use crate::auth::{OidcTokenSelector, OidcValidator};
 use crate::error::OidcError;
-use crate::openapi::ApiDoc;
 use crate::routes::management_relay::ManagementUrlCache;
 use aruna_core::auth::{ADMIN_CLAIMED_KEY, REALMS_LIST_KEY};
 use aruna_core::credential_encryption::CredentialEncryptionKey;
@@ -50,9 +49,8 @@ use std::time::{Instant, SystemTime};
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-use utoipa_swagger_ui::SwaggerUi;
 
-pub(crate) const ROCRATE_UPLOAD_SLOTS: usize = 32;
+pub const ROCRATE_UPLOAD_SLOTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimInitialOutcome {
@@ -188,7 +186,7 @@ struct Interfaces {
     // Present only on a user node: the owner's local wipe latch.
     device_wipe: Option<Arc<DeviceWipe>>,
     // Present when ARUNA_VFS_SMB_TUNNEL is enabled on this node.
-    smb_tunnel: Option<Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>>,
+    smb_tunnel: Option<Arc<dyn SmbTunnel>>,
 }
 
 /// Outbound assistant provider connections. The client is built once with its
@@ -225,8 +223,8 @@ pub struct ServerState {
     /// Applet hosting and building on this node; both off unless configured.
     applets: Arc<aruna_core::applet::settings::AppletSettings>,
     started: (SystemTime, Instant),
-    archive_links: Arc<crate::routes::storage::archive::ArchiveLinks>,
-    signin_codes: Arc<crate::routes::applets::signin::SigninCodes>,
+    archive_links: Arc<crate::download::ArchiveLinks>,
+    signin_codes: Arc<SigninCodes>,
     /// The digest-pinned node image `aruna query-job` runs from; query jobs need it.
     query_image: Option<String>,
 }
@@ -299,8 +297,7 @@ impl ServerState {
             .as_ref()
             .map(|net| net.credential_encryption_key())
             .unwrap_or_else(|| CredentialEncryptionKey::derive(&rand::random()));
-        let assistant_client =
-            crate::routes::assistant::egress::outbound_client(&node_capabilities);
+        let assistant_client = crate::egress::outbound_client(&node_capabilities);
         let download_slots = driver_ctx
             .net_handle
             .as_ref()
@@ -378,15 +375,12 @@ impl ServerState {
         self.interfaces.device_wipe.as_ref()
     }
 
-    pub fn with_smb_tunnel(
-        mut self,
-        tunnel: Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>,
-    ) -> Self {
+    pub fn with_smb_tunnel(mut self, tunnel: Arc<dyn SmbTunnel>) -> Self {
         self.interfaces.smb_tunnel = Some(tunnel);
         self
     }
 
-    pub fn smb_tunnel(&self) -> Option<&Arc<dyn crate::routes::storage::vfs_tunnel::SmbTunnel>> {
+    pub fn smb_tunnel(&self) -> Option<&Arc<dyn SmbTunnel>> {
         self.interfaces.smb_tunnel.as_ref()
     }
 
@@ -434,11 +428,11 @@ impl ServerState {
     }
 
     /// The unredeemed archive download links of this node.
-    pub(crate) fn signin_codes(&self) -> &crate::routes::applets::signin::SigninCodes {
+    pub fn signin_codes(&self) -> &SigninCodes {
         &self.signin_codes
     }
 
-    pub(crate) fn archive_links(&self) -> &crate::routes::storage::archive::ArchiveLinks {
+    pub fn archive_links(&self) -> &crate::download::ArchiveLinks {
         &self.archive_links
     }
 
@@ -446,7 +440,7 @@ impl ServerState {
         &self.limits.rate_limits
     }
 
-    pub(crate) fn try_rocrate_slot(&self) -> Option<OwnedSemaphorePermit> {
+    pub fn try_rocrate_slot(&self) -> Option<OwnedSemaphorePermit> {
         self.limits
             .rocrate_upload_slots
             .clone()
@@ -534,7 +528,7 @@ impl ServerState {
         self.assistant.client.as_ref()
     }
 
-    pub(crate) async fn chatgpt_lock(&self, provider_id: &str) -> Arc<Mutex<()>> {
+    pub async fn chatgpt_lock(&self, provider_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.assistant.chatgpt_refresh_locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(provider_id).and_then(Weak::upgrade) {
@@ -553,8 +547,8 @@ impl ServerState {
         &self.assistant.chatgpt_base_url
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_chatgpt_urls(mut self, issuer: String, base_url: String) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn with_chatgpt_urls(mut self, issuer: String, base_url: String) -> Self {
         self.assistant.chatgpt_issuer = issuer;
         self.assistant.chatgpt_base_url = base_url;
         self
@@ -677,7 +671,7 @@ impl ServerState {
         )
     }
 
-    pub(crate) fn management_url_cache(&self) -> &Arc<RwLock<ManagementUrlCache>> {
+    pub fn management_url_cache(&self) -> &Arc<RwLock<ManagementUrlCache>> {
         &self.interfaces.management_urls
     }
 
@@ -813,12 +807,6 @@ async fn save_state<T: Serialize>(driver_ctx: &DriverContext, key: &[u8], value:
     }
 }
 
-/// Creates Swagger UI for the REST/Admin and S3 OpenAPI specifications.
-/// Serves them at `/api-docs/openapi.json` and `/api-docs/s3-openapi.json`.
-pub fn swagger_ui() -> SwaggerUi {
-    SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi())
-}
-
 impl RestInterfaceRuntime {
     pub fn from_bind_address(bind_address: SocketAddr, public_url: Option<&str>) -> Self {
         let base_url = client_host_url(public_url.unwrap_or_default(), bind_address);
@@ -829,6 +817,69 @@ impl RestInterfaceRuntime {
             swagger_ui_url: format!("{base_url}/swagger-ui"),
             base_url,
         }
+    }
+}
+
+/// Refusal of a tunneled SMB stream before the WebSocket upgrade completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmbTunnelError {
+    Limit,
+    Stopped,
+}
+
+/// Accepts one upgraded byte stream into the node's embedded SMB server.
+pub trait SmbTunnel: Send + Sync + std::fmt::Debug {
+    fn try_serve(
+        &self,
+        stream: tokio::io::DuplexStream,
+        peer: std::net::IpAddr,
+        read_only: bool,
+    ) -> Result<tokio::task::JoinHandle<()>, SmbTunnelError>;
+}
+
+/// Codes minted on this node, redeemed here once; a restart drops them, which only means
+/// signing in again.
+#[derive(Default)]
+pub struct SigninCodes {
+    table: std::sync::Mutex<HashMap<String, PendingCode>>,
+}
+
+/// A minted sign-in code waiting for its one redemption.
+pub struct PendingCode {
+    pub applet_id: ulid::Ulid,
+    pub host: String,
+    pub user: AuthContext,
+    pub preview: bool,
+    pub expires: Instant,
+}
+
+// Shows only how many codes wait, never a code.
+impl std::fmt::Debug for SigninCodes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let waiting = self
+            .table
+            .lock()
+            .map(|table| table.len())
+            .unwrap_or_default();
+        formatter
+            .debug_struct("SigninCodes")
+            .field("waiting", &waiting)
+            .finish()
+    }
+}
+
+impl SigninCodes {
+    pub fn insert(&self, code: String, pending: PendingCode) {
+        if let Ok(mut table) = self.table.lock() {
+            let now = Instant::now();
+            table.retain(|_, entry| entry.expires > now);
+            table.insert(code, pending);
+        }
+    }
+
+    pub fn take(&self, code: &str) -> Option<PendingCode> {
+        let entry = self.table.lock().ok()?.remove(code)?;
+        (entry.expires > Instant::now()).then_some(entry)
     }
 }
 

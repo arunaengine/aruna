@@ -3,16 +3,19 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::compute::{SecretBytes, SharedSecret};
+use aruna_core::structs::storage::blob::ensure_confined_path;
 use axum::extract::Request;
 use axum::middleware::Next;
 use axum::response::Response;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use s3s::{S3Result, s3_error};
+use std::path::Path;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
-pub(crate) struct ObjectKey(pub Result<Option<SharedSecret>, ()>);
+pub struct ObjectKey(pub Result<Option<SharedSecret>, ()>);
 
-pub(crate) async fn middleware(mut request: Request, next: Next) -> Response {
+pub async fn middleware(mut request: Request, next: Next) -> Response {
     let count = request
         .headers()
         .get_all("x-aruna-object-key")
@@ -40,6 +43,48 @@ pub(crate) async fn middleware(mut request: Request, next: Next) -> Response {
     };
     request.extensions_mut().insert(ObjectKey(key));
     next.run(request).await
+}
+
+/// Refuses an empty object key or one that leaves its bucket.
+pub fn validate_object_key(key: &str) -> S3Result<()> {
+    if key.is_empty() {
+        return Err(s3_error!(InvalidArgument, "Object key must not be empty"));
+    }
+
+    ensure_confined_path(Path::new(key))
+        .map_err(|err| s3_error!(InvalidArgument, "{}", err.to_string()))
+}
+
+/// Names the first bucket-naming rule `name` violates, mirroring the rules the
+/// S3 framework enforces at path parse time so the node can answer with a
+/// reason instead of a bare `InvalidBucketName` code.
+pub fn bucket_name_reason(name: &str) -> Option<&'static str> {
+    if name.len() < 3 {
+        return Some("Bucket names must contain at least 3 characters.");
+    }
+    if name.len() > 63 {
+        return Some("Bucket names must contain at most 63 characters.");
+    }
+    if !name.bytes().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
+    }) {
+        return Some("Bucket names may only contain lowercase letters, digits, dots and dashes.");
+    }
+    let ends_alphanumeric =
+        |byte: Option<u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric());
+    if !ends_alphanumeric(name.bytes().next()) || !ends_alphanumeric(name.bytes().next_back()) {
+        return Some("Bucket names must start and end with a letter or a digit.");
+    }
+    if name.contains("..") {
+        return Some("Bucket names must not contain two dots in a row.");
+    }
+    if name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some("Bucket names must not look like an IP address.");
+    }
+    if name.starts_with("xn--") {
+        return Some("Bucket names must not start with xn--.");
+    }
+    None
 }
 
 #[cfg(test)]

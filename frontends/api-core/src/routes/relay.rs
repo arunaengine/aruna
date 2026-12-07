@@ -33,18 +33,18 @@ use crate::routes::management_relay::RELAY_HOP_HEADER;
 use crate::server::state::ServerState;
 
 /// The distributed bucket a relayed request is meant for; its target refuses another bucket.
-pub(crate) const RELAY_SET_HEADER: &str = "x-aruna-relay-set";
+pub const RELAY_SET_HEADER: &str = "x-aruna-relay-set";
 
 /// The coordinator a REST write goes to when this node does not coordinate the key's range.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RestForward {
+pub struct RestForward {
     pub set_id: Ulid,
     pub range_id: Ulid,
     pub node_id: NodeId,
 }
 
 /// One REST read of a key that another member may have to answer.
-pub(crate) struct RestRead<'a> {
+pub struct RestRead<'a> {
     pub info: &'a BucketInfo,
     pub key: &'a str,
     pub headers: &'a HeaderMap,
@@ -54,7 +54,7 @@ pub(crate) struct RestRead<'a> {
 
 /// Refuses a relayed request when the local bucket of the name is not the member of the
 /// distributed bucket the relaying node meant, for example after it was deleted and recreated.
-pub(crate) fn relayed_set(bucket: &BucketInfo, headers: &HeaderMap) -> ServerResult<()> {
+pub fn relayed_set(bucket: &BucketInfo, headers: &HeaderMap) -> ServerResult<()> {
     let named = headers.get(RELAY_SET_HEADER).map(|value| value.to_str());
     let bound = bucket.distribution.as_ref().map(|binding| binding.set_id);
     let relayed = headers.contains_key(RELAY_HOP_HEADER);
@@ -72,7 +72,7 @@ pub(crate) fn relayed_set(bucket: &BucketInfo, headers: &HeaderMap) -> ServerRes
 
 /// The coordinator a REST write to `key` goes to, or `None` when this node writes it. A request
 /// another node already relayed is never relayed again.
-pub(crate) async fn rest_target(
+pub async fn rest_target(
     state: &ServerState,
     bucket: &BucketInfo,
     key: &str,
@@ -95,14 +95,14 @@ pub(crate) async fn rest_target(
 }
 
 /// `route` with the query `pairs`, for a holder.
-pub(crate) fn query_path(route: &str, pairs: &[(&str, &str)]) -> String {
+pub fn query_path(route: &str, pairs: &[(&str, &str)]) -> String {
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     query.extend_pairs(pairs);
     format!("{route}?{}", query.finish())
 }
 
 /// 404 from a copy that answered for range `range_id` while its coordinator could not.
-pub(crate) fn stale_miss(range_id: Ulid) -> ServerError {
+pub fn stale_miss(range_id: Ulid) -> ServerError {
     ServerError::Refused(
         StatusCode::NOT_FOUND,
         "stale_not_found",
@@ -180,7 +180,7 @@ fn rest_read(
 
 /// The answer of the member that keeps `read`'s key, or `None` when this node answers it. A
 /// relayed read stays here.
-pub(crate) async fn holder_json<T: DeserializeOwned>(
+pub async fn holder_json<T: DeserializeOwned>(
     state: &ServerState,
     read: &RestRead<'_>,
 ) -> ServerResult<Option<T>> {
@@ -193,7 +193,7 @@ pub(crate) async fn holder_json<T: DeserializeOwned>(
 
 /// The coordinator's answer after a local copy missed the key, as a copy may lag behind it;
 /// `None` when this node coordinates the range or the read was relayed here.
-pub(crate) async fn missed_json<T: DeserializeOwned>(
+pub async fn missed_json<T: DeserializeOwned>(
     state: &ServerState,
     read: &RestRead<'_>,
 ) -> ServerResult<Option<T>> {
@@ -215,7 +215,7 @@ async fn decoded_read<T: DeserializeOwned>(
 
 /// Streams the answer of the member that keeps `read`'s key with `sent` headers, keeping its
 /// status, content headers and body; `None` when this node answers it.
-pub(crate) async fn holder_stream(
+pub async fn holder_stream(
     state: &ServerState,
     read: &RestRead<'_>,
     sent: &HeaderMap,
@@ -228,7 +228,7 @@ pub(crate) async fn holder_stream(
 }
 
 /// Like [`holder_stream`], at the coordinator after a local copy missed the key.
-pub(crate) async fn missed_stream(
+pub async fn missed_stream(
     state: &ServerState,
     read: &RestRead<'_>,
     sent: &HeaderMap,
@@ -296,7 +296,7 @@ fn refused(node_id: NodeId, status: StatusCode, message: String) -> ServerError 
 }
 
 /// The url of `path` on a node's published api base, which may already carry the nest.
-pub(crate) fn relay_url(base: &str, path: &str) -> String {
+pub fn relay_url(base: &str, path: &str) -> String {
     rest_url(base, path)
 }
 
@@ -322,7 +322,7 @@ async fn decoded<T: DeserializeOwned>(
 }
 
 /// Sends the same JSON request to `path` on the coordinator and decodes its answer.
-pub(crate) async fn relay_json<T: DeserializeOwned>(
+pub async fn relay_json<T: DeserializeOwned>(
     state: &ServerState,
     forward: &RestForward,
     path: &str,
@@ -333,7 +333,7 @@ pub(crate) async fn relay_json<T: DeserializeOwned>(
 }
 
 /// [`relay_json`] with `headers` added to the request.
-pub(crate) async fn relay_json_with<T: DeserializeOwned>(
+pub async fn relay_json_with<T: DeserializeOwned>(
     state: &ServerState,
     forward: &RestForward,
     path: &str,
@@ -372,7 +372,7 @@ fn refusal_of(forward: &RestForward, status: u16, body: &str) -> ServerError {
 /// Sends a GET of `path` with `sent` headers to the forward's node with the caller's bearer
 /// token and decodes its answer; `None` when the node did not answer, so the caller may ask
 /// another holder.
-pub(crate) async fn relay_get<T: DeserializeOwned>(
+pub async fn relay_get<T: DeserializeOwned>(
     state: &ServerState,
     forward: &RestForward,
     path: &str,
@@ -398,7 +398,7 @@ pub(crate) async fn relay_get<T: DeserializeOwned>(
 
 /// Asks `node_id` itself for the JSON answer of `path` before `deadline`, marked with the node
 /// header so the target answers for its own records and never directs the read on.
-pub(crate) async fn node_read<T: DeserializeOwned>(
+pub async fn node_read<T: DeserializeOwned>(
     state: &ServerState,
     node_id: NodeId,
     path: &str,
@@ -436,7 +436,7 @@ pub(crate) async fn node_read<T: DeserializeOwned>(
 
 /// Whether a node-directed read reached its target: `Ok(true)` when it names this node,
 /// `Ok(false)` when the request carries no node header, and a refusal for another node.
-pub(crate) fn node_directed(state: &ServerState, headers: &HeaderMap) -> ServerResult<bool> {
+pub fn node_directed(state: &ServerState, headers: &HeaderMap) -> ServerResult<bool> {
     let Some(named) = headers.get(RELAY_NODE_HEADER) else {
         return Ok(false);
     };
@@ -544,7 +544,3 @@ mod tests {
         assert!(message.contains("degraded"));
     }
 }
-
-#[cfg(test)]
-#[path = "reads_tests.rs"]
-mod reads;

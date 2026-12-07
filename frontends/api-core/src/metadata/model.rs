@@ -4,11 +4,13 @@
 
 use super::format_timestamp_ms;
 use crate::error::{ProfileFindingResponse, ValidationViolationResponse};
-use crate::routes::git::location::StorageLocationRequest;
+use crate::error::{ServerError, ServerResult};
+use aruna_core::metadata::api::LinkDocument;
 use aruna_core::metadata::protocol::MetadataPathWinner;
 use aruna_core::metadata::{
     ProfileValidationCompleteness, ProfileValidationState, ProfileValidationStatus,
 };
+use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_ops_data::metadata::profile::validation::MetadataProfilePreview;
 use aruna_ops_data::metadata::public_preview::RestrictedFilesPreview;
@@ -126,7 +128,7 @@ impl From<MetadataProfilePreview> for ProfilePreviewResponse {
 }
 
 impl ProfilePreviewResponse {
-    pub(crate) fn set_restricted(&mut self, preview: RestrictedFilesPreview) {
+    pub fn set_restricted(&mut self, preview: RestrictedFilesPreview) {
         self.restricted_files_complete = Some(preview.complete);
         self.restricted_files = preview
             .files
@@ -790,6 +792,62 @@ impl DocumentListItem {
             created_at: format_timestamp_ms(record.created_at_ms),
             updated_at: format_timestamp_ms(record.updated_at_ms),
             rocrate_summary,
+        }
+    }
+}
+
+/// A chosen storage location. The prefix is normalized: no leading `/`, one trailing `/`.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StorageLocationRequest {
+    pub bucket: String,
+    pub prefix: String,
+}
+
+impl StorageLocationRequest {
+    /// The checked location, or 400 with the rule the input breaks.
+    pub fn location(&self) -> ServerResult<DatasetLocation> {
+        DatasetLocation::new(&self.bucket, &self.prefix)
+            .map_err(|error| ServerError::BadRequestMessage(error.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DataLinkHit {
+    /// The identifier as the dataset names it, in URL or ARN form.
+    pub id: String,
+    /// A linked part: the dataset's files include everything under it.
+    pub part: bool,
+    pub subject_iris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DataLinkDocument {
+    pub document_id: String,
+    pub group_id: String,
+    pub document_path: String,
+    pub graph_iri: String,
+    pub title: Option<String>,
+    pub links: Vec<DataLinkHit>,
+}
+
+impl From<LinkDocument> for DataLinkDocument {
+    fn from(document: LinkDocument) -> Self {
+        Self {
+            document_id: document.document_id.to_string(),
+            group_id: document.group_id,
+            document_path: document.document_path,
+            graph_iri: document.graph_iri,
+            title: document.title,
+            links: document
+                .links
+                .into_iter()
+                .map(|link| DataLinkHit {
+                    id: link.id,
+                    part: link.part,
+                    subject_iris: link.subject_iris,
+                })
+                .collect(),
         }
     }
 }

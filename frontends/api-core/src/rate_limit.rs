@@ -6,7 +6,7 @@ use crate::error::ErrorResponse;
 use crate::forwarded::client_ip;
 use crate::server::state::ServerState;
 use aruna_admission::RateLimits;
-pub(crate) use aruna_admission::{LocalKey, LocalLease, LocalPermit};
+pub use aruna_admission::{LocalKey, LocalLease, LocalPermit};
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::user::id::UserId;
 use axum::body::Body;
@@ -55,13 +55,13 @@ impl ApiRateLimits {
         &self.shared
     }
 
-    pub(crate) fn try_acquire_local(&self, key: LocalKey) -> Option<LocalPermit> {
+    pub fn try_acquire_local(&self, key: LocalKey) -> Option<LocalPermit> {
         self.shared.try_acquire_local(key)
     }
 
     /// Tight quotas for tests that must observe a denial quickly.
-    #[cfg(test)]
-    pub(crate) fn for_test(burst: u32) -> Self {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn for_test(burst: u32) -> Self {
         Self::new(60, burst, 60, burst)
     }
 
