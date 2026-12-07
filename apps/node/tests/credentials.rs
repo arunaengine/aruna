@@ -410,7 +410,7 @@ async fn credential_outlives_session() -> TestResult<()> {
     let floor = SystemTime::now() + Duration::from_secs(MONTH_SECS - 3_600);
     assert!(stored.expiry > floor, "a 24 hour session keeps the 30 days");
 
-    let short = sign_token(&seed, seed.user_id, None, 15)?;
+    let short = sign_token(&seed, seed.user_id, None, 5)?;
     let keys = post_lifetime(&seed.base_url, &short, &group_id, None).await?;
     let stored = get_user_access(context, &keys.access_key_id).await?;
     assert_eq!(stored.expiry, never_expiry(), "no lifetime means no expiry");
