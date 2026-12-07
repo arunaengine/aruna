@@ -1,0 +1,557 @@
+//! Tests that old job families are deleted, launches never alias and unreadable specs are refused.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use crate::explorer::ExplorerError;
+use crate::migrate::tests::{read, write};
+use crate::migrate::{MigrateOutput, migrate_output};
+use aruna::tasks::runner::recover_stale_jobs;
+use aruna_core::compute::ExecutionTargetId;
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces::{
+    ACTIVE_USER_KEYSPACE, FAMILY_ALIAS_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, FAMILY_RECORD_KEYSPACE,
+    JOB_INDEX_KEYSPACE, JOB_KEYSPACE, JOB_RESERVATION_KEYSPACE, RUN_CRATE_KEYSPACE,
+    SCHEDULE_INDEX_KEYSPACE, WITNESS_DEADLINE_KEYSPACE,
+};
+use aruna_core::structs::execution::job::family::{
+    EffectiveResources, ExecutionReceipt, JobAdmissionRecord, JobFamilyId, JobFamilyRecord,
+    JobRecordEnvelope, JobRecordKey, JobRecordKind, JobRetryPolicy, LaunchIntent, SubmissionClaim,
+    SubmissionId,
+};
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::job::input::{ExecutionSpec, JobPayload};
+use aruna_core::structs::execution::job::local::{JobRecord, RunCrateStatus};
+use aruna_core::structs::execution::job::rows::job_insert_entries;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::placement::policy::PlacementPolicyRef;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::types::GroupId;
+use aruna_core::user::id::UserId;
+use aruna_ops_work::jobs::store::list_jobs::ListJobsOperation;
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_runner::jobs::runtime::JobsRuntime;
+use aruna_storage::storage::worker::FjallStorage;
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+use tempfile::tempdir;
+use ulid::Ulid;
+
+const REALM: RealmId = RealmId([4u8; 32]);
+/// The family of every alpha.134 row below.
+const OLD: JobFamilyId = JobFamilyId {
+    submission_id: SubmissionId([2u8; 32]),
+    request_digest: [3u8; 32],
+};
+/// A current family that shares no row with the old one.
+const KEPT: JobFamilyId = JobFamilyId {
+    submission_id: SubmissionId([12u8; 32]),
+    request_digest: [13u8; 32],
+};
+
+/// `PlannedInput` as alpha.134 stored it.
+#[derive(Serialize)]
+struct OldPlanned {
+    destination_key: String,
+    version_id: Ulid,
+    blake3: [u8; 32],
+    bytes: u64,
+    policies: Vec<PlacementPolicyRef>,
+    source_node_id: Option<NodeId>,
+    transfer_ms: u64,
+    known_link: bool,
+}
+
+/// `LaunchIntent` as alpha.134 stored it, before input pages.
+#[derive(Serialize)]
+struct OldLaunch {
+    launch_id: Ulid,
+    submission_id: SubmissionId,
+    request_digest: [u8; 32],
+    job_id: JobId,
+    scheduler_node_id: NodeId,
+    scheduler_seq: u32,
+    witness_placement: PlacementRef,
+    holder_generation: u64,
+    target: OldTarget,
+    inputs: Vec<OldPlanned>,
+    output_policies: Vec<PlacementPolicyRef>,
+    plan_digest: [u8; 32],
+    spec_digest: [u8; 32],
+    created_at_ms: u64,
+}
+
+/// `ExecutionTargetId` as alpha.134 stored it, before the backend name.
+#[derive(Serialize)]
+struct OldTarget {
+    node_id: NodeId,
+    executor_kind: String,
+}
+
+/// `ExecutionSpec` as alpha.134 stored it: the current fields up to `collision_policy`.
+struct OldExecution(ExecutionSpec);
+
+impl Serialize for OldExecution {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let spec = &self.0;
+        let mut state = serializer.serialize_struct("ExecutionSpec", 16)?;
+        state.serialize_field("group_id", &spec.group_id)?;
+        state.serialize_field("name", &spec.name)?;
+        state.serialize_field("description", &spec.description)?;
+        state.serialize_field("tags", &spec.tags)?;
+        state.serialize_field("image", &spec.image)?;
+        state.serialize_field("entrypoint", &spec.entrypoint)?;
+        state.serialize_field("command", &spec.command)?;
+        state.serialize_field("workdir", &spec.workdir)?;
+        state.serialize_field("env", &spec.env)?;
+        state.serialize_field("resources", &spec.resources)?;
+        state.serialize_field("executor_constraint", &spec.executor_constraint)?;
+        state.serialize_field("inputs", &spec.inputs)?;
+        state.serialize_field("file_outputs", &spec.file_outputs)?;
+        state.serialize_field("workspace_outputs", &spec.workspace_outputs)?;
+        state.serialize_field("output_prefixes", &spec.output_prefixes)?;
+        state.serialize_field("collision_policy", &spec.collision_policy)?;
+        state.end()
+    }
+}
+
+/// `CapturedInput` as alpha.134 stored it.
+#[derive(Serialize)]
+struct OldInput {
+    destination_key: String,
+    source_node_id: NodeId,
+    version_id: Ulid,
+    blake3: [u8; 32],
+    bytes: u64,
+    policies: Vec<PlacementPolicyRef>,
+}
+
+/// `LogicalJobSpec` as alpha.134 stored it, before input pages.
+#[derive(Serialize)]
+struct OldSpec {
+    submission_id: SubmissionId,
+    job_id: JobId,
+    origin_node_id: NodeId,
+    ingress_node_id: NodeId,
+    realm_id: RealmId,
+    group_id: GroupId,
+    created_by: UserId,
+    created_at_ms: u64,
+    payload: OldExecution,
+    request_digest: [u8; 32],
+    spec_digest: [u8; 32],
+    resources: EffectiveResources,
+    retention_ms: u64,
+    retry: JobRetryPolicy,
+    admission: JobAdmissionRecord,
+    captured_inputs: Vec<OldInput>,
+    output_policies: Vec<PlacementPolicyRef>,
+    placement: PlacementRef,
+}
+
+/// `JobFamilyRecord` up to its launch variant; claims and budgets are never written here.
+#[derive(Serialize)]
+#[allow(dead_code)]
+enum OldRecord {
+    Spec(Box<OldSpec>),
+    Claim(()),
+    Budget(()),
+    Launch(Box<OldLaunch>),
+}
+
+#[derive(Serialize)]
+struct OldEnvelope {
+    realm_id: RealmId,
+    record: OldRecord,
+    published_by: NodeId,
+    signature: iroh::Signature,
+}
+
+fn secret() -> iroh::SecretKey {
+    iroh::SecretKey::from_bytes(&[7u8; 32])
+}
+
+fn user() -> UserId {
+    UserId::new(Ulid::from_bytes([11u8; 16]), REALM)
+}
+
+fn target() -> ExecutionTargetId {
+    ExecutionTargetId {
+        node_id: secret().public(),
+        backend: "kubernetes".to_string(),
+        executor_kind: "kubernetes".to_string(),
+    }
+}
+
+fn execution() -> ExecutionSpec {
+    ExecutionSpec {
+        group_id: Ulid::from_bytes([14u8; 16]),
+        name: None,
+        description: None,
+        tags: Default::default(),
+        image: "alpine".to_string(),
+        entrypoint: None,
+        command: vec!["true".to_string()],
+        workdir: None,
+        env: Default::default(),
+        resources: Default::default(),
+        executor_constraint: None,
+        inputs: Vec::new(),
+        file_outputs: Vec::new(),
+        workspace_outputs: Vec::new(),
+        output_prefixes: Vec::new(),
+        collision_policy: Default::default(),
+        backend: None,
+        target_node_id: None,
+        table_job: None,
+    }
+}
+
+fn old_launch(seed: u8) -> OldLaunch {
+    OldLaunch {
+        launch_id: Ulid::from_bytes([seed; 16]),
+        submission_id: OLD.submission_id,
+        request_digest: OLD.request_digest,
+        job_id: JobId::from_bytes([5u8; 16]),
+        scheduler_node_id: secret().public(),
+        scheduler_seq: 1,
+        witness_placement: PlacementRef::NIL,
+        holder_generation: 1,
+        target: OldTarget {
+            node_id: secret().public(),
+            executor_kind: "kubernetes".to_string(),
+        },
+        inputs: vec![OldPlanned {
+            destination_key: "inputs/table.csv".to_string(),
+            version_id: Ulid::from_bytes([6u8; 16]),
+            blake3: [7u8; 32],
+            bytes: 42,
+            policies: Vec::new(),
+            source_node_id: None,
+            transfer_ms: 0,
+            known_link: false,
+        }],
+        output_policies: Vec::new(),
+        plan_digest: [8u8; 32],
+        spec_digest: [9u8; 32],
+        created_at_ms: 1_000,
+    }
+}
+
+fn old_spec() -> OldSpec {
+    let resources = EffectiveResources {
+        cpu_cores: 1,
+        ram_bytes: 1024,
+        disk_bytes: 0,
+        max_walltime_ms: 60_000,
+        preemptible: false,
+        gpus: 0,
+    };
+    let group_id = Ulid::from_bytes([14u8; 16]);
+    let job_id = JobId::from_bytes([5u8; 16]);
+    OldSpec {
+        submission_id: OLD.submission_id,
+        job_id,
+        origin_node_id: secret().public(),
+        ingress_node_id: secret().public(),
+        realm_id: REALM,
+        group_id,
+        created_by: user(),
+        created_at_ms: 1_000,
+        payload: OldExecution(execution()),
+        request_digest: OLD.request_digest,
+        spec_digest: [9u8; 32],
+        resources,
+        retention_ms: 60_000,
+        retry: JobRetryPolicy {
+            launches_per_witness: 1,
+        },
+        admission: JobAdmissionRecord {
+            submission_id: OLD.submission_id,
+            request_digest: OLD.request_digest,
+            job_id,
+            group_id,
+            admitting_node_id: secret().public(),
+            membership_generation: 1,
+            resources,
+            admitted_at_ms: 1_000,
+        },
+        captured_inputs: vec![OldInput {
+            destination_key: "inputs/table.csv".to_string(),
+            source_node_id: secret().public(),
+            version_id: Ulid::from_bytes([6u8; 16]),
+            blake3: [7u8; 32],
+            bytes: 42,
+            policies: Vec::new(),
+        }],
+        output_policies: Vec::new(),
+        placement: PlacementRef::NIL,
+    }
+}
+
+fn old_envelope(record: OldRecord) -> OldEnvelope {
+    OldEnvelope {
+        realm_id: REALM,
+        record,
+        published_by: secret().public(),
+        signature: secret().sign(b"old"),
+    }
+}
+
+fn old_bytes(record: OldRecord) -> Vec<u8> {
+    postcard::to_allocvec(&old_envelope(record)).unwrap()
+}
+
+/// A launch in the current shape, which reads back unchanged.
+fn current_launch(spec_digest: [u8; 32], created_at_ms: u64) -> Vec<u8> {
+    let launch = LaunchIntent {
+        launch_id: Ulid::from_bytes([1u8; 16]),
+        submission_id: OLD.submission_id,
+        request_digest: OLD.request_digest,
+        job_id: JobId::from_bytes([5u8; 16]),
+        scheduler_node_id: secret().public(),
+        scheduler_seq: 1,
+        witness_placement: PlacementRef::NIL,
+        holder_generation: 1,
+        target: target(),
+        inputs: Vec::new(),
+        input_pages: None,
+        output_policies: Vec::new(),
+        plan_digest: [8u8; 32],
+        spec_digest,
+        created_at_ms,
+        config_clock: Default::default(),
+    };
+    signed(JobFamilyRecord::Launch(Box::new(launch)))
+}
+
+fn signed(record: JobFamilyRecord) -> Vec<u8> {
+    let envelope = JobRecordEnvelope::sign(REALM, record, &secret()).unwrap();
+    postcard::to_allocvec(&envelope).unwrap()
+}
+
+fn claim(family: JobFamilyId, job_id: JobId) -> Vec<u8> {
+    signed(JobFamilyRecord::Claim(SubmissionClaim {
+        submission_id: family.submission_id,
+        job_id,
+        request_digest: family.request_digest,
+        spec_digest: [9u8; 32],
+        committing_node_id: secret().public(),
+        accepted_at_ms: 2_000,
+    }))
+}
+
+fn receipt(physical_job_id: JobId, execution_id: Ulid, launch_digest: [u8; 32]) -> Vec<u8> {
+    let receipt = ExecutionReceipt {
+        execution_id,
+        physical_job_id,
+        launch_id: Ulid::from_bytes([1u8; 16]),
+        launch_digest,
+        submission_id: OLD.submission_id,
+        request_digest: OLD.request_digest,
+        job_id: JobId::from_bytes([5u8; 16]),
+        executor_node_id: secret().public(),
+        target: target(),
+        spec_digest: [9u8; 32],
+        membership_generation: 1,
+        subject_generation: 1,
+        subject_digest: [12u8; 32],
+        accepted_at_ms: 3_000,
+        config_clock: Default::default(),
+        config_generation: 0,
+        config_digest: [0u8; 32],
+    };
+    signed(JobFamilyRecord::Receipt(Box::new(receipt)))
+}
+
+/// The storage key of a record of `kind` in `family`.
+pub(crate) fn key(family: JobFamilyId, kind: JobRecordKind, seed: u8) -> Vec<u8> {
+    let key = JobRecordKey {
+        family,
+        kind,
+        subject: [seed; 32],
+        sequence: 0,
+    };
+    key.to_bytes().to_vec()
+}
+
+/// Stores a queued execution job with its index rows, as the node writes them.
+fn store_job(path: &Path, job_id: JobId) {
+    let record = JobRecord::new(
+        job_id,
+        JobPayload::Execution(execution()),
+        user(),
+        secret().public(),
+        1_000,
+        1_000,
+        None,
+    );
+    for (keyspace, key, value) in job_insert_entries(&record).unwrap() {
+        write(path, keyspace, vec![(key.as_ref(), value.to_vec())]);
+    }
+}
+
+/// Every keyspace an old family or its runs may hold rows in.
+const TOUCHED: [&str; 9] = [
+    FAMILY_RECORD_KEYSPACE,
+    FAMILY_ALIAS_KEYSPACE,
+    FAMILY_OUTBOX_KEYSPACE,
+    WITNESS_DEADLINE_KEYSPACE,
+    JOB_KEYSPACE,
+    JOB_INDEX_KEYSPACE,
+    SCHEDULE_INDEX_KEYSPACE,
+    ACTIVE_USER_KEYSPACE,
+    JOB_RESERVATION_KEYSPACE,
+];
+
+fn snapshot(path: &Path) -> BTreeMap<&'static str, BTreeMap<Vec<u8>, Vec<u8>>> {
+    TOUCHED
+        .iter()
+        .map(|name| (*name, read(path, name)))
+        .collect()
+}
+
+fn deleted(output: &MigrateOutput, keyspace: &str) -> usize {
+    output.old_runs_deleted.get(keyspace).copied().unwrap_or(0)
+}
+
+#[tokio::test]
+async fn deletes_old_families() {
+    // An alpha.134 spec and launch take their family, local jobs and execution; the alias
+    // stays with the tombstone. A current family, its job and the run crate stay, the node
+    // lists and recovers jobs from what is left, and a second run changes nothing.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let kept_job = JobId::from_bytes([21u8; 16]);
+    let kept_claim = key(KEPT, JobRecordKind::Claim, 21);
+    write(
+        &path,
+        FAMILY_RECORD_KEYSPACE,
+        vec![(&kept_claim, claim(KEPT, kept_job))],
+    );
+    let alias = [kept_job.to_bytes().as_slice(), &KEPT.to_bytes()].concat();
+    write(&path, FAMILY_ALIAS_KEYSPACE, vec![(&alias, vec![1])]);
+    store_job(&path, kept_job);
+    let (logical, physical) = (JobId::from_bytes([5u8; 16]), JobId::from_bytes([22u8; 16]));
+    let alias = [logical.to_bytes().as_slice(), &OLD.to_bytes()].concat();
+    write(&path, FAMILY_ALIAS_KEYSPACE, vec![(&alias, vec![1])]);
+    let kept = snapshot(&path);
+
+    let execution = Ulid::from_bytes([23u8; 16]);
+    let rows = [
+        (
+            key(OLD, JobRecordKind::Spec, 5),
+            old_bytes(OldRecord::Spec(Box::new(old_spec()))),
+        ),
+        (
+            key(OLD, JobRecordKind::Launch, 1),
+            old_bytes(OldRecord::Launch(Box::new(old_launch(1)))),
+        ),
+        (key(OLD, JobRecordKind::Claim, 5), claim(OLD, logical)),
+        (
+            key(OLD, JobRecordKind::Receipt, 23),
+            receipt(physical, execution, [10u8; 32]),
+        ),
+    ];
+    let rows = rows
+        .iter()
+        .map(|(key, value)| (key.as_slice(), value.clone()));
+    write(&path, FAMILY_RECORD_KEYSPACE, rows.collect());
+    let outbox = key(OLD, JobRecordKind::Claim, 5);
+    write(&path, FAMILY_OUTBOX_KEYSPACE, vec![(&outbox, vec![1])]);
+    let deadline = [7u64.to_be_bytes().as_slice(), &OLD.to_bytes()].concat();
+    write(&path, WITNESS_DEADLINE_KEYSPACE, vec![(&deadline, vec![1])]);
+    write(
+        &path,
+        JOB_RESERVATION_KEYSPACE,
+        vec![(&execution.to_bytes(), vec![1])],
+    );
+    let written = RunCrateStatus::Written {
+        resource: "crate".to_string(),
+    };
+    let crate_key = physical.to_bytes();
+    let crates = vec![(&crate_key[..], written.to_bytes().unwrap())];
+    write(&path, RUN_CRATE_KEYSPACE, crates);
+    store_job(&path, logical);
+    store_job(&path, physical);
+    let run_crate = read(&path, RUN_CRATE_KEYSPACE);
+
+    let output = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        (output.old_families_deleted, output.run_crates_kept),
+        (1, 1)
+    );
+    assert_eq!(output.families_tombstoned, 1);
+    assert_eq!(deleted(&output, FAMILY_RECORD_KEYSPACE), 4);
+    assert_eq!(deleted(&output, FAMILY_ALIAS_KEYSPACE), 0);
+    assert_eq!(deleted(&output, JOB_KEYSPACE), 2);
+    assert_eq!(deleted(&output, JOB_RESERVATION_KEYSPACE), 1);
+    assert_eq!(snapshot(&path), kept);
+    assert_eq!(read(&path, RUN_CRATE_KEYSPACE), run_crate);
+
+    let again = migrate_output(path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        (again.old_families_deleted, again.families_tombstoned),
+        (0, 0)
+    );
+    assert!(again.old_runs_deleted.is_empty());
+    assert_eq!(snapshot(&path), kept);
+
+    let context = DriverContext {
+        storage_handle: FjallStorage::open(path.to_str().unwrap()).unwrap(),
+        net_handle: None,
+        blob_handle: None,
+        graph_handle: None,
+        task_handle: None,
+        compute_handle: None,
+        outbound_handle: None,
+        vfs_handle: None,
+        jobs_runtime: None,
+        query_handle: None,
+    };
+    let (jobs, _) = drive(ListJobsOperation::new(user(), None, 10, |_| true), &context)
+        .await
+        .unwrap();
+    let listed: Vec<JobId> = jobs.iter().map(|job| job.job_id).collect();
+    assert_eq!(listed, [kept_job]);
+    let recovered = recover_stale_jobs(&JobsRuntime::new(), &context).await;
+    assert_eq!(recovered, Ok(0), "startup recovery reads what is left");
+}
+
+#[test]
+fn launches_never_alias() {
+    // Launches cite their scheduler's realm config clock, so an alpha.134 launch no longer
+    // reads as a current one, and a current launch no longer reads as alpha.134.
+    let mut launch = old_launch(1);
+    launch.inputs.clear();
+    launch.plan_digest[0] = 0;
+    let old = OldRecord::Launch(Box::new(launch));
+    let bytes = postcard::to_allocvec(&old_envelope(old)).unwrap();
+    assert!(super::exact::<JobRecordEnvelope>(&bytes).is_none());
+
+    let launch = current_launch([0x99u8; 32], 1_730_000_000_000);
+    assert!(super::exact::<(super::OldEnvelope, ())>(&launch).is_none());
+}
+
+#[test]
+fn refuses_unreadable_specs() {
+    // A spec row that reads in neither layout names no family, so the migration refuses
+    // before any write, also on a second run.
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("db");
+    let value = [[4u8; 32].as_slice(), &[0u8, 0xff, 0xff, 0xff]].concat();
+    let row = key(OLD, JobRecordKind::Spec, 1);
+    write(&path, FAMILY_RECORD_KEYSPACE, vec![(&row, value)]);
+    let rows = read(&path, FAMILY_RECORD_KEYSPACE);
+    for _ in 0..2 {
+        let error = migrate_output(path.to_str().unwrap()).unwrap_err();
+        let ExplorerError::Refused(text) = error else {
+            panic!("the migration refuses: {error}");
+        };
+        let message = "1 job family specs or launches read in neither";
+        assert!(text.starts_with(message), "{text}");
+        assert!(text.contains("job_family_records: 1"), "{text}");
+        assert_eq!(read(&path, FAMILY_RECORD_KEYSPACE), rows);
+    }
+}
