@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-access"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api",
  "aruna-api-core",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-core"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "ahash",
  "aruna-admission",
@@ -814,7 +814,6 @@ dependencies = [
  "iroh",
  "jsonwebtoken",
  "opentelemetry",
- "parking_lot 0.13.0",
  "percent-encoding",
  "prometheus-client",
  "rand 0.10.4",
@@ -845,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-mcp"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api-access",
  "aruna-api-core",
@@ -889,7 +888,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-metadata"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api",
  "aruna-api-core",
@@ -935,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-s3"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api-core",
  "aruna-api-storage",
@@ -986,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-storage"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api",
  "aruna-api-core",
@@ -1014,6 +1013,7 @@ dependencies = [
  "http",
  "iroh",
  "jsonwebtoken",
+ "parking_lot 0.13.0",
  "postcard",
  "rand 0.10.4",
  "rmcp",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "aruna-api-work"
-version = "3.0.0-alpha.235"
+version = "3.0.0-alpha.238"
 dependencies = [
  "aruna-api",
  "aruna-api-access",
