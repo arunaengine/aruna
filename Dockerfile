@@ -4,7 +4,10 @@
 
 # iroh-doctor does not depend on this repository, so source changes keep this stage cached.
 FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS iroh
-RUN cargo install --locked --version 0.101.0 --root /iroh iroh-doctor
+# CI passes a cached build in .prebuilt/; the wildcards let the copy match nothing.
+COPY .prebuil[t]/iroh-docto[r] /iroh/bin/
+RUN [ -x /iroh/bin/iroh-doctor ] \
+    || cargo install --locked --force --version 0.101.0 --root /iroh iroh-doctor
 
 # glibc, not musl: musl's `cmsghdr` is 4-byte aligned, so noq-udp's receive
 # timestamp decode trips its alignment assertion and aborts the process.
