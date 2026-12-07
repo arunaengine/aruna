@@ -1,0 +1,964 @@
+//! Tests the document update calls: fences, revision checks, raw limits and origin budgets.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::*;
+use aruna_core::calls::ChildOutcome;
+use aruna_core::document::{
+    DocumentChange, DocumentChangeKind, DocumentOutboxEvent, DocumentOutboxRecord, DocumentTarget,
+};
+use aruna_core::events::StorageEvent;
+use aruna_core::keyspaces::{
+    COMMIT_MESSAGE_KEYSPACE, DOCUMENT_INDEX_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
+    DOCUMENT_LIFECYCLE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, MATERIALIZATION_STATUS_KEYSPACE,
+    METADATA_AUDIT_KEYSPACE, SYNC_OUTBOX_KEYSPACE, SYNC_REVISION_KEYSPACE,
+};
+use aruna_core::storage_entries::sync_revision_key;
+use aruna_core::structs::identity::auth::Actor;
+use aruna_core::structs::identity::realm::RealmId;
+
+type Rows = Vec<(&'static str, Key, Value)>;
+
+fn actor() -> Actor {
+    let realm_id = RealmId::from_bytes([9u8; 32]);
+    Actor {
+        node_id: iroh::SecretKey::from_bytes(&[9u8; 32]).public(),
+        user_id: aruna_core::user::id::UserId::local(Ulid::from_parts(1, 1), realm_id),
+        realm_id,
+    }
+}
+
+fn record(actor: &Actor) -> MetadataRegistryRecord {
+    let group_id = Ulid::from_parts(2, 2);
+    let document_id = Ulid::from_parts(3, 3);
+    let document_path = "datasets/update-atomicity";
+    MetadataRegistryRecord {
+        realm_id: actor.realm_id,
+        group_id,
+        document_id,
+        document_path: document_path.to_string(),
+        graph_iri: MetadataRegistryRecord::graph_iri_for(document_id),
+        public: false,
+        permission_path: MetadataRegistryRecord::permission_path_for(
+            &actor.realm_id,
+            group_id,
+            document_path,
+            document_id,
+        ),
+        placement: PlacementRef::NIL,
+        holder_node_ids: vec![actor.node_id],
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        establishing_event_id: Ulid::from_parts(1, 1),
+        last_event_id: Ulid::from_parts(1, 1),
+    }
+}
+
+fn replace_jsonld(document_id: Ulid, name: &str) -> String {
+    format!(
+        r#"{{
+  "@context": "https://w3id.org/ro/crate/1.2/context",
+  "@graph": [
+    {{
+      "@id": "ro-crate-metadata.json",
+      "@type": "CreativeWork",
+      "conformsTo": {{"@id": "https://w3id.org/ro/crate/1.2"}},
+      "about": {{"@id": "https://w3id.org/aruna/{document_id}"}}
+    }},
+    {{
+      "@id": "https://w3id.org/aruna/{document_id}",
+      "@type": "Dataset",
+      "name": "{name}",
+      "description": "Updated atomically",
+      "datePublished": "2026-01-01",
+      "license": {{"@id": "https://creativecommons.org/licenses/by/4.0/"}}
+    }}
+  ]
+}}"#
+    )
+}
+
+fn upsert() -> UpdateDocumentMutation {
+    UpdateDocumentMutation::UpsertDataEntity {
+        jsonld: r#"{"@id":"./data/file.txt","@type":"File","name":"file.txt"}"#.to_string(),
+    }
+}
+
+fn replace(record: &MetadataRegistryRecord, name: &str) -> UpdateDocumentMutation {
+    UpdateDocumentMutation::ReplaceRoCrate {
+        jsonld: replace_jsonld(record.document_id, name),
+    }
+}
+
+fn config(
+    actor: Actor,
+    record: &MetadataRegistryRecord,
+    mutation: UpdateDocumentMutation,
+) -> UpdateDocumentConfig {
+    UpdateDocumentConfig {
+        actor,
+        group_id: record.group_id,
+        document_id: record.document_id,
+        public: true,
+        mutation,
+        expected_revision: None,
+    }
+}
+
+fn encoded<T: serde::Serialize>(value: &T) -> Option<Value> {
+    Some(postcard::to_allocvec(value).unwrap().into())
+}
+
+fn event(event: Event) -> IoResult {
+    IoResult::Event(Box::new(event))
+}
+
+fn create_event(record: &MetadataRegistryRecord) -> MetadataEventRecord {
+    let node_id = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
+    MetadataEventRecord {
+        event_id: record.establishing_event_id,
+        record: record.clone(),
+        user_id: aruna_core::user::id::UserId::local(Ulid::from_parts(2, 2), record.realm_id),
+        node_id,
+        payload: MetadataEventPayload::Scaffold {
+            name: "name".to_string(),
+            description: "description".to_string(),
+            date_published: "date".to_string(),
+            license: None,
+        },
+        occurred_at_ms: record.created_at_ms,
+    }
+}
+
+fn create_size(record: &MetadataRegistryRecord) -> u64 {
+    postcard::experimental::serialized_size(&create_event(record)).unwrap() as u64
+}
+
+fn budget(record: &MetadataRegistryRecord, events: u32, encoded_bytes: u64) -> RawOriginBudget {
+    let mut budget = raw_quotas(
+        record.document_id,
+        &record.holder_node_ids,
+        actor().node_id,
+        create_size(record),
+    )
+    .unwrap()
+    .into_iter()
+    .find(|budget| budget.node_id == actor().node_id)
+    .unwrap();
+    budget.events = events;
+    budget.encoded_bytes = encoded_bytes;
+    budget
+}
+
+fn batch(record: &MetadataRegistryRecord) -> MetadataBatch {
+    MetadataBatch {
+        graph_iri: record.graph_iri.clone(),
+        actor: [7u8; 32],
+        counter: 1,
+        base_clock: craqle::VectorClock::default(),
+        ops: Vec::new(),
+        timestamp_millis: 1,
+    }
+}
+
+fn planned_answer(batch: MetadataBatch) -> IoResult {
+    event(Event::Metadata(MetadataEvent::BatchPlanned {
+        graph_iri: batch.graph_iri.clone(),
+        batch,
+    }))
+}
+
+/// Drives an update through its reads up to the plan call.
+fn to_plan(operation: &mut UpdateDocumentOperation, record: &MetadataRegistryRecord) -> UpdateTurn {
+    operation.stamp(fixed_ms());
+    operation.seed(ENTROPY);
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![encoded(record)]))
+        .unwrap();
+    operation.next(IoResult::Values(vec![None, None]))
+}
+
+/// The transactional commit of a planned update of `record`.
+fn commit_of(
+    operation: UpdateDocumentOperation,
+    record: &MetadataRegistryRecord,
+) -> UpdateCommitOperation {
+    let mut operation = operation;
+    to_plan(&mut operation, record).unwrap();
+    operation.planned_batch = Some(batch(record));
+    let mut commit = operation.commit_operation().unwrap();
+    commit.stamp(fixed_ms());
+    commit
+}
+
+fn commit(
+    record: &MetadataRegistryRecord,
+    mutation: UpdateDocumentMutation,
+) -> UpdateCommitOperation {
+    commit_of(
+        UpdateDocumentOperation::new(config(actor(), record, mutation)),
+        record,
+    )
+}
+
+fn page(values: Vec<(Key, Value)>, next: Option<Key>) -> IoResult {
+    event(Event::Storage(StorageEvent::IterResult {
+        values,
+        next_start_after: next,
+    }))
+}
+
+/// The size row of the create, as the budget scan reads it.
+fn sizes(record: &MetadataRegistryRecord) -> IoResult {
+    let entries = aruna_core::storage_entries::logged_event_entries(&create_event(record)).unwrap();
+    let (_, key, size) = entries[1].clone();
+    page(vec![(key, size)], None)
+}
+
+/// Steps a commit through the registry and window reads to its sidecar read.
+fn to_sidecars(commit: &mut UpdateCommitOperation, stored: &MetadataRegistryRecord) -> CommitTurn {
+    commit.first().unwrap();
+    commit
+        .next(IoResult::Values(vec![encoded(stored)]))
+        .unwrap();
+    commit.next(page(Vec::new(), None))
+}
+
+fn sidecars(
+    record: &MetadataRegistryRecord,
+    budget: Option<RawOriginBudget>,
+) -> Vec<Option<Value>> {
+    vec![
+        budget.as_ref().and_then(encoded),
+        encoded(&create_event(record)),
+    ]
+}
+
+/// Runs a commit with `budget` and the create's history to its writes.
+fn commit_rows(
+    commit: &mut UpdateCommitOperation,
+    record: &MetadataRegistryRecord,
+    budget: Option<RawOriginBudget>,
+) -> CommitTurn {
+    to_sidecars(commit, record).unwrap();
+    commit
+        .next(IoResult::Values(sidecars(record, budget)))
+        .unwrap();
+    commit.next(sizes(record))
+}
+
+fn written(turn: CommitTurn) -> Rows {
+    match turn {
+        Ok(Next::Call(IoCall::Write(rows))) => rows,
+        other => panic!("expected the update's writes, got {other:?}"),
+    }
+}
+
+fn first_budget(record: &MetadataRegistryRecord) -> Option<RawOriginBudget> {
+    Some(budget(record, 1, create_size(record)))
+}
+
+fn values_in<'a>(rows: &'a Rows, key_space: &str) -> Vec<&'a Value> {
+    rows.iter()
+        .filter(|(space, _, _)| *space == key_space)
+        .map(|(_, _, value)| value)
+        .collect()
+}
+
+fn outboxes(rows: &Rows) -> Vec<DocumentOutboxRecord> {
+    values_in(rows, SYNC_OUTBOX_KEYSPACE)
+        .into_iter()
+        .map(|value| postcard::from_bytes(value).expect("outbox row decodes"))
+        .collect()
+}
+
+/// Checks the rows of an accepted update and returns its event.
+fn update_event(
+    rows: &Rows,
+    payload: impl FnOnce(&MetadataEventPayload) -> bool,
+) -> MetadataEventRecord {
+    for key_space in [
+        EVENT_LOG_KEYSPACE,
+        METADATA_INDEX_KEYSPACE,
+        DOCUMENT_INDEX_KEYSPACE,
+        METADATA_AUDIT_KEYSPACE,
+        SYNC_OUTBOX_KEYSPACE,
+        SYNC_REVISION_KEYSPACE,
+        DOCUMENT_LIFECYCLE_KEYSPACE,
+        MATERIALIZATION_STATUS_KEYSPACE,
+        MATERIALIZATION_JOB_KEYSPACE,
+        DOCUMENT_JOB_KEYSPACE,
+        RAW_BUDGET_KEYSPACE,
+    ] {
+        assert!(
+            !values_in(rows, key_space).is_empty(),
+            "missing {key_space}"
+        );
+    }
+    let event: MetadataEventRecord =
+        postcard::from_bytes(values_in(rows, EVENT_LOG_KEYSPACE)[0]).expect("event decodes");
+    assert!(payload(&event.payload));
+    let outbox = &outboxes(rows)[0];
+    assert_eq!(outbox.outbox_id, event.event_id);
+    let (revision_key, revision): (_, DocumentChange) = rows
+        .iter()
+        .find(|(space, _, _)| *space == SYNC_REVISION_KEYSPACE)
+        .map(|(_, key, value)| (key, postcard::from_bytes(value).unwrap()))
+        .unwrap();
+    assert_eq!(revision_key, &sync_revision_key(&outbox.target));
+    assert_eq!(revision.current.event_id, event.event_id);
+    assert_eq!(revision.current.generation, event.record.updated_at_ms);
+    assert_eq!(revision.kind, DocumentChangeKind::Upsert);
+    let lifecycle: MetadataLifecycleRecord =
+        postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
+    assert_eq!(
+        lifecycle,
+        MetadataLifecycleRecord::Upsert {
+            event: Box::new(event.clone())
+        }
+    );
+    event
+}
+
+fn is_replace(payload: &MetadataEventPayload) -> bool {
+    matches!(
+        payload,
+        MetadataEventPayload::ApplyBatch {
+            authored: MetadataBatchSource::ReplaceRoCrate { .. },
+            ..
+        }
+    )
+}
+
+fn is_data_upsert(payload: &MetadataEventPayload) -> bool {
+    matches!(
+        payload,
+        MetadataEventPayload::ApplyBatch {
+            authored: MetadataBatchSource::UpsertDataEntity { .. },
+            ..
+        }
+    )
+}
+
+#[test]
+fn update_plans_outside() {
+    // The reads and the plan run outside a transaction; the commit is a child.
+    let actor = actor();
+    let record = record(&actor);
+    let mut operation =
+        UpdateDocumentOperation::new(config(actor, &record, replace(&record, "Plan")));
+    assert_eq!(operation.transaction(), TransactionMode::None);
+    let key = metadata_registry_key(record.group_id, record.document_id);
+    assert_eq!(
+        operation.first(),
+        Ok(Next::Call(IoCall::Read(vec![(
+            METADATA_INDEX_KEYSPACE,
+            key
+        )])))
+    );
+    let reads = vec![
+        (
+            REALM_CONFIG_KEYSPACE,
+            ByteView::from(*record.realm_id.as_bytes()),
+        ),
+        (
+            METADATA_ACTOR_KEYSPACE,
+            metadata_actor_key(record.document_id),
+        ),
+    ];
+    assert_eq!(
+        operation.next(IoResult::Values(vec![encoded(&record)])),
+        Ok(Next::Call(IoCall::Read(reads)))
+    );
+    let plan = operation.next(IoResult::Values(vec![None, None]));
+    let actor = operation.actor.as_ref().expect("actor taken");
+    let expected = MetadataEffect::PlanBatch {
+        graph_iri: record.graph_iri.clone(),
+        actor: actor.actor,
+        counter: actor.counter,
+        source: batch_source(&operation.config.mutation).expect("a batch source"),
+    };
+    assert_eq!(plan, Ok(Next::Call(metadata_call(expected))));
+    assert!(matches!(
+        operation.next(planned_answer(batch(&record))),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+    let stored = record.clone();
+    let outcome = IoResult::Child(ChildOutcome::new(Ok::<_, UpdateDocumentError>(
+        stored.clone(),
+    )));
+    assert_eq!(
+        operation.next(outcome),
+        Ok(Next::Then {
+            output: stored,
+            calls: vec![
+                IoCall::Effect(Box::new(schedule_materialization())),
+                IoCall::Effect(Box::new(schedule_drain_effect())),
+            ],
+        })
+    );
+}
+
+#[test]
+fn commit_runs_ordered() {
+    // The commit re-reads the row, finds the window, checks the sidecars and history,
+    // writes once and answers with the updated row.
+    let record = record(&actor());
+    let mut commit = commit(&record, replace(&record, "Commit"));
+    assert_eq!(commit.transaction(), TransactionMode::Write);
+    let Ok(Next::Call(IoCall::Effect(last))) = ({
+        commit.first().unwrap();
+        commit.next(IoResult::Values(vec![encoded(&record)]))
+    }) else {
+        panic!("expected the checkpoint lookup");
+    };
+    assert!(matches!(
+        *last,
+        Effect::Storage(StorageEffect::Last { key_space, txn_id: None, .. })
+            if key_space == METADATA_CHECKPOINT_KEYSPACE
+    ));
+    let Ok(Next::Call(IoCall::Read(reads))) = commit.next(page(Vec::new(), None)) else {
+        panic!("expected the sidecar reads");
+    };
+    assert_eq!(reads.len(), 2);
+    let Ok(Next::Call(IoCall::Effect(scan))) =
+        commit.next(IoResult::Values(sidecars(&record, first_budget(&record))))
+    else {
+        panic!("expected the history scan");
+    };
+    assert!(matches!(
+        *scan,
+        Effect::Storage(StorageEffect::Iter {
+            limit: RAW_EVENT_LIMIT,
+            start: None,
+            txn_id: None,
+            ..
+        })
+    ));
+    let rows = written(commit.next(sizes(&record)));
+    let event = update_event(&rows, is_replace);
+    assert_eq!(event.record.last_event_id, event.event_id);
+    assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(event.record)));
+}
+
+// The bucket is chosen once, by the create-receiving node; an update keeps the stored one.
+#[test]
+fn update_keeps_placement() {
+    let mut record = record(&actor());
+    record.placement = PlacementRef {
+        strategy_id: Ulid::from_bytes([5u8; 16]),
+        shard: 11,
+    };
+    let mut commit = commit(&record, replace(&record, "Placement Preserved"));
+    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    assert_eq!(
+        update_event(&rows, is_replace).record.placement,
+        record.placement
+    );
+}
+
+#[test]
+fn update_uses_fence() {
+    // The row read inside the transaction decides, not the one read before it.
+    let record = record(&actor());
+    let mut fenced = record.clone();
+    fenced.placement = PlacementRef {
+        strategy_id: Ulid::from_bytes([6u8; 16]),
+        shard: 12,
+    };
+    let mut commit = commit(&record, upsert());
+    commit.first().unwrap();
+    commit
+        .next(IoResult::Values(vec![encoded(&fenced)]))
+        .unwrap();
+    commit.next(page(Vec::new(), None)).unwrap();
+    commit
+        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
+        .unwrap();
+    let rows = written(commit.next(sizes(&record)));
+    assert_eq!(
+        update_event(&rows, is_data_upsert).record.placement,
+        fenced.placement
+    );
+}
+
+/// A realm whose buckets are activated at generation one, so an update takes their fences.
+fn activated_config(record: &mut MetadataRegistryRecord) -> RealmConfigDocument {
+    let mut config = RealmConfigDocument::new(record.realm_id, Vec::new(), 3);
+    config.ensure_node(
+        actor().node_id,
+        aruna_core::structs::identity::realm::RealmNodeKind::Server,
+    );
+    let strategy_id = Ulid::from_bytes([5u8; 16]);
+    config
+        .strategies
+        .push(aruna_core::structs::placement::record::PlacementStrategy {
+            strategy_id,
+            name: "default".to_string(),
+            replica_count: Some(1),
+            distinct_locations: false,
+            affinity: Vec::new(),
+            shard_count: 16,
+        });
+    config.default_strategy_id = Some(strategy_id);
+    config.snapshot_candidate_map();
+    record.placement = PlacementRef {
+        strategy_id,
+        shard: 11,
+    };
+    config
+}
+
+/// A commit in an activated realm, answered up to its fence read with `closed`.
+fn fenced_commit(
+    closed: &[Option<u64>],
+) -> (UpdateCommitOperation, MetadataRegistryRecord, CommitTurn) {
+    let mut record = record(&actor());
+    let realm = activated_config(&mut record);
+    let mut commit = commit(&record, upsert());
+    commit.realm_config = Some(realm);
+    let Ok(Next::Call(IoCall::Read(reads))) = to_sidecars(&mut commit, &record) else {
+        panic!("expected the sidecar and fence reads");
+    };
+    assert_eq!(reads.len(), 2 + closed.len(), "one read per fenced bucket");
+    let mut values = sidecars(&record, first_budget(&record));
+    values.extend(
+        closed
+            .iter()
+            .map(|generation| generation.map(|g| Value::from(g.to_be_bytes().to_vec()))),
+    );
+    let turn = commit.next(IoResult::Values(values));
+    (commit, record, turn)
+}
+
+#[test]
+fn update_takes_bucket() {
+    // An admitted update stamps the generation it resolved at onto every outbox row.
+    let (mut commit, record, turn) = fenced_commit(&[None, None]);
+    assert!(matches!(turn, Ok(Next::Call(IoCall::Effect(_)))));
+    let rows = written(commit.next(sizes(&record)));
+    let outboxes = outboxes(&rows);
+    assert!(!outboxes.is_empty(), "an admitted update publishes");
+    for row in outboxes {
+        assert_eq!(row.generation, 1, "row for {:?}", row.placement);
+    }
+}
+
+#[test]
+fn closed_fence_rejects() {
+    // The departing holder closed generation one: nothing may commit after that.
+    let (_, _, turn) = fenced_commit(&[Some(1), None]);
+    assert_eq!(turn, Err(UpdateDocumentError::PlacementFenced));
+}
+
+#[test]
+fn rejects_raw_limit() {
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    commit
+        .next(IoResult::Values(sidecars(&record, first_budget(&record))))
+        .unwrap();
+    let full = (0..RAW_EVENT_LIMIT)
+        .map(|index| (Key::from(vec![index as u8]), Value::from(vec![0])))
+        .collect();
+    assert_eq!(
+        commit.next(page(full, Some(Key::from(vec![1])))),
+        Err(UpdateDocumentError::RawLimit)
+    );
+}
+
+#[test]
+fn update_carries_message() {
+    let rows = |message: Option<&str>| {
+        let record = record(&actor());
+        let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()))
+            .with_message(message.map(str::to_owned));
+        let mut commit = commit_of(operation, &record);
+        written(commit_rows(&mut commit, &record, first_budget(&record)))
+    };
+    let lifecycles = |rows: &Rows| {
+        let stored = postcard::from_bytes(values_in(rows, DOCUMENT_LIFECYCLE_KEYSPACE)[0]).unwrap();
+        let sent = outboxes(rows)
+            .into_iter()
+            .find_map(|outbox| match (outbox.target, outbox.event) {
+                (
+                    DocumentTarget::MetadataDocumentLifecycle { .. },
+                    DocumentOutboxEvent::Upsert { bytes, .. },
+                ) => Some(postcard::from_bytes(&bytes).unwrap()),
+                _ => None,
+            })
+            .expect("lifecycle outbox is written");
+        [stored, sent] as [MetadataLifecycleRecord; 2]
+    };
+    let audit = |rows: &Rows| {
+        postcard::from_bytes::<MetadataAuditRecord>(values_in(rows, METADATA_AUDIT_KEYSPACE)[0])
+            .unwrap()
+    };
+
+    let plain = rows(None);
+    assert!(values_in(&plain, COMMIT_MESSAGE_KEYSPACE).is_empty());
+    for lifecycle in lifecycles(&plain) {
+        assert!(matches!(lifecycle, MetadataLifecycleRecord::Upsert { .. }));
+    }
+    assert!(!audit(&plain).details.unwrap_or_default().contains(';'));
+
+    let noted = rows(Some("Add the raw file"));
+    let (_, key, value) = noted
+        .iter()
+        .find(|(space, _, _)| *space == COMMIT_MESSAGE_KEYSPACE)
+        .expect("message row is written");
+    let event = lifecycles(&noted)[0].upsert().cloned().expect("upsert");
+    assert_eq!(
+        *key,
+        event_log_key(event.record.document_id, event.event_id)
+    );
+    assert_eq!(
+        postcard::from_bytes::<String>(value).unwrap(),
+        "Add the raw file"
+    );
+    for lifecycle in lifecycles(&noted) {
+        assert_eq!(lifecycle.message(), Some("Add the raw file"));
+    }
+    let details = audit(&noted).details.unwrap_or_default();
+    assert!(details.ends_with("; Add the raw file"), "{details}");
+}
+
+// The accepted batch journals the change once for plugins, with its author.
+#[test]
+fn journals_accepted_update() {
+    let actor = actor();
+    let record = record(&actor);
+    let mut commit = commit(&record, upsert());
+    let rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+    let journal: Vec<SourceEvent> = rows
+        .iter()
+        .filter(|(space, key, _)| {
+            *space == aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE
+                && key.first() == Some(&aruna_core::plugin_runs::JOURNAL_ROW)
+        })
+        .map(|(_, _, value)| SourceEvent::from_bytes(value).unwrap())
+        .collect();
+    let [row] = journal.as_slice() else {
+        panic!("expected one journal row, got {journal:?}");
+    };
+    assert_eq!(row.kind, SourceKind::DatasetUpdated);
+    assert_eq!(row.resource, record.document_id.to_string());
+    assert_eq!(row.actor, Some(actor.user_id));
+}
+
+#[test]
+fn refuses_changed_graph() {
+    let planned = |version: String| {
+        let record = record(&actor());
+        let mut operation =
+            UpdateDocumentOperation::new(config(actor(), &record, replace(&record, "merged")))
+                .with_expected_graph(version);
+        to_plan(&mut operation, &record).unwrap();
+        operation.next(planned_answer(batch(&record)))
+    };
+    let current = aruna_core::metadata::graph_version(&craqle::VectorClock::default());
+    assert!(matches!(planned(current), Ok(Next::Call(IoCall::Child(_)))));
+    assert_eq!(
+        planned("older".into()),
+        Err(UpdateDocumentError::GraphChanged)
+    );
+}
+
+fn guarded(expected: Ulid) -> CommitTurn {
+    let record = record(&actor());
+    let mut config = config(actor(), &record, replace(&record, "pulled"));
+    config.expected_revision = Some(expected);
+    let mut commit = commit_of(UpdateDocumentOperation::new(config), &record);
+    commit_rows(&mut commit, &record, None)
+}
+
+#[test]
+fn checks_expected_revision() {
+    let stale = Ulid::from_parts(0, 7);
+    assert_eq!(
+        guarded(stale),
+        Err(UpdateDocumentError::RevisionConflict {
+            expected: stale,
+            current: Ulid::from_parts(1, 1),
+        })
+    );
+    assert!(matches!(
+        guarded(Ulid::from_parts(1, 1)),
+        Ok(Next::Call(IoCall::Write(_)))
+    ));
+}
+
+#[test]
+fn rebuilds_missing_budget() {
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    let rows = written(commit_rows(&mut commit, &record, None));
+    let event = update_event(&rows, is_data_upsert);
+    let budget: RawOriginBudget =
+        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
+    assert_eq!(budget.events, 2);
+    assert_eq!(
+        budget.encoded_bytes,
+        create_size(&record) + postcard::experimental::serialized_size(&event).unwrap() as u64
+    );
+    assert_eq!(budget.node_id, actor().node_id);
+}
+
+#[test]
+fn rejects_new_origin() {
+    // A node outside the create's origins has no quota.
+    let original = record(&actor());
+    let mut current = original.clone();
+    let mut outsider = actor();
+    outsider.node_id = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
+    current.holder_node_ids = vec![outsider.node_id];
+    let operation = UpdateDocumentOperation::new(config(outsider, &current, upsert()));
+    let mut commit = commit_of(operation, &current);
+    to_sidecars(&mut commit, &current).unwrap();
+    assert_eq!(
+        commit.next(IoResult::Values(sidecars(&original, None))),
+        Err(UpdateDocumentError::RawLimit)
+    );
+}
+
+#[test]
+fn rejects_origin_budget() {
+    // The exhausted budget is rejected at the sidecar read itself.
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    let spent = Some(budget(&record, EVENT_LIMIT, 0));
+    assert_eq!(
+        commit.next(IoResult::Values(sidecars(&record, spent))),
+        Err(UpdateDocumentError::RawLimit)
+    );
+}
+
+#[test]
+fn rejects_no_holders() {
+    let mut record = record(&actor());
+    record.holder_node_ids.clear();
+    let mut commit = commit(&record, upsert());
+    to_sidecars(&mut commit, &record).unwrap();
+    assert_eq!(
+        commit.next(IoResult::Values(sidecars(&record, None))),
+        Err(UpdateDocumentError::RawLimit)
+    );
+}
+
+#[test]
+fn update_fence_missing() {
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    commit.first().unwrap();
+    assert_eq!(
+        commit.next(IoResult::Values(vec![None])),
+        Err(UpdateDocumentError::DocumentNotFound)
+    );
+}
+
+fn plan_profile_type(document_path: &str) -> UpdateTurn {
+    let mut record = record(&actor());
+    record.document_path = document_path.to_string();
+    let mut operation =
+        UpdateDocumentOperation::new(config(actor(), &record, replace(&record, "Profile Type")));
+    to_plan(&mut operation, &record).unwrap();
+    let mut batch = batch(&record);
+    batch.ops.push(aruna_core::metadata::MetadataQuadOp::Add {
+        subject: format!("<{}>", record.graph_iri),
+        predicate: "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>".to_string(),
+        object: "<http://www.w3.org/ns/dx/prof/Profile>".to_string(),
+        dot: aruna_core::metadata::MetadataDot {
+            actor: [7u8; 32],
+            counter: 1,
+        },
+    });
+    operation.next(planned_answer(batch))
+}
+
+#[test]
+fn profiles_stay_inside() {
+    let Err(UpdateDocumentError::MetadataError(MetadataError::InvalidInput(message))) =
+        plan_profile_type("resolver-check/profile")
+    else {
+        panic!("expected the Profile path refusal");
+    };
+    assert!(message.contains("Profiles must be stored under profiles/"));
+    assert!(matches!(
+        plan_profile_type("profiles/example"),
+        Ok(Next::Call(IoCall::Child(_)))
+    ));
+}
+
+#[test]
+fn denial_before_plan() {
+    // An invalid entity payload is denied before any plan or transaction.
+    let record = record(&actor());
+    let mutation = UpdateDocumentMutation::UpsertDataEntity {
+        jsonld: r#"{"name":"missing identity"}"#.to_string(),
+    };
+    let mut operation = UpdateDocumentOperation::new(config(actor(), &record, mutation));
+    assert_eq!(
+        to_plan(&mut operation, &record),
+        Err(UpdateDocumentError::MetadataError(
+            MetadataError::InvalidInput("entity payload must define string `@id`".to_string())
+        ))
+    );
+}
+
+#[test]
+fn checkpoint_takes_snapshot() {
+    // A checkpoint reads no actor and plans nothing: it carries the graph state.
+    let record = record(&actor());
+    let mut operation =
+        UpdateDocumentOperation::new(config(actor(), &record, UpdateDocumentMutation::Checkpoint));
+    operation.first().unwrap();
+    let reads = vec![(
+        REALM_CONFIG_KEYSPACE,
+        ByteView::from(*record.realm_id.as_bytes()),
+    )];
+    assert_eq!(
+        operation.next(IoResult::Values(vec![encoded(&record)])),
+        Ok(Next::Call(IoCall::Read(reads)))
+    );
+    let snapshot = MetadataEffect::GraphSnapshot {
+        graph_iri: record.graph_iri.clone(),
+    };
+    assert_eq!(
+        operation.next(IoResult::Values(vec![None])),
+        Ok(Next::Call(metadata_call(snapshot)))
+    );
+    let failed = event(Event::Metadata(MetadataEvent::Error {
+        graph_iri: Some(record.graph_iri.clone()),
+        error: MetadataError::GraphNotFound,
+    }));
+    assert_eq!(
+        operation.next(failed),
+        Err(UpdateDocumentError::MetadataError(
+            MetadataError::GraphNotFound
+        ))
+    );
+}
+
+#[test]
+fn checkpoint_opens_window() {
+    let record = record(&actor());
+    let checkpoint = MetadataEventRecord {
+        event_id: Ulid::from_parts(30, 30),
+        payload: MetadataEventPayload::Checkpoint { snapshot: None },
+        ..create_event(&record)
+    };
+    let mut commit = commit(&record, replace(&record, "After Checkpoint"));
+    commit.first().unwrap();
+    commit
+        .next(IoResult::Values(vec![encoded(&record)]))
+        .unwrap();
+    let window = vec![(
+        event_log_key(record.document_id, checkpoint.event_id),
+        Value::from(Vec::new()),
+    )];
+    commit.next(page(window, None)).unwrap();
+    // The earlier window exhausted its quota; the new window starts over. The read also
+    // returns the checkpoint event, which sets the window's quota.
+    let mut values = sidecars(&record, Some(budget(&record, EVENT_LIMIT, 0)));
+    values.push(encoded(&checkpoint));
+    let Ok(Next::Call(IoCall::Effect(scan))) = commit.next(IoResult::Values(values)) else {
+        panic!("expected the window scan");
+    };
+    let at = IterStart::At(event_log_key(record.document_id, checkpoint.event_id));
+    assert!(
+        matches!(*scan, Effect::Storage(StorageEffect::Iter { start: Some(ref start), .. }) if *start == at)
+    );
+    let entries = aruna_core::storage_entries::logged_event_entries(&checkpoint).unwrap();
+    let (_, key, size) = entries[1].clone();
+    let rows = written(commit.next(page(vec![(key, size)], None)));
+    let budget: RawOriginBudget =
+        postcard::from_bytes(values_in(&rows, RAW_BUDGET_KEYSPACE)[0]).unwrap();
+    assert_eq!(budget.events, 2, "the checkpoint and this update count");
+}
+
+#[test]
+fn reuses_node_actor() {
+    let record = record(&actor());
+    let mut operation =
+        UpdateDocumentOperation::new(config(actor(), &record, replace(&record, "Actor Reuse")));
+    let previous = MetadataActor {
+        document_id: record.document_id,
+        actor: [5u8; 32],
+        counter: 41,
+        last_event_id: Ulid::from_parts(u64::MAX >> 16, 7),
+        rejected: Vec::new(),
+    };
+    operation.first().unwrap();
+    operation
+        .next(IoResult::Values(vec![encoded(&record)]))
+        .unwrap();
+    let plan = operation.next(IoResult::Values(vec![None, encoded(&previous)]));
+    let expected = MetadataEffect::PlanBatch {
+        graph_iri: record.graph_iri.clone(),
+        actor: previous.actor,
+        counter: 42,
+        source: batch_source(&operation.config.mutation).expect("a batch source"),
+    };
+    assert_eq!(plan, Ok(Next::Call(metadata_call(expected))));
+    assert!(operation.event_id > previous.last_event_id);
+    let next = operation.actor.clone().expect("actor advanced");
+    assert_eq!(next.last_event_id, operation.event_id);
+    assert_eq!(next.counter, 42);
+}
+
+fn fixed_ms() -> u64 {
+    1_700_000_000_000
+}
+
+const ENTROPY: u128 = 0x7b;
+
+/// The event id the pinned run mints.
+fn fixed_id() -> Ulid {
+    IdMint::new(ENTROPY).mint(fixed_ms())
+}
+
+/// The update takes its event identity and time from the pinned stamp and seed, so
+/// identical inputs produce identical rows.
+#[test]
+fn update_source_pinned() {
+    let record = record(&actor());
+    let rows = || {
+        let operation = UpdateDocumentOperation::new(config(actor(), &record, upsert()));
+        let mut commit = commit_of(operation, &record);
+        assert_eq!(commit.event_id, fixed_id());
+        let mut rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
+        // The plugin journal keys its rows with its own unique id.
+        rows.retain(|(space, _, _)| *space != aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE);
+        rows
+    };
+    let first = rows();
+    let event: MetadataEventRecord =
+        postcard::from_bytes(values_in(&first, EVENT_LOG_KEYSPACE)[0]).unwrap();
+    assert_eq!(event.record.updated_at_ms, fixed_ms());
+    assert_eq!(first, rows());
+}
+
+#[test]
+fn errors_map() {
+    assert_eq!(
+        UpdateDocumentError::from(IoError::Conflict),
+        UpdateDocumentError::StorageError(aruna_core::errors::StorageError::TransactionConflict)
+    );
+    assert!(UpdateDocumentOperation::is_conflict(
+        &UpdateDocumentError::from(IoError::Conflict)
+    ));
+    assert_eq!(
+        UpdateDocumentError::from(IoError::Aborted),
+        UpdateDocumentError::Io(IoError::Aborted)
+    );
+    let record = record(&actor());
+    let mut commit = commit(&record, upsert());
+    commit.first().unwrap();
+    assert!(matches!(
+        commit.next(IoResult::Done),
+        Err(UpdateDocumentError::Io(IoError::Unexpected { .. }))
+    ));
+}

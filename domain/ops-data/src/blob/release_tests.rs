@@ -1,0 +1,520 @@
+//! Tests releasing replaced files: shared copies, aliases, tombstones and deletes after sync.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::*;
+use aruna_core::keyspaces::PATHS_INDEX_KEYSPACE;
+use aruna_core::structs::checksum::HASH_BLAKE3;
+use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::structs::storage::format::{EncodingClass, StoredFormat, StoredLayout};
+use aruna_runner::driver::{DriverContext, drive};
+use aruna_storage::storage::memory::MemoryStorage;
+use std::collections::HashMap;
+use std::time::SystemTime;
+use tempfile::{TempDir, tempdir};
+
+const IMPORT: Ulid = Ulid::from_parts(1, 1);
+const VERSION: Ulid = Ulid::from_parts(2, 2);
+
+async fn release_renamed(
+    context: &DriverContext,
+    location: BackendLocation,
+    import_id: Ulid,
+    version_id: Ulid,
+    version: String,
+) -> bool {
+    let file = ReleaseFile {
+        location,
+        import_id,
+        version_id,
+        version,
+        has_blob: context.blob_handle.is_some(),
+    };
+    drive(ReleaseRenamedOperation::new(file), context)
+        .await
+        .unwrap_or(false)
+}
+
+/// Makes one storage call and waits for its answer.
+#[derive(Debug, PartialEq)]
+struct RunCall(Option<IoCall>);
+
+impl Operation for RunCall {
+    type Output = ();
+    type Error = MigrationError;
+
+    fn first(&mut self) -> Turn<()> {
+        let call = self.0.take();
+        call.map(Next::Call)
+            .ok_or_else(|| MigrationError::Failed("called twice".to_string()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn<()> {
+        result.done()?;
+        Ok(Next::Done(()))
+    }
+}
+
+async fn claimed(
+    context: &DriverContext,
+    (key, index): (&Key, &Key),
+    value: Option<&[u8]>,
+) -> bool {
+    let claim = Claim {
+        key: key.clone(),
+        index: index.clone(),
+    };
+    drive(RunCall(Some(claim_call(&claim, value))), context)
+        .await
+        .is_ok()
+}
+
+async fn synced(context: &DriverContext) -> bool {
+    drive(RunCall(Some(IoCall::Sync)), context).await.is_ok()
+}
+
+async fn pinned(
+    context: &DriverContext,
+    location: &BackendLocation,
+    version: &str,
+) -> Result<Option<bool>, MigrationError> {
+    drive(PinnedOperation::new(location, version), context).await
+}
+
+async fn drop_row(context: &DriverContext, key: Key, observed: Vec<u8>) -> bool {
+    let drop = DropRowOperation::new(key, observed);
+    drive(drop, context).await.unwrap_or(false)
+}
+
+async fn drop_claims(context: &DriverContext, import_id: Ulid) -> Option<bool> {
+    drive(DropClaimsOperation::new(import_id), context)
+        .await
+        .ok()
+}
+
+async fn read_value(
+    context: &DriverContext,
+    key_space: &'static str,
+    key: Key,
+) -> Result<Option<Vec<u8>>, String> {
+    let read = StorageEffect::Read {
+        key_space,
+        key,
+        txn_id: None,
+    };
+    match context.storage_handle.send_storage_effect(read).await {
+        Event::Storage(StorageEvent::ReadResult { value, .. }) => {
+            Ok(value.map(|value| value.to_vec()))
+        }
+        other => Err(other.label().to_string()),
+    }
+}
+
+#[test]
+fn unnamed_unversioned_stays() {
+    let file = ReleaseFile {
+        location: old(),
+        import_id: IMPORT,
+        version_id: Ulid::from_parts(9, 9),
+        version: String::new(),
+        has_blob: true,
+    };
+    let mut release = ReleaseRenamedOperation::new(file);
+    assert_eq!(release.first(), Ok(Next::Done(true)));
+}
+
+#[test]
+fn tombstone_ends_release() {
+    let file = ReleaseFile {
+        location: old(),
+        import_id: IMPORT,
+        version_id: VERSION,
+        version: "v1".to_string(),
+        has_blob: true,
+    };
+    let mut release = ReleaseRenamedOperation::new(file);
+    assert!(matches!(release.first(), Ok(Next::Call(IoCall::Read(_)))));
+    let answer = IoResult::Values(vec![Some(Value::from(TOMBSTONE.to_vec()))]);
+    assert_eq!(release.next(answer), Ok(Next::Done(true)));
+}
+
+#[test]
+fn changed_row_kept() {
+    let mut drop = DropRowOperation::new(Key::from(vec![1]), vec![2]);
+    drop.first().unwrap();
+    let answer = IoResult::Values(vec![Some(Value::from(vec![3]))]);
+    assert_eq!(drop.next(answer), Ok(Next::Done(true)));
+}
+
+fn setup() -> (TempDir, DriverContext) {
+    let dir = tempdir().unwrap();
+    let storage = MemoryStorage::open();
+    let context = DriverContext {
+        storage_handle: storage,
+        net_handle: None,
+        blob_handle: None,
+        graph_handle: None,
+        task_handle: None,
+        compute_handle: None,
+        outbound_handle: None,
+        vfs_handle: None,
+        jobs_runtime: None,
+        query_handle: None,
+    };
+    (dir, context)
+}
+
+fn old() -> BackendLocation {
+    let ulid = Ulid::from_parts(3, 3);
+    BackendLocation {
+        backend: BackendRef::Group(Ulid::from_parts(4, 4)),
+        storage_class: None,
+        root: String::new(),
+        storage_bucket: String::new(),
+        backend_path: format!("raw/{VERSION}_a.csv"),
+        ulid,
+        format: StoredFormat {
+            layout: StoredLayout::Plain(ulid),
+            ..StoredFormat::default()
+        },
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        staging: false,
+        partial: false,
+        blob_size: 3,
+        hashes: HashMap::from([(HASH_BLAKE3.to_string(), vec![7u8; 32])]),
+    }
+}
+
+async fn put(context: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
+    let write = StorageEffect::Write {
+        key_space,
+        key,
+        value: value.into(),
+        txn_id: None,
+    };
+    let event = context.storage_handle.send_storage_effect(write).await;
+    assert!(matches!(
+        event,
+        Event::Storage(StorageEvent::WriteResult { .. })
+    ));
+}
+
+async fn row(context: &DriverContext, import_id: Ulid) -> Option<Vec<u8>> {
+    let key = object_key(import_id, &old().backend_path);
+    read_value(context, IMPORTED_OBJECT_KEYSPACE, key)
+        .await
+        .unwrap()
+}
+
+async fn renamed_row(context: &DriverContext, import_id: Ulid) {
+    let row = ImportedObject::written(VERSION, "in/a.csv".to_string(), 3, None);
+    let key = object_key(import_id, &old().backend_path);
+    put(
+        context,
+        IMPORTED_OBJECT_KEYSPACE,
+        key,
+        row.to_bytes().unwrap(),
+    )
+    .await;
+}
+
+async fn release(context: &DriverContext) -> bool {
+    release_renamed(context, old(), IMPORT, VERSION, "v1".to_string()).await
+}
+
+/// A version of the same bytes on the old file's storage, stored with `encoding`.
+async fn alias_version(context: &DriverContext, encoding: EncodingClass) {
+    let successor = VersionKey::new("b", "in/a.csv", Ulid::from_parts(5, 5));
+    let location = old();
+    let version = BlobVersion::materialized(
+        [7u8; 32],
+        location.backend.clone(),
+        encoding,
+        SystemTime::UNIX_EPOCH,
+        Default::default(),
+        None,
+    );
+    let key = successor.to_bytes().unwrap().into();
+    put(
+        context,
+        BLOB_VERSIONS_KEYSPACE,
+        key,
+        version.to_bytes().unwrap(),
+    )
+    .await;
+    let node = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
+    let alias = HashIndex::new(
+        [7u8; 32],
+        successor.version_id,
+        RealmId::from_bytes([1u8; 32]),
+        Ulid::from_parts(6, 6),
+        node,
+        "b",
+        "in/a.csv",
+    );
+    let alias = alias.to_bytes().unwrap().into();
+    put(context, PATHS_INDEX_KEYSPACE, alias, Vec::new()).await;
+}
+
+#[tokio::test]
+async fn keeps_shared_copy() {
+    // A successor version that still names the old copy keeps the file and its row.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    let encoding = old().format.encoding();
+    assert!(matches!(encoding, EncodingClass::Plain { .. }));
+    alias_version(&context, encoding).await;
+    assert!(release(&context).await);
+    assert!(row(&context, IMPORT).await.is_some());
+}
+
+#[tokio::test]
+async fn keeps_literal_alias() {
+    // A literal-name import reads the same file through its own raw location.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    alias_version(&context, EncodingClass::Raw).await;
+    let mut raw = old();
+    raw.format = StoredFormat::default();
+    let key = raw.location_key().unwrap().to_bytes().into();
+    put(
+        &context,
+        BLOB_LOCATIONS_KEYSPACE,
+        key,
+        raw.to_bytes().unwrap(),
+    )
+    .await;
+    assert!(release(&context).await);
+    assert!(row(&context, IMPORT).await.is_some());
+
+    // A raw copy elsewhere on the storage does not keep the file.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    alias_version(&context, EncodingClass::Raw).await;
+    raw.backend_path = "raw/a.csv".to_string();
+    let key = raw.location_key().unwrap().to_bytes().into();
+    put(
+        &context,
+        BLOB_LOCATIONS_KEYSPACE,
+        key,
+        raw.to_bytes().unwrap(),
+    )
+    .await;
+    assert!(!release(&context).await);
+}
+
+#[tokio::test]
+async fn keeps_shared_file() {
+    // Another rule on the same storage, as one sharing the folder, still lists the file.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    let other = Ulid::from_parts(8, 8);
+    let rule = BackendImport {
+        import_id: other,
+        group_id: Ulid::from_parts(6, 6),
+        backend_id: Ulid::from_parts(4, 4),
+        backend_prefix: "raw/".to_string(),
+        bucket: "c".to_string(),
+        key_prefix: String::new(),
+        schedule: None,
+        created_by: Default::default(),
+        created_at: SystemTime::UNIX_EPOCH,
+        updated_at: SystemTime::UNIX_EPOCH,
+        last_job: None,
+        last_started_ms: None,
+        write_backend_id: None,
+        write_prefix: None,
+        write_pattern: "{dir}{name}".to_string(),
+    };
+    put(
+        &context,
+        BACKEND_IMPORT_KEYSPACE,
+        rule.key(),
+        rule.to_bytes().unwrap(),
+    )
+    .await;
+    renamed_row(&context, other).await;
+    assert!(release(&context).await);
+    assert!(row(&context, IMPORT).await.is_some());
+
+    // Without any reference the delete waits for the blob storage.
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    assert!(!release(&context).await);
+    assert!(row(&context, IMPORT).await.is_some());
+}
+
+#[tokio::test]
+async fn waits_for_locations() {
+    // A stored location of the file, referenced or not, keeps the release waiting.
+    let (_dir, context) = setup();
+    assert_eq!(pinned(&context, &old(), "v1").await.unwrap(), Some(false));
+    // The rename's own old location is retired by the release, so it does not pin.
+    let own = old().location_key().unwrap().to_bytes().into();
+    put(
+        &context,
+        BLOB_LOCATIONS_KEYSPACE,
+        own,
+        old().to_bytes().unwrap(),
+    )
+    .await;
+    assert_eq!(pinned(&context, &old(), "v1").await.unwrap(), Some(false));
+    let mut raw = old();
+    raw.format = StoredFormat::default();
+    raw.backend_path = "raw/elsewhere.csv".to_string();
+    let key = raw.location_key().unwrap().to_bytes().into();
+    put(
+        &context,
+        BLOB_LOCATIONS_KEYSPACE,
+        key,
+        raw.to_bytes().unwrap(),
+    )
+    .await;
+    assert_eq!(pinned(&context, &old(), "v1").await.unwrap(), Some(false));
+    raw.backend_path = old().backend_path;
+    let key = raw.location_key().unwrap().to_bytes().into();
+    put(
+        &context,
+        BLOB_LOCATIONS_KEYSPACE,
+        key,
+        raw.to_bytes().unwrap(),
+    )
+    .await;
+    assert_eq!(pinned(&context, &old(), "v1").await.unwrap(), None);
+    renamed_row(&context, IMPORT).await;
+    assert!(!release(&context).await);
+    assert!(row(&context, IMPORT).await.is_some());
+    // A row of another backend version at the path reads other bytes: no pin, but the
+    // path stays in use.
+    let other = version_key(raw.ulid).to_vec();
+    let value = b"v0".to_vec();
+    put(&context, BACKEND_VERSION_KEYSPACE, other.into(), value).await;
+    assert_eq!(pinned(&context, &old(), "v1").await.unwrap(), Some(true));
+}
+
+#[tokio::test]
+async fn claims_before_delete() {
+    // The claim of the backend version stays while the release waits and goes once it ends.
+    let claim = claim_key(&old(), "v1").unwrap();
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    assert!(!release(&context).await);
+    let space = DELETE_CLAIM_KEYSPACE;
+    assert!(
+        read_value(&context, space, claim.clone())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    alias_version(&context, old().format.encoding()).await;
+    assert!(release(&context).await);
+    assert!(read_value(&context, space, claim).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn keeps_plain_unversioned() {
+    // Without a backend version a file whose name only contains the id stays untouched.
+    let (_dir, context) = setup();
+    let mut location = old();
+    location.backend_path = format!("raw/backup-{VERSION}.csv");
+    let released = release_renamed(&context, location.clone(), IMPORT, VERSION, String::new());
+    assert!(released.await);
+    let claim = claim_key(&location, "").unwrap();
+    let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim).await;
+    assert!(stored.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn finishes_unversioned_tombstones() {
+    // A tombstone left by a crash is finished without another delete: row and claim go.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+    renamed_row(&context, IMPORT).await;
+    let released = release_renamed(&context, old(), IMPORT, VERSION, String::new());
+    assert!(released.await);
+    assert!(row(&context, IMPORT).await.is_none());
+    let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim).await;
+    assert!(stored.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn keeps_tombstones() {
+    // A replay after the bytes went never clears their tombstone, also when the path
+    // holds something else that a version reads now.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "v1").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+    alias_version(&context, old().format.encoding()).await;
+    renamed_row(&context, IMPORT).await;
+    assert!(release(&context).await);
+    let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(TOMBSTONE));
+}
+
+#[tokio::test]
+async fn finishes_sent_deletes() {
+    // A delete that was sent keeps its claim until it is finished, also when a version now
+    // reads the path; without the blob storage it waits.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "v1").unwrap();
+    let index: Key = [&IMPORT.to_bytes()[..], &claim[..]].concat().into();
+    assert!(claimed(&context, (&claim, &index), Some(DELETING)).await);
+    alias_version(&context, old().format.encoding()).await;
+    assert!(!release(&context).await);
+    let stored = read_value(&context, DELETE_CLAIM_KEYSPACE, claim.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some(DELETING));
+    // A removed rule keeps the claim until its delete is finished, then drops it.
+    assert_eq!(drop_claims(&context, IMPORT).await, Some(false));
+    let kept = read_value(&context, CLAIM_INDEX_KEYSPACE, index.clone()).await;
+    assert!(kept.unwrap().is_some());
+    assert!(claimed(&context, (&claim, &index), Some(TOMBSTONE)).await);
+    assert_eq!(drop_claims(&context, IMPORT).await, Some(false));
+    assert_eq!(drop_claims(&context, IMPORT).await, Some(true));
+}
+
+#[tokio::test]
+async fn drops_rule_claims() {
+    // A removed rule's claims and tombstones go page by page, and only that rule's.
+    let (_dir, context) = setup();
+    let claim = claim_key(&old(), "v1").unwrap();
+    let other = Ulid::from_parts(8, 8);
+    for import in [IMPORT, other] {
+        let index: Key = [&import.to_bytes()[..], &claim[..]].concat().into();
+        assert!(claimed(&context, (&claim, &index), Some(PENDING)).await);
+    }
+    assert_eq!(drop_claims(&context, IMPORT).await, Some(false));
+    assert_eq!(drop_claims(&context, IMPORT).await, Some(true));
+    let index: Key = [&other.to_bytes()[..], &claim[..]].concat().into();
+    let kept = read_value(&context, CLAIM_INDEX_KEYSPACE, index)
+        .await
+        .unwrap();
+    assert!(kept.is_some());
+}
+
+#[tokio::test]
+async fn syncs_before_delete() {
+    // The node storage answers the sync the release waits for before it deletes the file.
+    let (_dir, context) = setup();
+    assert!(synced(&context).await);
+}
+
+#[tokio::test]
+async fn drops_unchanged_row() {
+    let (_dir, context) = setup();
+    renamed_row(&context, IMPORT).await;
+    let key = object_key(IMPORT, &old().backend_path);
+    // An import replaced the row after it was read, so the new row stays.
+    assert!(drop_row(&context, key.clone(), b"older".to_vec()).await);
+    assert!(row(&context, IMPORT).await.is_some());
+    let observed = row(&context, IMPORT).await.unwrap();
+    assert!(drop_row(&context, key, observed).await);
+    assert!(row(&context, IMPORT).await.is_none());
+}
