@@ -320,7 +320,8 @@ jobs:
 
   tests-crates:
     name: crate tests (${{ matrix.shard }}/2)
-    needs: test-build-crates
+    # The first shard runs the real-binary workflow test against the coordinator job's binary.
+    needs: [test-build-crates, coordinator]
     runs-on: ubuntu-latest
     # Job-level hang cap, not a performance budget. Per-test concurrency and the
     # 15 minute per-test hang cap live in .config/nextest.toml.
@@ -404,6 +405,27 @@ jobs:
             --profile ci --run-ignored only --no-tests fail \
             -E 'package(aruna-blob) & kind(lib) & test(/^blob::tests::(framed::)?s3_/)'
 
+      - name: Download the coordinator binary
+        if: matrix.shard == 1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: coordinator-binary
+          path: ${{ runner.temp }}
+
+      # Its counters join this shard's coverage like the S3 cases above.
+      - name: Run the real coordinator runtime test
+        if: matrix.shard == 1
+        env:
+          ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ runner.temp }}/aruna-coordinator
+        run: |
+          tar -xf "$RUNNER_TEMP/coordinator-binary.tar" -C "$RUNNER_TEMP"
+          cargo-nextest nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --target-dir-remap target --workspace-remap . \
+            --profile ci --run-ignored only --no-tests fail \
+            -E 'package(aruna-workflow) & binary(coordinator) & test(=checks_with_binary)'
+
       # The compute Docker backend cases need the runner's daemon; all features include docker.
       - name: Run the Docker backend cases
         if: matrix.shard == 2
@@ -478,7 +500,8 @@ jobs:
   # The API crates hold no slow multi-node tests, so two shards keep pace with the node shards.
   tests-api:
     name: API tests (${{ matrix.shard }}/2)
-    needs: test-build-api
+    # The first shard runs the real-binary workflow tests against the coordinator job's binary.
+    needs: [test-build-api, coordinator]
     runs-on: ubuntu-latest
     # Job-level hang cap, not a performance budget. Per-test concurrency and the
     # 15 minute per-test hang cap live in .config/nextest.toml.
@@ -520,6 +543,27 @@ jobs:
         run: >-
           cargo-nextest nextest run --archive-file nextest-api.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition count:${{ matrix.shard }}/2
+
+      - name: Download the coordinator binary
+        if: matrix.shard == 1
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: coordinator-binary
+          path: ${{ runner.temp }}
+
+      # The archive is extracted above; its counters join this shard's coverage.
+      - name: Run the real coordinator API tests
+        if: matrix.shard == 1
+        env:
+          ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ runner.temp }}/aruna-coordinator
+        run: |
+          tar -xf "$RUNNER_TEMP/coordinator-binary.tar" -C "$RUNNER_TEMP"
+          cargo-nextest nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --target-dir-remap target --workspace-remap . \
+            --profile ci --run-ignored only --no-tests fail \
+            -E 'package(aruna-api-work) & kind(lib) & (test(=routes::execution::workflow::tests::drives_real_coordinator) | test(=routes::execution::workflow::runs_tests::drives_real_run) | test(=routes::execution::workflow::runs_tests::plans_real_run) | test(=routes::execution::workflow::runs_tests::reports_real_runs))'
 
       - name: Add swap space
         uses: ./.github/actions/add-swap
@@ -932,10 +976,10 @@ jobs:
           disable_search: true
           fail_ci_if_error: true
 
-  # Builds, lints, and tests the standalone workflow coordinator and the real-binary tests against it.
+  # Builds, lints, and tests the standalone workflow coordinator. It needs no test build, so it
+  # starts at once; the crate and API test shards run their real-binary tests against its binary.
   coordinator:
     name: Workflow coordinator
-    needs: [test-build-crates, test-build-api]
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -950,52 +994,26 @@ jobs:
           shared-key: coordinator
           workspaces: apps/coordinator
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
-        with:
-          tool: cargo-nextest@0.9.140
-
       - name: Lint coordinator
         run: |
           rustup component add clippy
           cargo clippy --manifest-path apps/coordinator/Cargo.toml --all-targets --locked -- -D warnings
 
-      # The integration test build also builds the binary the real-binary tests below run.
+      # The integration test build also builds the binary the test shards run.
       - name: Test coordinator
         run: |
           cargo test --manifest-path apps/coordinator/Cargo.toml --locked
           test -x apps/coordinator/target/debug/aruna-coordinator
+          # A tarball keeps the executable bit that artifacts drop.
+          tar -cf coordinator-binary.tar -C apps/coordinator/target/debug aruna-coordinator
 
-      - name: Download the crate test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Upload the coordinator binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nextest-crates
-
-      - name: Download the API test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: nextest-api
-
-      # The instrumented archives need the larger stack; no job reads these counters.
-      - name: Run real coordinator runtime tests
-        env:
-          ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ github.workspace }}/apps/coordinator/target/debug/aruna-coordinator
-          LLVM_PROFILE_FILE: /dev/null
-          RUST_MIN_STACK: 8388608
-        run: >-
-          cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --profile ci --run-ignored only --no-tests fail
-          -E 'package(aruna-workflow) & binary(coordinator) & test(=checks_with_binary)'
-
-      - name: Run real coordinator API tests
-        env:
-          ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ github.workspace }}/apps/coordinator/target/debug/aruna-coordinator
-          LLVM_PROFILE_FILE: /dev/null
-          RUST_MIN_STACK: 8388608
-        run: >-
-          cargo-nextest nextest run --archive-file nextest-api.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --profile ci --run-ignored only --no-tests fail
-          -E 'package(aruna-api-work) & kind(lib) & (test(=routes::execution::workflow::tests::drives_real_coordinator) | test(=routes::execution::workflow::runs_tests::drives_real_run) | test(=routes::execution::workflow::runs_tests::plans_real_run) | test(=routes::execution::workflow::runs_tests::reports_real_runs))'
+          name: coordinator-binary
+          path: coordinator-binary.tar
+          if-no-files-found: error
+          retention-days: 1
 
   # The example's own Python tests; the plugin examples job runs it in the plugin runtime.
   elabftw-python:
