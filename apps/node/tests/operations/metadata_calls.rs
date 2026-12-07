@@ -159,7 +159,10 @@ pub async fn add_identifiers_routed(
     outcome.and_then(outcome_mapping)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each field of the routed update it builds"
+)]
 pub async fn route_metadata_update(
     context: &Arc<DriverContext>,
     actor: Actor,

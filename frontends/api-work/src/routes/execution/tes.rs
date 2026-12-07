@@ -928,7 +928,10 @@ answer 404, so the existence of a task is never disclosed.
     ),
     security(("bearer_auth" = []), ("basic_auth" = []))
 )]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an Axum handler takes each extractor as its own argument"
+)]
 pub async fn get_task(
     State(state): State<Arc<ServerState>>,
     Extension(auth): Extension<Option<AuthContext>>,

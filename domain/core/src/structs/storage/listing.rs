@@ -11,7 +11,10 @@ use crate::structs::storage::blob::BackendLocation;
 use crate::structs::storage::multipart::MultipartUpload;
 
 /// Listings hold far more versions than delete markers, so the version stays inline.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "listings hold far more versions than delete markers"
+)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ListVersionsItem {
     Version {

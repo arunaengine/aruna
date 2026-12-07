@@ -63,7 +63,6 @@ pub enum DhtCmd {
     },
 }
 
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum DhtEffect {
     IoRequest(Box<DhtIoRequest>),
@@ -160,7 +159,10 @@ pub enum StorageStage {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the large variant would allocate for every DHT request"
+)]
 pub enum DhtIoRequest {
     RpcRequest {
         op_id: OpId,
@@ -209,7 +211,10 @@ pub enum DhtIoRequest {
 }
 
 #[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the large variant would allocate for every DHT answer"
+)]
 pub enum DhtIo {
     RpcResponse {
         op_id: OpId,

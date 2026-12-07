@@ -588,7 +588,10 @@ pub async fn wake_key_waits(
 }
 
 /// Submits an execution job served by this context's node, at the current time.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each field of the submission it builds"
+)]
 pub async fn submit_execution_job(
     context: &DriverContext,
     spec: aruna_core::structs::execution::job::input::ExecutionSpec,

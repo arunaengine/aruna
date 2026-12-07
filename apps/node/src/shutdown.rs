@@ -1175,7 +1175,6 @@ mod tests {
     }
 
     impl aruna_scheduler::InboundTaskHandler for PendingTaskHandler {
-        #[allow(clippy::type_complexity)]
         fn handle_timer<'life0, 'async_trait>(
             &'life0 self,
             _key: aruna_core::task::TaskKey,

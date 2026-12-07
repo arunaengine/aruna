@@ -145,7 +145,6 @@ pub struct ResolveRecordOperation {
 }
 
 impl ResolveRecordOperation {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: RepositoryConnectorKind,
         scope: NodeScope,

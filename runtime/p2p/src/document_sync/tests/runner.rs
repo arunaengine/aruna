@@ -407,7 +407,10 @@ pub(crate) struct ConfigValidationCache {
     snapshot: Option<Arc<ConfigSnapshot>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each field of the validation plan it runs"
+)]
 pub(crate) async fn validate_admin_event(
     storage: &dyn StoragePort,
     topic_id: ::irokle::TopicId,

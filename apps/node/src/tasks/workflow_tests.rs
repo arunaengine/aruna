@@ -111,7 +111,10 @@ fn attempt_scope(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test driver passing each part `attempt_scope` builds the attempt from"
+)]
 async fn finalize_attempt(
     context: &DriverContext,
     job_id: JobId,
@@ -147,7 +150,10 @@ async fn finalize_cancel(
     drive(finalize, &context).await.unwrap();
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test driver passing each part `attempt_scope` builds the attempt from"
+)]
 async fn recover_failed_submit(
     context: &DriverContext,
     job_id: JobId,
@@ -168,7 +174,10 @@ async fn recover_failed_submit(
         .unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test driver passing each part `attempt_scope` builds the attempt from"
+)]
 async fn supervise_and_finalize(
     context: Arc<DriverContext>,
     job_id: JobId,
@@ -185,7 +194,10 @@ async fn supervise_and_finalize(
     let _ = under_lease(&context, (job_id, token), cancel, supervise).await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test driver passing each part `attempt_scope` builds the attempt from"
+)]
 async fn resume_attempt(
     context: Arc<DriverContext>,
     job_id: JobId,

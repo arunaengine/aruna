@@ -710,7 +710,10 @@ async fn uploads_count_records() {
 }
 
 // Positive logical byte deltas cannot exceed the resolved group quota.
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "test helper returning the operation's own error type"
+)]
 async fn try_put_object(
     h: &Harness,
     bucket: &str,
@@ -951,7 +954,10 @@ async fn delete_bypasses_quota() {
     assert_matches_rebuild(&h.driver).await;
 }
 
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "test helper returning the operation's own error type"
+)]
 async fn try_complete_multipart(
     h: &Harness,
     bucket: &str,

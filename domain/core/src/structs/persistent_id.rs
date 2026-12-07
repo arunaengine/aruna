@@ -117,7 +117,6 @@ impl PersistentIdMapping {
 
     /// The create-transaction intent. The identity is already fixed here; the
     /// asynchronous job only activates this exact record.
-    #[allow(clippy::too_many_arguments)]
     pub fn requested(
         document_id: Ulid,
         profile: bool,

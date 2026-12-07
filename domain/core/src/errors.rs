@@ -38,7 +38,10 @@ pub enum AuthorizationError {
 }
 
 #[derive(Debug, Error, PartialEq)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "blob errors keep their detail inline; boxing it would allocate on every error"
+)]
 pub enum BlobError {
     #[error("Channel closed")]
     ChannelClosed,

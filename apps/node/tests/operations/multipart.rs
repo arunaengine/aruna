@@ -187,7 +187,10 @@ async fn upload_part_bytes(
     .unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each input of the completion it drives"
+)]
 async fn complete_upload(
     context: &TestContext,
     bucket: &str,

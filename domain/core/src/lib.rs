@@ -2,7 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-#![allow(clippy::result_large_err)]
+#![expect(
+    clippy::result_large_err,
+    reason = "domain errors keep their detail inline; boxing it would allocate on every error"
+)]
 
 mod access;
 mod catalog;

@@ -270,7 +270,10 @@ pub(super) struct LegacyExportResult {
 }
 
 /// Previous shape of `JobPayload`: the staging and export variants differ.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "mirrors the stored shape of the previous `JobPayload`"
+)]
 #[derive(Serialize, Deserialize)]
 pub(super) enum LegacyPayload<E> {
     Probe {
@@ -302,7 +305,6 @@ pub(super) enum LegacyPayload<E> {
 }
 
 /// Previous shape of `JobResultPayload`: only the export variant differs.
-#[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 pub(super) enum LegacyResult<R> {
     Probe {

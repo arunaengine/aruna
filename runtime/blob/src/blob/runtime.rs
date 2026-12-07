@@ -608,7 +608,10 @@ impl BlobHandle {
 }
 
 impl BlobHandler {
-    #[allow(clippy::new_ret_no_self)]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "the handler runs behind the `BlobHandle` that `new` returns"
+    )]
     pub async fn new(
         config: BackendConfig,
         storage: impl Into<Arc<dyn StoragePort>>,
@@ -619,7 +622,6 @@ impl BlobHandler {
 
     /// Constructor seam for the egress policy. Production wiring calls `new`,
     /// which pins the strict policy; fixtures pass a loopback-permitting one.
-    #[allow(clippy::new_ret_no_self)]
     pub async fn with_egress(
         config: BackendConfig,
         storage: impl Into<Arc<dyn StoragePort>>,
@@ -631,7 +633,6 @@ impl BlobHandler {
 
     /// Builds the handler; `spool_dir` must be a writable disk directory, created when missing.
     /// Without one, every local spool fails.
-    #[allow(clippy::new_ret_no_self)]
     pub async fn with_registry(
         registry: BackendRegistry,
         storage: impl Into<Arc<dyn StoragePort>>,

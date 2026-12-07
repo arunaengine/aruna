@@ -4,7 +4,11 @@
 
 // Large operation types and trait bounds exceed the default recursion limit on fresh builds.
 #![recursion_limit = "512"]
-#![allow(clippy::large_enum_variant, clippy::result_large_err)]
+#![expect(
+    clippy::large_enum_variant,
+    clippy::result_large_err,
+    reason = "enums and errors keep their payload inline; boxing it would allocate for each value"
+)]
 
 pub mod abe;
 mod admin_roles;

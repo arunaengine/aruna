@@ -60,7 +60,6 @@ use std::sync::Arc;
 use tracing::{Instrument, debug, error};
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn create_multipart_upload(
     adapter: &ArunaS3Service,
     req: S3Request<CreateMultipartUploadInput>,
@@ -185,7 +184,6 @@ pub(super) async fn create_multipart_upload(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn upload_part(
     adapter: &ArunaS3Service,
     mut req: S3Request<UploadPartInput>,
@@ -344,7 +342,6 @@ pub(super) async fn upload_part(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn upload_part_copy(
     adapter: &ArunaS3Service,
     req: S3Request<UploadPartCopyInput>,
@@ -497,7 +494,6 @@ pub(super) async fn upload_part_copy(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn complete_multipart_upload(
     adapter: &ArunaS3Service,
     req: S3Request<CompleteMultipartUploadInput>,
@@ -728,7 +724,6 @@ pub(super) async fn complete_multipart_upload(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn abort_multipart_upload(
     adapter: &ArunaS3Service,
     req: S3Request<AbortMultipartUploadInput>,

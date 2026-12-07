@@ -5,7 +5,10 @@
 
 // Deep effect adapter dispatch chains exceed the default recursion limit on fresh builds.
 #![recursion_limit = "512"]
-#![allow(clippy::large_enum_variant, clippy::result_large_err)]
+#![expect(
+    clippy::large_enum_variant,
+    reason = "enums keep their payload inline; boxing it would allocate for each value"
+)]
 
 pub mod clock;
 pub mod driver;

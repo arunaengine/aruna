@@ -231,7 +231,10 @@ pub struct ArchiveSpool {
 }
 
 /// One call to a repository, a provider or a stored artifact; built once per call, never stored.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "built once per call and never stored"
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RemoteCall {
     /// Answers `Done` unless the job must stop.
@@ -309,7 +312,10 @@ impl FileDigests {
 }
 
 /// One answer per call, never stored.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one answer per call, never stored"
+)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RemoteAnswer {
     Done,

@@ -1093,7 +1093,10 @@ async fn write_head(
         .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture spelling out each field of the version row it writes"
+)]
 async fn write_materialized_version(
     storage: &storage::handle::StorageHandle,
     bucket: &str,
@@ -1151,7 +1154,10 @@ async fn write_materialized_version(
         .await;
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture spelling out each field of the version row it writes"
+)]
 async fn write_reference_metadata(
     storage: &storage::handle::StorageHandle,
     bucket: &str,

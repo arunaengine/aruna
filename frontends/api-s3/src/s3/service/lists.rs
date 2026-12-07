@@ -205,7 +205,6 @@ pub(super) async fn list_objects_v2(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn list_objects(
     adapter: &ArunaS3Service,
     req: S3Request<ListObjectsInput>,

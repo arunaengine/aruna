@@ -607,7 +607,6 @@ mod test {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn seed_upload_policies(
         context: &DriverContext,
         upload_id: Ulid,

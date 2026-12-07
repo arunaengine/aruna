@@ -227,7 +227,10 @@ pub struct WorkLookup {
 
 /// What a lookup needs next, or the row it found.
 #[derive(Debug, PartialEq)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the call would allocate on every lookup step"
+)]
 pub enum Found {
     Ask(IoCall),
     Row(Option<(Vec<u8>, WorkRow)>),
