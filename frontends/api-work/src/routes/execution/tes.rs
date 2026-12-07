@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::job_service::{cancel_job_routed, list_owned_jobs, read_record_routed};
-use crate::jobs::{family_report, submit_external_job};
+use crate::jobs::{family_report, submission_scope, submit_external_job};
 use crate::routes::routes_at;
 use aruna_core::compute::{
     directory_pattern, has_wildcard, literal_prefix, output_glob, output_suffix, paths_overlap,
@@ -32,6 +32,7 @@ use aruna_ops_data::s3::access::get::{GetAccessError, GetAccessOperation};
 use aruna_ops_data::s3::access::revoke::{RevokeUserError, RevokeUserOperation};
 use aruna_ops_work::jobs::job::cancel::RoutedCancelOutcome;
 use aruna_ops_work::jobs::lifecycle::report::FamilyReport;
+use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_ops_work::jobs::local_run::LocalExecutionConfig;
 use aruna_ops_work::jobs::route::JobRouteError;
 use aruna_runner::driver::drive;
@@ -783,18 +784,16 @@ pub async fn create_task(
         }),
         Err(error) => return error.into_response(),
     };
-    match submit_external_job(
-        &state,
+    let submission = ExternalSubmission {
         spec,
-        caller.auth.user_id,
-        idempotency_key,
+        created_by: caller.auth.user_id,
+        scope: submission_scope(idempotency_key),
         workspace_mode,
-        None,
-        state.rocrate_limits().artifact_retention_ms,
-        forwarded,
-    )
-    .await
-    {
+        workspace_bucket: None,
+        retention_ms: state.rocrate_limits().artifact_retention_ms,
+        auth_token: forwarded,
+    };
+    match submit_external_job(&state, submission).await {
         Ok(result) => tes_json_response(
             StatusCode::OK,
             TesTaskResponse {

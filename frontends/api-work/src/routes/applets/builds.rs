@@ -7,6 +7,7 @@ use std::sync::Arc;
 use aruna_core::applet::manifest::LOCKFILE;
 use aruna_core::applet::record::{Applet, Draft, PinnedObject};
 use aruna_core::applet::settings::BuildingSettings;
+use aruna_core::job_request::SubmissionScope;
 use aruna_core::structs::execution::job::family::LogicalJobState;
 use aruna_core::structs::execution::job::identity::JobId;
 use aruna_core::structs::execution::job::local::WorkspaceMode;
@@ -15,6 +16,7 @@ use aruna_ops_work::applets::build::{StageOperation, build_spec};
 use aruna_ops_work::applets::change::{AppletChange, ChangeAppletOperation};
 use aruna_ops_work::applets::draft::{DraftAction, DraftOperation};
 use aruna_ops_work::applets::{AppletAccessOperation, Need};
+use aruna_ops_work::jobs::lifecycle::submit_external::ExternalSubmission;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -195,18 +197,18 @@ pub async fn start_build(
     let staged = drive(stage, &state.get_ctx()).await.map_err(applet_error)?;
     let spec = build_spec(&staged, build_id, &settings);
     let token = crate::metadata::forwarded_auth_token(bearer)?;
-    let accepted = submit_external_job(
-        &state,
+    let submission = ExternalSubmission {
         spec,
-        auth.user_id,
-        Some(format!("applet-build-{build_id}")),
-        WorkspaceMode::None,
-        None,
-        state.rocrate_limits().artifact_retention_ms,
-        token,
-    )
-    .await
-    .map_err(|error| ServerError::from(JobRequestError::from_submit(error)))?;
+        created_by: auth.user_id,
+        scope: SubmissionScope::Keyed(format!("applet-build-{build_id}")),
+        workspace_mode: WorkspaceMode::None,
+        workspace_bucket: None,
+        retention_ms: state.rocrate_limits().artifact_retention_ms,
+        auth_token: token,
+    };
+    let accepted = submit_external_job(&state, submission)
+        .await
+        .map_err(|error| ServerError::from(JobRequestError::from_submit(error)))?;
     let draft = Draft {
         build_id,
         job_id: accepted.job_id.as_ulid(),

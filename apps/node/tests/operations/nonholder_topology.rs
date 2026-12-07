@@ -211,30 +211,10 @@ async fn record_routes_owner() -> TestResult<()> {
 }
 
 /// Submits one execution through `context`, as the API routes do.
-#[allow(clippy::too_many_arguments)]
 async fn submit_external_job(
     context: &aruna_runner::driver::DriverContext,
-    spec: aruna_core::structs::execution::job::input::ExecutionSpec,
-    created_by: aruna_core::user::id::UserId,
-    idempotency_key: Option<String>,
-    workspace_mode: WorkspaceMode,
-    workspace_bucket: Option<String>,
-    retention_ms: u64,
-    auth_token: Option<AuthToken>,
+    submission: ExternalSubmission,
 ) -> Result<AcceptedSubmission, SubmitJobError> {
-    let scope = match idempotency_key {
-        Some(key) => SubmissionScope::Keyed(key),
-        None => SubmissionScope::Unkeyed(ulid::Ulid::generate()),
-    };
-    let submission = ExternalSubmission {
-        spec,
-        created_by,
-        scope,
-        workspace_mode,
-        workspace_bucket,
-        retention_ms,
-        auth_token,
-    };
     let submit = SubmitExternalOperation::new(
         submission,
         ingress_node(
@@ -252,17 +232,16 @@ async fn holder_admits_submission() -> TestResult<()> {
     // retry settles on the same alias. A node that holds nothing cannot admit it here.
     let realm = Topology::spawn(MANAGEMENT_NODES, USER_NODES, REPLICATION_FACTOR).await?;
     let submit = async |node: &TestNode| {
-        submit_external_job(
-            node.context.as_ref(),
-            execution_spec(44),
-            realm.user_id,
-            Some("holder-admission".to_string()),
-            WorkspaceMode::None,
-            None,
-            aruna_ops_work::jobs::JOB_RETENTION_MS,
-            None,
-        )
-        .await
+        let submission = ExternalSubmission {
+            spec: execution_spec(44),
+            created_by: realm.user_id,
+            scope: SubmissionScope::Keyed("holder-admission".to_string()),
+            workspace_mode: WorkspaceMode::None,
+            workspace_bucket: None,
+            retention_ms: aruna_ops_work::jobs::JOB_RETENTION_MS,
+            auth_token: None,
+        };
+        submit_external_job(node.context.as_ref(), submission).await
     };
     let mut accepted = None;
     for node in &realm.nodes {
@@ -290,17 +269,16 @@ async fn nonholder_forwards_submission() -> TestResult<()> {
     let mut spec = execution_spec(45);
     spec.group_id = realm.seed_group().await?;
     let submit = async |node: &TestNode, token: Option<AuthToken>| {
-        submit_external_job(
-            node.context.as_ref(),
-            spec.clone(),
-            realm.user_id,
-            Some("forwarded-admission".to_string()),
-            WorkspaceMode::None,
-            None,
-            aruna_ops_work::jobs::JOB_RETENTION_MS,
-            token,
-        )
-        .await
+        let submission = ExternalSubmission {
+            spec: spec.clone(),
+            created_by: realm.user_id,
+            scope: SubmissionScope::Keyed("forwarded-admission".to_string()),
+            workspace_mode: WorkspaceMode::None,
+            workspace_bucket: None,
+            retention_ms: aruna_ops_work::jobs::JOB_RETENTION_MS,
+            auth_token: token,
+        };
+        submit_external_job(node.context.as_ref(), submission).await
     };
     let scope = SubmissionScope::Keyed("forwarded-admission".to_string());
     let placement = realm
