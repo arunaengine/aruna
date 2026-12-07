@@ -1,0 +1,63 @@
+# Manifest of aruna-api-mcp, the MCP server, its tools, prompts and resources.
+# Copyright (c) 2026 The Aruna Contributors
+# SPDX-License-Identifier: MIT or Apache-2.0
+
+[package]
+name = "aruna-api-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Exposes the tool caller helper to the automation route tests.
+test-hooks = []
+
+[dependencies]
+aruna-api-access = { workspace = true }
+aruna-api-core = { workspace = true }
+aruna-api-metadata = { workspace = true }
+aruna-api-storage = { workspace = true }
+aruna-api-work = { workspace = true }
+aruna-clock = { workspace = true }
+aruna-core = { workspace = true }
+aruna-ops-data = { workspace = true }
+aruna-ops-identity = { workspace = true }
+aruna-ops-work = { workspace = true }
+aruna-runner = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+rmcp = { workspace = true }
+axum = { workspace = true, features = ["multipart", "ws"] }
+bytes = { workspace = true }
+chrono = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+
+[dev-dependencies]
+aruna-api-s3 = { workspace = true }
+aruna-api-core = { workspace = true, features = ["test-hooks"] }
+aruna-core = { workspace = true, features = ["test-hooks"] }
+iroh = { workspace = true }
+aruna-test-harness = { workspace = true }
+aruna-rdf-graph = { workspace = true }
+aruna-ops-data = { workspace = true, features = ["test-hooks"] }
+aruna-ops-work = { workspace = true, features = ["test-hooks"] }
+aruna-runner = { workspace = true, features = ["test-hooks"] }
+aruna-blob = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+aruna-p2p = { workspace = true, features = ["test-hooks"] }
+aruna-storage = { workspace = true, features = ["test-hooks"] }
+aruna-scheduler = { workspace = true }
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+byteview = { workspace = true }
+ed25519-dalek = { workspace = true }
+utoipa-axum = { workspace = true }
+tower = { workspace = true }
