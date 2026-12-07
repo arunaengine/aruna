@@ -128,16 +128,10 @@ impl RemoveNodeOperation {
         let document = self.document_ref();
         let target = self.admin_target();
         IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
                 MembershipFence::key(self.config.actor.realm_id),
             ),
         ])
@@ -154,7 +148,7 @@ impl RemoveNodeOperation {
             reducer_state_value,
         };
         Ok(IoCall::Page {
-            space: DISTRIBUTION_PUBLISHER_KEYSPACE.to_string(),
+            space: DISTRIBUTION_PUBLISHER_KEYSPACE,
             prefix: self.config.node_id.as_bytes().to_vec().into(),
             after: None,
             limit: 1,
@@ -229,7 +223,7 @@ impl RemoveNodeOperation {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -581,7 +575,7 @@ mod tests {
         };
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: DISTRIBUTION_PUBLISHER_KEYSPACE.to_string(),
+                key_space: DISTRIBUTION_PUBLISHER_KEYSPACE,
                 key: publisher_key(&node(2), Ulid::from_bytes([7u8; 16])).into(),
                 value: postcard::to_allocvec(&revision).unwrap().into(),
                 txn_id: None,

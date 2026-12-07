@@ -99,15 +99,9 @@ impl Operation for DeleteSecretOperation {
         let expiry = secret_expiry_key(record.expires_at, enrollment_id);
         self.record = Some(record);
         Ok(Next::Call(IoCall::Delete(vec![
-            (
-                ONBOARDING_KEYSPACE.to_string(),
-                secret_record_key(enrollment_id),
-            ),
-            (
-                ONBOARDING_KEYSPACE.to_string(),
-                secret_state_key(enrollment_id),
-            ),
-            (ONBOARDING_KEYSPACE.to_string(), expiry),
+            (ONBOARDING_KEYSPACE, secret_record_key(enrollment_id)),
+            (ONBOARDING_KEYSPACE, secret_state_key(enrollment_id)),
+            (ONBOARDING_KEYSPACE, expiry),
         ])))
     }
 }

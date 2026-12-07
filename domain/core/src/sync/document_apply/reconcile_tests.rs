@@ -26,7 +26,7 @@ fn cursor_key() -> Key {
 }
 
 fn cursor_row() -> Row {
-    (APPLIED_OPS_KEYSPACE.to_string(), cursor_key(), value_of(2))
+    (APPLIED_OPS_KEYSPACE, cursor_key(), value_of(2))
 }
 
 fn batch() -> ReconcileBatch {
@@ -69,7 +69,7 @@ fn cursor_read(topic: irokle::TopicId) -> Answer {
 
 fn deferred_write(deferred: &DeferredTopics) -> Answer {
     let row = (
-        APPLIED_OPS_KEYSPACE.to_string(),
+        APPLIED_OPS_KEYSPACE,
         deferred_topics_key(),
         Value::from(postcard::to_allocvec(deferred).unwrap()),
     );
@@ -165,10 +165,7 @@ fn plans_requested_topics() {
     let mut pass = ReconcileTopicsOperation::new(realm(), topics);
     assert_eq!(pass.first(), Ok(Next::Call(plan_call(plan.clone()))));
 
-    let known = [(
-        (APPLIED_OPS_KEYSPACE.to_string(), deferred_topics_key()),
-        None,
-    )];
+    let known = [((APPLIED_OPS_KEYSPACE, deferred_topics_key()), None)];
     let planned = plan.plan(&mut PlanRows::with_rows(known, 1)).unwrap();
     assert_eq!(planned.output, work(&[config_topic(), other_topic()]));
     assert!(planned.writes.is_empty() && planned.deletes.is_empty());
@@ -345,7 +342,7 @@ fn records_new_overflow() {
         pass.next(child(outcome)),
         Ok(Next::Call(read_row(APPLIED_OPS_KEYSPACE, key.clone())))
     );
-    let row = (APPLIED_OPS_KEYSPACE.to_string(), key, value_of(1));
+    let row = (APPLIED_OPS_KEYSPACE, key, value_of(1));
     assert_eq!(
         pass.next(IoResult::Values(vec![None])),
         Ok(Next::Call(IoCall::Write(vec![row])))

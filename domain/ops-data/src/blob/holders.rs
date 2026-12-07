@@ -114,7 +114,7 @@ impl RefreshHoldersOperation {
 
     fn read_page(&mut self, after: Option<Key>) -> RefreshTurn {
         let page = IoCall::Page {
-            space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            space: BLOB_LOCATIONS_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: REFRESH_PAGE_SIZE,
@@ -128,7 +128,7 @@ impl RefreshHoldersOperation {
             let prefix = HashIndex::hash_prefix(key.as_bytes())?;
             self.current = Some((key, Vec::new()));
             let page = IoCall::Page {
-                space: PATHS_INDEX_KEYSPACE.to_string(),
+                space: PATHS_INDEX_KEYSPACE,
                 prefix: prefix.into(),
                 after: None,
                 limit: OWNER_PROBE,
@@ -136,7 +136,7 @@ impl RefreshHoldersOperation {
             return self.call(RefreshState::ReadOwners, page);
         }
         let key = Key::from(REFRESH_CURSOR_KEY.to_vec());
-        let space = NODE_STATE_KEYSPACE.to_string();
+        let space = NODE_STATE_KEYSPACE;
         let save = match self.next_start.clone() {
             Some(start) => IoCall::Write(vec![(space, key, start.to_vec().into())]),
             None => IoCall::Delete(vec![(space, key)]),
@@ -188,12 +188,7 @@ impl RefreshHoldersOperation {
         }
         let reads = unknown
             .iter()
-            .map(|bucket| {
-                (
-                    S3_BUCKET_KEYSPACE.to_string(),
-                    bucket.clone().into_bytes().into(),
-                )
-            })
+            .map(|bucket| (S3_BUCKET_KEYSPACE, bucket.clone().into_bytes().into()))
             .collect();
         self.asked_buckets = unknown;
         self.call(RefreshState::ReadBuckets, IoCall::Read(reads))
@@ -521,7 +516,7 @@ mod pure_tests {
                 limit: REFRESH_PAGE_SIZE,
                 after: None,
                 ..
-            })) if space == BLOB_LOCATIONS_KEYSPACE
+            })) if *space == BLOB_LOCATIONS_KEYSPACE
         ));
 
         let cursor: Key = location_key(1).into();
@@ -531,7 +526,7 @@ mod pure_tests {
         ));
         assert!(matches!(
             &owners,
-            Ok(Next::Call(IoCall::Page { space, .. })) if space == PATHS_INDEX_KEYSPACE
+            Ok(Next::Call(IoCall::Page { space, .. })) if *space == PATHS_INDEX_KEYSPACE
         ));
         // A hash without owner rows is announced, as before.
         let publish = operation.next(page(Vec::new(), None));
@@ -541,7 +536,7 @@ mod pure_tests {
         assert_eq!(
             save,
             Ok(Next::Call(IoCall::Write(vec![(
-                NODE_STATE_KEYSPACE.to_string(),
+                NODE_STATE_KEYSPACE,
                 REFRESH_CURSOR_KEY.to_vec().into(),
                 cursor.to_vec().into(),
             )])))
@@ -560,7 +555,7 @@ mod pure_tests {
         assert_eq!(
             clear,
             Ok(Next::Call(IoCall::Delete(vec![(
-                NODE_STATE_KEYSPACE.to_string(),
+                NODE_STATE_KEYSPACE,
                 REFRESH_CURSOR_KEY.to_vec().into(),
             )]))),
             "a hash held only by distributed buckets is not announced"
@@ -598,7 +593,7 @@ mod pure_tests {
         assert_eq!(
             read,
             Ok(Next::Call(IoCall::Read(vec![(
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 b"gone".to_vec().into()
             )])))
         );

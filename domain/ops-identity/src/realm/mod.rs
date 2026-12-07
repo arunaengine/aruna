@@ -45,12 +45,9 @@ pub(crate) fn document_reads(
     target: &aruna_core::admin_documents::AdminDocumentTarget,
 ) -> IoCall {
     IoCall::Read(vec![
+        (document.storage_keyspace(), document.storage_key()),
         (
-            document.storage_keyspace().to_string(),
-            document.storage_key(),
-        ),
-        (
-            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE.to_string(),
+            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE,
             aruna_core::storage_entries::reducer_state_key(target),
         ),
     ])
@@ -63,11 +60,11 @@ pub(crate) fn authorization_reads(
     let target = aruna_core::admin_documents::AdminDocumentTarget::Realm { realm_id };
     IoCall::Read(vec![
         (
-            aruna_core::keyspaces::AUTH_KEYSPACE.to_string(),
+            aruna_core::keyspaces::AUTH_KEYSPACE,
             (*realm_id.as_bytes()).into(),
         ),
         (
-            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE.to_string(),
+            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE,
             aruna_core::storage_entries::reducer_state_key(&target),
         ),
     ])

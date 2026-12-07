@@ -206,10 +206,7 @@ impl Operation for GateOperation {
 
     fn first(&mut self) -> Result<Next<Option<GateContext>>, GateContextError> {
         let key = Key::from(NODE_SUBJECT_KEY.to_vec());
-        Ok(Next::Call(IoCall::Read(vec![(
-            NODE_SUBJECT_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(NODE_SUBJECT_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<GateContext>>, GateContextError> {
@@ -378,11 +375,8 @@ impl GatedBucket {
 pub fn drift_reads(bucket: &str, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::BatchRead {
         reads: vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.as_bytes().into()),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (S3_BUCKET_KEYSPACE, bucket.as_bytes().into()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ],
         txn_id,
     })
@@ -750,10 +744,7 @@ mod gate_tests {
         let key = Key::from(NODE_SUBJECT_KEY.to_vec());
         assert_eq!(
             operation.first(),
-            Ok(Next::Call(IoCall::Read(vec![(
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                key
-            )])))
+            Ok(Next::Call(IoCall::Read(vec![(NODE_SUBJECT_KEYSPACE, key)])))
         );
         operation.next(IoResult::Values(vec![value.map(Into::into)]))
     }

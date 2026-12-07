@@ -100,9 +100,9 @@ impl CheckVersionOperation {
                     found_at_ms: self.now_ms,
                 };
                 let value = row.to_bytes()?.into();
-                IoCall::Write(vec![(BROKEN_VERSION_KEYSPACE.to_string(), key, value)])
+                IoCall::Write(vec![(BROKEN_VERSION_KEYSPACE, key, value)])
             }
-            _ => IoCall::Delete(vec![(BROKEN_VERSION_KEYSPACE.to_string(), key)]),
+            _ => IoCall::Delete(vec![(BROKEN_VERSION_KEYSPACE, key)]),
         };
         self.outcome = Some(outcome);
         self.state = CheckState::Record;

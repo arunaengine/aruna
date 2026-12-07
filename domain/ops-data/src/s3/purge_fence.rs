@@ -66,7 +66,10 @@ pub fn check_fence_row(
 
 /// The purge fence and table registration of `bucket` and, for a write to a distributed bucket,
 /// the record and fence rows its authority is checked against, all read in the publication.
-pub fn publication_rows(bucket: &str, authority: Option<&WriteAuthority>) -> Vec<(String, Key)> {
+pub fn publication_rows(
+    bucket: &str,
+    authority: Option<&WriteAuthority>,
+) -> Vec<(&'static str, Key)> {
     let mut reads = fence_rows(bucket);
     if let Some(authority) = authority {
         reads.extend(authority_reads(authority.binding.set_id));
@@ -75,10 +78,10 @@ pub fn publication_rows(bucket: &str, authority: Option<&WriteAuthority>) -> Vec
 }
 
 /// The purge fence and the table registration of `bucket`, which a delete reads together.
-pub fn fence_rows(bucket: &str) -> Vec<(String, Key)> {
+pub fn fence_rows(bucket: &str) -> Vec<(&'static str, Key)> {
     vec![
-        (PURGE_FENCE_KEYSPACE.to_string(), fence_key(bucket)),
-        (TABLE_BUCKET_KEYSPACE.to_string(), bucket_key(bucket).into()),
+        (PURGE_FENCE_KEYSPACE, fence_key(bucket)),
+        (TABLE_BUCKET_KEYSPACE, bucket_key(bucket).into()),
     ]
 }
 

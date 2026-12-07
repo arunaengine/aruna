@@ -19,7 +19,7 @@ pub(super) fn vault_effect(
     vault_key: Option<&NodeVaultKey>,
     effect: StorageEffect,
 ) -> Result<(StorageEffect, Option<VaultEntry>), StorageError> {
-    let key_space = NODE_VAULT_KEYSPACE.to_string();
+    let key_space = NODE_VAULT_KEYSPACE;
     Ok(match effect {
         StorageEffect::VaultWrite {
             entry,
@@ -141,7 +141,7 @@ mod tests {
 
     async fn row(handle: &StorageHandle, entry: VaultEntry) -> Option<Value> {
         let effect = StorageEffect::Read {
-            key_space: NODE_VAULT_KEYSPACE.to_string(),
+            key_space: NODE_VAULT_KEYSPACE,
             key: entry.key().into(),
             txn_id: None,
         };
@@ -213,7 +213,7 @@ mod tests {
         ];
         for target in moved {
             let copy = StorageEffect::Write {
-                key_space: NODE_VAULT_KEYSPACE.to_string(),
+                key_space: NODE_VAULT_KEYSPACE,
                 key: target.key().into(),
                 value: stored.clone(),
                 txn_id: None,

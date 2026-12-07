@@ -141,12 +141,12 @@ impl ResolvePolicyOperation {
             realm_id: self.config.realm_id,
         };
         let mut reads = vec![
-            (config.storage_keyspace().to_string(), config.storage_key()),
-            (auth.storage_keyspace().to_string(), auth.storage_key()),
+            (config.storage_keyspace(), config.storage_key()),
+            (auth.storage_keyspace(), auth.storage_key()),
         ];
         if let Some(group_id) = owner {
             let group = DocumentTarget::GroupAuthorization { group_id };
-            reads.push((group.storage_keyspace().to_string(), group.storage_key()));
+            reads.push((group.storage_keyspace(), group.storage_key()));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -235,7 +235,7 @@ impl ResolvePolicyOperation {
         });
         self.state = ResolveState::Scan;
         Ok(cache_call(IoCall::Page {
-            space: POLICY_CACHE_KEYSPACE.to_string(),
+            space: POLICY_CACHE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: MAX_CACHE_ENTRIES + 1,
@@ -255,7 +255,7 @@ impl ResolvePolicyOperation {
         self.state = ResolveState::Evict;
         let deletes = victims
             .into_iter()
-            .map(|key| (POLICY_CACHE_KEYSPACE.to_string(), key))
+            .map(|key| (POLICY_CACHE_KEYSPACE, key))
             .collect();
         Ok(cache_call(IoCall::Delete(deletes)))
     }
@@ -266,7 +266,7 @@ impl ResolvePolicyOperation {
         };
         self.state = ResolveState::Store;
         let row = (
-            POLICY_CACHE_KEYSPACE.to_string(),
+            POLICY_CACHE_KEYSPACE,
             pending.key,
             ByteView::from(pending.bytes),
         );
@@ -314,10 +314,7 @@ impl Operation for ResolvePolicyOperation {
     type Error = ReadPolicyError;
 
     fn first(&mut self) -> ResolveTurn {
-        let read = (
-            POLICY_CACHE_KEYSPACE.to_string(),
-            cache_key(&self.config.policy_ref),
-        );
+        let read = (POLICY_CACHE_KEYSPACE, cache_key(&self.config.policy_ref));
         Ok(cache_call(IoCall::Read(vec![read])))
     }
 

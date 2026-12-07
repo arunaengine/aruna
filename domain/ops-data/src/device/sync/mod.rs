@@ -482,9 +482,9 @@ pub struct SyncTimersOperation {
 type TimerTurn = Result<Next<SyncTimers>, IoError>;
 
 /// Asks for one row of a keyspace; a failed read counts as an empty one.
-fn any_row(space: &str) -> IoCall {
+fn any_row(space: &'static str) -> IoCall {
     outside_call(IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: Key::from(Vec::new()),
         after: None,
         limit: 1,

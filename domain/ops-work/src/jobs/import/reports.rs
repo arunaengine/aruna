@@ -28,7 +28,7 @@ const REPORT_PAGE: usize = 512;
 /// Reads the report row of `entry_key`.
 pub(super) fn report_read(run: &ImportRun, entry_key: &str) -> IoCall {
     let key = job_entry_key(run.job_id, entry_key.as_bytes());
-    IoCall::Read(vec![(JOB_ENTRY_KEYSPACE.to_string(), key)])
+    IoCall::Read(vec![(JOB_ENTRY_KEYSPACE, key)])
 }
 
 /// The answer to [`report_read`].

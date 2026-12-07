@@ -192,7 +192,7 @@ pub async fn read_timer(
 ) -> Result<Option<PersistedTaskTimer>, StorageError> {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: task_storage_key(key).map_err(StorageError::ReadError)?,
             txn_id: None,
         })
@@ -215,7 +215,7 @@ async fn write_record(
 ) -> Result<(), StorageError> {
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: task_storage_key(&record.key).map_err(StorageError::WriteError)?,
             value: ByteView::from(
                 postcard::to_allocvec(record)
@@ -242,7 +242,7 @@ async fn delete_timer(storage: &StorageHandle, key: &TaskKey) -> Result<(), Stri
 pub async fn delete_timer_key(storage: &StorageHandle, key: ByteView) -> Result<(), String> {
     match storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key,
             txn_id: None,
         })
@@ -263,7 +263,7 @@ pub async fn delete_malformed(storage: &StorageHandle, key: ByteView) -> Result<
         None => None,
     };
     let read = StorageEffect::Read {
-        key_space: TASK_TIMER_KEYSPACE.to_string(),
+        key_space: TASK_TIMER_KEYSPACE,
         key: key.clone(),
         txn_id: None,
     };

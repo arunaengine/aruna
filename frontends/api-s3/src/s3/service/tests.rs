@@ -608,7 +608,7 @@ async fn read_watch_rows(context: &DriverContext) -> Vec<NotificationRecord> {
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            key_space: NOTIFICATION_INBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1024,
@@ -934,13 +934,13 @@ fn response_location(created_by: UserId) -> BackendLocation {
 
 async fn write_storage_value(
     storage: &storage::handle::StorageHandle,
-    keyspace: &str,
+    keyspace: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) {
     let event = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -985,7 +985,7 @@ async fn write_reference_version(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: version_key(test).into(),
             value: version.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1006,7 +1006,7 @@ async fn assert_reference_state(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: version_key(test).into(),
             txn_id: None,
         })
@@ -1082,7 +1082,7 @@ async fn write_head(
 ) {
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new(bucket, key).to_bytes().unwrap().into(),
             value: CurrentVersionPointer::new(version_id)
                 .to_bytes()
@@ -1114,7 +1114,7 @@ async fn write_materialized_version(
     );
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(bucket, key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -1141,7 +1141,7 @@ async fn write_materialized_version(
     };
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             key: BlobLocationKey::new(hash, EncodingClass::Raw, location.backend.clone())
                 .to_bytes()
                 .into(),
@@ -1171,7 +1171,7 @@ async fn write_reference_metadata(
     );
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(bucket, key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -1183,7 +1183,7 @@ async fn write_reference_metadata(
 
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new(bucket, key).to_bytes().unwrap().into(),
             value: CurrentVersionPointer::new(version_id)
                 .to_bytes()

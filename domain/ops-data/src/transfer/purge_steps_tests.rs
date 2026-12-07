@@ -70,7 +70,7 @@ fn clears_prefix_pages() {
     assert!(matches!(clear.first(), Ok(Next::Call(IoCall::Page { .. }))));
     let rows = vec![(Key::from(vec![1, 2]), Value::from(vec![9]))];
     let page = IoResult::Page { rows, next: None };
-    let delete = vec![("rows".to_string(), Key::from(vec![1, 2]))];
+    let delete = vec![("rows", Key::from(vec![1, 2]))];
     assert_eq!(clear.next(page), Ok(Next::Call(IoCall::Delete(delete))));
     assert!(matches!(
         clear.next(IoResult::Done),
@@ -95,7 +95,7 @@ fn absent_copies_stop() {
 // Without an account the page's rows go and no counter moves.
 #[test]
 fn debit_without_account() {
-    let rows = vec![("rows".to_string(), Key::from(vec![1]))];
+    let rows = vec![("rows", Key::from(vec![1]))];
     let mut debit = DebitRowsOperation::new(&target(), rows.clone(), vec![vec![1]]);
     assert_eq!(debit.transaction(), TransactionMode::Write);
     assert!(matches!(debit.first(), Ok(Next::Call(IoCall::Read(_)))));

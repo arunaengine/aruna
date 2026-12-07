@@ -23,12 +23,12 @@ pub enum Fenced {
 #[derive(Debug, PartialEq)]
 pub struct FencedWrite {
     rule: Key,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     writing: bool,
 }
 
 impl FencedWrite {
-    pub fn new(rule: Key, writes: Vec<(String, Key, Value)>) -> Self {
+    pub fn new(rule: Key, writes: Vec<(&'static str, Key, Value)>) -> Self {
         Self {
             rule,
             writes,
@@ -71,11 +71,7 @@ mod tests {
 
     #[test]
     fn writes_with_rule() {
-        let row = (
-            "intents".to_string(),
-            Key::from(vec![2]),
-            Value::from(vec![3]),
-        );
+        let row = ("intents", Key::from(vec![2]), Value::from(vec![3]));
         let mut fence = FencedWrite::new(Key::from(vec![1]), vec![row.clone()]);
         assert_eq!(fence.transaction(), TransactionMode::Write);
         let Ok(Next::Call(IoCall::Read(reads))) = fence.first() else {

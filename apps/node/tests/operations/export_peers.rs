@@ -41,11 +41,11 @@ async fn node_with(realm_id: RealmId, metadata: bool) -> (BaoNode, Option<Incomi
     (node, incoming)
 }
 
-async fn keyspace_len(driver: &DriverContext, key_space: &str) -> usize {
+async fn keyspace_len(driver: &DriverContext, key_space: &'static str) -> usize {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = driver
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 10,
@@ -283,7 +283,7 @@ async fn plaintext_export_parks() {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::PATHS_INDEX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::PATHS_INDEX_KEYSPACE,
             key: alias.to_bytes().unwrap().into(),
             value: Vec::new().into(),
             txn_id: None,

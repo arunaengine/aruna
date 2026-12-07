@@ -302,7 +302,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: SESSION_OWNER_KEYSPACE.to_string(),
+                key_space: SESSION_OWNER_KEYSPACE,
                 key: owner_key(user, group),
                 txn_id: None,
             })
@@ -545,7 +545,7 @@ mod tests {
         let owner = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: SESSION_OWNER_KEYSPACE.to_string(),
+                key_space: SESSION_OWNER_KEYSPACE,
                 key: owner_key(user, group),
                 txn_id: None,
             })
@@ -557,7 +557,7 @@ mod tests {
         let expiry = context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: SESSION_EXPIRY_KEYSPACE.to_string(),
+                key_space: SESSION_EXPIRY_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1,
@@ -711,7 +711,7 @@ mod tests {
         let expiry = context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: SESSION_EXPIRY_KEYSPACE.to_string(),
+                key_space: SESSION_EXPIRY_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 16,

@@ -420,7 +420,7 @@ async fn advance_holds_reconcile() {
             {
                 let gated = matches!(
                     &effect,
-                    StorageEffect::Read { key_space, .. } if key_space == APPLIED_OPS_KEYSPACE
+                    StorageEffect::Read { key_space, .. } if *key_space == APPLIED_OPS_KEYSPACE
                 ) && armed.swap(false, Ordering::AcqRel);
                 let Event::Storage(event) = runtime.block_on(real.send_storage_effect(effect))
                 else {
@@ -742,7 +742,7 @@ async fn replay_backlog() {
     let cursor = ::irokle::ActorClock::default();
     service
         .storage_write(
-            APPLIED_OPS_KEYSPACE.to_string(),
+            APPLIED_OPS_KEYSPACE,
             topic_cursor_key(topic_id),
             postcard::to_allocvec(&cursor)
                 .expect("cursor serializes")

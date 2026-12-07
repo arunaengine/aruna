@@ -69,7 +69,7 @@ impl ServePromotionOperation {
     /// The key row write or read the request needs, or the answer it gets without one.
     fn key_call(&self, config: &RealmConfigDocument) -> Result<IoCall, PromotionAnswer> {
         let key = ByteView::from(PROMOTED_KEY_ROW);
-        let key_space = NODE_STATE_KEYSPACE.to_string();
+        let key_space = NODE_STATE_KEYSPACE;
         match &self.request {
             PromotionRequest::HandKey(handed) => {
                 check_handoff(config, self.peer, self.local, self.realm_id, handed).map_err(Err)?;

@@ -113,7 +113,7 @@ impl Operation for RetainedReleases {
 
 /// Rows a permanent delete's transaction must still read as the pin check did: the bucket's
 /// release marker, so a release added since fails the delete instead of losing its version.
-pub type ReleaseGuards = Vec<(String, Key, Option<Value>)>;
+pub type ReleaseGuards = Vec<(&'static str, Key, Option<Value>)>;
 
 type PinsOutput = (Vec<bool>, ReleaseGuards);
 
@@ -155,11 +155,7 @@ impl Operation for VersionPinsOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<PinsOutput>, PinnedError> {
         let Some(guards) = self.guards.take() else {
-            let row = (
-                BUCKET_RELEASE_KEYSPACE.to_string(),
-                self.marker(),
-                result.value()?,
-            );
+            let row = (BUCKET_RELEASE_KEYSPACE, self.marker(), result.value()?);
             self.guards = Some(vec![row]);
             let retained = RetainedReleases {
                 place: self.place.clone(),

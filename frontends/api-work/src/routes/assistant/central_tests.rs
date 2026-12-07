@@ -375,12 +375,12 @@ async fn quota_resets_midnight() {
         .unwrap();
 }
 
-async fn write_row(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_row(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     state
         .get_ctx()
         .storage_handle
         .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,

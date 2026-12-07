@@ -125,7 +125,7 @@ impl ReadyBaseOperation {
     fn markers(&mut self, after: Option<Key>) -> BaseTurn {
         self.stage = BaseStage::Markers;
         Ok(Next::Call(IoCall::Page {
-            space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            space: PENDING_PROJECTION_KEYSPACE,
             prefix: event_log_prefix(self.document_id),
             after,
             limit: MARKER_PAGE,
@@ -194,7 +194,7 @@ impl ReadyBaseOperation {
     fn jobs(&mut self) -> BaseTurn {
         self.stage = BaseStage::Jobs;
         Ok(Next::Call(IoCall::Page {
-            space: DOCUMENT_JOB_KEYSPACE.to_string(),
+            space: DOCUMENT_JOB_KEYSPACE,
             prefix: document_job_prefix(self.document_id),
             after: None,
             limit: 1,
@@ -209,7 +209,7 @@ impl Operation for ReadyBaseOperation {
     fn first(&mut self) -> BaseTurn {
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
             StorageEffect::Last {
-                key_space: EVENT_LOG_KEYSPACE.to_string(),
+                key_space: EVENT_LOG_KEYSPACE,
                 prefix: Some(event_log_prefix(self.document_id)),
                 txn_id: None,
             },
@@ -499,7 +499,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Page { space, limit, .. })) = ready.next(page(Vec::new())) else {
             panic!("expected the job page");
         };
-        assert_eq!((space.as_str(), limit), (DOCUMENT_JOB_KEYSPACE, 1));
+        assert_eq!((space, limit), (DOCUMENT_JOB_KEYSPACE, 1));
         assert_eq!(ready.next(page(Vec::new())), Ok(Next::Done(())));
 
         let mut queued = ready_at_markers();

@@ -158,11 +158,7 @@ async fn crowded_hash_conflicts() -> TestResult<()> {
                 format!("copy/{index}"),
             );
             let key = row.to_bytes()?;
-            writes.push((
-                PATHS_INDEX_KEYSPACE.to_string(),
-                key.into(),
-                Vec::new().into(),
-            ));
+            writes.push((PATHS_INDEX_KEYSPACE, key.into(), Vec::new().into()));
         }
         let write = StorageEffect::BatchWrite {
             writes,

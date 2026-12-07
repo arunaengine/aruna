@@ -1126,7 +1126,7 @@ async fn copy_rows(members: &Members, from: usize, to: usize) {
         let mut start = None;
         loop {
             let iter = StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: None,
                 start: start.take(),
                 limit: 1000,
@@ -1144,7 +1144,7 @@ async fn copy_rows(members: &Members, from: usize, to: usize) {
             start = Some(aruna_core::effects::IterStart::After(last.clone()));
             for (key, value) in values {
                 let write = StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key,
                     value,
                     txn_id: None,

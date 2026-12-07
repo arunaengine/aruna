@@ -232,7 +232,7 @@ fn lease_page_jobs() {
     assert_eq!(
         page.first(),
         Ok(Next::Call(IoCall::Page {
-            space: SCHEDULE_INDEX_KEYSPACE.to_string(),
+            space: SCHEDULE_INDEX_KEYSPACE,
             prefix: Key::from(LEASE_INDEX_PREFIX.to_vec()),
             after: None,
             limit: DRAIN_BATCH_SIZE,

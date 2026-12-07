@@ -113,8 +113,8 @@ impl Operation for ObserveSourceOperation {
         let key = self.version_key.to_bytes()?;
         let bucket = self.version_key.bucket.as_bytes().to_vec();
         Ok(Next::Call(IoCall::Read(vec![
-            (BLOB_VERSIONS_KEYSPACE.to_string(), key.into()),
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.into()),
+            (BLOB_VERSIONS_KEYSPACE, key.into()),
+            (S3_BUCKET_KEYSPACE, bucket.into()),
         ])))
     }
 

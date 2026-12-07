@@ -247,7 +247,7 @@ async fn lists_readable_crates() {
         prefix: "db/".to_string(),
     };
     let write = StorageEffect::Write {
-        key_space: BUCKET_RELEASE_KEYSPACE.to_string(),
+        key_space: BUCKET_RELEASE_KEYSPACE,
         key: release_key(BUCKET, Ulid::from_bytes([9; 16])).into(),
         value: pointer.to_bytes().unwrap().into(),
         txn_id: None,
@@ -510,7 +510,7 @@ async fn copies_sent(node: &Node) {
     let context = node.state.get_ctx();
     for (space, prefix) in queued_prefixes(BUCKET).unwrap() {
         let list = StorageEffect::Iter {
-            key_space: space.to_string(),
+            key_space: space,
             prefix: Some(prefix.into()),
             start: None,
             limit: 10_000,
@@ -520,9 +520,7 @@ async fn copies_sent(node: &Node) {
         let Event::Storage(StorageEvent::IterResult { values, .. }) = listed else {
             panic!("the copy queue is listed: {listed:?}");
         };
-        let deletes = (values.into_iter())
-            .map(|(key, _)| (space.to_string(), key))
-            .collect();
+        let deletes = (values.into_iter()).map(|(key, _)| (space, key)).collect();
         let delete = StorageEffect::BatchDelete {
             deletes,
             txn_id: None,

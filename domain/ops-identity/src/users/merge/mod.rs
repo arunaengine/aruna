@@ -412,20 +412,14 @@ impl MergeUsersOperation {
         }
         for user_id in [self.survivor_id(), self.merged_id()] {
             let document = DocumentTarget::User { user_id };
-            reads.push((
-                SYNC_REVISION_KEYSPACE.to_string(),
-                sync_revision_key(&document),
-            ));
+            reads.push((SYNC_REVISION_KEYSPACE, sync_revision_key(&document)));
         }
         let config = DocumentTarget::RealmConfig { realm_id };
         let realm_auth = DocumentTarget::RealmAuthorization { realm_id };
         reads.extend([
-            (config.storage_keyspace().to_string(), config.storage_key()),
+            (config.storage_keyspace(), config.storage_key()),
             state_read(&AdminDocumentTarget::RealmConfig { realm_id }),
-            (
-                realm_auth.storage_keyspace().to_string(),
-                realm_auth.storage_key(),
-            ),
+            (realm_auth.storage_keyspace(), realm_auth.storage_key()),
             state_read(&AdminDocumentTarget::Realm { realm_id }),
         ]);
         Next::Call(IoCall::Read(reads))
@@ -508,14 +502,14 @@ impl MergeUsersOperation {
             reads.push(user_read(&user_id));
             reads.push(state_read(&AdminDocumentTarget::User { user_id }));
             reads.push((
-                SYNC_REVISION_KEYSPACE.to_string(),
+                SYNC_REVISION_KEYSPACE,
                 sync_revision_key(&DocumentTarget::User { user_id }),
             ));
         }
         for subject_id in self.merged_subjects() {
             let key = subject_index_key(&subject_id);
-            reads.push((SUBJECT_CLAIMS_KEYSPACE.to_string(), key.clone()));
-            reads.push((SUBJECT_INDEX_KEYSPACE.to_string(), key));
+            reads.push((SUBJECT_CLAIMS_KEYSPACE, key.clone()));
+            reads.push((SUBJECT_INDEX_KEYSPACE, key));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -727,19 +721,13 @@ impl MergeUsersOperation {
     }
 }
 
-fn user_read(user_id: &UserId) -> (String, ByteView) {
+fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
     let document = DocumentTarget::User { user_id: *user_id };
-    (
-        document.storage_keyspace().to_string(),
-        document.storage_key(),
-    )
+    (document.storage_keyspace(), document.storage_key())
 }
 
-fn state_read(target: &AdminDocumentTarget) -> (String, ByteView) {
-    (
-        DOCUMENT_STATE_KEYSPACE.to_string(),
-        reducer_state_key(target),
-    )
+fn state_read(target: &AdminDocumentTarget) -> (&'static str, ByteView) {
+    (DOCUMENT_STATE_KEYSPACE, reducer_state_key(target))
 }
 
 fn parse_users(values: &[Option<Value>]) -> Result<[User; 2], MergeError> {

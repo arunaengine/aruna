@@ -104,7 +104,7 @@ async fn await_drained(context: &DriverContext) -> TestResult<()> {
         "a committed pull never woke the replication drain",
         || async {
             let scan = StorageEffect::Iter {
-                key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+                key_space: REPLICATION_OBLIGATION_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1,

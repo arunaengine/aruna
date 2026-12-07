@@ -89,7 +89,7 @@ async fn prepared_restart_survives() {
     fixture.context.storage_handle.close().await;
     let reopened = context(fixture.dir.path());
     let writes = vec![(
-        SOURCE_INDEX_KEYSPACE.to_string(),
+        SOURCE_INDEX_KEYSPACE,
         b"new".to_vec().into(),
         b"record".to_vec().into(),
     )];
@@ -247,7 +247,7 @@ async fn frozen_write_atomic() {
     let fixture = Fixture::new(&[1]).await;
     prepare(&fixture, 1).await.unwrap();
     let writes = vec![(
-        SOURCE_INDEX_KEYSPACE.to_string(),
+        SOURCE_INDEX_KEYSPACE,
         b"connector".to_vec().into(),
         b"record".to_vec().into(),
     )];

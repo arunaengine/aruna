@@ -140,7 +140,7 @@ pub struct ListBucketOperation {
     state: ListBucketState,
     round_candidates: Vec<(BlobHeadKey, Ulid, Vec<u8>)>,
     resolved: Vec<ResolvedEntry>,
-    location_reads: Vec<(String, Key)>,
+    location_reads: Vec<(&'static str, Key)>,
     objects: Vec<ListedObject>,
     prefixes: PrefixTracker,
     continuation_token: Option<ListContinuationToken>,
@@ -329,7 +329,7 @@ impl ListBucketOperation {
         self.state = ListBucketState::Heads;
         // An inclusive start needs the storage scan itself; it joins the read snapshot.
         let scan = Effect::Storage(StorageEffect::Iter {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             prefix: Some(self.scan_prefix.clone().into()),
             start,
             limit: self.scan_limit,
@@ -360,10 +360,7 @@ impl ListBucketOperation {
         if self.pending_subject() {
             reads.insert(
                 0,
-                (
-                    NODE_SUBJECT_KEYSPACE.to_string(),
-                    Key::from(NODE_SUBJECT_KEY.to_vec()),
-                ),
+                (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
             );
         }
         self.state = ListBucketState::BlobLocations;
@@ -448,7 +445,7 @@ impl ListBucketOperation {
             .map(|(head, version_id, _)| {
                 VersionKey::new(&head.bucket, &head.key, *version_id)
                     .to_bytes()
-                    .map(|key| (BLOB_VERSIONS_KEYSPACE.to_string(), key.into()))
+                    .map(|key| (BLOB_VERSIONS_KEYSPACE, key.into()))
             })
             .collect::<Result<Vec<_>, _>>();
         let reads = reads?;
@@ -557,11 +554,11 @@ impl ListBucketOperation {
                             ..
                         } => {
                             let key = BlobLocationKey::new(blob_hash, encoding, backend.clone());
-                            let read = (BLOB_LOCATIONS_KEYSPACE.to_string(), key.to_bytes());
+                            let read = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes());
                             (read, backend)
                         }
                         BlobVersionState::PendingContent { archive, .. } => {
-                            let read = (PENDING_LOCATION_KEYSPACE.to_string(), archive.to_bytes());
+                            let read = (PENDING_LOCATION_KEYSPACE, archive.to_bytes());
                             (read, archive.backend)
                         }
                     };
@@ -575,7 +572,7 @@ impl ListBucketOperation {
                             );
                             let bytes = copy_key.to_bytes()?;
                             self.location_reads
-                                .push((MANAGED_COPY_KEYSPACE.to_string(), bytes.into()));
+                                .push((MANAGED_COPY_KEYSPACE, bytes.into()));
                             Some((copy_key, version.placement_policies.clone()))
                         }
                     };

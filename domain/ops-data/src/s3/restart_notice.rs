@@ -120,17 +120,13 @@ impl RestartNoticeOperation {
         }
     }
 
-    fn rows(&self) -> Result<Vec<(String, Key, Value)>, RestartNoticeError> {
+    fn rows(&self) -> Result<Vec<(&'static str, Key, Value)>, RestartNoticeError> {
         let mut writes = Vec::new();
         for bucket in &self.buckets {
             for generation in &bucket.generations {
                 let record = self.audit(bucket, *generation);
                 let value = record.to_bytes()?.into();
-                writes.push((
-                    BUCKET_AUDIT_KEYSPACE.to_string(),
-                    record.key().into(),
-                    value,
-                ));
+                writes.push((BUCKET_AUDIT_KEYSPACE, record.key().into(), value));
             }
             for holder in &bucket.holders {
                 writes.push(outbox_write_entry(&self.notice(bucket, *holder))?);
@@ -185,13 +181,13 @@ mod tests {
         RestartNoticeOperation::new(node_id, Ulid::from_parts(boot, 9), vec![bucket])
     }
 
-    fn rows(operation: &mut RestartNoticeOperation) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    fn rows(operation: &mut RestartNoticeOperation) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         let Ok(Next::Call(IoCall::Write(writes))) = operation.first() else {
             panic!("expected one write");
         };
         writes
             .iter()
-            .map(|(space, key, value)| (space.clone(), key.to_vec(), value.to_vec()))
+            .map(|(space, key, value)| (*space, key.to_vec(), value.to_vec()))
             .collect()
     }
 
@@ -201,7 +197,7 @@ mod tests {
         let rows = rows(&mut operation);
         let audits: Vec<_> = rows
             .iter()
-            .filter(|(space, ..)| space == BUCKET_AUDIT_KEYSPACE)
+            .filter(|(space, ..)| *space == BUCKET_AUDIT_KEYSPACE)
             .map(|(_, _, value)| BucketAuditRecord::from_bytes(value).unwrap())
             .collect();
         assert_eq!(audits.len(), 2);
@@ -212,7 +208,7 @@ mod tests {
         );
         let notices: Vec<_> = rows
             .iter()
-            .filter(|(space, ..)| space == NOTIFICATION_OUTBOX_KEYSPACE)
+            .filter(|(space, ..)| *space == NOTIFICATION_OUTBOX_KEYSPACE)
             .map(|(_, _, value)| NotificationOutboxRecord::from_bytes(value).unwrap())
             .collect();
         assert_eq!(notices.len(), 2);

@@ -89,7 +89,7 @@ impl Operation for CountUsageOperation {
         let reads = self
             .rows
             .iter()
-            .map(|(key, _, _, _)| (AUTOMATIONS_KEYSPACE.to_string(), key.clone()))
+            .map(|(key, _, _, _)| (AUTOMATIONS_KEYSPACE, key.clone()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -111,7 +111,7 @@ impl Operation for CountUsageOperation {
                 retry_after = Some(retry_after.map_or(wait, |prev| prev.max(wait)));
             }
             writes.push((
-                AUTOMATIONS_KEYSPACE.to_string(),
+                AUTOMATIONS_KEYSPACE,
                 key,
                 Value::from(next.to_be_bytes().to_vec()),
             ));

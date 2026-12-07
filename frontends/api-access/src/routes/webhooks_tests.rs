@@ -48,7 +48,7 @@ async fn get_hides_secret() {
     let mut config = RealmConfigDocument::new(realm_id, Vec::new(), 3);
     config.ensure_node(node_id, RealmNodeKind::Management);
     let write = StorageEffect::Write {
-        key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
         key: realm_id.as_bytes().to_vec().into(),
         value: config.to_bytes(&actor).unwrap().into(),
         txn_id: None,
@@ -71,7 +71,7 @@ async fn get_hides_secret() {
     };
     let target = SettingChannel::Webhook.target(owner.user_id, subscription.subscription_id);
     let write = StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: subscription.to_bytes().unwrap().into(),
         txn_id: None,

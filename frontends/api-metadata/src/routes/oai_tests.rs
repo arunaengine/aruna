@@ -81,7 +81,7 @@ async fn fixture(limits: RoCrateLimits) -> Fixture {
     fixture
 }
 
-async fn store(ctx: &DriverContext, writes: Vec<(String, Key, Value)>) {
+async fn store(ctx: &DriverContext, writes: Vec<(&'static str, Key, Value)>) {
     let event = ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchWrite {
@@ -102,7 +102,7 @@ async fn seed_scopes(fixture: &Fixture) {
     store(
         &fixture.ctx,
         vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             config.to_bytes(&actor(realm_id)).unwrap().into(),
         )],
@@ -129,12 +129,12 @@ async fn seed_group(fixture: &Fixture, group_id: Ulid, policies: Vec<RequestPoli
         &fixture.ctx,
         vec![
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 byteview::ByteView::from(group_id.to_bytes().to_vec()),
                 group.to_bytes(&actor(realm_id)).unwrap().into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 byteview::ByteView::from(group_id.to_bytes().to_vec()),
                 postcard::to_allocvec(&auth).unwrap().into(),
             ),

@@ -216,7 +216,7 @@ async fn create_claims_host() {
     let _ = context
         .storage_handle
         .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,

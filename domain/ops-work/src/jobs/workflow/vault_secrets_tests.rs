@@ -228,7 +228,7 @@ async fn releases_workflow_secrets() {
     };
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: WORKFLOW_RUN_KEYSPACE.to_string(),
+            key_space: WORKFLOW_RUN_KEYSPACE,
             key: run_key(run_id),
             value: valid_record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -260,7 +260,7 @@ async fn releases_workflow_secrets() {
     valid_record.secrets.clear();
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: WORKFLOW_RUN_KEYSPACE.to_string(),
+            key_space: WORKFLOW_RUN_KEYSPACE,
             key: run_key(run_id),
             value: valid_record.to_bytes().unwrap().into(),
             txn_id: None,

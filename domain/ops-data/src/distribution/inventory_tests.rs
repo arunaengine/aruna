@@ -68,7 +68,7 @@ async fn single_range(handle: &StorageHandle) {
 async fn write_account(handle: &StorageHandle, range_seed: u8, account: &RangeAccount) {
     let event = handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: RANGE_ACCOUNT_KEYSPACE.to_string(),
+            key_space: RANGE_ACCOUNT_KEYSPACE,
             key: account_key(set(), id(range_seed)).into(),
             value: account.to_bytes().unwrap().into(),
             txn_id: None,
@@ -455,7 +455,7 @@ async fn fill_sample(handle: &StorageHandle, priority: u64) -> Vec<u8> {
     let count = sample_count_key(set(), id(1));
     let event = handle
         .send_storage_effect(StorageEffect::AddCounters {
-            key_space: RANGE_COUNTER_KEYSPACE.to_string(),
+            key_space: RANGE_COUNTER_KEYSPACE,
             deltas: vec![(count.into(), full)],
             txn_id,
         })
@@ -477,7 +477,7 @@ async fn fill_sample(handle: &StorageHandle, priority: u64) -> Vec<u8> {
 async fn write_sample(handle: &StorageHandle, row: Vec<u8>, txn_id: Option<TxnId>) {
     let event = handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: KEY_SAMPLE_KEYSPACE.to_string(),
+            key_space: KEY_SAMPLE_KEYSPACE,
             key: row.into(),
             value: Vec::new().into(),
             txn_id,
@@ -554,7 +554,7 @@ async fn counts_own_admissions() {
     let count = sample_count_key(set(), id(1));
     handle
         .send_storage_effect(StorageEffect::AddCounters {
-            key_space: RANGE_COUNTER_KEYSPACE.to_string(),
+            key_space: RANGE_COUNTER_KEYSPACE,
             deltas: vec![(count.clone().into(), almost)],
             txn_id,
         })
@@ -598,7 +598,7 @@ async fn sees_staged_entry() {
     let count = sample_count_key(set(), id(1));
     handle
         .send_storage_effect(StorageEffect::AddCounters {
-            key_space: RANGE_COUNTER_KEYSPACE.to_string(),
+            key_space: RANGE_COUNTER_KEYSPACE,
             deltas: vec![(count.clone().into(), almost)],
             txn_id,
         })
@@ -636,7 +636,7 @@ async fn feeds_head_changes() {
 
     let delete = handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: SEARCH_FEED_KEYSPACE.to_string(),
+            key_space: SEARCH_FEED_KEYSPACE,
             key: head_position(set(), "a").into(),
             txn_id: None,
         })

@@ -104,7 +104,7 @@ fn handover_parts(key: &[u8]) -> Option<(Ulid, Ulid)> {
 }
 
 fn state_row(key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    let row = (NODE_STATE_KEYSPACE.to_string(), key.into(), value.into());
+    let row = (NODE_STATE_KEYSPACE, key.into(), value.into());
     IoCall::Write(vec![row])
 }
 
@@ -117,7 +117,7 @@ fn state_read(key: Vec<u8>) -> IoCall {
 }
 
 fn state_delete(key: Vec<u8>) -> IoCall {
-    IoCall::Delete(vec![(NODE_STATE_KEYSPACE.to_string(), key.into())])
+    IoCall::Delete(vec![(NODE_STATE_KEYSPACE, key.into())])
 }
 
 fn record_read(set_id: Ulid) -> IoCall {
@@ -750,7 +750,7 @@ impl Operation for ContinueImportsOperation {
 
     fn first(&mut self) -> Continuing {
         let page = IoCall::Page {
-            space: NODE_STATE_KEYSPACE.to_string(),
+            space: NODE_STATE_KEYSPACE,
             prefix: HANDOVER_PREFIX.to_vec().into(),
             after: None,
             limit: JOB_PAGE,

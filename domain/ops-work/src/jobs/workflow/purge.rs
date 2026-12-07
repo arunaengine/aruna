@@ -789,7 +789,7 @@ impl PurgeTurnOperation {
         }
         // The rows and files of second copies go through the planned releases.
         let deletes = (indexes.into_iter())
-            .map(|key| (RENAMED_ROW_KEYSPACE.to_string(), key))
+            .map(|key| (RENAMED_ROW_KEYSPACE, key))
             .collect();
         self.call(TurnStep::Dropped { batch }, IoCall::Delete(deletes))
     }
@@ -849,8 +849,8 @@ impl PurgeTurnOperation {
             Ok(info) if info.group_id == run.spec.group_id => {
                 let key = Key::from(run.scope().bucket().as_bytes().to_vec());
                 let rows = vec![
-                    (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-                    (BUCKET_CREATION_KEYSPACE.to_string(), key),
+                    (S3_BUCKET_KEYSPACE, key.clone()),
+                    (BUCKET_CREATION_KEYSPACE, key),
                 ];
                 self.call(TurnStep::Incarnation(Box::new(info)), IoCall::Read(rows))
             }

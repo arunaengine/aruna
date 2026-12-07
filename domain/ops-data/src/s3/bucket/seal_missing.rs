@@ -106,7 +106,7 @@ impl SealMissingOperation {
         }
     }
 
-    fn scan(&mut self, step: SealStep, key_space: &str, prefix: Vec<u8>) -> Step {
+    fn scan(&mut self, step: SealStep, key_space: &'static str, prefix: Vec<u8>) -> Step {
         self.step = step;
         Ok(Next::Call(scan_call(key_space, prefix.into())))
     }
@@ -159,21 +159,13 @@ impl SealMissingOperation {
         let mut writes = Vec::new();
         for copy in &copies {
             let value = copy.to_bytes()?;
-            writes.push((
-                KEY_COPY_KEYSPACE.to_string(),
-                copy.key().into(),
-                value.into(),
-            ));
+            writes.push((KEY_COPY_KEYSPACE, copy.key().into(), value.into()));
         }
         for grant in &mut self.grants {
             if users.contains(&grant.user_id) && grant.state == GrantState::Pending {
                 grant.state = GrantState::Ready;
                 let value = grant.to_bytes()?;
-                writes.push((
-                    BUCKET_HOLDER_KEYSPACE.to_string(),
-                    grant.key().into(),
-                    value.into(),
-                ));
+                writes.push((BUCKET_HOLDER_KEYSPACE, grant.key().into(), value.into()));
             }
         }
         self.sealed = users.into_iter().collect();

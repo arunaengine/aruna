@@ -674,7 +674,7 @@ async fn inventory_failure_parks() {
     // Poison the workspace listing: an undecodable head row fails the scan.
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: ByteView::from(b"ws-test/poison".to_vec()),
             value: ByteView::from(vec![0xFF]),
             txn_id: None,
@@ -1936,7 +1936,7 @@ async fn store_site(
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: JOB_RESERVATION_KEYSPACE.to_string(),
+            key_space: JOB_RESERVATION_KEYSPACE,
             key: reservation.execution_id.to_bytes().as_slice().into(),
             value: postcard::to_allocvec(&reservation).unwrap().into(),
             txn_id: None,
@@ -1954,7 +1954,7 @@ async fn store_site(
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_SUBJECT_KEYSPACE.to_string(),
+            key_space: NODE_SUBJECT_KEYSPACE,
             key: NODE_SUBJECT_KEY.to_vec().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,

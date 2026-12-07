@@ -188,7 +188,7 @@ impl ReserveSecretOperation {
         self.stage = Stage::Write;
         Ok(Next::Call(IoCall::Write(vec![
             (
-                ONBOARDING_KEYSPACE.to_string(),
+                ONBOARDING_KEYSPACE,
                 secret_record_key(self.input.enrollment_id),
                 ByteView::from(record_value),
             ),
@@ -216,7 +216,7 @@ impl ReserveSecretOperation {
         // management node may have minted under the same cap.
         self.stage = Stage::Config { owner };
         Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             ByteView::from(*owner.realm_id.as_bytes()),
         )])))
     }
@@ -351,7 +351,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: ByteView::from(*realm().as_bytes()),
                 value: ByteView::from(postcard::to_allocvec(&config).unwrap()),
                 txn_id: None,

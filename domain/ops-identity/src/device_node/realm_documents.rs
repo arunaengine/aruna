@@ -161,7 +161,7 @@ fn rebase_after(behind: u32) -> (bool, u32) {
     }
 }
 
-fn outside_read(key_space: &str, key: Vec<u8>) -> IoCall {
+fn outside_read(key_space: KeySpace, key: Vec<u8>) -> IoCall {
     outside_call(read_row(key_space, key))
 }
 
@@ -240,7 +240,7 @@ impl Operation for NoteMembershipOperation {
         self.writing = self.installed;
         Ok(match (self.installed, self.refused) {
             (true, _) => {
-                let row = (REALM_REMOVAL_KEYSPACE.to_string(), key.into());
+                let row = (REALM_REMOVAL_KEYSPACE, key.into());
                 Next::Call(IoCall::Delete(vec![row]))
             }
             (false, true) => Next::Call(outside_read(REALM_REMOVAL_KEYSPACE, key)),
@@ -259,7 +259,7 @@ impl Operation for NoteMembershipOperation {
         }
         self.writing = true;
         let row = (
-            REALM_REMOVAL_KEYSPACE.to_string(),
+            REALM_REMOVAL_KEYSPACE,
             Key::from(realm_key(self.realm_id)),
             Value::from(refusals.to_be_bytes().to_vec()),
         );
@@ -495,7 +495,7 @@ fn marker_write(realm_id: RealmId, marker: &RealmMarker) -> Result<IoCall, IoErr
 
 fn marker_row(realm_id: RealmId, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
     (
-        REALM_MARKER_KEYSPACE.to_string(),
+        REALM_MARKER_KEYSPACE,
         Key::from(realm_key(realm_id)),
         Value::from(bytes),
     )
@@ -626,12 +626,12 @@ fn realm_peers(config: &RealmConfigDocument, node_id: NodeId) -> Vec<NodeId> {
 
 /// One document's place in storage.
 fn document_read(target: &DocumentTarget) -> (KeySpace, Key) {
-    (target.storage_keyspace().to_string(), target.storage_key())
+    (target.storage_keyspace(), target.storage_key())
 }
 
 fn document_row(target: &DocumentTarget, bytes: Vec<u8>) -> (KeySpace, Key, Value) {
     (
-        target.storage_keyspace().to_string(),
+        target.storage_keyspace(),
         target.storage_key(),
         Value::from(bytes),
     )
@@ -642,8 +642,8 @@ fn decoded_or_default<T: DeserializeOwned + Default>(row: Option<&Value>) -> T {
         .unwrap_or_default()
 }
 
-fn realm_row(key_space: &str, realm_id: RealmId) -> (KeySpace, Key) {
-    (key_space.to_string(), Key::from(realm_key(realm_id)))
+fn realm_row(key_space: KeySpace, realm_id: RealmId) -> (KeySpace, Key) {
+    (key_space, Key::from(realm_key(realm_id)))
 }
 
 /// What the pending call of an install answers.
@@ -830,18 +830,19 @@ impl InstallDocumentsOperation {
             };
             writes.extend(group_writes);
         }
-        let mut encoded =
-            |key_space: &str, bytes: Result<Vec<u8>, postcard::Error>, what: &str| match bytes {
-                Ok(bytes) => {
-                    let (space, key) = realm_row(key_space, realm_id);
-                    writes.push((space, key, Value::from(bytes)));
-                    true
-                }
-                Err(_) => {
-                    warn!(what, "Fetched realm documents could not be stored");
-                    false
-                }
-            };
+        let mut encoded = |key_space: KeySpace,
+                           bytes: Result<Vec<u8>, postcard::Error>,
+                           what: &str| match bytes {
+            Ok(bytes) => {
+                let (space, key) = realm_row(key_space, realm_id);
+                writes.push((space, key, Value::from(bytes)));
+                true
+            }
+            Err(_) => {
+                warn!(what, "Fetched realm documents could not be stored");
+                false
+            }
+        };
         let urls = postcard::to_allocvec(&documents.management_urls);
         let places = postcard::to_allocvec(&documents.node_places);
         let names = postcard::to_allocvec(&documents.node_names);
@@ -970,7 +971,7 @@ impl Operation for InstalledGroupsOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
         let page = IoCall::Page {
-            space: GROUP_KEYSPACE.to_string(),
+            space: GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: GROUP_SCAN_LIMIT,
@@ -1016,18 +1017,18 @@ impl Operation for InstalledGroupsOperation {
 fn group_doc_writes(
     documents: &DeviceGroupDocuments,
     actor: &Actor,
-) -> Option<[(String, Key, Value); 2]> {
+) -> Option<[(&'static str, Key, Value); 2]> {
     let group_id = documents.group.group_id;
     let group = DocumentTarget::Group { group_id };
     let authorization = DocumentTarget::GroupAuthorization { group_id };
     Some([
         (
-            group.storage_keyspace().to_string(),
+            group.storage_keyspace(),
             group.storage_key(),
             Value::from(documents.group.to_bytes(actor).ok()?),
         ),
         (
-            authorization.storage_keyspace().to_string(),
+            authorization.storage_keyspace(),
             authorization.storage_key(),
             Value::from(documents.authorization.to_bytes(actor).ok()?),
         ),
@@ -1057,8 +1058,8 @@ struct WriteDocumentsOperation {
 impl WriteDocumentsOperation {
     fn new(writes: Vec<(KeySpace, Key, Value)>) -> Self {
         let groups = (writes.iter())
-            .filter(|(space, _, _)| space == GROUP_KEYSPACE)
-            .map(|(_, key, _)| (GROUP_DELETE_KEYSPACE.to_string(), key.clone()))
+            .filter(|(space, _, _)| *space == GROUP_KEYSPACE)
+            .map(|(_, key, _)| (GROUP_DELETE_KEYSPACE, key.clone()))
             .collect();
         Self {
             writes,
@@ -1105,7 +1106,7 @@ impl Operation for WriteDocumentsOperation {
             }
         }
         self.writes.retain(|(space, key, _)| {
-            !matches!(space.as_str(), GROUP_KEYSPACE | AUTH_KEYSPACE) || !closed.contains(key)
+            !matches!(*space, GROUP_KEYSPACE | AUTH_KEYSPACE) || !closed.contains(key)
         });
         self.write()
     }
@@ -1243,9 +1244,9 @@ mod tests {
         drive(install, context).await.unwrap()
     }
 
-    async fn stored(context: &Arc<DriverContext>, key_space: &str, key: Key) -> Option<Value> {
+    async fn stored(context: &Arc<DriverContext>, key_space: KeySpace, key: Key) -> Option<Value> {
         let read = aruna_core::effects::StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         };
@@ -1265,7 +1266,10 @@ mod tests {
         row.map(|bytes| bytes.as_ref().to_vec())
     }
 
-    async fn write_batch(context: &Arc<DriverContext>, writes: Vec<(String, Key, Value)>) -> bool {
+    async fn write_batch(
+        context: &Arc<DriverContext>,
+        writes: Vec<(&'static str, Key, Value)>,
+    ) -> bool {
         drive(WriteDocumentsOperation::new(writes), context)
             .await
             .is_ok()
@@ -1472,7 +1476,7 @@ mod tests {
         write_batch(
             &context,
             vec![(
-                target.storage_keyspace().to_string(),
+                target.storage_keyspace(),
                 target.storage_key(),
                 Value::from(bytes),
             )],
@@ -1643,7 +1647,7 @@ mod tests {
             write_batch(
                 &context,
                 vec![(
-                    aruna_core::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+                    aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
                     documents.group.group_id.to_bytes().into(),
                     record.to_bytes().unwrap().into()
                 )]
@@ -1679,7 +1683,7 @@ mod tests {
             write_batch(
                 &context,
                 vec![(
-                    realm_auth.storage_keyspace().to_string(),
+                    realm_auth.storage_keyspace(),
                     realm_auth.storage_key(),
                     Value::from(vec![7u8; 8]),
                 )],

@@ -723,7 +723,7 @@ pub fn connector_link_key(connector_id: Ulid, link_id: Ulid) -> Vec<u8> {
 pub fn link_change_entry(document_id: Ulid, now_ms: u64) -> (KeySpace, Key, Value) {
     let mut key = now_ms.to_be_bytes().to_vec();
     key.extend_from_slice(&document_id.to_bytes());
-    let space = LINK_CHANGE_KEYSPACE.to_string();
+    let space = LINK_CHANGE_KEYSPACE;
     (space, Key::from(key), Value::from(Vec::new()))
 }
 

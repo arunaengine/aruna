@@ -63,7 +63,7 @@ impl DueJobsOperation {
     pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<DueJobs> {
         self.stage = ScanStage::Page;
         Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            space: MATERIALIZATION_JOB_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: MATERIALIZATION_PAGE_SIZE,
@@ -266,7 +266,7 @@ impl JobsExistOperation {
     pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<bool> {
         self.stage = ExistStage::Page;
         Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            space: MATERIALIZATION_JOB_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: 1,
@@ -280,7 +280,10 @@ impl JobsExistOperation {
         }
     }
 
-    pub(super) fn remove(&mut self, deletes: Vec<(String, ByteView)>) -> MaterializationTurn<bool> {
+    pub(super) fn remove(
+        &mut self,
+        deletes: Vec<(&'static str, ByteView)>,
+    ) -> MaterializationTurn<bool> {
         self.stage = ExistStage::Removed;
         Ok(Next::Call(IoCall::Delete(deletes)))
     }
@@ -375,11 +378,8 @@ impl Operation for JobsExistOperation {
     }
 }
 
-pub(super) fn global_row(key: Vec<u8>) -> (String, ByteView) {
-    (
-        MATERIALIZATION_JOB_KEYSPACE.to_string(),
-        ByteView::from(key),
-    )
+pub(super) fn global_row(key: Vec<u8>) -> (&'static str, ByteView) {
+    (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(key))
 }
 
 /// An index row a scan found stale or dead, the sidecar it read for it and whether that
@@ -433,8 +433,8 @@ impl PruneJobsOperation {
             }
             if row.drop_sidecar && !changed {
                 let key = document_job_key(document_id, event_id);
-                deletes.push((DOCUMENT_JOB_KEYSPACE.to_string(), key.clone()));
-                deletes.push((MATERIALIZATION_CAPTURE_KEYSPACE.to_string(), key));
+                deletes.push((DOCUMENT_JOB_KEYSPACE, key.clone()));
+                deletes.push((MATERIALIZATION_CAPTURE_KEYSPACE, key));
             }
         }
         if deletes.is_empty() {

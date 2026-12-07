@@ -160,7 +160,7 @@ impl StorageFilesOperation {
             if let Some(location) = BlobVersion::from_bytes(&value)?.location_key() {
                 self.named.push((key.clone(), *id));
                 let row = location.to_bytes().into();
-                reads.push((BLOB_LOCATIONS_KEYSPACE.to_string(), row));
+                reads.push((BLOB_LOCATIONS_KEYSPACE, row));
             }
         }
         if reads.is_empty() {
@@ -271,13 +271,10 @@ impl StorageFilesOperation {
         let Some(file) = self.files.get(self.at) else {
             return Ok(Next::Done(std::mem::take(&mut self.files)));
         };
-        let mut reads = vec![(
-            BACKEND_VERSION_KEYSPACE.to_string(),
-            version_key(file.location.ulid),
-        )];
+        let mut reads = vec![(BACKEND_VERSION_KEYSPACE, version_key(file.location.ulid))];
         for rule in self.file_rules(file) {
             let row = object_key(rule.import_id, &file.location.backend_path);
-            reads.push((IMPORTED_OBJECT_KEYSPACE.to_string(), row));
+            reads.push((IMPORTED_OBJECT_KEYSPACE, row));
         }
         self.call(FilesStep::FileRows, IoCall::Read(reads))
     }
@@ -353,7 +350,7 @@ impl Operation for StorageFilesOperation {
         let mut reads = Vec::with_capacity(self.versions.len());
         for (key, id) in &self.versions {
             let version = VersionKey::new(&self.bucket, key, *id).to_bytes()?;
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), version.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, version.into()));
         }
         if reads.is_empty() {
             return self.read_routing();
@@ -416,7 +413,7 @@ impl ReadElsewhere {
             return Ok(Next::Done((None, 0)));
         }
         Ok(Next::Call(IoCall::Page {
-            space: PATHS_INDEX_KEYSPACE.to_string(),
+            space: PATHS_INDEX_KEYSPACE,
             prefix: HashIndex::hash_prefix(&self.wanted.blake3_hash)?.into(),
             after: self.after.clone(),
             limit: ALIAS_PAGE.min(self.budget),
@@ -727,7 +724,7 @@ impl Operation for PlanFilesOperation {
             };
             let key = plan_key(self.job_id, file.location.ulid);
             let value = work.to_bytes()?.into();
-            writes.push((BLOB_CLEANUP_KEYSPACE.to_string(), key, value));
+            writes.push((BLOB_CLEANUP_KEYSPACE, key, value));
         }
         if writes.is_empty() {
             return Ok(Next::Done(()));

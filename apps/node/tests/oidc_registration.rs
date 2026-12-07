@@ -95,7 +95,7 @@ async fn read_subject_index(context: &DriverContext, subject_key: &str) -> UserI
     match context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: SUBJECT_INDEX_KEYSPACE.to_string(),
+            key_space: SUBJECT_INDEX_KEYSPACE,
             key: ByteView::from(subject_key.as_bytes().to_vec()),
             txn_id: None,
         }))

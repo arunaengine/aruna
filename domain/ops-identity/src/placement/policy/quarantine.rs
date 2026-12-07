@@ -107,10 +107,7 @@ impl ResolveQuarantineOperation {
 
     fn read_subject(&mut self) -> Next<QuarantineResolution> {
         self.state = ResolveState::ReadSubject;
-        let row = (
-            NODE_SUBJECT_KEYSPACE.to_string(),
-            Key::from(NODE_SUBJECT_KEY.to_vec()),
-        );
+        let row = (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec()));
         Next::Call(IoCall::Read(vec![row]))
     }
 
@@ -196,7 +193,7 @@ impl Operation for ResolveQuarantineOperation {
                 self.state = ResolveState::Delete;
                 let deletes = rows
                     .into_iter()
-                    .map(|(key, _)| (MANAGED_COPY_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (MANAGED_COPY_KEYSPACE, key))
                     .collect();
                 Ok(Next::Call(IoCall::Delete(deletes)))
             }

@@ -55,7 +55,7 @@ impl OwnedEventsOperation {
         let after = self.after.clone().unwrap_or_else(|| counter.clone());
         self.stage = OwnedStage::Entries;
         Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE.to_string(),
+            space: APPLIED_ORDER_KEYSPACE,
             prefix: counter,
             after: Some(after),
             limit: OWNED_PAGE,
@@ -67,12 +67,8 @@ impl OwnedEventsOperation {
             return Ok(Next::Done(Owned::new()));
         }
         self.stage = OwnedStage::Batches;
-        let rows = (self.batches.iter()).map(|id| {
-            (
-                APPLIED_SYNC_KEYSPACE.to_string(),
-                Key::from(id.to_bytes().to_vec()),
-            )
-        });
+        let rows = (self.batches.iter())
+            .map(|id| (APPLIED_SYNC_KEYSPACE, Key::from(id.to_bytes().to_vec())));
         Ok(Next::Call(IoCall::Read(rows.collect())))
     }
 }
@@ -145,7 +141,7 @@ mod tests {
         let mut owned = OwnedEventsOperation::new([document_id, document_id]);
         let counter = order_counter_key(document_id);
         let page = IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE.to_string(),
+            space: APPLIED_ORDER_KEYSPACE,
             prefix: counter.clone(),
             after: Some(counter),
             limit: OWNED_PAGE,

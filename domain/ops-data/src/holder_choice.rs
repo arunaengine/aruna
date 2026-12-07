@@ -148,10 +148,10 @@ impl HolderChoiceOperation {
             .chain(std::iter::once(&facts.local))
             .map(|node_id| {
                 let key = Key::from(node_info_key(*node_id));
-                (NODE_INFO_KEYSPACE.to_string(), key)
+                (NODE_INFO_KEYSPACE, key)
             })
             .collect();
-        reads.push((config.storage_keyspace().to_string(), config.storage_key()));
+        reads.push((config.storage_keyspace(), config.storage_key()));
         IoCall::Read(reads)
     }
 

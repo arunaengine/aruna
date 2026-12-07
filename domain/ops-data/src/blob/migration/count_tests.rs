@@ -65,7 +65,7 @@ fn start_queues_count() {
     let Ok(Next::Call(IoCall::Write(rows))) = start.next(bucket_rows(None)) else {
         panic!("the record and the queue entry are written");
     };
-    let spaces: Vec<&str> = rows.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<&str> = rows.iter().map(|(space, _, _)| *space).collect();
     assert_eq!(spaces, [COVERAGE_COUNT_KEYSPACE, COUNT_QUEUE_KEYSPACE]);
     let written = CoverageCount::from_bytes(rows[0].2.as_ref()).unwrap();
     let minted = CoverageCount {

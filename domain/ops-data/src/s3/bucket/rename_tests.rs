@@ -60,11 +60,16 @@ pub(crate) fn version(hash: u8) -> BlobVersion {
     )
 }
 
-pub(crate) async fn put(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+pub(crate) async fn put(
+    context: &DriverContext,
+    space: &'static str,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -76,11 +81,15 @@ pub(crate) async fn put(context: &DriverContext, space: &str, key: Vec<u8>, valu
     ));
 }
 
-pub(crate) async fn get(context: &DriverContext, space: &str, key: Vec<u8>) -> Option<Value> {
+pub(crate) async fn get(
+    context: &DriverContext,
+    space: &'static str,
+    key: Vec<u8>,
+) -> Option<Value> {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.into(),
             txn_id: None,
         })
@@ -511,7 +520,7 @@ async fn refuses_nested_parts() {
         .flat_map(|index| [format!("k{index:04}"), format!("a/k{index:04}")])
         .map(|key| {
             let value = head.clone().into();
-            (BLOB_HEAD_KEYSPACE.to_string(), head_key(&key).into(), value)
+            (BLOB_HEAD_KEYSPACE, head_key(&key).into(), value)
         })
         .collect();
     let event = context
@@ -975,10 +984,7 @@ fn release_fence_checked() {
     let Ok(Next::Call(IoCall::Read(reads))) = turn else {
         panic!("expected release marker read: {turn:?}");
     };
-    assert_eq!(
-        reads,
-        vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker.clone())]
-    );
+    assert_eq!(reads, vec![(BUCKET_RELEASE_KEYSPACE, marker.clone())]);
     assert!(matches!(
         op.next(IoResult::Values(vec![Some(Value::from(vec![1]))])),
         Err(RenameError::Conflict(_))
@@ -991,7 +997,7 @@ fn release_fence_checked() {
 
     // Fenced rename proceeds when guards match and every moved version was checked.
     let checked = BTreeSet::from([("a/x".to_string(), old), ("a/x".to_string(), current)]);
-    let guard = (BUCKET_RELEASE_KEYSPACE.to_string(), marker.clone(), None);
+    let guard = (BUCKET_RELEASE_KEYSPACE, marker.clone(), None);
     let fence = RenameReleaseFence {
         guards: vec![guard],
         checked: checked.clone(),
@@ -1000,7 +1006,7 @@ fn release_fence_checked() {
     let Ok(Next::Call(IoCall::Read(reads))) = turn else {
         panic!("expected guarded release read: {turn:?}");
     };
-    assert_eq!(reads, vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker)]);
+    assert_eq!(reads, vec![(BUCKET_RELEASE_KEYSPACE, marker)]);
     assert!(matches!(
         op.next(IoResult::Values(vec![None])),
         Ok(Next::Call(IoCall::Delete(_)))

@@ -345,7 +345,7 @@ mod storage_tests {
         };
         let effect = StorageEffect::BatchWrite {
             writes: vec![(
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 BUCKET.as_bytes().to_vec().into(),
                 info.to_bytes().unwrap().into(),
             )],

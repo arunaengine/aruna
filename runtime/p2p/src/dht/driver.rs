@@ -1273,7 +1273,7 @@ impl DhtDriver {
         tokio::spawn(
             async move {
                 let effect = Effect::Storage(StorageEffect::Read {
-                    key_space: DHT_KEYSPACE.to_string(),
+                    key_space: DHT_KEYSPACE,
                     key: ByteView::from(key.as_bytes().as_slice()),
                     txn_id: None,
                 });
@@ -1678,7 +1678,7 @@ async fn reserve_revision_txn(
         )));
     };
     let read = Effect::Storage(StorageEffect::Read {
-        key_space: DHT_META_KEYSPACE.to_string(),
+        key_space: DHT_META_KEYSPACE,
         key: ByteView::from(DHT_REVISION_KEY),
         txn_id: Some(txn_id),
     });
@@ -1845,7 +1845,7 @@ async fn iter_deadlines(
     let limit = if limit == 0 { CLEANUP_PAGE_SIZE } else { limit };
     loop {
         let effect = Effect::Storage(StorageEffect::Iter {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             prefix: Some(ByteView::from(index.prefix())),
             start: None,
             limit,
@@ -1870,7 +1870,7 @@ async fn iter_deadlines(
             if let Some(entry) = parse_deadline(index, &key) {
                 entries.push(entry);
             } else {
-                invalid.push((DHT_META_KEYSPACE.to_string(), key));
+                invalid.push((DHT_META_KEYSPACE, key));
             }
         }
         if invalid.is_empty() {
@@ -1918,7 +1918,7 @@ async fn delete_deadline(
         stage,
         txn_id,
         vec![(
-            DHT_META_KEYSPACE.to_string(),
+            DHT_META_KEYSPACE,
             ByteView::from(deadline_key(index, entry)),
         )],
     )
@@ -1951,7 +1951,7 @@ async fn find_reclaimable(
             remaining -= 1;
 
             let read = Effect::Storage(StorageEffect::Read {
-                key_space: DHT_KEYSPACE.to_string(),
+                key_space: DHT_KEYSPACE,
                 key: ByteView::from(entry.key.as_bytes().as_slice()),
                 txn_id: Some(txn_id),
             });
@@ -2007,7 +2007,7 @@ async fn find_reclaimable(
                 stage,
                 txn_id,
                 vec![(
-                    DHT_META_KEYSPACE.to_string(),
+                    DHT_META_KEYSPACE,
                     ByteView::from(deadline_key(current_index, current_entry)),
                     ByteView::from(Vec::new()),
                 )],
@@ -2063,7 +2063,7 @@ async fn run_storage_txn(
     defer_count_lock: bool,
 ) -> Result<TxnOutcome, TransactionFailure> {
     let read = Effect::Storage(StorageEffect::Read {
-        key_space: DHT_KEYSPACE.to_string(),
+        key_space: DHT_KEYSPACE,
         key: ByteView::from(key.as_bytes().as_slice()),
         txn_id: Some(txn_id),
     });
@@ -2193,7 +2193,7 @@ async fn run_storage_txn(
     };
     if let Some((index, entry)) = deadline {
         writes.push((
-            DHT_META_KEYSPACE.to_string(),
+            DHT_META_KEYSPACE,
             ByteView::from(deadline_key(index, entry)),
             ByteView::from(Vec::new()),
         ));
@@ -2206,7 +2206,7 @@ async fn run_storage_txn(
                 }
             };
             writes.push((
-                DHT_KEYSPACE.to_string(),
+                DHT_KEYSPACE,
                 ByteView::from(key.as_bytes().as_slice()),
                 ByteView::from(bytes),
             ));
@@ -2250,17 +2250,14 @@ async fn run_storage_txn(
 
     let mut deletes = delete_keys
         .into_iter()
-        .map(|key| (DHT_META_KEYSPACE.to_string(), ByteView::from(key)))
+        .map(|key| (DHT_META_KEYSPACE, ByteView::from(key)))
         .collect::<Vec<_>>();
     if deleting_key {
-        deletes.push((
-            DHT_KEYSPACE.to_string(),
-            ByteView::from(key.as_bytes().as_slice()),
-        ));
+        deletes.push((DHT_KEYSPACE, ByteView::from(key.as_bytes().as_slice())));
     }
     if let Some(victim) = reclaimed {
         deletes.push((
-            DHT_KEYSPACE.to_string(),
+            DHT_KEYSPACE,
             ByteView::from(victim.entry.key.as_bytes().as_slice()),
         ));
     }
@@ -2283,7 +2280,7 @@ async fn apply_batch_delete(
     op_id: OpId,
     stage: StorageStage,
     txn_id: TxnId,
-    deletes: Vec<(String, ByteView)>,
+    deletes: Vec<(&'static str, ByteView)>,
 ) -> Result<(), TransactionFailure> {
     if deletes.is_empty() {
         return Ok(());
@@ -2307,7 +2304,7 @@ async fn apply_batch_write(
     op_id: OpId,
     stage: StorageStage,
     txn_id: TxnId,
-    writes: Vec<(String, ByteView, ByteView)>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
 ) -> Result<(), TransactionFailure> {
     if writes.is_empty() {
         return Ok(());
@@ -2363,7 +2360,7 @@ async fn read_key_count(
     txn_id: TxnId,
 ) -> Result<u64, TransactionFailure> {
     let read = Effect::Storage(StorageEffect::Read {
-        key_space: DHT_META_KEYSPACE.to_string(),
+        key_space: DHT_META_KEYSPACE,
         key: ByteView::from(KEY_COUNT_KEY),
         txn_id: Some(txn_id),
     });
@@ -2419,7 +2416,7 @@ async fn write_counter(
     operation: &'static str,
 ) -> Result<(), TransactionFailure> {
     let write = Effect::Storage(StorageEffect::Write {
-        key_space: DHT_META_KEYSPACE.to_string(),
+        key_space: DHT_META_KEYSPACE,
         key: ByteView::from(key),
         value: ByteView::from(value.to_le_bytes().as_slice()),
         txn_id: Some(txn_id),

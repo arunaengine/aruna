@@ -141,7 +141,7 @@ fn stages_checked(operation: &mut ChangeEncryptionOperation, stages: Vec<(Key, V
     let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
         return turn;
     };
-    assert_eq!(space, NFS_STATE_KEYSPACE);
+    assert_eq!(*space, NFS_STATE_KEYSPACE);
     let scope = BucketScope::new("b", 7);
     let expected = VfsKey::scope_prefix(aruna_core::structs::storage::vfs::STAGE_TAG, &scope);
     assert_eq!(prefix.as_ref(), expected.unwrap().as_slice());
@@ -204,15 +204,15 @@ fn loaded_with(
     operation.next(blob(BlobEvent::KeyStatus { generations }))
 }
 
-fn rows(effects: &Turn) -> Vec<(String, Key, Value)> {
+fn rows(effects: &Turn) -> Vec<(&'static str, Key, Value)> {
     let Ok(Next::Call(IoCall::Write(writes))) = effects else {
         panic!("expected the row writes, got {effects:?}")
     };
     writes.clone()
 }
 
-fn row(rows: &[(String, Key, Value)], key_space: &str) -> Vec<u8> {
-    let found = rows.iter().find(|(space, _, _)| space == key_space);
+fn row(rows: &[(&'static str, Key, Value)], key_space: &str) -> Vec<u8> {
+    let found = rows.iter().find(|(space, _, _)| *space == key_space);
     found.map(|(_, _, value)| value.to_vec()).unwrap()
 }
 
@@ -233,7 +233,7 @@ fn rotation_journals_generations() {
     let effects = loaded(&mut operation, EncryptionMode::NodeManaged, Vec::new());
     assert!(matches!(
         &effects,
-        Ok(Next::Call(IoCall::Page { space, .. })) if space == BUCKET_HOLDER_KEYSPACE
+        Ok(Next::Call(IoCall::Page { space, .. })) if *space == BUCKET_HOLDER_KEYSPACE
     ));
 
     let rows = rows(&generated(&mut operation));
@@ -246,7 +246,7 @@ fn rotation_journals_generations() {
     let stored = BucketEncryption::from_bytes(&row(&rows, BUCKET_ENCRYPTION_KEYSPACE)).unwrap();
     assert_eq!((stored.key_generation, stored.storage_generation), (2, 5));
     let old = rows.iter().find(|(space, key, _)| {
-        space == BUCKET_KEY_KEYSPACE && key.as_ref() == BucketKeyRef::new(BUCKET_ID, 1).key()
+        *space == BUCKET_KEY_KEYSPACE && key.as_ref() == BucketKeyRef::new(BUCKET_ID, 1).key()
     });
     let old = BucketKeyRecord::from_bytes(&old.unwrap().2).unwrap();
     assert_eq!(old.state, KeyState::Retiring);
@@ -628,7 +628,7 @@ fn unlocking_adds_copy() {
 
     assert!(
         rows.iter()
-            .all(|(space, _, _)| space != TRANSITION_KEYSPACE)
+            .all(|(space, _, _)| *space != TRANSITION_KEYSPACE)
     );
     let record = BucketKeyRecord::from_bytes(&row(&rows, BUCKET_KEY_KEYSPACE)).unwrap();
     let effects = operation.next(IoResult::Done);

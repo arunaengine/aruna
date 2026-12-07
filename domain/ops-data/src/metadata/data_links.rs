@@ -68,8 +68,8 @@ impl From<IoError> for DataLinkError {
 /// The rows one materialization writes and the stale rows of the document it deletes.
 #[derive(Debug, Default, PartialEq)]
 pub struct LinkRows {
-    pub writes: Vec<(String, ByteView, ByteView)>,
-    pub deletes: Vec<(String, ByteView)>,
+    pub writes: Vec<(&'static str, ByteView, ByteView)>,
+    pub deletes: Vec<(&'static str, ByteView)>,
 }
 
 fn schema_term(iri: &str, term: &str) -> bool {
@@ -165,9 +165,9 @@ fn unverified_parts(key: &[u8]) -> Option<(RealmId, Ulid, Ulid)> {
     ))
 }
 
-fn page_call(key_space: &str, prefix: Vec<u8>, after: Option<Key>) -> IoCall {
+fn page_call(key_space: &'static str, prefix: Vec<u8>, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: Key::from(prefix),
         after,
         limit: PAGE_SIZE,
@@ -248,12 +248,12 @@ impl Operation for LinkRowsOperation {
         for (link, posting) in &self.links {
             let key = posting_key(&link.key(), document_id);
             rows.writes.push((
-                DATA_LINK_KEYSPACE.to_string(),
+                DATA_LINK_KEYSPACE,
                 key.clone().into(),
                 posting.to_bytes()?.into(),
             ));
             rows.writes.push((
-                DOCUMENT_LINK_KEYSPACE.to_string(),
+                DOCUMENT_LINK_KEYSPACE,
                 document_key(document_id, &key).into(),
                 ByteView::from(Vec::new()),
             ));
@@ -262,11 +262,10 @@ impl Operation for LinkRowsOperation {
         for key in existing {
             if !written.contains(&key) {
                 rows.deletes.push((
-                    DOCUMENT_LINK_KEYSPACE.to_string(),
+                    DOCUMENT_LINK_KEYSPACE,
                     document_key(document_id, &key).into(),
                 ));
-                rows.deletes
-                    .push((DATA_LINK_KEYSPACE.to_string(), key.into()));
+                rows.deletes.push((DATA_LINK_KEYSPACE, key.into()));
             }
         }
         Ok(Next::Done(rows))
@@ -320,12 +319,7 @@ impl Operation for LocalMembersOperation {
                 return self.paged();
             }
             let reads = (self.sets.iter())
-                .map(|(_, bucket)| {
-                    (
-                        S3_BUCKET_KEYSPACE.to_string(),
-                        Key::from(bucket.as_bytes().to_vec()),
-                    )
-                })
+                .map(|(_, bucket)| (S3_BUCKET_KEYSPACE, Key::from(bucket.as_bytes().to_vec())))
                 .collect();
             return Ok(Next::Call(IoCall::Read(reads)));
         }
@@ -364,7 +358,7 @@ impl LocalMembersOperation {
 fn set_reads(
     members: &BTreeMap<SetHint, Vec<Ulid>>,
     version_id: Ulid,
-) -> Vec<(Ulid, (String, Key))> {
+) -> Vec<(Ulid, (&'static str, Key))> {
     let candidates = members
         .get(&SetHint::of_version(version_id))
         .into_iter()
@@ -372,7 +366,7 @@ fn set_reads(
     candidates
         .map(|set_id| {
             let key = Key::from(index_key(*set_id, version_id));
-            (*set_id, (VERSION_INDEX_KEYSPACE.to_string(), key))
+            (*set_id, (VERSION_INDEX_KEYSPACE, key))
         })
         .collect()
 }
@@ -598,7 +592,7 @@ impl Operation for RetryUnverifiedOperation {
 
     fn first(&mut self) -> Result<Next<Option<Vec<u8>>>, DataLinkError> {
         Ok(Next::Call(IoCall::Page {
-            space: DATA_LINK_KEYSPACE.to_string(),
+            space: DATA_LINK_KEYSPACE,
             prefix: Key::from(unverified_key()),
             after: self.after.take().map(Key::from),
             limit: RETRY_PAGE,
@@ -678,7 +672,7 @@ impl Operation for RetryUnverifiedOperation {
 #[derive(Debug, PartialEq)]
 enum SettleStage {
     Read,
-    Written(Vec<(String, ByteView)>),
+    Written(Vec<(&'static str, ByteView)>),
     Deleted,
 }
 
@@ -724,7 +718,7 @@ impl Operation for SettleUnverifiedOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, DataLinkError> {
-        let read = (DATA_LINK_KEYSPACE.to_string(), self.key.clone());
+        let read = (DATA_LINK_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -741,17 +735,13 @@ impl Operation for SettleUnverifiedOperation {
                     let posting = posting_key(&link.key(), document_id);
                     let row = document_key(document_id, &posting);
                     let empty = ByteView::from(Vec::new());
-                    writes.push((DOCUMENT_LINK_KEYSPACE.to_string(), row.into(), empty));
-                    writes.push((
-                        DATA_LINK_KEYSPACE.to_string(),
-                        posting.into(),
-                        self.value.clone(),
-                    ));
+                    writes.push((DOCUMENT_LINK_KEYSPACE, row.into(), empty));
+                    writes.push((DATA_LINK_KEYSPACE, posting.into(), self.value.clone()));
                 }
                 let document_row = document_key(document_id, &self.key).into();
                 let deletes = vec![
-                    (DATA_LINK_KEYSPACE.to_string(), self.key.clone()),
-                    (DOCUMENT_LINK_KEYSPACE.to_string(), document_row),
+                    (DATA_LINK_KEYSPACE, self.key.clone()),
+                    (DOCUMENT_LINK_KEYSPACE, document_row),
                 ];
                 self.stage = SettleStage::Written(deletes);
                 Ok(Next::Call(IoCall::Write(writes)))

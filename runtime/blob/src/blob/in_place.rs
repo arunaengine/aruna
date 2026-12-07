@@ -102,7 +102,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key,
                 value,
                 txn_id: None,

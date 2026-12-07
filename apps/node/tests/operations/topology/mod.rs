@@ -1387,7 +1387,7 @@ async fn seed_config_topic(
     // Persist the state the seed event advanced, or the seeder's next mutation
     // would reuse origin sequence one and fork its own actor log.
     let (key_space, key, value) = aruna_core::storage_entries::reducer_state_entry(&reducer_state)?;
-    write(seeder, &key_space, key.to_vec(), value.to_vec()).await?;
+    write(seeder, key_space, key.to_vec(), value.to_vec()).await?;
     match seeder
         .net
         .send_effect(Effect::Net(NetEffect::DocumentSync(
@@ -1489,7 +1489,7 @@ pub async fn replicate_config(nodes: &[TestNode], realm_id: RealmId) {
 
 pub async fn write(
     node: &TestNode,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) -> TestResult<()> {
@@ -1497,7 +1497,7 @@ pub async fn write(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -1514,7 +1514,7 @@ pub async fn read_group_auth(node: &TestNode, group_id: Ulid) -> TestResult<Opti
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: group_id.to_bytes().into(),
             txn_id: None,
         }))
@@ -1534,7 +1534,7 @@ pub async fn read_realm_auth(node: &TestNode, realm_id: RealmId) -> TestResult<O
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             txn_id: None,
         }))
@@ -1552,7 +1552,7 @@ pub async fn read_group_record(node: &TestNode, group_id: Ulid) -> TestResult<Op
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: GROUP_KEYSPACE.to_string(),
+            key_space: GROUP_KEYSPACE,
             key: group_id.to_bytes().into(),
             txn_id: None,
         }))
@@ -1584,7 +1584,7 @@ pub async fn store_realm_config(
     match context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: bytes.into(),
             txn_id: None,
@@ -1608,7 +1608,7 @@ pub async fn read_realm_config(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             txn_id: None,
         }))

@@ -71,7 +71,7 @@ impl RetireJobOperation {
         }
     }
 
-    fn read(&mut self, state: RetireState, key_space: &str, key: Vec<u8>) -> Step {
+    fn read(&mut self, state: RetireState, key_space: &'static str, key: Vec<u8>) -> Step {
         self.state = state;
         Ok(Next::Call(read_row(key_space, key)))
     }
@@ -140,10 +140,7 @@ impl RetireJobOperation {
             return self.write_event(event);
         }
         self.state = RetireState::DeleteJob(event);
-        let row = (
-            REPLICATION_JOB_KEYSPACE.to_string(),
-            self.key.clone().into(),
-        );
+        let row = (REPLICATION_JOB_KEYSPACE, self.key.clone().into());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -154,7 +151,7 @@ impl RetireJobOperation {
         let writes = journal_entries(&event)?;
         self.state = RetireState::WriteEvent;
         let writes = (writes.into_iter())
-            .map(|(_, key, value)| (EVENT_JOURNAL_KEYSPACE.to_string(), key, value))
+            .map(|(_, key, value)| (EVENT_JOURNAL_KEYSPACE, key, value))
             .collect();
         Ok(Next::Call(IoCall::Write(writes)))
     }

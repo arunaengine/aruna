@@ -134,7 +134,7 @@ pub struct ChangeLinkOperation {
     change: LinkChange,
     now: SystemTime,
     state: State,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     schedule: bool,
     route: Option<MappingRoute>,
     stored: Option<RepositoryLink>,
@@ -215,10 +215,10 @@ impl ChangeLinkOperation {
 
     fn plan(&mut self, stored: Option<RepositoryLink>) -> Step {
         let link_row = (
-            REPOSITORY_LINK_KEYSPACE.to_string(),
+            REPOSITORY_LINK_KEYSPACE,
             ByteView::from(link_key(self.document_id, self.link_id)),
         );
-        let queue_row = (LINK_QUEUE_KEYSPACE.to_string(), id_key(self.link_id));
+        let queue_row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
         let now_ms = millis(self.now);
         let mut writes = Vec::new();
         // When the drain should look at the link next, if this change needs a look.
@@ -236,7 +236,7 @@ impl ChangeLinkOperation {
                     writes.push(secret_row(self.link_id, &secret)?);
                 }
                 writes.push((
-                    LINK_CONNECTOR_KEYSPACE.to_string(),
+                    LINK_CONNECTOR_KEYSPACE,
                     ByteView::from(connector_link_key(link.connector_id, link.link_id)),
                     ByteView::from(link.document_id.to_bytes().to_vec()),
                 ));
@@ -338,9 +338,9 @@ impl ChangeLinkOperation {
                 self.deletes.extend([
                     link_row.clone(),
                     queue_row.clone(),
-                    (LINK_SECRET_KEYSPACE.to_string(), id_key(self.link_id)),
+                    (LINK_SECRET_KEYSPACE, id_key(self.link_id)),
                     (
-                        LINK_CONNECTOR_KEYSPACE.to_string(),
+                        LINK_CONNECTOR_KEYSPACE,
                         ByteView::from(connector_link_key(link.connector_id, link.link_id)),
                     ),
                 ]);
@@ -423,10 +423,10 @@ impl Operation for ChangeLinkOperation {
     fn first(&mut self) -> Step {
         Ok(Next::Call(IoCall::Read(vec![
             (
-                REPOSITORY_LINK_KEYSPACE.to_string(),
+                REPOSITORY_LINK_KEYSPACE,
                 ByteView::from(link_key(self.document_id, self.link_id)),
             ),
-            (LINK_QUEUE_KEYSPACE.to_string(), id_key(self.link_id)),
+            (LINK_QUEUE_KEYSPACE, id_key(self.link_id)),
         ])))
     }
 
@@ -466,7 +466,7 @@ fn sync_rows(
     link: &RepositoryLink,
     change: DocumentChange,
     bytes: Option<Vec<u8>>,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let event = match bytes {
         Some(bytes) => DocumentOutboxEvent::Upsert { bytes, change },
         None => DocumentOutboxEvent::Delete { change },
@@ -497,9 +497,9 @@ pub(crate) fn id_key(id: Ulid) -> Key {
 fn secret_row(
     link_id: Ulid,
     secret: &RepositoryCredential,
-) -> Result<(String, Key, Value), ConversionError> {
+) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        LINK_SECRET_KEYSPACE.to_string(),
+        LINK_SECRET_KEYSPACE,
         id_key(link_id),
         ByteView::from(postcard::to_allocvec(secret)?),
     ))
@@ -509,9 +509,9 @@ fn secret_row(
 pub(super) fn queue_row(
     link_id: Ulid,
     entry: &LinkQueueEntry,
-) -> Result<(String, Key, Value), ConversionError> {
+) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        LINK_QUEUE_KEYSPACE.to_string(),
+        LINK_QUEUE_KEYSPACE,
         id_key(link_id),
         ByteView::from(postcard::to_allocvec(entry)?),
     ))
@@ -543,7 +543,7 @@ impl SettleCheckOperation {
         let entry = |bytes: &Value| postcard::from_bytes::<LinkQueueEntry>(bytes).ok();
         let call = match (current.as_ref(), self.retry_at) {
             (Some(_), None) if unchanged => {
-                let row = (LINK_QUEUE_KEYSPACE.to_string(), id_key(self.link_id));
+                let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
                 IoCall::Delete(vec![row])
             }
             (Some(current), Some(retry_at)) => {
@@ -570,7 +570,7 @@ impl Operation for SettleCheckOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, LinkError> {
-        let row = (LINK_QUEUE_KEYSPACE.to_string(), id_key(self.link_id));
+        let row = (LINK_QUEUE_KEYSPACE, id_key(self.link_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 

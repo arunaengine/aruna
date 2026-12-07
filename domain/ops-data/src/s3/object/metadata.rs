@@ -119,16 +119,16 @@ pub(super) fn split_due(row: &[u8]) -> Option<(u64, &[u8])> {
 /// The job row and its due index row.
 pub(super) fn job_entries(
     record: &ReferenceRefreshRecord,
-) -> Result<Vec<(String, Key, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, ByteView)>, ConversionError> {
     let key = job_key(&record.refresh)?;
     Ok(vec![
         (
-            REFRESH_DUE_KEYSPACE.to_string(),
+            REFRESH_DUE_KEYSPACE,
             due_key(record.due_at_ms, &key),
             ByteView::from(Vec::new()),
         ),
         (
-            REFRESH_JOB_KEYSPACE.to_string(),
+            REFRESH_JOB_KEYSPACE,
             key,
             ByteView::from(postcard::to_allocvec(record)?),
         ),
@@ -308,7 +308,7 @@ mod tests {
 
     async fn jobs_exist(storage: &StorageHandle) -> bool {
         let scan = StorageEffect::Iter {
-            key_space: REFRESH_DUE_KEYSPACE.to_string(),
+            key_space: REFRESH_DUE_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1,
@@ -414,7 +414,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&test.bucket, &test.key, test.version_id)
                     .to_bytes()
                     .unwrap()
@@ -436,7 +436,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&test.bucket, &test.key, test.version_id)
                     .to_bytes()
                     .unwrap()
@@ -475,7 +475,7 @@ mod tests {
     async fn read_jobs(storage: &StorageHandle) -> Vec<ReferenceRefreshRecord> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: REFRESH_JOB_KEYSPACE.to_string(),
+                key_space: REFRESH_JOB_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 16,
@@ -491,7 +491,7 @@ mod tests {
         }
     }
 
-    async fn write_rows(storage: &StorageHandle, writes: Vec<(String, Key, ByteView)>) {
+    async fn write_rows(storage: &StorageHandle, writes: Vec<(&'static str, Key, ByteView)>) {
         match storage
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes,
@@ -507,12 +507,12 @@ mod tests {
     async fn write_corrupt_job(storage: &StorageHandle, key: &str) {
         let writes = vec![
             (
-                REFRESH_DUE_KEYSPACE.to_string(),
+                REFRESH_DUE_KEYSPACE,
                 due_key(0, key.as_bytes()),
                 ByteView::from(Vec::new()),
             ),
             (
-                REFRESH_JOB_KEYSPACE.to_string(),
+                REFRESH_JOB_KEYSPACE,
                 ByteView::from(key.as_bytes().to_vec()),
                 ByteView::from(Vec::new()),
             ),
@@ -681,7 +681,7 @@ mod tests {
             .unwrap();
         let writes = vec![
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 head_key.clone().into(),
                 CurrentVersionPointer::new(test.version_id)
                     .to_bytes()
@@ -689,7 +689,7 @@ mod tests {
                     .into(),
             ),
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 test.bucket.as_bytes().to_vec().into(),
                 bucket.to_bytes().unwrap().into(),
             ),
@@ -715,7 +715,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: head_key.into(),
                 txn_id: None,
             })
@@ -766,13 +766,9 @@ mod tests {
             distribution: None,
         };
         let writes = vec![
+            (BLOB_HEAD_KEYSPACE, head_key.clone().into(), pointer.into()),
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
-                head_key.clone().into(),
-                pointer.into(),
-            ),
-            (
-                aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+                aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
                 test.bucket.as_bytes().to_vec().into(),
                 bucket.to_bytes().unwrap().into(),
             ),
@@ -789,7 +785,7 @@ mod tests {
 
         assert_reference_state(&test, &original, SystemTime::UNIX_EPOCH).await;
         let read = StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: head_key.into(),
             txn_id: None,
         };

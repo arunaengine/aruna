@@ -87,7 +87,7 @@ impl StoreStatusOperation {
         );
         let writes = vec![
             (
-                RELATIONSHIP_OUT_KEYSPACE.to_string(),
+                RELATIONSHIP_OUT_KEYSPACE,
                 outgoing_key(&self.relationship)?,
                 ByteView::from(self.relationship.to_bytes()?),
             ),
@@ -97,10 +97,7 @@ impl StoreStatusOperation {
         if failed(&self.relationship.state) && !failed(&previous) {
             let bucket = self.relationship.source.bucket().unwrap_or_default();
             self.phase = Phase::Bucket(writes);
-            let row = (
-                S3_BUCKET_KEYSPACE.to_string(),
-                ByteView::from(bucket.as_bytes()),
-            );
+            let row = (S3_BUCKET_KEYSPACE, ByteView::from(bucket.as_bytes()));
             return Ok(Next::Call(IoCall::Read(vec![row])));
         }
         Ok(self.write(writes))
@@ -233,11 +230,11 @@ mod tests {
         (operation, next)
     }
 
-    fn spaces(next: &Result<Next<bool>, SyncMirrorError>) -> Vec<String> {
+    fn spaces(next: &Result<Next<bool>, SyncMirrorError>) -> Vec<&'static str> {
         let Ok(Next::Call(IoCall::Write(writes))) = next else {
             panic!("expected one write: {next:?}");
         };
-        writes.iter().map(|(space, ..)| space.clone()).collect()
+        writes.iter().map(|(space, ..)| *space).collect()
     }
 
     #[test]
@@ -249,10 +246,7 @@ mod tests {
         );
         assert_eq!(
             spaces(&next),
-            vec![
-                RELATIONSHIP_OUT_KEYSPACE.to_string(),
-                MIRROR_REPAIR_KEYSPACE.to_string()
-            ]
+            vec![RELATIONSHIP_OUT_KEYSPACE, MIRROR_REPAIR_KEYSPACE]
         );
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));
     }
@@ -264,10 +258,7 @@ mod tests {
             reason: "access_denied".to_string(),
         };
         let (mut operation, next) = writing(failed);
-        let row = (
-            S3_BUCKET_KEYSPACE.to_string(),
-            ByteView::from("source".as_bytes()),
-        );
+        let row = (S3_BUCKET_KEYSPACE, ByteView::from("source".as_bytes()));
         assert_eq!(next, Ok(Next::Call(IoCall::Read(vec![row]))));
         // A missing source bucket journals nothing.
         assert_eq!(spaces(&operation.next(values(None))).len(), 2);
@@ -348,7 +339,7 @@ mod tests {
             };
             let (_, _, raw) = writes
                 .into_iter()
-                .find(|(space, ..)| space == EVENT_JOURNAL_KEYSPACE)
+                .find(|(space, ..)| *space == EVENT_JOURNAL_KEYSPACE)
                 .expect("journal entry");
             SourceEvent::from_bytes(&raw).unwrap().source
         };

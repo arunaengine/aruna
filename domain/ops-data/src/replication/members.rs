@@ -253,7 +253,7 @@ impl QueueWalk {
     fn read(&self) -> IoCall {
         let (key_space, prefix) = &self.queues[self.index.min(1)];
         IoCall::Page {
-            space: key_space.to_string(),
+            space: key_space,
             prefix: prefix.clone().into(),
             after: self.start.clone(),
             limit: FANOUT_PAGE,
@@ -536,7 +536,7 @@ mod tests {
             Ulid::from_bytes([3; 16]),
             false,
         );
-        let write = |(key_space, key, value): (String, Key, Value)| {
+        let write = |(key_space, key, value): (&'static str, Key, Value)| {
             let effect = StorageEffect::Write {
                 key_space,
                 key,
@@ -568,7 +568,7 @@ mod tests {
         let job = &jobs[0];
         let key = aruna_core::structs::storage::replication_queue::blob_job_key(job).unwrap();
         let value = job.to_bytes().unwrap().into();
-        let job_space = aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE.to_string();
+        let job_space = aruna_core::keyspaces::REPLICATION_JOB_KEYSPACE;
         write((job_space, key, value)).await;
         assert!(owes(lower).await, "a queued member job is still owed");
         assert!(!owes(upper).await);
@@ -619,7 +619,7 @@ mod tests {
         ) {
             let key = blob_job_key(&job).unwrap();
             rows.push((
-                REPLICATION_JOB_KEYSPACE.to_string(),
+                REPLICATION_JOB_KEYSPACE,
                 key,
                 job.to_bytes().unwrap().into(),
             ));

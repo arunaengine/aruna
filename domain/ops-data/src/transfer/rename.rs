@@ -386,8 +386,7 @@ mod tests {
         assert_eq!(unchecked, Err(AuthorizedRenameError::Pinned(down)));
 
         let marker = aruna_core::structs::storage::bucket_metadata::release_marker(BUCKET);
-        let guards: ReleaseGuards =
-            vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker.into(), None)];
+        let guards: ReleaseGuards = vec![(BUCKET_RELEASE_KEYSPACE, marker.into(), None)];
         let mut op = to_pins(&context, &auth, "a/x", &[v1, v2]).await;
         let next = op.next(child(Ok::<_, PinnedError>((vec![false, false], guards))));
         assert!(matches!(next, Ok(Next::Call(IoCall::Child(_)))));

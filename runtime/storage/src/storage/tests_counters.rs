@@ -28,7 +28,7 @@ fn delta(objects: i128, epoch: u64) -> RangeCounters {
 async fn add(handle: &StorageHandle, txn_id: Ulid, counters: RangeCounters) {
     let event = handle
         .send_storage_effect(StorageEffect::AddCounters {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             deltas: vec![(ByteView::from(ROW), counters)],
             txn_id,
         })
@@ -42,7 +42,7 @@ async fn add(handle: &StorageHandle, txn_id: Ulid, counters: RangeCounters) {
 async fn stored(handle: &StorageHandle) -> RangeCounters {
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             key: ByteView::from(ROW),
             txn_id: None,
         })
@@ -81,7 +81,7 @@ async fn failure_adds_nothing() {
     let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
     let loser = start_write_transaction(&handle).await;
     let read = StorageEffect::Read {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: ByteView::from(&b"guard"[..]),
         txn_id: Some(loser),
     };
@@ -89,7 +89,7 @@ async fn failure_adds_nothing() {
     add(&handle, loser, delta(7, 0)).await;
     let winner = start_write_transaction(&handle).await;
     let guard = StorageEffect::Write {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: ByteView::from(&b"guard"[..]),
         value: ByteView::from(&b"1"[..]),
         txn_id: Some(winner),

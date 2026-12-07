@@ -976,7 +976,7 @@ mod tests {
         ];
         for (key_space, key, value) in rows {
             let effect = StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -1211,10 +1211,10 @@ mod tests {
         }
     }
 
-    async fn put_rows(context: &DriverContext, rows: Vec<(&str, Vec<u8>, Vec<u8>)>) {
+    async fn put_rows(context: &DriverContext, rows: Vec<(&'static str, Vec<u8>, Vec<u8>)>) {
         for (key_space, key, value) in rows {
             let effect = aruna_core::effects::StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,

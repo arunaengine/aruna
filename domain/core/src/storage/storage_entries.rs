@@ -54,7 +54,7 @@ pub fn subject_index_writes(user: &User) -> Vec<(KeySpace, Key, Value)> {
         .iter()
         .map(|subject_id| {
             (
-                SUBJECT_INDEX_KEYSPACE.to_string(),
+                SUBJECT_INDEX_KEYSPACE,
                 subject_index_key(subject_id),
                 subject_index_value(user.user_id),
             )
@@ -77,12 +77,7 @@ pub fn stale_subject_deletes(
                 .map(|user| !user.subject_ids.contains(*subject_id))
                 .unwrap_or(true)
         })
-        .map(|subject_id| {
-            (
-                SUBJECT_INDEX_KEYSPACE.to_string(),
-                subject_index_key(subject_id),
-            )
-        })
+        .map(|subject_id| (SUBJECT_INDEX_KEYSPACE, subject_index_key(subject_id)))
         .collect()
 }
 
@@ -119,7 +114,7 @@ pub fn parse_updated_key(key: &[u8]) -> Result<(u64, Ulid), ConversionError> {
 /// left for lazy cleanup, which only ever over-lists and never under-lists.
 pub fn updated_index_entry(record: &MetadataRegistryRecord) -> (KeySpace, Key, Value) {
     (
-        UPDATED_INDEX_KEYSPACE.to_string(),
+        UPDATED_INDEX_KEYSPACE,
         updated_index_key(record.updated_at_ms, record.document_id),
         ByteView::from(Vec::new()),
     )
@@ -284,23 +279,17 @@ pub fn group_deletion_entries(
 ) -> Result<GroupDeleteEntries, ConversionError> {
     let group_id = record.plan.group_id;
     let deletes = vec![
+        (crate::keyspaces::GROUP_KEYSPACE, group_id.to_bytes().into()),
+        (crate::keyspaces::AUTH_KEYSPACE, group_id.to_bytes().into()),
         (
-            crate::keyspaces::GROUP_KEYSPACE.to_string(),
-            group_id.to_bytes().into(),
-        ),
-        (
-            crate::keyspaces::AUTH_KEYSPACE.to_string(),
-            group_id.to_bytes().into(),
-        ),
-        (
-            crate::keyspaces::OWNER_INDEX_KEYSPACE.to_string(),
+            crate::keyspaces::OWNER_INDEX_KEYSPACE,
             crate::structs::identity::group::owner_group_key(record.plan.owner, group_id).into(),
         ),
     ];
     let writes = vec![
         reducer_state_entry(state)?,
         (
-            crate::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+            crate::keyspaces::GROUP_DELETE_KEYSPACE,
             group_id.to_bytes().into(),
             record.to_bytes()?.into(),
         ),
@@ -369,7 +358,7 @@ pub fn metadata_actor_entry(
     actor: &crate::metadata::MetadataActor,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        crate::keyspaces::METADATA_ACTOR_KEYSPACE.to_string(),
+        crate::keyspaces::METADATA_ACTOR_KEYSPACE,
         metadata_actor_key(actor.document_id),
         postcard::to_allocvec(actor)?.into(),
     ))
@@ -379,7 +368,7 @@ pub fn create_event_entry(
     event: &MetadataEventRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        EVENT_LOG_KEYSPACE.to_string(),
+        EVENT_LOG_KEYSPACE,
         event_log_key(event.record.document_id, event.event_id),
         postcard::to_allocvec(event)?.into(),
     ))
@@ -395,7 +384,7 @@ pub fn logged_event_entries(
         bytes: log.2.len() as u64,
     };
     let size = (
-        EVENT_SIZE_KEYSPACE.to_string(),
+        EVENT_SIZE_KEYSPACE,
         log.1.clone(),
         postcard::to_allocvec(&size)?.into(),
     );
@@ -408,7 +397,7 @@ pub fn commit_message_entry(
     message: &str,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        COMMIT_MESSAGE_KEYSPACE.to_string(),
+        COMMIT_MESSAGE_KEYSPACE,
         event_log_key(event.record.document_id, event.event_id),
         postcard::to_allocvec(message)?.into(),
     ))
@@ -418,7 +407,7 @@ pub fn raw_budget_entry(
     budget: &RawOriginBudget,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        RAW_BUDGET_KEYSPACE.to_string(),
+        RAW_BUDGET_KEYSPACE,
         raw_budget_key(budget.document_id, budget.node_id),
         postcard::to_allocvec(budget)?.into(),
     ))
@@ -428,7 +417,7 @@ pub fn profile_validation_entry(
     status: &ProfileValidationStatus,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        VALIDATION_STATUS_KEYSPACE.to_string(),
+        VALIDATION_STATUS_KEYSPACE,
         profile_validation_key(status.document_id),
         postcard::to_allocvec(status)?.into(),
     ))
@@ -438,7 +427,7 @@ pub fn create_acceptance_entry(
     event: &MetadataEventRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        CREATE_ACCEPTANCE_KEYSPACE.to_string(),
+        CREATE_ACCEPTANCE_KEYSPACE,
         create_acceptance_key(event.record.document_id),
         postcard::to_allocvec(event)?.into(),
     ))
@@ -446,7 +435,7 @@ pub fn create_acceptance_entry(
 
 pub fn pending_projection_entry(event: &MetadataEventRecord) -> (KeySpace, Key, Value) {
     (
-        PENDING_PROJECTION_KEYSPACE.to_string(),
+        PENDING_PROJECTION_KEYSPACE,
         pending_projection_key(event.record.document_id, event.event_id),
         ByteView::from(Vec::new()),
     )
@@ -454,7 +443,7 @@ pub fn pending_projection_entry(event: &MetadataEventRecord) -> (KeySpace, Key, 
 
 pub fn delete_projection_entry(document_id: Ulid, event_id: Ulid) -> (KeySpace, Key) {
     (
-        PENDING_PROJECTION_KEYSPACE.to_string(),
+        PENDING_PROJECTION_KEYSPACE,
         pending_projection_key(document_id, event_id),
     )
 }
@@ -476,7 +465,7 @@ pub fn checkpoint_entry(event: &MetadataEventRecord) -> Option<(KeySpace, Key, V
     )
     .then(|| {
         (
-            crate::keyspaces::METADATA_CHECKPOINT_KEYSPACE.to_string(),
+            crate::keyspaces::METADATA_CHECKPOINT_KEYSPACE,
             event_log_key(event.record.document_id, event.event_id),
             ByteView::from(Vec::new()),
         )
@@ -487,7 +476,7 @@ pub fn graph_lifecycle_entry(
     record: &GraphLifecycleRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+        GRAPH_LIFECYCLE_KEYSPACE,
         graph_lifecycle_key(&record.graph_iri),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -497,7 +486,7 @@ pub fn document_lifecycle_entry(
     record: &MetadataLifecycleRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+        DOCUMENT_LIFECYCLE_KEYSPACE,
         document_lifecycle_key(record.document_id()),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -508,7 +497,7 @@ pub fn sync_revision_entry(
     change: &DocumentChange,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        SYNC_REVISION_KEYSPACE.to_string(),
+        SYNC_REVISION_KEYSPACE,
         sync_revision_key(target),
         postcard::to_allocvec(change)?.into(),
     ))
@@ -561,7 +550,7 @@ pub fn shard_manifest_entry(
         revision: change.current,
     };
     Ok(Some((
-        SHARD_MANIFEST_KEYSPACE.to_string(),
+        SHARD_MANIFEST_KEYSPACE,
         shard_manifest_key(&change.placement, target),
         postcard::to_allocvec(&entry)?.into(),
     )))
@@ -586,7 +575,7 @@ pub fn sync_conflict_entry(
     conflict: &DocumentSyncConflict,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        SYNC_CONFLICT_KEYSPACE.to_string(),
+        SYNC_CONFLICT_KEYSPACE,
         sync_conflict_key(target),
         postcard::to_allocvec(conflict)?.into(),
     ))
@@ -662,7 +651,7 @@ pub fn materialization_status_entry(
     record: &MaterializationStatusRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        MATERIALIZATION_STATUS_KEYSPACE.to_string(),
+        MATERIALIZATION_STATUS_KEYSPACE,
         materialization_status_key(record.document_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -672,7 +661,7 @@ pub fn iri_reference_entry(
     record: &IriIndexRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        IRI_INDEX_KEYSPACE.to_string(),
+        IRI_INDEX_KEYSPACE,
         iri_reference_key(
             &record.predicate_iri,
             &record.object_iri,
@@ -689,7 +678,7 @@ pub fn materialization_job_entry(
     record: &MetadataMaterializationRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        MATERIALIZATION_JOB_KEYSPACE.to_string(),
+        MATERIALIZATION_JOB_KEYSPACE,
         materialization_job_key(record),
         ByteView::from(Vec::new()),
     ))
@@ -701,7 +690,7 @@ pub fn document_job_entry(
     record: &MetadataMaterializationRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        DOCUMENT_JOB_KEYSPACE.to_string(),
+        DOCUMENT_JOB_KEYSPACE,
         document_job_key(record.document_id, record.event_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -713,7 +702,7 @@ pub fn dead_letter_entry(
     record: &DeadLetterRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        DEAD_LETTER_KEYSPACE.to_string(),
+        DEAD_LETTER_KEYSPACE,
         dead_letter_key(record.job.document_id, record.job.event_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -723,7 +712,7 @@ pub fn graph_prune_entry(
     record: &GraphPruneRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        PRUNE_JOB_KEYSPACE.to_string(),
+        PRUNE_JOB_KEYSPACE,
         graph_prune_key(record),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -734,7 +723,7 @@ pub fn inbox_write_entries(
 ) -> Result<Vec<(KeySpace, Key, Value)>, ConversionError> {
     Ok(vec![
         (
-            NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            NOTIFICATION_INBOX_KEYSPACE,
             notification_inbox_key(
                 record.recipient,
                 record.created_at_ms,
@@ -743,7 +732,7 @@ pub fn inbox_write_entries(
             record.to_bytes()?.into(),
         ),
         (
-            PRUNE_INDEX_KEYSPACE.to_string(),
+            PRUNE_INDEX_KEYSPACE,
             notification_prune_key(record),
             ByteView::from(Vec::new()),
         ),
@@ -753,17 +742,14 @@ pub fn inbox_write_entries(
 pub fn inbox_delete_entries(record: &NotificationRecord) -> Vec<(KeySpace, Key)> {
     vec![
         (
-            NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            NOTIFICATION_INBOX_KEYSPACE,
             notification_inbox_key(
                 record.recipient,
                 record.created_at_ms,
                 record.notification_id,
             ),
         ),
-        (
-            PRUNE_INDEX_KEYSPACE.to_string(),
-            notification_prune_key(record),
-        ),
+        (PRUNE_INDEX_KEYSPACE, notification_prune_key(record)),
     ]
 }
 
@@ -771,7 +757,7 @@ pub fn inbox_update_entry(
     record: &NotificationRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        NOTIFICATION_INBOX_KEYSPACE.to_string(),
+        NOTIFICATION_INBOX_KEYSPACE,
         notification_inbox_key(
             record.recipient,
             record.created_at_ms,
@@ -785,7 +771,7 @@ pub fn outbox_write_entry(
     record: &NotificationOutboxRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+        NOTIFICATION_OUTBOX_KEYSPACE,
         notification_outbox_key(record.outbox_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -795,7 +781,7 @@ pub fn watch_write_entry(
     subscription: &WatchSubscription,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(),
+        WATCH_SUBSCRIPTIONS_KEYSPACE,
         watch_subscription_key(subscription.owner, subscription.watch_id),
         subscription.to_bytes()?.into(),
     ))
@@ -803,7 +789,7 @@ pub fn watch_write_entry(
 
 pub fn watch_delete_entry(owner: UserId, watch_id: Ulid) -> (KeySpace, Key) {
     (
-        WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(),
+        WATCH_SUBSCRIPTIONS_KEYSPACE,
         watch_subscription_key(owner, watch_id),
     )
 }
@@ -812,7 +798,7 @@ pub fn reducer_state_entry(
     state: &AdminDocumentState,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        DOCUMENT_STATE_KEYSPACE.to_string(),
+        DOCUMENT_STATE_KEYSPACE,
         reducer_state_key(&state.target),
         postcard::to_allocvec(state)?.into(),
     ))
@@ -823,7 +809,7 @@ pub fn conflict_write_entry(
     conflict: &AdminConflict,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+        DOCUMENT_CONFLICT_KEYSPACE,
         reducer_conflict_key(target, &conflict.path),
         postcard::to_allocvec(conflict)?.into(),
     ))
@@ -841,7 +827,7 @@ pub fn conflict_write_entries(
 
 pub fn conflict_delete_entry(target: &AdminDocumentTarget, path: &str) -> (KeySpace, Key) {
     (
-        DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+        DOCUMENT_CONFLICT_KEYSPACE,
         reducer_conflict_key(target, path),
     )
 }
@@ -875,17 +861,17 @@ pub fn registry_write_entries(
     let record_bytes: ByteView = postcard::to_allocvec(record)?.into();
     Ok(vec![
         (
-            METADATA_INDEX_KEYSPACE.to_string(),
+            METADATA_INDEX_KEYSPACE,
             metadata_registry_key(record.group_id, record.document_id),
             record_bytes.clone(),
         ),
         (
-            DOCUMENT_INDEX_KEYSPACE.to_string(),
+            DOCUMENT_INDEX_KEYSPACE,
             metadata_document_key(record.document_id),
             record_bytes,
         ),
         (
-            METADATA_HOLDERS_KEYSPACE.to_string(),
+            METADATA_HOLDERS_KEYSPACE,
             metadata_registry_key(record.group_id, record.document_id),
             postcard::to_allocvec(&record.holder_node_ids)?.into(),
         ),
@@ -898,7 +884,7 @@ pub fn registry_write_entries(
 /// the delete batch is built or the key leaks with no later write to supersede it.
 pub fn updated_index_delete(record: &MetadataRegistryRecord) -> (KeySpace, Key) {
     (
-        UPDATED_INDEX_KEYSPACE.to_string(),
+        UPDATED_INDEX_KEYSPACE,
         updated_index_key(record.updated_at_ms, record.document_id),
     )
 }
@@ -908,15 +894,12 @@ pub fn registry_delete_entries(record: &MetadataRegistryRecord) -> Vec<(KeySpace
     let document_id = record.document_id;
     vec![
         (
-            METADATA_INDEX_KEYSPACE.to_string(),
+            METADATA_INDEX_KEYSPACE,
             metadata_registry_key(group_id, document_id),
         ),
+        (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)),
         (
-            DOCUMENT_INDEX_KEYSPACE.to_string(),
-            metadata_document_key(document_id),
-        ),
-        (
-            METADATA_HOLDERS_KEYSPACE.to_string(),
+            METADATA_HOLDERS_KEYSPACE,
             metadata_registry_key(group_id, document_id),
         ),
         updated_index_delete(record),
@@ -1422,7 +1405,7 @@ mod tests {
         assert_eq!(
             deletes,
             vec![(
-                DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+                DOCUMENT_CONFLICT_KEYSPACE,
                 reducer_conflict_key(&target, "user.attributes.department"),
             )]
         );
@@ -1461,10 +1444,7 @@ mod tests {
         let entries = registry_write_entries(&record).unwrap();
         let encoded = postcard::to_allocvec(&record).unwrap();
 
-        let keyspaces: Vec<&str> = entries
-            .iter()
-            .map(|(key_space, _, _)| key_space.as_str())
-            .collect();
+        let keyspaces: Vec<&str> = entries.iter().map(|(key_space, _, _)| *key_space).collect();
         assert_eq!(
             keyspaces,
             vec![

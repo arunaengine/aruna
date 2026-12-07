@@ -135,7 +135,7 @@ impl PutObjectOperation {
     pub(super) fn dedup_release(
         &self,
         key: Ulid,
-    ) -> Option<Result<(String, Key, Value), ConversionError>> {
+    ) -> Option<Result<(&'static str, Key, Value), ConversionError>> {
         let written = self.dedup.as_ref()?;
         let plain = self.plain.as_ref()?;
         let work = BlobCleanupWork::ReleaseRenamed {
@@ -146,7 +146,7 @@ impl PutObjectOperation {
         };
         let key = key.to_bytes().to_vec().into();
         Some(work.to_bytes().map(|value| {
-            let space = BLOB_CLEANUP_KEYSPACE.to_string();
+            let space = BLOB_CLEANUP_KEYSPACE;
             (space, key, value.into())
         }))
     }

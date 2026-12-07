@@ -171,12 +171,12 @@ impl<T> PartialEq for RowRead<T> {
 }
 
 impl<T> RowRead<T> {
-    pub(crate) fn new<D>(key_space: &str, key: Key, decode: D) -> Self
+    pub(crate) fn new<D>(key_space: KeySpace, key: Key, decode: D) -> Self
     where
         D: FnMut(Option<Value>) -> Result<T, JobMutationError> + Send + 'static,
     {
         Self {
-            row: Some((key_space.to_string(), key)),
+            row: Some((key_space, key)),
             decode: Box::new(decode),
         }
     }
@@ -199,7 +199,7 @@ impl<T: Send + std::fmt::Debug> Operation for RowRead<T> {
 
     fn first(&mut self) -> Result<Next<T>, JobMutationError> {
         match self.row.take() {
-            Some((space, key)) => Ok(Next::Call(read_row(&space, key))),
+            Some((space, key)) => Ok(Next::Call(read_row(space, key))),
             None => (self.decode)(None).map(Next::Done),
         }
     }

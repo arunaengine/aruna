@@ -317,7 +317,7 @@ impl GroupUpdate {
         }
         let mut writes = vec![
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 ByteView::from(group.group_id.to_bytes()),
                 group.to_bytes(&self.config.actor)?.into(),
             ),
@@ -384,15 +384,12 @@ impl Operation for GroupUpdate {
         let target = self.admin_target();
         Ok(Next::Call(IoCall::Read(vec![
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 ByteView::from(self.config.group_id.to_bytes()),
             ),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
             (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*self.config.actor.realm_id.as_bytes()),
             ),
         ])))
@@ -558,7 +555,7 @@ mod pure_tests {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 let group_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == GROUP_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == GROUP_KEYSPACE)
                     .expect("group row is rewritten");
                 let renamed = Group::from_bytes(group_write.2.as_ref()).unwrap();
                 assert_eq!(renamed.display_name, "Platform");
@@ -567,7 +564,7 @@ mod pure_tests {
 
                 let reducer_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == DOCUMENT_STATE_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == DOCUMENT_STATE_KEYSPACE)
                     .expect("reducer state is written");
                 let reducer_state: AdminDocumentState =
                     postcard::from_bytes(reducer_write.2.as_ref()).unwrap();
@@ -578,7 +575,7 @@ mod pure_tests {
 
                 let records: Vec<DocumentOutboxRecord> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
                     .collect();
                 assert_eq!(records.len(), 1);

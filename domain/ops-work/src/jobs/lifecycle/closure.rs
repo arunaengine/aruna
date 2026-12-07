@@ -114,7 +114,7 @@ impl CloseSubmissionOperation {
 
     fn scan(&self, after: Option<Key>) -> Next<ClosureAnswer> {
         Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: submission_prefix(self.submission_id),
             after,
             limit: RECORD_PAGE_SIZE,
@@ -172,7 +172,7 @@ impl Operation for CloseSubmissionOperation {
         }
         self.written = true;
         let row = (
-            SUBMISSION_CLOSURE_KEYSPACE.to_string(),
+            SUBMISSION_CLOSURE_KEYSPACE,
             closure_key(self.submission_id),
             Value::from(self.admit_by.to_be_bytes().as_slice()),
         );
@@ -285,7 +285,7 @@ impl SweepClosuresOperation {
 
     fn page(&self) -> Next<usize> {
         Next::Call(IoCall::Page {
-            space: SUBMISSION_CLOSURE_KEYSPACE.to_string(),
+            space: SUBMISSION_CLOSURE_KEYSPACE,
             prefix: Key::from(&[][..]),
             after: self.after.clone(),
             limit: SWEEP_PAGE,
@@ -318,7 +318,7 @@ impl Operation for SweepClosuresOperation {
         self.after = next;
         let expired: Vec<_> = (rows.into_iter())
             .filter(|(_, value)| closure_expired(value, self.now_ms))
-            .map(|(key, _)| (SUBMISSION_CLOSURE_KEYSPACE.to_string(), key))
+            .map(|(key, _)| (SUBMISSION_CLOSURE_KEYSPACE, key))
             .collect();
         self.dropped += expired.len();
         self.deleting = true;
@@ -440,10 +440,7 @@ impl AnswerClosureOperation {
         }
         let family = self.launch.envelope().family();
         self.step = AnswerStep::Tombstone;
-        let row = (
-            FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-            family_prefix(&family),
-        );
+        let row = (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(&family));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -561,7 +558,7 @@ impl CloseLaunchOperation {
         let key = launch_closure_key(&self.family, self.launch_id);
         self.step = CloseStep::Write;
         Ok(Next::Call(IoCall::Write(vec![(
-            LAUNCH_CLOSURE_KEYSPACE.to_string(),
+            LAUNCH_CLOSURE_KEYSPACE,
             key,
             value,
         )])))
@@ -680,7 +677,7 @@ impl CloseLaunchesOperation {
     fn page(&mut self, after: Option<Key>) -> PassNext {
         self.step = PassStep::Closed;
         Ok(Next::Call(IoCall::Page {
-            space: LAUNCH_CLOSURE_KEYSPACE.to_string(),
+            space: LAUNCH_CLOSURE_KEYSPACE,
             prefix: family_prefix(&self.family),
             after,
             limit: CLOSURE_PAGE,

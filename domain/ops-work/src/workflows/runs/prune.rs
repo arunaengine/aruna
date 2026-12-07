@@ -159,7 +159,7 @@ impl PruneRunsOperation {
     fn scan_runs(&mut self, after: Option<Key>) -> PruneNext {
         self.step = PruneStep::ScanRuns;
         Ok(Next::Call(IoCall::Page {
-            space: WORKFLOW_RUN_KEYSPACE.to_string(),
+            space: WORKFLOW_RUN_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: PAGE,
@@ -172,7 +172,7 @@ impl PruneRunsOperation {
         }
         self.step = PruneStep::ScanCache;
         Ok(Next::Call(IoCall::Page {
-            space: WORKFLOW_CACHE_KEYSPACE.to_string(),
+            space: WORKFLOW_CACHE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: PAGE,
@@ -182,10 +182,10 @@ impl PruneRunsOperation {
     fn start_run_drop(&mut self, run_id: Ulid, visitor_key: Option<Key>) -> PruneNext {
         self.current = Some((run_id, visitor_key));
         self.spaces = vec![
-            WORKFLOW_CRATE_KEYSPACE.to_string(),
-            RUN_LOG_KEYSPACE.to_string(),
-            RUN_EVENT_KEYSPACE.to_string(),
-            WORKFLOW_TASK_KEYSPACE.to_string(),
+            WORKFLOW_CRATE_KEYSPACE,
+            RUN_LOG_KEYSPACE,
+            RUN_EVENT_KEYSPACE,
+            WORKFLOW_TASK_KEYSPACE,
         ];
         self.next_space()
     }
@@ -208,7 +208,7 @@ impl PruneRunsOperation {
             if let Some(firing_id) = firing_id {
                 self.step = PruneStep::CheckFiring(run_id, visitor_key);
                 return Ok(Next::Call(IoCall::Read(vec![(
-                    AUTOMATION_RUNS_KEYSPACE.to_string(),
+                    AUTOMATION_RUNS_KEYSPACE,
                     active_key(firing_id),
                 )])));
             }
@@ -235,15 +235,15 @@ impl PruneRunsOperation {
         let Some(space) = self.spaces.last() else {
             // Delete the parent run row last so an interrupted pass can finish dropping child rows.
             self.step = PruneStep::DropRun;
-            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE.to_string(), run_key(run_id))];
+            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE, run_key(run_id))];
             if let Some(index_key) = visitor_key {
-                deletes.push((APPLETS_KEYSPACE.to_string(), index_key));
+                deletes.push((APPLETS_KEYSPACE, index_key));
             }
             return Ok(Next::Call(IoCall::Delete(deletes)));
         };
         self.step = PruneStep::DropRows;
         Ok(Next::Call(IoCall::Page {
-            space: space.clone(),
+            space,
             prefix: run_prefix(run_id),
             after: None,
             limit: PAGE,
@@ -308,10 +308,7 @@ impl Operation for PruneRunsOperation {
                         return self.next_space();
                     }
                     let space = self.spaces.last().cloned().unwrap_or_default();
-                    let deletes: Vec<_> = rows
-                        .into_iter()
-                        .map(|(key, _)| (space.clone(), key))
-                        .collect();
+                    let deletes: Vec<_> = rows.into_iter().map(|(key, _)| (space, key)).collect();
                     self.step = PruneStep::DropRows;
                     Ok(Next::Call(IoCall::Delete(deletes)))
                 }
@@ -330,7 +327,7 @@ impl Operation for PruneRunsOperation {
                         continue;
                     };
                     if self.expired(entry.created_at_ms) {
-                        deletes.push((WORKFLOW_CACHE_KEYSPACE.to_string(), key.clone()));
+                        deletes.push((WORKFLOW_CACHE_KEYSPACE, key.clone()));
                         if deletes.len() >= room && index + 1 < rows.len() {
                             resume_after = Some(key.clone());
                             break;
@@ -577,7 +574,7 @@ mod tests {
                 }
                 Next::Call(IoCall::Delete(keys)) => {
                     for (space, _) in &keys {
-                        deleted_spaces.push(space.clone());
+                        deleted_spaces.push(*space);
                     }
                     step = op.next(IoResult::Done).unwrap();
                 }
@@ -586,10 +583,7 @@ mod tests {
         }
         assert_eq!(
             deleted_spaces,
-            vec![
-                WORKFLOW_TASK_KEYSPACE.to_string(),
-                WORKFLOW_RUN_KEYSPACE.to_string()
-            ]
+            vec![WORKFLOW_TASK_KEYSPACE, WORKFLOW_RUN_KEYSPACE]
         );
 
         // An automation child run is retained while its firing's active row still exists.
@@ -804,7 +798,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             next,
-            Next::Call(IoCall::Page { ref space, .. }) if space == WORKFLOW_CACHE_KEYSPACE
+            Next::Call(IoCall::Page { space, .. }) if space == WORKFLOW_CACHE_KEYSPACE
         ));
         let Next::Done(report_one) = pass_one
             .next(IoResult::Page {
@@ -841,7 +835,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             next,
-            Next::Call(IoCall::Page { ref space, .. }) if space == WORKFLOW_CACHE_KEYSPACE
+            Next::Call(IoCall::Page { space, .. }) if space == WORKFLOW_CACHE_KEYSPACE
         ));
         let Next::Done(report_two) = pass_two
             .next(IoResult::Page {

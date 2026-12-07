@@ -286,7 +286,7 @@ async fn write_versions(test: &MetadataTest, key: &str, count: u8, head: bool) {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.expect("key encodes").into(),
                 value: value.expect("value encodes").into(),
                 txn_id: None,

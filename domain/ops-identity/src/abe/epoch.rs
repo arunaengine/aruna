@@ -54,15 +54,13 @@ impl KeyOperation {
         snapshot.due = false;
         let bucket: Key = snapshot.parameters.key.bucket_id.to_bytes().to_vec().into();
         let row = progress(next, false, &[]);
-        self.deletes
-            .push((ABE_DUE_KEYSPACE.to_string(), bucket.clone()));
+        self.deletes.push((ABE_DUE_KEYSPACE, bucket.clone()));
         self.writes.push((
-            ABE_EPOCH_KEYSPACE.to_string(),
+            ABE_EPOCH_KEYSPACE,
             bucket.clone(),
             next.to_be_bytes().to_vec().into(),
         ));
-        self.writes
-            .push((ABE_REISSUE_KEYSPACE.to_string(), bucket, row.into()));
+        self.writes.push((ABE_REISSUE_KEYSPACE, bucket, row.into()));
         Ok(next)
     }
     /// Node issuance consumes a due raise first while the node can issue: its key is node managed

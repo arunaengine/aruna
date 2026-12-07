@@ -389,7 +389,7 @@ async fn malformed_state_aborts() {
     batch_write_to(
         &storage,
         vec![(
-            DOCUMENT_STATE_KEYSPACE.to_string(),
+            DOCUMENT_STATE_KEYSPACE,
             reducer_state_key(&target),
             vec![0xff].into(),
         )],
@@ -417,10 +417,7 @@ async fn malformed_state_aborts() {
     );
     batch_delete_to(
         &storage,
-        vec![(
-            DOCUMENT_STATE_KEYSPACE.to_string(),
-            reducer_state_key(&target),
-        )],
+        vec![(DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target))],
     )
     .await
     .expect("malformed state deletes");

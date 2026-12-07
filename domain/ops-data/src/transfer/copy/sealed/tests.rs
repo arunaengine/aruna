@@ -60,10 +60,10 @@ fn sealed_location() -> BackendLocation {
     }
 }
 
-async fn put(storage: &StorageHandle, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -71,10 +71,10 @@ async fn put(storage: &StorageHandle, key_space: &str, key: Vec<u8>, value: Vec<
         .await;
 }
 
-async fn get(storage: &StorageHandle, key_space: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+async fn get(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let event = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         })
@@ -483,7 +483,7 @@ fn copy_skips_content() {
     };
     assert!(matches!(
         &**effect,
-        Effect::Storage(StorageEffect::Write { key_space, .. }) if key_space == BLOB_HEAD_KEYSPACE
+        Effect::Storage(StorageEffect::Write { key_space, .. }) if *key_space == BLOB_HEAD_KEYSPACE
     ));
 }
 

@@ -52,7 +52,7 @@ fn email_config(actor: &Actor, profile: Option<EmailInput>) -> SetEmailConfig {
     }
 }
 
-async fn write(ctx: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+async fn write(ctx: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
     aruna_runner::testing::write_value(&ctx.storage_handle, key_space, key, value).await;
 }
 
@@ -216,7 +216,7 @@ fn write_seals_password() {
     };
     let (_, _, value) = rows
         .iter()
-        .find(|(space, key, _)| space == target.storage_keyspace() && *key == target.storage_key())
+        .find(|(space, key, _)| *space == target.storage_keyspace() && *key == target.storage_key())
         .expect("the config is written");
     let written = RealmConfigDocument::from_bytes(value).unwrap();
     assert_eq!(opened(&written), vec![b"secret-1".to_vec()]);

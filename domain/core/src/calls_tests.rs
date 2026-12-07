@@ -110,7 +110,7 @@ fn storage(effect: StorageEffect) -> Effect {
 }
 
 fn read_a() -> IoCall {
-    IoCall::Read(vec![("rows".to_string(), key("a"))])
+    IoCall::Read(vec![("rows", key("a"))])
 }
 
 #[test]
@@ -141,12 +141,12 @@ fn effects_join_transaction() {
 fn snapshot_joins_reads() {
     // In a read snapshot only passed-through reads join; a delete keeps running on its own.
     let delete = |txn_id| StorageEffect::Delete {
-        key_space: "rows".to_string(),
+        key_space: "rows",
         key: key("b"),
         txn_id,
     };
     let read = |txn_id| StorageEffect::Read {
-        key_space: "rows".to_string(),
+        key_space: "rows",
         key: key("a"),
         txn_id,
     };
@@ -172,11 +172,11 @@ fn rebuild_opens_snapshot() {
     procedure.mode = TransactionMode::UsageRebuild;
     let mut operation = CallRun::new(procedure);
     let begin = StorageEffect::BeginUsageRebuild {
-        key_space: crate::keyspaces::USAGE_STATS_KEYSPACE.to_string(),
+        key_space: crate::keyspaces::USAGE_STATS_KEYSPACE,
     };
     assert_eq!(operation.start().as_slice(), &[storage(begin)]);
     let read = StorageEffect::BatchRead {
-        reads: vec![("rows".to_string(), key("a"))],
+        reads: vec![("rows", key("a"))],
         txn_id: Some(txn()),
     };
     assert_eq!(operation.step(started()).as_slice(), &[storage(read)]);
@@ -186,7 +186,7 @@ fn rebuild_opens_snapshot() {
 fn storage_refusal_fails() {
     // A storage effect answered with a storage error fails the operation like a storage call.
     let read = StorageEffect::Read {
-        key_space: "rows".to_string(),
+        key_space: "rows",
         key: key("a"),
         txn_id: None,
     };
@@ -202,12 +202,12 @@ fn storage_refusal_fails() {
 
 #[test]
 fn transaction_commits_outcome() {
-    let write = vec![("rows".to_string(), key("a"), key("1"))];
+    let write = vec![("rows", key("a"), key("1"))];
     let mut operation = run(script(vec![read_a(), IoCall::Write(write.clone())]), true);
     let start = storage(StorageEffect::StartTransaction { read: false });
     assert_eq!(operation.start().as_slice(), &[start]);
     let read = StorageEffect::BatchRead {
-        reads: vec![("rows".to_string(), key("a"))],
+        reads: vec![("rows", key("a"))],
         txn_id: Some(txn()),
     };
     assert_eq!(operation.step(started()).as_slice(), &[storage(read)]);
@@ -240,9 +240,9 @@ fn transaction_commits_outcome() {
 
 #[test]
 fn snapshot_reads_only() {
-    let write = vec![("rows".to_string(), key("b"), key("1"))];
+    let write = vec![("rows", key("b"), key("1"))];
     let page = IoCall::Page {
-        space: "rows".to_string(),
+        space: "rows",
         prefix: key("p/"),
         after: None,
         limit: 10,
@@ -253,7 +253,7 @@ fn snapshot_reads_only() {
     let start = storage(StorageEffect::StartTransaction { read: true });
     assert_eq!(operation.start().as_slice(), &[start]);
     let read = StorageEffect::BatchRead {
-        reads: vec![("rows".to_string(), key("a"))],
+        reads: vec![("rows", key("a"))],
         txn_id: Some(txn()),
     };
     assert_eq!(operation.step(started()).as_slice(), &[storage(read)]);
@@ -272,7 +272,7 @@ fn snapshot_reads_only() {
         entries: Vec::new(),
     };
     let iter = StorageEffect::Iter {
-        key_space: "rows".to_string(),
+        key_space: "rows",
         prefix: Some(key("p/")),
         start: None,
         limit: 10,
@@ -300,7 +300,7 @@ fn snapshot_reads_only() {
 
     // Counter additions need a write transaction.
     let counters = IoCall::AddCounters {
-        space: "counters".to_string(),
+        space: "counters",
         deltas: Vec::new(),
     };
     let mut procedure = script(vec![counters]);
@@ -317,7 +317,7 @@ fn snapshot_reads_only() {
 #[test]
 fn direct_pages_syncs() {
     let page = IoCall::Page {
-        space: "rows".to_string(),
+        space: "rows",
         prefix: key("p/"),
         after: Some(key("p/1")),
         limit: 10,
@@ -326,7 +326,7 @@ fn direct_pages_syncs() {
     let mut operation = run(script(calls), false);
     // The empty read is answered without storage.
     let iter = StorageEffect::Iter {
-        key_space: "rows".to_string(),
+        key_space: "rows",
         prefix: Some(key("p/")),
         start: Some(IterStart::After(key("p/1"))),
         limit: 10,
@@ -667,7 +667,7 @@ fn abort_ends_transaction() {
     assert_eq!(operation.finalize(), Err(IoError::Aborted));
 
     // A sent commit owns the transaction: abort adds nothing.
-    let write = vec![("rows".to_string(), key("a"), key("1"))];
+    let write = vec![("rows", key("a"), key("1"))];
     let mut operation = run(script(vec![IoCall::Write(write)]), true);
     operation.start();
     operation.step(started());
@@ -682,7 +682,7 @@ fn abort_ends_transaction() {
 // A commit storage rolled back for another cause is told like a conflict, and fails with it.
 #[test]
 fn rollback_told_distinctly() {
-    let write = vec![("rows".to_string(), key("a"), key("1"))];
+    let write = vec![("rows", key("a"), key("1"))];
     let mut operation = run(script(vec![IoCall::Write(write)]), true);
     operation.start();
     operation.step(started());
@@ -705,7 +705,7 @@ fn rollback_told_distinctly() {
 
 #[test]
 fn conflict_marks_retry() {
-    let write = vec![("rows".to_string(), key("a"), key("1"))];
+    let write = vec![("rows", key("a"), key("1"))];
     let mut operation = run(script(vec![IoCall::Write(write)]), true);
     operation.start();
     operation.step(started());
@@ -811,19 +811,19 @@ fn child_carries_send() {
 #[test]
 fn adds_counters_inside() {
     let usage = IoCall::AddUsage {
-        space: "usage".to_string(),
+        space: "usage",
         deltas: Vec::new(),
         buckets: Vec::new(),
     };
     let counters = IoCall::AddCounters {
-        space: "counters".to_string(),
+        space: "counters",
         deltas: Vec::new(),
     };
     let mut operation = run(script(vec![usage, counters]), true);
     let start = storage(StorageEffect::StartTransaction { read: false });
     assert_eq!(operation.start().as_slice(), &[start]);
     let usage = StorageEffect::AddUsage {
-        key_space: "usage".to_string(),
+        key_space: "usage",
         deltas: Vec::new(),
         buckets: Vec::new(),
         txn_id: txn(),
@@ -835,7 +835,7 @@ fn adds_counters_inside() {
         })
     };
     let counters = StorageEffect::AddCounters {
-        key_space: "counters".to_string(),
+        key_space: "counters",
         deltas: Vec::new(),
         txn_id: txn(),
     };
@@ -845,7 +845,7 @@ fn adds_counters_inside() {
 
     // Without a transaction the call has nothing to add to.
     let counters = IoCall::AddCounters {
-        space: "counters".to_string(),
+        space: "counters",
         deltas: Vec::new(),
     };
     let mut operation = run(script(vec![counters]), false);
@@ -884,10 +884,10 @@ fn abort_sends_cleanup() {
 
 #[test]
 fn calls_after_commit() {
-    let write = vec![("rows".to_string(), key("a"), key("1"))];
+    let write = vec![("rows", key("a"), key("1"))];
     let mut procedure = script(vec![IoCall::Write(write)]);
     procedure.then = vec![
-        IoCall::Delete(vec![("rows".to_string(), key("old"))]),
+        IoCall::Delete(vec![("rows", key("old"))]),
         IoCall::Delay(Duration::from_secs(1)),
     ];
     let mut operation = run(procedure, true);
@@ -906,7 +906,7 @@ fn calls_after_commit() {
         sequence: 1,
     };
     let delete = StorageEffect::BatchDelete {
-        deletes: vec![("rows".to_string(), key("old"))],
+        deletes: vec![("rows", key("old"))],
         txn_id: None,
     };
     let effects = operation.step(Event::Storage(committed));

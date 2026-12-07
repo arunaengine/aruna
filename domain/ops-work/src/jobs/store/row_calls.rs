@@ -65,7 +65,7 @@ pub fn read_job_record(job_id: JobId) -> RowRead<Option<JobRecord>> {
 }
 
 /// Reads and decodes a state row, keeping a missing row distinct from a malformed one.
-pub fn read_state<T: DeserializeOwned>(key_space: &str, key: Key) -> RowRead<Option<T>> {
+pub fn read_state<T: DeserializeOwned>(key_space: &'static str, key: Key) -> RowRead<Option<T>> {
     RowRead::new(key_space, key, |row| {
         decoded(row, |bytes| postcard::from_bytes::<T>(bytes))
     })
@@ -157,12 +157,12 @@ pub fn preserve_artifact_tombstone(job_id: JobId, owner: UserId, expires_at_ms: 
     RowBatch::write(encoded(postcard::to_allocvec(&tombstone)).map(|value| {
         vec![
             (
-                ARTIFACT_TOMBSTONE_KEYSPACE.to_string(),
+                ARTIFACT_TOMBSTONE_KEYSPACE,
                 artifact_tombstone_key(job_id),
                 value,
             ),
             (
-                SCHEDULE_INDEX_KEYSPACE.to_string(),
+                SCHEDULE_INDEX_KEYSPACE,
                 job_prune_key(expires_at_ms, job_id),
                 Value::from(Vec::<u8>::new()),
             ),
@@ -174,7 +174,7 @@ pub fn preserve_artifact_tombstone(job_id: JobId, owner: UserId, expires_at_ms: 
 pub fn put_crate_status(job_id: JobId, status: &RunCrateStatus) -> RowBatch {
     RowBatch::write(
         encoded(status.to_bytes())
-            .map(|value| vec![(RUN_CRATE_KEYSPACE.to_string(), run_crate_key(job_id), value)]),
+            .map(|value| vec![(RUN_CRATE_KEYSPACE, run_crate_key(job_id), value)]),
     )
 }
 
@@ -184,12 +184,8 @@ pub fn put_crate_outcome(job_id: JobId, status: &RunCrateStatus, link: &RunLink)
     let rows = encoded(status.to_bytes()).and_then(|status| {
         let link = encoded(link.to_bytes())?;
         Ok(vec![
-            (RUN_CRATE_KEYSPACE.to_string(), key.clone(), status),
-            (
-                aruna_core::keyspaces::RUN_LINK_KEYSPACE.to_string(),
-                key,
-                link,
-            ),
+            (RUN_CRATE_KEYSPACE, key.clone(), status),
+            (aruna_core::keyspaces::RUN_LINK_KEYSPACE, key, link),
         ])
     });
     RowBatch::write(rows)
@@ -201,12 +197,8 @@ pub fn put_local_crate(job_id: JobId, local: &LocalCrate) -> RowBatch {
     let rows = encoded(RunCrateStatus::Local.to_bytes()).and_then(|status| {
         let local = encoded(local.to_bytes())?;
         Ok(vec![
-            (RUN_CRATE_KEYSPACE.to_string(), key.clone(), status),
-            (
-                aruna_core::keyspaces::LOCAL_CRATE_KEYSPACE.to_string(),
-                key,
-                local,
-            ),
+            (RUN_CRATE_KEYSPACE, key.clone(), status),
+            (aruna_core::keyspaces::LOCAL_CRATE_KEYSPACE, key, local),
         ])
     });
     RowBatch::write(rows)
@@ -277,7 +269,7 @@ impl<T: Send + std::fmt::Debug> Operation for PageRead<T> {
 
     fn first(&mut self) -> Result<Next<T>, JobMutationError> {
         Ok(Next::Call(IoCall::Page {
-            space: self.space.to_string(),
+            space: self.space,
             prefix: self.prefix.clone(),
             after: self.after.clone(),
             limit: self.limit,
@@ -342,7 +334,7 @@ pub fn job_entry_deletes(job_id: JobId, limit: usize) -> PageRead<(JobDeletes, b
         decode: Box::new(|rows, next| {
             let deletes = rows
                 .into_iter()
-                .map(|(key, _)| (JOB_ENTRY_KEYSPACE.to_string(), key))
+                .map(|(key, _)| (JOB_ENTRY_KEYSPACE, key))
                 .collect();
             Ok((deletes, next.is_some()))
         }),
@@ -388,7 +380,7 @@ impl StagingDeletesOperation {
             return Ok(Next::Done((std::mem::take(&mut self.deletes), true)));
         }
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: self.prefix.clone(),
             after: None,
             limit: room,
@@ -408,7 +400,7 @@ impl Operation for StagingDeletesOperation {
         let (rows, next) = result.page()?;
         self.more |= next.is_some();
         let space = STAGING_SPACES[self.space];
-        let deletes = rows.into_iter().map(|(key, _)| (space.to_string(), key));
+        let deletes = rows.into_iter().map(|(key, _)| (space, key));
         self.deletes.extend(deletes);
         self.space += 1;
         self.read_next()
@@ -437,7 +429,7 @@ impl Operation for FirstScheduleOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, JobMutationError> {
         Ok(Next::Call(IoCall::Page {
-            space: SCHEDULE_INDEX_KEYSPACE.to_string(),
+            space: SCHEDULE_INDEX_KEYSPACE,
             prefix: self.prefix.clone(),
             after: None,
             limit: 1,
@@ -458,7 +450,7 @@ impl Operation for FirstScheduleOperation {
             Err(error) => {
                 warn!(error = %error, "Deleting malformed job schedule index row");
                 self.deleting = true;
-                let row = (SCHEDULE_INDEX_KEYSPACE.to_string(), key);
+                let row = (SCHEDULE_INDEX_KEYSPACE, key);
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
         }
@@ -548,7 +540,7 @@ impl WakePageOperation {
         let Some((_, job_id)) = parse_wait_key(row.as_ref()) else {
             warn!("Deleting malformed key wait row");
             self.step = WakeStep::Delete;
-            let row = (KEY_WAIT_KEYSPACE.to_string(), row);
+            let row = (KEY_WAIT_KEYSPACE, row);
             return Ok(Next::Call(IoCall::Delete(vec![row])));
         };
         self.step = WakeStep::Satisfy;
@@ -563,7 +555,7 @@ impl Operation for WakePageOperation {
 
     fn first(&mut self) -> WakeNext {
         Ok(Next::Call(IoCall::Page {
-            space: KEY_WAIT_KEYSPACE.to_string(),
+            space: KEY_WAIT_KEYSPACE,
             prefix: ByteView::from([&b"k"[..], &self.key.key()].concat()),
             after: None,
             limit: WAKE_PAGE,

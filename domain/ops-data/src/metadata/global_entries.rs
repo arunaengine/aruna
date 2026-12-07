@@ -269,7 +269,7 @@ impl LocalVersionOperation {
     fn page(&mut self) -> VersionTurn {
         self.step = VersionStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: DISTRIBUTION_KEYSPACE.to_string(),
+            space: DISTRIBUTION_KEYSPACE,
             prefix: Key::from(Vec::<u8>::new()),
             after: self.after.take(),
             limit: 256,
@@ -423,12 +423,12 @@ mod tests {
         );
         let writes = vec![
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 bucket.as_bytes().to_vec().into(),
                 info.to_bytes().unwrap().into(),
             ),
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 BlobHeadKey::new(bucket, "a.txt").to_bytes().unwrap().into(),
                 CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -436,7 +436,7 @@ mod tests {
                     .into(),
             ),
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 VersionKey::new(bucket, "a.txt", version_id)
                     .to_bytes()
                     .unwrap()

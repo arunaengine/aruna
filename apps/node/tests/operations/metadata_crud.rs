@@ -820,7 +820,7 @@ async fn projection_marker_exists(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            key_space: PENDING_PROJECTION_KEYSPACE,
             key: pending_projection_key(document_id, event_id),
             txn_id: None,
         })
@@ -925,14 +925,14 @@ async fn assert_projection_absent(
 
 async fn read_storage_value(
     test: &TestContext,
-    key_space: &str,
+    key_space: &'static str,
     key: aruna_core::types::Key,
 ) -> Result<Option<aruna_core::types::Value>, Box<dyn std::error::Error>> {
     match test
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         })
@@ -946,13 +946,13 @@ async fn read_storage_value(
 
 async fn iter_keyspace_count(
     test: &TestContext,
-    key_space: &str,
+    key_space: &'static str,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     match test
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 10,
@@ -974,7 +974,7 @@ async fn read_create_events(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: EVENT_LOG_KEYSPACE.to_string(),
+            key_space: EVENT_LOG_KEYSPACE,
             prefix: Some(event_log_prefix(document_id)),
             start: None,
             limit: 10,
@@ -1080,7 +1080,7 @@ async fn seed_realm_config(
     config.seed_job_control(actor.node_id, 0);
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(*actor.realm_id.as_bytes()),
             value: ByteView::from(config.to_bytes(actor)?),
             txn_id: None,

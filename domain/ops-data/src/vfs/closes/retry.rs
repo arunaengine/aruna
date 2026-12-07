@@ -525,7 +525,7 @@ impl RetryCloseOperation {
         if let StageBase::Unpublished { token, .. } = sealed.base {
             let watch = watch_key(&self.record.scope.bucket, &self.record.key)?;
             let value = Value::from(encode_token(token).to_vec());
-            guards.push((VFS_WATCH_KEYSPACE.to_string(), watch, Some(value)));
+            guards.push((VFS_WATCH_KEYSPACE, watch, Some(value)));
         }
         let writes = vec![state_row(&VfsKey::Receipt(prior.attempt_id), &receipt)?];
         let fence = RowFence::new(guards, Vec::new()).with_writes(writes);

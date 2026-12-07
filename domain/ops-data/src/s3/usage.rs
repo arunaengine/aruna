@@ -204,7 +204,7 @@ pub fn upload_count(bucket: &str, uploads: i128) -> IoCall {
         ..Default::default()
     };
     IoCall::AddUsage {
-        space: USAGE_STATS_KEYSPACE.to_string(),
+        space: USAGE_STATS_KEYSPACE,
         deltas: Vec::new(),
         buckets: vec![(usage_bucket_key(bucket).into(), delta)],
     }
@@ -299,23 +299,23 @@ impl UsageCounterUpdate {
     /// Writes, in the counter update's transaction, the dirty markers the publisher
     /// scans. The value is the fresh generation id: the publisher clears a marker only
     /// if its stored generation still matches, so a mid-publish re-dirty keeps its retry.
-    fn dirty_marker_writes(&self) -> Vec<(String, Key, Value)> {
+    fn dirty_marker_writes(&self) -> Vec<(&'static str, Key, Value)> {
         let generation = ByteView::from(self.generation.to_bytes().to_vec());
         let mut writes = vec![(
-            NODE_STATS_KEYSPACE.to_string(),
+            NODE_STATS_KEYSPACE,
             ByteView::from(DIRTY_GLOBAL_KEY.to_vec()),
             generation.clone(),
         )];
         if let Some(group_id) = self.dirty_group {
             writes.push((
-                NODE_STATS_KEYSPACE.to_string(),
+                NODE_STATS_KEYSPACE,
                 ByteView::from(dirty_group_key(group_id)),
                 generation.clone(),
             ));
             // Only a removal can shrink this node's replica share; additions leave it deductible.
             if self.shrinks(group_id) {
                 let key = ByteView::from(dirty_share_key(group_id));
-                writes.push((NODE_STATS_KEYSPACE.to_string(), key, generation));
+                writes.push((NODE_STATS_KEYSPACE, key, generation));
             }
         }
         writes
@@ -346,7 +346,7 @@ impl UsageCounterUpdate {
         self.generation = generation;
         self.phase = UsageUpdatePhase::Adding;
         StagedCall::InTransaction(IoCall::AddUsage {
-            space: USAGE_STATS_KEYSPACE.to_string(),
+            space: USAGE_STATS_KEYSPACE,
             deltas: (self.entries.iter())
                 .map(|(key, delta)| (key.clone().into(), *delta))
                 .collect(),
@@ -526,7 +526,7 @@ impl QuotaGate {
 
     fn scan_call(&self, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: NODE_STATS_KEYSPACE.to_string(),
+            space: NODE_STATS_KEYSPACE,
             prefix: self.remote_prefix.clone().into(),
             after,
             limit: Self::SCAN_LIMIT,
@@ -763,7 +763,7 @@ pub fn counted(active_node_ids: Option<&HashSet<NodeId>>, node_id: Option<NodeId
 /// The rows of the node-wide counter shards.
 pub fn global_shard_rows() -> Vec<(KeySpace, Key)> {
     (global_shard_keys().into_iter())
-        .map(|key| (USAGE_STATS_KEYSPACE.to_string(), Key::from(key)))
+        .map(|key| (USAGE_STATS_KEYSPACE, Key::from(key)))
         .collect()
 }
 
@@ -797,15 +797,9 @@ pub fn schedule_snapshot_publish() -> Effect {
 pub fn dirty_rows(
     groups: impl IntoIterator<Item = GroupId>,
     generation: ulid::Ulid,
-) -> Vec<(String, Key, Value)> {
+) -> Vec<(&'static str, Key, Value)> {
     let generation = Value::from(generation.to_bytes().to_vec());
-    let marker = |key: Vec<u8>| {
-        (
-            NODE_STATS_KEYSPACE.to_string(),
-            Key::from(key),
-            generation.clone(),
-        )
-    };
+    let marker = |key: Vec<u8>| (NODE_STATS_KEYSPACE, Key::from(key), generation.clone());
     let mut rows = vec![marker(DIRTY_GLOBAL_KEY.to_vec())];
     for group in groups {
         rows.push(marker(dirty_group_key(group)));
@@ -833,7 +827,7 @@ impl From<IoError> for MarkDirtyError {
 /// Scheduling is best effort: a refused timer still ends the run.
 #[derive(Debug, PartialEq)]
 pub struct MarkDirtyOperation {
-    writes: Option<Vec<(String, Key, Value)>>,
+    writes: Option<Vec<(&'static str, Key, Value)>>,
     marking: bool,
 }
 

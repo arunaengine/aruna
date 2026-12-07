@@ -96,7 +96,7 @@ impl ListRunsOperation {
 
     fn page(after: Option<Key>) -> Next<RunPage> {
         Next::Call(IoCall::Page {
-            space: WORKFLOW_RUN_KEYSPACE.to_string(),
+            space: WORKFLOW_RUN_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: SCAN_ROWS,
@@ -393,7 +393,7 @@ impl Operation for GetTaskOperation {
         if !std::mem::replace(&mut self.accessed, true) {
             access_of(result)?;
             return Ok(Next::Call(IoCall::Read(vec![(
-                WORKFLOW_TASK_KEYSPACE.to_string(),
+                WORKFLOW_TASK_KEYSPACE,
                 task_key(self.run_id, self.task_id),
             )])));
         }

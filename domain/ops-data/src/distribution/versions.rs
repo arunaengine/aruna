@@ -203,7 +203,7 @@ impl InventoryVersionsOperation {
             false => IterStart::At(self.start.clone().into()),
         };
         let range = StorageEffect::IterRange {
-            key_space: INVENTORY_KEYSPACE.to_string(),
+            key_space: INVENTORY_KEYSPACE,
             start,
             end: IterEnd::Before(self.end.clone().into()),
             limit: remaining.saturating_mul(2).saturating_add(2),
@@ -267,19 +267,19 @@ impl InventoryVersionsOperation {
         if self.candidates.is_empty() {
             return self.finish(Vec::new());
         }
-        let reads: Vec<(String, Key)> = (self.candidates.iter())
+        let reads: Vec<(&'static str, Key)> = (self.candidates.iter())
             .filter_map(|candidate| {
                 let key = VersionKey::new(&self.input.bucket, &candidate.key, candidate.version_id);
                 key.to_bytes().ok()
             })
-            .map(|key| (BLOB_VERSIONS_KEYSPACE.to_string(), key.into()))
+            .map(|key| (BLOB_VERSIONS_KEYSPACE, key.into()))
             .collect();
         self.state = State::Versions;
         Next::Call(IoCall::Read(reads))
     }
 
     /// The location row a version's bytes are described by; governed copies stay undescribed.
-    fn location_read(version: &BlobVersion) -> Option<(String, Key)> {
+    fn location_read(version: &BlobVersion) -> Option<(&'static str, Key)> {
         if !version.placement_policies.is_empty() {
             return None;
         }
@@ -291,15 +291,11 @@ impl InventoryVersionsOperation {
                 ..
             } => {
                 let location = BlobLocationKey::new(*blob_hash, *encoding, backend.clone());
-                Some((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
-                    location.to_bytes().into(),
-                ))
+                Some((BLOB_LOCATIONS_KEYSPACE, location.to_bytes().into()))
             }
-            BlobVersionState::PendingContent { archive, .. } => Some((
-                PENDING_LOCATION_KEYSPACE.to_string(),
-                archive.to_bytes().into(),
-            )),
+            BlobVersionState::PendingContent { archive, .. } => {
+                Some((PENDING_LOCATION_KEYSPACE, archive.to_bytes().into()))
+            }
             BlobVersionState::Deleted | BlobVersionState::Reference { .. } => None,
         }
     }
@@ -313,7 +309,7 @@ impl InventoryVersionsOperation {
                     .transpose()
             })
             .collect::<Result<_, _>>()?;
-        let reads: Vec<(String, Key)> = (self.versions.iter().flatten())
+        let reads: Vec<(&'static str, Key)> = (self.versions.iter().flatten())
             .filter_map(Self::location_read)
             .collect();
         if reads.is_empty() {

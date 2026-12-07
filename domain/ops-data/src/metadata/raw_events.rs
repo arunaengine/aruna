@@ -173,14 +173,14 @@ impl RawEventsOperation {
         Ok(Next::Call(match self.txn_id {
             // The caller's transaction is not the runner's, so the page goes out as an effect.
             Some(txn_id) => IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
-                key_space: EVENT_LOG_KEYSPACE.to_string(),
+                key_space: EVENT_LOG_KEYSPACE,
                 prefix: Some(prefix),
                 start: after.map(IterStart::After),
                 limit: self.page_limit,
                 txn_id: Some(txn_id),
             }))),
             None => IoCall::Page {
-                space: EVENT_LOG_KEYSPACE.to_string(),
+                space: EVENT_LOG_KEYSPACE,
                 prefix,
                 after,
                 limit: self.page_limit,
@@ -259,7 +259,7 @@ pub(crate) mod call_tests {
 
     pub(crate) fn page_call<T>(after: Option<Key>) -> Next<T> {
         Next::Call(IoCall::Page {
-            space: EVENT_LOG_KEYSPACE.to_string(),
+            space: EVENT_LOG_KEYSPACE,
             prefix: event_log_prefix(document()),
             after,
             limit: RAW_PAGE_SIZE,
@@ -329,7 +329,7 @@ pub(crate) mod call_tests {
             RawLoadBudget::default(),
         );
         let iter = StorageEffect::Iter {
-            key_space: EVENT_LOG_KEYSPACE.to_string(),
+            key_space: EVENT_LOG_KEYSPACE,
             prefix: Some(event_log_prefix(document())),
             start: None,
             limit: RAW_PAGE_SIZE,

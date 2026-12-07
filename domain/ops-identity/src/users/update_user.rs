@@ -366,39 +366,27 @@ impl UserWrite {
         };
         Ok(Next::Call(IoCall::Read(
             vec![
+                (USER_KEYSPACE, ByteView::from(target_user_id.to_bytes())),
+                (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&admin_target)),
+                (SYNC_REVISION_KEYSPACE, sync_revision_key(&document_target)),
                 (
-                    USER_KEYSPACE.to_string(),
-                    ByteView::from(target_user_id.to_bytes()),
-                ),
-                (
-                    DOCUMENT_STATE_KEYSPACE.to_string(),
-                    reducer_state_key(&admin_target),
-                ),
-                (
-                    SYNC_REVISION_KEYSPACE.to_string(),
-                    sync_revision_key(&document_target),
-                ),
-                (
-                    REALM_CONFIG_KEYSPACE.to_string(),
+                    REALM_CONFIG_KEYSPACE,
                     ByteView::from(*self.input.actor.realm_id.as_bytes()),
                 ),
             ]
             .into_iter()
             .chain(self.input.alias.map(|change| {
                 let key = aruna_core::link::alias_claims_key(&change.alias());
-                (FEDERATION_KEYSPACE.to_string(), ByteView::from(key))
+                (FEDERATION_KEYSPACE, ByteView::from(key))
             }))
             .chain(self.input.subject.iter().flat_map(|subject| {
                 let key = subject_index_key(subject);
                 let realm_id = self.input.actor.realm_id;
                 let config = AdminDocumentTarget::RealmConfig { realm_id };
                 [
-                    (SUBJECT_CLAIMS_KEYSPACE.to_string(), key.clone()),
-                    (SUBJECT_INDEX_KEYSPACE.to_string(), key),
-                    (
-                        DOCUMENT_STATE_KEYSPACE.to_string(),
-                        reducer_state_key(&config),
-                    ),
+                    (SUBJECT_CLAIMS_KEYSPACE, key.clone()),
+                    (SUBJECT_INDEX_KEYSPACE, key),
+                    (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&config)),
                 ]
             }))
             .collect(),
@@ -532,7 +520,7 @@ impl UserWrite {
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
         let mut writes = vec![
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 ByteView::from(user.user_id.to_bytes()),
                 ByteView::from(bytes),
             ),
@@ -556,13 +544,9 @@ impl UserWrite {
         if let (Some(subject), Some(claims)) = (self.input.subject.as_ref(), subject_claims) {
             let key = subject_index_key(subject);
             let value = postcard::to_allocvec(&claims).map_err(ConversionError::from)?;
+            writes.push((SUBJECT_CLAIMS_KEYSPACE, key.clone(), value.into()));
             writes.push((
-                SUBJECT_CLAIMS_KEYSPACE.to_string(),
-                key.clone(),
-                value.into(),
-            ));
-            writes.push((
-                SUBJECT_INDEX_KEYSPACE.to_string(),
+                SUBJECT_INDEX_KEYSPACE,
                 key,
                 subject_index_value(user.user_id),
             ));
@@ -570,10 +554,10 @@ impl UserWrite {
         if let (Some(change), Some(claims)) = (self.input.alias, claims) {
             let key = ByteView::from(aruna_core::link::alias_claims_key(&change.alias()));
             if claims.is_empty() {
-                stale_conflict_deletes.push((FEDERATION_KEYSPACE.to_string(), key));
+                stale_conflict_deletes.push((FEDERATION_KEYSPACE, key));
             } else {
                 let value = postcard::to_allocvec(&claims).map_err(ConversionError::from)?;
-                writes.push((FEDERATION_KEYSPACE.to_string(), key, ByteView::from(value)));
+                writes.push((FEDERATION_KEYSPACE, key, ByteView::from(value)));
             }
         }
         if let Some(audit) = &self.audit {
@@ -1052,7 +1036,7 @@ mod pure_tests {
     fn row<'a>(writes: &'a [(KeySpace, Key, Value)], space: &str) -> &'a Value {
         &writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == space)
+            .find(|(keyspace, _, _)| *keyspace == space)
             .unwrap()
             .2
     }
@@ -1158,11 +1142,11 @@ mod pure_tests {
         assert!(
             writes
                 .iter()
-                .all(|(keyspace, _, _)| keyspace != DOCUMENT_CONFLICT_KEYSPACE)
+                .all(|(keyspace, _, _)| *keyspace != DOCUMENT_CONFLICT_KEYSPACE)
         );
         let outbox_records: Vec<DocumentOutboxRecord> = writes
             .iter()
-            .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+            .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
             .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
             .collect();
         assert_eq!(outbox_records.len(), 4);
@@ -1244,7 +1228,7 @@ mod pure_tests {
 
         let (revision_key, revision): (_, DocumentChange) = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == SYNC_REVISION_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == SYNC_REVISION_KEYSPACE)
             .map(|(_, key, value)| {
                 (
                     key,
@@ -1307,7 +1291,7 @@ mod pure_tests {
         let writes = writes(turn);
         let conflict_writes: Vec<_> = writes
             .iter()
-            .filter(|(keyspace, _, _)| keyspace == DOCUMENT_CONFLICT_KEYSPACE)
+            .filter(|(keyspace, _, _)| *keyspace == DOCUMENT_CONFLICT_KEYSPACE)
             .collect();
         assert_eq!(conflict_writes.len(), 1);
         let conflict: AdminConflict = postcard::from_bytes(conflict_writes[0].2.as_ref()).unwrap();
@@ -1327,7 +1311,7 @@ mod pure_tests {
         assert!(!reducer_state.conflicts.contains_key("user.name"));
 
         let deletes = vec![(
-            DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+            DOCUMENT_CONFLICT_KEYSPACE,
             reducer_conflict_key(&target, "user.name"),
         )];
         assert_eq!(

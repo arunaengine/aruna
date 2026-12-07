@@ -159,7 +159,7 @@ async fn mint_checks_member() {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: group_id.to_bytes().to_vec().into(),
                 value: value.into(),
                 txn_id: None,

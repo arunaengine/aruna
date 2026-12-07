@@ -27,10 +27,7 @@ use crate::jobs::store::mutation_error::JobMutationError;
 
 /// The read of the commit receipt of table job `job_id`, the same across all its attempts.
 pub fn receipt_call(job_id: JobId) -> IoCall {
-    IoCall::Read(vec![(
-        JOB_COMMIT_KEYSPACE.to_string(),
-        TableReceipt::key(job_id),
-    )])
+    IoCall::Read(vec![(JOB_COMMIT_KEYSPACE, TableReceipt::key(job_id))])
 }
 
 /// Whether a receipt read found the receipt: one slot, empty or a receipt row that decodes.
@@ -86,7 +83,7 @@ impl Operation for ReceiptRowsOperation {
 
     fn first(&mut self) -> Result<Next<ReceiptRows>, FinishError> {
         let rows = [JOB_KEYSPACE, JOB_COMMIT_KEYSPACE];
-        let rows = rows.map(|space| (space.to_string(), self.key.clone()));
+        let rows = rows.map(|space| (space, self.key.clone()));
         Ok(Next::Call(IoCall::Read(rows.to_vec())))
     }
 

@@ -251,7 +251,7 @@ impl Operation for TendLifecycleOperation {
 
     fn first(&mut self) -> Passing {
         let page = IoCall::Page {
-            space: DISTRIBUTION_LIFECYCLE_KEYSPACE.to_string(),
+            space: DISTRIBUTION_LIFECYCLE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.cursors.marker.clone().map(Key::from),
             limit: SET_BATCH,
@@ -278,11 +278,8 @@ impl Operation for TendLifecycleOperation {
     }
 }
 
-fn marker(key: &[u8]) -> (String, Key) {
-    (
-        DISTRIBUTION_LIFECYCLE_KEYSPACE.to_string(),
-        key.to_vec().into(),
-    )
+fn marker(key: &[u8]) -> (&'static str, Key) {
+    (DISTRIBUTION_LIFECYCLE_KEYSPACE, key.to_vec().into())
 }
 
 /// What working on one set left: its state, the purge budget, and changed transfer sweeps.
@@ -990,7 +987,7 @@ impl Operation for HandOverOperation {
         }
         let key = LocalFence::key(self.scope.set_id);
         let read = ReadRowOperation {
-            key_space: DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+            key_space: DISTRIBUTION_FENCE_KEYSPACE,
             key,
         };
         Ok(Next::Call(IoCall::child(read)))
@@ -1294,7 +1291,7 @@ impl Operation for ReclaimOperation {
             return Ok(worked(Left::Settled, self.budget));
         }
         let read = ReadRowOperation {
-            key_space: DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+            key_space: DISTRIBUTION_FENCE_KEYSPACE,
             key: LocalFence::key(self.scope.set_id),
         };
         Ok(Next::Call(IoCall::child(read)))
@@ -1486,7 +1483,7 @@ impl UnbindOperation {
     fn release(&mut self, mut info: BucketInfo) -> Result<Next<()>, PurgeError> {
         info.distribution = None;
         let bucket = info.to_bytes().map_err(failed)?;
-        let mut writes = vec![(S3_BUCKET_KEYSPACE.to_string(), self.key(), bucket.into())];
+        let mut writes = vec![(S3_BUCKET_KEYSPACE, self.key(), bucket.into())];
         writes.extend(dirty_rows([info.group_id], self.mint.mint(self.now_ms)));
         self.writes = 1;
         Ok(Next::Call(IoCall::Write(writes)))
@@ -1510,7 +1507,7 @@ impl Operation for UnbindOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let row = (S3_BUCKET_KEYSPACE.to_string(), self.key());
+        let row = (S3_BUCKET_KEYSPACE, self.key());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -1533,7 +1530,7 @@ impl Operation for UnbindOperation {
                 result.done()?;
                 self.writes = 2;
                 let key = LocalFence::key(self.binding.set_id).into();
-                let row = (DISTRIBUTION_FENCE_KEYSPACE.to_string(), key);
+                let row = (DISTRIBUTION_FENCE_KEYSPACE, key);
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
             _ => {
@@ -1602,7 +1599,7 @@ mod tests {
             distribution: Some(binding.clone()),
         };
         let write = StorageEffect::Write {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             key: b"spire".to_vec().into(),
             value: info.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1717,7 +1714,7 @@ mod tests {
             (RANGE_ACCOUNT_KEYSPACE, account.clone(), vec![1]),
         ] {
             let write = StorageEffect::Write {
-                key_space: space.to_string(),
+                key_space: space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -1811,7 +1808,7 @@ mod tests {
             ),
         ] {
             let write = StorageEffect::Write {
-                key_space: space.to_string(),
+                key_space: space,
                 key: key.into(),
                 value: value.unwrap().into(),
                 txn_id: None,
@@ -1853,7 +1850,7 @@ mod tests {
         let space = DISTRIBUTION_LIFECYCLE_KEYSPACE;
         let key = [1u8; 16];
         let put = |revision: u64| StorageEffect::Write {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.to_vec().into(),
             value: revision.to_be_bytes().to_vec().into(),
             txn_id: None,
@@ -1863,7 +1860,7 @@ mod tests {
             SettleMarkerOperation::new(space, key.to_vec(), seen.to_be_bytes().to_vec())
         };
         let read = || ReadRowOperation {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.to_vec(),
         };
         drive(settle(7), &context).await.unwrap();

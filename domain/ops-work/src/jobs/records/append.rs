@@ -192,19 +192,10 @@ impl AppendRecordOperation {
     fn read_row(&mut self) -> Step {
         self.state = AppendState::ReadRow;
         let mut reads = vec![
-            (
-                FAMILY_RECORD_KEYSPACE.to_string(),
-                record_key(&self.envelope().key()),
-            ),
-            (
-                FAMILY_PROJECTION_KEYSPACE.to_string(),
-                family_prefix(&self.family()),
-            ),
+            (FAMILY_RECORD_KEYSPACE, record_key(&self.envelope().key())),
+            (FAMILY_PROJECTION_KEYSPACE, family_prefix(&self.family())),
             // Read in this transaction, so the append after the last page sees the finished mark.
-            (
-                FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-                family_prefix(&self.family()),
-            ),
+            (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(&self.family())),
         ];
         if let Some(group_id) = self.spec_group() {
             reads.push(aruna_ops_identity::groups::fence::group_fence_key(group_id));
@@ -212,7 +203,7 @@ impl AppendRecordOperation {
         let config = DocumentTarget::RealmConfig {
             realm_id: self.config.realm_id,
         };
-        reads.push((config.storage_keyspace().to_string(), config.storage_key()));
+        reads.push((config.storage_keyspace(), config.storage_key()));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -248,7 +239,7 @@ impl AppendRecordOperation {
     fn scan_pending(&mut self) -> Step {
         self.state = AppendState::ScanPending;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PENDING_KEYSPACE.to_string(),
+            space: FAMILY_PENDING_KEYSPACE,
             prefix: family_prefix(&self.family()),
             after: None,
             limit: MAX_PENDING_RECORDS,
@@ -260,7 +251,7 @@ impl AppendRecordOperation {
         self.state = state;
         let reads = keys
             .iter()
-            .map(|key| (FAMILY_RECORD_KEYSPACE.to_string(), key.clone()))
+            .map(|key| (FAMILY_RECORD_KEYSPACE, key.clone()))
             .collect();
         self.asked = keys;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -320,7 +311,7 @@ impl AppendRecordOperation {
         };
         self.state = AppendState::ScanKind;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: kind_prefix(&self.family(), kind),
             after: self.cursor.clone(),
             limit: RECORD_PAGE_SIZE,
@@ -403,26 +394,26 @@ impl AppendRecordOperation {
     fn batch_writes(
         &self,
         plan: &AppendPlan,
-    ) -> Result<Vec<(String, Key, Value)>, RecordStoreError> {
-        let mut writes: Vec<(String, Key, Value)> = Vec::new();
+    ) -> Result<Vec<(&'static str, Key, Value)>, RecordStoreError> {
+        let mut writes: Vec<(&'static str, Key, Value)> = Vec::new();
         for admitted in &plan.admitted {
             let key = admitted.envelope.key();
             writes.push((
-                FAMILY_RECORD_KEYSPACE.to_string(),
+                FAMILY_RECORD_KEYSPACE,
                 record_key(&key),
                 Value::from(to_bytes(&admitted.envelope)?.as_slice()),
             ));
         }
         for (claim_key, job_id) in admitted_aliases(plan) {
             writes.push((
-                FAMILY_ALIAS_KEYSPACE.to_string(),
+                FAMILY_ALIAS_KEYSPACE,
                 alias_key(job_id, &claim_key.family),
                 Value::from(claim_key.to_bytes().as_slice()),
             ));
         }
         for key in relayable(plan, self.config.local_node_id) {
             writes.push((
-                FAMILY_OUTBOX_KEYSPACE.to_string(),
+                FAMILY_OUTBOX_KEYSPACE,
                 record_key(&key),
                 Value::from(
                     to_bytes(&OutboxEntry {
@@ -437,14 +428,14 @@ impl AppendRecordOperation {
         }
         for (key, row) in &plan.pending {
             writes.push((
-                FAMILY_PENDING_KEYSPACE.to_string(),
+                FAMILY_PENDING_KEYSPACE,
                 record_key(key),
                 Value::from(to_bytes(row)?.as_slice()),
             ));
         }
         for (key, row) in &plan.conflicts {
             writes.push((
-                FAMILY_CONFLICT_KEYSPACE.to_string(),
+                FAMILY_CONFLICT_KEYSPACE,
                 conflict_key(key, &row.envelope.digest()?),
                 Value::from(to_bytes(row)?.as_slice()),
             ));
@@ -464,7 +455,7 @@ impl AppendRecordOperation {
         }
         if !plan.admitted.is_empty() {
             writes.push((
-                FAMILY_PROJECTION_KEYSPACE.to_string(),
+                FAMILY_PROJECTION_KEYSPACE,
                 family_prefix(&self.family()),
                 Value::from(
                     to_bytes(&ProjectionCache::invalidated(self.cache.as_ref()))?.as_slice(),
@@ -475,13 +466,13 @@ impl AppendRecordOperation {
     }
 
     fn clear_pending(&mut self) -> Step {
-        let deletes: Vec<(String, Key)> = self
+        let deletes: Vec<(&'static str, Key)> = self
             .plan
             .as_ref()
             .map(|plan| {
                 plan.cleared
                     .iter()
-                    .map(|key| (FAMILY_PENDING_KEYSPACE.to_string(), record_key(key)))
+                    .map(|key| (FAMILY_PENDING_KEYSPACE, record_key(key)))
                     .collect()
             })
             .unwrap_or_default();

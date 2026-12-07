@@ -288,7 +288,7 @@ impl ResolveHandleOperation {
         self.step = ResolveStep::Probe;
         let prefix = BlobHeadKey::object_prefix(&self.scope.bucket, &marker_key(&live.key))?;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: STATE_PAGE,
@@ -442,7 +442,7 @@ impl ClaimHandleOperation {
                 &VfsHandleRow::Live(live),
             )?,
             (
-                NFS_STATE_KEYSPACE.to_string(),
+                NFS_STATE_KEYSPACE,
                 state_key(&name)?,
                 Value::from(encode_handle_id(handle_id).to_vec()),
             ),
@@ -662,7 +662,7 @@ pub(crate) struct RetireRowOperation {
     reason: RetireReason,
     now_ms: u64,
     step: RetireStep,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
 }
 
 impl RetireRowOperation {

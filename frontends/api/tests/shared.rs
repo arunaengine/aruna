@@ -9,7 +9,7 @@ use aruna_core::events::{Event, StorageEvent};
 /// Writes one row through the storage of `state`; panics on any other answer.
 pub(crate) async fn write_value(
     state: &ServerState,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) {
@@ -17,7 +17,7 @@ pub(crate) async fn write_value(
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,

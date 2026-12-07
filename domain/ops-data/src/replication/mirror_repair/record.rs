@@ -90,13 +90,13 @@ impl MirrorRecordOperation {
     fn write(&mut self, record: &SyncMirrorRecord) -> Result<Next<()>, SyncMirrorError> {
         let value = ByteView::from(record.to_bytes()?);
         self.changing = true;
-        let row = (MIRROR_REPAIR_KEYSPACE.to_string(), self.key.clone(), value);
+        let row = (MIRROR_REPAIR_KEYSPACE, self.key.clone(), value);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
     fn delete(&mut self) -> Result<Next<()>, SyncMirrorError> {
         self.changing = true;
-        let row = (MIRROR_REPAIR_KEYSPACE.to_string(), self.key.clone());
+        let row = (MIRROR_REPAIR_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -206,7 +206,7 @@ mod tests {
 
     fn write(record: &SyncMirrorRecord) -> Next<()> {
         Next::Call(IoCall::Write(vec![(
-            MIRROR_REPAIR_KEYSPACE.to_string(),
+            MIRROR_REPAIR_KEYSPACE,
             repair_key(&record.relationship),
             ByteView::from(record.to_bytes().unwrap()),
         )]))
@@ -214,7 +214,7 @@ mod tests {
 
     fn delete() -> Next<()> {
         Next::Call(IoCall::Delete(vec![(
-            MIRROR_REPAIR_KEYSPACE.to_string(),
+            MIRROR_REPAIR_KEYSPACE,
             repair_key(&relationship()),
         )]))
     }

@@ -98,8 +98,8 @@ enum ReconcileState {
 /// Commits the rows one page decided, together.
 #[derive(Debug, PartialEq)]
 struct CommitRowsOperation {
-    writes: Vec<(String, Key, Value)>,
-    deletes: Option<Vec<(String, Key)>>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Option<Vec<(&'static str, Key)>>,
 }
 
 impl Operation for CommitRowsOperation {
@@ -142,8 +142,8 @@ pub struct ReconcileFolderOperation {
     /// Whether this folder's filesystem timestamps below the second. Without
     /// that, a rewrite can land inside one timestamp and no stat can tell.
     fine_timestamps: bool,
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     plan: ReconcilePlan,
 }
 
@@ -391,10 +391,9 @@ impl ReconcileFolderOperation {
                     remote,
                 )?;
             }
-            SyncAction::Forget => self.deletes.push((
-                SYNC_BASE_KEYSPACE.to_string(),
-                base_key(folder_id, relative),
-            )),
+            SyncAction::Forget => self
+                .deletes
+                .push((SYNC_BASE_KEYSPACE, base_key(folder_id, relative))),
         }
         Ok(())
     }
@@ -605,18 +604,12 @@ impl Operation for ReconcileFolderOperation {
         // row says whether an upload is already owed.
         let reads = paths
             .iter()
-            .map(|relative| {
-                (
-                    SYNC_BASE_KEYSPACE.to_string(),
-                    base_key(folder_id, relative),
-                )
-            })
-            .chain(paths.iter().map(|relative| {
-                (
-                    SYNC_UPLOAD_KEYSPACE.to_string(),
-                    base_key(folder_id, relative),
-                )
-            }))
+            .map(|relative| (SYNC_BASE_KEYSPACE, base_key(folder_id, relative)))
+            .chain(
+                paths
+                    .iter()
+                    .map(|relative| (SYNC_UPLOAD_KEYSPACE, base_key(folder_id, relative))),
+            )
             .collect();
         self.paths = paths;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -873,8 +866,8 @@ pub(super) mod pure_tests {
     #[test]
     fn commits_rows_together() {
         let key = ByteView::from(vec![1u8]);
-        let row = ("space".to_string(), key.clone(), ByteView::from(vec![2u8]));
-        let delete = ("space".to_string(), key);
+        let row = ("space", key.clone(), ByteView::from(vec![2u8]));
+        let delete = ("space", key);
         let mut commit = CommitRowsOperation {
             writes: vec![row.clone()],
             deletes: Some(vec![delete.clone()]),

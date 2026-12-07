@@ -34,7 +34,7 @@ pub struct RawStateCache {
 pub struct RawEventPlan {
     pub revision: Option<MetadataRawRevision>,
     pub rebuild: bool,
-    pub state_write: (String, ByteView, ByteView),
+    pub state_write: (&'static str, ByteView, ByteView),
     state: RawRevisionState,
 }
 
@@ -50,7 +50,7 @@ impl RawEventPlan {
         rebuild: bool,
     ) -> Result<Self, RawReadError> {
         let state_write = (
-            RAW_REVISION_KEYSPACE.to_string(),
+            RAW_REVISION_KEYSPACE,
             raw_revision_key(event.record.document_id),
             ByteView::from(postcard::to_allocvec(&state).map_err(ConversionError::from)?),
         );
@@ -129,10 +129,7 @@ impl PrepareRawOperation {
                 let end = state.last_event_id.max(event.event_id);
                 let document_id = event.record.document_id;
                 self.stage = PrepareStage::Base(start, end);
-                let read = (
-                    EVENT_LOG_KEYSPACE.to_string(),
-                    event_log_key(document_id, start),
-                );
+                let read = (EVENT_LOG_KEYSPACE, event_log_key(document_id, start));
                 Ok(Next::Call(IoCall::Read(vec![read])))
             }
             None => match &event.payload {
@@ -652,7 +649,7 @@ pub(crate) mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         writes.push((
-            RAW_REVISION_KEYSPACE.to_string(),
+            RAW_REVISION_KEYSPACE,
             raw_revision_key(base.record.document_id),
             ByteView::from(postcard::to_allocvec(&cached).unwrap()),
         ));

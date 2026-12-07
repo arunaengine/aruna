@@ -134,7 +134,7 @@ impl KeyStatusOperation {
         };
         self.step = step;
         Ok(Next::Call(IoCall::Page {
-            space: key_space.to_string(),
+            space: key_space,
             prefix: bucket_id.to_bytes().to_vec().into(),
             after,
             limit: SCAN_PAGE,
@@ -147,15 +147,12 @@ impl KeyStatusOperation {
         self.snapshot.settings = state.settings;
         self.snapshot.admins = state.admins;
         self.step = StatusStep::Transition;
-        let mut reads = vec![(
-            TRANSITION_KEYSPACE.to_string(),
-            self.bucket.as_bytes().to_vec().into(),
-        )];
+        let mut reads = vec![(TRANSITION_KEYSPACE, self.bucket.as_bytes().to_vec().into())];
         if let Some(bucket_id) = self.bucket_id() {
             let id: Key = bucket_id.to_bytes().to_vec().into();
             reads.extend(
                 [ABE_EPOCH_KEYSPACE, ABE_DUE_KEYSPACE, ABE_REKEY_KEYSPACE]
-                    .map(|key_space| (key_space.to_string(), id.clone())),
+                    .map(|key_space| (key_space, id.clone())),
             );
         }
         Ok(Next::Call(IoCall::Read(reads)))
@@ -319,7 +316,7 @@ impl Operation for AuditPageOperation {
         let after =
             (self.cursor).map(|cursor| Key::from([&prefix[..], &cursor.to_bytes()].concat()));
         Ok(Next::Call(IoCall::Page {
-            space: BUCKET_AUDIT_KEYSPACE.to_string(),
+            space: BUCKET_AUDIT_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit: self.limit,
@@ -392,7 +389,7 @@ mod tests {
     }
 
     fn scans(turn: &Step, space: &str) -> bool {
-        matches!(turn, Ok(Next::Call(IoCall::Page { space: scanned, .. })) if scanned == space)
+        matches!(turn, Ok(Next::Call(IoCall::Page { space: scanned, .. })) if *scanned == space)
     }
 
     #[test]
@@ -453,7 +450,7 @@ mod tests {
         ]));
         assert!(matches!(
             &turn,
-            Ok(Next::Call(IoCall::Page { space, after: None, .. })) if space == BUCKET_KEY_KEYSPACE
+            Ok(Next::Call(IoCall::Page { space, after: None, .. })) if *space == BUCKET_KEY_KEYSPACE
         ));
         let record = BucketKeyRecord::new(BucketKeyRef::new(BUCKET_ID, 1), BUCKET_ID, [7; 32], 5);
         let bytes = record.to_bytes().unwrap();

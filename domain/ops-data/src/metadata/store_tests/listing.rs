@@ -14,7 +14,7 @@ use aruna_core::metadata::GraphLifecycleRecord;
 use aruna_runner::driver::drive;
 use byteview::ByteView;
 
-async fn store_entries(storage: &StorageHandle, writes: Vec<(String, ByteView, ByteView)>) {
+async fn store_entries(storage: &StorageHandle, writes: Vec<(&'static str, ByteView, ByteView)>) {
     match storage
         .send_storage_effect(StorageEffect::BatchWrite {
             writes,
@@ -40,7 +40,7 @@ fn group_record(group_id: GroupId, document_path: &str) -> MetadataRegistryRecor
     record
 }
 
-fn registry_entries(record: &MetadataRegistryRecord) -> Vec<(String, ByteView, ByteView)> {
+fn registry_entries(record: &MetadataRegistryRecord) -> Vec<(&'static str, ByteView, ByteView)> {
     aruna_core::storage_entries::registry_write_entries(record).expect("registry entries encode")
 }
 #[tokio::test]

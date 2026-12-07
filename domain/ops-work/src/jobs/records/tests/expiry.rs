@@ -20,15 +20,11 @@ use crate::tests::records::Family;
 
 /// Stores `records` of `family` with an index row due long ago.
 async fn seed(context: &DriverContext, family: &Family, records: &[JobRecordEnvelope]) {
-    let mut writes: Vec<(String, Key, Value)> = (records.iter())
+    let mut writes: Vec<(&'static str, Key, Value)> = (records.iter())
         .map(|envelope| {
             let bytes = to_bytes(envelope).expect("record encodes");
             let key = record_key(&envelope.key());
-            (
-                FAMILY_RECORD_KEYSPACE.to_string(),
-                key,
-                Value::from(bytes.as_slice()),
-            )
+            (FAMILY_RECORD_KEYSPACE, key, Value::from(bytes.as_slice()))
         })
         .collect();
     writes.extend(index(family, 2_000));

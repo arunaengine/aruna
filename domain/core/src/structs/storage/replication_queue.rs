@@ -308,9 +308,11 @@ pub fn queued_prefixes(bucket: &str) -> Result<[(&'static str, Vec<u8>); 3], Con
     ])
 }
 
-pub fn blob_job_entry(record: &BlobJobRecord) -> Result<(String, Key, ByteView), ConversionError> {
+pub fn blob_job_entry(
+    record: &BlobJobRecord,
+) -> Result<(&'static str, Key, ByteView), ConversionError> {
     Ok((
-        REPLICATION_JOB_KEYSPACE.to_string(),
+        REPLICATION_JOB_KEYSPACE,
         blob_job_key(record)?,
         ByteView::from(record.to_bytes()?),
     ))
@@ -333,9 +335,9 @@ pub fn live_obligation_key(record: &LiveObligationRecord) -> Result<Key, Convers
 
 pub fn live_obligation_entry(
     record: &LiveObligationRecord,
-) -> Result<(String, Key, ByteView), ConversionError> {
+) -> Result<(&'static str, Key, ByteView), ConversionError> {
     Ok((
-        REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+        REPLICATION_OBLIGATION_KEYSPACE,
         live_obligation_key(record)?,
         ByteView::from(record.to_bytes()?),
     ))

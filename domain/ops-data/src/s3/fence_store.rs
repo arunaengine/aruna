@@ -13,7 +13,7 @@ use crate::s3::purge_fence::{PurgeFenceError, check_decoded_fence, fence_key};
 
 /// The fence row of `bucket`.
 fn fence_read(bucket: &str) -> IoCall {
-    IoCall::Read(vec![(PURGE_FENCE_KEYSPACE.to_string(), fence_key(bucket))])
+    IoCall::Read(vec![(PURGE_FENCE_KEYSPACE, fence_key(bucket))])
 }
 
 fn decode(value: Option<Value>) -> Result<Option<StoragePurgeFence>, PurgeFenceError> {
@@ -88,7 +88,7 @@ impl AcquireFenceOperation {
         let value = fence.to_bytes().map_err(|_| PurgeFenceError::Invalid)?;
         let key: Key = fence_key(self.scope.bucket());
         self.writing = true;
-        let row = (PURGE_FENCE_KEYSPACE.to_string(), key, value.into());
+        let row = (PURGE_FENCE_KEYSPACE, key, value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -120,15 +120,14 @@ pub fn owned_fence_delete(
     value: Option<&[u8]>,
     job_id: JobId,
     scope: &StoragePurgeScope,
-) -> Result<Option<(String, Key)>, PurgeFenceError> {
+) -> Result<Option<(&'static str, Key)>, PurgeFenceError> {
     let fence = value
         .map(|value| StoragePurgeFence::from_bytes(value).map_err(|_| PurgeFenceError::Invalid))
         .transpose()?;
     match fence {
-        Some(fence) if fence.job_id == job_id && fence.scope == *scope => Ok(Some((
-            PURGE_FENCE_KEYSPACE.to_string(),
-            fence_key(scope.bucket()),
-        ))),
+        Some(fence) if fence.job_id == job_id && fence.scope == *scope => {
+            Ok(Some((PURGE_FENCE_KEYSPACE, fence_key(scope.bucket()))))
+        }
         Some(fence) if fence.job_id == job_id => Err(PurgeFenceError::Invalid),
         Some(_) | None => Ok(None),
     }

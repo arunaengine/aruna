@@ -324,7 +324,7 @@ impl PolicyWrite {
         let change = placement_policy_change(&document, placement);
         let bytes = document.to_bytes()?;
         let mut writes = vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             bytes.clone().into(),
         )];
@@ -405,10 +405,10 @@ impl Operation for PolicyWrite {
         let target = self.target();
         let mut reads = vec![
             (
-                config_target.storage_keyspace().to_string(),
+                config_target.storage_keyspace(),
                 config_target.storage_key(),
             ),
-            (target.storage_keyspace().to_string(), target.storage_key()),
+            (target.storage_keyspace(), target.storage_key()),
         ];
         if let Some(group_id) = self.config.policy.owner_group_id {
             reads.push(crate::groups::fence::group_fence_key(group_id));
@@ -654,7 +654,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 txn_id: None,
             }))
@@ -745,7 +745,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: document.to_bytes(actor).expect("document encodes").into(),
                 txn_id: None,

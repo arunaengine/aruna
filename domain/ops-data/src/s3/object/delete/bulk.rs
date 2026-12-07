@@ -32,7 +32,7 @@ pub struct BulkDeleteInput {
     pub deleted_by: UserId,
     pub restrictions: Option<Vec<PathRestriction>>,
     /// Rows each permanent delete's transaction must still read as given.
-    pub guards: Vec<(String, Key, Option<Value>)>,
+    pub guards: Vec<(&'static str, Key, Option<Value>)>,
     /// The class every delete was admitted as on a table bucket.
     pub table: Option<TableWrite>,
 }

@@ -204,7 +204,7 @@ impl Operation for RotationRunOperation {
             return self.retry();
         };
         let target = DocumentTarget::RealmConfig { realm_id };
-        let row = (target.storage_keyspace().to_string(), target.storage_key());
+        let row = (target.storage_keyspace(), target.storage_key());
         self.step = RunStep::Config;
         Ok(Next::Call(IoCall::Read(vec![row])))
     }

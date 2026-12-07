@@ -153,7 +153,7 @@ impl Operation for SnapshotOperation {
         match std::mem::replace(&mut self.state, SnapshotState::Bucket) {
             SnapshotState::Init(BucketRules::Named(bucket)) => {
                 Ok(Next::Call(IoCall::Read(vec![(
-                    S3_BUCKET_KEYSPACE.to_string(),
+                    S3_BUCKET_KEYSPACE,
                     bucket.into_bytes().into(),
                 )])))
             }
@@ -265,7 +265,7 @@ fn usage_read(quotas: &[(String, u64)]) -> IoCall {
 fn batch_read(keys: Vec<Vec<u8>>) -> IoCall {
     let reads = keys
         .into_iter()
-        .map(|key| (USAGE_STATS_KEYSPACE.to_string(), key.into()))
+        .map(|key| (USAGE_STATS_KEYSPACE, key.into()))
         .collect();
     IoCall::Read(reads)
 }

@@ -178,7 +178,7 @@ impl KeyOperation {
                     match KeyRequest::from_bytes(&value) {
                         // Stale requests would fail publication, so they are removed here.
                         Ok(r) if self.current_bucket(&r).is_err() => {
-                            self.deletes.push((ABE_REQUEST_KEYSPACE.to_string(), key))
+                            self.deletes.push((ABE_REQUEST_KEYSPACE, key))
                         }
                         Ok(r) if r.recipient_public.is_some() => requests.push(r),
                         Ok(_) => {}
@@ -204,7 +204,7 @@ impl KeyOperation {
                     match self.grant_allowed(&grant.context.request) {
                         Ok(()) => grants.push(grant),
                         Err(error) if self.durable(&error) => {
-                            self.deletes.push((ABE_GRANT_KEYSPACE.to_string(), key))
+                            self.deletes.push((ABE_GRANT_KEYSPACE, key))
                         }
                         Err(_) => {}
                     }
@@ -243,7 +243,7 @@ impl KeyOperation {
             match self.current_request(&request) {
                 Ok(()) => open.push(request),
                 Err(error) if self.durable(&error) => {
-                    self.deletes.push((ABE_REQUEST_KEYSPACE.to_string(), key))
+                    self.deletes.push((ABE_REQUEST_KEYSPACE, key))
                 }
                 Err(_) => withheld += 1,
             }
@@ -293,7 +293,7 @@ impl KeyOperation {
             self.request = Some(request);
             self.state = State::Reuse;
             return Ok(Next::Call(IoCall::Page {
-                space: ABE_GRANT_KEYSPACE.to_string(),
+                space: ABE_GRANT_KEYSPACE,
                 prefix: prefix.into(),
                 after: None,
                 limit: MAX_REQUESTS + 1,
@@ -330,7 +330,7 @@ impl KeyOperation {
             if let Err(error) = self.grant_allowed(held) {
                 // A holder's restrictions cannot judge the recipient's other grants.
                 if !matches!(self.action, KeyAction::Publish(_)) && self.durable(&error) {
-                    self.deletes.push((ABE_GRANT_KEYSPACE.to_string(), key));
+                    self.deletes.push((ABE_GRANT_KEYSPACE, key));
                 }
                 continue;
             }
@@ -418,7 +418,7 @@ impl KeyOperation {
         self.result = Some(KeyResult::Grant(grant));
         self.state = State::Count;
         Ok(Next::Call(IoCall::Page {
-            space: ABE_GRANT_KEYSPACE.to_string(),
+            space: ABE_GRANT_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: MAX_REQUESTS + 1,
@@ -438,11 +438,9 @@ impl KeyOperation {
             };
             if held.same_context(request) && held.epochs.iter().all(|e| request.epochs.contains(e))
             {
-                self.deletes
-                    .push((ABE_GRANT_KEYSPACE.to_string(), key.clone()));
+                self.deletes.push((ABE_GRANT_KEYSPACE, key.clone()));
                 if let Some(row) = held.token_key() {
-                    self.deletes
-                        .push((TOKEN_GRANT_KEYSPACE.to_string(), row.into()));
+                    self.deletes.push((TOKEN_GRANT_KEYSPACE, row.into()));
                 }
                 merged += 1;
             }
@@ -456,10 +454,8 @@ impl KeyOperation {
             Ok(v) => v,
             Err(error) => return self.fail(error),
         };
-        self.deletes
-            .push((ABE_REQUEST_KEYSPACE.to_string(), key.clone()));
-        self.writes
-            .push((ABE_GRANT_KEYSPACE.to_string(), key, bytes.into()));
+        self.deletes.push((ABE_REQUEST_KEYSPACE, key.clone()));
+        self.writes.push((ABE_GRANT_KEYSPACE, key, bytes.into()));
         self.index_token(&grant.context.request);
         // Any batch, even of a reused open request, may leave older epochs: rescan the coverage.
         // An enumerated grant has its one epoch only.
@@ -475,7 +471,7 @@ impl KeyOperation {
         self.request = Some(request);
         self.state = State::Reuse;
         Ok(Next::Call(IoCall::Page {
-            space: ABE_GRANT_KEYSPACE.to_string(),
+            space: ABE_GRANT_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: MAX_REQUESTS + 1,
@@ -486,22 +482,15 @@ impl KeyOperation {
             Ok(v) => v,
             Err(error) => return self.fail(error),
         };
-        self.writes.push((
-            ABE_REQUEST_KEYSPACE.to_string(),
-            request.key().into(),
-            bytes.into(),
-        ));
+        self.writes
+            .push((ABE_REQUEST_KEYSPACE, request.key().into(), bytes.into()));
         self.index_token(&request);
         self.flush()
     }
     /// Lists a token's request or grant under its credential, so revocation finds it.
     fn index_token(&mut self, request: &KeyRequest) {
         if let Some(key) = request.token_key() {
-            let row = (
-                TOKEN_GRANT_KEYSPACE.to_string(),
-                key.into(),
-                Vec::new().into(),
-            );
+            let row = (TOKEN_GRANT_KEYSPACE, key.into(), Vec::new().into());
             self.writes.push(row);
         }
     }
@@ -561,7 +550,7 @@ impl KeyOperation {
         let prefix = snapshot.parameters.key.bucket_id.to_bytes().to_vec();
         self.state = State::Holders;
         Some(Ok(Next::Call(IoCall::Page {
-            space: BUCKET_HOLDER_KEYSPACE.to_string(),
+            space: BUCKET_HOLDER_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit: HOLDER_PAGE,
@@ -606,7 +595,10 @@ impl KeyOperation {
     }
     /// The outbox rows telling `holders` the member waits: each user once, never the member or
     /// a user of another realm, who has no inbox here and sees requests on the bucket page.
-    fn notices(&mut self, holders: Vec<UserId>) -> Result<Vec<(String, Key, Value)>, KeyError> {
+    fn notices(
+        &mut self,
+        holders: Vec<UserId>,
+    ) -> Result<Vec<(&'static str, Key, Value)>, KeyError> {
         let member = self.recipient();
         let info = self.info.as_ref().ok_or(KeyError::Missing)?;
         let kind = NotificationKind::BucketKeyPending {

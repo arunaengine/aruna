@@ -176,7 +176,7 @@ impl ProcessObligationsOperation {
 
     fn read_page(&mut self) -> Turn<LiveRepairResult> {
         let page = IoCall::Page {
-            space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone().map(Into::into),
             limit: OBLIGATION_BATCH_SIZE,
@@ -386,9 +386,9 @@ impl Operation for ProcessObligationsOperation {
 }
 
 /// The cursor row; an empty value starts the next pass at the first obligation.
-fn cursor_entry(after: Option<Vec<u8>>) -> (String, Key, Value) {
+fn cursor_entry(after: Option<Vec<u8>>) -> (&'static str, Key, Value) {
     (
-        NODE_STATE_KEYSPACE.to_string(),
+        NODE_STATE_KEYSPACE,
         cursor_key(),
         ByteView::from(after.unwrap_or_default()),
     )
@@ -483,8 +483,8 @@ struct RetireRowsOperation {
     continued: Vec<Retired>,
     /// Obligations any rewrite of which owes just the jobs queued here.
     fresh: Vec<Vec<u8>>,
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     step: RowsStep,
     failure: Option<ConversionError>,
 }
@@ -525,7 +525,7 @@ impl RetireRowsOperation {
         }
     }
 
-    fn unchanged(&self, values: Vec<Option<Value>>) -> Vec<(String, Key)> {
+    fn unchanged(&self, values: Vec<Option<Value>>) -> Vec<(&'static str, Key)> {
         let still = |(expected, value): (&Option<LiveReplicationContinuation>, Option<Value>)| {
             value
                 .as_deref()
@@ -539,7 +539,7 @@ impl RetireRowsOperation {
             .filter(|((_, expected), value)| still((expected, value.clone())))
             .map(|((key, _), _)| key.clone())
             .chain(self.fresh.iter().cloned())
-            .map(|key| (REPLICATION_OBLIGATION_KEYSPACE.to_string(), key.into()))
+            .map(|key| (REPLICATION_OBLIGATION_KEYSPACE, key.into()))
             .collect()
     }
 }
@@ -559,7 +559,7 @@ impl Operation for RetireRowsOperation {
         let reads = (self.continued.iter())
             .map(|(key, _)| {
                 let key = ByteView::from(key.clone());
-                (REPLICATION_OBLIGATION_KEYSPACE.to_string(), key)
+                (REPLICATION_OBLIGATION_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
@@ -614,7 +614,7 @@ impl Operation for ExistingJobsOperation {
             return Ok(Next::Done(Vec::new()));
         };
         let range = StorageEffect::IterRange {
-            key_space: REPLICATION_JOB_KEYSPACE.to_string(),
+            key_space: REPLICATION_JOB_KEYSPACE,
             start: IterStart::At(first.clone()),
             end: IterEnd::Through(last.clone()),
             limit: self.keys.len(),
@@ -641,7 +641,7 @@ impl Operation for ExistingJobsOperation {
             Event::Storage(StorageEvent::IterResult { .. }) => {
                 self.by_key = true;
                 let reads = (self.keys.iter())
-                    .map(|key| (REPLICATION_JOB_KEYSPACE.to_string(), key.clone()))
+                    .map(|key| (REPLICATION_JOB_KEYSPACE, key.clone()))
                     .collect();
                 Ok(Next::Call(IoCall::Read(reads)))
             }
@@ -677,7 +677,7 @@ impl Operation for WriteObligationOperation {
 
     fn first(&mut self) -> Turn<()> {
         let (key_space, key, _) = live_obligation_entry(&self.record)?;
-        Ok(Next::Call(read_row(&key_space, key)))
+        Ok(Next::Call(read_row(key_space, key)))
     }
 
     fn next(&mut self, result: IoResult) -> Turn<()> {
@@ -756,10 +756,7 @@ impl Operation for DeleteObligationOperation {
             return Ok(Next::Done(()));
         }
         self.deleting = true;
-        let row = (
-            REPLICATION_OBLIGATION_KEYSPACE.to_string(),
-            self.key.clone(),
-        );
+        let row = (REPLICATION_OBLIGATION_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -786,7 +783,7 @@ impl ReadRelationshipsOperation {
     fn read_page(&mut self) -> Turn<RelationshipPage> {
         let limit = (self.limit - self.values.len()).min(REPLICATION_PAGE_SIZE);
         Ok(Next::Call(IoCall::Page {
-            space: RELATIONSHIP_OUT_KEYSPACE.to_string(),
+            space: RELATIONSHIP_OUT_KEYSPACE,
             prefix: sync_relationship_prefix(&self.bucket).into(),
             after: self.after.take().map(Into::into),
             limit,
@@ -1111,7 +1108,7 @@ impl Operation for PersistJobsOperation {
         }
         let mut reads = Vec::with_capacity(self.jobs.len());
         for job in &self.jobs {
-            reads.push((REPLICATION_JOB_KEYSPACE.to_string(), blob_job_key(job)?));
+            reads.push((REPLICATION_JOB_KEYSPACE, blob_job_key(job)?));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }

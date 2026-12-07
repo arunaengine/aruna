@@ -808,7 +808,7 @@ impl ReplicateScopeOperation {
             Err(err) => return self.fail(err.into()),
         };
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: prefix.into(),
             after: self.next_start_after.clone(),
             limit: ITER_PAGE_SIZE,
@@ -1235,7 +1235,7 @@ impl ReplicateObjectOperation {
     fn read(
         &mut self,
         state: ReplicateObjectState,
-        space: &str,
+        space: &'static str,
         key: impl Into<Key>,
     ) -> ObjectTurn {
         self.state = state;
@@ -1303,7 +1303,7 @@ impl ReplicateObjectOperation {
         };
 
         Ok(Next::Call(IoCall::Page {
-            space: OBJECT_METADATA_KEYSPACE.to_string(),
+            space: OBJECT_METADATA_KEYSPACE,
             prefix: prefix.into(),
             after: self.parts_next_start.clone(),
             limit: ITER_PAGE_SIZE,
@@ -2146,11 +2146,7 @@ impl ReplicateObjectOperation {
             Err(error) => return self.fail(error.into()),
         };
         self.state = ReplicateObjectState::WriteReferenceState;
-        let row = (
-            SYNC_REFERENCE_KEYSPACE.to_string(),
-            key.into(),
-            value.into(),
-        );
+        let row = (SYNC_REFERENCE_KEYSPACE, key.into(), value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }

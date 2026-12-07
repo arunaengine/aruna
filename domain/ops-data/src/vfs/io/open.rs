@@ -178,7 +178,7 @@ impl VfsOpenOperation {
         self.call(
             OpenStep::Probe,
             IoCall::Page {
-                space: BLOB_HEAD_KEYSPACE.to_string(),
+                space: BLOB_HEAD_KEYSPACE,
                 prefix: prefix.into(),
                 after: self.probe_after.clone(),
                 limit: STATE_PAGE,
@@ -298,10 +298,7 @@ impl VfsOpenOperation {
                 let life_id = head.life_id.ok_or(VfsError::NotFound)?;
                 self.identity = Some(HandleIdentity::File(FileIdentity::Committed { life_id }));
                 let version = VersionKey::new(self.bucket(), &self.input.key, head.version_id);
-                let read = (
-                    BLOB_VERSIONS_KEYSPACE.to_string(),
-                    Key::from(version.to_bytes()?),
-                );
+                let read = (BLOB_VERSIONS_KEYSPACE, Key::from(version.to_bytes()?));
                 self.call(OpenStep::Version, IoCall::Read(vec![read]))
             }
             other => Err(unexpected(&other)),
@@ -315,10 +312,7 @@ impl VfsOpenOperation {
         let Some(location) = version.location_key() else {
             return self.open_instance();
         };
-        let read = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
-            Key::from(location.to_bytes()),
-        );
+        let read = (BLOB_LOCATIONS_KEYSPACE, Key::from(location.to_bytes()));
         self.call(OpenStep::Location, IoCall::Read(vec![read]))
     }
 
@@ -465,7 +459,7 @@ impl Operation for VfsOpenOperation {
                 let (bucket, key) = (self.bucket(), self.input.key.clone());
                 let mut reads = name_reads(&bucket, &key)?;
                 reads.push((
-                    BLOB_HEAD_KEYSPACE.to_string(),
+                    BLOB_HEAD_KEYSPACE,
                     super::super::head_key(&bucket, &marker_key(&key))?,
                 ));
                 self.call(OpenStep::Rows, IoCall::Read(reads))

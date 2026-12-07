@@ -70,7 +70,7 @@ impl From<IoError> for LinkedError {
 }
 
 /// The rows a bucket job change reads, in this order.
-fn reads(bucket: &str) -> Vec<(String, Key)> {
+fn reads(bucket: &str) -> Vec<(&'static str, Key)> {
     let key: Key = bucket.as_bytes().to_vec().into();
     [
         S3_BUCKET_KEYSPACE,
@@ -79,7 +79,7 @@ fn reads(bucket: &str) -> Vec<(String, Key)> {
         COMPRESSION_MIGRATION_KEYSPACE,
         RENAME_MOVE_KEYSPACE,
     ]
-    .map(|space| (space.to_string(), key.clone()))
+    .map(|space| (space, key.clone()))
     .into()
 }
 
@@ -124,7 +124,11 @@ impl Rows {
 
 /// The rows an action writes and the job it leaves, decided on what the transaction read.
 /// The rows a job change writes and deletes, and the job it leaves.
-type Decided = (Vec<(String, Key, Value)>, Vec<(String, Key)>, BucketJob);
+type Decided = (
+    Vec<(&'static str, Key, Value)>,
+    Vec<(&'static str, Key)>,
+    BucketJob,
+);
 
 fn decide(
     rows: Rows,
@@ -157,7 +161,7 @@ fn decide(
         }
         let job = (**job).clone();
         let value = job.to_bytes()?.into();
-        let writes = vec![(LINKED_JOB_KEYSPACE.to_string(), key, value)];
+        let writes = vec![(LINKED_JOB_KEYSPACE, key, value)];
         return Ok((writes, Vec::new(), BucketJob::Linked(job)));
     }
     if let Some(mut job) = active {
@@ -172,7 +176,7 @@ fn decide(
             job.finished_at_ms = Some(now_ms);
         }
         let value = job.to_bytes()?.into();
-        let writes = vec![(LINKED_JOB_KEYSPACE.to_string(), key, value)];
+        let writes = vec![(LINKED_JOB_KEYSPACE, key, value)];
         return Ok((writes, Vec::new(), BucketJob::Linked(job)));
     }
     let Some((migration, request)) = rows.running_rename() else {
@@ -194,11 +198,7 @@ fn decide(
             )));
         }
     }
-    let writes = vec![(
-        RENAME_MOVE_KEYSPACE.to_string(),
-        key,
-        request.to_bytes()?.into(),
-    )];
+    let writes = vec![(RENAME_MOVE_KEYSPACE, key, request.to_bytes()?.into())];
     Ok((writes, Vec::new(), BucketJob::Rename(migration, request)))
 }
 
@@ -220,7 +220,7 @@ pub struct BucketJobOperation {
     action: LinkedAction,
     now_ms: u64,
     state: ControlState,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     output: Option<BucketJob>,
 }
 
@@ -383,10 +383,7 @@ impl Operation for RenameTotalOperation {
 
     fn first(&mut self) -> Result<Next<Option<u64>>, LinkedError> {
         let key: Key = self.bucket.as_bytes().to_vec().into();
-        Ok(Next::Call(IoCall::Read(vec![(
-            RENAME_TOTAL_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(RENAME_TOTAL_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<u64>>, LinkedError> {

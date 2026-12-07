@@ -27,7 +27,7 @@ pub fn config_of(result: IoResult) -> Result<Option<RealmConfigDocument>, IoErro
 
 pub fn read_effect(document: &DocumentTarget, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: document.storage_keyspace().to_string(),
+        key_space: document.storage_keyspace(),
         key: document.storage_key(),
         txn_id,
     })
@@ -35,15 +35,12 @@ pub fn read_effect(document: &DocumentTarget, txn_id: Option<TxnId>) -> Effect {
 
 /// The storage row of `document`, for a read call.
 pub fn read_row(document: &DocumentTarget) -> (KeySpace, Key) {
-    (
-        document.storage_keyspace().to_string(),
-        document.storage_key(),
-    )
+    (document.storage_keyspace(), document.storage_key())
 }
 
 pub fn write_effect(document: &DocumentTarget, value: Vec<u8>, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Write {
-        key_space: document.storage_keyspace().to_string(),
+        key_space: document.storage_keyspace(),
         key: document.storage_key(),
         value: value.into(),
         txn_id,
@@ -174,8 +171,8 @@ impl Operation for GetGroupOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, GetGroupError> {
         let key: Key = self.config.group_id.to_bytes().into();
         Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_KEYSPACE.to_string(), key.clone()),
-            (AUTH_KEYSPACE.to_string(), key),
+            (GROUP_KEYSPACE, key.clone()),
+            (AUTH_KEYSPACE, key),
         ])))
     }
 

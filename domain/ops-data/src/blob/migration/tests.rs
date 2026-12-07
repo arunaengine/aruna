@@ -29,13 +29,13 @@ use aruna_runner::driver::{drive, node_routing};
 
 async fn row_value(
     context: &aruna_runner::driver::DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
 ) -> Result<Option<Value>, String> {
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::StorageEvent;
     let read = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         txn_id: None,
     };
@@ -374,7 +374,7 @@ fn publishes_new_copy() {
     let Ok(Next::Call(IoCall::Write(writes))) = &effects else {
         panic!("expected the row writes, got {effects:?}")
     };
-    let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| *space).collect();
     assert_eq!(
         spaces,
         [
@@ -459,7 +459,7 @@ fn adopts_existing_copy() {
     let Ok(Next::Call(IoCall::Write(writes))) = &effects else {
         panic!("expected the row writes, got {effects:?}")
     };
-    let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| *space).collect();
     assert_eq!(spaces, [BLOB_VERSIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE]);
 }
 
@@ -500,7 +500,7 @@ fn governed_moves_registration() {
         panic!("expected the row writes, got {effects:?}")
     };
     let (space, _, value) = &writes[1];
-    assert_eq!(space, MANAGED_COPY_KEYSPACE);
+    assert_eq!(*space, MANAGED_COPY_KEYSPACE);
     let moved = ManagedCopyRecord::from_bytes(value).unwrap();
     assert!(moved.location.same_object(operation.new.as_ref().unwrap()));
     assert_eq!(moved.policies, copy.policies);
@@ -636,7 +636,7 @@ async fn encryption_retires_compression() {
     ] {
         storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: b"b".to_vec().into(),
                 value: value.into(),
                 txn_id: None,
@@ -658,7 +658,7 @@ async fn encryption_retires_compression() {
     // The finished move takes its rename request along.
     let marker = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: RENAME_MOVE_KEYSPACE.to_string(),
+            key_space: RENAME_MOVE_KEYSPACE,
             key: b"b".to_vec().into(),
             txn_id: None,
         })
@@ -698,7 +698,7 @@ async fn checks_rename_caller() {
         aborted_at_ms: None,
     };
     let write = StorageEffect::Write {
-        key_space: RENAME_MOVE_KEYSPACE.to_string(),
+        key_space: RENAME_MOVE_KEYSPACE,
         key: b"b".to_vec().into(),
         value: request.to_bytes().unwrap().into(),
         txn_id: None,
@@ -729,8 +729,8 @@ async fn passes_skipped_versions() {
     let storage = aruna_storage::storage::memory::MemoryStorage::open();
     let context = aruna_runner::testing::test_context(storage.clone());
     let record = CompressionMigration::new(ZSTD, 1);
-    let put = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-        key_space: key_space.to_string(),
+    let put = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -791,7 +791,7 @@ async fn stores_progress_often() {
         .chain([(COMPRESSION_MIGRATION_KEYSPACE, progress[0].clone())])
     {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -817,8 +817,8 @@ async fn counts_rows_once() {
     let context = aruna_runner::testing::test_context(storage.clone());
     let deleted = BlobVersion::deleted(SystemTime::UNIX_EPOCH, Default::default());
     let row = |index: u64| VersionKey::new("b", format!("k{index}"), Ulid::from_parts(1, 1));
-    let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-        key_space: key_space.to_string(),
+    let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -860,8 +860,8 @@ async fn survives_lost_progress() {
     let context = aruna_runner::testing::test_context(storage.clone());
     let deleted = BlobVersion::deleted(SystemTime::UNIX_EPOCH, Default::default());
     let row = |index: u64| VersionKey::new("b", format!("k{index}"), Ulid::from_parts(1, 1));
-    let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-        key_space: key_space.to_string(),
+    let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -912,8 +912,8 @@ async fn resumes_without_gap() {
     let context = aruna_runner::testing::test_context(storage.clone());
     let deleted = BlobVersion::deleted(SystemTime::UNIX_EPOCH, Default::default());
     let row = |at: u64| VersionKey::new("b", "k1", Ulid::from_parts(at, 1));
-    let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-        key_space: key_space.to_string(),
+    let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -991,7 +991,7 @@ async fn ends_aborted_rename() {
         (RENAME_MOVE_KEYSPACE, request.to_bytes().unwrap()),
     ] {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: b"b".to_vec().into(),
             value: value.into(),
             txn_id: None,
@@ -1006,8 +1006,8 @@ async fn ends_aborted_rename() {
     let stored = read_progress(&context, &key).await.unwrap().unwrap();
     assert!(stored.finished_at_ms.is_some());
     assert_eq!(stored.migrated, 3);
-    let read = |key_space: &str| StorageEffect::Read {
-        key_space: key_space.to_string(),
+    let read = |key_space: &'static str| StorageEffect::Read {
+        key_space,
         key: key.clone(),
         txn_id: None,
     };
@@ -1087,8 +1087,8 @@ async fn settles_before_abort() {
         condition: Default::default(),
         refused: false,
     };
-    let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-        key_space: key_space.to_string(),
+    let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -1162,7 +1162,7 @@ async fn settles_before_abort() {
     assert_eq!(end_aborted(&context, "b", record).await.unwrap(), None);
     assert!(read_handover(&context, "b").await.unwrap().is_none());
     let read = StorageEffect::Read {
-        key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+        key_space: BLOB_CLEANUP_KEYSPACE,
         key: upload_row.into(),
         txn_id: None,
     };
@@ -1173,7 +1173,7 @@ async fn settles_before_abort() {
     let ended = read_progress(&context, &key).await.unwrap().unwrap();
     assert!(ended.finished_at_ms.is_some());
     let read = StorageEffect::Read {
-        key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+        key_space: BLOB_CLEANUP_KEYSPACE,
         key: intent_row.clone().into(),
         txn_id: None,
     };
@@ -1196,14 +1196,14 @@ async fn settles_before_abort() {
     // Once the version is gone, its copy must be checked before its intents go; without
     // a blob storage to ask, the move stays unsettled and keeps them.
     let delete = StorageEffect::Delete {
-        key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+        key_space: BLOB_VERSIONS_KEYSPACE,
         key: version.into(),
         txn_id: None,
     };
     storage.send_storage_effect(delete).await;
     assert!(!settle_move(&context, &moved, &intents).await.unwrap());
     let read = StorageEffect::Read {
-        key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: IMPORT_INTENT_KEYSPACE,
         key: intents[0].0.clone().into(),
         txn_id: None,
     };
@@ -1317,7 +1317,7 @@ mod moving {
         let Ok(Next::Call(IoCall::Page { space, .. })) = &turn else {
             panic!("expected the import rule scan, got {turn:?}")
         };
-        assert_eq!(space, BACKEND_IMPORT_KEYSPACE);
+        assert_eq!(*space, BACKEND_IMPORT_KEYSPACE);
         let rows = (rule.into_iter())
             .map(|rule| (rule.key(), rule.to_bytes().unwrap().into()))
             .collect();
@@ -1440,7 +1440,7 @@ mod moving {
         operation.next(IoResult::Values(values))
     }
 
-    fn batch(turn: &Turn) -> &Vec<(String, Key, Value)> {
+    fn batch(turn: &Turn) -> &Vec<(&'static str, Key, Value)> {
         let Ok(Next::Call(IoCall::Write(writes))) = turn else {
             panic!("expected the row writes, got {turn:?}")
         };
@@ -1458,7 +1458,7 @@ mod moving {
         let effects = answer_target(&mut operation, effects, None);
 
         let writes = batch(&effects);
-        let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+        let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| *space).collect();
         let expected = [
             BLOB_LOCATIONS_KEYSPACE,
             BLOB_VERSIONS_KEYSPACE,
@@ -1591,11 +1591,11 @@ mod moving {
 
         let writes = batch(&effects);
         let (_, key, _) = (writes.iter())
-            .find(|(space, ..)| space == IMPORTED_OBJECT_KEYSPACE)
+            .find(|(space, ..)| *space == IMPORTED_OBJECT_KEYSPACE)
             .expect("the import row");
         assert_eq!(key, &object_key(IMPORT, &plain.path));
         let (_, _, moved) = (writes.iter())
-            .find(|(space, ..)| space == BLOB_VERSIONS_KEYSPACE)
+            .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE)
             .unwrap();
         let moved = BlobVersion::from_bytes(moved).unwrap();
         assert_eq!(moved.location_key().unwrap().backend, storage());
@@ -1822,7 +1822,7 @@ mod moving {
         let effects = operation.next(read_result(Some(version.to_bytes().unwrap())));
         let effects = answer_target(&mut operation, effects, Some(old.to_bytes().unwrap()));
 
-        let spaces: Vec<&str> = batch(&effects).iter().map(|(s, ..)| s.as_str()).collect();
+        let spaces: Vec<&str> = batch(&effects).iter().map(|(s, ..)| *s).collect();
         assert_eq!(spaces, [IMPORTED_OBJECT_KEYSPACE, BLOB_VERSIONS_KEYSPACE]);
     }
 
@@ -1982,7 +1982,7 @@ mod moving {
     /// Drives a rename to its publication rows.
     fn renamed(
         source: (Option<&[u8]>, Option<&str>),
-    ) -> (Vec<(String, Key, Value)>, PlainPath, BackendLocation) {
+    ) -> (Vec<(&'static str, Key, Value)>, PlainPath, BackendLocation) {
         let (version, old) = prefixed();
         let (mut operation, plain) = renaming(&version, &old, source);
         operation.next(plain_written(&plain)).unwrap();
@@ -1997,7 +1997,7 @@ mod moving {
     fn renames_linked_file() {
         // The version names the new file; the old one goes only through the cleanup queue.
         let (writes, plain, old) = renamed((Some(b"v1"), Some("e1")));
-        let find = |space: &str| writes.iter().find(|(found, ..)| found == space).unwrap();
+        let find = |space: &str| writes.iter().find(|(found, ..)| *found == space).unwrap();
         let moved = BlobVersion::from_bytes(&find(BLOB_VERSIONS_KEYSPACE).2).unwrap();
         let encoding = EncodingClass::Plain {
             location: plain.ulid,
@@ -2023,10 +2023,10 @@ mod moving {
         );
         assert_eq!(version_id, Ulid::from_bytes([2; 16]));
         // Without a backend version the old file goes only while its recorded ETag holds.
-        let release = |writes: &[(String, Key, Value)]| {
+        let release = |writes: &[(&'static str, Key, Value)]| {
             let found = writes
                 .iter()
-                .find(|(space, ..)| space == BLOB_CLEANUP_KEYSPACE);
+                .find(|(space, ..)| *space == BLOB_CLEANUP_KEYSPACE);
             found.map(|(.., work)| BlobCleanupWork::from_bytes(work).unwrap())
         };
         for source in [None, Some(&b"null"[..])] {
@@ -2042,7 +2042,7 @@ mod moving {
         assert!(
             writes
                 .iter()
-                .any(|(space, ..)| space == BLOB_VERSIONS_KEYSPACE)
+                .any(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE)
         );
     }
 

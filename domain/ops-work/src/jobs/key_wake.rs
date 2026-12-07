@@ -369,7 +369,7 @@ mod tests {
         drive(register, &context).await.unwrap();
         // A pending row that cannot be decoded makes promotion fail.
         let corrupt = StorageEffect::Write {
-            key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+            key_space: PENDING_LOCATION_KEYSPACE,
             key: ByteView::from(b"archive".to_vec()),
             value: ByteView::from(b"corrupt".to_vec()),
             txn_id: None,
@@ -531,22 +531,22 @@ mod tests {
         );
         let writes = vec![
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 ByteView::from(version_key.to_bytes().unwrap()),
                 ByteView::from(version.to_bytes().unwrap()),
             ),
             (
-                PATHS_INDEX_KEYSPACE.to_string(),
+                PATHS_INDEX_KEYSPACE,
                 ByteView::from(alias.to_bytes().unwrap()),
                 ByteView::from(Vec::new()),
             ),
             (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 ByteView::from(b"sealed".to_vec()),
                 ByteView::from(settings.to_bytes().unwrap()),
             ),
             (
-                BLOB_LOCATIONS_KEYSPACE.to_string(),
+                BLOB_LOCATIONS_KEYSPACE,
                 ByteView::from(row.to_bytes()),
                 ByteView::from(location.to_bytes().unwrap()),
             ),
@@ -576,7 +576,7 @@ mod tests {
                 format!("old-{version}"),
             );
             let effect = StorageEffect::Write {
-                key_space: PATHS_INDEX_KEYSPACE.to_string(),
+                key_space: PATHS_INDEX_KEYSPACE,
                 key: decoy.to_bytes().unwrap().into(),
                 value: Vec::new().into(),
                 txn_id: None,

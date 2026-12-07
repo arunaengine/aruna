@@ -144,7 +144,7 @@ async fn foreign_writer_ignored() {
     forged.stamp.node_id = iroh::SecretKey::from_bytes(&[8; 32]).public();
     forged.stamp.write_id = Ulid::from_bytes([42; 16]);
     let write = StorageEffect::Write {
-        key_space: OWNER_SECRETS_KEYSPACE.to_string(),
+        key_space: OWNER_SECRETS_KEYSPACE,
         key: forged.key().into(),
         value: forged.to_bytes().unwrap().into(),
         txn_id: None,
@@ -167,7 +167,7 @@ async fn readback_audits_first() {
     let opened = open_value(&key, &actor().realm_id, &entry).unwrap();
     assert_eq!(SecretFields::decode(&opened).unwrap(), token("canary-5b71"));
     let audit = StorageEffect::Iter {
-        key_space: ADMIN_AUDIT_KEYSPACE.to_string(),
+        key_space: ADMIN_AUDIT_KEYSPACE,
         prefix: Some(audit_prefix(AuditIndex::User(actor().user_id)).into()),
         start: None,
         limit: 10,
@@ -302,7 +302,7 @@ async fn group_widening_notified() {
     let auth =
         GroupAuthorizationDocument::default_group_doc(actor().user_id, actor().realm_id, group_id);
     let write = StorageEffect::Write {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         key: group_id.to_bytes().to_vec().into(),
         value: auth.to_bytes(&actor()).unwrap().into(),
         txn_id: None,
@@ -341,7 +341,7 @@ async fn group_widening_notified() {
     };
     run(&ctx, group(), change, false, 10).await.unwrap();
     let iter = StorageEffect::Iter {
-        key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+        key_space: NOTIFICATION_OUTBOX_KEYSPACE,
         prefix: None,
         start: None,
         limit: 10,

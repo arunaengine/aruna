@@ -111,7 +111,7 @@ mod tests {
         txn_id: Option<TxnId>,
     ) -> Result<Effect, ConversionError> {
         Ok(Effect::Storage(StorageEffect::Write {
-            key_space: METADATA_INDEX_KEYSPACE.to_string(),
+            key_space: METADATA_INDEX_KEYSPACE,
             key: metadata_registry_key(record.group_id, record.document_id),
             value: postcard::to_allocvec(record)?.into(),
             txn_id,

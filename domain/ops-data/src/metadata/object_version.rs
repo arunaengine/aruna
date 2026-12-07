@@ -71,7 +71,7 @@ impl ObjectVersionOperation {
         let row = VersionKey::new(&self.bucket, &self.key, version_id)
             .to_bytes()
             .map_err(ObjectVersionError::Key)?;
-        let read = vec![(BLOB_VERSIONS_KEYSPACE.to_string(), row.into())];
+        let read = vec![(BLOB_VERSIONS_KEYSPACE, row.into())];
         Ok(Next::Call(IoCall::Read(read)))
     }
 }
@@ -87,7 +87,7 @@ impl Operation for ObjectVersionOperation {
         let head = BlobHeadKey::new(&self.bucket, &self.key)
             .to_bytes()
             .map_err(ObjectVersionError::Key)?;
-        let read = vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())];
+        let read = vec![(BLOB_HEAD_KEYSPACE, head.into())];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -131,20 +131,14 @@ mod call_tests {
 
     fn head_call() -> Next<ObjectVersion> {
         let head = BlobHeadKey::new(BUCKET, KEY).to_bytes().unwrap();
-        Next::Call(IoCall::Read(vec![(
-            BLOB_HEAD_KEYSPACE.to_string(),
-            head.into(),
-        )]))
+        Next::Call(IoCall::Read(vec![(BLOB_HEAD_KEYSPACE, head.into())]))
     }
 
     fn version_call() -> Next<ObjectVersion> {
         let row = VersionKey::new(BUCKET, KEY, version_id())
             .to_bytes()
             .unwrap();
-        Next::Call(IoCall::Read(vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
-            row.into(),
-        )]))
+        Next::Call(IoCall::Read(vec![(BLOB_VERSIONS_KEYSPACE, row.into())]))
     }
 
     fn value(bytes: Vec<u8>) -> IoResult {

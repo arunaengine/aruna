@@ -99,7 +99,7 @@ async fn read_replication_cursor(
     storage: &StorageHandle,
 ) -> Result<ReplicationScanCursor, BlobQueueError> {
     let read = StorageEffect::Read {
-        key_space: NODE_STATE_KEYSPACE.to_string(),
+        key_space: NODE_STATE_KEYSPACE,
         key: REPLICATION_CURSOR_KEY.to_vec().into(),
         txn_id: None,
     };
@@ -138,7 +138,11 @@ async fn read_job_relationships(
 
 async fn write_rows(
     storage: &StorageHandle,
-    writes: Vec<(String, aruna_core::types::Key, aruna_core::types::Value)>,
+    writes: Vec<(
+        &'static str,
+        aruna_core::types::Key,
+        aruna_core::types::Value,
+    )>,
 ) -> Result<(), BlobQueueError> {
     let write = StorageEffect::BatchWrite {
         writes,
@@ -348,7 +352,7 @@ fn queued_prefixes_match() {
 async fn read_jobs(storage: &StorageHandle) -> Vec<(Vec<u8>, BlobJobRecord)> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REPLICATION_JOB_KEYSPACE.to_string(),
+            key_space: REPLICATION_JOB_KEYSPACE,
             prefix: None,
             start: None,
             limit: REPLICATION_RELATIONSHIP_LIMIT,
@@ -371,13 +375,13 @@ async fn read_jobs(storage: &StorageHandle) -> Vec<(Vec<u8>, BlobJobRecord)> {
 
 async fn write_queue_record(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) {
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: aruna_core::types::Value::from(key),
             value: aruna_core::types::Value::from(value),
             txn_id: None,
@@ -423,7 +427,7 @@ async fn write_bucket(storage: &StorageHandle, bucket: &str) {
     };
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             value: info.to_bytes().expect("bucket info serializes").into(),
             txn_id: None,
@@ -570,7 +574,7 @@ async fn write_relationship(storage: &StorageHandle, relationship: &SyncRelation
     let bucket = relationship.source.bucket().unwrap();
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: RELATIONSHIP_OUT_KEYSPACE.to_string(),
+            key_space: RELATIONSHIP_OUT_KEYSPACE,
             key: sync_relationship_key(bucket, relationship.id).into(),
             value: relationship.to_bytes().unwrap().into(),
             txn_id: None,
@@ -586,7 +590,7 @@ async fn write_inbound(storage: &StorageHandle, relationship: &SyncRelationship)
     let bucket = relationship.target.bucket().unwrap();
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: RELATIONSHIP_IN_KEYSPACE.to_string(),
+            key_space: RELATIONSHIP_IN_KEYSPACE,
             key: sync_relationship_key(bucket, relationship.id).into(),
             value: relationship.to_bytes().unwrap().into(),
             txn_id: None,
@@ -614,7 +618,7 @@ async fn write_materialized_version(
     );
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(bucket, key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -651,7 +655,7 @@ async fn write_live_obligation(storage: &StorageHandle, version_id: Ulid) {
 async fn read_obligations(storage: &StorageHandle) -> Vec<LiveObligationRecord> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            key_space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: None,
             start: None,
             limit: 16,
@@ -1008,7 +1012,7 @@ fn job_carries_consent() {
     let Ok(Next::Call(IoCall::Write(rows))) = &turn else {
         panic!("expected the job write, got {turn:?}")
     };
-    let spaces: Vec<_> = rows.iter().map(|row| row.0.as_str()).collect();
+    let spaces: Vec<_> = rows.iter().map(|row| row.0).collect();
     assert_eq!(
         spaces,
         [
@@ -2164,7 +2168,7 @@ async fn relationship_page_caps() {
         .map(|id| {
             let relationship = relationship(id, 2, None, true);
             (
-                RELATIONSHIP_OUT_KEYSPACE.to_string(),
+                RELATIONSHIP_OUT_KEYSPACE,
                 sync_relationship_key("bucket", relationship.id).into(),
                 relationship.to_bytes().unwrap().into(),
             )
@@ -2629,7 +2633,7 @@ async fn write_obligations(storage: &StorageHandle, keys: impl Iterator<Item = S
 
 async fn obligation_keys(storage: &StorageHandle) -> Vec<String> {
     let iter = StorageEffect::Iter {
-        key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+        key_space: REPLICATION_OBLIGATION_KEYSPACE,
         prefix: None,
         start: None,
         limit: 2 * OBLIGATION_BATCH_SIZE,
@@ -2713,7 +2717,7 @@ async fn idle_obligations_retired() {
     assert!(storage.snapshot_metrics().requests_total - before < 16);
     let remaining = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            key_space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1,
@@ -2789,7 +2793,7 @@ async fn retire_keeps_retries() {
     assert_eq!(attempts, [3, 0, 2], "retrying jobs a and c are kept");
     let remaining = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            key_space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: None,
             start: None,
             limit: 8,

@@ -88,7 +88,7 @@ impl ListJoinOperation {
             })
         });
         let scan = Effect::Storage(StorageEffect::Iter {
-            key_space: DOCUMENT_STATE_KEYSPACE.into(),
+            key_space: DOCUMENT_STATE_KEYSPACE,
             prefix: Some(prefix),
             start,
             limit: 64,

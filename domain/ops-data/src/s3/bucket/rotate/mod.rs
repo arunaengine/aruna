@@ -352,8 +352,8 @@ impl ChangeEncryptionOperation {
         };
         let bucket: Key = self.input.bucket.as_bytes().to_vec().into();
         let reads = vec![
-            (BUCKET_KEY_KEYSPACE.to_string(), active.key().into()),
-            (TRANSITION_KEYSPACE.to_string(), bucket),
+            (BUCKET_KEY_KEYSPACE, active.key().into()),
+            (TRANSITION_KEYSPACE, bucket),
         ];
         self.call(ChangeState::ReadKey, IoCall::Read(reads))
     }
@@ -465,7 +465,7 @@ impl ChangeEncryptionOperation {
             return self.write_vault();
         }
         let key = group_bucket_key(self.input.group_id, &self.input.bucket);
-        let delete = vec![(GROUP_ENCRYPTED_KEYSPACE.to_string(), key)];
+        let delete = vec![(GROUP_ENCRYPTED_KEYSPACE, key)];
         self.call(ChangeState::DeleteIndex, IoCall::Delete(delete))
     }
 

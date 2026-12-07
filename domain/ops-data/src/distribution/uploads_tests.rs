@@ -46,7 +46,7 @@ async fn upload(handle: &StorageHandle, key: &str, seed: u8, status: MultipartUp
         encryption: None,
     };
     let write = StorageEffect::Write {
-        key_space: UPLOAD_KEYSPACE.to_string(),
+        key_space: UPLOAD_KEYSPACE,
         key: id(seed).to_bytes().to_vec().into(),
         value: record.to_bytes().unwrap().into(),
         txn_id: None,

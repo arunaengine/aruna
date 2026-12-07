@@ -649,7 +649,7 @@ async fn has_entry(node: &TestNode, key: Vec<u8>) -> TestResult<bool> {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            key_space: PENDING_PROJECTION_KEYSPACE,
             key: key.into(),
             txn_id: None,
         }))
@@ -662,7 +662,7 @@ async fn has_entry(node: &TestNode, key: Vec<u8>) -> TestResult<bool> {
 
 async fn write_entry(
     node: &TestNode,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) -> TestResult<()> {
@@ -670,7 +670,7 @@ async fn write_entry(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchWrite {
-            writes: vec![(key_space.to_string(), key.into(), value.into())],
+            writes: vec![(key_space, key.into(), value.into())],
             txn_id: None,
         }))
         .await

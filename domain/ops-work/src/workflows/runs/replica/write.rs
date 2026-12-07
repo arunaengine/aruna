@@ -35,16 +35,16 @@ use crate::workflows::CatalogError;
 pub(super) struct CommitState {
     transfer: u64,
     tools: Vec<(String, String)>,
-    writes: Vec<(String, Key, ByteView)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, ByteView)>,
+    deletes: Vec<(&'static str, Key)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct StageScan {
     transfer: u64,
     clear_all: bool,
-    writes: Vec<(String, Key, ByteView)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, ByteView)>,
+    deletes: Vec<(&'static str, Key)>,
     seen: Vec<(u64, u8, Key, Option<u64>)>,
 }
 
@@ -53,7 +53,7 @@ pub(super) enum WriteStep {
     Read,
     ReadTools(Box<CommitState>),
     ScanStage(Box<StageScan>),
-    Write(Vec<(String, Key)>),
+    Write(Vec<(&'static str, Key)>),
     Delete,
 }
 
@@ -80,7 +80,7 @@ impl WriteReplicaOperation {
         let prefix = stage_prefix(self.run.run_id, self.peer);
         self.step = WriteStep::ScanStage(Box::new(scan));
         Ok(Next::Call(IoCall::Page {
-            space: RUN_LOG_KEYSPACE.to_string(),
+            space: RUN_LOG_KEYSPACE,
             prefix,
             after,
             limit: CLEANUP_ROWS,
@@ -89,8 +89,8 @@ impl WriteReplicaOperation {
 
     fn emit_writes(
         &mut self,
-        writes: Vec<(String, Key, ByteView)>,
-        mut deletes: Vec<(String, Key)>,
+        writes: Vec<(&'static str, Key, ByteView)>,
+        mut deletes: Vec<(&'static str, Key)>,
     ) -> Result<Next<u32>, CatalogError> {
         deletes.sort();
         deletes.dedup();
@@ -106,7 +106,7 @@ impl WriteReplicaOperation {
     }
 
     fn finish_stage(&mut self, mut scan: StageScan) -> Result<Next<u32>, CatalogError> {
-        let space = RUN_LOG_KEYSPACE.to_string();
+        let space = RUN_LOG_KEYSPACE;
         if !scan.clear_all {
             let mut groups: BTreeMap<u64, (u64, Vec<Key>)> = BTreeMap::new();
             for (transfer, tag, key, ts) in scan.seen {
@@ -123,7 +123,7 @@ impl WriteReplicaOperation {
                 let expired = stamp == 0 || self.now_ms.saturating_sub(stamp) >= STALE_STAGE_MS;
                 if expired {
                     for key in keys {
-                        scan.deletes.push((space.clone(), key));
+                        scan.deletes.push((space, key));
                     }
                 } else {
                     active.push((stamp, transfer, keys));
@@ -134,7 +134,7 @@ impl WriteReplicaOperation {
                 let drop_count = active.len() - MAX_PRIOR_TRANSFERS;
                 for (_, _, keys) in active.into_iter().take(drop_count) {
                     for key in keys {
-                        scan.deletes.push((space.clone(), key));
+                        scan.deletes.push((space, key));
                     }
                 }
             }
@@ -171,37 +171,37 @@ impl Operation for WriteReplicaOperation {
             return Err(CatalogError::Forbidden);
         }
         let mut reads = vec![
-            (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(run_id)),
-            (RUN_LOG_KEYSPACE.to_string(), head_key(run_id)),
-            (WORKFLOW_KEYSPACE.to_string(), wf_key),
-            (WORKFLOW_VERSION_KEYSPACE.to_string(), ver_key.clone()),
-            (WORKFLOW_SOURCE_KEYSPACE.to_string(), ver_key),
+            (WORKFLOW_RUN_KEYSPACE, run_key(run_id)),
+            (RUN_LOG_KEYSPACE, head_key(run_id)),
+            (WORKFLOW_KEYSPACE, wf_key),
+            (WORKFLOW_VERSION_KEYSPACE, ver_key.clone()),
+            (WORKFLOW_SOURCE_KEYSPACE, ver_key),
         ];
         if transfer != 0 {
             reads.push((
-                RUN_LOG_KEYSPACE.to_string(),
+                RUN_LOG_KEYSPACE,
                 staged_key(run_id, self.peer, transfer, ChunkKind::Workflow),
             ));
             reads.push((
-                RUN_LOG_KEYSPACE.to_string(),
+                RUN_LOG_KEYSPACE,
                 staged_key(run_id, self.peer, transfer, ChunkKind::Version),
             ));
             reads.push((
-                RUN_LOG_KEYSPACE.to_string(),
+                RUN_LOG_KEYSPACE,
                 staged_key(run_id, self.peer, transfer, ChunkKind::Source),
             ));
             reads.push((
-                RUN_LOG_KEYSPACE.to_string(),
+                RUN_LOG_KEYSPACE,
                 staged_tools_key(run_id, self.peer, transfer),
             ));
             reads.push((
-                RUN_LOG_KEYSPACE.to_string(),
+                RUN_LOG_KEYSPACE,
                 stage_meta_key(run_id, self.peer, transfer),
             ));
         }
         for index in 0..self.pages.len() {
             let number = self.first_page + index as u32;
-            reads.push((RUN_LOG_KEYSPACE.to_string(), page_key(run_id, number)));
+            reads.push((RUN_LOG_KEYSPACE, page_key(run_id, number)));
         }
         if let Some(replicated) = &self.workflow {
             for tool_bytes in &replicated.tools {
@@ -212,7 +212,7 @@ impl Operation for WriteReplicaOperation {
                 }
                 if replicated.more {
                     reads.push((
-                        RUN_LOG_KEYSPACE.to_string(),
+                        RUN_LOG_KEYSPACE,
                         staged_key(
                             run_id,
                             self.peer,
@@ -222,7 +222,7 @@ impl Operation for WriteReplicaOperation {
                     ));
                 } else {
                     reads.push((
-                        WORKFLOW_TOOL_KEYSPACE.to_string(),
+                        WORKFLOW_TOOL_KEYSPACE,
                         tool_key(&tool.tool_id, &tool.version, tool.group_id),
                     ));
                 }
@@ -243,7 +243,7 @@ impl Operation for WriteReplicaOperation {
                     }
                     for prior in 0..chunk.index {
                         reads.push((
-                            RUN_LOG_KEYSPACE.to_string(),
+                            RUN_LOG_KEYSPACE,
                             chunk_key(run_id, self.peer, transfer, target, prior),
                         ));
                     }
@@ -251,7 +251,7 @@ impl Operation for WriteReplicaOperation {
                         ChunkKind::Tool(id, version) => {
                             if replicated.more {
                                 reads.push((
-                                    RUN_LOG_KEYSPACE.to_string(),
+                                    RUN_LOG_KEYSPACE,
                                     staged_key(
                                         run_id,
                                         self.peer,
@@ -261,13 +261,13 @@ impl Operation for WriteReplicaOperation {
                                 ));
                             } else {
                                 reads.push((
-                                    WORKFLOW_TOOL_KEYSPACE.to_string(),
+                                    WORKFLOW_TOOL_KEYSPACE,
                                     tool_key(id, version, self.run.group_id),
                                 ));
                             }
                         }
                         ChunkKind::Page(number) => {
-                            reads.push((RUN_LOG_KEYSPACE.to_string(), page_key(run_id, *number)));
+                            reads.push((RUN_LOG_KEYSPACE, page_key(run_id, *number)));
                         }
                         ChunkKind::Source
                         | ChunkKind::Run
@@ -294,7 +294,7 @@ impl Operation for WriteReplicaOperation {
                     let prior = commit
                         .writes
                         .iter()
-                        .position(|(ks, k, _)| ks == WORKFLOW_TOOL_KEYSPACE && *k == expected);
+                        .position(|(ks, k, _)| *ks == WORKFLOW_TOOL_KEYSPACE && *k == expected);
                     let base = prior
                         .map(|idx| commit.writes[idx].2.as_ref())
                         .or(existing.as_deref());
@@ -305,11 +305,7 @@ impl Operation for WriteReplicaOperation {
                         match prior {
                             Some(idx) => commit.writes[idx].2 = value,
                             None => {
-                                commit.writes.push((
-                                    WORKFLOW_TOOL_KEYSPACE.to_string(),
-                                    key,
-                                    value,
-                                ));
+                                commit.writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
                             }
                         }
                     }
@@ -327,10 +323,10 @@ impl Operation for WriteReplicaOperation {
             }
             WriteStep::ScanStage(mut scan) => {
                 let (rows, next) = result.page()?;
-                let space = RUN_LOG_KEYSPACE.to_string();
+                let space = RUN_LOG_KEYSPACE;
                 for (key, value) in rows {
                     if scan.clear_all {
-                        scan.deletes.push((space.clone(), key));
+                        scan.deletes.push((space, key));
                         continue;
                     }
                     let Some((row_transfer, tag)) =
@@ -415,13 +411,13 @@ impl Operation for WriteReplicaOperation {
         let mut assembled_run: Option<WorkflowRunRecord> = None;
         let run_id = self.run.run_id;
         let peer = self.peer;
-        let space = RUN_LOG_KEYSPACE.to_string();
+        let space = RUN_LOG_KEYSPACE;
         let wf_key = workflow_key(self.run.workflow_id);
         let ver_key = version_key(self.run.workflow_id, self.run.version);
         let store_workflow = |bytes: &[u8],
                               wf_row: Option<&[u8]>,
                               run: &WorkflowRunRecord,
-                              writes: &mut Vec<(String, Key, ByteView)>|
+                              writes: &mut Vec<(&'static str, Key, ByteView)>|
          -> Result<(), CatalogError> {
             let mut wf = WorkflowRecord::from_bytes(bytes).map_err(|_| CatalogError::Forbidden)?;
             if wf.workflow_id != run.workflow_id || wf.group_id != run.group_id {
@@ -438,7 +434,7 @@ impl Operation for WriteReplicaOperation {
                     if existing.version_count < min_count {
                         existing.version_count = min_count;
                         writes.push((
-                            WORKFLOW_KEYSPACE.to_string(),
+                            WORKFLOW_KEYSPACE,
                             wf_key.clone(),
                             ByteView::from(existing.to_bytes()?),
                         ));
@@ -447,7 +443,7 @@ impl Operation for WriteReplicaOperation {
                 None => {
                     wf.version_count = min_count;
                     writes.push((
-                        WORKFLOW_KEYSPACE.to_string(),
+                        WORKFLOW_KEYSPACE,
                         wf_key.clone(),
                         ByteView::from(wf.to_bytes()?),
                     ));
@@ -473,7 +469,7 @@ impl Operation for WriteReplicaOperation {
                             .map_err(|_| CatalogError::Forbidden)?;
                         let pair = (tool.tool_id, tool.version);
                         writes.push((
-                            space.clone(),
+                            space,
                             staged_key(
                                 run_id,
                                 peer,
@@ -487,7 +483,7 @@ impl Operation for WriteReplicaOperation {
                             index_dirty = true;
                         }
                     } else {
-                        writes.push((WORKFLOW_TOOL_KEYSPACE.to_string(), key, value));
+                        writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
                     }
                 }
             }
@@ -495,7 +491,7 @@ impl Operation for WriteReplicaOperation {
                 let target = chunk_target(&chunk.kind);
                 if chunk.index + 1 < chunk.total {
                     writes.push((
-                        space.clone(),
+                        space,
                         chunk_key(run_id, peer, transfer, target, chunk.index),
                         ByteView::from(chunk.data),
                     ));
@@ -505,10 +501,7 @@ impl Operation for WriteReplicaOperation {
                 for prior in 0..chunk.index {
                     let part = values.next().flatten().ok_or(CatalogError::NotFound)?;
                     assembled.extend_from_slice(&part);
-                    deletes.push((
-                        space.clone(),
-                        chunk_key(run_id, peer, transfer, target, prior),
-                    ));
+                    deletes.push((space, chunk_key(run_id, peer, transfer, target, prior)));
                 }
                 assembled.extend_from_slice(&chunk.data);
                 match chunk.kind {
@@ -523,7 +516,7 @@ impl Operation for WriteReplicaOperation {
                                 return Err(CatalogError::Forbidden);
                             }
                             writes.push((
-                                space.clone(),
+                                space,
                                 staged_key(run_id, peer, transfer, ChunkKind::Source),
                                 ByteView::from(assembled),
                             ));
@@ -550,7 +543,7 @@ impl Operation for WriteReplicaOperation {
                                 return Err(CatalogError::Forbidden);
                             }
                             writes.push((
-                                space.clone(),
+                                space,
                                 staged_key(run_id, peer, transfer, ChunkKind::Workflow),
                                 ByteView::from(assembled),
                             ));
@@ -577,7 +570,7 @@ impl Operation for WriteReplicaOperation {
                                 return Err(CatalogError::Forbidden);
                             }
                             writes.push((
-                                space.clone(),
+                                space,
                                 staged_key(run_id, peer, transfer, ChunkKind::Version),
                                 ByteView::from(assembled),
                             ));
@@ -618,7 +611,7 @@ impl Operation for WriteReplicaOperation {
                             if more {
                                 let pair = (id, version);
                                 writes.push((
-                                    space.clone(),
+                                    space,
                                     staged_key(
                                         run_id,
                                         peer,
@@ -632,7 +625,7 @@ impl Operation for WriteReplicaOperation {
                                     index_dirty = true;
                                 }
                             } else {
-                                writes.push((WORKFLOW_TOOL_KEYSPACE.to_string(), key, value));
+                                writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
                             }
                         }
                     }
@@ -666,7 +659,7 @@ impl Operation for WriteReplicaOperation {
                                 }
                             }
                             writes.push((
-                                space.clone(),
+                                space,
                                 page_key(run_id, number),
                                 ByteView::from(assembled),
                             ));
@@ -698,7 +691,7 @@ impl Operation for WriteReplicaOperation {
         if more {
             let stamp = self.now_ms.max(1);
             writes.push((
-                space.clone(),
+                space,
                 stage_meta_key(run_id, peer, transfer),
                 ByteView::from(stamp.to_be_bytes().to_vec()),
             ));
@@ -706,7 +699,7 @@ impl Operation for WriteReplicaOperation {
                 let encoded = postcard::to_allocvec(&staged_index)
                     .map_err(|error| CatalogError::Storage(error.to_string()))?;
                 writes.push((
-                    space.clone(),
+                    space,
                     staged_tools_key(run_id, peer, transfer),
                     ByteView::from(encoded),
                 ));
@@ -782,7 +775,7 @@ impl Operation for WriteReplicaOperation {
                 }
                 if ver_row.is_none() {
                     writes.push((
-                        WORKFLOW_VERSION_KEYSPACE.to_string(),
+                        WORKFLOW_VERSION_KEYSPACE,
                         ver_key.clone(),
                         ByteView::from(bytes),
                     ));
@@ -795,22 +788,14 @@ impl Operation for WriteReplicaOperation {
                     return Err(CatalogError::Forbidden);
                 }
                 if src_row.is_none() {
-                    writes.push((
-                        WORKFLOW_SOURCE_KEYSPACE.to_string(),
-                        ver_key,
-                        ByteView::from(bytes),
-                    ));
+                    writes.push((WORKFLOW_SOURCE_KEYSPACE, ver_key, ByteView::from(bytes)));
                 }
             }
             if let Some(full) = assembled_run {
                 if stored.as_ref().is_none_or(|old| !keep_stored(old, &full)) {
                     writes.push(run_row(&full)?);
                     if let Some(index_key) = full.visitor_index_key() {
-                        writes.push((
-                            APPLETS_KEYSPACE.to_string(),
-                            index_key,
-                            ByteView::from(Vec::new()),
-                        ));
+                        writes.push((APPLETS_KEYSPACE, index_key, ByteView::from(Vec::new())));
                     }
                 }
             } else if stub {
@@ -823,11 +808,7 @@ impl Operation for WriteReplicaOperation {
             {
                 writes.push(run_row(&self.run)?);
                 if let Some(index_key) = self.run.visitor_index_key() {
-                    writes.push((
-                        APPLETS_KEYSPACE.to_string(),
-                        index_key,
-                        ByteView::from(Vec::new()),
-                    ));
+                    writes.push((APPLETS_KEYSPACE, index_key, ByteView::from(Vec::new())));
                 }
             }
             for (index, (bytes, existing)) in self.pages.iter().zip(page_rows).enumerate() {
@@ -855,16 +836,12 @@ impl Operation for WriteReplicaOperation {
                     }
                 }
                 writes.push((
-                    space.clone(),
+                    space,
                     page_key(run_id, number),
                     ByteView::from(bytes.clone()),
                 ));
             }
-            writes.push((
-                space.clone(),
-                head_key(run_id),
-                ByteView::from(head.to_bytes()?),
-            ));
+            writes.push((space, head_key(run_id), ByteView::from(head.to_bytes()?)));
             self.kept = head.pages;
             if !staged_index.is_empty() {
                 let mut tool_reads = Vec::with_capacity(staged_index.len() * 2);
@@ -875,9 +852,9 @@ impl Operation for WriteReplicaOperation {
                         transfer,
                         ChunkKind::Tool(id.clone(), version.clone()),
                     );
-                    tool_reads.push((space.clone(), key));
+                    tool_reads.push((space, key));
                     tool_reads.push((
-                        WORKFLOW_TOOL_KEYSPACE.to_string(),
+                        WORKFLOW_TOOL_KEYSPACE,
                         tool_key(id, version, self.run.group_id),
                     ));
                 }

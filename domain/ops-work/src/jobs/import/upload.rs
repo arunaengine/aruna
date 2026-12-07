@@ -147,7 +147,7 @@ impl CreateRoCrateOperation {
         let value = postcard::to_allocvec(&record)
             .map_err(|error| CreateRoCrateError::Invalid(error.to_string()))?;
         let row = (
-            ROCRATE_UPLOAD_KEYSPACE.to_string(),
+            ROCRATE_UPLOAD_KEYSPACE,
             upload_key(self.upload_id),
             ByteView::from(value),
         );
@@ -194,7 +194,7 @@ impl Operation for CreateRoCrateOperation {
             return Vec::new();
         };
         let mut calls = vec![IoCall::Delete(vec![(
-            ROCRATE_UPLOAD_KEYSPACE.to_string(),
+            ROCRATE_UPLOAD_KEYSPACE,
             upload_key(self.upload_id),
         )])];
         let obligation = RoCrateUploadCleanup {
@@ -203,7 +203,7 @@ impl Operation for CreateRoCrateOperation {
         };
         if let Ok(value) = obligation.to_bytes() {
             calls.push(IoCall::Write(vec![(
-                UPLOAD_CLEANUP_KEYSPACE.to_string(),
+                UPLOAD_CLEANUP_KEYSPACE,
                 upload_key(self.upload_id),
                 ByteView::from(value),
             )]));
@@ -255,10 +255,7 @@ impl Operation for ClaimUploadOperation {
     }
 
     fn first(&mut self) -> Result<Next<RoCrateUploadRecord>, UploadClaimError> {
-        let row = (
-            ROCRATE_UPLOAD_KEYSPACE.to_string(),
-            upload_key(self.upload_id),
-        );
+        let row = (ROCRATE_UPLOAD_KEYSPACE, upload_key(self.upload_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -275,11 +272,7 @@ impl Operation for ClaimUploadOperation {
             return Ok(Next::Done(record));
         }
         let value = ByteView::from(postcard::to_allocvec(&record).map_err(invalid)?);
-        let row = (
-            ROCRATE_UPLOAD_KEYSPACE.to_string(),
-            upload_key(self.upload_id),
-            value,
-        );
+        let row = (ROCRATE_UPLOAD_KEYSPACE, upload_key(self.upload_id), value);
         self.claimed = Some(record);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -727,10 +720,7 @@ pub(crate) mod tests {
         );
 
         let record = upload_record(owner, upload_id, 10);
-        let key = (
-            ROCRATE_UPLOAD_KEYSPACE.to_string(),
-            upload_key(upload_id).to_vec(),
-        );
+        let key = (ROCRATE_UPLOAD_KEYSPACE, upload_key(upload_id).to_vec());
         rows.insert(key.clone(), postcard::to_allocvec(&record).unwrap());
         let claim = ClaimUploadOperation::new(upload_id, owner, job_id, 5);
         let claimed = run_in_memory(claim, &mut rows).expect("claimed");

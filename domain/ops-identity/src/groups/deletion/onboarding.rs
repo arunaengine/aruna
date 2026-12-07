@@ -25,7 +25,7 @@ enum State {
 pub(super) struct InstallOperation {
     record: GroupDeleteRecord,
     state: State,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
 }
 
 impl InstallOperation {
@@ -106,20 +106,17 @@ impl Operation for InstallOperation {
         }
         let group_id = self.record.plan.group_id;
         Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_DELETE_KEYSPACE, group_id.to_bytes().into()),
             (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                group_id.to_bytes().into(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
+                DOCUMENT_STATE_KEYSPACE,
                 reducer_state_key(&AdminDocumentTarget::Group { group_id }),
             ),
             (
-                GROUP_DELETE_KEYSPACE.to_string(),
+                GROUP_DELETE_KEYSPACE,
                 self.record.plan.cancelled_key().into(),
             ),
             (
-                GROUP_DELETE_KEYSPACE.to_string(),
+                GROUP_DELETE_KEYSPACE,
                 MembershipFence::key(self.record.plan.realm_id),
             ),
         ])))

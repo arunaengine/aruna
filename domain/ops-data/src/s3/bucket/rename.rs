@@ -48,14 +48,14 @@ pub const MAX_RENAME_KEYS: usize = 1000;
 const PAGE: usize = 256;
 
 /// Rows deleted under the old keys and rows written under the new ones.
-type RowMoves = (Vec<(String, Key)>, Vec<(String, Key, Value)>);
+type RowMoves = (Vec<(&'static str, Key)>, Vec<(&'static str, Key, Value)>);
 
 /// Release rows verified before an applied rename, plus every `(key, version_id)` pair
 /// checked against those releases. Without this fence, an applied rename proceeds only when
 /// the bucket has no release marker row.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RenameReleaseFence {
-    pub guards: Vec<(String, Key, Option<Value>)>,
+    pub guards: Vec<(&'static str, Key, Option<Value>)>,
     pub checked: BTreeSet<(String, Ulid)>,
 }
 
@@ -237,7 +237,7 @@ pub struct RenameKeysOperation {
     /// The rows the transaction reads for the linked files of the keys: item, rule and path.
     row_reads: Option<Vec<(usize, usize, String)>>,
     truncated: bool,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     changed_heads: Vec<String>,
     heads_mutated: bool,
     rolled_back: bool,
@@ -352,14 +352,11 @@ impl RenameKeysOperation {
     fn read_bucket(&mut self) -> RenameTurn {
         let name: Key = self.input.bucket.as_bytes().to_vec().into();
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), name.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), name.clone()),
-            (COMPRESSION_MIGRATION_KEYSPACE.to_string(), name.clone()),
-            (
-                PURGE_FENCE_KEYSPACE.to_string(),
-                fence_key(&self.input.bucket),
-            ),
-            (LINKED_JOB_KEYSPACE.to_string(), name),
+            (S3_BUCKET_KEYSPACE, name.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, name.clone()),
+            (COMPRESSION_MIGRATION_KEYSPACE, name.clone()),
+            (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
+            (LINKED_JOB_KEYSPACE, name),
         ];
         self.call(RenameState::Bucket, IoCall::Read(reads))
     }
@@ -441,7 +438,7 @@ impl RenameKeysOperation {
             return self.scans_done();
         };
         let page = IoCall::Page {
-            space: scan.space.to_string(),
+            space: scan.space,
             prefix: scan.prefix.clone().into(),
             after: scan.start.clone(),
             limit: scan.limit,
@@ -557,7 +554,7 @@ impl RenameKeysOperation {
         for found in &self.found {
             for (_, value) in &found.versions {
                 if let Some(key) = BlobVersion::from_bytes(value)?.location_key() {
-                    reads.push((BLOB_LOCATIONS_KEYSPACE.to_string(), key.to_bytes().into()));
+                    reads.push((BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into()));
                 }
             }
         }
@@ -643,7 +640,7 @@ impl RenameKeysOperation {
             .iter()
             .map(|(_, rule, path)| {
                 let key = object_key(self.rules[*rule].import_id, path);
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), key)
+                (IMPORTED_OBJECT_KEYSPACE, key)
             })
             .collect();
         self.row_reads = Some(reads);
@@ -693,7 +690,7 @@ impl RenameKeysOperation {
             .rules
             .iter()
             .filter_map(|rule| rule.last_job)
-            .map(|job_id| (JOB_KEYSPACE.to_string(), job_record_key(job_id)))
+            .map(|job_id| (JOB_KEYSPACE, job_record_key(job_id)))
             .collect();
         if reads.is_empty() {
             return self.read_heads();
@@ -717,8 +714,8 @@ impl RenameKeysOperation {
         for item in &self.items {
             let from_head = BlobHeadKey::new(bucket.clone(), item.from.clone()).to_bytes()?;
             let to_head = BlobHeadKey::new(bucket.clone(), item.to.clone()).to_bytes()?;
-            reads.push((BLOB_HEAD_KEYSPACE.to_string(), Key::from(from_head)));
-            reads.push((BLOB_HEAD_KEYSPACE.to_string(), Key::from(to_head)));
+            reads.push((BLOB_HEAD_KEYSPACE, Key::from(from_head)));
+            reads.push((BLOB_HEAD_KEYSPACE, Key::from(to_head)));
             reads.push(crate::s3::watch_entry(bucket, &item.from)?);
             reads.push(crate::s3::watch_entry(bucket, &item.to)?);
         }
@@ -813,7 +810,7 @@ impl RenameKeysOperation {
         let rows = self.index_rows();
         let mut reads = Vec::with_capacity(rows.len());
         for (_, row) in &rows {
-            reads.push((PATHS_INDEX_KEYSPACE.to_string(), row.to_bytes()?.into()));
+            reads.push((PATHS_INDEX_KEYSPACE, row.to_bytes()?.into()));
         }
         if reads.is_empty() {
             return self.finish_plan();
@@ -878,7 +875,7 @@ impl RenameKeysOperation {
                 return self.start_moves();
             }
             let reads = (fence.guards.iter())
-                .map(|(space, key, _)| (space.clone(), key.clone()))
+                .map(|(space, key, _)| (*space, key.clone()))
                 .collect();
             return self.call(RenameState::Releases, IoCall::Read(reads));
         }
@@ -888,7 +885,7 @@ impl RenameKeysOperation {
             return self.start_moves();
         }
         let marker = release_marker(&self.input.bucket).into();
-        let reads = vec![(BUCKET_RELEASE_KEYSPACE.to_string(), marker)];
+        let reads = vec![(BUCKET_RELEASE_KEYSPACE, marker)];
         self.call(RenameState::Releases, IoCall::Read(reads))
     }
 
@@ -925,7 +922,7 @@ impl RenameKeysOperation {
             if let Some(head) = &found.head {
                 let old = BlobHeadKey::new(bucket.clone(), item.from.clone()).to_bytes()?;
                 let new = BlobHeadKey::new(bucket.clone(), item.to.clone()).to_bytes()?;
-                deletes.push((BLOB_HEAD_KEYSPACE.to_string(), old.into()));
+                deletes.push((BLOB_HEAD_KEYSPACE, old.into()));
                 if found.from_watch {
                     deletes.push(crate::s3::watch_entry(bucket, &item.from)?);
                 }
@@ -938,56 +935,40 @@ impl RenameKeysOperation {
                 let pointer = CurrentVersionPointer::from_bytes(head)?;
                 let life_id = pointer.life_id.map(|_| self.ids.mint(self.now_ms));
                 let value = pointer.with_life(life_id).to_bytes()?;
-                writes.push((BLOB_HEAD_KEYSPACE.to_string(), new.into(), value.into()));
+                writes.push((BLOB_HEAD_KEYSPACE, new.into(), value.into()));
             }
             let moved =
                 |key: &VersionKey| VersionKey::new(bucket.clone(), &item.to, key.version_id);
             for (key, value) in &found.versions {
-                deletes.push((BLOB_VERSIONS_KEYSPACE.to_string(), key.to_bytes()?.into()));
+                deletes.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
                 let new = moved(key).to_bytes()?;
-                writes.push((
-                    BLOB_VERSIONS_KEYSPACE.to_string(),
-                    new.into(),
-                    value.clone(),
-                ));
+                writes.push((BLOB_VERSIONS_KEYSPACE, new.into(), value.clone()));
             }
             for (key, record) in &found.copies {
-                deletes.push((MANAGED_COPY_KEYSPACE.to_string(), key.clone()));
+                deletes.push((MANAGED_COPY_KEYSPACE, key.clone()));
                 let record = ManagedCopyRecord {
                     version: moved(&record.version),
                     ..record.clone()
                 };
                 let new = record.key().to_bytes()?.into();
-                writes.push((
-                    MANAGED_COPY_KEYSPACE.to_string(),
-                    new,
-                    record.to_bytes()?.into(),
-                ));
+                writes.push((MANAGED_COPY_KEYSPACE, new, record.to_bytes()?.into()));
             }
             for (key, value) in &found.broken {
-                deletes.push((BROKEN_VERSION_KEYSPACE.to_string(), key.to_bytes()?.into()));
+                deletes.push((BROKEN_VERSION_KEYSPACE, key.to_bytes()?.into()));
                 let new = moved(key).to_bytes()?;
-                writes.push((
-                    BROKEN_VERSION_KEYSPACE.to_string(),
-                    new.into(),
-                    value.clone(),
-                ));
+                writes.push((BROKEN_VERSION_KEYSPACE, new.into(), value.clone()));
             }
             for row in &found.indexed {
-                deletes.push((PATHS_INDEX_KEYSPACE.to_string(), row.to_bytes()?.into()));
+                deletes.push((PATHS_INDEX_KEYSPACE, row.to_bytes()?.into()));
                 let new = HashIndex {
                     key: item.to.clone(),
                     ..row.clone()
                 };
                 let empty = Value::from(Vec::new());
-                writes.push((
-                    PATHS_INDEX_KEYSPACE.to_string(),
-                    new.to_bytes()?.into(),
-                    empty,
-                ));
+                writes.push((PATHS_INDEX_KEYSPACE, new.to_bytes()?.into(), empty));
             }
             for (key, ..) in &found.renamed {
-                deletes.push((RENAMED_ROW_KEYSPACE.to_string(), key.clone()));
+                deletes.push((RENAMED_ROW_KEYSPACE, key.clone()));
             }
             let moved_to = VersionKey::object_prefix(bucket, &item.to)?;
             for (key, row) in &found.rows {
@@ -996,7 +977,7 @@ impl RenameKeysOperation {
                     ..row.clone()
                 };
                 writes.push((
-                    IMPORTED_OBJECT_KEYSPACE.to_string(),
+                    IMPORTED_OBJECT_KEYSPACE,
                     key.clone(),
                     row.to_bytes()?.into(),
                 ));
@@ -1007,12 +988,12 @@ impl RenameKeysOperation {
                 let value = (found.renamed.iter())
                     .find(|(_, row, _)| row.as_slice() == key.as_ref())
                     .map_or_else(|| Value::from(Vec::new()), |(.., value)| value.clone());
-                writes.push((RENAMED_ROW_KEYSPACE.to_string(), index.into(), value));
+                writes.push((RENAMED_ROW_KEYSPACE, index.into(), value));
             }
         }
         if let Some((_, next)) = &self.input.job {
             let name = bucket.as_bytes().to_vec().into();
-            writes.push((LINKED_JOB_KEYSPACE.to_string(), name, next.clone()));
+            writes.push((LINKED_JOB_KEYSPACE, name, next.clone()));
         }
         Ok((deletes, writes))
     }

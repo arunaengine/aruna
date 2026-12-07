@@ -166,7 +166,7 @@ impl UsageReadOperation {
                 }
                 rows.extend(self.groups.iter().map(|group_id| {
                     let key = Key::from(usage_group_key(*group_id));
-                    (USAGE_STATS_KEYSPACE.to_string(), key)
+                    (USAGE_STATS_KEYSPACE, key)
                 }));
                 Ok(Next::Call(IoCall::Read(rows)))
             }
@@ -224,14 +224,10 @@ fn snapshot_rows(
     node_id: NodeId,
     scope: &PublishedUsage,
     read: UsageRead,
-) -> Result<Vec<(String, Key, Value)>, UsagePublishError> {
+) -> Result<Vec<(&'static str, Key, Value)>, UsagePublishError> {
     let row = |key: Vec<u8>, snapshot: NodeUsageSnapshot| {
         let bytes = snapshot.to_bytes().map_err(failed)?;
-        Ok::<_, UsagePublishError>((
-            NODE_STATS_KEYSPACE.to_string(),
-            Key::from(key),
-            Value::from(bytes),
-        ))
+        Ok::<_, UsagePublishError>((NODE_STATS_KEYSPACE, Key::from(key), Value::from(bytes)))
     };
     let UsageRead {
         shares,
@@ -507,7 +503,7 @@ fn retry_markers(
     published: &PublishedUsage,
     observed_markers: &[(Key, Value)],
     generation: Value,
-) -> Vec<(String, Key, Value)> {
+) -> Vec<(&'static str, Key, Value)> {
     let observed_keys: HashSet<&[u8]> = (observed_markers.iter())
         .map(|(key, _)| key.as_ref())
         .collect();
@@ -523,13 +519,7 @@ fn retry_markers(
     );
     (keys.into_iter())
         .filter(|key| !observed_keys.contains(key.as_slice()))
-        .map(|key| {
-            (
-                NODE_STATS_KEYSPACE.to_string(),
-                Key::from(key),
-                generation.clone(),
-            )
-        })
+        .map(|key| (NODE_STATS_KEYSPACE, Key::from(key), generation.clone()))
         .collect()
 }
 
@@ -537,12 +527,12 @@ fn retry_markers(
 /// logged: the markers alone keep the retry for the next run.
 #[derive(Debug, PartialEq)]
 struct RetrySignalOperation {
-    markers: Vec<(String, Key, Value)>,
+    markers: Vec<(&'static str, Key, Value)>,
     scheduling: bool,
 }
 
 impl RetrySignalOperation {
-    fn new(markers: Vec<(String, Key, Value)>) -> Self {
+    fn new(markers: Vec<(&'static str, Key, Value)>) -> Self {
         Self {
             markers,
             scheduling: false,
@@ -614,7 +604,7 @@ impl Operation for ClearMarkersOperation {
             return Ok(Next::Done(()));
         }
         let reads = (self.observed.iter())
-            .map(|(key, _)| (NODE_STATS_KEYSPACE.to_string(), key.clone()))
+            .map(|(key, _)| (NODE_STATS_KEYSPACE, key.clone()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -626,7 +616,7 @@ impl Operation for ClearMarkersOperation {
         let current = result.values()?;
         let deletes: Vec<_> = (self.observed.iter().zip(current))
             .filter(|((_, seen), stored)| stored.as_ref() == Some(seen))
-            .map(|((key, _), _)| (NODE_STATS_KEYSPACE.to_string(), key.clone()))
+            .map(|((key, _), _)| (NODE_STATS_KEYSPACE, key.clone()))
             .collect();
         if deletes.is_empty() {
             return Ok(Next::Done(()));
@@ -786,10 +776,7 @@ mod tests {
         let mut read = UsageReadOperation::new(false, vec![GROUP]);
         assert_eq!(read.transaction(), TransactionMode::ReadSnapshot);
         assert!(matches!(read.first(), Ok(Next::Call(IoCall::Page { .. }))));
-        let rows = vec![(
-            USAGE_STATS_KEYSPACE.to_string(),
-            Key::from(usage_group_key(GROUP)),
-        )];
+        let rows = vec![(USAGE_STATS_KEYSPACE, Key::from(usage_group_key(GROUP)))];
         assert_eq!(
             read.next(page(Vec::new())),
             Ok(Next::Call(IoCall::Read(rows)))
@@ -824,12 +811,12 @@ mod tests {
             aruna_core::operation::TransactionMode::Write
         );
         let reads = vec![
-            (NODE_STATS_KEYSPACE.to_string(), marker(1).0),
-            (NODE_STATS_KEYSPACE.to_string(), marker(2).0),
+            (NODE_STATS_KEYSPACE, marker(1).0),
+            (NODE_STATS_KEYSPACE, marker(2).0),
         ];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(reads))));
         let stored = IoResult::Values(vec![Some(marker(1).1), Some(Value::from(vec![9]))]);
-        let deletes = vec![(NODE_STATS_KEYSPACE.to_string(), marker(1).0)];
+        let deletes = vec![(NODE_STATS_KEYSPACE, marker(1).0)];
         assert_eq!(
             operation.next(stored),
             Ok(Next::Call(IoCall::Delete(deletes)))
@@ -849,7 +836,7 @@ mod tests {
         let generation = Value::from(vec![2]);
         let markers = retry_markers(&published, &seen, generation.clone());
         let marker = (
-            NODE_STATS_KEYSPACE.to_string(),
+            NODE_STATS_KEYSPACE,
             Key::from(dirty_group_key(group)),
             generation,
         );

@@ -108,7 +108,7 @@ impl PutRoutingOperation {
         }
         info.storage_routing = self.rules.clone();
         let row = (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             self.bucket.as_bytes().to_vec().into(),
             info.to_bytes()?.into(),
         );

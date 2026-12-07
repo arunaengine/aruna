@@ -3271,7 +3271,7 @@ async fn read_task_timer(ctx: &DriverContext, key: &TaskKey) -> Option<Persisted
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: postcard::to_allocvec(key).unwrap().into(),
             txn_id: None,
         })

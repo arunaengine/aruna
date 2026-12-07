@@ -56,14 +56,14 @@ pub async fn test_state(
 
 pub async fn write_doc(
     context: &Arc<DriverContext>,
-    key_space: &str,
+    key_space: &'static str,
     key: ByteView,
     value: ByteView,
 ) {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value,
             txn_id: None,
@@ -76,7 +76,12 @@ pub async fn write_doc(
 }
 
 /// Writes one row through the storage of `state`; panics on any other answer.
-pub async fn write_fixture(state: &ServerState, key_space: &str, key: ByteView, value: ByteView) {
+pub async fn write_fixture(
+    state: &ServerState,
+    key_space: &'static str,
+    key: ByteView,
+    value: ByteView,
+) {
     write_doc(&state.get_ctx(), key_space, key, value).await;
 }
 

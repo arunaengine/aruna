@@ -42,11 +42,11 @@ fn context(root: &str) -> DriverContext {
     }
 }
 
-async fn write(context: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+async fn write(context: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value: value.into(),
             txn_id: None,
@@ -61,7 +61,7 @@ async fn write(context: &DriverContext, key_space: &str, key: Key, value: Vec<u8
 async fn seed(context: &DriverContext, backend_id: Ulid, disabled: bool) {
     let stored = record(backend_id, disabled);
     for (key_space, key, value) in record_writes(&stored).unwrap() {
-        write(context, &key_space, key, value.to_vec()).await;
+        write(context, key_space, key, value.to_vec()).await;
     }
     let secret = GroupStorageSecret {
         backend_id,
@@ -84,11 +84,11 @@ async fn stored_secret(context: &DriverContext, backend_id: Ulid) -> Option<Grou
         .unwrap()
 }
 
-async fn read(context: &DriverContext, key_space: &str, key: Key) -> Option<Vec<u8>> {
+async fn read(context: &DriverContext, key_space: &'static str, key: Key) -> Option<Vec<u8>> {
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         })

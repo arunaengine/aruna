@@ -35,7 +35,7 @@ async fn append(ctx: &DriverContext, family: &Family, record: JobFamilyRecord) {
     assert_eq!(outcome.admission, Admission::Authentic);
 }
 
-async fn delete(ctx: &DriverContext, deletes: Vec<(String, Key)>) {
+async fn delete(ctx: &DriverContext, deletes: Vec<(&'static str, Key)>) {
     let effect = StorageEffect::BatchDelete {
         deletes,
         txn_id: None,
@@ -87,7 +87,7 @@ async fn local_job_holds() {
         None,
     );
     let (outbox, _) = page.await.expect("outbox read");
-    let delivered = (outbox.into_iter()).map(|(key, _)| (FAMILY_OUTBOX_KEYSPACE.to_string(), key));
+    let delivered = (outbox.into_iter()).map(|(key, _)| (FAMILY_OUTBOX_KEYSPACE, key));
     delete(&ctx, delivered.collect()).await;
     write(&ctx, index(&family, 2_000)).await;
 
@@ -101,9 +101,9 @@ async fn local_job_holds() {
     delete(
         &ctx,
         vec![
-            (JOB_KEYSPACE.to_string(), job_record_key(job.job_id)),
+            (JOB_KEYSPACE, job_record_key(job.job_id)),
             (
-                JOB_RESERVATION_KEYSPACE.to_string(),
+                JOB_RESERVATION_KEYSPACE,
                 reservation_key(receipt.execution_id),
             ),
         ],

@@ -91,7 +91,7 @@ impl<F: Fn(&JobRecord) -> bool> ListJobsOperation<F> {
 
     fn page(&self) -> Next<JobsPage> {
         Next::Call(IoCall::Page {
-            space: JOB_INDEX_KEYSPACE.to_string(),
+            space: JOB_INDEX_KEYSPACE,
             prefix: self.prefix.clone(),
             after: self.after.clone(),
             limit: self.limit,
@@ -126,7 +126,7 @@ impl<F: Fn(&JobRecord) -> bool> ListJobsOperation<F> {
             self.after = Some(key);
             if value.is_empty() {
                 self.reading = Some((created_at_ms, job_id));
-                let row = (JOB_KEYSPACE.to_string(), job_record_key(job_id));
+                let row = (JOB_KEYSPACE, job_record_key(job_id));
                 return Ok(Next::Call(IoCall::Read(vec![row])));
             }
             let record = JobRecord::from_bytes(value.as_ref()).ok();

@@ -433,7 +433,7 @@ pub async fn context(config: &RealmConfigDocument, publisher: NodeId) -> (TempDi
     let target = DocumentTarget::RealmConfig { realm_id: REALM };
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config
                 .to_bytes(&actor(publisher))
@@ -515,11 +515,11 @@ pub async fn serve_launch_offer(
 /// Reads one stored row as bytes.
 pub async fn read_row(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
 ) -> Result<Option<Vec<u8>>, String> {
     let effect = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         txn_id: None,
     };

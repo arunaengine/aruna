@@ -103,7 +103,7 @@ impl CreateSecretOperation {
             OnboardingSecretState::Available,
         )?;
         Ok(Next::Call(IoCall::Write(vec![
-            (ONBOARDING_KEYSPACE.to_string(), key, ByteView::from(value)),
+            (ONBOARDING_KEYSPACE, key, ByteView::from(value)),
             state_entry,
             expiry_entry(&self.input.record),
         ])))
@@ -192,7 +192,7 @@ impl SlotCount {
                 let reads = (expired.iter())
                     .map(|record| {
                         let key = secret_state_key(record.enrollment_id);
-                        (ONBOARDING_KEYSPACE.to_string(), key)
+                        (ONBOARDING_KEYSPACE, key)
                     })
                     .collect();
                 self.expired = expired;
@@ -275,7 +275,7 @@ impl Operation for CreateSecretOperation {
             return self.write_record();
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             ByteView::from(*owner.realm_id.as_bytes()),
         )])))
     }
@@ -315,13 +315,9 @@ pub fn secret_expiry_key(expires_at: u64, enrollment_id: Ulid) -> ByteView {
 }
 
 /// The expiry index row of `record`, written in the transaction that writes the record.
-pub(crate) fn expiry_entry(record: &OnboardingSecretRecord) -> (String, Key, Value) {
+pub(crate) fn expiry_entry(record: &OnboardingSecretRecord) -> (&'static str, Key, Value) {
     let key = secret_expiry_key(record.expires_at, record.enrollment_id);
-    (
-        ONBOARDING_KEYSPACE.to_string(),
-        key,
-        ByteView::from(Vec::new()),
-    )
+    (ONBOARDING_KEYSPACE, key, ByteView::from(Vec::new()))
 }
 
 #[cfg(test)]
@@ -400,7 +396,7 @@ mod tests {
         }
         storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: ByteView::from(*realm().as_bytes()),
                 value: ByteView::from(postcard::to_allocvec(&config).unwrap()),
                 txn_id: None,
@@ -448,7 +444,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: ONBOARDING_KEYSPACE.to_string(),
+                key_space: ONBOARDING_KEYSPACE,
                 key: super::secret_record_key(record.enrollment_id),
                 value: ByteView::from(postcard::to_allocvec(&record).unwrap()),
                 txn_id: None,
@@ -495,7 +491,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: ONBOARDING_KEYSPACE.to_string(),
+                key_space: ONBOARDING_KEYSPACE,
                 key: super::secret_record_key(record.enrollment_id),
                 value: ByteView::from(postcard::to_allocvec(record).unwrap()),
                 txn_id: None,

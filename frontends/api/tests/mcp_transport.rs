@@ -66,12 +66,12 @@ struct Fixture {
     net: NetHandle,
 }
 
-async fn write_value(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_value(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let event = state
         .get_ctx()
         .storage_handle
         .send_effect(aruna_core::effects::Effect::Storage(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,

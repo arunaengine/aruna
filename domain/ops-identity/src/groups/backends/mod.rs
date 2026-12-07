@@ -42,16 +42,16 @@ pub fn index_prefix(group_id: GroupId) -> Key {
 /// transaction so the index can never disagree with the id-keyed record.
 pub fn record_writes(
     record: &GroupStorage,
-) -> Result<Vec<(String, Key, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, ByteView)>, ConversionError> {
     let value: ByteView = record.to_bytes()?.into();
     Ok(vec![
         (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
+            STORAGE_BACKEND_KEYSPACE,
             backend_key(record.backend_id),
             value.clone(),
         ),
         (
-            BACKEND_INDEX_KEYSPACE.to_string(),
+            BACKEND_INDEX_KEYSPACE,
             index_key(record.group_id, record.backend_id),
             value,
         ),
@@ -74,7 +74,7 @@ pub fn fence_backend(backend: &BackendRef, txn_id: Option<TxnId>) -> Option<Effe
         return None;
     };
     Some(Effect::Storage(StorageEffect::Read {
-        key_space: STORAGE_BACKEND_KEYSPACE.to_string(),
+        key_space: STORAGE_BACKEND_KEYSPACE,
         key: backend_key(*backend_id),
         txn_id,
     }))

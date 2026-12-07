@@ -94,7 +94,7 @@ fn read_result(value: Option<Vec<u8>>) -> IoResult {
     IoResult::Values(vec![value.map(Into::into)])
 }
 
-fn read(key_space: &str, key: Vec<u8>) -> Step {
+fn read(key_space: &'static str, key: Vec<u8>) -> Step {
     Ok(Next::Call(read_row(key_space, key)))
 }
 
@@ -107,10 +107,7 @@ fn completed_job_journals() {
         operation.transaction(),
         aruna_core::operation::TransactionMode::Write
     );
-    let delete = IoCall::Delete(vec![(
-        REPLICATION_JOB_KEYSPACE.to_string(),
-        b"row".to_vec().into(),
-    )]);
+    let delete = IoCall::Delete(vec![(REPLICATION_JOB_KEYSPACE, b"row".to_vec().into())]);
     let relationship_key = sync_relationship_key("bucket", Ulid::from_parts(7, 7));
     assert_eq!(
         operation.first(),
@@ -132,7 +129,7 @@ fn completed_job_journals() {
     assert!(matches!(
         &journal,
         Ok(Next::Call(IoCall::Write(writes)))
-            if writes.iter().all(|(space, _, _)| space == EVENT_JOURNAL_KEYSPACE)
+            if writes.iter().all(|(space, _, _)| *space == EVENT_JOURNAL_KEYSPACE)
     ));
     assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
 }

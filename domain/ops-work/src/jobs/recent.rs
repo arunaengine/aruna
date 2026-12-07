@@ -75,7 +75,7 @@ mod tests {
 
     fn page(after: Option<Key>) -> Next<HashMap<GroupId, u64>> {
         Next::Call(IoCall::Page {
-            space: JOB_KEYSPACE.to_string(),
+            space: JOB_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: PAGE,

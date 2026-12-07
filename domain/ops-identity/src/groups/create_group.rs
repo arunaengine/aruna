@@ -133,7 +133,7 @@ impl GroupCreate {
             Some(cap) => {
                 self.stage = Stage::CountOwned;
                 Ok(Next::Call(IoCall::Page {
-                    space: OWNER_INDEX_KEYSPACE.to_string(),
+                    space: OWNER_INDEX_KEYSPACE,
                     prefix: owner_group_prefix(self.config.actor.user_id).into(),
                     after: None,
                     limit: cap as usize,
@@ -165,7 +165,7 @@ impl GroupCreate {
 
     /// The group row, its owner index entry, its authorization document and the seeded admin
     /// state and events.
-    fn writes(&mut self) -> Result<Vec<(String, Key, Value)>, CreateGroupError> {
+    fn writes(&mut self) -> Result<Vec<(&'static str, Key, Value)>, CreateGroupError> {
         let group = self.prepare();
         trace!(
             event = "group.create.started",
@@ -182,17 +182,17 @@ impl GroupCreate {
         let key: ByteView = group.group_id.to_bytes().into();
         let mut writes = vec![
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 key.clone(),
                 group.to_bytes(&self.config.actor)?.into(),
             ),
             (
-                OWNER_INDEX_KEYSPACE.to_string(),
+                OWNER_INDEX_KEYSPACE,
                 owner_group_key(self.config.actor.user_id, group.group_id).into(),
                 ByteView::from(Vec::new()),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 key,
                 auth_doc.to_bytes(&self.config.actor)?.into(),
             ),
@@ -207,7 +207,7 @@ impl GroupCreate {
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
-    fn reducer_seed_writes(&mut self) -> Result<Vec<(String, Key, Value)>, CreateGroupError> {
+    fn reducer_seed_writes(&mut self) -> Result<Vec<(&'static str, Key, Value)>, CreateGroupError> {
         let group_id = self
             .group
             .as_ref()
@@ -353,7 +353,7 @@ impl Operation for GroupCreate {
 
     fn first(&mut self) -> CreateTurn {
         Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             ByteView::from(*self.config.actor.realm_id.as_bytes()),
         )])))
     }
@@ -491,7 +491,7 @@ mod test {
     fn write_values<'a>(writes: &'a [(KeySpace, Key, Value)], keyspace: &str) -> Vec<&'a Value> {
         writes
             .iter()
-            .filter(|(candidate, _, _)| candidate == keyspace)
+            .filter(|(candidate, _, _)| *candidate == keyspace)
             .map(|(_, _, value)| value)
             .collect()
     }

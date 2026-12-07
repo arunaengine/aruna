@@ -168,22 +168,22 @@ async fn two_copies() -> (BaoNode, UserId, UserId, [ExportCandidate; 2]) {
     let plain_key = VersionKey::new("plain", "payload", versions[1]);
     let mut writes = vec![
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_key.clone().into(),
             group_auth.to_bytes(&actor).unwrap().into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_key.into(),
             group.to_bytes(&actor).unwrap().into(),
         ),
         (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             b"plain".to_vec().into(),
             bucket.to_bytes().unwrap().into(),
         ),
         (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             plain_key.to_bytes().unwrap().into(),
             version.to_bytes().unwrap().into(),
         ),
@@ -194,7 +194,7 @@ async fn two_copies() -> (BaoNode, UserId, UserId, [ExportCandidate; 2]) {
             hash, version_id, realm_id, group_id, node_id, bucket, "payload",
         );
         let key = alias.to_bytes().unwrap().into();
-        writes.push((PATHS_INDEX_KEYSPACE.to_string(), key, Vec::new().into()));
+        writes.push((PATHS_INDEX_KEYSPACE, key, Vec::new().into()));
     }
     let write = StorageEffect::BatchWrite {
         writes,
@@ -409,12 +409,12 @@ async fn sealed_local_export() {
     let key = group_id.to_bytes().to_vec();
     let writes = vec![
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             key.clone().into(),
             group_auth.to_bytes(&actor).unwrap().into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             key.into(),
             group.to_bytes(&actor).unwrap().into(),
         ),
@@ -522,7 +522,7 @@ async fn denies_local_read() {
         driver
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -601,7 +601,7 @@ async fn denies_foreign_alias() {
         node.driver
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: PATHS_INDEX_KEYSPACE.to_string(),
+                key_space: PATHS_INDEX_KEYSPACE,
                 key: alias.to_bytes().unwrap().into(),
                 value: Vec::new().into(),
                 txn_id: None,
@@ -634,7 +634,7 @@ async fn foreign_arn_located() {
     let head = aruna_core::structs::storage::blob::CurrentVersionPointer::new(version);
     let head_key = aruna_core::structs::storage::blob::BlobHeadKey::new("remote", "payload");
     let write = StorageEffect::Write {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         key: head_key.to_bytes().unwrap().into(),
         value: head.to_bytes().unwrap().into(),
         txn_id: None,

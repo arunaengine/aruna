@@ -108,7 +108,7 @@ where
                     return self.finish();
                 };
                 self.step = StartStep::ReadLaunch;
-                let row = (LAUNCH_RECORD_KEYSPACE.to_string(), key);
+                let row = (LAUNCH_RECORD_KEYSPACE, key);
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             StartStep::ReadLaunch => {
@@ -126,11 +126,7 @@ where
                     .to_bytes()
                     .map_err(|error| JobMutationError::Storage(error.to_string()))?;
                 self.step = StartStep::WriteLaunch;
-                let row = (
-                    LAUNCH_RECORD_KEYSPACE.to_string(),
-                    key,
-                    ByteView::from(value),
-                );
+                let row = (LAUNCH_RECORD_KEYSPACE, key, ByteView::from(value));
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             StartStep::WriteLaunch => {

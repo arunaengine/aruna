@@ -78,7 +78,7 @@ impl Operation for ListAppletsOperation {
                     return Err(AppletError::NotFound);
                 }
                 Ok(Next::Call(IoCall::Page {
-                    space: APPLETS_KEYSPACE.to_string(),
+                    space: APPLETS_KEYSPACE,
                     prefix: group_prefix(self.group_id),
                     after: (self.after).map(|after| group_key(self.group_id, after)),
                     limit: self.limit,
@@ -99,7 +99,7 @@ impl Operation for ListAppletsOperation {
                 }
                 self.step = ListStep::Records(next);
                 let reads = (ids.into_iter())
-                    .map(|id| (APPLETS_KEYSPACE.to_string(), applet_key(id)))
+                    .map(|id| (APPLETS_KEYSPACE, applet_key(id)))
                     .collect();
                 Ok(Next::Call(IoCall::Read(reads)))
             }
@@ -141,10 +141,7 @@ impl Operation for HostLookupOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, AppletError> {
         let row = host_key(&self.host);
-        Ok(Next::Call(IoCall::Read(vec![(
-            APPLET_HOSTS_KEYSPACE.to_string(),
-            row,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(APPLET_HOSTS_KEYSPACE, row)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, AppletError> {
@@ -213,7 +210,7 @@ impl GroupAppletsOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<Applet>> {
         Next::Call(IoCall::Page {
-            space: APPLETS_KEYSPACE.to_string(),
+            space: APPLETS_KEYSPACE,
             prefix: group_prefix(self.group_id),
             after,
             limit: 256,
@@ -228,7 +225,7 @@ impl GroupAppletsOperation {
         let reads = self
             .ids
             .drain(..take)
-            .map(|id| (APPLETS_KEYSPACE.to_string(), applet_key(id)))
+            .map(|id| (APPLETS_KEYSPACE, applet_key(id)))
             .collect();
         self.step = GroupReadStep::Read;
         Next::Call(IoCall::Read(reads))

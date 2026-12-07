@@ -525,7 +525,7 @@ impl NetHandle {
             realm_id: self.inner.realm_id,
         };
         let Some(bytes) = self
-            .read_storage(target.storage_keyspace().to_string(), target.storage_key())
+            .read_storage(target.storage_keyspace(), target.storage_key())
             .await?
         else {
             self.mark_applied(applied, Some(seen));
@@ -761,7 +761,7 @@ impl NetHandle {
 
     async fn read_storage(
         &self,
-        key_space: String,
+        key_space: &'static str,
         key: aruna_core::types::Key,
     ) -> Result<Option<aruna_core::types::Value>> {
         match self

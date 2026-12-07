@@ -110,7 +110,7 @@ impl DuePruneOperation {
         jobs.sort_by(|left, right| left.0.cmp(&right.0));
         self.deletes = deletes
             .into_iter()
-            .map(|key| (PRUNE_JOB_KEYSPACE.to_string(), Key::from(key)))
+            .map(|key| (PRUNE_JOB_KEYSPACE, Key::from(key)))
             .collect();
         Ok((writes, self.due_jobs(jobs)))
     }
@@ -199,7 +199,7 @@ impl RescheduleOperation {
         let deletes = old_keys
             .iter()
             .filter(|key| key.as_slice() != write.1.as_ref())
-            .map(|key| (PRUNE_JOB_KEYSPACE.to_string(), Key::from(key.clone())))
+            .map(|key| (PRUNE_JOB_KEYSPACE, Key::from(key.clone())))
             .collect();
         Ok(Self {
             write,
@@ -258,7 +258,7 @@ mod call_tests {
     }
 
     fn row_key(key: &[u8]) -> (KeySpace, Key) {
-        (PRUNE_JOB_KEYSPACE.to_string(), Key::from(key.to_vec()))
+        (PRUNE_JOB_KEYSPACE, Key::from(key.to_vec()))
     }
 
     type Scanned = (Vec<(KeySpace, Key, Value)>, Vec<(KeySpace, Key)>, DuePrune);

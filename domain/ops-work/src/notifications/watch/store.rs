@@ -129,7 +129,7 @@ impl Operation for WatchRowsOperation {
             Change::Create(subscription) => {
                 self.state = RowsState::Count;
                 IoCall::Page {
-                    space: WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(),
+                    space: WATCH_SUBSCRIPTIONS_KEYSPACE,
                     prefix: watch_subscription_prefix(subscription.owner),
                     after: None,
                     limit: WATCH_USER_CAP.saturating_add(1),

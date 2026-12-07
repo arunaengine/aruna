@@ -261,7 +261,7 @@ impl WriteDefault {
             .ok_or(PutPlacementError::GenerationExhausted)?;
         updated.placement_policy_generation = generation;
         let row = (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             self.bucket_key(),
             updated.to_bytes()?.into(),
         );

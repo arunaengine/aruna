@@ -544,12 +544,9 @@ impl PublishEntryOperation {
         self.phase = EntryPhase::Read;
         let document = self.document();
         Ok(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
+                DOCUMENT_STATE_KEYSPACE,
                 reducer_state_key(&self.admin_target()),
             ),
         ]))
@@ -620,7 +617,7 @@ impl PublishEntryOperation {
         );
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),

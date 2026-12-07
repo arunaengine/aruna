@@ -152,7 +152,7 @@ impl ManifestChunkOperation {
             let value = postcard::to_allocvec(&(algorithm, digest))
                 .map_err(|error| PageFailure::Permanent(error.to_string()))?;
             self.writes.push((
-                STAGING_MANIFEST_KEYSPACE.to_string(),
+                STAGING_MANIFEST_KEYSPACE,
                 manifest_key(self.run.job_id, &source_path),
                 ByteView::from(value),
             ));
@@ -303,12 +303,7 @@ pub(super) fn lasting_source(error: &StagingSourceError) -> bool {
 /// Reads the manifest digests of a page's files in one batch.
 pub(super) fn digest_reads(job_id: JobId, paths: &[&str]) -> IoCall {
     let reads = (paths.iter())
-        .map(|path| {
-            (
-                STAGING_MANIFEST_KEYSPACE.to_string(),
-                manifest_key(job_id, path),
-            )
-        })
+        .map(|path| (STAGING_MANIFEST_KEYSPACE, manifest_key(job_id, path)))
         .collect();
     IoCall::Read(reads)
 }

@@ -253,7 +253,7 @@ async fn pending_row(storage: &StorageHandle, key: &str, version_id: Ulid) -> Op
         .unwrap();
     let event = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: ABE_COPY_KEYSPACE.to_string(),
+            key_space: ABE_COPY_KEYSPACE,
             prefix: None,
             start: None,
             limit: 100,
@@ -381,7 +381,7 @@ async fn copy_restarts_rekey() {
 
 /// Writes one row in its own transaction, as a concurrent copy does.
 #[derive(Debug, PartialEq)]
-struct RaceWrite(Vec<(String, Key, Value)>);
+struct RaceWrite(Vec<(&'static str, Key, Value)>);
 
 impl Operation for RaceWrite {
     type Output = ();
@@ -465,7 +465,7 @@ async fn copy_resets_page() {
     };
     let reset = postcard::to_allocvec(&reset).unwrap();
     let written = (
-        ABE_REKEY_KEYSPACE.to_string(),
+        ABE_REKEY_KEYSPACE,
         Key::from(id.clone()),
         Value::from(reset.clone()),
     );
@@ -521,7 +521,7 @@ async fn copy_resets_empty() {
     let scope = PageScope::new("bucket", "foo/", 4, None, SystemTime::UNIX_EPOCH);
     let page = RekeyPage::new(scope, unit, id.clone().into(), progress, row.into());
     let written = (
-        ABE_REKEY_KEYSPACE.to_string(),
+        ABE_REKEY_KEYSPACE,
         Key::from(id.clone()),
         Value::from(reset.clone()),
     );
@@ -650,15 +650,12 @@ async fn pending_chain_completes() {
     let b_key = b_key.to_bytes().unwrap();
     let id = source.context.write_id.to_bytes().to_vec();
     let deletes = vec![
-        (BLOB_VERSIONS_KEYSPACE.to_string(), a_key.clone().into()),
-        (ABE_VERSION_KEYSPACE.to_string(), a_key.into()),
-        (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone().into()),
-        (
-            aruna_core::keyspaces::ABE_ARCHIVE_KEYSPACE.to_string(),
-            id.into(),
-        ),
-        (BLOB_VERSIONS_KEYSPACE.to_string(), b_key.into()),
-        (ABE_COPY_KEYSPACE.to_string(), b_row.into()),
+        (BLOB_VERSIONS_KEYSPACE, a_key.clone().into()),
+        (ABE_VERSION_KEYSPACE, a_key.into()),
+        (ABE_ENVELOPE_KEYSPACE, id.clone().into()),
+        (aruna_core::keyspaces::ABE_ARCHIVE_KEYSPACE, id.into()),
+        (BLOB_VERSIONS_KEYSPACE, b_key.into()),
+        (ABE_COPY_KEYSPACE, b_row.into()),
     ];
     let effect = StorageEffect::BatchDelete {
         deletes,
@@ -927,7 +924,7 @@ async fn locked_unrepresentable_refused() {
     for key_space in [ABE_COPY_KEYSPACE, BLOB_VERSIONS_KEYSPACE] {
         let event = storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: None,
                 start: None,
                 limit: 100,

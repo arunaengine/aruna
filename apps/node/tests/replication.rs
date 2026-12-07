@@ -522,12 +522,12 @@ async fn wait_for_body(
     .await
 }
 
-async fn keyspace_empty(context: &DriverContext, keyspace: &str) -> bool {
+async fn keyspace_empty(context: &DriverContext, keyspace: &'static str) -> bool {
     matches!(
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: keyspace.to_string(),
+                key_space: keyspace,
                 prefix: None,
                 start: None,
                 limit: 1,
@@ -763,13 +763,13 @@ async fn once_syncs_prefix() -> TestResult<()> {
 async fn reference_syncs_lazily() -> TestResult<()> {
     async fn read_value(
         context: &DriverContext,
-        keyspace: &str,
+        keyspace: &'static str,
         key: Vec<u8>,
     ) -> TestResult<Option<Vec<u8>>> {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: keyspace.to_string(),
+                key_space: keyspace,
                 key: key.into(),
                 txn_id: None,
             })
@@ -789,7 +789,7 @@ async fn reference_syncs_lazily() -> TestResult<()> {
         let Event::Storage(StorageEvent::IterResult { values, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: USAGE_STATS_KEYSPACE.to_string(),
+                key_space: USAGE_STATS_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 4096,
@@ -1281,11 +1281,15 @@ async fn permission_rechecks_creator() -> TestResult<()> {
     result
 }
 
-async fn row_exists(context: &DriverContext, keyspace: &str, key: Vec<u8>) -> TestResult<bool> {
+async fn row_exists(
+    context: &DriverContext,
+    keyspace: &'static str,
+    key: Vec<u8>,
+) -> TestResult<bool> {
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: key.into(),
             txn_id: None,
         })
@@ -1344,7 +1348,7 @@ async fn orphan_mirror_rollback() -> TestResult<()> {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+                key_space: MIRROR_REPAIR_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 2,
@@ -1858,7 +1862,7 @@ async fn repair_honors_restrictions() -> TestResult<()> {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+                key_space: REPLICATION_OBLIGATION_KEYSPACE,
                 key: obligation_key,
                 value: record.to_bytes()?.into(),
                 txn_id: None,
@@ -1995,7 +1999,7 @@ async fn location_row(context: &DriverContext, key: Vec<u8>) -> TestResult<bool>
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         })
@@ -2218,7 +2222,7 @@ async fn encrypted_sync_regrants() -> TestResult<()> {
                 .context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                    key_space: BLOB_VERSIONS_KEYSPACE,
                     key: row.clone().into(),
                     txn_id: None,
                 })

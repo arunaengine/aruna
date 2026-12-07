@@ -82,7 +82,7 @@ impl Operation for SpendNonceOperation {
         }
         self.written = true;
         let row = (
-            DELEGATION_NONCE_KEYSPACE.to_string(),
+            DELEGATION_NONCE_KEYSPACE,
             self.key.clone().into(),
             Vec::new().into(),
         );
@@ -137,7 +137,7 @@ impl Operation for PruneNoncesOperation {
         };
         let deletes: Vec<_> = (self.pages.take(result)?.into_iter())
             .filter(|(key, _)| expired(key))
-            .map(|(key, _)| (DELEGATION_NONCE_KEYSPACE.to_string(), key))
+            .map(|(key, _)| (DELEGATION_NONCE_KEYSPACE, key))
             .collect();
         if deletes.is_empty() {
             return Ok(Next::Done(()));
@@ -193,11 +193,7 @@ mod tests {
         );
         let read = read_row(DELEGATION_NONCE_KEYSPACE, key.clone());
         assert_eq!(spend.first(), Ok(Next::Call(read)));
-        let row = (
-            DELEGATION_NONCE_KEYSPACE.to_string(),
-            key.into(),
-            Vec::new().into(),
-        );
+        let row = (DELEGATION_NONCE_KEYSPACE, key.into(), Vec::new().into());
         let fresh = spend.next(IoResult::Values(vec![None]));
         assert_eq!(fresh, Ok(Next::Call(IoCall::Write(vec![row]))));
         let Ok(Next::Then { output: (), calls }) = spend.next(IoResult::Done) else {
@@ -232,7 +228,7 @@ mod tests {
             ],
             next: None,
         };
-        let deletes = vec![(DELEGATION_NONCE_KEYSPACE.to_string(), expired.into())];
+        let deletes = vec![(DELEGATION_NONCE_KEYSPACE, expired.into())];
         assert_eq!(prune.next(page), Ok(Next::Call(IoCall::Delete(deletes))));
         assert_eq!(prune.next(IoResult::Done), Ok(Next::Done(())));
     }

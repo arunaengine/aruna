@@ -426,39 +426,39 @@ async fn seed_holder(
     let version_key = VersionKey::new(BUCKET, KEY, version_id);
     let writes = vec![
         (
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             config.to_bytes(&actor)?.into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             realm_auth.to_bytes(&actor)?.into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group_auth.to_bytes(&actor)?.into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group_record(owner, realm_id, group_id, &group_auth)
                 .to_bytes(&actor)?
                 .into(),
         ),
         (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             BUCKET.as_bytes().to_vec().into(),
             bucket.to_bytes()?.into(),
         ),
         (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             version.to_bytes()?.into(),
         ),
         (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             BlobLocationKey::new(hash, EncodingClass::Raw, location.backend.clone())
                 .to_bytes()
                 .into(),
@@ -501,22 +501,22 @@ async fn seed_exporter(
     let group_auth = GroupAuthorizationDocument::default_group_doc(owner, realm_id, group_id);
     let writes = vec![
         (
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             config.to_bytes(&actor)?.into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             realm_auth.to_bytes(&actor)?.into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group_auth.to_bytes(&actor)?.into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group_record(owner, realm_id, group_id, &group_auth)
                 .to_bytes(&actor)?
@@ -685,12 +685,12 @@ async fn artifact_bytes(
 
 async fn keyspace_len(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 16,

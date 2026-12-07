@@ -62,7 +62,7 @@ async fn seed_range_config(
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: document.to_bytes(actor).unwrap().into(),
             txn_id: None,

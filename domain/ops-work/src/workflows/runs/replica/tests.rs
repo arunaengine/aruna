@@ -413,7 +413,7 @@ async fn chunks_large_replicas() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: WORKFLOW_TOOL_KEYSPACE.to_string(),
+            key_space: WORKFLOW_TOOL_KEYSPACE,
             key: tool_key(&tool_v1.tool_id, &tool_v1.version, tool_v1.group_id),
             value: tool_v1.to_bytes().unwrap().into(),
             txn_id: None,
@@ -812,7 +812,7 @@ async fn chunks_large_replicas() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: RUN_LOG_KEYSPACE.to_string(),
+            key_space: RUN_LOG_KEYSPACE,
             key: expired_key.clone(),
             value: good_src.clone().into(),
             txn_id: None,
@@ -821,7 +821,7 @@ async fn chunks_large_replicas() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: RUN_LOG_KEYSPACE.to_string(),
+            key_space: RUN_LOG_KEYSPACE,
             key: expired_meta.clone(),
             value: 1u64.to_be_bytes().to_vec().into(),
             txn_id: None,
@@ -858,7 +858,7 @@ async fn chunks_large_replicas() {
     let gone_old = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: RUN_LOG_KEYSPACE.to_string(),
+            key_space: RUN_LOG_KEYSPACE,
             key: expired_key,
             txn_id: None,
         })
@@ -905,7 +905,7 @@ async fn chunks_large_replicas() {
     let staged_left = context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: RUN_LOG_KEYSPACE.to_string(),
+            key_space: RUN_LOG_KEYSPACE,
             prefix: Some(stage_prefix(remote.run_id, gone)),
             start: None,
             limit: 16,
@@ -924,7 +924,7 @@ async fn chunks_large_replicas() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: WORKFLOW_SOURCE_KEYSPACE.to_string(),
+            key_space: WORKFLOW_SOURCE_KEYSPACE,
             key: version_key(wf_id, 1),
             txn_id: None,
         })

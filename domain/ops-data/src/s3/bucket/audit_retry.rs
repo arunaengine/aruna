@@ -47,7 +47,7 @@ const TIMER_PAGE: usize = 256;
 /// disk. A child, so its parent sees a failed write and decides what follows.
 #[derive(Debug, PartialEq)]
 pub struct AuditWrite {
-    rows: Vec<(String, Key, Value)>,
+    rows: Vec<(&'static str, Key, Value)>,
     sync: bool,
     syncing: bool,
 }
@@ -60,11 +60,7 @@ impl AuditWrite {
     pub fn batch(records: &[BucketAuditRecord], sync: bool) -> Result<Self, ConversionError> {
         let row = |record: &BucketAuditRecord| {
             let value = record.to_bytes()?.into();
-            Ok::<_, ConversionError>((
-                BUCKET_AUDIT_KEYSPACE.to_string(),
-                record.key().into(),
-                value,
-            ))
+            Ok::<_, ConversionError>((BUCKET_AUDIT_KEYSPACE, record.key().into(), value))
         };
         Ok(Self {
             rows: records.iter().map(row).collect::<Result<_, _>>()?,
@@ -223,7 +219,7 @@ impl Operation for StoreAuditOperation {
             return Err(AuditError::NotAuditTimer);
         };
         let row = (
-            BUCKET_AUDIT_KEYSPACE.to_string(),
+            BUCKET_AUDIT_KEYSPACE,
             record.key().into(),
             record.to_bytes()?.into(),
         );
@@ -234,10 +230,7 @@ impl Operation for StoreAuditOperation {
     fn next(&mut self, result: IoResult) -> Result<Next<()>, AuditError> {
         result.done()?;
         Ok(match self.timer.take() {
-            Some(timer) => Next::Call(IoCall::Delete(vec![(
-                TASK_TIMER_KEYSPACE.to_string(),
-                timer,
-            )])),
+            Some(timer) => Next::Call(IoCall::Delete(vec![(TASK_TIMER_KEYSPACE, timer)])),
             None => Next::Done(()),
         })
     }
@@ -313,7 +306,7 @@ impl ResumeAuditOperation {
     fn scan(&mut self, after: Option<Key>) -> ResumeTurn {
         self.state = ResumeState::Scan;
         Ok(Next::Call(IoCall::Page {
-            space: TASK_TIMER_KEYSPACE.to_string(),
+            space: TASK_TIMER_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: TIMER_PAGE,
@@ -444,7 +437,7 @@ mod tests {
             Ok(1)
         );
         let read = StorageEffect::Read {
-            key_space: BUCKET_AUDIT_KEYSPACE.to_string(),
+            key_space: BUCKET_AUDIT_KEYSPACE,
             key: record.key().into(),
             txn_id: None,
         };
@@ -465,11 +458,11 @@ mod tests {
     /// Whether `key` holds a row in `key_space`.
     async fn stored(
         storage: &aruna_storage::storage::handle::StorageHandle,
-        key_space: &str,
+        key_space: &'static str,
         key: Vec<u8>,
     ) -> bool {
         let read = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         };
@@ -569,7 +562,7 @@ mod tests {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Write(vec![(
-                BUCKET_AUDIT_KEYSPACE.to_string(),
+                BUCKET_AUDIT_KEYSPACE,
                 record.key().into(),
                 record.to_bytes().unwrap().into(),
             )])))
@@ -577,7 +570,7 @@ mod tests {
         assert_eq!(
             operation.next(IoResult::Done),
             Ok(Next::Call(IoCall::Delete(vec![(
-                TASK_TIMER_KEYSPACE.to_string(),
+                TASK_TIMER_KEYSPACE,
                 key.storage_key().unwrap(),
             )])))
         );

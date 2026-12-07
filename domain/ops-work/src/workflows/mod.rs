@@ -411,7 +411,7 @@ impl<T: CatalogRow> ScanOperation<T> {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<(Key, T)>> {
         Next::Call(IoCall::Page {
-            space: T::SPACE.to_string(),
+            space: T::SPACE,
             prefix: self.prefix.clone(),
             after,
             limit: SCAN_ROWS,
@@ -445,7 +445,7 @@ impl<T: CatalogRow> Operation for ScanOperation<T> {
 /// One page of the version rows of a workflow, after `after`.
 pub(crate) fn version_rows(workflow_id: Ulid, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: WORKFLOW_VERSION_KEYSPACE.into(),
+        space: WORKFLOW_VERSION_KEYSPACE,
         prefix: version_prefix(workflow_id),
         after,
         limit: SCAN_ROWS,

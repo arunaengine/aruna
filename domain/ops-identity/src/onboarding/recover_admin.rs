@@ -92,7 +92,7 @@ impl RecoverInitialOperation {
         )?;
         Ok(vec![
             (
-                ONBOARDING_KEYSPACE.to_string(),
+                ONBOARDING_KEYSPACE,
                 secret_record_key(self.input.record.enrollment_id),
                 ByteView::from(value),
             ),
@@ -120,12 +120,7 @@ impl RecoverInitialOperation {
             return self.write_replacement();
         }
         let reads = (self.records.iter())
-            .map(|record| {
-                (
-                    ONBOARDING_KEYSPACE.to_string(),
-                    secret_state_key(record.enrollment_id),
-                )
-            })
+            .map(|record| (ONBOARDING_KEYSPACE, secret_state_key(record.enrollment_id)))
             .collect();
         self.stage = Stage::States;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -145,16 +140,10 @@ impl RecoverInitialOperation {
             if record.purpose == OnboardingPurpose::InitialAdministrator
                 && state.claimed_node_id().is_none()
             {
-                deletes.push((
-                    ONBOARDING_KEYSPACE.to_string(),
-                    secret_record_key(record.enrollment_id),
-                ));
-                deletes.push((
-                    ONBOARDING_KEYSPACE.to_string(),
-                    secret_state_key(record.enrollment_id),
-                ));
+                deletes.push((ONBOARDING_KEYSPACE, secret_record_key(record.enrollment_id)));
+                deletes.push((ONBOARDING_KEYSPACE, secret_state_key(record.enrollment_id)));
                 let expiry = secret_expiry_key(record.expires_at, record.enrollment_id);
-                deletes.push((ONBOARDING_KEYSPACE.to_string(), expiry));
+                deletes.push((ONBOARDING_KEYSPACE, expiry));
             }
         }
         if deletes.is_empty() {

@@ -19,7 +19,7 @@ const SPACE: &str = "pooled_reads";
 
 fn write(key: &[u8], txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Write {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: key.to_vec().into(),
         value: b"v".to_vec().into(),
         txn_id,
@@ -58,7 +58,7 @@ fn held_pools(path: &Path) -> (Store, StorageHandle, [Held; 2], thread::JoinHand
 }
 
 fn batch(keys: impl Iterator<Item = u32>, txn_id: Option<Ulid>) -> StorageEffect {
-    let reads = keys.map(|key| (SPACE.to_string(), key.to_be_bytes().to_vec().into()));
+    let reads = keys.map(|key| (SPACE, key.to_be_bytes().to_vec().into()));
     StorageEffect::BatchRead {
         reads: reads.collect(),
         txn_id,
@@ -81,7 +81,7 @@ async fn reads_leave_writer() {
         Event::Storage(StorageEvent::WriteResult { .. })
     ));
     let read = StorageEffect::BatchRead {
-        reads: vec![(SPACE.to_string(), b"own".to_vec().into())],
+        reads: vec![(SPACE, b"own".to_vec().into())],
         txn_id: Some(txn_id),
     };
     let reader = handle.clone();
@@ -121,7 +121,7 @@ async fn reads_leave_writer() {
 
     // A commit that meets a running read refuses: nothing of the transaction lands.
     let read = StorageEffect::Read {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: b"own".to_vec().into(),
         txn_id: Some(txn_id),
     };
@@ -137,7 +137,7 @@ async fn reads_leave_writer() {
         StorageError::ChannelClosed
     ));
     let check = StorageEffect::Read {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: b"own".to_vec().into(),
         txn_id: None,
     };
@@ -182,7 +182,7 @@ async fn large_batch_ordered() {
     let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
     let row = |key: u32| {
         (
-            SPACE.to_string(),
+            SPACE,
             key.to_be_bytes().to_vec().into(),
             b"v".to_vec().into(),
         )

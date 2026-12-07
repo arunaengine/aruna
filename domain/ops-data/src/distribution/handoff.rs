@@ -32,8 +32,8 @@ pub enum HandoffError {
 /// into each new generation row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Activation {
-    pub writes: Vec<(String, Key, Value)>,
-    pub deletes: Vec<(String, Key)>,
+    pub writes: Vec<(&'static str, Key, Value)>,
+    pub deletes: Vec<(&'static str, Key)>,
     pub counters: Vec<(Key, RangeCounters)>,
 }
 
@@ -46,9 +46,9 @@ pub fn account_row(
     set_id: Ulid,
     range_id: Ulid,
     account: &RangeAccount,
-) -> Result<(String, Key, Value), ConversionError> {
+) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        RANGE_ACCOUNT_KEYSPACE.to_string(),
+        RANGE_ACCOUNT_KEYSPACE,
         account_key(set_id, range_id).into(),
         account.to_bytes()?.into(),
     ))
@@ -60,8 +60,8 @@ pub fn activation_reads(
     set_id: Ulid,
     range_id: Ulid,
     account: &RangeAccount,
-) -> Vec<(String, Key)> {
-    let row = |key_space: &str, key: Vec<u8>| (key_space.to_string(), Key::from(key));
+) -> Vec<(&'static str, Key)> {
+    let row = |key_space: &'static str, key: Vec<u8>| (key_space, Key::from(key));
     let accounts = |range| row(RANGE_ACCOUNT_KEYSPACE, account_key(set_id, range));
     let counters = |key| row(RANGE_COUNTER_KEYSPACE, key);
     match account.charge {
@@ -126,7 +126,7 @@ pub fn plan_activation(
     if !rebuild.is_done() {
         return Err(invalid("the rebuild has not reached the end"));
     }
-    let counters = |key: Vec<u8>| (RANGE_COUNTER_KEYSPACE.to_string(), Key::from(key));
+    let counters = |key: Vec<u8>| (RANGE_COUNTER_KEYSPACE, Key::from(key));
     match account.charge {
         Charge::Active(old) => {
             let epoch = epoch_of(values.next().flatten())?;
@@ -161,10 +161,7 @@ pub fn plan_activation(
             let Charge::Retired { generation, .. } = parent_account.charge else {
                 return Err(invalid("the parent is not retired"));
             };
-            let parent_row = (
-                RANGE_ACCOUNT_KEYSPACE.to_string(),
-                account_key(set_id, parent).into(),
-            );
+            let parent_row = (RANGE_ACCOUNT_KEYSPACE, account_key(set_id, parent).into());
             let carry = vec![
                 carried(generation_key(set_id, range_id, rebuild.generation), own),
                 carried(

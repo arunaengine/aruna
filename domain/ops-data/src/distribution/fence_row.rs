@@ -85,7 +85,7 @@ impl Operation for UpdateFenceOperation {
     type Error = FenceError;
 
     fn first(&mut self) -> Result<Next<LocalFence>, FenceError> {
-        let row = (DISTRIBUTION_FENCE_KEYSPACE.to_string(), self.key());
+        let row = (DISTRIBUTION_FENCE_KEYSPACE, self.key());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -102,11 +102,7 @@ impl Operation for UpdateFenceOperation {
             return Ok(Next::Done(fence));
         }
         let value = fence.to_bytes().map_err(failed)?;
-        let row = (
-            DISTRIBUTION_FENCE_KEYSPACE.to_string(),
-            self.key(),
-            value.into(),
-        );
+        let row = (DISTRIBUTION_FENCE_KEYSPACE, self.key(), value.into());
         self.written = Some(fence);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -141,10 +137,10 @@ mod tests {
             aruna_core::operation::TransactionMode::Write
         );
         let key: Key = LocalFence::key(set()).into();
-        let row = (DISTRIBUTION_FENCE_KEYSPACE.to_string(), key.clone());
+        let row = (DISTRIBUTION_FENCE_KEYSPACE, key.clone());
         assert_eq!(update.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         let value = closed.to_bytes().unwrap().into();
-        let write = (DISTRIBUTION_FENCE_KEYSPACE.to_string(), key, value);
+        let write = (DISTRIBUTION_FENCE_KEYSPACE, key, value);
         assert_eq!(
             update.next(read(None)),
             Ok(Next::Call(IoCall::Write(vec![write])))

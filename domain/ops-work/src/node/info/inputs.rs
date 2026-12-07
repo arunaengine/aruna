@@ -674,7 +674,7 @@ pub(super) mod tests {
         let held = HashSet::from([(strategy_id, 1)]);
         let mut operation = HeldDocumentsOperation::new(held);
         let page = |after| IoCall::Page {
-            space: METADATA_INDEX_KEYSPACE.to_string(),
+            space: METADATA_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: FILL_PAGE_SIZE,

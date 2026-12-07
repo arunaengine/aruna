@@ -463,18 +463,14 @@ pub fn journal_key(kind: u8, journaled_ms: u64, unique: Ulid) -> Vec<u8> {
 /// transaction's batch.
 pub fn journal_entries(
     event: &SourceEvent,
-) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let unique = source_suffix(&event.source);
     let value = ByteView::from(event.to_bytes()?);
     let mut entries: Vec<_> = [JOURNAL_ROW, PENDING_ROW]
         .into_iter()
         .map(|kind| {
             let key = journal_key(kind, event.journaled_ms, unique);
-            (
-                EVENT_JOURNAL_KEYSPACE.to_string(),
-                key.into(),
-                value.clone(),
-            )
+            (EVENT_JOURNAL_KEYSPACE, key.into(), value.clone())
         })
         .collect();
     if matches!(
@@ -482,10 +478,10 @@ pub fn journal_entries(
         SourceKind::DataUploaded | SourceKind::AppletSubmission | SourceKind::RunFinished
     ) {
         let key = journal_key(AUTO_PENDING_ROW, event.journaled_ms, unique);
-        entries.push((EVENT_JOURNAL_KEYSPACE.to_string(), key.into(), value));
+        entries.push((EVENT_JOURNAL_KEYSPACE, key.into(), value));
     }
     entries.push((
-        EVENT_JOURNAL_KEYSPACE.to_string(),
+        EVENT_JOURNAL_KEYSPACE,
         source_key(&event.source).into(),
         event.anchor_ms.to_be_bytes().to_vec().into(),
     ));

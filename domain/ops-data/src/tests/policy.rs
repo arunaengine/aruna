@@ -39,7 +39,7 @@ pub async fn seed_gate(
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value,
                 txn_id: None,
@@ -50,7 +50,7 @@ pub async fn seed_gate(
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_SUBJECT_KEYSPACE.to_string(),
+            key_space: NODE_SUBJECT_KEYSPACE,
             key: NODE_SUBJECT_KEY.to_vec().into(),
             value: record.to_bytes().expect("record encodes").into(),
             txn_id: None,
@@ -79,7 +79,7 @@ pub async fn seed_gate(
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: POLICY_CACHE_KEYSPACE.to_string(),
+                key_space: POLICY_CACHE_KEYSPACE,
                 key: cache_key(&policy.policy_ref()),
                 value: entry.to_bytes().expect("entry encodes").into(),
                 txn_id: None,

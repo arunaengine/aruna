@@ -33,8 +33,8 @@ pub type RawViewOutput = (
 );
 
 /// One row read, in the caller's transaction when there is one.
-fn row_call(key_space: &str, key: Key, txn_id: Option<TxnId>) -> IoCall {
-    let reads = vec![(key_space.to_string(), key)];
+fn row_call(key_space: &'static str, key: Key, txn_id: Option<TxnId>) -> IoCall {
+    let reads = vec![(key_space, key)];
     match txn_id {
         // The caller's transaction is not the runner's, so the read goes out as an effect.
         Some(txn_id) => IoCall::Effect(Box::new(Effect::Storage(StorageEffect::BatchRead {
@@ -92,7 +92,7 @@ impl RawViewOperation {
         Self::new(document_id, None, false)
     }
 
-    fn read(&mut self, step: ViewStep, key_space: &str, key: Key) -> ViewTurn {
+    fn read(&mut self, step: ViewStep, key_space: &'static str, key: Key) -> ViewTurn {
         self.step = step;
         Ok(Next::Call(row_call(key_space, key, self.txn_id)))
     }
@@ -372,8 +372,8 @@ mod call_tests {
         assert_eq!(missing.projected_event_id, None);
     }
 
-    fn read_call<T>(key_space: &str, key: Key) -> Next<T> {
-        Next::Call(IoCall::Read(vec![(key_space.to_string(), key)]))
+    fn read_call<T>(key_space: &'static str, key: Key) -> Next<T> {
+        Next::Call(IoCall::Read(vec![(key_space, key)]))
     }
 
     fn document_call<T>() -> Next<T> {
@@ -464,7 +464,7 @@ mod call_tests {
         let mut operation = RawViewOperation::new(document(), Some(txn_id), false);
         let read = StorageEffect::BatchRead {
             reads: vec![(
-                DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+                DOCUMENT_LIFECYCLE_KEYSPACE,
                 document_lifecycle_key(document()),
             )],
             txn_id: Some(txn_id),

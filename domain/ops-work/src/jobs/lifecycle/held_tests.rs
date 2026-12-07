@@ -46,7 +46,7 @@ fn entry(seed: u8) -> (Key, Value) {
 
 fn scan(after: Option<u8>) -> Next<Vec<JobReservationRecord>> {
     Next::Call(IoCall::Page {
-        space: JOB_RESERVATION_KEYSPACE.to_string(),
+        space: JOB_RESERVATION_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after: after.map(|key| Key::from(vec![key])),
         limit: MAX_RESERVATION_SCAN,

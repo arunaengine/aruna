@@ -726,12 +726,12 @@ async fn inbox_len(node: &TestNode) -> usize {
     iter_len(node, NOTIFICATION_INBOX_KEYSPACE).await
 }
 
-async fn iter_len(node: &TestNode, key_space: &str) -> usize {
+async fn iter_len(node: &TestNode, key_space: &'static str) -> usize {
     match node
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 1024,
@@ -846,7 +846,7 @@ async fn install_group_authorization(
                 .context
                 .storage_handle
                 .send_effect(Effect::Storage(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: value.into(),
                     txn_id: None,
@@ -901,7 +901,7 @@ async fn read_interest_digest(node: &TestNode, key: Vec<u8>) -> Option<WatchInte
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: key.into(),
             txn_id: None,
         }))

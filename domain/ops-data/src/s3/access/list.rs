@@ -64,7 +64,7 @@ impl ListUserOperation {
         }
         let access_keys: Vec<String> = index.into_iter().collect();
         let reads = (access_keys.iter())
-            .map(|key| (USER_ACCESS_KEYSPACE.to_string(), key.as_bytes().into()))
+            .map(|key| (USER_ACCESS_KEYSPACE, key.as_bytes().into()))
             .collect();
         self.access_keys = Some(access_keys);
         Ok(Next::Call(IoCall::Read(reads)))

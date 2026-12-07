@@ -44,11 +44,7 @@ async fn keys(test: &TestState, count: usize) {
             let key = BlobHeadKey::new(test.bucket.clone(), key)
                 .to_bytes()
                 .unwrap();
-            (
-                BLOB_HEAD_KEYSPACE.to_string(),
-                key.into(),
-                head.clone().into(),
-            )
+            (BLOB_HEAD_KEYSPACE, key.into(), head.clone().into())
         })
         .collect();
     let event = test
@@ -274,7 +270,7 @@ async fn hides_unmapped_failures() {
         id,
     );
     let write = StorageEffect::Write {
-        key_space: aruna_core::keyspaces::IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::IMPORT_INTENT_KEYSPACE,
         key,
         value: intent.to_bytes().unwrap().into(),
         txn_id: None,

@@ -222,7 +222,7 @@ async fn cancel_runs_import() {
     assert!(matches!(
         storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: JOB_STATE_KEYSPACE.to_string(),
+                key_space: JOB_STATE_KEYSPACE,
                 key: ByteView::from(job_id.to_bytes().to_vec()),
                 txn_id: None,
             })

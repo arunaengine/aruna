@@ -174,7 +174,7 @@ impl CurrentRows {
     fn first(bucket: &str, key: &str) -> Result<IoCall, OfferError> {
         let head = BlobHeadKey::new(bucket, key).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            (BLOB_HEAD_KEYSPACE, head.into()),
             crate::s3::watch_entry(bucket, key)?,
         ];
         Ok(IoCall::Read(reads))

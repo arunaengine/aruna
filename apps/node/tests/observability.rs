@@ -459,7 +459,7 @@ mod process {
         loop {
             let event = storage
                 .send_storage_effect(StorageEffect::Iter {
-                    key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+                    key_space: SYNC_OUTBOX_KEYSPACE,
                     prefix: None,
                     start: start.take().map(IterStart::After),
                     limit: 1024,
@@ -792,7 +792,7 @@ async fn inject_offline_peers(env: &process::NodeEnv, count: u8) -> TestResult<(
     let storage = env.open_storage().await;
     let event = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             prefix: None,
             start: None::<IterStart>,
             limit: 8,
@@ -832,7 +832,7 @@ async fn inject_offline_peers(env: &process::NodeEnv, count: u8) -> TestResult<(
     let value = postcard::to_allocvec(&config).expect("encode realm config");
     let event = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key,
             value: value.into(),
             txn_id: None,
@@ -856,7 +856,7 @@ async fn load_state(
 
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: NODE_STATE_KEYSPACE.to_string(),
+            key_space: NODE_STATE_KEYSPACE,
             key: b"node_state".to_vec().into(),
             txn_id: None,
         })
@@ -881,7 +881,7 @@ async fn load_realm(
 
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             prefix: None,
             start: None::<IterStart>,
             limit: 8,
@@ -899,14 +899,14 @@ async fn load_realm(
 
 async fn clear_space(
     storage: &aruna_storage::storage::handle::StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
 ) -> TestResult<()> {
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
 
     let values = match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 4096,
@@ -922,7 +922,7 @@ async fn clear_space(
     }
     let deletes = values
         .into_iter()
-        .map(|(key, _)| (key_space.to_string(), key))
+        .map(|(key, _)| (key_space, key))
         .collect();
     let event = storage
         .send_storage_effect(StorageEffect::BatchDelete {

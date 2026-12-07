@@ -294,7 +294,7 @@ pub fn record_rows(
 ) -> Result<Vec<(KeySpace, Key, Value)>, ConversionError> {
     let mut rows = vec![
         (
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             Value::from(bytes),
         ),
@@ -313,12 +313,8 @@ pub fn head_rows(revision: &VaultRevision, bytes: &[u8]) -> Result<HeadRows, Con
     let mut deletes = Vec::with_capacity(revision.predecessors.len());
     for predecessor in &revision.predecessors {
         let key = user_record_key(revision.user_id, *predecessor);
-        writes.push((
-            VAULT_RETIRED_KEYSPACE.to_string(),
-            key.clone(),
-            Value::from(&[][..]),
-        ));
-        deletes.push((VAULT_REVISION_KEYSPACE.to_string(), key));
+        writes.push((VAULT_RETIRED_KEYSPACE, key.clone(), Value::from(&[][..])));
+        deletes.push((VAULT_REVISION_KEYSPACE, key));
     }
     Ok((writes, deletes))
 }
@@ -412,7 +408,7 @@ mod tests {
         let (writes, deletes) = head_rows(&merge, &merge.to_bytes().unwrap()).unwrap();
         let retired: Vec<_> = writes
             .iter()
-            .filter(|(key_space, _, _)| key_space == VAULT_RETIRED_KEYSPACE)
+            .filter(|(key_space, _, _)| *key_space == VAULT_RETIRED_KEYSPACE)
             .map(|(_, key, _)| key.clone())
             .collect();
         let removed: Vec<_> = deletes.iter().map(|(_, key)| key.clone()).collect();
@@ -425,12 +421,12 @@ mod tests {
         assert!(
             deletes
                 .iter()
-                .all(|(key_space, _)| key_space == VAULT_REVISION_KEYSPACE)
+                .all(|(key_space, _)| *key_space == VAULT_REVISION_KEYSPACE)
         );
         assert!(
             writes
                 .iter()
-                .any(|(key_space, key, _)| key_space == VAULT_REVISION_KEYSPACE
+                .any(|(key_space, key, _)| *key_space == VAULT_REVISION_KEYSPACE
                     && *key == user_record_key(user(), merge.revision_id))
         );
     }

@@ -250,11 +250,7 @@ impl Operation for CacheOperation {
         stored.graph = stored.graph.take().or(computed.graph);
         stored.tools = stored.tools.take().or(computed.tools);
         let key = version_key(self.workflow_id, self.version);
-        let row = (
-            WORKFLOW_VERSION_KEYSPACE.to_string(),
-            key,
-            version.to_bytes()?.into(),
-        );
+        let row = (WORKFLOW_VERSION_KEYSPACE, key, version.to_bytes()?.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 

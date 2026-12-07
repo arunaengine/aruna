@@ -213,7 +213,7 @@ pub fn index_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
 
 /// A read of one row of the work keyspace.
 fn work_read(key: Vec<u8>) -> IoCall {
-    IoCall::Read(vec![(PLUGIN_WORK_KEYSPACE.to_string(), Key::from(key))])
+    IoCall::Read(vec![(PLUGIN_WORK_KEYSPACE, Key::from(key))])
 }
 
 /// A sub-plan that reads the row of work `work_id` of an install and its key, through the index.

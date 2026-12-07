@@ -91,7 +91,7 @@ impl CaptureDrainOperation {
         }
         self.step = CaptureStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            space: MATERIALIZATION_CAPTURE_KEYSPACE,
             prefix: ByteView::from(Vec::new()),
             after: self.after.clone(),
             limit: CAPTURE_PAGE_LIMIT,
@@ -164,7 +164,7 @@ impl CaptureDrainOperation {
     fn delete(&mut self, key: Key) -> Turn {
         self.current = None;
         self.step = CaptureStep::Delete;
-        let row = (MATERIALIZATION_CAPTURE_KEYSPACE.to_string(), key);
+        let row = (MATERIALIZATION_CAPTURE_KEYSPACE, key);
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -277,7 +277,7 @@ mod tests {
 
     fn deleted(sequence: u64) -> Turn {
         let row = (
-            MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            MATERIALIZATION_CAPTURE_KEYSPACE,
             capture_key(DOCUMENT, sequence),
         );
         Ok(Next::Call(IoCall::Delete(vec![row])))
@@ -285,7 +285,7 @@ mod tests {
 
     fn paged(after: Option<Key>) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            space: MATERIALIZATION_CAPTURE_KEYSPACE,
             prefix: ByteView::from(Vec::new()),
             after,
             limit: CAPTURE_PAGE_LIMIT,

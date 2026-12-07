@@ -81,7 +81,7 @@ impl RemoveEntryOperation {
         };
         let row = action_entry(&self.record).map_err(|_| ActionError::Unavailable)?;
         let base = (
-            SYNC_BASE_KEYSPACE.to_string(),
+            SYNC_BASE_KEYSPACE,
             base_key(self.folder.folder_id, &self.relative),
         );
         self.step = RemoveStep::Commit;
@@ -194,10 +194,7 @@ mod tests {
         assert_eq!(commit.transaction(), TransactionMode::Write);
         let audit = IoCall::Write(vec![action_entry(&applied).unwrap()]);
         assert_eq!(commit.first(), Ok(Next::Call(audit)));
-        let base = (
-            SYNC_BASE_KEYSPACE.to_string(),
-            base_key(folder().folder_id, "a.txt"),
-        );
+        let base = (SYNC_BASE_KEYSPACE, base_key(folder().folder_id, "a.txt"));
         let drop = IoCall::Delete(vec![base]);
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Call(drop)));
         assert_eq!(commit.next(IoResult::Done), Ok(Next::Done(())));

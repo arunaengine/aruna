@@ -39,9 +39,9 @@ pub struct GroupShare {
 pub type BindingShare = (RangeCounters, Option<(Ulid, u64)>);
 
 /// One page of a scan in the operation's snapshot.
-fn scan(space: &str, prefix: Option<Key>, after: Option<Key>) -> IoCall {
+fn scan(space: &'static str, prefix: Option<Key>, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: prefix.unwrap_or_else(|| Key::from(Vec::new())),
         after,
         limit: SCAN_PAGE,
@@ -110,7 +110,7 @@ impl BindingShareOperation {
         let keys: BTreeSet<Vec<u8>> = held.into_iter().chain(own).collect();
         self.keys = keys.into_iter().collect();
         let reads = (self.keys.iter())
-            .map(|key| (RANGE_COUNTER_KEYSPACE.to_string(), key.clone().into()))
+            .map(|key| (RANGE_COUNTER_KEYSPACE, key.clone().into()))
             .collect();
         self.state = ShareState::Counters;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -162,7 +162,7 @@ impl Operation for BindingShareOperation {
 
     fn first(&mut self) -> Result<Next<BindingShare>, UsageError> {
         let set = self.binding.set_id.to_bytes().to_vec().into();
-        let read = vec![(DISTRIBUTION_KEYSPACE.to_string(), set)];
+        let read = vec![(DISTRIBUTION_KEYSPACE, set)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -325,7 +325,7 @@ mod tests {
         let mut operation = share();
         assert_eq!(operation.transaction(), TransactionMode::ReadSnapshot);
         let start = IoCall::Read(vec![(
-            DISTRIBUTION_KEYSPACE.to_string(),
+            DISTRIBUTION_KEYSPACE,
             set_id.to_bytes().to_vec().into(),
         )]);
         assert_eq!(operation.first(), Ok(Next::Call(start)));

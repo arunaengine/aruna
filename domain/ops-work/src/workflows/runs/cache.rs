@@ -107,7 +107,7 @@ impl LookupCacheOperation {
         self.step = LookupStep::Row;
         let row = cache_row(&namespace, &self.task_key);
         Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_CACHE_KEYSPACE.to_string(),
+            WORKFLOW_CACHE_KEYSPACE,
             row,
         )])))
     }
@@ -295,7 +295,7 @@ impl StoreCacheOperation {
             record.outputs = self.pinned.clone();
             record.created_at_ms = self.now_ms;
             writes.push((
-                WORKFLOW_CACHE_KEYSPACE.to_string(),
+                WORKFLOW_CACHE_KEYSPACE,
                 cache_row(namespace, &record.task_key),
                 ByteView::from(record.to_bytes()?),
             ));

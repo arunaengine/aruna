@@ -839,7 +839,7 @@ async fn aggregate_work_bounded() {
         .to_bytes()
         .unwrap();
     let read = StorageEffect::Read {
-        key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+        key_space: BLOB_VERSIONS_KEYSPACE,
         key: row.into(),
         txn_id: None,
     };

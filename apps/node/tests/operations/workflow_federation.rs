@@ -270,7 +270,7 @@ async fn advertise_executor(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_INFO_KEYSPACE.to_owned(),
+            key_space: NODE_INFO_KEYSPACE,
             key: node_info_key(target).into(),
             value: postcard::to_allocvec(&doc)?.into(),
             txn_id: None,

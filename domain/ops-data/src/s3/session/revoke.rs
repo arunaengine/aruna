@@ -29,7 +29,7 @@ enum RevokePhase {
 pub struct RevokeS3Operation {
     config: RevokeS3Config,
     owner_key: Option<Key>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     phase: RevokePhase,
 }
 
@@ -58,17 +58,14 @@ impl RevokeS3Operation {
         }
         let expiry = expiry_key(session.expiry, &session.access_key)?;
         self.deletes = vec![
-            (
-                S3_SESSION_KEYSPACE.to_string(),
-                session.access_key.as_bytes().into(),
-            ),
-            (SESSION_EXPIRY_KEYSPACE.to_string(), expiry),
+            (S3_SESSION_KEYSPACE, session.access_key.as_bytes().into()),
+            (SESSION_EXPIRY_KEYSPACE, expiry),
         ];
         let owner = owner_key(session.user_identity, session.group_id);
         self.owner_key = Some(owner.clone());
         self.phase = RevokePhase::Index;
         Ok(Next::Call(IoCall::Read(vec![(
-            SESSION_OWNER_KEYSPACE.to_string(),
+            SESSION_OWNER_KEYSPACE,
             owner,
         )])))
     }
@@ -79,16 +76,11 @@ impl RevokeS3Operation {
         index.remove(&self.config.access_key);
         let owner = self.owner_key.clone().ok_or(S3SessionError::Failed)?;
         if index.is_empty() {
-            self.deletes
-                .push((SESSION_OWNER_KEYSPACE.to_string(), owner));
+            self.deletes.push((SESSION_OWNER_KEYSPACE, owner));
             return Ok(self.delete());
         }
         self.phase = RevokePhase::Write;
-        let row = (
-            SESSION_OWNER_KEYSPACE.to_string(),
-            owner,
-            encode_index(&index)?,
-        );
+        let row = (SESSION_OWNER_KEYSPACE, owner, encode_index(&index)?);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
@@ -107,10 +99,7 @@ impl Operation for RevokeS3Operation {
             return Err(S3SessionError::InvalidAccessKey);
         }
         let key = self.config.access_key.as_bytes().into();
-        Ok(Next::Call(IoCall::Read(vec![(
-            S3_SESSION_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(S3_SESSION_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, S3SessionError> {
@@ -159,7 +148,7 @@ mod tests {
     fn reads_session_first() {
         let key = valid_key();
         let mut operation = RevokeS3Operation::new(config(&key));
-        let read = vec![(S3_SESSION_KEYSPACE.to_string(), key.as_bytes().into())];
+        let read = vec![(S3_SESSION_KEYSPACE, key.as_bytes().into())];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
         assert_eq!(
             operation.transaction(),
@@ -176,11 +165,11 @@ mod tests {
         let owner: Key = b"owner".to_vec().into();
         let session: Key = key.as_bytes().into();
         operation.owner_key = Some(owner.clone());
-        operation.deletes = vec![(S3_SESSION_KEYSPACE.to_string(), session.clone())];
+        operation.deletes = vec![(S3_SESSION_KEYSPACE, session.clone())];
         operation.phase = RevokePhase::Index;
         let deletes = vec![
-            (S3_SESSION_KEYSPACE.to_string(), session),
-            (SESSION_OWNER_KEYSPACE.to_string(), owner),
+            (S3_SESSION_KEYSPACE, session),
+            (SESSION_OWNER_KEYSPACE, owner),
         ];
         let empty = operation.next(IoResult::Values(vec![None]));
         assert_eq!(empty, Ok(Next::Call(IoCall::Delete(deletes))));

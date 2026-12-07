@@ -57,7 +57,7 @@ fn config_read() -> Next<PolicyAnswer> {
 
 fn policy_read(policy: &VerifiedPolicy) -> Next<PolicyAnswer> {
     let target = placement_policy_target(policy.policy_ref().policy_id);
-    let row = (target.storage_keyspace().to_string(), target.storage_key());
+    let row = (target.storage_keyspace(), target.storage_key());
     Next::Call(IoCall::Read(vec![row]))
 }
 

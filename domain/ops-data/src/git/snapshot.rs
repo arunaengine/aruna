@@ -109,7 +109,7 @@ impl Operation for CurrentOperation {
         // A job that published its graph, a late merge too, stores it only when it finishes, so
         // until then the raw view can be older. A job still waiting for dependencies holds nothing.
         Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            space: MATERIALIZATION_CAPTURE_KEYSPACE,
             prefix: document_job_prefix(self.document.document_id),
             after: None,
             limit: 1,

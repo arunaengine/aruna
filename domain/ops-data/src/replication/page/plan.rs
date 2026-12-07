@@ -203,20 +203,17 @@ pub(super) fn guard_reads(page: &ReferencePage) -> Result<Vec<(KeySpace, Key)>, 
     let bucket: Key = page.bucket.as_bytes().to_vec().into();
     let set: Key = page.publication.set_id.to_bytes().to_vec().into();
     let mut reads = vec![
-        (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-        (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket),
-        (PURGE_FENCE_KEYSPACE.to_string(), fence_key(&page.bucket)),
-        (DISTRIBUTION_KEYSPACE.to_string(), set.clone()),
-        (DISTRIBUTION_FENCE_KEYSPACE.to_string(), set),
+        (S3_BUCKET_KEYSPACE, bucket.clone()),
+        (BUCKET_ENCRYPTION_KEYSPACE, bucket),
+        (PURGE_FENCE_KEYSPACE, fence_key(&page.bucket)),
+        (DISTRIBUTION_KEYSPACE, set.clone()),
+        (DISTRIBUTION_FENCE_KEYSPACE, set),
     ];
     for manifest in &page.manifests {
         let version = VersionKey::new(&page.bucket, &manifest.key, manifest.version_id);
         let head = BlobHeadKey::new(&page.bucket, &manifest.key);
-        reads.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
-            version.to_bytes()?.into(),
-        ));
-        reads.push((BLOB_HEAD_KEYSPACE.to_string(), head.to_bytes()?.into()));
+        reads.push((BLOB_VERSIONS_KEYSPACE, version.to_bytes()?.into()));
+        reads.push((BLOB_HEAD_KEYSPACE, head.to_bytes()?.into()));
         reads.push(crate::s3::watch_entry(&page.bucket, &manifest.key)?);
     }
     Ok(reads)
@@ -341,7 +338,7 @@ pub(super) fn previous_reads(
         } = plan
         {
             let key = VersionKey::new(&page.bucket, &manifest.key, *previous);
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), key.to_bytes()?.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
         }
     }
     Ok(reads)
@@ -400,7 +397,7 @@ pub(super) fn page_rows(
         let key = &manifest.key;
         let version_key = VersionKey::new(&page.bucket, key, manifest.version_id);
         rows.writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             item.compact.to_bytes()?.into(),
         ));
@@ -425,11 +422,8 @@ pub(super) fn page_rows(
                 .filter(|_| was_live)
                 .unwrap_or_else(|| ids.mint(now_ms));
             let pointer = head_pointer(manifest, item).with_life(Some(life_id));
-            rows.writes.push((
-                BLOB_HEAD_KEYSPACE.to_string(),
-                head.into(),
-                pointer.to_bytes()?.into(),
-            ));
+            rows.writes
+                .push((BLOB_HEAD_KEYSPACE, head.into(), pointer.to_bytes()?.into()));
             rows.changed_heads.push(key.clone());
             if guards.watches.get(index).copied().unwrap_or(false) {
                 rows.deletes
@@ -440,7 +434,7 @@ pub(super) fn page_rows(
         if let Some(receipt) = tagged_receipt((&page.bucket, key), &manifest.metadata, false) {
             let id = manifest.version_id.to_bytes().to_vec();
             rows.writes
-                .push((SYNC_RECEIPT_KEYSPACE.to_string(), receipt.into(), id.into()));
+                .push((SYNC_RECEIPT_KEYSPACE, receipt.into(), id.into()));
         }
         // A new head releases an offered directory observation and may revive the key.
         let released = replaced

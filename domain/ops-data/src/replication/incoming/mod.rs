@@ -343,9 +343,9 @@ pub struct IncomingVersionOperation {
     defer_quota: bool,
     replaced_reference_bytes: u64,
     /// Envelope rows of the replaced version, deleted with its metadata.
-    replaced_envelope: Vec<(String, Key)>,
+    replaced_envelope: Vec<(&'static str, Key)>,
     /// The rows the last replaced-envelope read asked for, in order.
-    replaced_reads: Vec<(String, Key)>,
+    replaced_reads: Vec<(&'static str, Key)>,
     pending_head: Option<PendingHeadTransition>,
     release_id: Option<Ulid>,
     apply_committed: bool,
@@ -842,15 +842,24 @@ impl IncomingVersionOperation {
         Ok(Next::Call(call))
     }
 
-    fn read(&mut self, state: IncomingVersionState, space: &str, key: impl Into<Key>) -> Turn {
+    fn read(
+        &mut self,
+        state: IncomingVersionState,
+        space: &'static str,
+        key: impl Into<Key>,
+    ) -> Turn {
         self.call(state, read_row(space, key))
     }
 
-    fn reads(&mut self, state: IncomingVersionState, reads: Vec<(String, Key)>) -> Turn {
+    fn reads(&mut self, state: IncomingVersionState, reads: Vec<(&'static str, Key)>) -> Turn {
         self.call(state, IoCall::Read(reads))
     }
 
-    fn write(&mut self, state: IncomingVersionState, rows: Vec<(String, Key, Value)>) -> Turn {
+    fn write(
+        &mut self,
+        state: IncomingVersionState,
+        rows: Vec<(&'static str, Key, Value)>,
+    ) -> Turn {
         self.call(state, IoCall::Write(rows))
     }
 
@@ -1105,7 +1114,7 @@ impl IncomingVersionOperation {
             Err(err) => return self.fail(err.into()),
         };
         let Some(pointer) = pointer else {
-            let mut delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head_key)];
+            let mut delete = vec![(BLOB_HEAD_KEYSPACE, head_key)];
             if self.watch_present {
                 match crate::s3::watch_entry(&self.manifest.bucket, &self.manifest.key) {
                     Ok(row) => {
@@ -1124,7 +1133,7 @@ impl IncomingVersionOperation {
             Ok(value) => value,
             Err(err) => return self.fail(err.into()),
         };
-        let mut rows = vec![(BLOB_HEAD_KEYSPACE.to_string(), head_key, head.into())];
+        let mut rows = vec![(BLOB_HEAD_KEYSPACE, head_key, head.into())];
         if let Some(hash) = current_hash {
             match self.index_row(&context, hash) {
                 Ok(row) => rows.push(row),
@@ -1138,10 +1147,10 @@ impl IncomingVersionOperation {
         &self,
         context: &HeadAliasContext,
         hash: [u8; 32],
-    ) -> Result<(String, Key, Value), IncomingVersionError> {
+    ) -> Result<(&'static str, Key, Value), IncomingVersionError> {
         let key = context.path_index_key(hash, self.manifest.version_id);
         let key = key.to_bytes()?.into();
-        Ok((PATHS_INDEX_KEYSPACE.to_string(), key, Vec::new().into()))
+        Ok((PATHS_INDEX_KEYSPACE, key, Vec::new().into()))
     }
 
     fn effective_materialized_location(&self) -> Result<BackendLocation, IncomingVersionError> {

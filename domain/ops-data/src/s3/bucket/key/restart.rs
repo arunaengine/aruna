@@ -271,13 +271,13 @@ impl RestartScanOperation {
         }
     }
 
-    fn scan(&mut self, step: ScanStep, key_space: &str, prefix: Option<Vec<u8>>) -> Step {
+    fn scan(&mut self, step: ScanStep, key_space: &'static str, prefix: Option<Vec<u8>>) -> Step {
         self.step = step;
         Ok(iter(key_space, prefix, None, SCAN_LIMIT))
     }
 
     /// Grants and copies of one bucket are read whole.
-    fn scan_rows(&mut self, step: ScanStep, key_space: &str, bucket_id: Ulid) -> Step {
+    fn scan_rows(&mut self, step: ScanStep, key_space: &'static str, bucket_id: Ulid) -> Step {
         self.step = step;
         let prefix = Some(bucket_id.to_bytes().to_vec());
         Ok(iter(key_space, prefix, None, usize::MAX))
@@ -444,13 +444,13 @@ impl RestartScanOperation {
 }
 
 fn iter(
-    key_space: &str,
+    key_space: &'static str,
     prefix: Option<Vec<u8>>,
     start: Option<Key>,
     limit: usize,
 ) -> Next<Vec<RestartedBucket>> {
     Next::Call(IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: prefix.unwrap_or_default().into(),
         after: start,
         limit,

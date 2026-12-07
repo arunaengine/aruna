@@ -32,7 +32,7 @@ struct Fixture {
     state: Arc<ServerState>,
 }
 
-async fn write_row(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_row(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     crate::tests::routes::write_fixture(state, key_space, key.into(), value.into()).await;
 }
 

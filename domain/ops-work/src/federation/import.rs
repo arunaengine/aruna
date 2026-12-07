@@ -475,14 +475,8 @@ impl Operation for CheckBoundOperation {
 
     fn first(&mut self) -> Result<Next<()>, ImportError> {
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                FEDERATION_KEYSPACE.to_string(),
-                record_key(self.upload_id).into(),
-            ),
-            (
-                ROCRATE_UPLOAD_KEYSPACE.to_string(),
-                stored_upload_key(self.upload_id),
-            ),
+            (FEDERATION_KEYSPACE, record_key(self.upload_id).into()),
+            (ROCRATE_UPLOAD_KEYSPACE, stored_upload_key(self.upload_id)),
         ])))
     }
 
@@ -1238,7 +1232,7 @@ pub(crate) mod tests {
         };
         let target = DocumentTarget::RealmConfig { realm_id: realm(2) };
         let effect = StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -1385,7 +1379,7 @@ pub(crate) mod tests {
             distribution: None,
         };
         let effect = StorageEffect::Write {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             key: b"lab".to_vec().into(),
             value: info.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1523,7 +1517,7 @@ pub(crate) mod tests {
         let conflict = write_import(&context, "key", second, &other).await;
         assert_eq!(conflict, Err(ImportError::Conflict));
         let swept = StorageEffect::Delete {
-            key_space: aruna_core::keyspaces::ROCRATE_UPLOAD_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::ROCRATE_UPLOAD_KEYSPACE,
             key: first.to_bytes().to_vec().into(),
             txn_id: None,
         };

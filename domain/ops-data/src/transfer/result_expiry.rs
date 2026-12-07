@@ -87,7 +87,7 @@ impl Operation for OpenIntentOperation {
         }
         self.checked = true;
         let row = (
-            RESULT_EXPIRY_KEYSPACE.to_string(),
+            RESULT_EXPIRY_KEYSPACE,
             Key::from(self.key.clone()),
             Value::from(self.intent.to_bytes()?),
         );
@@ -114,12 +114,9 @@ impl Operation for CloseIntentOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ResultExpiryError> {
         let reads = vec![
+            (RESULT_EXPIRY_KEYSPACE, Key::from(self.key.clone())),
             (
-                RESULT_EXPIRY_KEYSPACE.to_string(),
-                Key::from(self.key.clone()),
-            ),
-            (
-                RESULT_EXPIRY_KEYSPACE.to_string(),
+                RESULT_EXPIRY_KEYSPACE,
                 Key::from(ResultIntent::published_key(&self.key)),
             ),
         ];
@@ -145,7 +142,7 @@ impl Operation for CloseIntentOperation {
         let version_id = version_id.transpose().map_err(ConversionError::from)?;
         intent.state = IntentState::Closing { version_id };
         let row = (
-            RESULT_EXPIRY_KEYSPACE.to_string(),
+            RESULT_EXPIRY_KEYSPACE,
             Key::from(self.key.clone()),
             Value::from(intent.to_bytes()?),
         );
@@ -311,9 +308,9 @@ impl ExpireResultsOperation {
     }
 
     fn drop_rows(&mut self, key: Vec<u8>) -> Turn {
-        let space = RESULT_EXPIRY_KEYSPACE.to_string();
+        let space = RESULT_EXPIRY_KEYSPACE;
         let deletes = vec![
-            (space.clone(), Key::from(ResultIntent::published_key(&key))),
+            (space, Key::from(ResultIntent::published_key(&key))),
             (space, Key::from(key)),
         ];
         self.step = Step::Drop;
@@ -327,7 +324,7 @@ impl Operation for ExpireResultsOperation {
 
     fn first(&mut self) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: RESULT_EXPIRY_KEYSPACE.to_string(),
+            space: RESULT_EXPIRY_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: EXPIRY_PAGE,

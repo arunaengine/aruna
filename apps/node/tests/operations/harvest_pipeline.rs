@@ -212,12 +212,12 @@ async fn seed_auth(
 
 async fn read_value(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
 ) -> Result<Option<Vec<u8>>, BoxError> {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             txn_id: None,
         })
@@ -381,7 +381,7 @@ async fn seed_source(fixture: &Fixture, endpoint: &str) -> Result<HarvestSource,
     for (key_space, key, value) in connector_writes(&connector, None)? {
         write_value(
             &fixture.context.storage_handle,
-            &key_space,
+            key_space,
             key.as_ref().to_vec(),
             value.as_ref().to_vec(),
         )
@@ -842,7 +842,7 @@ async fn groups_separate_provenance() -> Result<(), BoxError> {
     for (key_space, key, value) in connector_writes(&connector_for_second, None)? {
         write_value(
             &fixture.context.storage_handle,
-            &key_space,
+            key_space,
             key.as_ref().to_vec(),
             value.as_ref().to_vec(),
         )

@@ -620,10 +620,15 @@ fn drop_session(state: &Arc<ServerState>, job_id: JobId) {
     }
 }
 
-async fn write_row(storage: &StorageHandle, key_space: &str, key: ByteView, value: Vec<u8>) {
+async fn write_row(
+    storage: &StorageHandle,
+    key_space: &'static str,
+    key: ByteView,
+    value: Vec<u8>,
+) {
     let _ = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value: value.into(),
             txn_id: None,

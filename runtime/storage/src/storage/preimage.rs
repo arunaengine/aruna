@@ -114,10 +114,10 @@ impl FjallStorage {
     pub(super) fn note_rows<'a>(
         &mut self,
         txn_id: ulid::Ulid,
-        rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
+        rows: impl IntoIterator<Item = (&'static str, &'a ByteView)>,
     ) {
         let rows = rows.into_iter().filter(|(space, _)| is_source(space));
-        let noted = rows.map(|(space, key)| (space.to_string(), key.clone()));
+        let noted = rows.map(|(space, key)| (space, key.clone()));
         let mut noted = noted.peekable();
         if noted.peek().is_some() {
             self.txn_rows.entry(txn_id).or_default().extend(noted);

@@ -214,7 +214,7 @@ fn check_run_event(event: &AdminDocumentEvent, realm_id: RealmId) -> Result<(), 
 
 fn target_row(target: &DocumentTarget, bytes: Vec<u8>) -> Row {
     (
-        target.storage_keyspace().to_string(),
+        target.storage_keyspace(),
         target.storage_key(),
         bytes.into(),
     )
@@ -410,18 +410,18 @@ pub fn user_batch(
         }
         if let Some(canonical) = claims.first().copied() {
             writes.push((
-                SUBJECT_CLAIMS_KEYSPACE.to_string(),
+                SUBJECT_CLAIMS_KEYSPACE,
                 subject_key.clone(),
                 postcard::to_allocvec(&claims).map_err(invalid)?.into(),
             ));
             writes.push((
-                SUBJECT_INDEX_KEYSPACE.to_string(),
+                SUBJECT_INDEX_KEYSPACE,
                 subject_key,
                 subject_index_value(canonical),
             ));
         } else {
-            deletes.push((SUBJECT_CLAIMS_KEYSPACE.to_string(), subject_key.clone()));
-            deletes.push((SUBJECT_INDEX_KEYSPACE.to_string(), subject_key));
+            deletes.push((SUBJECT_CLAIMS_KEYSPACE, subject_key.clone()));
+            deletes.push((SUBJECT_INDEX_KEYSPACE, subject_key));
         }
     }
     // Claims of the linked login; more than one claim leaves it unusable until resolved.
@@ -437,10 +437,10 @@ pub fn user_batch(
             claims.remove(&user_id);
         }
         if claims.is_empty() {
-            deletes.push((FEDERATION_KEYSPACE.to_string(), key));
+            deletes.push((FEDERATION_KEYSPACE, key));
         } else {
             let value = postcard::to_allocvec(&claims).map_err(invalid)?;
-            writes.push((FEDERATION_KEYSPACE.to_string(), key, value.into()));
+            writes.push((FEDERATION_KEYSPACE, key, value.into()));
         }
     }
     Ok(Some((deletes, writes)))
@@ -475,7 +475,7 @@ fn group_entries(
     Ok(vec![
         target_row(&target, postcard::to_allocvec(&group).map_err(invalid)?),
         (
-            OWNER_INDEX_KEYSPACE.to_string(),
+            OWNER_INDEX_KEYSPACE,
             owner_group_key(group.owner, group.group_id).into(),
             ByteView::from(Vec::new()),
         ),

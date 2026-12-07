@@ -142,7 +142,7 @@ async fn storage_iter_pagination() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let _ = storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: "iter_test".to_string(),
+                key_space: "iter_test",
                 key: ByteView::from(*k),
                 value: ByteView::from(*v),
                 txn_id: None,
@@ -152,7 +152,7 @@ async fn storage_iter_pagination() -> Result<(), Box<dyn std::error::Error>> {
 
     let first = storage
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: "iter_test".to_string(),
+            key_space: "iter_test",
             prefix: Some(ByteView::from(*b"a")),
             start: None,
             limit: 2,
@@ -175,7 +175,7 @@ async fn storage_iter_pagination() -> Result<(), Box<dyn std::error::Error>> {
 
     let second = storage
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: "iter_test".to_string(),
+            key_space: "iter_test",
             prefix: Some(ByteView::from(*b"a")),
             start: next_start_after.map(IterStart::After),
             limit: 2,

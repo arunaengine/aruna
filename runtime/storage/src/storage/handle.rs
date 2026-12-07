@@ -473,7 +473,7 @@ impl StorageHandle {
                 key,
                 txn_id: None,
             } => {
-                let row = cached_slot(&key_space).map(|slot| (slot, key.clone()));
+                let row = cached_slot(key_space).map(|slot| (slot, key.clone()));
                 if let Some(value) = row.as_ref().and_then(|row| cache.get(row)) {
                     return StorageEvent::ReadResult { key, value };
                 }
@@ -504,7 +504,11 @@ impl StorageHandle {
 
     /// Reads only the rows the cache misses, in one batch. Hits are kept only while no cached
     /// row changed until that batch was answered; else the whole batch reads one snapshot.
-    async fn read_batch(&self, cache: &HotCache, reads: Vec<(String, ByteView)>) -> StorageEvent {
+    async fn read_batch(
+        &self,
+        cache: &HotCache,
+        reads: Vec<(&'static str, ByteView)>,
+    ) -> StorageEvent {
         let mut generation = cache.generation();
         let rows: Vec<Option<Row>> = reads
             .iter()

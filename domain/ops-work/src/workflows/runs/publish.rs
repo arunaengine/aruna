@@ -250,11 +250,7 @@ impl PublishDeviceOperation {
 
     fn store_frozen(&mut self, frozen: FrozenWorkflow, step: PublishStep) -> PublishTurn {
         let bytes = postcard::to_allocvec(&frozen).map_err(unavailable)?;
-        let row = (
-            RUN_PUBLISH_KEYSPACE.to_string(),
-            self.frozen_key()?,
-            bytes.into(),
-        );
+        let row = (RUN_PUBLISH_KEYSPACE, self.frozen_key()?, bytes.into());
         self.frozen = Some(frozen);
         self.step = step;
         Ok(Next::Call(IoCall::Write(vec![row])))

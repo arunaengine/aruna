@@ -279,7 +279,7 @@ mod tests {
                 let user_id =
                     UserId::local(Ulid::from_parts(1_800_000_000_000, index as u128), realm_id);
                 (
-                    USER_KEYSPACE.to_string(),
+                    USER_KEYSPACE,
                     ByteView::from(user_id.to_storage_key()),
                     ByteView::from(vec![index as u8]),
                 )

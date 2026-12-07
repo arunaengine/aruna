@@ -199,7 +199,7 @@ impl ReclaimSweepOperation {
 
     fn read_queue(&mut self) -> SweepTurn {
         let page = IoCall::Page {
-            space: BLOB_RECLAIM_KEYSPACE.to_string(),
+            space: BLOB_RECLAIM_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.take(),
             limit: RECLAIM_PAGE_SIZE,
@@ -317,7 +317,7 @@ impl ReclaimSweepOperation {
             return self.after_page();
         }
         let deletes = (self.stale.drain(..))
-            .map(|key| (BLOB_RECLAIM_KEYSPACE.to_string(), key))
+            .map(|key| (BLOB_RECLAIM_KEYSPACE, key))
             .collect();
         self.call(SweepStep::Stale, IoCall::Delete(deletes))
     }
@@ -502,7 +502,7 @@ impl BackendStatusOperation {
         }
         self.candidates_read = true;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            space: BLOB_CLEANUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: CLEANUP_SCAN_LIMIT,
@@ -541,7 +541,7 @@ impl Operation for BackendStatusOperation {
 
     fn first(&mut self) -> StatusTurn {
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_RECLAIM_KEYSPACE.to_string(),
+            space: BLOB_RECLAIM_KEYSPACE,
             prefix: ReclaimCandidateKey::prefix(&self.backend).into(),
             after: None,
             limit: STATUS_SCAN_LIMIT,

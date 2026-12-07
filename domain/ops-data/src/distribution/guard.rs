@@ -74,11 +74,11 @@ pub struct WriteAuthority {
 }
 
 /// The set's record and its local fence row, in this order.
-pub fn authority_reads(set_id: Ulid) -> Vec<(String, Key)> {
+pub fn authority_reads(set_id: Ulid) -> Vec<(&'static str, Key)> {
     let key: Key = set_id.to_bytes().to_vec().into();
     vec![
-        (DISTRIBUTION_KEYSPACE.to_string(), key.clone()),
-        (DISTRIBUTION_FENCE_KEYSPACE.to_string(), key),
+        (DISTRIBUTION_KEYSPACE, key.clone()),
+        (DISTRIBUTION_FENCE_KEYSPACE, key),
     ]
 }
 

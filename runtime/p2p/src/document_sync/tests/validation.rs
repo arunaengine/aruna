@@ -195,7 +195,7 @@ async fn defers_unknown_authority() {
     batch_write_to(
         &storage,
         vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             Value::from(config.to_bytes(&actor).expect("config encodes")),
         )],

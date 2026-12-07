@@ -269,7 +269,7 @@ impl Operation for ChangeTask {
         };
         self.phase = Phase::Records;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: submission_prefix(*submission),
             after: None,
             limit: 1,

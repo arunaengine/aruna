@@ -542,9 +542,9 @@ mod tests {
         };
         let keys: Vec<_> = keys
             .iter()
-            .map(|(space, key)| (space.as_str(), key.to_vec()))
+            .map(|(space, key)| (*space, key.to_vec()))
             .collect();
-        assert_eq!(keys, [(PLUGIN_STATE_KEYSPACE, value_key(install, "k"))]);
+        assert_eq!(*keys, [(PLUGIN_STATE_KEYSPACE, value_key(install, "k"))]);
         let Next::Call(IoCall::Write(rows)) = plan.next(IoResult::Done).unwrap() else {
             panic!("the bytes and intent follow");
         };

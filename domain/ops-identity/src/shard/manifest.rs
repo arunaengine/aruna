@@ -39,7 +39,7 @@ impl ManifestScanOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<ShardManifestEntry>> {
         Next::Call(IoCall::Page {
-            space: SHARD_MANIFEST_KEYSPACE.to_string(),
+            space: SHARD_MANIFEST_KEYSPACE,
             prefix: self.prefix.clone(),
             after,
             limit: MANIFEST_SCAN_PAGE,

@@ -482,9 +482,9 @@ async fn fires_and_skips() {
         }],
     };
     let (space, key, value) = schedule_cursor_row(auto_id, &rewind).unwrap();
-    env.write_row(&space, key, value).await;
+    env.write_row(space, key, value).await;
     let (due_space, due_key, due_value) = schedule_due_row(rewind.due_ms, auto_id, env.group);
-    env.write_row(&due_space, due_key, due_value).await;
+    env.write_row(due_space, due_key, due_value).await;
 
     let first = drive(TickTimersOperation::new(env.realm), &env.ctx)
         .await
@@ -507,9 +507,9 @@ async fn fires_and_skips() {
         }],
     };
     let (space, key, value) = schedule_cursor_row(auto_id, &long_outage).unwrap();
-    env.write_row(&space, key, value).await;
+    env.write_row(space, key, value).await;
     let (due_space, due_key, due_value) = schedule_due_row(long_outage.due_ms, auto_id, env.group);
-    env.write_row(&due_space, due_key, due_value).await;
+    env.write_row(due_space, due_key, due_value).await;
 
     let missed = drive(TickTimersOperation::new(env.realm), &env.ctx)
         .await
@@ -563,7 +563,7 @@ async fn fires_and_skips() {
         }],
     };
     let (space, key, value) = schedule_cursor_row(auto_id, &preserve_cursor).unwrap();
-    env.write_row(&space, key, value).await;
+    env.write_row(space, key, value).await;
     let approved_again = drive(
         ChangeAutomationOperation::new(
             &env.owner,

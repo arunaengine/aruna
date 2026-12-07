@@ -12,9 +12,9 @@ use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
 use tempfile::tempdir;
 use ulid::Ulid;
 
-fn write(key_space: &str, txn_id: Option<Ulid>) -> StorageEffect {
+fn write(key_space: &'static str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: b"realm".to_vec().into(),
         value: b"config".to_vec().into(),
         txn_id,
@@ -53,8 +53,8 @@ fn commits_count_changes() {
     let aborted = start(&mut storage);
     storage.process_effect(StorageEffect::BatchDelete {
         deletes: vec![
-            ("other".to_string(), b"a".to_vec().into()),
-            (REALM_CONFIG_KEYSPACE.to_string(), b"realm".to_vec().into()),
+            ("other", b"a".to_vec().into()),
+            (REALM_CONFIG_KEYSPACE, b"realm".to_vec().into()),
         ],
         txn_id: Some(aborted),
     });
@@ -69,13 +69,9 @@ fn commits_count_changes() {
     storage.process_effect(write(REALM_CONFIG_KEYSPACE, None));
     storage.process_effect(StorageEffect::BatchWrite {
         writes: vec![
+            ("other", b"a".to_vec().into(), b"v".to_vec().into()),
             (
-                "other".to_string(),
-                b"a".to_vec().into(),
-                b"v".to_vec().into(),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 b"realm".to_vec().into(),
                 b"v".to_vec().into(),
             ),
@@ -83,14 +79,14 @@ fn commits_count_changes() {
         txn_id: None,
     });
     storage.process_effect(StorageEffect::Delete {
-        key_space: REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: REALM_CONFIG_KEYSPACE,
         key: b"realm".to_vec().into(),
         txn_id: None,
     });
     let deleted = storage.process_effect(StorageEffect::BatchDelete {
         deletes: vec![
-            ("other".to_string(), b"a".to_vec().into()),
-            (REALM_CONFIG_KEYSPACE.to_string(), b"realm".to_vec().into()),
+            ("other", b"a".to_vec().into()),
+            (REALM_CONFIG_KEYSPACE, b"realm".to_vec().into()),
         ],
         txn_id: None,
     });
@@ -131,7 +127,7 @@ fn conflict_keeps_count() {
     let (handle, _receivers) = StorageHandle::new();
     let mut storage = worker(&dir, &handle);
     let read = |txn_id| StorageEffect::Read {
-        key_space: REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: REALM_CONFIG_KEYSPACE,
         key: b"realm".to_vec().into(),
         txn_id: Some(txn_id),
     };

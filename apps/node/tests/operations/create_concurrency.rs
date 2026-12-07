@@ -75,7 +75,7 @@ async fn concurrent_creates_succeed() -> Result<(), BoxError> {
     realm_config.seed_job_control(node_id, 0);
     storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: realm_config.to_bytes(&seed_actor)?.into(),
             txn_id: None,

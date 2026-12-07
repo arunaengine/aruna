@@ -524,12 +524,12 @@ mod tests {
             &fixture.storage,
             vec![
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     ByteView::from(local.group_id.to_bytes().to_vec()),
                     ByteView::from(local.to_bytes(&actor).unwrap()),
                 ),
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     ByteView::from(foreign.group_id.to_bytes().to_vec()),
                     ByteView::from(foreign.to_bytes(&actor).unwrap()),
                 ),

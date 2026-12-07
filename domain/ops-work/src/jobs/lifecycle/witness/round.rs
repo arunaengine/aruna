@@ -439,7 +439,7 @@ impl WitnessRoundOperation {
         let rows = to_bytes(explain)
             .map(|bytes| {
                 let value = Value::from(bytes.as_slice());
-                vec![(PLAN_EXPLAIN_KEYSPACE.to_string(), key, value)]
+                vec![(PLAN_EXPLAIN_KEYSPACE, key, value)]
             })
             .map_err(|error| JobMutationError::Storage(error.to_string()));
         Ok(IoCall::child(RowBatch::write(rows)))

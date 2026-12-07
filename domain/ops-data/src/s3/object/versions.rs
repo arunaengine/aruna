@@ -272,7 +272,7 @@ impl ListVersionsOperation {
         self.state = ListVersionsState::Heads;
         // An inclusive start needs the storage scan itself; it joins the read snapshot.
         let scan = Effect::Storage(StorageEffect::Iter {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             prefix: Some(self.scan_prefix.clone().into()),
             start,
             limit: self.head_round_limit,
@@ -355,7 +355,7 @@ impl ListVersionsOperation {
         let prefix = VersionKey::object_prefix(&self.input.bucket, key)?;
         self.state = ListVersionsState::VersionsKey;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: prefix.into(),
             after: self.version_scan_cursor.take(),
             limit: match self.row_budget {
@@ -453,11 +453,11 @@ impl ListVersionsOperation {
                     ..
                 } => {
                     let location = BlobLocationKey::new(blob_hash, encoding, backend.clone());
-                    let read = (BLOB_LOCATIONS_KEYSPACE.to_string(), location.to_bytes());
+                    let read = (BLOB_LOCATIONS_KEYSPACE, location.to_bytes());
                     (read, backend)
                 }
                 BlobVersionState::PendingContent { archive, .. } => {
-                    let read = (PENDING_LOCATION_KEYSPACE.to_string(), archive.to_bytes());
+                    let read = (PENDING_LOCATION_KEYSPACE, archive.to_bytes());
                     (read, archive.backend)
                 }
             };
@@ -470,7 +470,7 @@ impl ListVersionsOperation {
                         backend,
                     );
                     let bytes = copy_key.to_bytes()?;
-                    location_reads.push((MANAGED_COPY_KEYSPACE.to_string(), bytes.into()));
+                    location_reads.push((MANAGED_COPY_KEYSPACE, bytes.into()));
                     Some((copy_key, version.placement_policies.clone()))
                 }
             };
@@ -493,7 +493,7 @@ impl ListVersionsOperation {
             location_reads.insert(
                 0,
                 (
-                    NODE_SUBJECT_KEYSPACE.to_string(),
+                    NODE_SUBJECT_KEYSPACE,
                     aruna_core::types::Key::from(NODE_SUBJECT_KEY.to_vec()),
                 ),
             );
@@ -742,7 +742,7 @@ mod test {
     ) {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new("bucket", key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -761,7 +761,7 @@ mod test {
     ) {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("bucket", key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -794,7 +794,7 @@ mod test {
         .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new(hash, EncodingClass::Raw, BackendRef::node_default())
                     .to_bytes()
                     .into(),

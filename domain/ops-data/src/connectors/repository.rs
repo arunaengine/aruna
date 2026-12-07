@@ -46,14 +46,14 @@ pub fn connector_reference_key(
 pub fn connector_reference_write(
     version: &BlobVersion,
     version_key: &VersionKey,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let BlobVersionState::Reference { source, .. } = &version.state else {
         return Ok(Vec::new());
     };
     (source.connector_ids().into_iter())
         .map(|connector_id| {
             Ok((
-                CONNECTOR_REFERENCE_KEYSPACE.to_string(),
+                CONNECTOR_REFERENCE_KEYSPACE,
                 connector_reference_key(connector_id, version_key)?,
                 ByteView::from(Vec::new()),
             ))
@@ -71,7 +71,7 @@ pub fn read_connector_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+        key_space: SOURCE_INDEX_KEYSPACE,
         key: source_connector_key(group_id, connector_id),
         txn_id,
     })
@@ -95,7 +95,7 @@ pub fn delete_connector_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Delete {
-        key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+        key_space: SOURCE_INDEX_KEYSPACE,
         key: source_connector_key(group_id, connector_id),
         txn_id,
     })
@@ -111,7 +111,7 @@ pub fn iter_connectors_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+        key_space: SOURCE_INDEX_KEYSPACE,
         prefix: Some(source_connector_prefix(group_id)),
         start: start_after.map(IterStart::After),
         limit: LIST_CONNECTOR_SIZE,

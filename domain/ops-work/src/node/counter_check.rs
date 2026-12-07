@@ -58,15 +58,12 @@ impl CounterCheckOperation {
         // Missing shards leave no complete counters for quota decisions.
         if forget_complete {
             self.state = State::ForgetComplete;
-            let complete = (
-                USAGE_STATS_KEYSPACE.to_string(),
-                USAGE_COMPLETE_KEY.to_vec().into(),
-            );
+            let complete = (USAGE_STATS_KEYSPACE, USAGE_COMPLETE_KEY.to_vec().into());
             return Next::Call(IoCall::Delete(vec![complete]));
         }
         self.state = State::WriteMarker;
         let key = USAGE_REBUILD_KEY.to_vec().into();
-        let marker = (USAGE_STATS_KEYSPACE.to_string(), key, Vec::new().into());
+        let marker = (USAGE_STATS_KEYSPACE, key, Vec::new().into());
         Next::Call(IoCall::Write(vec![marker]))
     }
 }
@@ -83,7 +80,7 @@ impl Operation for CounterCheckOperation {
 
     fn first(&mut self) -> Result<Next<bool>, CounterCheckError> {
         let reads = (probe_keys().into_iter())
-            .map(|key| (USAGE_STATS_KEYSPACE.to_string(), key.into()))
+            .map(|key| (USAGE_STATS_KEYSPACE, key.into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -98,7 +95,7 @@ impl Operation for CounterCheckOperation {
                 }
                 self.state = State::FirstBucket;
                 Ok(Next::Call(IoCall::Page {
-                    space: S3_BUCKET_KEYSPACE.to_string(),
+                    space: S3_BUCKET_KEYSPACE,
                     prefix: Key::from(Vec::new()),
                     after: None,
                     limit: 1,
@@ -112,10 +109,7 @@ impl Operation for CounterCheckOperation {
                 let bucket =
                     std::str::from_utf8(bucket).map_err(|_| CounterCheckError::BucketName)?;
                 self.state = State::BucketRow;
-                let row = (
-                    USAGE_STATS_KEYSPACE.to_string(),
-                    usage_bucket_key(bucket).into(),
-                );
+                let row = (USAGE_STATS_KEYSPACE, usage_bucket_key(bucket).into());
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             (State::BucketRow, IoResult::Values(values)) => match values.first() {
@@ -148,14 +142,14 @@ mod tests {
 
     fn marker() -> Next<bool> {
         let key = USAGE_REBUILD_KEY.to_vec().into();
-        let write = (USAGE_STATS_KEYSPACE.to_string(), key, Vec::new().into());
+        let write = (USAGE_STATS_KEYSPACE, key, Vec::new().into());
         Next::Call(IoCall::Write(vec![write]))
     }
 
     fn probed(marker: bool, shards: bool) -> (CounterCheckOperation, Next<bool>) {
         let mut operation = CounterCheckOperation::new();
         let reads = (probe_keys().into_iter())
-            .map(|key| (USAGE_STATS_KEYSPACE.to_string(), key.into()))
+            .map(|key| (USAGE_STATS_KEYSPACE, key.into()))
             .collect();
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(reads))));
         let next = operation.next(probe(marker, shards)).unwrap();
@@ -165,10 +159,7 @@ mod tests {
     #[test]
     fn marks_missing_shards() {
         let (mut operation, next) = probed(false, false);
-        let complete = (
-            USAGE_STATS_KEYSPACE.to_string(),
-            USAGE_COMPLETE_KEY.to_vec().into(),
-        );
+        let complete = (USAGE_STATS_KEYSPACE, USAGE_COMPLETE_KEY.to_vec().into());
         assert_eq!(next, Next::Call(IoCall::Delete(vec![complete])));
         assert_eq!(operation.next(IoResult::Done), Ok(marker()));
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));
@@ -185,7 +176,7 @@ mod tests {
     fn marks_missing_row() {
         let (mut operation, next) = probed(false, true);
         let page = IoCall::Page {
-            space: S3_BUCKET_KEYSPACE.to_string(),
+            space: S3_BUCKET_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,
@@ -193,10 +184,7 @@ mod tests {
         assert_eq!(next, Next::Call(page));
         let rows = vec![(b"older".to_vec().into(), Vec::new().into())];
         let answer = operation.next(IoResult::Page { rows, next: None });
-        let row = (
-            USAGE_STATS_KEYSPACE.to_string(),
-            usage_bucket_key("older").into(),
-        );
+        let row = (USAGE_STATS_KEYSPACE, usage_bucket_key("older").into());
         assert_eq!(answer, Ok(Next::Call(IoCall::Read(vec![row]))));
         assert_eq!(operation.next(IoResult::Values(vec![None])), Ok(marker()));
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(true)));

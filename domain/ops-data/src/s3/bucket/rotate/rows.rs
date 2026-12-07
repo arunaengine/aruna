@@ -63,11 +63,7 @@ impl ChangeEncryptionOperation {
                 )?);
                 // Every new generation carries ABE parameters, so the group index lists it.
                 let group = group_bucket_key(self.input.group_id, &self.input.bucket);
-                rows.push((
-                    GROUP_ENCRYPTED_KEYSPACE.to_string(),
-                    group,
-                    Vec::new().into(),
-                ));
+                rows.push((GROUP_ENCRYPTED_KEYSPACE, group, Vec::new().into()));
                 Some(record.clone())
             }
             None => {
@@ -78,7 +74,7 @@ impl ChangeEncryptionOperation {
                     old.vault_entry = Some(self.ids.mint(self.input.now_ms));
                 }
                 rows.push((
-                    aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                    aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
                     self.input.bucket.as_bytes().to_vec().into(),
                     settings.to_bytes()?.into(),
                 ));
@@ -119,18 +115,14 @@ impl ChangeEncryptionOperation {
             }
             let bucket: Key = self.input.bucket.as_bytes().to_vec().into();
             rows.push((
-                TRANSITION_KEYSPACE.to_string(),
+                TRANSITION_KEYSPACE,
                 bucket.clone(),
                 transition.to_bytes()?.into(),
             ));
-            rows.push((
-                TRANSITION_QUEUE_KEYSPACE.to_string(),
-                bucket,
-                Vec::new().into(),
-            ));
+            rows.push((TRANSITION_QUEUE_KEYSPACE, bucket, Vec::new().into()));
         }
         rows.push((
-            BUCKET_KEY_KEYSPACE.to_string(),
+            BUCKET_KEY_KEYSPACE,
             old.key.key().into(),
             old.to_bytes()?.into(),
         ));

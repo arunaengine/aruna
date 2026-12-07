@@ -70,12 +70,8 @@ impl StartCheckOperation {
         let value = self.record.to_bytes()?;
         self.written = true;
         Ok(Next::Call(IoCall::Write(vec![
-            (STORAGE_CHECK_KEYSPACE.to_string(), self.key(), value.into()),
-            (
-                CHECK_QUEUE_KEYSPACE.to_string(),
-                self.key(),
-                Vec::<u8>::new().into(),
-            ),
+            (STORAGE_CHECK_KEYSPACE, self.key(), value.into()),
+            (CHECK_QUEUE_KEYSPACE, self.key(), Vec::<u8>::new().into()),
         ])))
     }
 }
@@ -148,7 +144,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Write(writes))) = operation.next(bucket(group())) else {
             panic!("expected the check record write");
         };
-        let spaces: Vec<_> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+        let spaces: Vec<_> = writes.iter().map(|(space, _, _)| *space).collect();
         assert_eq!(spaces, [STORAGE_CHECK_KEYSPACE, CHECK_QUEUE_KEYSPACE]);
         let then = Next::Then {
             output: StorageCheck::new(5),

@@ -42,14 +42,14 @@ impl Run {
     fn cache_row(&self) -> Option<ProjectionCache> {
         self.writes
             .iter()
-            .find(|(key_space, _, _)| key_space.as_str() == FAMILY_PROJECTION_KEYSPACE)
+            .find(|(key_space, _, _)| *key_space == FAMILY_PROJECTION_KEYSPACE)
             .and_then(|(_, _, value)| ProjectionCache::decode(value))
     }
 
     fn job_rows(&self) -> usize {
         self.writes
             .iter()
-            .filter(|(key_space, _, _)| key_space.as_str() == JOB_KEYSPACE)
+            .filter(|(key_space, _, _)| *key_space == JOB_KEYSPACE)
             .count()
     }
 }
@@ -107,7 +107,7 @@ fn run_fenced(
             IoCall::Read(reads)
                 if reads
                     .first()
-                    .is_some_and(|(space, _)| space == FAMILY_PROJECTION_KEYSPACE) =>
+                    .is_some_and(|(space, _)| *space == FAMILY_PROJECTION_KEYSPACE) =>
             {
                 IoResult::Values(vec![inside.clone()])
             }

@@ -440,7 +440,7 @@ impl StartRunOperation {
         self.step = AdmitStep::Key(Box::new(view));
         let row = self.key_row(&key);
         Ok(Next::Call(IoCall::Read(vec![(
-            RUN_IDEMPOTENCY_KEYSPACE.to_string(),
+            RUN_IDEMPOTENCY_KEYSPACE,
             row,
         )])))
     }
@@ -609,7 +609,7 @@ impl StartRunOperation {
         let rows = (buckets.into_iter().chain(output))
             .map(|bucket| {
                 let key = Key::from(bucket.into_bytes());
-                (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key)
+                (BUCKET_ENCRYPTION_KEYSPACE, key)
             })
             .collect();
         self.step = AdmitStep::Encryption(Box::new(view));
@@ -991,7 +991,7 @@ impl Operation for StartRunOperation {
                 let known = RunKeyRecord::from_bytes(&value)?;
                 self.step = AdmitStep::Existing(view, known.request_digest);
                 Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_RUN_KEYSPACE.to_string(),
+                    WORKFLOW_RUN_KEYSPACE,
                     run_key(known.run_id),
                 )])))
             }
@@ -1246,14 +1246,14 @@ impl Operation for StartRunOperation {
                 }
                 Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
                     let mut drops = vec![
-                        (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(record.run_id)),
-                        (RUN_EVENT_KEYSPACE.to_string(), event_key(record.run_id, 1)),
+                        (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                        (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
                     ];
                     if let Some(index_key) = record.visitor_index_key() {
-                        drops.push((APPLETS_KEYSPACE.to_string(), index_key));
+                        drops.push((APPLETS_KEYSPACE, index_key));
                     }
                     if let Some(key) = self.request.idempotency_key.as_deref() {
-                        drops.push((RUN_IDEMPOTENCY_KEYSPACE.to_string(), self.key_row(key)));
+                        drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
                     }
                     self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
                     Ok(Next::Call(IoCall::Delete(drops)))
@@ -1325,11 +1325,7 @@ impl RecordRunOperation {
         events::push(&mut self.record, "run", payload, &mut writes)?;
         writes.push(super::run_row(&self.record)?);
         if let Some(index_key) = self.record.visitor_index_key() {
-            writes.push((
-                APPLETS_KEYSPACE.to_string(),
-                index_key,
-                ByteView::from(Vec::new()),
-            ));
+            writes.push((APPLETS_KEYSPACE, index_key, ByteView::from(Vec::new())));
         }
         if let Some((row, digest)) = &self.key {
             let known = RunKeyRecord {
@@ -1337,7 +1333,7 @@ impl RecordRunOperation {
                 request_digest: *digest,
             };
             writes.push((
-                RUN_IDEMPOTENCY_KEYSPACE.to_string(),
+                RUN_IDEMPOTENCY_KEYSPACE,
                 row.clone(),
                 ByteView::from(known.to_bytes()?),
             ));
@@ -1361,7 +1357,7 @@ impl Operation for RecordRunOperation {
         };
         self.stage = 1;
         Ok(Next::Call(IoCall::Read(vec![(
-            RUN_IDEMPOTENCY_KEYSPACE.to_string(),
+            RUN_IDEMPOTENCY_KEYSPACE,
             row.clone(),
         )])))
     }
@@ -1548,14 +1544,14 @@ impl Operation for ReconcileRunOperation {
                     }
                     Err(SubmitJobError::ActiveJobLimit { .. }) => {
                         let mut drops = vec![
-                            (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(record.run_id)),
-                            (RUN_EVENT_KEYSPACE.to_string(), event_key(record.run_id, 1)),
+                            (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                            (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
                         ];
                         if let Some(index_key) = record.visitor_index_key() {
-                            drops.push((APPLETS_KEYSPACE.to_string(), index_key));
+                            drops.push((APPLETS_KEYSPACE, index_key));
                         }
                         if let Some(key) = self.idempotency_row.take() {
-                            drops.push((RUN_IDEMPOTENCY_KEYSPACE.to_string(), key));
+                            drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
                         }
                         self.step = ReconcileStep::Rollback;
                         Ok(Next::Call(IoCall::Delete(drops)))

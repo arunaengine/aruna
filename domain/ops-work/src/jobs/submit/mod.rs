@@ -100,14 +100,14 @@ pub struct SubmitJobOperation {
     group_checked: bool,
     upload_checked: bool,
     /// The claim of the upload an upload-backed import reads, written with the job.
-    upload_claim: Option<(String, Key, Value)>,
+    upload_claim: Option<(&'static str, Key, Value)>,
     import_checked: bool,
     import_rule: Option<BackendImport>,
     /// The rule of a backend import run with this job as its last run, written with the job.
-    import_claim: Option<(String, Key, Value)>,
+    import_claim: Option<(&'static str, Key, Value)>,
     source_checked: bool,
     harvest_source: Option<HarvestSource>,
-    source_claim: Option<(String, Key, Value)>,
+    source_claim: Option<(&'static str, Key, Value)>,
     staging_checked: bool,
     active_cap: Option<u32>,
     state: SubmitState,
@@ -178,9 +178,9 @@ impl SubmitJobOperation {
     }
 
     /// Reads one row in the next state.
-    fn read(&mut self, state: SubmitState, key_space: &str, key: Key) -> Step {
+    fn read(&mut self, state: SubmitState, key_space: &'static str, key: Key) -> Step {
         self.state = state;
-        Ok(Next::Call(IoCall::Read(vec![(key_space.to_string(), key)])))
+        Ok(Next::Call(IoCall::Read(vec![(key_space, key)])))
     }
 
     fn read_dedup(&mut self) -> Step {
@@ -206,7 +206,7 @@ impl SubmitJobOperation {
         }
         self.state = SubmitState::CheckActive;
         Ok(Next::Call(IoCall::Page {
-            space: ACTIVE_USER_KEYSPACE.to_string(),
+            space: ACTIVE_USER_KEYSPACE,
             prefix: job_active_prefix(self.record.created_by, kind),
             after: None,
             limit: limit as usize,
@@ -226,7 +226,7 @@ impl SubmitJobOperation {
             && let Some(group_id) = self.record.payload.owner_group()
         {
             let (key_space, key) = aruna_ops_identity::groups::fence::group_fence_key(group_id);
-            return self.read(SubmitState::GroupFence, &key_space, key);
+            return self.read(SubmitState::GroupFence, key_space, key);
         }
         // An upload-backed import claims its upload with the job, so it keeps it across expiry.
         if !self.upload_checked
@@ -291,7 +291,7 @@ impl SubmitJobOperation {
             record.created_at_ms,
         )? {
             let value = postcard::to_allocvec(&upload).map_err(invalid)?;
-            let key_space = ROCRATE_UPLOAD_KEYSPACE.to_string();
+            let key_space = ROCRATE_UPLOAD_KEYSPACE;
             self.upload_claim = Some((key_space, upload_key(upload_id), value.into()));
         }
         self.upload_checked = true;
@@ -328,7 +328,7 @@ impl SubmitJobOperation {
         rule.last_job = Some(self.record.job_id);
         rule.last_started_ms = Some(self.record.created_at_ms);
         let value = rule.to_bytes()?;
-        let key_space = BACKEND_IMPORT_KEYSPACE.to_string();
+        let key_space = BACKEND_IMPORT_KEYSPACE;
         self.import_claim = Some((key_space, rule.key(), value.into()));
         self.import_checked = true;
         self.write_job()
@@ -363,7 +363,7 @@ impl SubmitJobOperation {
         source.last_job = Some(self.record.job_id);
         let value = source.to_bytes()?;
         let key = source_key(source.group_id, source.source_id);
-        let key_space = HARVEST_SOURCE_KEYSPACE.to_string();
+        let key_space = HARVEST_SOURCE_KEYSPACE;
         self.source_claim = Some((key_space, key, value.into()));
         self.source_checked = true;
         self.write_job()
@@ -752,7 +752,7 @@ mod tests {
         assert_eq!(first.payload.plan_digest(), second.payload.plan_digest());
     }
 
-    async fn count_keyspace(context: &DriverContext, key_space: &str) -> usize {
+    async fn count_keyspace(context: &DriverContext, key_space: &'static str) -> usize {
         aruna_storage::scan::iter_prefix_page(
             &context.storage_handle,
             key_space,
@@ -824,11 +824,16 @@ mod tests {
         assert_eq!(second.job_id, first.job_id);
     }
 
-    async fn write_raw(context: &DriverContext, key_space: &str, key: ByteView, value: ByteView) {
+    async fn write_raw(
+        context: &DriverContext,
+        key_space: &'static str,
+        key: ByteView,
+        value: ByteView,
+    ) {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 value,
                 txn_id: None,
@@ -872,7 +877,7 @@ mod tests {
         let first = drive(operation(run()), &ctx).await.unwrap();
         let event = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: HARVEST_SOURCE_KEYSPACE.to_string(),
+                key_space: HARVEST_SOURCE_KEYSPACE,
                 key,
                 txn_id: None,
             })
@@ -940,7 +945,7 @@ mod tests {
             async move {
                 let event = storage
                     .send_storage_effect(StorageEffect::Read {
-                        key_space: BACKEND_IMPORT_KEYSPACE.to_string(),
+                        key_space: BACKEND_IMPORT_KEYSPACE,
                         key,
                         txn_id: None,
                     })

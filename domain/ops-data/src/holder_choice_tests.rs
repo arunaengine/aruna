@@ -210,10 +210,10 @@ fn reads(holders: &[u8]) -> Next<Vec<HolderCandidate>> {
     let mut reads: Vec<_> = (holders.iter().chain([9u8].iter()))
         .map(|seed| {
             let key = Key::from(node_info_key(node(*seed)));
-            (NODE_INFO_KEYSPACE.to_string(), key)
+            (NODE_INFO_KEYSPACE, key)
         })
         .collect();
-    reads.push((config.storage_keyspace().to_string(), config.storage_key()));
+    reads.push((config.storage_keyspace(), config.storage_key()));
     Next::Call(IoCall::Read(reads))
 }
 

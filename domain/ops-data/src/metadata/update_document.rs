@@ -297,12 +297,12 @@ impl UpdateDocumentOperation {
         let record: MetadataRegistryRecord =
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
         let mut reads = vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             ByteView::from(*record.realm_id.as_bytes()),
         )];
         if self.plans_with_actor() {
             reads.push((
-                METADATA_ACTOR_KEYSPACE.to_string(),
+                METADATA_ACTOR_KEYSPACE,
                 metadata_actor_key(self.config.document_id),
             ));
         }
@@ -464,7 +464,7 @@ impl Operation for UpdateDocumentOperation {
             self.event_id = self.ids.mint(self.now_ms);
         }
         let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE.to_string(), key)];
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -626,7 +626,7 @@ impl UpdateCommitOperation {
     fn update_rows(
         &self,
         next_raw_budget: &RawOriginBudget,
-    ) -> Result<Vec<(String, Key, Value)>, UpdateDocumentError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, UpdateDocumentError> {
         let event = self.update_event()?;
         let now = self.now_ms;
         let audit = self.audit_record(event);
@@ -900,7 +900,7 @@ impl UpdateCommitOperation {
         self.fenced = self.fenced_buckets(&record);
         self.stage = CommitStage::Window;
         let last = StorageEffect::Last {
-            key_space: METADATA_CHECKPOINT_KEYSPACE.to_string(),
+            key_space: METADATA_CHECKPOINT_KEYSPACE,
             prefix: Some(event_log_prefix(self.config.document_id)),
             txn_id: None,
         };
@@ -921,11 +921,11 @@ impl UpdateCommitOperation {
         let realm_id = self.update_event()?.record.realm_id;
         let mut reads = vec![
             (
-                RAW_BUDGET_KEYSPACE.to_string(),
+                RAW_BUDGET_KEYSPACE,
                 raw_budget_key(self.config.document_id, self.config.actor.node_id),
             ),
             (
-                CREATE_ACCEPTANCE_KEYSPACE.to_string(),
+                CREATE_ACCEPTANCE_KEYSPACE,
                 create_acceptance_key(self.config.document_id),
             ),
         ];
@@ -938,7 +938,7 @@ impl UpdateCommitOperation {
         );
         reads.extend(self.window.map(|checkpoint| {
             (
-                EVENT_LOG_KEYSPACE.to_string(),
+                EVENT_LOG_KEYSPACE,
                 event_log_key(self.config.document_id, checkpoint),
             )
         }));
@@ -1014,7 +1014,7 @@ impl UpdateCommitOperation {
         self.stage = CommitStage::History;
         // Size rows stand in for the events, so the budget never decodes the history.
         let sizes = StorageEffect::Iter {
-            key_space: EVENT_SIZE_KEYSPACE.to_string(),
+            key_space: EVENT_SIZE_KEYSPACE,
             prefix: Some(event_log_prefix(self.config.document_id)),
             start,
             limit: RAW_EVENT_LIMIT,
@@ -1086,7 +1086,7 @@ impl Operation for UpdateCommitOperation {
 
     fn first(&mut self) -> CommitTurn {
         let key = metadata_registry_key(self.config.group_id, self.config.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE.to_string(), key)];
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -1186,7 +1186,7 @@ mod call_tests {
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::realm::RealmId;
 
-    type Rows = Vec<(String, Key, Value)>;
+    type Rows = Vec<(&'static str, Key, Value)>;
 
     fn actor() -> Actor {
         let realm_id = RealmId::from_bytes([9u8; 32]);
@@ -1437,7 +1437,7 @@ mod call_tests {
 
     fn values_in<'a>(rows: &'a Rows, key_space: &str) -> Vec<&'a Value> {
         rows.iter()
-            .filter(|(space, _, _)| space == key_space)
+            .filter(|(space, _, _)| *space == key_space)
             .map(|(_, _, value)| value)
             .collect()
     }
@@ -1479,7 +1479,7 @@ mod call_tests {
         assert_eq!(outbox.outbox_id, event.event_id);
         let (revision_key, revision): (_, DocumentChange) = rows
             .iter()
-            .find(|(space, _, _)| space == SYNC_REVISION_KEYSPACE)
+            .find(|(space, _, _)| *space == SYNC_REVISION_KEYSPACE)
             .map(|(_, key, value)| (key, postcard::from_bytes(value).unwrap()))
             .unwrap();
         assert_eq!(revision_key, &sync_revision_key(&outbox.target));
@@ -1529,17 +1529,17 @@ mod call_tests {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Read(vec![(
-                METADATA_INDEX_KEYSPACE.to_string(),
+                METADATA_INDEX_KEYSPACE,
                 key
             )])))
         );
         let reads = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*record.realm_id.as_bytes()),
             ),
             (
-                METADATA_ACTOR_KEYSPACE.to_string(),
+                METADATA_ACTOR_KEYSPACE,
                 metadata_actor_key(record.document_id),
             ),
         ];
@@ -1591,7 +1591,7 @@ mod call_tests {
         };
         assert!(matches!(
             *last,
-            Effect::Storage(StorageEffect::Last { ref key_space, txn_id: None, .. })
+            Effect::Storage(StorageEffect::Last { key_space, txn_id: None, .. })
                 if key_space == METADATA_CHECKPOINT_KEYSPACE
         ));
         let Ok(Next::Call(IoCall::Read(reads))) = commit.next(page(Vec::new(), None)) else {
@@ -1784,7 +1784,7 @@ mod call_tests {
         let noted = rows(Some("Add the raw file"));
         let (_, key, value) = noted
             .iter()
-            .find(|(space, _, _)| space == COMMIT_MESSAGE_KEYSPACE)
+            .find(|(space, _, _)| *space == COMMIT_MESSAGE_KEYSPACE)
             .expect("message row is written");
         let event = lifecycles(&noted)[0].upsert().cloned().expect("upsert");
         assert_eq!(
@@ -1812,7 +1812,7 @@ mod call_tests {
         let journal: Vec<SourceEvent> = rows
             .iter()
             .filter(|(space, key, _)| {
-                space == aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE
+                *space == aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE
                     && key.first() == Some(&aruna_core::plugin_runs::JOURNAL_ROW)
             })
             .map(|(_, _, value)| SourceEvent::from_bytes(value).unwrap())
@@ -1999,7 +1999,7 @@ mod call_tests {
         ));
         operation.first().unwrap();
         let reads = vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             ByteView::from(*record.realm_id.as_bytes()),
         )];
         assert_eq!(
@@ -2114,7 +2114,7 @@ mod call_tests {
             assert_eq!(commit.event_id, fixed_id());
             let mut rows = written(commit_rows(&mut commit, &record, first_budget(&record)));
             // The plugin journal keys its rows with its own unique id.
-            rows.retain(|(space, _, _)| space != aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE);
+            rows.retain(|(space, _, _)| *space != aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE);
             rows
         };
         let first = rows();

@@ -80,7 +80,7 @@ impl SearchGroupsOperation {
 
     fn page(&self, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: GROUP_KEYSPACE.to_string(),
+            space: GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: self.input.limit.saturating_add(1).max(64),
@@ -208,7 +208,7 @@ mod pure_tests {
         let mut operation = SearchGroupsOperation::new(input("ali", 10));
 
         let scan = IoCall::Page {
-            space: aruna_core::keyspaces::GROUP_KEYSPACE.to_string(),
+            space: aruna_core::keyspaces::GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 64,

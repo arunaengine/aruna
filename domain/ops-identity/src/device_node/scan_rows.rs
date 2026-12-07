@@ -22,7 +22,7 @@ pub struct ScanRowsOperation {
 }
 
 impl ScanRowsOperation {
-    pub fn new(key_space: &str, prefix: Option<Key>, limit: usize) -> Self {
+    pub fn new(key_space: &'static str, prefix: Option<Key>, limit: usize) -> Self {
         let prefix = prefix.unwrap_or_else(|| Key::from(Vec::new()));
         Self {
             pages: PrefixPages::new(key_space, prefix, limit),
@@ -73,14 +73,14 @@ mod tests {
     fn reads_every_page() {
         let mut rows = scan();
         let first = IoCall::Page {
-            space: "rows".to_string(),
+            space: "rows",
             prefix: b"p".to_vec().into(),
             after: None,
             limit: 2,
         };
         assert_eq!(rows.first(), Ok(Next::Call(first)));
         let second = Next::Call(IoCall::Page {
-            space: "rows".to_string(),
+            space: "rows",
             prefix: b"p".to_vec().into(),
             after: Some(b"b".to_vec().into()),
             limit: 2,

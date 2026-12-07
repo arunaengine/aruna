@@ -502,7 +502,12 @@ impl IncomingBaoOperation {
         }
     }
 
-    fn read_one(&mut self, state: IncomingBaoState, space: &str, key: impl Into<Key>) -> ServeTurn {
+    fn read_one(
+        &mut self,
+        state: IncomingBaoState,
+        space: KeySpace,
+        key: impl Into<Key>,
+    ) -> ServeTurn {
         self.state = state;
         Ok(Next::Call(read_row(space, key)))
     }
@@ -550,10 +555,10 @@ impl IncomingBaoOperation {
         }
         let mut reads = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 self.request.realm_id.as_bytes().to_vec().into(),
             ),
-            (AUTH_KEYSPACE.to_string(), group_id.to_bytes().into()),
+            (AUTH_KEYSPACE, group_id.to_bytes().into()),
         ];
         // The caller's roles are read in this transaction, after the two policy rows.
         match self.read_check(path).reads() {
@@ -941,11 +946,8 @@ impl IncomingBaoOperation {
             BaoReadTarget::Version { set_id, version_id } => {
                 let (set_id, version_id) = (*set_id, *version_id);
                 let reads = vec![
-                    (DISTRIBUTION_KEYSPACE.to_string(), set_id.to_bytes().into()),
-                    (
-                        VERSION_INDEX_KEYSPACE.to_string(),
-                        index_key(set_id, version_id).into(),
-                    ),
+                    (DISTRIBUTION_KEYSPACE, set_id.to_bytes().into()),
+                    (VERSION_INDEX_KEYSPACE, index_key(set_id, version_id).into()),
                 ];
                 self.read_rows(IncomingBaoState::LocateVersion, reads)
             }
@@ -1086,10 +1088,7 @@ impl IncomingBaoOperation {
         let mut reads = kept_reads(&held);
         // An exact read of a record without a copy here names a holder of its bytes instead.
         if let BaoReadTarget::ExactVersion(_) = self.request.target {
-            reads.push((
-                DISTRIBUTION_KEYSPACE.to_string(),
-                held.set_id.to_bytes().into(),
-            ));
+            reads.push((DISTRIBUTION_KEYSPACE, held.set_id.to_bytes().into()));
         }
         self.kept = Some(held);
         self.read_rows(IncomingBaoState::ReadKept, reads)

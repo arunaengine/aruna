@@ -14,7 +14,7 @@ use ulid::Ulid;
 /// The call that reads an account, for an operation that decides with it.
 pub fn read_user_call(user_id: UserId) -> IoCall {
     let key = Key::from(user_id.to_bytes().to_vec());
-    IoCall::Read(vec![(USER_KEYSPACE.to_string(), key)])
+    IoCall::Read(vec![(USER_KEYSPACE, key)])
 }
 
 /// The account a [`read_user_call`] answered; an unreadable row is a codec error.

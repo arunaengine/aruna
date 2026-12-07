@@ -96,7 +96,7 @@ impl ListUsersOperation {
             None => limit,
         };
         IoCall::Page {
-            space: USER_KEYSPACE.to_string(),
+            space: USER_KEYSPACE,
             prefix: UserId::storage_prefix(self.input.self_realm_id),
             after,
             limit,
@@ -252,7 +252,7 @@ mod pure_tests {
             Ok(Next::Call(IoCall::Child(_)))
         ));
         let scan = IoCall::Page {
-            space: aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+            space: aruna_core::keyspaces::USER_KEYSPACE,
             prefix: UserId::storage_prefix(realm_id),
             after: None,
             limit: 11,
@@ -426,7 +426,7 @@ mod pure_tests {
             next: Some(after.clone()),
         };
         let scan = IoCall::Page {
-            space: aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+            space: aruna_core::keyspaces::USER_KEYSPACE,
             prefix: UserId::storage_prefix(realm_id),
             after: Some(after),
             limit: 64,

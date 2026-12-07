@@ -135,7 +135,7 @@ async fn seeded_group_materializes() {
     batch_write_to(
         &storage,
         vec![(
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().into(),
             auth_doc
                 .to_bytes(&actor)
@@ -299,7 +299,7 @@ async fn new_role_materializes() {
     batch_delete_to(
         &storage,
         vec![(
-            document_target.storage_keyspace().to_string(),
+            document_target.storage_keyspace(),
             document_target.storage_key(),
         )],
     )
@@ -387,7 +387,7 @@ async fn duplicate_keeps_readers() {
         .expect("transaction starts");
     transaction_read(
         &storage,
-        DOCUMENT_STATE_KEYSPACE.to_string(),
+        DOCUMENT_STATE_KEYSPACE,
         reducer_state_key(&target),
         Some(txn_id),
     )
@@ -401,7 +401,7 @@ async fn duplicate_keeps_readers() {
         txn_id,
         Vec::new(),
         vec![(
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().into(),
             b"local change".to_vec().into(),
         )],
@@ -438,7 +438,7 @@ async fn assignment_conflict_materializes() {
     batch_write_to(
         &storage,
         vec![(
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().into(),
             auth_doc
                 .to_bytes(&actor)
@@ -679,7 +679,7 @@ async fn seeded_realm_materializes() {
     batch_write_to(
         &storage,
         vec![(
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             (*realm_id.as_bytes()).into(),
             auth_doc
                 .to_bytes(&actor)
@@ -844,7 +844,7 @@ async fn new_realm_materializes() {
     batch_delete_to(
         &storage,
         vec![(
-            document_target.storage_keyspace().to_string(),
+            document_target.storage_keyspace(),
             document_target.storage_key(),
         )],
     )
@@ -928,15 +928,11 @@ async fn deny_assignment_marks() {
     let index = [&group_id.to_bytes()[..], b"bucket-a"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-a".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
     crate::document_sync::storage::batch_write_to(&storage, rows)
         .await
@@ -952,7 +948,7 @@ async fn deny_assignment_marks() {
     let due: ByteView = bucket_id.to_bytes().to_vec().into();
     for (seq, op) in (1..).zip(ops) {
         // The role's own marker was consumed by a raise before the assignment arrives.
-        batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE.to_string(), due.clone())])
+        batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE, due.clone())])
             .await
             .unwrap();
         let id = Ulid::from_parts(46, u128::from(seq));
@@ -1017,15 +1013,11 @@ async fn realm_removal_rescans() {
     let index = [&Ulid::from_parts(1_675, 1).to_bytes()[..], b"bucket-r"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-r".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
 
     let (storage, receivers) = StorageHandle::new();

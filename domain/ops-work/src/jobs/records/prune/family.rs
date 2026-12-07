@@ -123,10 +123,10 @@ impl PruneFamilyOperation {
         Ok(Next::Call(IoCall::child(commit)))
     }
 
-    fn page(&mut self, step: FamilyStep, space: &str, limit: usize) -> FamilyNext {
+    fn page(&mut self, step: FamilyStep, space: &'static str, limit: usize) -> FamilyNext {
         self.step = step;
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: family_prefix(&self.family),
             after: None,
             limit,
@@ -152,12 +152,12 @@ impl PruneFamilyOperation {
         let value = Value::from(to_bytes(&finished)?.as_slice());
         let mut writes = prune_rows_at(&self.family, finished.expires_at_ms()).to_vec();
         writes.push((
-            FAMILY_TOMBSTONE_KEYSPACE.to_string(),
+            FAMILY_TOMBSTONE_KEYSPACE,
             family_prefix(&self.family),
             value,
         ));
         let deletes = vec![(
-            FAMILY_PRUNE_KEYSPACE.to_string(),
+            FAMILY_PRUNE_KEYSPACE,
             prune_due_key(self.due_ms, &self.family),
         )];
         self.commit(PruneStep::Pruned, true, (deletes, writes))
@@ -172,9 +172,7 @@ impl PruneFamilyOperation {
                     let earliest = self.earliest_ms.map_or(first_seen, |e| e.min(first_seen));
                     self.earliest_ms = Some(earliest);
                 }
-                _ => self
-                    .expired
-                    .push((FAMILY_PENDING_KEYSPACE.to_string(), key)),
+                _ => self.expired.push((FAMILY_PENDING_KEYSPACE, key)),
             }
         }
         if !self.records.is_empty() || self.truncated {
@@ -208,7 +206,7 @@ impl PruneFamilyOperation {
     /// Moves a held family's index row to `recheck_ms` and drops its expired pending rows.
     fn moved(&mut self, recheck_ms: u64, mut deletes: JobDeletes) -> FamilyNext {
         deletes.push((
-            FAMILY_PRUNE_KEYSPACE.to_string(),
+            FAMILY_PRUNE_KEYSPACE,
             prune_due_key(self.due_ms, &self.family),
         ));
         let writes = prune_rows_at(&self.family, recheck_ms).to_vec();
@@ -237,12 +235,9 @@ impl PruneFamilyOperation {
             })
             .flat_map(|receipt| {
                 [
+                    (JOB_KEYSPACE, job_record_key(receipt.physical_job_id)),
                     (
-                        JOB_KEYSPACE.to_string(),
-                        job_record_key(receipt.physical_job_id),
-                    ),
-                    (
-                        JOB_RESERVATION_KEYSPACE.to_string(),
+                        JOB_RESERVATION_KEYSPACE,
                         reservation_key(receipt.execution_id),
                     ),
                 ]
@@ -273,10 +268,7 @@ impl PruneFamilyOperation {
         match verdict {
             PruneVerdict::Prunable => {
                 self.step = FamilyStep::Deadline;
-                let row = (
-                    DEADLINE_INDEX_KEYSPACE.to_string(),
-                    deadline_index_key(&self.family),
-                );
+                let row = (DEADLINE_INDEX_KEYSPACE, deadline_index_key(&self.family));
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             // The cancel settles the family, so it is prunable once retention passed again.
@@ -327,37 +319,30 @@ impl PruneFamilyOperation {
         };
         let prefix = family_prefix(&self.family);
         let mut deletes = std::mem::take(&mut self.expired);
-        deletes.push((FAMILY_PROJECTION_KEYSPACE.to_string(), prefix.clone()));
+        deletes.push((FAMILY_PROJECTION_KEYSPACE, prefix.clone()));
         deletes.push((
-            FAMILY_PRUNE_KEYSPACE.to_string(),
+            FAMILY_PRUNE_KEYSPACE,
             prune_due_key(self.due_ms, &self.family),
         ));
         if let Some(deadline) =
             deadline.and_then(|value| from_bytes::<WitnessDeadline>(&value).ok())
         {
             let key = deadline_key(&self.family, deadline.due_at_ms);
-            deletes.push((WITNESS_DEADLINE_KEYSPACE.to_string(), key));
+            deletes.push((WITNESS_DEADLINE_KEYSPACE, key));
         }
-        deletes.push((
-            DEADLINE_INDEX_KEYSPACE.to_string(),
-            deadline_index_key(&self.family),
-        ));
+        deletes.push((DEADLINE_INDEX_KEYSPACE, deadline_index_key(&self.family)));
         let mut writes = prune_rows_at(&self.family, self.now_ms).to_vec();
         let value = Value::from(to_bytes(&tombstone)?.as_slice());
-        writes.push((FAMILY_TOMBSTONE_KEYSPACE.to_string(), prefix, value));
+        writes.push((FAMILY_TOMBSTONE_KEYSPACE, prefix, value));
         self.commit(PruneStep::Paged, true, (deletes, writes))
     }
 }
 
 /// The rows an expired tombstone leaves: the tombstone and the aliases it kept answering.
 fn tombstone_rows(family: &JobFamilyId, tombstone: &FamilyTombstone) -> JobDeletes {
-    let aliases = (tombstone.aliases.iter()).map(|job_id| {
-        (
-            FAMILY_ALIAS_KEYSPACE.to_string(),
-            alias_key(*job_id, family),
-        )
-    });
-    let row = (FAMILY_TOMBSTONE_KEYSPACE.to_string(), family_prefix(family));
+    let aliases = (tombstone.aliases.iter())
+        .map(|job_id| (FAMILY_ALIAS_KEYSPACE, alias_key(*job_id, family)));
+    let row = (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(family));
     aliases.chain([row]).collect()
 }
 
@@ -383,11 +368,8 @@ impl Operation for PruneFamilyOperation {
     fn first(&mut self) -> FamilyNext {
         let prefix = family_prefix(&self.family);
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                FAMILY_PRUNE_KEYSPACE.to_string(),
-                prune_slot_key(&self.family),
-            ),
-            (FAMILY_TOMBSTONE_KEYSPACE.to_string(), prefix),
+            (FAMILY_PRUNE_KEYSPACE, prune_slot_key(&self.family)),
+            (FAMILY_TOMBSTONE_KEYSPACE, prefix),
         ])))
     }
 
@@ -401,7 +383,7 @@ impl Operation for PruneFamilyOperation {
                 let (slot, tombstone) = (values.next().flatten(), values.next().flatten());
                 if slot_of(slot) != Some(self.due_ms) {
                     let stale = vec![(
-                        FAMILY_PRUNE_KEYSPACE.to_string(),
+                        FAMILY_PRUNE_KEYSPACE,
                         prune_due_key(self.due_ms, &self.family),
                     )];
                     return self.commit(PruneStep::Moved, false, (stale, Vec::new()));
@@ -430,7 +412,7 @@ impl Operation for PruneFamilyOperation {
                 let name = BODY_SPACES[space];
                 let rows = page_rows(result)?;
                 self.body
-                    .extend(rows.into_iter().map(|(key, _)| (name.to_string(), key)));
+                    .extend(rows.into_iter().map(|(key, _)| (name, key)));
                 self.body_page(space + 1)
             }
             FamilyStep::Records => {

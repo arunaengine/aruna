@@ -114,7 +114,7 @@ impl AllocateHandleOperation {
             allocated_at_ms: self.allocated_at_ms,
         });
         let key = allocation_cursor_key(&self.realm_id);
-        let row = (NODE_STATE_KEYSPACE.to_string(), key, value.into());
+        let row = (NODE_STATE_KEYSPACE, key, value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }

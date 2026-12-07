@@ -123,7 +123,7 @@ impl Operation for ListNotificationsOperation {
             Key::from(key)
         });
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_INBOX_KEYSPACE,
             prefix,
             after,
             limit: self.input.limit.saturating_add(1),
@@ -279,7 +279,7 @@ mod tests {
         let keys = match context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_INBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1024,
@@ -328,7 +328,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                    key_space: NOTIFICATION_INBOX_KEYSPACE,
                     key: notification_inbox_key(
                         recipient,
                         original.created_at_ms,
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(
             list.first(),
             Ok(Next::Call(IoCall::Page {
-                space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                space: NOTIFICATION_INBOX_KEYSPACE,
                 prefix,
                 after: Some(after),
                 limit: 2,

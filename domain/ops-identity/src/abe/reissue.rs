@@ -84,8 +84,8 @@ impl ReissueOperation {
         self.step = Step::Rows;
         let id = self.bucket_key();
         Ok(Next::Call(IoCall::Read(vec![
-            (ABE_EPOCH_KEYSPACE.to_string(), id.clone()),
-            (ABE_REISSUE_KEYSPACE.to_string(), id),
+            (ABE_EPOCH_KEYSPACE, id.clone()),
+            (ABE_REISSUE_KEYSPACE, id),
         ])))
     }
     fn rows_read(&mut self, epoch: Option<Value>, seen: Option<Value>) -> ReissueTurn {
@@ -114,7 +114,7 @@ impl ReissueOperation {
         self.step = Step::Page;
         self.next = Some(progress(epoch, requests, &[]));
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: self.bucket_key(),
             after: (!cursor.is_empty()).then(|| cursor.into()),
             limit: self.page,
@@ -174,12 +174,7 @@ impl ReissueOperation {
         let reads = self
             .tokens
             .iter()
-            .map(|(k, _)| {
-                (
-                    USER_ACCESS_KEYSPACE.to_string(),
-                    k.as_bytes().to_vec().into(),
-                )
-            })
+            .map(|(k, _)| (USER_ACCESS_KEYSPACE, k.as_bytes().to_vec().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -253,7 +248,7 @@ impl Operation for ProgressWrite {
     }
 
     fn first(&mut self) -> ReissueTurn {
-        let row = (ABE_REISSUE_KEYSPACE.to_string(), self.key.clone());
+        let row = (ABE_REISSUE_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -267,7 +262,7 @@ impl Operation for ProgressWrite {
             return Ok(Next::Done(true));
         }
         self.saving = true;
-        let space = ABE_REISSUE_KEYSPACE.to_string();
+        let space = ABE_REISSUE_KEYSPACE;
         Ok(Next::Call(match self.next.clone() {
             Some(row) => IoCall::Write(vec![(space, self.key.clone(), row.into())]),
             None => IoCall::Delete(vec![(space, self.key.clone())]),
@@ -300,7 +295,7 @@ impl Operation for ReissueOperation {
 
     fn first(&mut self) -> ReissueTurn {
         Ok(Next::Call(IoCall::Read(vec![(
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             self.bucket.as_bytes().to_vec().into(),
         )])))
     }
@@ -433,7 +428,7 @@ mod tests {
         };
         write.first().unwrap();
         let same = IoResult::Values(vec![Some(Value::from(b"seen".to_vec()))]);
-        let space = ABE_REISSUE_KEYSPACE.to_string();
+        let space = ABE_REISSUE_KEYSPACE;
         assert_eq!(
             write.next(same),
             Ok(Next::Call(IoCall::Delete(vec![(space, key)])))

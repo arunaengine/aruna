@@ -77,7 +77,7 @@ async fn store_user(
         realm_id: config.realm_id,
     };
     let write = StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: user.to_bytes(&actor).unwrap().into(),
         txn_id: None,

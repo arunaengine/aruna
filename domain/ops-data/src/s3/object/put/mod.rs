@@ -724,7 +724,7 @@ impl PutObjectOperation {
     }
 
     /// Writes `rows` in the version transaction too, each value followed by the version id.
-    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+    pub fn with_rows(mut self, rows: Vec<(&'static str, Key, Value)>) -> Self {
         let fence = self.row_fence.take();
         let fence = fence.unwrap_or_else(|| RowFence::new(Vec::new(), Vec::new()));
         self.row_fence = Some(fence.with_rows(rows));
@@ -735,8 +735,8 @@ impl PutObjectOperation {
     /// guard as given; each receipt key then records the version id in that transaction.
     pub fn with_fence(
         mut self,
-        guards: Vec<(String, Key, Option<Value>)>,
-        receipts: Vec<(String, Key)>,
+        guards: Vec<(&'static str, Key, Option<Value>)>,
+        receipts: Vec<(&'static str, Key)>,
     ) -> Self {
         let rows = self.row_fence.take().map(RowFence::into_rows);
         let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
@@ -817,13 +817,10 @@ impl PutObjectOperation {
         // does: is this copy registered *and* may this node serve at all.
         let reads = vec![
             (
-                MANAGED_COPY_KEYSPACE.to_string(),
+                MANAGED_COPY_KEYSPACE,
                 key.to_bytes().map_err(ManagedCopyError::from)?.into(),
             ),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ];
         self.replay_location = Some(location);
         self.call(PutObjectState::ReadPreassignedCopy, IoCall::Read(reads))
@@ -1246,7 +1243,7 @@ impl PutObjectOperation {
         };
         match work.to_bytes() {
             Ok(value) => Some(IoCall::Write(vec![(
-                BLOB_CLEANUP_KEYSPACE.to_string(),
+                BLOB_CLEANUP_KEYSPACE,
                 key,
                 value.into(),
             )])),

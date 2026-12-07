@@ -488,11 +488,11 @@ async fn bounds_filtered_preview() {
         let head_key = BlobHeadKey::new("data", key).to_bytes().unwrap();
         let head = CurrentVersionPointer::new(id).to_bytes().unwrap();
         writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.into(),
             version.to_bytes().unwrap().into(),
         ));
-        writes.push((BLOB_HEAD_KEYSPACE.to_string(), head_key.into(), head.into()));
+        writes.push((BLOB_HEAD_KEYSPACE, head_key.into(), head.into()));
     }
     let event = fixture
         .state

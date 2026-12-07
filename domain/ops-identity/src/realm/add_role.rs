@@ -281,7 +281,7 @@ impl RoleWrite {
 
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 (*auth_doc.realm_id.as_bytes()).into(),
                 auth_doc.to_bytes(&self.input.actor)?.into(),
             ),
@@ -626,11 +626,8 @@ pub mod test {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Read(vec![
-                (AUTH_KEYSPACE.to_string(), (*realm_id.as_bytes()).into()),
-                (
-                    DOCUMENT_STATE_KEYSPACE.to_string(),
-                    reducer_state_key(&target),
-                ),
+                (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
+                (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target),),
             ])))
         );
 
@@ -642,21 +639,21 @@ pub mod test {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 let auth_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == AUTH_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == AUTH_KEYSPACE)
                     .expect("realm auth doc write is included");
                 let reducer_state_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == DOCUMENT_STATE_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == DOCUMENT_STATE_KEYSPACE)
                     .expect("admin reducer state write is included");
                 let outbox_records: Vec<DocumentOutboxRecord> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value.as_ref()).unwrap())
                     .collect();
                 let _retained_conflict_write = writes
                     .iter()
                     .find(|(keyspace, key, _)| {
-                        keyspace == DOCUMENT_CONFLICT_KEYSPACE
+                        *keyspace == DOCUMENT_CONFLICT_KEYSPACE
                             && key == &reducer_conflict_key(&target, &retained_conflict_path)
                     })
                     .expect("retained conflict write is included");
@@ -693,13 +690,13 @@ pub mod test {
                         .contains_key(&retained_conflict_path)
                 );
                 assert!(!writes.iter().any(|(keyspace, key, _)| {
-                    keyspace == DOCUMENT_CONFLICT_KEYSPACE && key == &stale_conflict_key
+                    *keyspace == DOCUMENT_CONFLICT_KEYSPACE && key == &stale_conflict_key
                 }));
             }
             other => panic!("unexpected realm role write call: {other:?}"),
         }
 
-        let deletes = vec![(DOCUMENT_CONFLICT_KEYSPACE.to_string(), stale_conflict_key)];
+        let deletes = vec![(DOCUMENT_CONFLICT_KEYSPACE, stale_conflict_key)];
         assert_eq!(
             operation.next(IoResult::Done),
             Ok(Next::Call(IoCall::Delete(deletes)))

@@ -27,7 +27,7 @@ use ulid::Ulid;
 use super::*;
 use crate::groups::backends::record_writes;
 
-type Rows = BTreeMap<(String, Vec<u8>), Vec<u8>>;
+type Rows = BTreeMap<(&'static str, Vec<u8>), Vec<u8>>;
 
 /// Answers one storage read effect from `rows`, the way the storage backend would; a child
 /// operation runs to its end against the same rows.
@@ -44,7 +44,7 @@ fn answer(effect: Effect, rows: &Rows) -> Event {
         }
         other => panic!("only storage effects are expected, got {other:?}"),
     };
-    let row = |space: &str, key: &[u8]| rows.get(&(space.to_string(), key.to_vec())).cloned();
+    let row = |space: &'static str, key: &[u8]| rows.get(&(space, key.to_vec())).cloned();
     match &effect {
         StorageEffect::Read { key_space, key, .. } => Event::Storage(StorageEvent::ReadResult {
             key: key.clone(),
@@ -120,10 +120,7 @@ fn with_default(rows: &mut Rows, group_id: GroupId, target: RoutingTarget) {
         updated_at: SystemTime::UNIX_EPOCH,
         updated_by: UserId::default(),
     };
-    let key = (
-        STORAGE_ROUTING_KEYSPACE.to_string(),
-        group_id.to_bytes().to_vec(),
-    );
+    let key = (STORAGE_ROUTING_KEYSPACE, group_id.to_bytes().to_vec());
     rows.insert(key, record.to_bytes().unwrap());
 }
 
@@ -156,10 +153,7 @@ fn with_usage(rows: &mut Rows, backend: &str, shard: usize, bytes: u64) {
         ..Default::default()
     };
     let key = usage_backend_key(&BackendRef::Node(backend.to_string()), shard as _);
-    rows.insert(
-        (USAGE_STATS_KEYSPACE.to_string(), key),
-        counters.to_bytes().unwrap(),
-    );
+    rows.insert((USAGE_STATS_KEYSPACE, key), counters.to_bytes().unwrap());
 }
 
 #[test]
@@ -212,7 +206,7 @@ fn reads_bucket_rules() {
     let info = bucket(group_id, vec![rule.clone()]);
     let mut rows = Rows::new();
     rows.insert(
-        (S3_BUCKET_KEYSPACE.to_string(), b"routed".to_vec()),
+        (S3_BUCKET_KEYSPACE, b"routed".to_vec()),
         info.to_bytes().unwrap(),
     );
     let routing = NodeRouting::default();
@@ -239,7 +233,7 @@ fn snapshot_calls_order() {
     let group_id = Ulid::from_parts(1, 1);
     let named = BucketRules::Named("b".to_string());
     let mut operation = SnapshotOperation::new(&capped(10), group_id, named);
-    let bucket = (S3_BUCKET_KEYSPACE.to_string(), Key::from(b"b".to_vec()));
+    let bucket = (S3_BUCKET_KEYSPACE, Key::from(b"b".to_vec()));
     assert_eq!(
         operation.first(),
         Ok(Next::Call(IoCall::Read(vec![bucket])))
@@ -286,7 +280,7 @@ fn sums_backend_shards() {
     let gone = BackendRef::Node("gone".to_string());
     assert_eq!(run(UsageOperation::new(gone), &rows), Ok(0));
     let shard = usage_backend_key(&BackendRef::node_default(), 1);
-    rows.insert((USAGE_STATS_KEYSPACE.to_string(), shard), vec![0xff; 8]);
+    rows.insert((USAGE_STATS_KEYSPACE, shard), vec![0xff; 8]);
     assert!(run(UsageOperation::new(BackendRef::node_default()), &rows).is_err());
 }
 
@@ -302,10 +296,7 @@ fn failures_end_operations() {
     );
 
     let mut rows = Rows::new();
-    rows.insert(
-        (S3_BUCKET_KEYSPACE.to_string(), b"b".to_vec()),
-        vec![0xff; 8],
-    );
+    rows.insert((S3_BUCKET_KEYSPACE, b"b".to_vec()), vec![0xff; 8]);
     let corrupt = SnapshotOperation::new(&NodeRouting::default(), Ulid::nil(), named());
     assert!(matches!(
         run(corrupt, &rows),

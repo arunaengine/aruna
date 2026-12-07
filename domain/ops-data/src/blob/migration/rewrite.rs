@@ -136,7 +136,7 @@ pub struct RewriteVersionOperation {
     /// Realm quota and origin; none leaves the group unlimited.
     quota: Option<(QuotaConfig, RealmId, NodeId)>,
     gate: Option<QuotaGate>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     /// A scoped re-key of the current generation, outside any transition.
     rekey: bool,
 }
@@ -337,8 +337,8 @@ impl RewriteVersionOperation {
         self.state = RewriteState::ReadSettings;
         let bucket: Key = self.version_key.bucket.as_bytes().to_vec().into();
         let mut reads = vec![
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket.clone()),
-            (TRANSITION_KEYSPACE.to_string(), bucket),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket.clone()),
+            (TRANSITION_KEYSPACE, bucket),
         ];
         reads.extend(self.envelope_reads()?);
         Ok(Next::Call(IoCall::Read(reads)))

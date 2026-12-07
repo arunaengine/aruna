@@ -43,7 +43,7 @@ fn config(entry: Option<NodePlacementEntry>) -> IoResult {
 
 fn config_read() -> SyncTurn {
     let row = (
-        REALM_CONFIG_KEYSPACE.to_string(),
+        REALM_CONFIG_KEYSPACE,
         Key::from(realm_id().as_bytes().to_vec()),
     );
     Ok(Next::Call(IoCall::Read(vec![row])))

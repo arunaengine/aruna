@@ -66,7 +66,7 @@ pub struct RemapPage {
 fn head_call(bucket: &str, prefix: &str, after: Option<&str>) -> Result<IoCall, ConversionError> {
     let after = after.map(|after| BlobHeadKey::new(bucket, after).to_bytes());
     Ok(IoCall::Page {
-        space: BLOB_HEAD_KEYSPACE.to_string(),
+        space: BLOB_HEAD_KEYSPACE,
         prefix: BlobHeadKey::object_prefix(bucket, prefix)?.into(),
         after: after.transpose()?.map(Into::into),
         limit: HEAD_PAGE,

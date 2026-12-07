@@ -154,7 +154,7 @@ impl ReplaceSourceOperation {
         let replacement =
             (self.replacement.as_ref()).ok_or(ReplaceSourceError::ReplaceConnectorFailed)?;
         let row = (
-            SOURCE_INDEX_KEYSPACE.to_string(),
+            SOURCE_INDEX_KEYSPACE,
             source_connector_key(replacement.group_id, replacement.connector_id),
             replacement.to_bytes()?.into(),
         );

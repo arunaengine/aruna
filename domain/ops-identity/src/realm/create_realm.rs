@@ -70,21 +70,17 @@ impl CreateRealmOperation {
     }
 
     /// The default authorization document of the realm.
-    fn auth_write(&mut self) -> Result<(String, Key, Value), CreateRealmError> {
+    fn auth_write(&mut self) -> Result<(&'static str, Key, Value), CreateRealmError> {
         let realm_id = self.config.actor.realm_id;
         let auth_doc = RealmAuthorizationDocument::default_realm_doc(realm_id);
         let value = auth_doc.to_bytes(&self.config.actor)?.into();
         self.auth_doc = Some(auth_doc);
-        Ok((
-            AUTH_KEYSPACE.to_string(),
-            (*realm_id.as_bytes()).into(),
-            value,
-        ))
+        Ok((AUTH_KEYSPACE, (*realm_id.as_bytes()).into(), value))
     }
 
     /// The config document with the founding node, its placement seeds and the seeded admin
     /// state and events.
-    fn config_writes(&mut self) -> Result<Vec<(String, Key, Value)>, CreateRealmError> {
+    fn config_writes(&mut self) -> Result<Vec<(&'static str, Key, Value)>, CreateRealmError> {
         let realm_id = self.config.actor.realm_id;
         let mut config_doc =
             RealmConfigDocument::default_for_realm(realm_id, self.config.oidc_providers.clone());
@@ -130,7 +126,7 @@ impl CreateRealmOperation {
 
         let key = (*realm_id.as_bytes()).into();
         let value = config_doc.to_bytes(&self.config.actor)?.into();
-        let mut writes = vec![(REALM_CONFIG_KEYSPACE.to_string(), key, value)];
+        let mut writes = vec![(REALM_CONFIG_KEYSPACE, key, value)];
         writes.extend(self.reducer_seed_writes()?);
         Ok(writes)
     }
@@ -151,7 +147,7 @@ impl CreateRealmOperation {
         })
     }
 
-    fn reducer_seed_writes(&mut self) -> Result<Vec<(String, Key, Value)>, CreateRealmError> {
+    fn reducer_seed_writes(&mut self) -> Result<Vec<(&'static str, Key, Value)>, CreateRealmError> {
         let realm_id = self.config.actor.realm_id;
         let config_doc = self
             .config_doc
@@ -532,7 +528,7 @@ mod test {
     fn write_values<'a>(writes: &'a [(KeySpace, Key, Value)], keyspace: &str) -> Vec<&'a Value> {
         writes
             .iter()
-            .filter(|(candidate, _, _)| candidate == keyspace)
+            .filter(|(candidate, _, _)| *candidate == keyspace)
             .map(|(_, _, value)| value)
             .collect()
     }

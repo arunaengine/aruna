@@ -227,7 +227,7 @@ impl RealmSecretOperation {
         let placement = target_placement_ref(&config, &document, Default::default());
         let mut writes = vec![
             (
-                document.storage_keyspace().to_string(),
+                document.storage_keyspace(),
                 document.storage_key(),
                 config.to_bytes(&actor)?.into(),
             ),
@@ -278,16 +278,13 @@ impl Operation for RealmSecretOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, RealmSecretError> {
         let document = self.document();
         Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
+                DOCUMENT_STATE_KEYSPACE,
                 reducer_state_key(&self.admin_target()),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 self.input.actor.realm_id.as_bytes().to_vec().into(),
             ),
         ])))

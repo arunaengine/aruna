@@ -214,7 +214,7 @@ impl TokenScan {
             _ => (USER_KEYSPACE, UserId::storage_prefix(self.realm_id)),
         };
         IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix,
             after,
             limit: PAGE,
@@ -265,7 +265,7 @@ impl TokenScan {
                 }
                 self.step = ScanStep::Sessions;
                 let reads = (self.session_ids.iter())
-                    .map(|sid| (USER_SESSION_KEYSPACE.to_string(), sid.as_bytes().into()))
+                    .map(|sid| (USER_SESSION_KEYSPACE, sid.as_bytes().into()))
                     .collect();
                 Ok(Some(IoCall::Read(reads)))
             }
@@ -291,7 +291,7 @@ impl TokenScan {
             self.current = Some((key, account));
             self.step = ScanStep::Owner;
             return Some(IoCall::Read(vec![(
-                USER_OWNER_KEYSPACE.to_string(),
+                USER_OWNER_KEYSPACE,
                 owner_key(account),
             )]));
         }

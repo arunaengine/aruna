@@ -140,7 +140,7 @@ impl Operation for InterestOperation {
             InterestStep::Restore => {
                 self.state = InterestState::Scan;
                 IoCall::Page {
-                    space: WATCH_INTEREST_KEYSPACE.to_string(),
+                    space: WATCH_INTEREST_KEYSPACE,
                     prefix: Key::from(WATCH_DIRTY_PREFIX.to_vec()),
                     after: None,
                     limit: 1,
@@ -149,7 +149,7 @@ impl Operation for InterestOperation {
             InterestStep::Ensure(realm_id, node_id) => {
                 self.state = InterestState::Read;
                 let key = Key::from(interest_node_key(realm_id, node_id));
-                IoCall::Read(vec![(WATCH_INTEREST_KEYSPACE.to_string(), key)])
+                IoCall::Read(vec![(WATCH_INTEREST_KEYSPACE, key)])
             }
         };
         Ok(Next::Call(call))
@@ -178,7 +178,7 @@ impl Operation for InterestOperation {
                     .map_err(|error| InterestError::Encode(error.to_string()))?;
                 self.state = InterestState::Write;
                 let key = Key::from(interest_node_key(realm_id, node_id));
-                let row = (WATCH_INTEREST_KEYSPACE.to_string(), key, Value::from(bytes));
+                let row = (WATCH_INTEREST_KEYSPACE, key, Value::from(bytes));
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             (InterestState::Write, IoResult::Done) => Ok(Next::Done(true)),
@@ -204,11 +204,11 @@ mod call_tests {
     #[test]
     fn ensure_writes_once() {
         let key = Key::from(interest_node_key(REALM, node_id(1)));
-        let space = WATCH_INTEREST_KEYSPACE.to_string();
+        let space = WATCH_INTEREST_KEYSPACE;
         let mut ensure = InterestOperation::ensure(REALM, node_id(1));
         assert_eq!(
             ensure.first(),
-            Ok(Next::Call(IoCall::Read(vec![(space.clone(), key.clone())])))
+            Ok(Next::Call(IoCall::Read(vec![(space, key.clone())])))
         );
         let digest = WatchInterestDigest {
             node_id: node_id(1),

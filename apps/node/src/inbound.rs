@@ -874,7 +874,7 @@ mod tests {
         }
         let rows = match storage
             .send_storage_effect(aruna_core::effects::StorageEffect::Iter {
-                key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 16,
@@ -1126,7 +1126,7 @@ mod tests {
             let realm_target = DocumentTarget::RealmConfig { realm_id };
             storage_b
                 .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-                    key_space: realm_target.storage_keyspace().to_string(),
+                    key_space: realm_target.storage_keyspace(),
                     key: realm_target.storage_key(),
                     value: realm.to_bytes(&actor).unwrap().into(),
                     txn_id: None,
@@ -1327,7 +1327,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: b"bucket".to_vec().into(),
                 value: bucket.to_bytes().unwrap().into(),
                 txn_id: None,

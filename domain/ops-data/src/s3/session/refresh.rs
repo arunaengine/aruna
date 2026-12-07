@@ -125,7 +125,7 @@ impl RefreshS3Operation {
         self.pending = Some(pending);
         self.phase = RefreshPhase::Delete;
         Ok(Next::Call(IoCall::Delete(vec![(
-            SESSION_EXPIRY_KEYSPACE.to_string(),
+            SESSION_EXPIRY_KEYSPACE,
             old_key,
         )])))
     }
@@ -139,11 +139,11 @@ impl RefreshS3Operation {
         self.phase = RefreshPhase::Write;
         Ok(Next::Call(IoCall::Write(vec![
             (
-                S3_SESSION_KEYSPACE.to_string(),
+                S3_SESSION_KEYSPACE,
                 pending.access_key_id.as_bytes().into(),
                 session_bytes.into(),
             ),
-            (SESSION_EXPIRY_KEYSPACE.to_string(), expiry, owner),
+            (SESSION_EXPIRY_KEYSPACE, expiry, owner),
         ])))
     }
 }
@@ -180,11 +180,11 @@ impl Operation for RefreshS3Operation {
                 self.phase = RefreshPhase::Read;
                 Ok(Next::Call(IoCall::Read(vec![
                     (
-                        S3_SESSION_KEYSPACE.to_string(),
+                        S3_SESSION_KEYSPACE,
                         self.config.access_key.as_bytes().into(),
                     ),
                     (
-                        SESSION_OWNER_KEYSPACE.to_string(),
+                        SESSION_OWNER_KEYSPACE,
                         owner_key(self.config.user_identity, self.config.group_id),
                     ),
                 ])))

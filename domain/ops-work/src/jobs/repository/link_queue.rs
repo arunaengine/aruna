@@ -110,7 +110,7 @@ impl QueueRowsOperation {
         }
     }
 
-    fn next_document(&mut self) -> Turn<Vec<(String, Key, Value)>> {
+    fn next_document(&mut self) -> Turn<Vec<(&'static str, Key, Value)>> {
         if let Some(document_id) = self.documents.front() {
             self.step = QueueStep::Links;
             return child(IoCall::child(DocumentLinksOperation::new(*document_id)));
@@ -121,7 +121,7 @@ impl QueueRowsOperation {
         let reads = self
             .candidates
             .iter()
-            .map(|(link_id, _)| (LINK_QUEUE_KEYSPACE.to_string(), id_key(*link_id)))
+            .map(|(link_id, _)| (LINK_QUEUE_KEYSPACE, id_key(*link_id)))
             .collect();
         self.step = QueueStep::Queued;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -138,7 +138,7 @@ impl QueueRowsOperation {
 }
 
 impl Operation for QueueRowsOperation {
-    type Output = Vec<(String, Key, Value)>;
+    type Output = Vec<(&'static str, Key, Value)>;
     type Error = LinkError;
 
     fn stamp(&mut self, now_ms: u64) {
@@ -217,9 +217,7 @@ impl QueueChangesOperation {
 
     fn clear(&mut self, keys: Vec<Key>) -> Turn<()> {
         self.step = ChangeStep::Cleared;
-        let rows = keys
-            .into_iter()
-            .map(|key| (LINK_CHANGE_KEYSPACE.to_string(), key));
+        let rows = keys.into_iter().map(|key| (LINK_CHANGE_KEYSPACE, key));
         Ok(Next::Call(IoCall::Delete(rows.collect())))
     }
 }
@@ -254,7 +252,7 @@ impl Operation for QueueChangesOperation {
                 child(IoCall::child(QueueRowsOperation::new(documents)))
             }
             ChangeStep::Queued(keys) => {
-                let rows = result.child::<Vec<(String, Key, Value)>, LinkError>()??;
+                let rows = result.child::<Vec<(&'static str, Key, Value)>, LinkError>()??;
                 if rows.is_empty() {
                     return self.clear(keys);
                 }
@@ -332,7 +330,7 @@ impl DrainLinksOperation {
             let Some((link_id, entry)) = parsed else {
                 warn!(key = ?key.to_vec(), "Deleting malformed link queue entry");
                 self.step = DrainStep::Removed;
-                let row = (LINK_QUEUE_KEYSPACE.to_string(), key);
+                let row = (LINK_QUEUE_KEYSPACE, key);
                 return Ok(Next::Call(IoCall::Delete(vec![row])));
             };
             if entry.due_at_ms > now {
@@ -1160,7 +1158,7 @@ impl Operation for LinkTimerOperation {
                 }
                 self.step = TimerStep::Changes;
                 Ok(Next::Call(IoCall::Page {
-                    space: LINK_CHANGE_KEYSPACE.to_string(),
+                    space: LINK_CHANGE_KEYSPACE,
                     prefix: ByteView::from(Vec::new()),
                     after: None,
                     limit: 1,

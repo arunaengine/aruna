@@ -59,7 +59,7 @@ pub struct SplitOperation {
     parent: Option<RangeAccount>,
     /// The bytes this node reserved for the parent at admission.
     reserved: Option<u64>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     counts: Vec<(Key, RangeCounters)>,
 }
 
@@ -82,8 +82,8 @@ pub fn charged_rows(set_id: Ulid, range_id: Ulid, account: &RangeAccount) -> Vec
     }
 }
 
-fn row(key_space: &str, key: Vec<u8>, value: Vec<u8>) -> (String, Key, Value) {
-    (key_space.to_string(), key.into(), value.into())
+fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
+    (key_space, key.into(), value.into())
 }
 
 impl SplitOperation {
@@ -114,7 +114,10 @@ impl SplitOperation {
     }
 
     /// The parent, child and index rows of the split, with the sample moved to the children.
-    fn plan(&mut self, sample: Vec<(Key, Value)>) -> Result<Vec<(String, Key, Value)>, SplitError> {
+    fn plan(
+        &mut self,
+        sample: Vec<(Key, Value)>,
+    ) -> Result<Vec<(&'static str, Key, Value)>, SplitError> {
         let config = &self.config;
         let (set_id, parent_id) = (config.set_id, config.range_id);
         let parent = self
@@ -194,7 +197,7 @@ impl SplitOperation {
                 entry.row_key(set_id, owner.0),
                 vec![],
             ));
-            self.deletes.push((KEY_SAMPLE_KEYSPACE.to_string(), key));
+            self.deletes.push((KEY_SAMPLE_KEYSPACE, key));
         }
         if let Some(bytes) = self.reserved {
             // The children take over the parent's reservation, divided like the sample.
@@ -215,11 +218,11 @@ impl SplitOperation {
             }
             let parent_row = account(parent_id).into();
             self.deletes
-                .push((CAPACITY_RESERVATION_KEYSPACE.to_string(), parent_row));
+                .push((CAPACITY_RESERVATION_KEYSPACE, parent_row));
         }
         let parent_count = sample_count_key(set_id, parent_id);
         self.deletes
-            .push((RANGE_COUNTER_KEYSPACE.to_string(), parent_count.into()));
+            .push((RANGE_COUNTER_KEYSPACE, parent_count.into()));
         for (child, size) in [(config.left, left_size), (config.right, right_size)] {
             let counters = RangeCounters {
                 sampled: size,
@@ -260,8 +263,8 @@ impl Operation for SplitOperation {
     fn first(&mut self) -> Result<Next<()>, SplitError> {
         let key = Key::from(account_key(self.config.set_id, self.config.range_id));
         Ok(Next::Call(IoCall::Read(vec![
-            (RANGE_ACCOUNT_KEYSPACE.to_string(), key.clone()),
-            (CAPACITY_RESERVATION_KEYSPACE.to_string(), key),
+            (RANGE_ACCOUNT_KEYSPACE, key.clone()),
+            (CAPACITY_RESERVATION_KEYSPACE, key),
         ])))
     }
 
@@ -290,7 +293,7 @@ impl Operation for SplitOperation {
                 result.done()?;
                 self.state = State::Count;
                 IoCall::AddCounters {
-                    space: RANGE_COUNTER_KEYSPACE.to_string(),
+                    space: RANGE_COUNTER_KEYSPACE,
                     deltas: std::mem::take(&mut self.counts),
                 }
             }

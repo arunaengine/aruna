@@ -191,7 +191,7 @@ impl Operation for CachedKeysOperation {
         let rows = (self.buckets.iter())
             .map(|bucket| {
                 let key = Key::from(bucket.as_bytes().to_vec());
-                (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key)
+                (BUCKET_ENCRYPTION_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(rows)))
@@ -1143,7 +1143,7 @@ mod tests {
         let mut keys = CachedKeysOperation::new(entries.clone(), local);
         let rows = |bucket: &str| {
             (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 Key::from(bucket.as_bytes().to_vec()),
             )
         };
@@ -1289,7 +1289,7 @@ mod tests {
             distribution: None,
         };
         let effect = StorageEffect::Write {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             key: b"b".to_vec().into(),
             value: info.to_bytes().unwrap().into(),
             txn_id: None,

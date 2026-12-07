@@ -7,7 +7,7 @@ use aruna_core::errors::StorageError;
 use aruna_core::keyspaces::RESULT_EXPIRY_KEYSPACE;
 use aruna_core::query::ResultFence;
 use aruna_core::structs::storage::blob::CurrentVersionPointer;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use ulid::Ulid;
 
 /// Head rows one range page reads at most.
@@ -17,7 +17,7 @@ const RANGE_PAGE: usize = 256;
 /// the transaction, so a concurrent insert below `prefix` makes the commit conflict.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeGuard {
-    pub key_space: String,
+    pub key_space: KeySpace,
     pub prefix: Key,
     /// The one head below `prefix` that may stay live, such as the directory's own marker.
     pub exclude_key: Option<Key>,
@@ -28,12 +28,12 @@ pub struct RangeGuard {
 /// writer of a guard fails the commit, so its retry finds the guard taken.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowFence {
-    guards: Vec<(String, Key, Option<Value>)>,
-    receipts: Vec<(String, Key)>,
-    writes: Vec<(String, Key, Value)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
+    receipts: Vec<(&'static str, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
     /// Rows written with the version, each value followed by the version id's 16 bytes.
-    rows: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    rows: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     ranges: Vec<RangeGuard>,
     /// The range being read and the key its next page continues after.
     range: usize,
@@ -66,7 +66,10 @@ pub enum FenceError {
 }
 
 impl RowFence {
-    pub fn new(guards: Vec<(String, Key, Option<Value>)>, receipts: Vec<(String, Key)>) -> Self {
+    pub fn new(
+        guards: Vec<(&'static str, Key, Option<Value>)>,
+        receipts: Vec<(&'static str, Key)>,
+    ) -> Self {
         Self {
             guards,
             receipts,
@@ -84,34 +87,30 @@ impl RowFence {
     /// The fence of a query result's publication: its expiry intent must still read open, and
     /// the published row records the version id.
     pub fn for_result(fence: ResultFence) -> Self {
-        let space = RESULT_EXPIRY_KEYSPACE.to_string();
-        let guard = (
-            space.clone(),
-            fence.intent_key.into(),
-            Some(fence.open.into()),
-        );
+        let space = RESULT_EXPIRY_KEYSPACE;
+        let guard = (space, fence.intent_key.into(), Some(fence.open.into()));
         Self::new(vec![guard], vec![(space, fence.published_key.into())])
     }
 
-    pub fn with_writes(mut self, writes: Vec<(String, Key, Value)>) -> Self {
+    pub fn with_writes(mut self, writes: Vec<(&'static str, Key, Value)>) -> Self {
         self.writes = writes;
         self
     }
 
     /// Also writes `rows` in the transaction, each value followed by the version id, so a
     /// ledger entry or receipt names the exact version it committed with.
-    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+    pub fn with_rows(mut self, rows: Vec<(&'static str, Key, Value)>) -> Self {
         self.rows.extend(rows);
         self
     }
 
     /// The rows to write, for a fence that replaces this one.
-    pub fn into_rows(self) -> Vec<(String, Key, Value)> {
+    pub fn into_rows(self) -> Vec<(&'static str, Key, Value)> {
         self.rows
     }
 
     /// Rows the transaction deletes after its own mutation, such as watch keys.
-    pub fn with_deletes(mut self, deletes: Vec<(String, Key)>) -> Self {
+    pub fn with_deletes(mut self, deletes: Vec<(&'static str, Key)>) -> Self {
         self.deletes = deletes;
         self
     }
@@ -131,7 +130,7 @@ impl RowFence {
             if !self.guards.is_empty() {
                 self.step = FenceStep::Reading;
                 let reads = self.guards.iter();
-                let reads = reads.map(|(space, key, _)| (space.clone(), key.clone()));
+                let reads = reads.map(|(space, key, _)| (*space, key.clone()));
                 return Some(IoCall::Read(reads.collect()));
             }
         }
@@ -144,7 +143,7 @@ impl RowFence {
         };
         self.step = FenceStep::Paging;
         Some(IoCall::Page {
-            space: range.key_space.clone(),
+            space: range.key_space,
             prefix: range.prefix.clone(),
             after: self.after.clone(),
             limit: RANGE_PAGE,
@@ -176,10 +175,10 @@ impl RowFence {
             let id = version_id.to_bytes();
             let value: Value = id.to_vec().into();
             let receipts = self.receipts.iter();
-            let receipts = receipts.map(|(space, key)| (space.clone(), key.clone(), value.clone()));
+            let receipts = receipts.map(|(space, key)| (*space, key.clone(), value.clone()));
             let stamped = self.rows.iter().map(|(space, key, row)| {
                 let stamped: Value = [row.as_ref(), &id[..]].concat().into();
-                (space.clone(), key.clone(), stamped)
+                (*space, key.clone(), stamped)
             });
             let writes = receipts.chain(self.writes.iter().cloned()).chain(stamped);
             let writes: Vec<_> = writes.collect();
@@ -249,8 +248,8 @@ mod tests {
     fn fence() -> RowFence {
         let key: Key = b"receipt".to_vec().into();
         RowFence::new(
-            vec![("receipts".to_string(), key.clone(), None)],
-            vec![("receipts".to_string(), key)],
+            vec![("receipts", key.clone(), None)],
+            vec![("receipts", key)],
         )
     }
 
@@ -263,7 +262,7 @@ mod tests {
         // A ledger row is written with the version, its bytes followed by the version id.
         let version_id = Ulid::from_parts(4, 4);
         let row = (
-            "ledger".to_string(),
+            "ledger",
             Key::from(b"entry".to_vec()),
             Value::from(b"x".to_vec()),
         );
@@ -323,32 +322,22 @@ mod tests {
     #[test]
     fn split_fence_order() {
         // Guards are read before the mutation; writes, then deletes, follow it.
-        let space = "nfs".to_string();
+        let space = "nfs";
         let (guard, marker, watch): (Key, Key, Key) = (
             b"g".to_vec().into(),
             b"m".to_vec().into(),
             b"w".to_vec().into(),
         );
         let mut fence = RowFence::new(
-            vec![
-                (space.clone(), guard.clone(), None),
-                (space.clone(), marker.clone(), None),
-            ],
+            vec![(space, guard.clone(), None), (space, marker.clone(), None)],
             Vec::new(),
         )
-        .with_writes(vec![(
-            space.clone(),
-            marker.clone(),
-            Value::from(Vec::new()),
-        )])
-        .with_deletes(vec![(space.clone(), watch.clone())]);
+        .with_writes(vec![(space, marker.clone(), Value::from(Vec::new()))])
+        .with_deletes(vec![(space, watch.clone())]);
         let Some(IoCall::Read(reads)) = fence.check_guards() else {
             panic!("both guards are read first");
         };
-        assert_eq!(
-            reads,
-            [(space.clone(), guard), (space.clone(), marker.clone())]
-        );
+        assert_eq!(reads, [(space, guard), (space, marker.clone())]);
         let free = IoResult::Values(vec![None, None]);
         assert_eq!(fence.answer_call(free), Ok(()));
         let version_id = Ulid::from_parts(4, 4);
@@ -395,7 +384,7 @@ mod tests {
 
     fn ranged(exclude: Option<&[u8]>) -> RowFence {
         RowFence::new(Vec::new(), Vec::new()).with_range_guards(vec![RangeGuard {
-            key_space: "heads".to_string(),
+            key_space: "heads",
             prefix: b"b/d/".to_vec().into(),
             exclude_key: exclude.map(|key| key.to_vec().into()),
         }])
@@ -443,12 +432,8 @@ mod tests {
     fn ranges_follow_guards() {
         // A path that skipped the guard step still reads every range before any write.
         let key: Key = b"g".to_vec().into();
-        let mut fence = ranged(None).with_writes(vec![(
-            "rows".to_string(),
-            key.clone(),
-            Value::from(vec![1]),
-        )]);
-        fence.guards = vec![("rows".to_string(), key, None)];
+        let mut fence = ranged(None).with_writes(vec![("rows", key.clone(), Value::from(vec![1]))]);
+        fence.guards = vec![("rows", key, None)];
         let version_id = Ulid::from_parts(7, 7);
         assert!(matches!(
             fence.apply_mutations(version_id),
@@ -473,11 +458,11 @@ mod tests {
     #[test]
     fn several_guards_compared() {
         // Every guard must match: a changed second guard refuses the transaction.
-        let space = "rows".to_string();
+        let space = "rows";
         let held: Value = b"held".to_vec().into();
         let mut fence = RowFence::new(
             vec![
-                (space.clone(), b"a".to_vec().into(), Some(held.clone())),
+                (space, b"a".to_vec().into(), Some(held.clone())),
                 (space, b"b".to_vec().into(), None),
             ],
             Vec::new(),

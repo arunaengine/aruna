@@ -243,7 +243,7 @@ fn deleted_document() -> Stored {
     };
     Stored::from([(
         (
-            DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+            DOCUMENT_LIFECYCLE_KEYSPACE,
             document_lifecycle_key(document_id()),
         ),
         Value::from(postcard::to_allocvec(&record).unwrap()),
@@ -277,7 +277,7 @@ fn change(kind: DocumentChangeKind, placement: PlacementRef) -> DocumentChange {
 
 fn revision_row(target: &DocumentTarget, change: &DocumentChange) -> Row {
     (
-        SYNC_REVISION_KEYSPACE.to_string(),
+        SYNC_REVISION_KEYSPACE,
         sync_revision_key(target),
         Value::from(postcard::to_allocvec(change).unwrap()),
     )
@@ -347,11 +347,7 @@ fn rejection() -> SyncRejection {
 }
 
 fn cursor_row() -> Row {
-    (
-        "cursors".to_string(),
-        Key::from(vec![1]),
-        Value::from(vec![2]),
-    )
+    ("cursors", Key::from(vec![1]), Value::from(vec![2]))
 }
 
 fn invalid<T: std::fmt::Debug>(ran: Ran<T>) -> bool {
@@ -448,7 +444,7 @@ fn delete_queues_followups() {
     let row = followup_row(&followup_node(), &[identity()], deleted_result()).unwrap();
     assert!(ran.writes.contains(&row));
     let stored: Stored = (ran.writes.iter())
-        .map(|(space, key, value)| ((space.clone(), key.clone()), value.clone()))
+        .map(|(space, key, value)| ((*space, key.clone()), value.clone()))
         .collect();
     let replayed = run(queued, &stored);
     assert!(replayed.unchanged());
@@ -615,7 +611,7 @@ fn watch_applies_once() {
         change: change(DocumentChangeKind::Delete, PlacementRef::NIL),
     };
     let ran = run(delete, &stored);
-    let row = (target.storage_keyspace().to_string(), target.storage_key());
+    let row = (target.storage_keyspace(), target.storage_key());
     assert_eq!(ran.deletes, vec![row]);
 }
 
@@ -631,7 +627,7 @@ fn create_respects_fence() {
         bytes: vec![1],
     };
     let row = (
-        target.storage_keyspace().to_string(),
+        target.storage_keyspace(),
         target.storage_key(),
         Value::from(vec![1]),
     );
@@ -698,7 +694,7 @@ fn accepted_create() -> (PendingCreateApply, Stored) {
     };
     let config_target = DocumentTarget::RealmConfig { realm_id: realm() };
     let row = (
-        config_target.storage_keyspace().to_string(),
+        config_target.storage_keyspace(),
         config_target.storage_key(),
     );
     let stored = Stored::from([(row, Value::from(postcard::to_allocvec(&config).unwrap()))]);
@@ -767,7 +763,7 @@ fn batch_keeps_order() {
     let identities = [create.identity, update.identity];
     let row = followup_row(&followup_node(), &identities, result).unwrap();
     let queued: Vec<_> = (ran.writes.iter())
-        .filter(|(space, ..)| space == APPLIED_SYNC_KEYSPACE)
+        .filter(|(space, ..)| *space == APPLIED_SYNC_KEYSPACE)
         .collect();
     assert_eq!(queued, vec![&row]);
 }
@@ -799,12 +795,12 @@ fn transactions_keep_order() {
     let entry = |sequence: u64, identity: SyncQuarantineIdentity| {
         let id = Value::from(followup_id(&[identity]).to_bytes().to_vec());
         let key = order_entry_key(document_id, sequence);
-        (APPLIED_ORDER_KEYSPACE.to_string(), key, id)
+        (APPLIED_ORDER_KEYSPACE, key, id)
     };
     let counter = |next: u64| {
         let key = order_counter_key(document_id);
         let next = Value::from(next.to_be_bytes().to_vec());
-        (APPLIED_ORDER_KEYSPACE.to_string(), key, next)
+        (APPLIED_ORDER_KEYSPACE, key, next)
     };
     assert!(ran.writes.contains(&entry(0, create.identity)));
     assert!(ran.writes.contains(&counter(1)));
@@ -944,7 +940,7 @@ fn superseded_info_cleared() {
     };
     let info = |bytes: Vec<u8>| {
         (
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             Value::from(bytes),
         )
@@ -955,7 +951,7 @@ fn superseded_info_cleared() {
 
     let ran = run(plan.clone(), &with_row(stored, info(bytes.clone())));
     let (space, key, value) = &rows[0];
-    assert_eq!(ran.deletes, vec![(space.clone(), key.clone())]);
+    assert_eq!(ran.deletes, vec![(*space, key.clone())]);
     let released = SyncQuarantineUsage {
         records: rows.len() as u64 - 1,
         bytes: total - value.len() as u64,
@@ -1000,7 +996,7 @@ fn replay_keeps_newer() {
         panic!("an upsert");
     };
     let info = (
-        target.storage_keyspace().to_string(),
+        target.storage_keyspace(),
         target.storage_key(),
         Value::from(bytes.clone()),
     );
@@ -1146,7 +1142,7 @@ fn event_rejects_document() {
 #[test]
 fn reads_missing_documents() {
     let target = config_target();
-    let row = (target.storage_keyspace().to_string(), target.storage_key());
+    let row = (target.storage_keyspace(), target.storage_key());
     let mut rows = PlanRows::with_rows([(row, None)], NOW_MS);
     let dependency = DocumentSyncDependency::RealmConfig(realm());
     assert_eq!(dependency_available(&mut rows, dependency), Ok(false));

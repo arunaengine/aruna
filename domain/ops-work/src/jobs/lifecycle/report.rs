@@ -204,17 +204,14 @@ impl ReportDetailsOperation {
             return self.explain();
         }
         self.step = DetailStep::Deadline;
-        let row = (
-            DEADLINE_INDEX_KEYSPACE.to_string(),
-            deadline_index_key(&self.family),
-        );
+        let row = (DEADLINE_INDEX_KEYSPACE, deadline_index_key(&self.family));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
     fn explain(&mut self) -> DetailNext {
         self.step = DetailStep::Explain;
         Ok(Next::Call(IoCall::Page {
-            space: PLAN_EXPLAIN_KEYSPACE.to_string(),
+            space: PLAN_EXPLAIN_KEYSPACE,
             prefix: Key::from(self.family.to_bytes().as_slice()),
             after: None,
             limit: MAX_EXPLAIN_ROWS,
@@ -276,7 +273,7 @@ impl Operation for ReportDetailsOperation {
                 }
                 self.step = DetailStep::Siblings;
                 Ok(Next::Call(IoCall::Page {
-                    space: FAMILY_RECORD_KEYSPACE.to_string(),
+                    space: FAMILY_RECORD_KEYSPACE,
                     prefix: submission_prefix(self.family.submission_id),
                     after: None,
                     limit: MAX_SIBLING_SCAN,

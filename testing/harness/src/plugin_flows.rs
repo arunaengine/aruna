@@ -6,7 +6,7 @@ pub mod cleanup {
     use crate::plugins::Fixture;
     use crate::plugins::rows::Txn;
 
-    pub async fn count(fixture: &Fixture, space: &str) -> usize {
+    pub async fn count(fixture: &Fixture, space: &'static str) -> usize {
         let txn = Txn::direct(&fixture.ctx);
         txn.scan(space, &[]).await.unwrap().len()
     }

@@ -49,7 +49,7 @@ fn small_handle(capacity: usize) -> (StorageHandle, super::handle::StorageReceiv
 
 fn cleanup_write() -> StorageEffect {
     StorageEffect::Write {
-        key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+        key_space: BLOB_CLEANUP_KEYSPACE,
         key: b"cleanup".to_vec().into(),
         value: b"work".to_vec().into(),
         txn_id: None,
@@ -61,8 +61,8 @@ fn foreground_precedes_bulk() {
     // All four effects are enqueued before the first recv, so lane order is
     // deterministic: the single foreground effect precedes the three bulk.
     let (handle, receivers) = StorageHandle::new();
-    let read = |key_space: &str| StorageEffect::Read {
-        key_space: key_space.to_string(),
+    let read = |key_space: &'static str| StorageEffect::Read {
+        key_space,
         key: b"k".to_vec().into(),
         txn_id: None,
     };
@@ -109,13 +109,13 @@ fn foreground_precedes_bulk() {
 fn bulk_keeps_share() {
     // Credit each foreground effect so a large batch cannot starve the bulk drain.
     let (handle, receivers) = StorageHandle::new();
-    let read = |key_space: &str| StorageEffect::Read {
-        key_space: key_space.to_string(),
+    let read = |key_space: &'static str| StorageEffect::Read {
+        key_space,
         key: b"k".to_vec().into(),
         txn_id: None,
     };
     let mut keep = Vec::new();
-    let mut enqueue = |channel: &super::handle::EffectSender, key_space: &str| {
+    let mut enqueue = |channel: &super::handle::EffectSender, key_space: &'static str| {
         let effect = read(key_space);
         let (tx, rx) = super::handle::response_channel(super::handle::ResponseToken::empty());
         let span = super::telemetry::storage_effect_span(&effect);
@@ -165,7 +165,7 @@ fn abort_routes_foreground() {
     let mut keep = Vec::new();
     loop {
         let effect = StorageEffect::Read {
-            key_space: "b".to_string(),
+            key_space: "b",
             key: b"k".to_vec().into(),
             txn_id: None,
         };
@@ -204,7 +204,7 @@ fn abort_routes_foreground() {
 async fn cleanup_waits_space() {
     let (handle, receivers) = small_handle(1);
     let filler = StorageEffect::Read {
-        key_space: "ordinary".to_string(),
+        key_space: "ordinary",
         key: b"filler".to_vec().into(),
         txn_id: None,
     };
@@ -241,7 +241,7 @@ async fn cleanup_waits_space() {
 async fn ordinary_write_full() {
     let (handle, receivers) = small_handle(1);
     let filler = StorageEffect::Read {
-        key_space: "ordinary".to_string(),
+        key_space: "ordinary",
         key: b"filler".to_vec().into(),
         txn_id: None,
     };
@@ -256,7 +256,7 @@ async fn ordinary_write_full() {
 
     let event = handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: "ordinary".to_string(),
+            key_space: "ordinary",
             key: b"target".to_vec().into(),
             value: b"value".to_vec().into(),
             txn_id: None,
@@ -293,7 +293,7 @@ async fn bulk_lane_works() {
     let bulk = handle.bulk();
     let write = bulk
         .send_storage_effect(StorageEffect::Write {
-            key_space: "node_state".to_string(),
+            key_space: "node_state",
             key: b"k".to_vec().into(),
             value: b"v".to_vec().into(),
             txn_id: None,
@@ -305,7 +305,7 @@ async fn bulk_lane_works() {
     ));
     let read = bulk
         .send_storage_effect(StorageEffect::Read {
-            key_space: "node_state".to_string(),
+            key_space: "node_state",
             key: b"k".to_vec().into(),
             txn_id: None,
         })
@@ -353,7 +353,7 @@ fn bulk_full_rejects() {
     };
     let metrics = std::sync::Arc::new(super::metrics::StorageMetrics::default());
     let read_effect = || StorageEffect::Read {
-        key_space: "node_state".to_string(),
+        key_space: "node_state",
         key: b"missing".to_vec().into(),
         txn_id: None,
     };
@@ -408,7 +408,7 @@ fn assert_batch_write(event: Event, expected: &[(&str, &[u8])]) {
         Event::Storage(StorageEvent::BatchWriteResult { entries }) => {
             let actual = entries
                 .iter()
-                .map(|(key_space, key)| (key_space.as_str(), key.as_ref()))
+                .map(|(key_space, key)| (*key_space, key.as_ref()))
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected);
         }
@@ -421,7 +421,7 @@ fn assert_batch_delete(event: Event, expected: &[(&str, &[u8])]) {
         Event::Storage(StorageEvent::BatchDeleteResult { entries }) => {
             let actual = entries
                 .iter()
-                .map(|(key_space, key)| (key_space.as_str(), key.as_ref()))
+                .map(|(key_space, key)| (*key_space, key.as_ref()))
                 .collect::<Vec<_>>();
             assert_eq!(actual, expected);
         }
@@ -481,7 +481,7 @@ async fn open_accepts_sync() {
     assert_write_result(
         handle
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: "persist_policy".to_string(),
+                key_space: "persist_policy",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -509,7 +509,7 @@ async fn cancelled_stays_counted() {
     let (handle, receivers) = StorageHandle::new();
     let receiver = receivers.foreground;
     let mut probe = Box::pin(handle.send_storage_effect(StorageEffect::Read {
-        key_space: "node_state".to_string(),
+        key_space: "node_state",
         key: b"node_state".to_vec().into(),
         txn_id: None,
     }));
@@ -538,7 +538,7 @@ async fn failed_enqueue_balances() {
 
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "node_state".to_string(),
+            key_space: "node_state",
             key: b"node_state".to_vec().into(),
             txn_id: None,
         })
@@ -601,7 +601,7 @@ async fn close_rejects_writes() {
 
     let event = handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: "closed".to_string(),
+            key_space: "closed",
             key: b"key".to_vec().into(),
             value: b"value".to_vec().into(),
             txn_id: None,
@@ -625,7 +625,7 @@ async fn read_sync_allowed() {
     let handle = FjallStorage::open(dir.path().to_str().unwrap()).unwrap();
     handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: "closed".to_string(),
+            key_space: "closed",
             key: b"key".to_vec().into(),
             value: b"value".to_vec().into(),
             txn_id: None,
@@ -635,7 +635,7 @@ async fn read_sync_allowed() {
 
     let read = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "closed".to_string(),
+            key_space: "closed",
             key: b"key".to_vec().into(),
             txn_id: None,
         })
@@ -656,7 +656,7 @@ async fn drain_waits_accepted() {
     let (handle, receivers) = small_handle(4);
     let bulk = handle.bulk();
     let mut queued = Box::pin(bulk.send_storage_effect(StorageEffect::Write {
-        key_space: "bulk".to_string(),
+        key_space: "bulk",
         key: b"key".to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: None,
@@ -720,7 +720,7 @@ pub(super) fn worker(dir: &tempfile::TempDir, handle: &StorageHandle) -> FjallSt
 
 fn keyed_write(key: &str) -> StorageEffect {
     StorageEffect::Write {
-        key_space: "fenced".to_string(),
+        key_space: "fenced",
         key: key.as_bytes().to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: None,
@@ -729,7 +729,7 @@ fn keyed_write(key: &str) -> StorageEffect {
 
 fn keyed_read(key: &str) -> StorageEffect {
     StorageEffect::Read {
-        key_space: "fenced".to_string(),
+        key_space: "fenced",
         key: key.as_bytes().to_vec().into(),
         txn_id: None,
     }
@@ -837,7 +837,7 @@ async fn fence_aborts_txns() {
     let open_txn = started_txn(&handle, &receivers, &mut storage).await;
     let commit_txn = started_txn(&handle, &receivers, &mut storage).await;
     let mut staged = Box::pin(handle.send_storage_effect(StorageEffect::Write {
-        key_space: "fenced".to_string(),
+        key_space: "fenced",
         key: b"staged".to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: Some(commit_txn),
@@ -851,7 +851,7 @@ async fn fence_aborts_txns() {
     assert_eq!(handle.pending_transactions(), 2);
 
     let mut fenced_write = Box::pin(handle.send_storage_effect(StorageEffect::Write {
-        key_space: "fenced".to_string(),
+        key_space: "fenced",
         key: b"late".to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: Some(open_txn),
@@ -913,7 +913,7 @@ async fn retry_keeps_order() {
     let mut storage = worker(&dir, &handle);
     let txn_id = started_txn(&handle, &receivers, &mut storage).await;
     let mut staged = Box::pin(handle.send_storage_effect(StorageEffect::Write {
-        key_space: "fenced".to_string(),
+        key_space: "fenced",
         key: b"staged".to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: Some(txn_id),
@@ -1214,7 +1214,7 @@ fn token_aborts_write() {
         },
     );
     let effect = StorageEffect::Write {
-        key_space: "token".to_string(),
+        key_space: "token",
         key: b"key".to_vec().into(),
         value: b"value".to_vec().into(),
         txn_id: Some(txn_id),
@@ -1544,7 +1544,7 @@ async fn commit_full_aborts() {
         },
     );
     let filler = StorageEffect::Read {
-        key_space: "commit_full".to_string(),
+        key_space: "commit_full",
         key: b"filler".to_vec().into(),
         txn_id: None,
     };
@@ -1684,7 +1684,7 @@ async fn raw_write_roundtrip() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "raw_write".to_string(),
+                key_space: "raw_write",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -1696,7 +1696,7 @@ async fn raw_write_roundtrip() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "raw_write".to_string(),
+                key_space: "raw_write",
                 key: b"key".to_vec().into(),
                 txn_id: None,
             })
@@ -1715,16 +1715,8 @@ async fn raw_batch_ordered() {
         handle
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes: vec![
-                    (
-                        "raw_batch".to_string(),
-                        b"a".to_vec().into(),
-                        b"1".to_vec().into(),
-                    ),
-                    (
-                        "raw_batch".to_string(),
-                        b"b".to_vec().into(),
-                        b"2".to_vec().into(),
-                    ),
+                    ("raw_batch", b"a".to_vec().into(), b"1".to_vec().into()),
+                    ("raw_batch", b"b".to_vec().into(), b"2".to_vec().into()),
                 ],
                 txn_id: None,
             })
@@ -1735,7 +1727,7 @@ async fn raw_batch_ordered() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "raw_batch".to_string(),
+                key_space: "raw_batch",
                 key: b"a".to_vec().into(),
                 txn_id: None,
             })
@@ -1746,7 +1738,7 @@ async fn raw_batch_ordered() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "raw_batch".to_string(),
+                key_space: "raw_batch",
                 key: b"b".to_vec().into(),
                 txn_id: None,
             })
@@ -1778,7 +1770,7 @@ async fn batch_read_ordered() {
         assert_write_result(
             handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: "batch_read".to_string(),
+                    key_space: "batch_read",
                     key: key.to_vec().into(),
                     value: value.to_vec().into(),
                     txn_id: None,
@@ -1792,9 +1784,9 @@ async fn batch_read_ordered() {
         handle
             .send_storage_effect(StorageEffect::BatchRead {
                 reads: vec![
-                    ("batch_read".to_string(), b"b".to_vec().into()),
-                    ("batch_read".to_string(), b"missing".to_vec().into()),
-                    ("batch_read".to_string(), b"a".to_vec().into()),
+                    ("batch_read", b"b".to_vec().into()),
+                    ("batch_read", b"missing".to_vec().into()),
+                    ("batch_read", b"a".to_vec().into()),
                 ],
                 txn_id: None,
             })
@@ -1824,9 +1816,9 @@ async fn reads_skip_absent() {
         panic!("read transaction did not start");
     };
     for txn_id in [None, Some(txn_id)] {
-        let key_space = "absent".to_string();
+        let key_space = "absent";
         let read = StorageEffect::Read {
-            key_space: key_space.clone(),
+            key_space,
             key: b"k".to_vec().into(),
             txn_id,
         };
@@ -1837,14 +1829,14 @@ async fn reads_skip_absent() {
         assert_batch_read(
             handle
                 .send_storage_effect(StorageEffect::BatchRead {
-                    reads: vec![(key_space.clone(), b"k".to_vec().into())],
+                    reads: vec![(key_space, b"k".to_vec().into())],
                     txn_id,
                 })
                 .await,
             &[(b"k", None)],
         );
         let iter = StorageEffect::Iter {
-            key_space: key_space.clone(),
+            key_space,
             prefix: None,
             start: None,
             limit: 8,
@@ -1874,7 +1866,7 @@ async fn transaction_reads_pending() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "batch_read_txn".to_string(),
+                key_space: "batch_read_txn",
                 key: b"key".to_vec().into(),
                 value: b"txn".to_vec().into(),
                 txn_id: Some(txn_id),
@@ -1886,7 +1878,7 @@ async fn transaction_reads_pending() {
     assert_batch_read(
         handle
             .send_storage_effect(StorageEffect::BatchRead {
-                reads: vec![("batch_read_txn".to_string(), b"key".to_vec().into())],
+                reads: vec![("batch_read_txn", b"key".to_vec().into())],
                 txn_id: Some(txn_id),
             })
             .await,
@@ -1896,7 +1888,7 @@ async fn transaction_reads_pending() {
     assert_batch_read(
         handle
             .send_storage_effect(StorageEffect::BatchRead {
-                reads: vec![("batch_read_txn".to_string(), b"key".to_vec().into())],
+                reads: vec![("batch_read_txn", b"key".to_vec().into())],
                 txn_id: None,
             })
             .await,
@@ -1912,7 +1904,7 @@ async fn batch_commit_atomic() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "batch_write_delete_commit".to_string(),
+                key_space: "batch_write_delete_commit",
                 key: b"delete".to_vec().into(),
                 value: b"old".to_vec().into(),
                 txn_id: None,
@@ -1926,7 +1918,7 @@ async fn batch_commit_atomic() {
         handle
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes: vec![(
-                    "batch_write_delete_commit".to_string(),
+                    "batch_write_delete_commit",
                     b"write".to_vec().into(),
                     b"new".to_vec().into(),
                 )],
@@ -1938,10 +1930,7 @@ async fn batch_commit_atomic() {
     assert_batch_delete(
         handle
             .send_storage_effect(StorageEffect::BatchDelete {
-                deletes: vec![(
-                    "batch_write_delete_commit".to_string(),
-                    b"delete".to_vec().into(),
-                )],
+                deletes: vec![("batch_write_delete_commit", b"delete".to_vec().into())],
                 txn_id: Some(txn_id),
             })
             .await,
@@ -1952,14 +1941,8 @@ async fn batch_commit_atomic() {
         handle
             .send_storage_effect(StorageEffect::BatchRead {
                 reads: vec![
-                    (
-                        "batch_write_delete_commit".to_string(),
-                        b"write".to_vec().into(),
-                    ),
-                    (
-                        "batch_write_delete_commit".to_string(),
-                        b"delete".to_vec().into(),
-                    ),
+                    ("batch_write_delete_commit", b"write".to_vec().into()),
+                    ("batch_write_delete_commit", b"delete".to_vec().into()),
                 ],
                 txn_id: None,
             })
@@ -1973,14 +1956,8 @@ async fn batch_commit_atomic() {
         handle
             .send_storage_effect(StorageEffect::BatchRead {
                 reads: vec![
-                    (
-                        "batch_write_delete_commit".to_string(),
-                        b"write".to_vec().into(),
-                    ),
-                    (
-                        "batch_write_delete_commit".to_string(),
-                        b"delete".to_vec().into(),
-                    ),
+                    ("batch_write_delete_commit", b"write".to_vec().into()),
+                    ("batch_write_delete_commit", b"delete".to_vec().into()),
                 ],
                 txn_id: None,
             })
@@ -1997,7 +1974,7 @@ async fn batch_abort_discards() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "batch_write_delete_abort".to_string(),
+                key_space: "batch_write_delete_abort",
                 key: b"delete".to_vec().into(),
                 value: b"old".to_vec().into(),
                 txn_id: None,
@@ -2011,7 +1988,7 @@ async fn batch_abort_discards() {
         handle
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes: vec![(
-                    "batch_write_delete_abort".to_string(),
+                    "batch_write_delete_abort",
                     b"write".to_vec().into(),
                     b"new".to_vec().into(),
                 )],
@@ -2023,10 +2000,7 @@ async fn batch_abort_discards() {
     assert_batch_delete(
         handle
             .send_storage_effect(StorageEffect::BatchDelete {
-                deletes: vec![(
-                    "batch_write_delete_abort".to_string(),
-                    b"delete".to_vec().into(),
-                )],
+                deletes: vec![("batch_write_delete_abort", b"delete".to_vec().into())],
                 txn_id: Some(txn_id),
             })
             .await,
@@ -2039,14 +2013,8 @@ async fn batch_abort_discards() {
         handle
             .send_storage_effect(StorageEffect::BatchRead {
                 reads: vec![
-                    (
-                        "batch_write_delete_abort".to_string(),
-                        b"write".to_vec().into(),
-                    ),
-                    (
-                        "batch_write_delete_abort".to_string(),
-                        b"delete".to_vec().into(),
-                    ),
+                    ("batch_write_delete_abort", b"write".to_vec().into()),
+                    ("batch_write_delete_abort", b"delete".to_vec().into()),
                 ],
                 txn_id: None,
             })
@@ -2057,13 +2025,13 @@ async fn batch_abort_discards() {
 
 async fn iter_keys(
     handle: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     prefix: Option<&[u8]>,
     start: Option<IterStart>,
 ) -> Vec<Vec<u8>> {
     match handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: prefix.map(|p| p.to_vec().into()),
             start,
             limit: 100,
@@ -2087,7 +2055,7 @@ async fn iter_bound_inclusive() {
         assert_write_result(
             handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: "iter_start".to_string(),
+                    key_space: "iter_start",
                     key: key.to_vec().into(),
                     value: b"v".to_vec().into(),
                     txn_id: None,
@@ -2137,7 +2105,7 @@ async fn last_returns_tail() {
         assert_write_result(
             handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: "last_key".to_string(),
+                    key_space: "last_key",
                     key: key.to_vec().into(),
                     value: key.to_vec().into(),
                     txn_id: None,
@@ -2149,7 +2117,7 @@ async fn last_returns_tail() {
 
     let Event::Storage(StorageEvent::IterResult { values, .. }) = handle
         .send_storage_effect(StorageEffect::Last {
-            key_space: "last_key".to_string(),
+            key_space: "last_key",
             prefix: None,
             txn_id: None,
         })
@@ -2161,7 +2129,7 @@ async fn last_returns_tail() {
 
     let Event::Storage(StorageEvent::IterResult { values, .. }) = handle
         .send_storage_effect(StorageEffect::Last {
-            key_space: "last_key".to_string(),
+            key_space: "last_key",
             prefix: Some(b"b/".to_vec().into()),
             txn_id: None,
         })
@@ -2183,7 +2151,7 @@ async fn write_during_transaction() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "raw_conflict".to_string(),
+                key_space: "raw_conflict",
                 key: b"key".to_vec().into(),
                 value: b"before".to_vec().into(),
                 txn_id: None,
@@ -2196,7 +2164,7 @@ async fn write_during_transaction() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "raw_conflict".to_string(),
+                key_space: "raw_conflict",
                 key: b"txn-key".to_vec().into(),
                 value: b"txn".to_vec().into(),
                 txn_id: Some(txn_id),
@@ -2208,7 +2176,7 @@ async fn write_during_transaction() {
     assert_write_result(
         handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "raw_conflict".to_string(),
+                key_space: "raw_conflict",
                 key: b"key".to_vec().into(),
                 value: b"after".to_vec().into(),
                 txn_id: None,
@@ -2232,7 +2200,7 @@ async fn write_during_transaction() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "raw_conflict".to_string(),
+                key_space: "raw_conflict",
                 key: b"txn-key".to_vec().into(),
                 txn_id: None,
             })
@@ -2249,7 +2217,7 @@ async fn request_metrics_count() {
 
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "missing".to_string(),
+            key_space: "missing",
             key: b"key".to_vec().into(),
             txn_id: Some(Ulid::generate()),
         })
@@ -2348,12 +2316,7 @@ fn stub_compactor(
 fn delete_batch(count: u64) -> StorageEffect {
     StorageEffect::BatchDelete {
         deletes: (0..count)
-            .map(|index| {
-                (
-                    "dht_meta_v2".to_string(),
-                    index.to_string().into_bytes().into(),
-                )
-            })
+            .map(|index| ("dht_meta_v2", index.to_string().into_bytes().into()))
             .collect(),
         txn_id: None,
     }
@@ -2430,12 +2393,12 @@ fn slow_scan_compacts() {
 
     // `Last` is never a range/prefix scan and must never trigger slow-scan compaction.
     assert!(!super::worker::is_scan_effect(&StorageEffect::Last {
-        key_space: "node_stats".to_string(),
+        key_space: "node_stats",
         prefix: None,
         txn_id: None,
     }));
     assert!(super::worker::is_scan_effect(&StorageEffect::Iter {
-        key_space: "node_stats".to_string(),
+        key_space: "node_stats",
         prefix: None,
         start: None,
         limit: 1,
@@ -2586,7 +2549,7 @@ fn commit_counts_deletes() {
     };
 
     storage.process_effect(StorageEffect::Delete {
-        key_space: "dht_meta_v2".to_string(),
+        key_space: "dht_meta_v2",
         key: b"deadline".to_vec().into(),
         txn_id: Some(txn_id),
     });
@@ -2627,7 +2590,7 @@ fn abort_drops_deletes() {
         panic!("transaction starts");
     };
     storage.process_effect(StorageEffect::Delete {
-        key_space: "dht_meta_v2".to_string(),
+        key_space: "dht_meta_v2",
         key: b"deadline".to_vec().into(),
         txn_id: Some(txn_id),
     });
@@ -2641,7 +2604,7 @@ fn abort_drops_deletes() {
 async fn add_usage(handle: &StorageHandle, txn_id: Ulid, delta: UsageDelta) {
     match handle
         .send_storage_effect(StorageEffect::AddUsage {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             deltas: vec![(ByteView::from(b"group".to_vec()), delta)],
             buckets: Vec::new(),
             txn_id,
@@ -2656,7 +2619,7 @@ async fn add_usage(handle: &StorageHandle, txn_id: Ulid, delta: UsageDelta) {
 async fn read_usage(handle: &StorageHandle, txn_id: Option<Ulid>) -> Option<UsageCounters> {
     match handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: ByteView::from(b"group".to_vec()),
             txn_id,
         })
@@ -2699,7 +2662,7 @@ async fn bucket_usage_commits() {
     let change = async |delta: BucketDelta| {
         let txn_id = start_write_transaction(&handle).await;
         let effect = StorageEffect::AddUsage {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             deltas: Vec::new(),
             buckets: vec![(key.clone(), delta), (key.clone(), delta)],
             txn_id,
@@ -2726,7 +2689,7 @@ async fn bucket_usage_commits() {
     .await;
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key,
             txn_id: None,
         })
@@ -2914,7 +2877,7 @@ async fn batch_read_mixed() {
         let key = ByteView::from(format!("k-{index:04}"));
         let value = ByteView::from(format!("v-{index:04}"));
         let space = if index % 2 == 0 { "alpha" } else { "beta" };
-        writes.push((space.to_string(), key, value));
+        writes.push((space, key, value));
     }
     let event = handle
         .send_storage_effect(StorageEffect::BatchWrite {
@@ -2929,7 +2892,7 @@ async fn batch_read_mixed() {
 
     let single: Vec<_> = (0..320usize)
         .step_by(2)
-        .map(|index| ("alpha".to_string(), ByteView::from(format!("k-{index:04}"))))
+        .map(|index| ("alpha", ByteView::from(format!("k-{index:04}"))))
         .collect();
     let Event::Storage(StorageEvent::BatchReadResult { values }) = handle
         .send_storage_effect(StorageEffect::BatchRead {
@@ -2951,10 +2914,10 @@ async fn batch_read_mixed() {
         panic!("expected read transaction");
     };
     let mixed = vec![
-        ("alpha".to_string(), ByteView::from("k-0000")),
-        ("missing".to_string(), ByteView::from("k-0000")),
-        ("beta".to_string(), ByteView::from("k-0001")),
-        ("alpha".to_string(), ByteView::from("k-9999")),
+        ("alpha", ByteView::from("k-0000")),
+        ("missing", ByteView::from("k-0000")),
+        ("beta", ByteView::from("k-0001")),
+        ("alpha", ByteView::from("k-9999")),
     ];
     let Event::Storage(StorageEvent::BatchReadResult { values }) = handle
         .send_storage_effect(StorageEffect::BatchRead {

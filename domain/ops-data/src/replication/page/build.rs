@@ -95,7 +95,7 @@ impl PageBuildOperation {
     fn rows(&self) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
         let bucket = &self.input.bucket;
         let mut reads = vec![(
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             ByteView::from(bucket.as_bytes().to_vec()),
         )];
         for job in &self.input.jobs {
@@ -105,8 +105,8 @@ impl PageBuildOperation {
             };
             let version = VersionKey::new(bucket, key, version_id).to_bytes()?;
             let head = BlobHeadKey::new(bucket, key).to_bytes()?;
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), version.into()));
-            reads.push((BLOB_HEAD_KEYSPACE.to_string(), head.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, version.into()));
+            reads.push((BLOB_HEAD_KEYSPACE, head.into()));
         }
         Ok(reads)
     }
@@ -139,7 +139,7 @@ impl PageBuildOperation {
         }
         let digests: Vec<_> = digests.into_iter().collect();
         let reads = (digests.iter())
-            .map(|digest| (ROOT_RECORD_KEYSPACE.to_string(), digest.to_vec().into()))
+            .map(|digest| (ROOT_RECORD_KEYSPACE, digest.to_vec().into()))
             .collect();
         self.roots = Some(digests);
         Ok(Next::Call(IoCall::Read(reads)))

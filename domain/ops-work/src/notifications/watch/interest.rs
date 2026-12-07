@@ -74,7 +74,7 @@ impl Operation for ClearMarkersOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let space = || WATCH_INTEREST_KEYSPACE.to_string();
+        let space = || WATCH_INTEREST_KEYSPACE;
         let reads = self.observed.iter().map(|(key, _)| (space(), key.clone()));
         Ok(Next::Call(IoCall::Read(reads.collect())))
     }
@@ -89,7 +89,7 @@ impl Operation for ClearMarkersOperation {
             .into_iter()
             .zip(current)
             .filter(|((_, observed), current)| current.as_ref() == Some(observed))
-            .map(|((key, _), _)| (WATCH_INTEREST_KEYSPACE.to_string(), key))
+            .map(|((key, _), _)| (WATCH_INTEREST_KEYSPACE, key))
             .collect();
         self.deleting = true;
         Ok(Next::Call(IoCall::Delete(deletes)))
@@ -268,7 +268,7 @@ impl PublishInterestOperation {
     fn read_current(&mut self) -> PublishTurn {
         let node = self.node()?;
         let realm_id = self.realm()?.realm_id;
-        let space = || WATCH_INTEREST_KEYSPACE.to_string();
+        let space = || WATCH_INTEREST_KEYSPACE;
         let reads = vec![
             (space(), Key::from(interest_node_key(realm_id, node))),
             (space(), Key::from(interest_pending_key(realm_id))),
@@ -295,7 +295,7 @@ impl PublishInterestOperation {
         let digest = Value::from(digest.to_bytes().map_err(failed)?);
         let changed = stored.as_ref() != Some(&digest);
         if changed {
-            let space = || WATCH_INTEREST_KEYSPACE.to_string();
+            let space = || WATCH_INTEREST_KEYSPACE;
             let digest_key = Key::from(interest_node_key(realm_id, node));
             let pending_key = Key::from(interest_pending_key(realm_id));
             self.writes.push((space(), digest_key, digest));
@@ -373,7 +373,7 @@ impl Operation for PublishInterestOperation {
             return Ok(Next::Done(false));
         }
         Ok(Next::Call(IoCall::Page {
-            space: WATCH_INTEREST_KEYSPACE.to_string(),
+            space: WATCH_INTEREST_KEYSPACE,
             prefix: Key::from(WATCH_DIRTY_PREFIX.to_vec()),
             after: None,
             limit: DIRTY_REALM_CAP.saturating_add(1),
@@ -416,10 +416,7 @@ impl Operation for PublishInterestOperation {
                     .take()
                     .ok_or_else(|| failed(IoError::Unfinished))?;
                 self.state = PublishState::Pending;
-                let pending = (
-                    WATCH_INTEREST_KEYSPACE.to_string(),
-                    interest_pending_key(realm_id),
-                );
+                let pending = (WATCH_INTEREST_KEYSPACE, interest_pending_key(realm_id));
                 Ok(Next::Call(IoCall::Delete(vec![(
                     pending.0,
                     Key::from(pending.1),
@@ -687,7 +684,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 key: Key::from(interest_node_key(realm_id, digest.node_id)),
                 value: Value::from(digest.to_bytes().unwrap()),
                 txn_id: None,
@@ -766,7 +763,7 @@ mod tests {
             assert!(matches!(
                 ctx.storage_handle
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -794,7 +791,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -822,7 +819,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 key: Key::from(interest_dirty_key(realm_id)),
                 txn_id: None,
             })
@@ -837,7 +834,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 prefix: Some(Key::from(WATCH_DIRTY_PREFIX.to_vec())),
                 start: None,
                 limit: 1024,
@@ -854,7 +851,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 key: Key::from(interest_pending_key(realm_id)),
                 txn_id: None,
             })
@@ -873,7 +870,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 key: Key::from(interest_node_key(realm_id, node_id)),
                 txn_id: None,
             })
@@ -916,7 +913,7 @@ mod tests {
             assert!(matches!(
                 ctx.storage_handle
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                        key_space: WATCH_INTEREST_KEYSPACE,
                         key: format!("dirty/bad/{index}").into_bytes().into(),
                         value: vec![index as u8].into(),
                         txn_id: None,

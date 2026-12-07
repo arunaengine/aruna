@@ -300,7 +300,7 @@ impl Operation for IntakeOperation {
                 );
                 let mut writes = journal_entries(&event)?;
                 writes.push((
-                    APPLETS_KEYSPACE.to_string(),
+                    APPLETS_KEYSPACE,
                     submission_key(self.applet.applet_id, stored.version_id),
                     ByteView::from(receipt.to_bytes()?),
                 ));

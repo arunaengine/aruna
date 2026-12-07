@@ -77,11 +77,11 @@ struct CompletedMaterializationJob {
     job_key: Vec<u8>,
     document_job_key: Option<Vec<u8>>,
     status: Option<MaterializationStatusRecord>,
-    iri_index_writes: Vec<(String, ByteView, ByteView)>,
+    iri_index_writes: Vec<(&'static str, ByteView, ByteView)>,
     /// Older IRI index and data link rows of the document that this materialization replaces.
-    link_deletes: Vec<(String, ByteView)>,
-    raw_state_write: Option<(String, ByteView, ByteView)>,
-    validation_write: Option<(String, ByteView, ByteView)>,
+    link_deletes: Vec<(&'static str, ByteView)>,
+    raw_state_write: Option<(&'static str, ByteView, ByteView)>,
+    validation_write: Option<(&'static str, ByteView, ByteView)>,
     sync: Option<CompletedMaterializationSync>,
     /// A merge renders the whole merged graph, so its raw state stays valid under a newer status.
     merge: bool,
@@ -572,8 +572,8 @@ fn dedupe_graph_syncs(
 /// Row changes for one finish chunk, resolved in the transaction that writes them.
 #[derive(Debug, Default, PartialEq)]
 struct FinishPlan {
-    writes: Vec<(String, ByteView, ByteView)>,
-    deletes: Vec<(String, ByteView)>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
+    deletes: Vec<(&'static str, ByteView)>,
 }
 
 /// The rows a finish chunk writes and deletes, judged against the statuses read before it,
@@ -626,14 +626,12 @@ fn plan_rows(
                         plan.writes.push(raw_state_write);
                     }
                 }
-                plan.deletes.push((
-                    MATERIALIZATION_JOB_KEYSPACE.to_string(),
-                    ByteView::from(job.job_key),
-                ));
+                plan.deletes
+                    .push((MATERIALIZATION_JOB_KEYSPACE, ByteView::from(job.job_key)));
                 if let Some(document_job_key) = job.document_job_key {
-                    let space = MATERIALIZATION_CAPTURE_KEYSPACE.to_string();
+                    let space = MATERIALIZATION_CAPTURE_KEYSPACE;
                     let hold = ByteView::from(document_job_key.clone());
-                    plan.deletes.push((space.clone(), hold));
+                    plan.deletes.push((space, hold));
                     // The finish that stores the graph, or keeps it the newest made, queues its
                     // capture under the document's next sequence, so the drain takes finish order.
                     if let (Some(capture), Some(document_id)) = (job.capture, ready) {
@@ -644,10 +642,8 @@ fn plan_rows(
                             .push((space, key, ByteView::from(capture.to_bytes()?)));
                         counted.insert(document_id, *sequence);
                     }
-                    plan.deletes.push((
-                        DOCUMENT_JOB_KEYSPACE.to_string(),
-                        ByteView::from(document_job_key),
-                    ));
+                    plan.deletes
+                        .push((DOCUMENT_JOB_KEYSPACE, ByteView::from(document_job_key)));
                 }
             }
             FinishedMaterializationJob::Rescheduled {
@@ -657,15 +653,12 @@ fn plan_rows(
                 waiting,
                 merge,
             } => {
-                let old_index_delete = (
-                    MATERIALIZATION_JOB_KEYSPACE.to_string(),
-                    ByteView::from(job_key),
-                );
+                let old_index_delete = (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(job_key));
                 let current = guard_status(snapshot, &planned, job.document_id);
                 if current.is_some_and(|current| job_superseded(current, &job, merge)) {
                     plan.deletes.push(old_index_delete);
                     plan.deletes.push((
-                        DOCUMENT_JOB_KEYSPACE.to_string(),
+                        DOCUMENT_JOB_KEYSPACE,
                         document_job_key(job.document_id, job.event_id),
                     ));
                     continue;
@@ -700,17 +693,14 @@ fn plan_rows(
             } => {
                 let current = guard_status(snapshot, &planned, job.document_id);
                 let job_deletes = [
+                    (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(job_key)),
                     (
-                        MATERIALIZATION_JOB_KEYSPACE.to_string(),
-                        ByteView::from(job_key),
-                    ),
-                    (
-                        DOCUMENT_JOB_KEYSPACE.to_string(),
+                        DOCUMENT_JOB_KEYSPACE,
                         document_job_key(job.document_id, job.event_id),
                     ),
                     // A parked job no longer holds refreshes to its graph.
                     (
-                        MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+                        MATERIALIZATION_CAPTURE_KEYSPACE,
                         document_job_key(job.document_id, job.event_id),
                     ),
                 ];
@@ -744,8 +734,7 @@ fn plan_rows(
     for (document_id, next) in counted {
         let key = ByteView::from(document_id.to_bytes().to_vec());
         let value = ByteView::from(next.to_be_bytes().to_vec());
-        plan.writes
-            .push((CAPTURE_SEQUENCE_KEYSPACE.to_string(), key, value));
+        plan.writes.push((CAPTURE_SEQUENCE_KEYSPACE, key, value));
     }
     Ok((plan, superseding.keys().copied().collect()))
 }
@@ -868,11 +857,11 @@ impl Operation for CommitFinishOperation {
             .map(|document_id| status_read(*document_id));
         let dead_letters = (self.parked.iter()).map(|(document_id, event_id)| {
             let key = dead_letter_key(*document_id, *event_id);
-            (DEAD_LETTER_KEYSPACE.to_string(), key)
+            (DEAD_LETTER_KEYSPACE, key)
         });
         let sequences = (self.captures.iter()).map(|document_id| {
             let key = ByteView::from(document_id.to_bytes().to_vec());
-            (CAPTURE_SEQUENCE_KEYSPACE.to_string(), key)
+            (CAPTURE_SEQUENCE_KEYSPACE, key)
         });
         let reads: Vec<_> = statuses.chain(dead_letters).chain(sequences).collect();
         if reads.is_empty() {
@@ -1165,7 +1154,7 @@ enum LoadStage {
 struct GroupJobsOperation {
     document_id: Ulid,
     group: GroupJobs,
-    malformed: Vec<(String, ByteView)>,
+    malformed: Vec<(&'static str, ByteView)>,
     stage: LoadStage,
 }
 
@@ -1182,7 +1171,7 @@ impl GroupJobsOperation {
     fn page(&mut self, after: Option<Key>) -> MaterializationTurn<GroupJobs> {
         self.stage = LoadStage::Page;
         Ok(Next::Call(IoCall::Page {
-            space: DOCUMENT_JOB_KEYSPACE.to_string(),
+            space: DOCUMENT_JOB_KEYSPACE,
             prefix: Key::from(document_job_prefix(self.document_id)),
             after,
             limit: MATERIALIZATION_PAGE_SIZE,
@@ -1222,8 +1211,7 @@ impl Operation for GroupJobsOperation {
                         Ok(_) => {}
                         Err(error) => {
                             warn!(error = %error, key = ?key.to_vec(), "Deleting malformed metadata materialization document job");
-                            self.malformed
-                                .push((DOCUMENT_JOB_KEYSPACE.to_string(), key));
+                            self.malformed.push((DOCUMENT_JOB_KEYSPACE, key));
                         }
                     }
                 }
@@ -1272,19 +1260,19 @@ fn event_policy(event: &MetadataEventRecord) -> MetadataGraphPolicy {
     .normalized()
 }
 
-fn status_read(document_id: Ulid) -> (String, Key) {
+fn status_read(document_id: Ulid) -> (&'static str, Key) {
     let key = materialization_status_key(document_id);
-    (MATERIALIZATION_STATUS_KEYSPACE.to_string(), key)
+    (MATERIALIZATION_STATUS_KEYSPACE, key)
 }
 
-fn event_read(document_id: Ulid, event_id: Ulid) -> (String, Key) {
+fn event_read(document_id: Ulid, event_id: Ulid) -> (&'static str, Key) {
     let key = event_log_key(document_id, event_id);
-    (EVENT_LOG_KEYSPACE.to_string(), key)
+    (EVENT_LOG_KEYSPACE, key)
 }
 
-fn sidecar_read(document_id: Ulid, event_id: Ulid) -> (String, Key) {
+fn sidecar_read(document_id: Ulid, event_id: Ulid) -> (&'static str, Key) {
     let key = document_job_key(document_id, event_id);
-    (DOCUMENT_JOB_KEYSPACE.to_string(), key)
+    (DOCUMENT_JOB_KEYSPACE, key)
 }
 
 fn decode_status(value: Option<Value>) -> Result<Option<Status>, MetadataMaterializationError> {

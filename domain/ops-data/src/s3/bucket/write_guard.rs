@@ -129,8 +129,8 @@ impl BucketGuardOperation {
         }
     }
 
-    fn read(key_space: &str, key: Vec<u8>) -> Next<()> {
-        Next::Call(IoCall::Read(vec![(key_space.to_string(), key.into())]))
+    fn read(key_space: &'static str, key: Vec<u8>) -> Next<()> {
+        Next::Call(IoCall::Read(vec![(key_space, key.into())]))
     }
 
     fn read_only(&self) -> BucketGuardError {
@@ -181,14 +181,8 @@ impl Operation for BucketGuardOperation {
 
     fn first(&mut self) -> Result<Next<()>, BucketGuardError> {
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                OFFERED_DIRECTORY_KEYSPACE.to_string(),
-                self.bucket.as_bytes().into(),
-            ),
-            (
-                TABLE_BUCKET_KEYSPACE.to_string(),
-                bucket_key(&self.bucket).into(),
-            ),
+            (OFFERED_DIRECTORY_KEYSPACE, self.bucket.as_bytes().into()),
+            (TABLE_BUCKET_KEYSPACE, bucket_key(&self.bucket).into()),
         ])))
     }
 

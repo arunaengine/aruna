@@ -414,7 +414,7 @@ impl JoinWrite {
         );
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.into(),
+                AUTH_KEYSPACE,
                 self.input.group_id.to_bytes().to_vec().into(),
                 auth.to_bytes(&self.input.actor)?.into(),
             ),
@@ -493,11 +493,11 @@ impl Operation for JoinWrite {
             group_id: self.input.group_id,
         };
         Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_KEYSPACE.into(), group_key.clone()),
-            (AUTH_KEYSPACE.into(), group_key),
-            (DOCUMENT_STATE_KEYSPACE.into(), reducer_state_key(&target)),
+            (GROUP_KEYSPACE, group_key.clone()),
+            (AUTH_KEYSPACE, group_key),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
             (
-                REALM_CONFIG_KEYSPACE.into(),
+                REALM_CONFIG_KEYSPACE,
                 self.input.actor.realm_id.as_bytes().to_vec().into(),
             ),
         ])))
@@ -705,7 +705,7 @@ mod pure_tests {
         };
         let notifications: Vec<_> = writes
             .iter()
-            .filter(|(space, _, _)| space == aruna_core::keyspaces::NOTIFICATION_OUTBOX_KEYSPACE)
+            .filter(|(space, _, _)| *space == aruna_core::keyspaces::NOTIFICATION_OUTBOX_KEYSPACE)
             .collect();
         assert_eq!(notifications.len(), 1);
         let notification = NotificationOutboxRecord::from_bytes(&notifications[0].2).unwrap();
@@ -717,7 +717,7 @@ mod pure_tests {
         duplicate_values[2] = Some(
             writes
                 .iter()
-                .find(|(space, _, _)| space == DOCUMENT_STATE_KEYSPACE)
+                .find(|(space, _, _)| *space == DOCUMENT_STATE_KEYSPACE)
                 .unwrap()
                 .2
                 .clone(),
@@ -737,7 +737,7 @@ mod pure_tests {
         let value = |space: &str| {
             &writes
                 .iter()
-                .find(|(keyspace, _, _)| keyspace == space)
+                .find(|(keyspace, _, _)| *keyspace == space)
                 .unwrap()
                 .2
         };
@@ -852,7 +852,7 @@ mod pure_tests {
 
         // A duplicate decision writes nothing.
         for (slot, space) in [(1, AUTH_KEYSPACE), (2, DOCUMENT_STATE_KEYSPACE)] {
-            let written = writes.iter().find(|(keyspace, _, _)| keyspace == space);
+            let written = writes.iter().find(|(keyspace, _, _)| *keyspace == space);
             values[slot] = Some(written.unwrap().2.clone());
         }
         let (_, turn) = decide(values);

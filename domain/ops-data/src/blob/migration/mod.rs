@@ -288,7 +288,7 @@ impl MigrateVersionOperation {
         self.call(state, Effect::blob(effect).into())
     }
 
-    fn read(&mut self, state: MigrateState, space: &str, key: impl Into<Key>) -> Turn {
+    fn read(&mut self, state: MigrateState, space: &'static str, key: impl Into<Key>) -> Turn {
         self.call(state, read_row(space, key))
     }
 
@@ -367,8 +367,8 @@ impl MigrateVersionOperation {
             // The rule's record of the old file names the ETag an unversioned copy needs.
             let row = object_key(plain.import_id, &old.backend_path);
             let reads = vec![
-                (BACKEND_VERSION_KEYSPACE.to_string(), source),
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), row),
+                (BACKEND_VERSION_KEYSPACE, source),
+                (IMPORTED_OBJECT_KEYSPACE, row),
             ];
             return self.call(MigrateState::ReadSource, IoCall::Read(reads));
         }
@@ -679,9 +679,9 @@ impl MigrateVersionOperation {
     }
 
     fn intent_deletes(&self) -> IoCall {
-        let space = IMPORT_INTENT_KEYSPACE.to_string();
+        let space = IMPORT_INTENT_KEYSPACE;
         let keys = self.written_intent.iter();
-        IoCall::Delete(keys.map(|key| (space.clone(), key.clone())).collect())
+        IoCall::Delete(keys.map(|key| (space, key.clone())).collect())
     }
 
     fn handle_settled(&mut self, event: Event) -> Turn {
@@ -933,12 +933,12 @@ impl MigrateVersionOperation {
     fn read_bucket(&mut self) -> Turn {
         let bucket: Key = self.version_key.bucket.as_bytes().to_vec().into();
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket),
         ];
         if let Some(routing) = self.routing.as_ref() {
             let key = routing_key(routing.group_id);
-            reads.push((STORAGE_ROUTING_KEYSPACE.to_string(), key));
+            reads.push((STORAGE_ROUTING_KEYSPACE, key));
         }
         self.call(MigrateState::ReadBucket, IoCall::Read(reads))
     }
@@ -984,7 +984,7 @@ impl MigrateVersionOperation {
             return Err(MigrateVersionError::NotFinished);
         };
         let scan = IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: routing.group_id.to_bytes().to_vec().into(),
             after,
             limit: RULE_PAGE,
@@ -1111,9 +1111,8 @@ impl MigrateVersionOperation {
 
     fn read_target(&mut self) -> Turn {
         let key = self.target_key()?;
-        let claim =
-            (self.adopt_claim.clone()).map(|claim| (DELETE_CLAIM_KEYSPACE.to_string(), claim));
-        let target = (BLOB_LOCATIONS_KEYSPACE.to_string(), key.to_bytes().into());
+        let claim = (self.adopt_claim.clone()).map(|claim| (DELETE_CLAIM_KEYSPACE, claim));
+        let target = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into());
         let reads = std::iter::once(target)
             .chain(self.own_row())
             .chain(self.shared_rows())
@@ -1123,10 +1122,10 @@ impl MigrateVersionOperation {
     }
 
     /// The rule's own record of the linked file's path, which must name this version's key.
-    fn own_row(&self) -> Option<(String, Key)> {
+    fn own_row(&self) -> Option<(&'static str, Key)> {
         let target = self.plain.as_ref().filter(|target| target.listed)?;
         let key = object_key(target.import_id, &self.new.as_ref()?.backend_path);
-        Some((IMPORTED_OBJECT_KEYSPACE.to_string(), key))
+        Some((IMPORTED_OBJECT_KEYSPACE, key))
     }
 
     /// Whether a record of the rule names another key or version than this one.
@@ -1141,14 +1140,13 @@ impl MigrateVersionOperation {
 
     /// The records other rules that read the linked file's path, as this transaction reads
     /// the rules, would keep of it; any of them makes the file theirs.
-    fn shared_rows(&self) -> Vec<(String, Key)> {
+    fn shared_rows(&self) -> Vec<(&'static str, Key)> {
         let Some(new) = self.new.as_ref() else {
             return Vec::new();
         };
         let rows = self.readers().into_iter();
         let rows = rows.map(|import_id| object_key(import_id, &new.backend_path));
-        rows.map(|key| (IMPORTED_OBJECT_KEYSPACE.to_string(), key))
-            .collect()
+        rows.map(|key| (IMPORTED_OBJECT_KEYSPACE, key)).collect()
     }
 
     /// An existing copy in the target class is adopted; otherwise the new copy
@@ -1183,7 +1181,7 @@ impl MigrateVersionOperation {
             return self.publish(row);
         };
         let scan = IoCall::Page {
-            space: IMPORT_INTENT_KEYSPACE.to_string(),
+            space: IMPORT_INTENT_KEYSPACE,
             prefix: intent_prefix(import_id, &new.backend_path),
             after: None,
             limit: 1,
@@ -1206,7 +1204,7 @@ impl MigrateVersionOperation {
     fn rows(
         &mut self,
         existing: Option<Vec<u8>>,
-    ) -> Result<Vec<(String, Key, Value)>, MigrateVersionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, MigrateVersionError> {
         let (Some(old), Some(version)) = (self.old.as_ref(), self.version.as_ref()) else {
             return Err(MigrateVersionError::NotFinished);
         };
@@ -1226,7 +1224,7 @@ impl MigrateVersionOperation {
             None => {
                 let new = self.new.clone().ok_or(MigrateVersionError::TargetMissing)?;
                 writes.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
+                    BLOB_LOCATIONS_KEYSPACE,
                     new.location_key()?.to_bytes().into(),
                     new.to_bytes()?.into(),
                 ));
@@ -1265,13 +1263,13 @@ impl MigrateVersionOperation {
                 ..copy.clone()
             };
             writes.push((
-                MANAGED_COPY_KEYSPACE.to_string(),
+                MANAGED_COPY_KEYSPACE,
                 copy.key().to_bytes()?.into(),
                 copy.to_bytes()?.into(),
             ));
         }
         writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             self.version_key.to_bytes()?.into(),
             migrated.to_bytes()?.into(),
         ));
@@ -1289,7 +1287,7 @@ impl MigrateVersionOperation {
                 version,
             };
             writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
+                BLOB_CLEANUP_KEYSPACE,
                 self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
                 work.to_bytes()?.into(),
             ));
@@ -1304,7 +1302,7 @@ impl MigrateVersionOperation {
         }
         .to_bytes()?;
         writes.push((
-            BLOB_RECLAIM_KEYSPACE.to_string(),
+            BLOB_RECLAIM_KEYSPACE,
             candidate.to_bytes().into(),
             enqueued.into(),
         ));

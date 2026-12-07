@@ -440,7 +440,7 @@ mod tests {
         let audit = match ctx
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: METADATA_AUDIT_KEYSPACE.to_string(),
+                key_space: METADATA_AUDIT_KEYSPACE,
                 key: audit_key,
                 txn_id: None,
             }))
@@ -559,7 +559,7 @@ mod tests {
     fn outbox_row(writes: &[TransitionEntry]) -> aruna_core::document::DocumentOutboxRecord {
         let entry = writes
             .iter()
-            .find(|(key_space, _, _)| key_space == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE)
+            .find(|(key_space, _, _)| *key_space == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE)
             .expect("the transition publishes an outbox row");
         postcard::from_bytes(entry.2.as_ref()).expect("outbox row decodes")
     }

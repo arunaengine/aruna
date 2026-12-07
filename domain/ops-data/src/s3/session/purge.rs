@@ -42,8 +42,8 @@ pub struct PurgeSessionsOperation {
     now: SystemTime,
     candidates: Vec<ExpiryCandidate>,
     removals: BTreeMap<Vec<u8>, BTreeSet<String>>,
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     result: PurgeSessionsResult,
     phase: PurgePhase,
 }
@@ -92,12 +92,7 @@ impl PurgeSessionsOperation {
         }
         self.phase = PurgePhase::Sessions;
         let reads = (self.candidates.iter())
-            .map(|candidate| {
-                (
-                    S3_SESSION_KEYSPACE.to_string(),
-                    candidate.access_key.as_bytes().into(),
-                )
-            })
+            .map(|candidate| (S3_SESSION_KEYSPACE, candidate.access_key.as_bytes().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -142,7 +137,7 @@ impl PurgeSessionsOperation {
         }
         self.phase = PurgePhase::Owners;
         let reads = (self.removals.keys())
-            .map(|key| (SESSION_OWNER_KEYSPACE.to_string(), key.clone().into()))
+            .map(|key| (SESSION_OWNER_KEYSPACE, key.clone().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -162,11 +157,10 @@ impl PurgeSessionsOperation {
             }
             let key: Key = key.into();
             match index.is_empty() {
-                true => self.deletes.push((SESSION_OWNER_KEYSPACE.to_string(), key)),
+                true => self.deletes.push((SESSION_OWNER_KEYSPACE, key)),
                 false => {
                     let value = encode_index(&index)?;
-                    self.writes
-                        .push((SESSION_OWNER_KEYSPACE.to_string(), key, value));
+                    self.writes.push((SESSION_OWNER_KEYSPACE, key, value));
                 }
             }
         }
@@ -175,8 +169,7 @@ impl PurgeSessionsOperation {
     }
 
     fn delete_index(&mut self, index_key: Key) {
-        self.deletes
-            .push((SESSION_EXPIRY_KEYSPACE.to_string(), index_key));
+        self.deletes.push((SESSION_EXPIRY_KEYSPACE, index_key));
         self.result.removed += 1;
     }
 
@@ -188,10 +181,8 @@ impl PurgeSessionsOperation {
                 .insert(candidate.access_key.clone());
         }
         if primary {
-            self.deletes.push((
-                S3_SESSION_KEYSPACE.to_string(),
-                candidate.access_key.as_bytes().into(),
-            ));
+            self.deletes
+                .push((S3_SESSION_KEYSPACE, candidate.access_key.as_bytes().into()));
         }
         self.delete_index(candidate.index_key.clone());
     }
@@ -204,7 +195,7 @@ impl Operation for PurgeSessionsOperation {
     fn first(&mut self) -> Result<Next<PurgeSessionsResult>, S3SessionError> {
         expiry_secs(self.now).map_err(|_| S3SessionError::InvalidExpiry)?;
         Ok(Next::Call(IoCall::Page {
-            space: SESSION_EXPIRY_KEYSPACE.to_string(),
+            space: SESSION_EXPIRY_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: PURGE_BATCH,
@@ -249,7 +240,7 @@ mod tests {
         let mut purge =
             PurgeSessionsOperation::new(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
         let scan = IoCall::Page {
-            space: SESSION_EXPIRY_KEYSPACE.to_string(),
+            space: SESSION_EXPIRY_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: PURGE_BATCH,
@@ -273,7 +264,7 @@ mod tests {
             purge.next(IoResult::Values(Vec::new())),
             Ok(Next::Call(IoCall::Write(Vec::new())))
         );
-        let deletes = vec![(SESSION_EXPIRY_KEYSPACE.to_string(), Key::from(vec![1u8]))];
+        let deletes = vec![(SESSION_EXPIRY_KEYSPACE, Key::from(vec![1u8]))];
         assert_eq!(
             purge.next(IoResult::Done),
             Ok(Next::Call(IoCall::Delete(deletes)))

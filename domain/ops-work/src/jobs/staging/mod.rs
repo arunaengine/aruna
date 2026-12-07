@@ -69,7 +69,7 @@ impl StagingRun {
     ) -> Result<IoCall, String> {
         let value = postcard::to_allocvec(checkpoint).map_err(|error| error.to_string())?;
         writes.push((
-            STAGING_STATE_KEYSPACE.to_string(),
+            STAGING_STATE_KEYSPACE,
             checkpoint_key(self.job_id, slot),
             ByteView::from(value),
         ));
@@ -142,7 +142,7 @@ impl Operation for SeedCheckpointOperation {
         let value = postcard::to_allocvec(&self.checkpoint)
             .map_err(|error| StagingStoreError(error.to_string()))?;
         let row = (
-            STAGING_STATE_KEYSPACE.to_string(),
+            STAGING_STATE_KEYSPACE,
             checkpoint_key(self.job_id, None),
             ByteView::from(value),
         );
@@ -170,9 +170,9 @@ struct ClearRowsOperation {
 }
 
 impl ClearRowsOperation {
-    fn new(key_space: &str, prefix: Key) -> Self {
+    fn new(key_space: KeySpace, prefix: Key) -> Self {
         Self {
-            key_space: key_space.to_string(),
+            key_space,
             prefix,
             step: ClearStep::Page,
         }
@@ -181,7 +181,7 @@ impl ClearRowsOperation {
     fn page(&mut self) -> Next<()> {
         self.step = ClearStep::Page;
         Next::Call(IoCall::Page {
-            space: self.key_space.clone(),
+            space: self.key_space,
             prefix: self.prefix.clone(),
             after: None,
             limit: QUEUE_CLEANUP_PAGE,
@@ -205,10 +205,8 @@ impl Operation for ClearRowsOperation {
                     return Ok(Next::Done(()));
                 }
                 self.step = ClearStep::Delete;
-                let space = &self.key_space;
-                let deletes = (rows.into_iter())
-                    .map(|(key, _)| (space.clone(), key))
-                    .collect();
+                let space = self.key_space;
+                let deletes = (rows.into_iter()).map(|(key, _)| (space, key)).collect();
                 Ok(Next::Call(IoCall::Delete(deletes)))
             }
             ClearStep::Delete => {
@@ -554,7 +552,7 @@ pub(crate) mod pure_tests {
         assert_eq!(
             clear.next(page),
             Ok(Next::Call(IoCall::Delete(vec![(
-                STAGING_QUEUE_KEYSPACE.to_string(),
+                STAGING_QUEUE_KEYSPACE,
                 key
             )])))
         );

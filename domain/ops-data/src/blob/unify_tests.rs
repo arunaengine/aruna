@@ -25,9 +25,13 @@ use aruna_runner::driver::{DriverContext, drive, node_routing};
 use aruna_storage::scan::iter_prefix_page;
 use std::time::SystemTime;
 
-async fn read(context: &DriverContext, space: &str, key: Key) -> Result<Option<Vec<u8>>, String> {
+async fn read(
+    context: &DriverContext,
+    space: &'static str,
+    key: Key,
+) -> Result<Option<Vec<u8>>, String> {
     let read = StorageEffect::Read {
-        key_space: space.to_string(),
+        key_space: space,
         key,
         txn_id: None,
     };
@@ -519,7 +523,7 @@ async fn skips_deleting_files() {
     let (_, new) = twins(&context, "a.faa.gz", 10).await;
     let provider = version_key_bytes(new.ulid);
     let delete = StorageEffect::Delete {
-        key_space: BACKEND_VERSION_KEYSPACE.to_string(),
+        key_space: BACKEND_VERSION_KEYSPACE,
         key: provider.into(),
         txn_id: None,
     };

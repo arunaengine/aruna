@@ -116,10 +116,7 @@ pub(super) fn start_queued_walk(
 
 /// The queue row the job reads next.
 pub(super) fn queue_read(job_id: JobId, position: u64) -> IoCall {
-    let row = (
-        STAGING_QUEUE_KEYSPACE.to_string(),
-        queue_key(job_id, position),
-    );
+    let row = (STAGING_QUEUE_KEYSPACE, queue_key(job_id, position));
     IoCall::Read(vec![row])
 }
 
@@ -327,10 +324,8 @@ impl WalkPageOperation {
                         ..walk.clone()
                     });
                 if let Some(row) = walk.queue_row {
-                    self.deletes.push((
-                        STAGING_QUEUE_KEYSPACE.to_string(),
-                        queue_key(self.run.job_id, row),
-                    ));
+                    self.deletes
+                        .push((STAGING_QUEUE_KEYSPACE, queue_key(self.run.job_id, row)));
                     self.next.queue_head = row + 1;
                 }
             }
@@ -356,11 +351,8 @@ impl WalkPageOperation {
                     let value = postcard::to_allocvec(&directory)
                         .map_err(|error| PageFailure::Permanent(error.to_string()))?;
                     let key = queue_key(self.run.job_id, self.next.queue_tail);
-                    self.writes.push((
-                        STAGING_QUEUE_KEYSPACE.to_string(),
-                        key,
-                        ByteView::from(value),
-                    ));
+                    self.writes
+                        .push((STAGING_QUEUE_KEYSPACE, key, ByteView::from(value)));
                     self.next.queue_tail += 1;
                 }
                 Err(message) => record_failure(

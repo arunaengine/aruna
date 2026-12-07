@@ -476,7 +476,7 @@ async fn protects_encrypted_workflow() -> TestResult<()> {
     node.context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_ENCRYPTION_KEYSPACE.to_owned(),
+            key_space: BUCKET_ENCRYPTION_KEYSPACE,
             key: b"secret-results".to_vec().into(),
             value: encryption.to_bytes()?.into(),
             txn_id: None,

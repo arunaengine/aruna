@@ -79,7 +79,7 @@ impl IncomingVersionOperation {
     pub(super) fn archive_rows(
         &self,
         location: &BackendLocation,
-    ) -> Result<Vec<(String, Key, Value)>, IncomingVersionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, IncomingVersionError> {
         let archive = ArchiveKey::of(location);
         let version = VersionKey::new(
             &self.manifest.bucket,
@@ -87,11 +87,7 @@ impl IncomingVersionOperation {
             self.manifest.version_id,
         );
         let owner = CopyOwner::new(archive.clone(), version);
-        let mut rows = vec![(
-            COPY_OWNER_KEYSPACE.to_string(),
-            owner.key()?.into(),
-            Vec::new().into(),
-        )];
+        let mut rows = vec![(COPY_OWNER_KEYSPACE, owner.key()?.into(), Vec::new().into())];
         match location.get_blake3() {
             Some(hash) => {
                 let key = BlobLocationKey::from_blake3(
@@ -100,7 +96,7 @@ impl IncomingVersionOperation {
                     location.backend.clone(),
                 )?;
                 rows.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
+                    BLOB_LOCATIONS_KEYSPACE,
                     key.to_bytes().into(),
                     location.to_bytes()?.into(),
                 ));
@@ -113,12 +109,12 @@ impl IncomingVersionOperation {
                     .ok_or(IncomingVersionError::MissingBlobInfo)?
                     .hash;
                 rows.push((
-                    PENDING_LOCATION_KEYSPACE.to_string(),
+                    PENDING_LOCATION_KEYSPACE,
                     archive.to_bytes().into(),
                     location.to_bytes()?.into(),
                 ));
                 rows.push((
-                    PENDING_CLAIM_KEYSPACE.to_string(),
+                    PENDING_CLAIM_KEYSPACE,
                     archive.to_bytes().into(),
                     claimed.to_vec().into(),
                 ));
@@ -206,11 +202,7 @@ impl IncomingVersionOperation {
             Ok(value) => value,
             Err(err) => return self.fail(err.into()),
         };
-        let row = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
-            key.to_bytes().into(),
-            value.into(),
-        );
+        let row = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into(), value.into());
         self.write(IncomingVersionState::WriteBlobLocation, vec![row])
     }
 
@@ -241,10 +233,7 @@ impl IncomingVersionOperation {
             Ok(row) => row,
             Err(err) => return self.fail(err.into()),
         };
-        self.reads(
-            state,
-            vec![(BLOB_HEAD_KEYSPACE.to_string(), key.into()), watch],
-        )
+        self.reads(state, vec![(BLOB_HEAD_KEYSPACE, key.into()), watch])
     }
 
     pub(super) fn read_current(&mut self, version_id: Ulid) -> Turn {
@@ -303,7 +292,7 @@ impl IncomingVersionOperation {
         match row {
             Ok((key, value)) => {
                 self.head_written = true;
-                let row = (BLOB_HEAD_KEYSPACE.to_string(), key.into(), value.into());
+                let row = (BLOB_HEAD_KEYSPACE, key.into(), value.into());
                 self.write(IncomingVersionState::ApplyHeadTransition, vec![row])
             }
             Err(error) => self.fail(error.into()),
@@ -471,7 +460,7 @@ impl IncomingVersionOperation {
     /// The version and every row that commits with it, written in one call.
     pub(super) fn version_rows(
         &mut self,
-    ) -> Result<Vec<(String, Key, Value)>, IncomingVersionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, IncomingVersionError> {
         let version_key = VersionKey::new(
             &self.manifest.bucket,
             &self.manifest.key,
@@ -530,7 +519,7 @@ impl IncomingVersionOperation {
         // A member stores the binding compact too, with the root record it names.
         let (version, root) = compact_version(version)?;
         let mut rows = vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             version.to_bytes()?.into(),
         )];
@@ -593,7 +582,7 @@ impl IncomingVersionOperation {
             Err(err) => return self.fail(err.into()),
         };
         writes.push((
-            OBJECT_METADATA_KEYSPACE.to_string(),
+            OBJECT_METADATA_KEYSPACE,
             summary_key.into(),
             summary_value.into(),
         ));
@@ -609,11 +598,7 @@ impl IncomingVersionOperation {
                 Ok(value) => value,
                 Err(err) => return self.fail(err.into()),
             };
-            writes.push((
-                OBJECT_METADATA_KEYSPACE.to_string(),
-                key.into(),
-                value.into(),
-            ));
+            writes.push((OBJECT_METADATA_KEYSPACE, key.into(), value.into()));
         }
 
         self.write(IncomingVersionState::WriteMultipartMetadata, writes)
@@ -649,7 +634,9 @@ impl IncomingVersionOperation {
     }
 
     /// The row that reconciles the received write when its commit outcome is never learned.
-    pub(super) fn cleanup_row(&self) -> Result<Option<(String, Key, Value)>, IncomingVersionError> {
+    pub(super) fn cleanup_row(
+        &self,
+    ) -> Result<Option<(&'static str, Key, Value)>, IncomingVersionError> {
         let Some(received) = self.received_blob.as_ref() else {
             return Ok(None);
         };
@@ -673,7 +660,7 @@ impl IncomingVersionOperation {
             owner,
         };
         Ok(Some((
-            BLOB_CLEANUP_KEYSPACE.to_string(),
+            BLOB_CLEANUP_KEYSPACE,
             location.ulid.to_bytes().to_vec().into(),
             work.to_bytes()?.into(),
         )))
@@ -728,13 +715,13 @@ impl IncomingVersionOperation {
     }
 
     /// The receipt row of a device pull the received version of a distributed bucket records.
-    pub(super) fn pull_receipt(&self) -> Option<(String, Key, Value)> {
+    pub(super) fn pull_receipt(&self) -> Option<(&'static str, Key, Value)> {
         self.destination_binding.as_ref()?;
         let marker = self.manifest.kind == ReplicationItemKind::DeleteMarker;
         let target = (self.manifest.bucket.as_str(), self.manifest.key.as_str());
         let key = tagged_receipt(target, &self.manifest.metadata, marker)?;
         Some((
-            SYNC_RECEIPT_KEYSPACE.to_string(),
+            SYNC_RECEIPT_KEYSPACE,
             key.into(),
             self.manifest.version_id.to_bytes().to_vec().into(),
         ))

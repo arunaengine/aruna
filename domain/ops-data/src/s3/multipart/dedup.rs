@@ -122,7 +122,7 @@ impl CompleteUploadOperation {
     pub(super) fn dedup_release(
         &self,
         key: Ulid,
-    ) -> Option<Result<(String, Key, Value), aruna_core::errors::ConversionError>> {
+    ) -> Option<Result<(&'static str, Key, Value), aruna_core::errors::ConversionError>> {
         let written = self.dedup.as_ref()?;
         let target = self.plain.as_ref()?;
         let work = BlobCleanupWork::ReleaseRenamed {
@@ -133,7 +133,7 @@ impl CompleteUploadOperation {
         };
         let key = key.to_bytes().to_vec().into();
         Some(work.to_bytes().map(|value| {
-            let space = BLOB_CLEANUP_KEYSPACE.to_string();
+            let space = BLOB_CLEANUP_KEYSPACE;
             (space, key, value.into())
         }))
     }

@@ -81,7 +81,7 @@ impl Operation for AuditPageOperation {
         let index = self.input.index;
         let after = (self.input.start_after).map(|audit_id| audit_key(index, audit_id).into());
         Ok(Next::Call(IoCall::Page {
-            space: ADMIN_AUDIT_KEYSPACE.to_string(),
+            space: ADMIN_AUDIT_KEYSPACE,
             prefix: audit_prefix(index).into(),
             after,
             limit: self.input.limit + 1,
@@ -117,7 +117,7 @@ mod tests {
         let mut operation = AuditPageOperation::new(input(5));
         let index = AuditIndex::Realm;
         let page = IoCall::Page {
-            space: ADMIN_AUDIT_KEYSPACE.to_string(),
+            space: ADMIN_AUDIT_KEYSPACE,
             prefix: audit_prefix(index).into(),
             after: Some(audit_key(index, Ulid::from_bytes([2u8; 16])).into()),
             limit: 6,

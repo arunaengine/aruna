@@ -72,7 +72,7 @@ mod tests {
     #[test]
     fn deletes_plain_relationship() {
         let mut operation = RemoveOutgoingOperation::new(plain());
-        let row = (RELATIONSHIP_OUT_KEYSPACE.to_string(), key());
+        let row = (RELATIONSHIP_OUT_KEYSPACE, key());
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Delete(vec![row]))));
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
     }
@@ -85,7 +85,7 @@ mod tests {
         };
         let mut operation = RemoveOutgoingOperation::new(serving());
         let row = (
-            RELATIONSHIP_OUT_KEYSPACE.to_string(),
+            RELATIONSHIP_OUT_KEYSPACE,
             key(),
             ByteView::from(stub.to_bytes().unwrap()),
         );

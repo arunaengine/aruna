@@ -169,7 +169,7 @@ pub(super) fn old_families(
 }
 
 /// The tombstone and the two prune index rows of one removed family, as keyspace, key and value.
-pub(super) type TombstoneRows = [(String, Key, Value); 3];
+pub(super) type TombstoneRows = [(&'static str, Key, Value); 3];
 
 impl Removal {
     pub(super) fn is_empty(&self) -> bool {
@@ -252,7 +252,7 @@ impl Removal {
                 if name == RUN_CRATE_KEYSPACE {
                     self.run_crates += usize::from(written_crate(db, &key)?);
                 } else {
-                    self.add_stored(db, &name, &key)?;
+                    self.add_stored(db, name, &key)?;
                 }
             }
             let entries = db.keyspace(JOB_ENTRY_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -954,7 +954,7 @@ pub(super) mod tests {
             None,
         );
         for (keyspace, key, value) in job_insert_entries(&record).unwrap() {
-            write(path, &keyspace, vec![(key.as_ref(), value.to_vec())]);
+            write(path, keyspace, vec![(key.as_ref(), value.to_vec())]);
         }
     }
 

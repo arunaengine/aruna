@@ -81,7 +81,7 @@ pub fn placement_satisfied(selected_peer_count: usize, desired_peer_count: usize
 
 pub fn write_placement_effect(record: &PendingShardPlacement) -> Result<Effect, postcard::Error> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: SYNC_PLACEMENT_KEYSPACE.to_string(),
+        key_space: SYNC_PLACEMENT_KEYSPACE,
         key: placement_key(record.realm_id, &record.placement),
         value: ByteView::from(postcard::to_allocvec(record)?),
         txn_id: None,

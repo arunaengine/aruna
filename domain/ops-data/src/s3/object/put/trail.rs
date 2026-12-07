@@ -129,7 +129,7 @@ impl PutObjectOperation {
         let ranges = trail_ranges(self.config.group_id, bucket, &request.key);
         let prefix = ranges.get(scan.range)?.clone();
         let page = IoCall::Page {
-            space: DELETE_TRAIL_KEYSPACE.to_string(),
+            space: DELETE_TRAIL_KEYSPACE,
             after: scan.after(&prefix),
             prefix,
             limit: TRAIL_PAGE,

@@ -110,7 +110,7 @@ impl Operation for NoteSyncOperation {
     type Error = NoteError;
 
     fn first(&mut self) -> Result<Next<()>, NoteError> {
-        let row = (SYNC_STATE_KEYSPACE.to_string(), sync_state_key());
+        let row = (SYNC_STATE_KEYSPACE, sync_state_key());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -130,11 +130,7 @@ impl Operation for NoteSyncOperation {
         let Ok(bytes) = postcard::to_allocvec(&state) else {
             return Ok(Next::Done(()));
         };
-        let row = (
-            SYNC_STATE_KEYSPACE.to_string(),
-            sync_state_key(),
-            bytes.into(),
-        );
+        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), bytes.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -149,7 +145,7 @@ mod tests {
 
     fn write(state: &DeviceSyncState) -> Next<()> {
         let value = postcard::to_allocvec(state).unwrap().into();
-        let row = (SYNC_STATE_KEYSPACE.to_string(), sync_state_key(), value);
+        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), value);
         Next::Call(IoCall::Write(vec![row]))
     }
 
@@ -166,7 +162,7 @@ mod tests {
             run_started_ms: None,
         };
         let mut operation = NoteSyncOperation::new(SyncNote::Finished, 9);
-        let read = IoCall::Read(vec![(SYNC_STATE_KEYSPACE.to_string(), sync_state_key())]);
+        let read = IoCall::Read(vec![(SYNC_STATE_KEYSPACE, sync_state_key())]);
         assert_eq!(operation.first(), Ok(Next::Call(read)));
         assert_eq!(operation.next(stored(&before)), Ok(write(&after)));
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));

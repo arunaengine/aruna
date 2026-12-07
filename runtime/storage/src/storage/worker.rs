@@ -76,18 +76,16 @@ pub(super) fn effect_keyspace(effect: &StorageEffect) -> Option<&str> {
         StorageEffect::VaultWrite { .. }
         | StorageEffect::VaultRead { .. }
         | StorageEffect::VaultDelete { .. } => Some(NODE_VAULT_KEYSPACE),
-        StorageEffect::BatchRead { reads, .. } => {
-            reads.first().map(|(key_space, _)| key_space.as_str())
-        }
+        StorageEffect::BatchRead { reads, .. } => reads.first().map(|(key_space, _)| *key_space),
         StorageEffect::BatchWrite { writes, .. } => {
-            writes.first().map(|(key_space, _, _)| key_space.as_str())
+            writes.first().map(|(key_space, _, _)| *key_space)
         }
         StorageEffect::AddUsage { key_space, .. }
         | StorageEffect::AddCounters { key_space, .. }
         | StorageEffect::BeginUsageRebuild { key_space }
         | StorageEffect::FinishUsageRebuild { key_space } => Some(key_space),
         StorageEffect::BatchDelete { deletes, .. } => {
-            deletes.first().map(|(key_space, _)| key_space.as_str())
+            deletes.first().map(|(key_space, _)| *key_space)
         }
         StorageEffect::StartTransaction { .. }
         | StorageEffect::CommitTransaction { .. }
@@ -177,21 +175,21 @@ pub struct FjallStorage {
     pub(super) pool_threads: Vec<thread::JoinHandle<()>>,
     pub(super) compactor: Compactor,
     /// Committed deletes per keyspace since its last compaction.
-    pub(super) deletes: HashMap<String, u64>,
+    pub(super) deletes: HashMap<&'static str, u64>,
     /// Journal count at the last journal sweep.
     pub(super) swept: usize,
     /// Write commits applied so far, the sequence of the last one.
     pub(super) commits: u64,
-    pub(super) txn_deletes: HashMap<Ulid, HashMap<String, u64>>,
+    pub(super) txn_deletes: HashMap<Ulid, HashMap<&'static str, u64>>,
     pub(super) txn_usage: HashMap<Ulid, PendingChanges>,
     /// Open write transactions that wrote or deleted realm config rows.
     pub(super) config_txns: HashSet<Ulid>,
     /// Keyspaces whose committed usage deltas also go to their rebuild rows.
-    pub(super) usage_shadow: HashSet<String>,
+    pub(super) usage_shadow: HashSet<&'static str>,
     /// Snapshots of usage rebuilds, which read source rows as the rebuild began.
     pub(super) usage_views: HashSet<Ulid>,
     /// Source rows each open write transaction changed, for their kept values at commit.
-    pub(super) txn_rows: HashMap<Ulid, Vec<(String, ByteView)>>,
+    pub(super) txn_rows: HashMap<Ulid, Vec<(&'static str, ByteView)>>,
     /// The handle's hot cache, whose changed rows are dropped before a write replies.
     pub(super) cache: CacheWriter,
 }
@@ -727,7 +725,7 @@ impl FjallStorage {
                 txn_id: None,
             } => {
                 let keyspace = self.store.resolve_keyspace(key_space)?;
-                self.keep_preimages(tx, [(key_space.as_str(), key)])?;
+                self.keep_preimages(tx, [(*key_space, key)])?;
                 tx.insert(keyspace, key.clone(), value.clone());
                 Ok(StorageEvent::WriteResult { key: key.clone() })
             }
@@ -741,11 +739,11 @@ impl FjallStorage {
                     let keyspace = self.store.resolve_keyspace(key_space)?;
                     resolved.push((keyspace, key_space, key, value));
                 }
-                let rows = writes.iter().map(|(space, key, _)| (space.as_str(), key));
+                let rows = writes.iter().map(|(space, key, _)| (*space, key));
                 self.keep_preimages(tx, rows)?;
                 for (keyspace, key_space, key, value) in resolved {
                     tx.insert(keyspace, key.clone(), value.clone());
-                    entries.push((key_space.clone(), key.clone()));
+                    entries.push((*key_space, key.clone()));
                 }
                 Ok(StorageEvent::BatchWriteResult { entries })
             }
@@ -755,7 +753,7 @@ impl FjallStorage {
                 txn_id: None,
             } => {
                 let keyspace = self.store.resolve_keyspace(key_space)?;
-                self.keep_preimages(tx, [(key_space.as_str(), key)])?;
+                self.keep_preimages(tx, [(*key_space, key)])?;
                 tx.remove(keyspace, key.clone());
                 Ok(StorageEvent::DeleteResult { key: key.clone() })
             }
@@ -769,11 +767,11 @@ impl FjallStorage {
                     let keyspace = self.store.resolve_keyspace(key_space)?;
                     resolved.push((keyspace, key_space, key));
                 }
-                let rows = deletes.iter().map(|(space, key)| (space.as_str(), key));
+                let rows = deletes.iter().map(|(space, key)| (*space, key));
                 self.keep_preimages(tx, rows)?;
                 for (keyspace, key_space, key) in resolved {
                     tx.remove(keyspace, key.clone());
-                    entries.push((key_space.clone(), key.clone()));
+                    entries.push((*key_space, key.clone()));
                 }
                 Ok(StorageEvent::BatchDeleteResult { entries })
             }
@@ -801,7 +799,7 @@ pub(super) fn store_read(
 pub(super) fn batch_read_with<R: Readable>(
     store: &Store,
     reader: &R,
-    reads: Vec<(String, ByteView)>,
+    reads: Vec<(&'static str, ByteView)>,
     create: bool,
 ) -> StorageEvent {
     match read_keys(store, reader, &reads, create) {
@@ -813,13 +811,12 @@ pub(super) fn batch_read_with<R: Readable>(
 fn read_keys<R: Readable>(
     store: &Store,
     reader: &R,
-    reads: &[(String, ByteView)],
+    reads: &[(&'static str, ByteView)],
     create: bool,
 ) -> Result<Vec<(ByteView, Option<ByteView>)>, StorageError> {
     let mut resolved: HashMap<&str, Option<OptimisticTxKeyspace>> = HashMap::new();
     for (key_space, _) in reads {
-        if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(key_space.as_str())
-        {
+        if let std::collections::hash_map::Entry::Vacant(slot) = resolved.entry(*key_space) {
             let keyspace = match create {
                 true => store.resolve_keyspace(key_space).map(Some),
                 false => store.existing_keyspace(key_space),
@@ -841,7 +838,7 @@ fn read_keys<R: Readable>(
         return Ok(values);
     }
     for (key_space, key) in reads {
-        let value = match resolved.get(key_space.as_str()).and_then(Option::as_ref) {
+        let value = match resolved.get(key_space).and_then(Option::as_ref) {
             Some(keyspace) => reader.get(keyspace, key),
             None => Ok(None),
         }
@@ -851,7 +848,10 @@ fn read_keys<R: Readable>(
     Ok(values)
 }
 
-pub(super) fn store_batch_read(store: &Store, reads: Vec<(String, ByteView)>) -> StorageEvent {
+pub(super) fn store_batch_read(
+    store: &Store,
+    reads: Vec<(&'static str, ByteView)>,
+) -> StorageEvent {
     let snapshot = store.db.read_tx();
     batch_read_with(store, &snapshot, reads, false)
 }
@@ -926,7 +926,7 @@ fn is_groupable_write(effect: &StorageEffect) -> bool {
 
 #[derive(Default)]
 struct PendingWriteIndex {
-    key_spaces: Vec<String>,
+    key_spaces: Vec<&'static str>,
     keys: Vec<PendingWriteKey>,
     sorted: bool,
 }
@@ -982,7 +982,7 @@ impl PendingWriteIndex {
         }
     }
 
-    fn insert_key(&mut self, key_space: &str, key: &ByteView) {
+    fn insert_key(&mut self, key_space: &'static str, key: &ByteView) {
         let key_space = self.keyspace_slot(key_space);
         self.keys.push(PendingWriteKey {
             key_space,
@@ -1054,14 +1054,14 @@ impl PendingWriteIndex {
     fn key_space_index(&self, key_space: &str) -> Option<usize> {
         self.key_spaces
             .iter()
-            .position(|existing| existing.as_str() == key_space)
+            .position(|existing| *existing == key_space)
     }
 
-    fn keyspace_slot(&mut self, key_space: &str) -> usize {
+    fn keyspace_slot(&mut self, key_space: &'static str) -> usize {
         match self.key_space_index(key_space) {
             Some(index) => index,
             None => {
-                self.key_spaces.push(key_space.to_string());
+                self.key_spaces.push(key_space);
                 self.key_spaces.len() - 1
             }
         }

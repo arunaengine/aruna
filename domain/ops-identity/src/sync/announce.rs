@@ -413,7 +413,7 @@ mod pure_tests {
         let [(space, _, value)] = rows.as_slice() else {
             panic!("expected one outbox row");
         };
-        assert_eq!(space, SYNC_OUTBOX_KEYSPACE);
+        assert_eq!(*space, SYNC_OUTBOX_KEYSPACE);
         postcard::from_bytes(value.as_ref()).expect("outbox record decodes")
     }
 

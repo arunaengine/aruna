@@ -77,7 +77,7 @@ fn deleted_document_queues() {
         .unwrap();
     assert_eq!(call, Next::Call(registry_read(link().document_id)));
     let read = operation.next(no_record()).unwrap();
-    let row = (LINK_QUEUE_KEYSPACE.to_string(), id_key(link().link_id));
+    let row = (LINK_QUEUE_KEYSPACE, id_key(link().link_id));
     assert_eq!(read, Next::Call(IoCall::Read(vec![row])));
     let Ok(Next::Done(rows)) = operation.next(IoResult::Values(vec![None])) else {
         panic!("the rows are ready");
@@ -118,7 +118,7 @@ fn changes_queue_checks() {
     let row = queue_row(link().link_id, &entry(1)).unwrap();
     let write = operation.next(child::<_, LinkError>(Ok(vec![row.clone()])));
     assert_eq!(write, Ok(Next::Call(IoCall::Write(vec![row]))));
-    let change = (LINK_CHANGE_KEYSPACE.to_string(), key);
+    let change = (LINK_CHANGE_KEYSPACE, key);
     let clear = operation.next(IoResult::Done);
     assert_eq!(clear, Ok(Next::Call(IoCall::Delete(vec![change]))));
     assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
@@ -132,7 +132,7 @@ fn failed_changes_stay() {
     changes.first().unwrap();
     let (_, key, value) = link_change_entry(link().document_id, NOW_MS);
     changes.next(queue_page(vec![(key, value)])).unwrap();
-    let failed = child::<Vec<(String, Key, Value)>, _>(Err(LinkError::NoRevision));
+    let failed = child::<Vec<(&'static str, Key, Value)>, _>(Err(LinkError::NoRevision));
     assert_eq!(changes.next(failed), Err(LinkError::NoRevision));
     let mut operation = DrainLinksOperation::new(local_scope());
     let queue = IoCall::child(QueueChangesOperation::new());
@@ -148,7 +148,7 @@ fn failed_changes_stay() {
 fn drain_removes_malformed() {
     let mut operation = drain();
     let key = ByteView::from(vec![1, 2]);
-    let row = (LINK_QUEUE_KEYSPACE.to_string(), key.clone());
+    let row = (LINK_QUEUE_KEYSPACE, key.clone());
     let answer = queue_page(vec![(key, ByteView::from(vec![0]))]);
     assert_eq!(
         operation.next(answer),
@@ -537,7 +537,7 @@ fn timer_arms_earliest() {
 
 fn change_probe() -> IoCall {
     IoCall::Page {
-        space: LINK_CHANGE_KEYSPACE.to_string(),
+        space: LINK_CHANGE_KEYSPACE,
         prefix: ByteView::from(Vec::new()),
         after: None,
         limit: 1,

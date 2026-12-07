@@ -733,7 +733,7 @@ mod tests {
                     .driver
                     .storage_handle
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -753,7 +753,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: access.access_key.as_bytes().into(),
                 value: access.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -781,7 +781,7 @@ mod tests {
         let access_key = "malformed-access";
         let _ = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: access_key.as_bytes().into(),
                 value: vec![0xff].into(),
                 txn_id: None,

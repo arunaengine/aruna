@@ -90,11 +90,11 @@ impl DeleteSourceOperation {
         self.stage = Stage::Records;
         Next::Call(IoCall::Delete(vec![
             (
-                SOURCE_INDEX_KEYSPACE.to_string(),
+                SOURCE_INDEX_KEYSPACE,
                 source_connector_key(self.input.group_id, self.input.connector_id),
             ),
             (
-                SOURCE_ID_KEYSPACE.to_string(),
+                SOURCE_ID_KEYSPACE,
                 connector_id_key(self.input.connector_id),
             ),
         ]))

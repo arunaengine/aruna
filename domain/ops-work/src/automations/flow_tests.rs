@@ -76,7 +76,7 @@ impl Env {
 
     pub(super) async fn write_row(
         &self,
-        space: &str,
+        space: &'static str,
         key: impl Into<ByteView>,
         value: impl Into<ByteView>,
     ) {
@@ -84,7 +84,7 @@ impl Env {
             .ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: space.to_string(),
+                key_space: space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -96,12 +96,12 @@ impl Env {
         ));
     }
 
-    pub(super) async fn read_row(&self, space: &str, key: &[u8]) -> Option<ByteView> {
+    pub(super) async fn read_row(&self, space: &'static str, key: &[u8]) -> Option<ByteView> {
         let res = self
             .ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: space.to_string(),
+                key_space: space,
                 key: ByteView::from(key.to_vec()),
                 txn_id: None,
             })
@@ -112,12 +112,12 @@ impl Env {
         }
     }
 
-    pub(super) async fn scan_rows(&self, space: &str) -> Vec<(ByteView, ByteView)> {
+    pub(super) async fn scan_rows(&self, space: &'static str) -> Vec<(ByteView, ByteView)> {
         let res = self
             .ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: space.to_string(),
+                key_space: space,
                 prefix: None,
                 start: None,
                 limit: 100,
@@ -196,7 +196,7 @@ impl Env {
 
     pub(super) async fn journal(&self, event: &SourceEvent) {
         for (ks, k, v) in journal_entries(event).unwrap() {
-            self.write_row(&ks, k, v).await;
+            self.write_row(ks, k, v).await;
         }
     }
 

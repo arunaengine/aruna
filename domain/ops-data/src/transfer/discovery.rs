@@ -77,7 +77,7 @@ impl SetDiscoveryOperation {
         let pattern = BackendImport::from_bytes(&rule)?.write_pattern;
         check_naming(&self.rules, &pattern).map_err(ImportRuleError::Invalid)?;
         let key = import_key(self.group_id, self.import_id);
-        let space = IMPORT_DISCOVERY_KEYSPACE.to_string();
+        let space = IMPORT_DISCOVERY_KEYSPACE;
         self.written = true;
         if self.rules.is_empty() {
             return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
@@ -126,7 +126,7 @@ impl Operation for SetDiscoveryOperation {
         check_rules(&self.rules)?;
         let reads = vec![
             (
-                BACKEND_IMPORT_KEYSPACE.to_string(),
+                BACKEND_IMPORT_KEYSPACE,
                 import_key(self.group_id, self.import_id),
             ),
             group_fence_key(self.group_id),
@@ -234,24 +234,21 @@ impl Operation for RuleAccessOperation {
 }
 
 /// The rows a rename's guards keep as read.
-pub type RenameGuards = Vec<(String, Key, Option<Value>)>;
+pub type RenameGuards = Vec<(&'static str, Key, Option<Value>)>;
 
 /// The rule and its earlier patterns as stored, read before its renames are checked, so a
 /// rename starts only for the files the check saw.
 #[derive(Debug, PartialEq)]
 pub struct RenameGuardsOperation {
-    reads: Vec<(String, Key)>,
+    reads: Vec<(&'static str, Key)>,
 }
 
 impl RenameGuardsOperation {
     pub fn new(rule: &BackendImport) -> Self {
         Self {
             reads: vec![
-                (BACKEND_IMPORT_KEYSPACE.to_string(), rule.key()),
-                (
-                    IMPORT_PATTERN_KEYSPACE.to_string(),
-                    object_prefix(rule.import_id),
-                ),
+                (BACKEND_IMPORT_KEYSPACE, rule.key()),
+                (IMPORT_PATTERN_KEYSPACE, object_prefix(rule.import_id)),
             ],
         }
     }
@@ -552,7 +549,7 @@ impl PreviewDiscoveryOperation {
         let reads = (self.objects.iter())
             .map(|object| {
                 let key = object_key(self.rule.import_id, &object.key);
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), key)
+                (IMPORTED_OBJECT_KEYSPACE, key)
             })
             .collect();
         self.call(PreviewStep::Rows, IoCall::Read(reads))
@@ -828,10 +825,7 @@ mod tests {
         let Ok(Next::Done(guards)) = turn else {
             panic!("the guards are returned");
         };
-        assert_eq!(
-            guards[0],
-            (BACKEND_IMPORT_KEYSPACE.to_string(), rule.key(), stored)
-        );
+        assert_eq!(guards[0], (BACKEND_IMPORT_KEYSPACE, rule.key(), stored));
         assert_eq!(guards[1].2, None);
     }
 

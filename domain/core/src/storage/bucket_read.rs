@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn bucket_not_found() {
         let mut operation = GetBucketOperation::new("missing".to_owned());
-        let read = vec![(S3_BUCKET_KEYSPACE.to_string(), b"missing".to_vec().into())];
+        let read = vec![(S3_BUCKET_KEYSPACE, b"missing".to_vec().into())];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
         assert_eq!(operation.next(row(None)), Err(GetBucketError::NotFound));
     }

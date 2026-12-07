@@ -202,7 +202,7 @@ pub(super) async fn seed_policy_docs(test: &MetadataTest, group_id: GroupId) {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.clone(),
                 txn_id: None,
             })
@@ -217,7 +217,7 @@ pub(super) async fn seed_policy_docs(test: &MetadataTest, group_id: GroupId) {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 value: ByteView::from(value),
                 txn_id: None,
@@ -263,7 +263,7 @@ pub(super) async fn write_pending_marker(test: &MetadataTest, record: &MetadataR
     }
 }
 
-pub(super) async fn write_entry(test: &MetadataTest, entry: (String, ByteView, ByteView)) {
+pub(super) async fn write_entry(test: &MetadataTest, entry: (&'static str, ByteView, ByteView)) {
     let (key_space, key, value) = entry;
     match test
         .context

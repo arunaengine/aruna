@@ -84,7 +84,7 @@ pub(crate) async fn write_reference(context: &DriverContext, source: VersionSour
         SystemTime::UNIX_EPOCH,
     );
     let mut writes = vec![(
-        BLOB_VERSIONS_KEYSPACE.to_string(),
+        BLOB_VERSIONS_KEYSPACE,
         version_key.to_bytes().unwrap().into(),
         version.to_bytes().unwrap().into(),
     )];

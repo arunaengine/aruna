@@ -317,7 +317,7 @@ async fn copy_stage_checks() {
     firing.stages[1].state = StageState::NeedsAttention;
     firing.state = FiringState::NeedsAttention;
     for (ks, k, v) in new_firing_rows(&firing).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     let missing_dest = drive(
         ResolveStageOperation::new(

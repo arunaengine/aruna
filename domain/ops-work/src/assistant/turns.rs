@@ -200,7 +200,7 @@ impl WriteTurnOperation {
             return self.write_all(head);
         }
         let deletes = (self.trim.iter())
-            .map(|key| (CHAT_TURN_KEYSPACE.to_string(), key.clone()))
+            .map(|key| (CHAT_TURN_KEYSPACE, key.clone()))
             .collect();
         self.stage = WriteTurnStage::Trimmed(head);
         Ok(Next::Call(IoCall::Delete(deletes)))
@@ -226,12 +226,12 @@ impl WriteTurnOperation {
         head.revision = head.revision.saturating_add(1);
         let writes = vec![
             (
-                CHAT_TURN_KEYSPACE.to_string(),
+                CHAT_TURN_KEYSPACE,
                 turn_key(self.user_id, &self.chat_id, self.seq),
                 turn.to_bytes()?.into(),
             ),
             (
-                CHAT_HEAD_KEYSPACE.to_string(),
+                CHAT_HEAD_KEYSPACE,
                 head_key(self.user_id, &self.chat_id),
                 head.to_bytes()?.into(),
             ),

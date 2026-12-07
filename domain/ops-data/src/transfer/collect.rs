@@ -379,11 +379,7 @@ impl CollectTableOperation {
             info: self.scope.info.clone(),
             auth: self.scope.auth.clone(),
             candidates,
-            fences: vec![(
-                BLOB_HEAD_KEYSPACE.to_string(),
-                head_key.into(),
-                self.head.clone(),
-            )],
+            fences: vec![(BLOB_HEAD_KEYSPACE, head_key.into(), self.head.clone())],
             table: Some(TableWrite {
                 class: TableClass::Teardown,
                 incarnation: self.scope.incarnation,

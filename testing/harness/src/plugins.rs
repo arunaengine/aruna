@@ -193,11 +193,8 @@ impl Fixture {
         let document = DocumentTarget::RealmConfig { realm_id };
         let state = reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id });
         let rows = [
-            (
-                document.storage_keyspace().to_string(),
-                document.storage_key().to_vec(),
-            ),
-            (DOCUMENT_STATE_KEYSPACE.to_string(), state.to_vec()),
+            (document.storage_keyspace(), document.storage_key().to_vec()),
+            (DOCUMENT_STATE_KEYSPACE, state.to_vec()),
         ];
         self.deliver(other, &rows).await;
     }
@@ -207,14 +204,14 @@ impl Fixture {
         let group_id = self.group_id;
         let state = reducer_state_key(&AdminDocumentTarget::Group { group_id });
         let rows = [
-            (AUTH_KEYSPACE.to_string(), group_id.to_bytes().to_vec()),
-            (GROUP_KEYSPACE.to_string(), group_id.to_bytes().to_vec()),
-            (DOCUMENT_STATE_KEYSPACE.to_string(), state.to_vec()),
+            (AUTH_KEYSPACE, group_id.to_bytes().to_vec()),
+            (GROUP_KEYSPACE, group_id.to_bytes().to_vec()),
+            (DOCUMENT_STATE_KEYSPACE, state.to_vec()),
         ];
         self.deliver(other, &rows).await;
     }
 
-    pub async fn deliver(&self, other: &Fixture, rows: &[(String, Vec<u8>)]) {
+    pub async fn deliver(&self, other: &Fixture, rows: &[(&'static str, Vec<u8>)]) {
         for (key_space, key) in rows {
             let txn = Txn::direct(&self.ctx);
             let value = txn.read(key_space, key).await.unwrap().unwrap();
@@ -244,9 +241,9 @@ impl Fixture {
             .await;
     }
 
-    pub async fn write_row(&self, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    pub async fn write_row(&self, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -679,9 +676,13 @@ pub mod rows {
             Self { ctx, id: None }
         }
 
-        pub async fn read(&self, space: &str, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        pub async fn read(
+            &self,
+            space: &'static str,
+            key: &[u8],
+        ) -> Result<Option<Vec<u8>>, String> {
             let read = StorageEffect::Read {
-                key_space: space.to_string(),
+                key_space: space,
                 key: key.to_vec().into(),
                 txn_id: self.id,
             };
@@ -696,13 +697,13 @@ pub mod rows {
         /// At most `limit` rows below `prefix` after the key `after`, and the key to go on after.
         pub async fn page(
             &self,
-            space: &str,
+            space: &'static str,
             prefix: &[u8],
             after: Option<Vec<u8>>,
             limit: usize,
         ) -> Result<(Rows, Option<Vec<u8>>), String> {
             let iter = StorageEffect::Iter {
-                key_space: space.to_string(),
+                key_space: space,
                 prefix: Some(prefix.to_vec().into()),
                 start: after.map(|key| IterStart::After(key.into())),
                 limit,
@@ -723,7 +724,7 @@ pub mod rows {
         }
 
         /// Every row below `prefix`, read page by page.
-        pub async fn scan(&self, space: &str, prefix: &[u8]) -> Result<Rows, String> {
+        pub async fn scan(&self, space: &'static str, prefix: &[u8]) -> Result<Rows, String> {
             let (mut rows, mut after) = (Vec::new(), None);
             loop {
                 let (page, next) = self.page(space, prefix, after, 1_000).await?;
@@ -735,12 +736,12 @@ pub mod rows {
             }
         }
 
-        pub async fn write(&self, space: &str, rows: Rows) -> Result<(), String> {
+        pub async fn write(&self, space: &'static str, rows: Rows) -> Result<(), String> {
             if rows.is_empty() {
                 return Ok(());
             }
             let writes = (rows.into_iter())
-                .map(|(key, value)| (space.to_string(), key.into(), value.into()))
+                .map(|(key, value)| (space, key.into(), value.into()))
                 .collect();
             let write = StorageEffect::BatchWrite {
                 writes,
@@ -752,13 +753,11 @@ pub mod rows {
             }
         }
 
-        pub async fn delete(&self, space: &str, keys: Vec<Vec<u8>>) -> Result<(), String> {
+        pub async fn delete(&self, space: &'static str, keys: Vec<Vec<u8>>) -> Result<(), String> {
             if keys.is_empty() {
                 return Ok(());
             }
-            let deletes = (keys.into_iter())
-                .map(|key| (space.to_string(), key.into()))
-                .collect();
+            let deletes = (keys.into_iter()).map(|key| (space, key.into())).collect();
             let delete = StorageEffect::BatchDelete {
                 deletes,
                 txn_id: self.id,

@@ -539,7 +539,7 @@ fn notification(realm_id: RealmId) -> NotificationRecord {
 
 async fn outbox_rows(storage: &StorageHandle) -> Result<usize, BoxError> {
     let scan = StorageEffect::Iter {
-        key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+        key_space: NOTIFICATION_OUTBOX_KEYSPACE,
         prefix: None,
         start: None,
         limit: OUTBOX_SIZE + 1,
@@ -559,13 +559,7 @@ async fn measure_reads(context: &DriverContext) -> Result<(), BoxError> {
     for chunk in keys.chunks(WRITE_BATCH) {
         let writes = chunk
             .iter()
-            .map(|key| {
-                (
-                    API_STATE_KEYSPACE.to_string(),
-                    key.clone().into(),
-                    vec![7u8; 64].into(),
-                )
-            })
+            .map(|key| (API_STATE_KEYSPACE, key.clone().into(), vec![7u8; 64].into()))
             .collect();
         let effect = StorageEffect::BatchWrite {
             writes,
@@ -584,7 +578,7 @@ async fn measure_reads(context: &DriverContext) -> Result<(), BoxError> {
     for chunk in keys.chunks(READ_BATCH) {
         let reads = chunk
             .iter()
-            .map(|key| (API_STATE_KEYSPACE.to_string(), key.clone().into()))
+            .map(|key| (API_STATE_KEYSPACE, key.clone().into()))
             .collect();
         let effect = StorageEffect::BatchRead {
             reads,
@@ -749,7 +743,7 @@ struct ReadRows {
 
 fn runner_read(index: usize) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: API_STATE_KEYSPACE.to_string(),
+        key_space: API_STATE_KEYSPACE,
         key: format!("runner/{index:04}").into_bytes().into(),
         txn_id: None,
     })
@@ -812,11 +806,7 @@ async fn measure_runner() -> Result<(), BoxError> {
     let writes = (0..RUNNER_READS)
         .map(|index| {
             let key = format!("runner/{index:04}").into_bytes();
-            (
-                API_STATE_KEYSPACE.to_string(),
-                key.into(),
-                vec![7u8; 64].into(),
-            )
+            (API_STATE_KEYSPACE, key.into(), vec![7u8; 64].into())
         })
         .collect();
     let effect = StorageEffect::BatchWrite {

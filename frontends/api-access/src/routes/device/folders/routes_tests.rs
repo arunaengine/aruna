@@ -42,7 +42,7 @@ fn realm_id() -> RealmId {
     RealmId::from_bytes(realm_key().verifying_key().to_bytes())
 }
 
-async fn seed_row(state: &ServerState, row: (String, Key, Value)) {
+async fn seed_row(state: &ServerState, row: (&'static str, Key, Value)) {
     let (key_space, key, value) = row;
     let event = state
         .get_ctx()
@@ -105,7 +105,7 @@ async fn serve(dir: TempDir, context: DriverContext, capabilities: NodeCapabilit
     seed_row(
         &state,
         (
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             config.to_bytes(&actor).unwrap().into(),
         ),

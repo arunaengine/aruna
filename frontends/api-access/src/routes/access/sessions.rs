@@ -524,7 +524,7 @@ mod tests {
             .get_ctx()
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Iter {
-                key_space: USER_SESSION_KEYSPACE.to_string(),
+                key_space: USER_SESSION_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 16,

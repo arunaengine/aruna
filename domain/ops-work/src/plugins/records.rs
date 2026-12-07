@@ -157,12 +157,9 @@ impl InstallEntryOperation {
         self.phase = Phase::Read;
         let document = self.document();
         IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
+                DOCUMENT_STATE_KEYSPACE,
                 reducer_state_key(&self.admin_target()),
             ),
         ])
@@ -263,7 +260,7 @@ impl InstallEntryOperation {
         );
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -358,7 +355,7 @@ impl Operation for ReadEntry {
         };
         let key = reducer_state_key(&target);
         Ok(Next::Call(IoCall::Read(vec![(
-            DOCUMENT_STATE_KEYSPACE.to_string(),
+            DOCUMENT_STATE_KEYSPACE,
             key,
         )])))
     }

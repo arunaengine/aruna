@@ -322,11 +322,8 @@ impl Operation for ResolveStageOperation {
                     if !self.done {
                         let mut deletes = Vec::new();
                         for (key, _, ord) in open_rows {
-                            deletes.push((AUTOMATION_INTENTS_KEYSPACE.to_string(), Key::from(key)));
-                            deletes.push((
-                                AUTOMATION_RUNS_KEYSPACE.to_string(),
-                                copy_plan_key(stage_id, ord),
-                            ));
+                            deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(key)));
+                            deletes.push((AUTOMATION_RUNS_KEYSPACE, copy_plan_key(stage_id, ord)));
                         }
                         return self.commit_with(Vec::new(), deletes);
                     }
@@ -338,7 +335,7 @@ impl Operation for ResolveStageOperation {
                         let ord = *ord;
                         self.step = ResolveStep::LoadPlan(open);
                         return Ok(Next::Call(IoCall::Read(vec![(
-                            AUTOMATION_RUNS_KEYSPACE.to_string(),
+                            AUTOMATION_RUNS_KEYSPACE,
                             copy_plan_key(stage_id, ord),
                         )])));
                     }
@@ -357,7 +354,7 @@ impl Operation for ResolveStageOperation {
                                 | IntentState::Unknown { .. }
                                 | IntentState::Resolved { done: false }
                         ) {
-                            deletes.push((AUTOMATION_INTENTS_KEYSPACE.to_string(), Key::from(key)));
+                            deletes.push((AUTOMATION_INTENTS_KEYSPACE, Key::from(key)));
                         }
                     }
                     return self.commit_with(Vec::new(), deletes);
@@ -417,10 +414,7 @@ impl Operation for ResolveStageOperation {
                     let encoded =
                         encode(&record).map_err(|e| AutomationError::Storage(e.detail()))?;
                     writes.push(row(AUTOMATION_INTENTS_KEYSPACE, key, encoded));
-                    deletes.push((
-                        AUTOMATION_RUNS_KEYSPACE.to_string(),
-                        copy_plan_key(stage_id, ordinal),
-                    ));
+                    deletes.push((AUTOMATION_RUNS_KEYSPACE, copy_plan_key(stage_id, ordinal)));
                 }
                 self.planned = Some(*planned);
                 self.commit_with(writes, deletes)

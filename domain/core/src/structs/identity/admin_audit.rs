@@ -177,7 +177,7 @@ impl AdminAuditRecord {
 
     /// The realm row, a group row when a group owns the target, and an owner row for a user
     /// secret, written together.
-    pub fn entries(&self) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+    pub fn entries(&self) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
         let value = ByteView::from(self.to_bytes()?);
         let mut keys = vec![audit_key(AuditIndex::Realm, self.audit_id)];
         if let Some(group_id) = self.group_id {
@@ -188,7 +188,7 @@ impl AdminAuditRecord {
         }
         Ok(keys
             .into_iter()
-            .map(|key| (ADMIN_AUDIT_KEYSPACE.to_string(), key.into(), value.clone()))
+            .map(|key| (ADMIN_AUDIT_KEYSPACE, key.into(), value.clone()))
             .collect())
     }
 }

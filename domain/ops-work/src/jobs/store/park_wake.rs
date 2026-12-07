@@ -66,13 +66,13 @@ where
         let list = postcard::to_allocvec(&self.waits)
             .map_err(|error| JobMutationError::Storage(error.to_string()))?;
         let mut writes = vec![(
-            KEY_WAIT_KEYSPACE.to_string(),
+            KEY_WAIT_KEYSPACE,
             job_wait_key(job_id),
             ByteView::from(list),
         )];
         writes.extend(self.waits.iter().map(|wait| {
             (
-                KEY_WAIT_KEYSPACE.to_string(),
+                KEY_WAIT_KEYSPACE,
                 key_wait_key(wait.key, job_id),
                 Value::from(Vec::<u8>::new()),
             )
@@ -173,7 +173,7 @@ impl SatisfyWaitOperation {
     /// Keeps the remaining waits, or drops a list that no longer belongs to a parked job.
     fn store(&mut self) -> Result<Next<bool>, JobMutationError> {
         self.step = WaitStep::Store;
-        let list = (KEY_WAIT_KEYSPACE.to_string(), job_wait_key(self.job_id));
+        let list = (KEY_WAIT_KEYSPACE, job_wait_key(self.job_id));
         if !self.waits.is_empty() {
             let value = postcard::to_allocvec(&self.waits)
                 .map_err(|error| JobMutationError::Storage(error.to_string()))?;
@@ -200,10 +200,7 @@ impl Operation for SatisfyWaitOperation {
     }
 
     fn first(&mut self) -> Result<Next<bool>, JobMutationError> {
-        let row = (
-            KEY_WAIT_KEYSPACE.to_string(),
-            key_wait_key(self.key, self.job_id),
-        );
+        let row = (KEY_WAIT_KEYSPACE, key_wait_key(self.key, self.job_id));
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -212,7 +209,7 @@ impl Operation for SatisfyWaitOperation {
             WaitStep::DeleteRow => {
                 result.done()?;
                 self.step = WaitStep::ReadList;
-                let row = (KEY_WAIT_KEYSPACE.to_string(), job_wait_key(self.job_id));
+                let row = (KEY_WAIT_KEYSPACE, job_wait_key(self.job_id));
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             WaitStep::ReadList => {

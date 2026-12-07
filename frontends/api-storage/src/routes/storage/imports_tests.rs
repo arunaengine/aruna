@@ -46,7 +46,7 @@ pub(crate) async fn register_backend(test: &TestState) -> Ulid {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: STORAGE_BACKEND_KEYSPACE.to_string(),
+            key_space: STORAGE_BACKEND_KEYSPACE,
             key: backend_id.to_bytes().to_vec().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -407,7 +407,7 @@ async fn starts_renames() {
     assert_eq!(started.prefix, "imported/");
     // The plan's count of files, none here, is stored for this move.
     let read = StorageEffect::Read {
-        key_space: aruna_core::keyspaces::RENAME_TOTAL_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::RENAME_TOTAL_KEYSPACE,
         key: started.bucket.as_bytes().to_vec().into(),
         txn_id: None,
     };

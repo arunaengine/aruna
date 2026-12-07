@@ -43,7 +43,7 @@ impl HeldReservations {
 /// The page of reservation rows after `after`.
 fn page<T>(after: Option<Key>) -> Next<T> {
     Next::Call(IoCall::Page {
-        space: JOB_RESERVATION_KEYSPACE.to_string(),
+        space: JOB_RESERVATION_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after,
         limit: MAX_RESERVATION_SCAN,

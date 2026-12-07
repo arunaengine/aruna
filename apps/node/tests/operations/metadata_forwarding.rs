@@ -201,7 +201,7 @@ async fn drains_past_terminal() -> Result<(), Box<dyn std::error::Error>> {
             pending.push(entry.draft_id);
         }
         let (key_space, key, value) = publish_entry(&entry)?;
-        write(user_node, &key_space, key.to_vec(), value.to_vec()).await?;
+        write(user_node, key_space, key.to_vec(), value.to_vec()).await?;
     }
     assert_eq!(pending.len(), 5);
 
@@ -602,7 +602,7 @@ async fn outbox_len(node: &TestNode) -> Result<usize, Box<dyn std::error::Error>
         .context
         .storage_handle
         .send_storage_effect(aruna_core::effects::StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 64,
@@ -1064,7 +1064,7 @@ async fn read_group_auth(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: group_id.to_bytes().into(),
             txn_id: None,
         })

@@ -367,8 +367,8 @@ fn database_from_dataset() {
     );
 }
 
-fn spool_row(key: Vec<u8>) -> (String, aruna_core::types::Key) {
-    let space = aruna_core::keyspaces::PROVENANCE_SPOOL_KEYSPACE.to_string();
+fn spool_row(key: Vec<u8>) -> (&'static str, aruna_core::types::Key) {
+    let space = aruna_core::keyspaces::PROVENANCE_SPOOL_KEYSPACE;
     (space, aruna_core::types::Key::from(key))
 }
 

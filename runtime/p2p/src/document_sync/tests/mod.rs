@@ -356,7 +356,7 @@ async fn eviction_preserves_event() {
     // tie-break just replaced.
     assert!(
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id),)
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
             .await
             .expect("cursor read")
             .is_some(),
@@ -373,7 +373,7 @@ async fn eviction_preserves_event() {
     // surviving cursor would skip its first ops forever.
     assert!(
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id),)
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
             .await
             .expect("cursor read")
             .is_none(),

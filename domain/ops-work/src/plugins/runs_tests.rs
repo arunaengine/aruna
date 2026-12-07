@@ -324,7 +324,7 @@ fn admission_bound() {
         panic!("an admission counts the install's queue");
     };
     assert_eq!(
-        (space.as_str(), prefix.to_vec()),
+        (space, prefix.to_vec()),
         (PLUGIN_QUEUE_KEYSPACE, install.to_bytes().to_vec())
     );
     let rows = admission
@@ -333,19 +333,13 @@ fn admission_bound() {
         .unwrap();
     let keys: Vec<_> = rows
         .iter()
-        .map(|(space, key, _)| (space.clone(), key.to_vec()))
+        .map(|(space, key, _)| (*space, key.to_vec()))
         .collect();
     assert_eq!(
         keys,
         [
-            (
-                PLUGIN_QUEUE_KEYSPACE.to_string(),
-                queue_key(install, run.run_id)
-            ),
-            (
-                PLUGIN_RUNS_KEYSPACE.to_string(),
-                run_key(install, run.run_id)
-            ),
+            (PLUGIN_QUEUE_KEYSPACE, queue_key(install, run.run_id)),
+            (PLUGIN_RUNS_KEYSPACE, run_key(install, run.run_id)),
         ]
     );
     let mut full = Admission::new(run);
@@ -410,10 +404,10 @@ fn resolve_decisions() {
     };
     let keys: Vec<_> = keys
         .iter()
-        .map(|(space, key)| (space.as_str(), key.to_vec()))
+        .map(|(space, key)| (*space, key.to_vec()))
         .collect();
     assert_eq!(
-        keys,
+        *keys,
         [(PLUGIN_QUEUE_KEYSPACE, queue_key(install, waiting.run_id))]
     );
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(saved));

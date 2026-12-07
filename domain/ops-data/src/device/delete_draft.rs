@@ -52,8 +52,8 @@ impl DeleteDraftOperation {
         self.entry = Some(Box::new(entry));
         let key = publish_key(self.draft_id);
         Ok(IoCall::Delete(vec![
-            (DEVICE_INTAKE_KEYSPACE.to_string(), key.clone()),
-            (DEVICE_FENCE_KEYSPACE.to_string(), key),
+            (DEVICE_INTAKE_KEYSPACE, key.clone()),
+            (DEVICE_FENCE_KEYSPACE, key),
         ]))
     }
 }
@@ -112,7 +112,7 @@ mod tests {
 
     async fn store(context: &DriverContext, entry: &PublishEntry) {
         let (key_space, key, value) = publish_entry(entry).unwrap();
-        aruna_runner::testing::write_value(&context.storage_handle, &key_space, key, value).await;
+        aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
     // The entry and its fence row are deleted in the transaction; a draft in flight stays.
@@ -131,8 +131,8 @@ mod tests {
         let (_, _, value) = publish_entry(&entry).unwrap();
         let key = publish_key(entry.draft_id);
         let rows = IoCall::Delete(vec![
-            (DEVICE_INTAKE_KEYSPACE.to_string(), key.clone()),
-            (DEVICE_FENCE_KEYSPACE.to_string(), key),
+            (DEVICE_INTAKE_KEYSPACE, key.clone()),
+            (DEVICE_FENCE_KEYSPACE, key),
         ]);
         let read = IoResult::Values(vec![Some(value)]);
         assert_eq!(delete.next(read), Ok(Next::Call(rows)));

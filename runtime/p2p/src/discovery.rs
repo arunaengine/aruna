@@ -397,7 +397,7 @@ pub(crate) async fn read_persisted_peers(
     let target = DocumentTarget::RealmConfig { realm_id };
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             txn_id: None,
         })

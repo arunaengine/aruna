@@ -132,9 +132,9 @@ impl Operation for BucketSourcesOperation {
 }
 
 /// One bounded read of the rows under `prefix`.
-fn rows(key_space: &str, prefix: Vec<u8>) -> IoCall {
+fn rows(key_space: &'static str, prefix: Vec<u8>) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: prefix.into(),
         after: None,
         limit: MAX_ROWS,

@@ -304,7 +304,7 @@ async fn bad_config_degrades() {
     let target = DocumentTarget::RealmConfig { realm_id };
     let event = storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: vec![0xff].into(),
             txn_id: None,

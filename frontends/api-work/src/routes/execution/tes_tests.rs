@@ -64,7 +64,7 @@ async fn write_credential(state: &ServerState, access: &UserAccess) {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: USER_ACCESS_KEYSPACE.to_string(),
+            key_space: USER_ACCESS_KEYSPACE,
             key: access.access_key.as_bytes().into(),
             value: access.to_bytes().unwrap().into(),
             txn_id: None,
@@ -117,7 +117,7 @@ async fn write_auth(state: &ServerState, group_id: Ulid, owner: UserId) {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -1328,7 +1328,7 @@ async fn deactivate(state: &ServerState, user: UserId) {
         realm_id: realm(),
     };
     let write = StorageEffect::Write {
-        key_space: REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: REALM_CONFIG_KEYSPACE,
         key: realm().as_bytes().to_vec().into(),
         value: config.to_bytes(&actor).unwrap().into(),
         txn_id: None,
@@ -1356,7 +1356,7 @@ async fn enroll_device(state: &ServerState, owner: UserId) {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm().as_bytes().to_vec().into(),
             value: bytes.into(),
             txn_id: None,

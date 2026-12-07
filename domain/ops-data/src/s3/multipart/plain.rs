@@ -37,7 +37,7 @@ use aruna_core::structs::storage::backend_import::{
 use aruna_core::structs::storage::multipart::BackendUpload;
 
 /// Intent rows of one write, keyspace, key and stored value.
-type IntentRows = Vec<(String, Key, Value)>;
+type IntentRows = Vec<(&'static str, Key, Value)>;
 
 impl CompleteUploadOperation {
     /// Routing inputs that may name a plain path for the completed object.
@@ -155,8 +155,8 @@ impl CompleteUploadOperation {
     pub(super) fn plain_taken(&mut self) -> Turn {
         // The refused compose moved no byte, so its intents must not claim the path.
         if !self.written_intent.is_empty() {
-            let space = IMPORT_INTENT_KEYSPACE.to_string();
-            let deletes = (self.written_intent.iter()).map(|key| (space.clone(), key.clone()));
+            let space = IMPORT_INTENT_KEYSPACE;
+            let deletes = (self.written_intent.iter()).map(|key| (space, key.clone()));
             let call = IoCall::Delete(deletes.collect());
             return self.call(CompleteUploadState::DropIntent, call);
         }
@@ -398,8 +398,8 @@ impl CompleteUploadOperation {
         if self.written_intent.is_empty() {
             return None;
         }
-        let space = IMPORT_INTENT_KEYSPACE.to_string();
-        let deletes = (self.written_intent.iter()).map(|key| (space.clone(), key.clone()));
+        let space = IMPORT_INTENT_KEYSPACE;
+        let deletes = (self.written_intent.iter()).map(|key| (space, key.clone()));
         let call = IoCall::Delete(deletes.collect());
         Some(self.call(CompleteUploadState::RetireIntent, call))
     }
@@ -434,7 +434,7 @@ impl CompleteUploadOperation {
             return self.delete_upload_records();
         };
         self.new_blob = false;
-        let row = (BLOB_LOCATIONS_KEYSPACE.to_string(), key.to_bytes().into());
+        let row = (BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into());
         self.call(
             CompleteUploadState::DropStagedLocation,
             IoCall::Delete(vec![row]),
@@ -465,7 +465,7 @@ impl CompleteUploadOperation {
             return self.write_head(existing.as_ref(), version_id);
         };
         let page = IoCall::Page {
-            space: DELETE_TRAIL_KEYSPACE.to_string(),
+            space: DELETE_TRAIL_KEYSPACE,
             after: scan.after(&prefix),
             prefix,
             limit: TRAIL_PAGE,
@@ -505,7 +505,7 @@ impl CompleteUploadOperation {
             return Some(self.call(CompleteUploadState::ReadReaders, page));
         }
         let rule = (
-            BACKEND_IMPORT_KEYSPACE.to_string(),
+            BACKEND_IMPORT_KEYSPACE,
             import_key(group_id, target.import_id),
         );
         let reads = std::iter::once(rule).chain(self.shared_rows()).collect();
@@ -535,7 +535,7 @@ impl CompleteUploadOperation {
     }
 
     /// The records other rules sharing the folder would keep of the composed path.
-    fn shared_rows(&self) -> Vec<(String, Key)> {
+    fn shared_rows(&self) -> Vec<(&'static str, Key)> {
         let (Some(target), Some(written)) = (self.plain.as_ref(), self.composed_location.as_ref())
         else {
             return Vec::new();
@@ -545,8 +545,7 @@ impl CompleteUploadOperation {
             .shared
             .iter()
             .map(|import_id| object_key(*import_id, path));
-        rows.map(|key| (IMPORTED_OBJECT_KEYSPACE.to_string(), key))
-            .collect()
+        rows.map(|key| (IMPORTED_OBJECT_KEYSPACE, key)).collect()
     }
 
     /// The rule must exist, and no other rule sharing the folder may hold the path.
@@ -568,7 +567,7 @@ impl CompleteUploadOperation {
         &self,
         rule_exists: bool,
         release: Ulid,
-    ) -> Result<Vec<(String, Key, Value)>, aruna_core::errors::ConversionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, aruna_core::errors::ConversionError> {
         let (Some(written), Some(output), Some(version_id)) = (
             self.composed_location.as_ref(),
             self.final_location.as_ref(),
@@ -708,7 +707,7 @@ mod tests {
         IoResult::Child(ChildOutcome::new(result))
     }
 
-    fn written(turn: &Turn) -> &[(String, Key, Value)] {
+    fn written(turn: &Turn) -> &[(&'static str, Key, Value)] {
         match turn {
             Ok(Next::Call(IoCall::Write(rows))) => rows,
             other => panic!("expected a write, got {other:?}"),
@@ -722,14 +721,14 @@ mod tests {
         }
     }
 
-    fn record_writes(exists: bool, committed: Option<Ulid>) -> Vec<(String, Key, Value)> {
+    fn record_writes(exists: bool, committed: Option<Ulid>) -> Vec<(&'static str, Key, Value)> {
         recorded(exists, committed).1
     }
 
     fn recorded(
         exists: bool,
         committed: Option<Ulid>,
-    ) -> (CompleteUploadOperation, Vec<(String, Key, Value)>) {
+    ) -> (CompleteUploadOperation, Vec<(&'static str, Key, Value)>) {
         let mut operation = operation("{dir}{name}");
         operation.compose_blob().unwrap();
         operation.plain_version = Some("v1".to_string());
@@ -761,7 +760,7 @@ mod tests {
     fn finalize_writes(
         operation: &mut CompleteUploadOperation,
         exists: bool,
-    ) -> Vec<(String, Key, Value)> {
+    ) -> Vec<(&'static str, Key, Value)> {
         operation.state = CompleteUploadState::DeleteUploadRecords;
         let turn = operation.next(IoResult::Done);
         let turn = fence_read(operation, turn, exists, None);
@@ -777,7 +776,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Page { space, .. })) = &turn else {
             return turn;
         };
-        assert_eq!(space, BACKEND_IMPORT_KEYSPACE);
+        assert_eq!(*space, BACKEND_IMPORT_KEYSPACE);
         let rows = readers
             .iter()
             .map(|rule| (rule.key(), rule.to_bytes().unwrap().into()))
@@ -837,10 +836,10 @@ mod tests {
         assert_eq!(turn.err(), Some(BlobError::PathTaken.into()));
     }
 
-    fn count(writes: &[(String, Key, Value)], keyspace: &str) -> usize {
+    fn count(writes: &[(&'static str, Key, Value)], keyspace: &str) -> usize {
         writes
             .iter()
-            .filter(|(key_space, _, _)| key_space == keyspace)
+            .filter(|(key_space, _, _)| *key_space == keyspace)
             .count()
     }
 
@@ -868,7 +867,7 @@ mod tests {
         assert_eq!(state, CompleteUploadState::CloseInventory);
         assert!(matches!(
             turn,
-            Ok(Next::Call(IoCall::Page { ref space, .. }))
+            Ok(Next::Call(IoCall::Page { space, .. }))
                 if space == aruna_core::keyspaces::RANGE_INDEX_KEYSPACE
         ));
     }
@@ -904,7 +903,7 @@ mod tests {
         let turn = operation.next(values(vec![None]));
         assert!(matches!(
             turn,
-            Ok(Next::Call(IoCall::Page { ref space, .. })) if space == DELETE_TRAIL_KEYSPACE
+            Ok(Next::Call(IoCall::Page { space, .. })) if space == DELETE_TRAIL_KEYSPACE
         ));
         operation.next(page(Vec::new())).unwrap();
         let turn = operation.next(page(Vec::new()));
@@ -1517,7 +1516,7 @@ mod tests {
             .unwrap();
         let release = writes
             .iter()
-            .find(|(space, ..)| space == BLOB_CLEANUP_KEYSPACE)
+            .find(|(space, ..)| *space == BLOB_CLEANUP_KEYSPACE)
             .map(|(_, _, value)| BlobCleanupWork::from_bytes(value).unwrap());
         let Some(BlobCleanupWork::ReleaseRenamed {
             location, version, ..

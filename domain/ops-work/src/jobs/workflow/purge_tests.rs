@@ -325,7 +325,7 @@ fn first_guards_kept() {
     let mut page = turn(run_at(prefix_scope(), guards_phase()));
     page.first().unwrap();
     page.next(versions(vec![version("a")], None)).unwrap();
-    let guard = ("space".to_string(), Key::from(vec![1]), None);
+    let guard = ("space", Key::from(vec![1]), None);
     let pins = child(Ok::<_, PinnedError>((vec![false], vec![guard.clone()])));
     let end = ended(page.next(pins));
     assert_eq!(end.run.guards, Some(vec![guard]));

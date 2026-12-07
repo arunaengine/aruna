@@ -106,10 +106,10 @@ impl CreateSourceOperation {
         }
     }
 
-    fn source_row(&self) -> (String, Key) {
+    fn source_row(&self) -> (&'static str, Key) {
         let source_id = source_id(self.input.connector_id, &self.input.namespace);
         (
-            HARVEST_SOURCE_KEYSPACE.to_string(),
+            HARVEST_SOURCE_KEYSPACE,
             source_key(self.input.group_id, source_id),
         )
     }
@@ -169,7 +169,7 @@ impl CreateSourceOperation {
             self.input.created_by,
         );
         let (keyspace, key) = self.source_row();
-        let row = (keyspace.clone(), key.clone(), source.to_bytes()?.into());
+        let row = (keyspace, key.clone(), source.to_bytes()?.into());
         let write = write_group_new(self.input.group_id, vec![row], None, (keyspace, key));
         self.source = Some(source);
         self.stage = Stage::Write;
@@ -188,7 +188,7 @@ impl Operation for CreateSourceOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, CreateSourceError> {
         self.normalize()?;
         let connector = (
-            CONNECTOR_INDEX_KEYSPACE.to_string(),
+            CONNECTOR_INDEX_KEYSPACE,
             connector_key(self.input.group_id, self.input.connector_id),
         );
         Ok(Next::Call(IoCall::Read(vec![connector, self.source_row()])))

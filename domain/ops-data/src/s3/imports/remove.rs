@@ -85,14 +85,8 @@ impl DropRule {
         }
         // A 1:1 link may be the only storage its bucket has.
         let reads = vec![
-            (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(rule.backend_id),
-            ),
-            (
-                S3_BUCKET_KEYSPACE.to_string(),
-                rule.bucket.as_bytes().to_vec().into(),
-            ),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(rule.backend_id)),
+            (S3_BUCKET_KEYSPACE, rule.bucket.as_bytes().to_vec().into()),
         ];
         self.call(DropStep::Storage, IoCall::Read(reads))
     }
@@ -113,7 +107,7 @@ impl DropRule {
     /// A link ends with its bucket: one version row is enough to refuse.
     fn check_files(&mut self) -> DropTurn {
         let page = IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
             after: None,
             limit: 1,
@@ -128,7 +122,7 @@ impl DropRule {
         let key = import_key(self.group_id, self.import_id);
         // The discovery rules go with the rule.
         let deletes = [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]
-            .map(|key_space| (key_space.to_string(), key.clone()))
+            .map(|key_space| (key_space, key.clone()))
             .to_vec();
         self.call(DropStep::Delete, IoCall::Delete(deletes))
     }
@@ -139,7 +133,7 @@ impl DropRule {
             cleanup: None,
         };
         let row = (
-            IMPORT_REMOVAL_KEYSPACE.to_string(),
+            IMPORT_REMOVAL_KEYSPACE,
             mark_key(self.import_id),
             mark.to_bytes()?.into(),
         );
@@ -154,7 +148,7 @@ impl Operation for DropRule {
     fn first(&mut self) -> DropTurn {
         let key = import_key(self.group_id, self.import_id);
         let reads = vec![
-            (BACKEND_IMPORT_KEYSPACE.to_string(), key),
+            (BACKEND_IMPORT_KEYSPACE, key),
             group_fence_key(self.group_id),
         ];
         self.call(DropStep::Rule, IoCall::Read(reads))
@@ -208,10 +202,7 @@ impl SettleProvider {
     }
 
     fn delete_mark(&mut self) -> SettleTurn {
-        let mark = (
-            IMPORT_REMOVAL_KEYSPACE.to_string(),
-            mark_key(self.import_id),
-        );
+        let mark = (IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
         self.call(SettleStep::Unmark, IoCall::Delete(vec![mark]))
     }
 
@@ -294,7 +285,7 @@ pub struct RemoveImportOperation {
     /// The rows go first, then the write intents.
     space: &'static str,
     /// The intent rows that go once their settlements are queued.
-    pending: Vec<(String, Key)>,
+    pending: Vec<(&'static str, Key)>,
     claims_queued: bool,
 }
 
@@ -328,7 +319,7 @@ impl RemoveImportOperation {
 
     fn scan(&mut self) -> RemoveTurn {
         let page = IoCall::Page {
-            space: self.space.to_string(),
+            space: self.space,
             prefix: object_prefix(self.import_id),
             after: None,
             limit: DELETE_PAGE,
@@ -359,11 +350,7 @@ impl RemoveImportOperation {
         let mut writes = Vec::new();
         for (tag, work) in works.into_iter().enumerate() {
             let key = [&id[..], &[tag as u8]].concat().into();
-            writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
-                key,
-                work.to_bytes()?.into(),
-            ));
+            writes.push((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()));
         }
         self.call(RemoveState::QueueClaims, IoCall::Write(writes))
     }
@@ -377,10 +364,7 @@ impl RemoveImportOperation {
             });
             return self.call(RemoveState::DropProvider, drop.into());
         }
-        let mark = (
-            IMPORT_REMOVAL_KEYSPACE.to_string(),
-            mark_key(self.import_id),
-        );
+        let mark = (IMPORT_REMOVAL_KEYSPACE, mark_key(self.import_id));
         self.call(RemoveState::Unmark, IoCall::Delete(vec![mark]))
     }
 
@@ -404,10 +388,7 @@ impl RemoveImportOperation {
             true => self.settlements(&rows)?,
             false => Vec::new(),
         };
-        let deletes: Vec<_> = rows
-            .into_iter()
-            .map(|(key, _)| (self.space.to_string(), key))
-            .collect();
+        let deletes: Vec<_> = rows.into_iter().map(|(key, _)| (self.space, key)).collect();
         if settle.is_empty() {
             return self.purge_rows(deletes);
         }
@@ -415,7 +396,7 @@ impl RemoveImportOperation {
         self.call(RemoveState::QueueMoves, IoCall::Write(settle))
     }
 
-    fn purge_rows(&mut self, deletes: Vec<(String, Key)>) -> RemoveTurn {
+    fn purge_rows(&mut self, deletes: Vec<(&'static str, Key)>) -> RemoveTurn {
         self.call(RemoveState::Purge, IoCall::Delete(deletes))
     }
 
@@ -423,7 +404,7 @@ impl RemoveImportOperation {
     fn settlements(
         &self,
         rows: &[(Key, Value)],
-    ) -> Result<Vec<(String, Key, Value)>, ImportRuleError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, ImportRuleError> {
         let mut writes = Vec::new();
         for (key, value) in rows {
             let intent = WriteIntent::from_bytes(value)?;
@@ -434,11 +415,7 @@ impl RemoveImportOperation {
                 version: VersionKey::new(bucket, &intent.key, intent.version_id),
                 intents: vec![(key.to_vec(), intent)],
             };
-            writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
-                key.clone(),
-                work.to_bytes()?.into(),
-            ));
+            writes.push((BLOB_CLEANUP_KEYSPACE, key.clone(), work.to_bytes()?.into()));
         }
         Ok(writes)
     }
@@ -546,9 +523,7 @@ mod tests {
         loop {
             match operation.next(page(0)) {
                 Ok(Next::Call(IoCall::Page { space, .. })) => {
-                    assert!(
-                        [IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE].contains(&space.as_str())
-                    );
+                    assert!([IMPORT_INTENT_KEYSPACE, IMPORT_PATTERN_KEYSPACE].contains(&space));
                 }
                 Ok(Next::Call(IoCall::Write(writes))) => {
                     let works: Vec<_> = (writes.iter())
@@ -650,7 +625,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Delete(deletes))) = drop.next(page(0)) else {
             panic!("expected the rule delete");
         };
-        let spaces: Vec<_> = deletes.iter().map(|(space, _)| space.as_str()).collect();
+        let spaces: Vec<_> = deletes.iter().map(|(space, _)| *space).collect();
         assert_eq!(spaces, [BACKEND_IMPORT_KEYSPACE, IMPORT_DISCOVERY_KEYSPACE]);
         // The mark commits with the rule deletion, before any row goes.
         let Ok(Next::Call(IoCall::Write(writes))) = drop.next(IoResult::Done) else {
@@ -802,11 +777,7 @@ mod tests {
         let mut writes = record_writes(&deleting()).unwrap();
         let mark_key: Key = import_id.to_bytes().to_vec().into();
         let mark_value: Value = marked(Some(cleanup())).into();
-        writes.push((
-            IMPORT_REMOVAL_KEYSPACE.to_string(),
-            mark_key.clone(),
-            mark_value,
-        ));
+        writes.push((IMPORT_REMOVAL_KEYSPACE, mark_key.clone(), mark_value));
         let write = StorageEffect::BatchWrite {
             writes,
             txn_id: None,
@@ -815,9 +786,9 @@ mod tests {
         // Without a reachable storage the bucket stays; the next run finds mark and fence.
         let result = drive(RemoveImportOperation::resume(import_id), &context).await;
         assert!(result.is_err());
-        let read = |key_space: &str, key: Key| {
+        let read = |key_space: &'static str, key: Key| {
             let effect = StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 txn_id: None,
             };
@@ -879,17 +850,17 @@ mod tests {
         let uploaded_key = intent_key(import_id, "raw/a.csv", uploaded.version_id);
         let writes = vec![
             (
-                IMPORT_REMOVAL_KEYSPACE.to_string(),
+                IMPORT_REMOVAL_KEYSPACE,
                 import_id.to_bytes().to_vec().into(),
                 marked(None).into(),
             ),
             (
-                IMPORT_INTENT_KEYSPACE.to_string(),
+                IMPORT_INTENT_KEYSPACE,
                 moved_key.clone(),
                 moved.to_bytes().unwrap().into(),
             ),
             (
-                IMPORT_INTENT_KEYSPACE.to_string(),
+                IMPORT_INTENT_KEYSPACE,
                 uploaded_key.clone(),
                 uploaded.to_bytes().unwrap().into(),
             ),
@@ -902,9 +873,9 @@ mod tests {
         drive(RemoveImportOperation::resume(import_id), &context)
             .await
             .unwrap();
-        let read = |key_space: &str, key: Key| {
+        let read = |key_space: &'static str, key: Key| {
             let effect = StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 txn_id: None,
             };

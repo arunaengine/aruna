@@ -1301,7 +1301,7 @@ mod tests {
         };
         storage
             .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
                 key: config.realm_id.as_bytes().to_vec().into(),
                 value: realm.to_bytes(&actor).expect("realm bytes").into(),
                 txn_id: None,
@@ -1316,7 +1316,7 @@ mod tests {
         // A corrupt realm config row also refuses startup instead of silently bypassing the check.
         storage
             .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
                 key: config.realm_id.as_bytes().to_vec().into(),
                 value: b"corrupt-realm-config".to_vec().into(),
                 txn_id: None,

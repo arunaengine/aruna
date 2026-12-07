@@ -23,7 +23,7 @@ use aruna_core::user::id::UserId;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-pub type Row = (String, Key, Value);
+pub type Row = (&'static str, Key, Value);
 
 /// The `group_encrypted_buckets` key of a bucket: group id, then bucket name.
 pub fn group_bucket_key(group_id: GroupId, bucket: &str) -> Key {
@@ -37,11 +37,7 @@ pub fn audit_row(
     record: &aruna_core::structs::storage::key_audit::BucketAuditRecord,
 ) -> Result<Row, ConversionError> {
     let value = record.to_bytes()?;
-    Ok((
-        BUCKET_AUDIT_KEYSPACE.to_string(),
-        record.key().into(),
-        value.into(),
-    ))
+    Ok((BUCKET_AUDIT_KEYSPACE, record.key().into(), value.into()))
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -74,16 +70,10 @@ pub(crate) fn authority_keys(
 ) -> Vec<(KeySpace, Key)> {
     let key: Key = bucket.as_bytes().to_vec().into();
     vec![
-        (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-        (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key),
-        (
-            AUTH_KEYSPACE.to_string(),
-            realm_id.as_bytes().to_vec().into(),
-        ),
-        (
-            AUTH_KEYSPACE.to_string(),
-            group_id.to_bytes().to_vec().into(),
-        ),
+        (S3_BUCKET_KEYSPACE, key.clone()),
+        (BUCKET_ENCRYPTION_KEYSPACE, key),
+        (AUTH_KEYSPACE, realm_id.as_bytes().to_vec().into()),
+        (AUTH_KEYSPACE, group_id.to_bytes().to_vec().into()),
     ]
 }
 
@@ -141,18 +131,18 @@ pub fn parse_settings(
 
 /// Reads every row of `key_space` under `prefix` in one page, inside `txn_id`.
 /// Every row below `prefix` in one page, as a call.
-pub(crate) fn scan_call(key_space: &str, prefix: Key) -> IoCall {
+pub(crate) fn scan_call(key_space: KeySpace, prefix: Key) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix,
         after: None,
         limit: u64::MAX as usize,
     }
 }
 
-pub(crate) fn full_scan(key_space: &str, prefix: Option<Key>) -> IoCall {
+pub(crate) fn full_scan(key_space: KeySpace, prefix: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: prefix.unwrap_or_else(|| Key::from(Vec::new())),
         after: None,
         limit: u64::MAX as usize,
@@ -198,19 +188,19 @@ pub fn generation_rows(
 ) -> Result<Vec<Row>, ConversionError> {
     let mut rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             bucket.as_bytes().to_vec().into(),
             settings.to_bytes()?.into(),
         ),
         (
-            BUCKET_KEY_KEYSPACE.to_string(),
+            BUCKET_KEY_KEYSPACE,
             record.key.key().into(),
             record.to_bytes()?.into(),
         ),
     ];
     for copy in copies {
         rows.push((
-            KEY_COPY_KEYSPACE.to_string(),
+            KEY_COPY_KEYSPACE,
             copy.key().into(),
             copy.to_bytes()?.into(),
         ));
@@ -221,7 +211,7 @@ pub fn generation_rows(
     for mut grant in explicit.filter_map(|holder| holder.grant.clone()) {
         grant.state = GrantState::Ready;
         rows.push((
-            BUCKET_HOLDER_KEYSPACE.to_string(),
+            BUCKET_HOLDER_KEYSPACE,
             grant.key().into(),
             grant.to_bytes()?.into(),
         ));
@@ -373,7 +363,7 @@ mod tests {
         let settings = BucketEncryption::default();
         let record = BucketKeyRecord::new(reference, Ulid::from_bytes([8; 16]), [4; 32], 1);
         let rows = generation_rows("bucket", &settings, &record, &copies, &report).unwrap();
-        let spaces: Vec<_> = rows.iter().map(|(space, _, _)| space.as_str()).collect();
+        let spaces: Vec<_> = rows.iter().map(|(space, _, _)| *space).collect();
         assert_eq!(
             spaces[..2],
             [BUCKET_ENCRYPTION_KEYSPACE, BUCKET_KEY_KEYSPACE]
@@ -381,7 +371,7 @@ mod tests {
         assert_eq!(spaces[2..5], [KEY_COPY_KEYSPACE; 3]);
         let (space, key, value) = &rows[5];
         assert_eq!(
-            (space.as_str(), key.as_ref()),
+            (*space, key.as_ref()),
             (BUCKET_HOLDER_KEYSPACE, &grant.key()[..])
         );
         assert_eq!(

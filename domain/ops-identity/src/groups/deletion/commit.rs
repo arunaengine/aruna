@@ -172,7 +172,7 @@ struct CommitWrite {
     event: Option<AdminDocumentEvent>,
     config: Option<RealmConfigDocument>,
     reducer: Option<AdminDocumentState>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     membership: MembershipFence,
     fence: WriteFence,
     stage: Stage,
@@ -384,12 +384,9 @@ impl CommitWrite {
             }
             let entry = GroupStorageSecret::vault_entry(record.backend_id);
             self.deletes.extend([
-                (
-                    STORAGE_BACKEND_KEYSPACE.to_string(),
-                    backend_key(record.backend_id),
-                ),
-                (BACKEND_INDEX_KEYSPACE.to_string(), key),
-                (NODE_VAULT_KEYSPACE.to_string(), entry.key().into()),
+                (STORAGE_BACKEND_KEYSPACE, backend_key(record.backend_id)),
+                (BACKEND_INDEX_KEYSPACE, key),
+                (NODE_VAULT_KEYSPACE, entry.key().into()),
             ]);
         }
         if !self.backends.done() {
@@ -413,7 +410,7 @@ impl CommitWrite {
 fn trail_drop(
     group_id: ulid::Ulid,
     row: ulid::Ulid,
-) -> Result<(String, Key, Value), GroupDeletionError> {
+) -> Result<(&'static str, Key, Value), GroupDeletionError> {
     let work = aruna_core::structs::storage::blob::BlobCleanupWork::DropTrail {
         group_id,
         bucket: None,
@@ -422,7 +419,7 @@ fn trail_drop(
     let value = work
         .to_bytes()
         .map_err(|error| GroupDeletionError::Invalid(error.to_string()))?;
-    let space = aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string();
+    let space = aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE;
     Ok((space, row.to_bytes().to_vec().into(), value.into()))
 }
 
@@ -448,27 +445,15 @@ impl Operation for CommitWrite {
             group_id: plan.group_id,
         };
         Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
+            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
+            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
             (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                plan.group_id.to_bytes().into(),
-            ),
-            (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                plan.cancelled_key().into(),
-            ),
-            (GROUP_KEYSPACE.to_string(), plan.group_id.to_bytes().into()),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&reducer),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 plan.realm_id.as_bytes().to_vec().into(),
             ),
-            (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                MembershipFence::key(plan.realm_id),
-            ),
+            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
         ])))
     }
 

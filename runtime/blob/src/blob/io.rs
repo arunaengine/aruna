@@ -1014,7 +1014,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 value,
                 txn_id: None,
@@ -1086,7 +1086,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: key.to_bytes().into(),
                 txn_id: None,
             }))
@@ -1135,12 +1135,12 @@ impl BlobHandler {
         let archive = ArchiveKey::of(location);
         let reads = [
             StorageEffect::Read {
-                key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+                key_space: PENDING_LOCATION_KEYSPACE,
                 key: archive.to_bytes().into(),
                 txn_id: None,
             },
             StorageEffect::Iter {
-                key_space: COPY_OWNER_KEYSPACE.to_string(),
+                key_space: COPY_OWNER_KEYSPACE,
                 prefix: Some(CopyOwner::prefix(&archive).into()),
                 start: None,
                 limit: 1,
@@ -2220,7 +2220,7 @@ impl BlobHandler {
             self.io_timeout(),
             self.storage
                 .send_effect(Effect::Storage(StorageEffect::Iter {
-                    key_space: aruna_core::keyspaces::HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                    key_space: aruna_core::keyspaces::HIDDEN_RESERVATION_KEYSPACE,
                     prefix: None,
                     start: start_after.map(|key| IterStart::After(key.into())),
                     limit: HIDDEN_LIST_PAGE,

@@ -37,15 +37,15 @@ impl From<IoError> for ShareStoreError {
 }
 
 /// The rows of one link record and its owner index row.
-pub fn save_rows(link: &ShareLink) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+pub fn save_rows(link: &ShareLink) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     Ok(vec![
         (
-            SHARE_LINK_KEYSPACE.to_string(),
+            SHARE_LINK_KEYSPACE,
             link.id.to_bytes().to_vec().into(),
             link.to_bytes()?.into(),
         ),
         (
-            SHARE_OWNER_KEYSPACE.to_string(),
+            SHARE_OWNER_KEYSPACE,
             owner_key(&link.created_by, link.id).into(),
             Vec::new().into(),
         ),
@@ -125,7 +125,7 @@ impl ListSharesOperation {
     fn page(&mut self) -> Next<Vec<ShareLink>> {
         self.reading = false;
         Next::Call(IoCall::Page {
-            space: SHARE_OWNER_KEYSPACE.to_string(),
+            space: SHARE_OWNER_KEYSPACE,
             prefix: self.owner.to_storage_key().into(),
             after: self.next.clone(),
             limit: LIST_PAGE.min(self.limit.saturating_sub(self.links.len())),
@@ -139,7 +139,7 @@ impl ListSharesOperation {
         for (key, _) in values {
             match key.get(prefix..) {
                 Some(id) if id.len() == 16 => {
-                    reads.push((SHARE_LINK_KEYSPACE.to_string(), id.to_vec().into()));
+                    reads.push((SHARE_LINK_KEYSPACE, id.to_vec().into()));
                 }
                 _ => return Err(ShareStoreError::UnexpectedEvent),
             }
@@ -199,7 +199,10 @@ impl LogShareOperation {
         }
     }
 
-    fn writes(&self, uses: Option<&[u8]>) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+    fn writes(
+        &self,
+        uses: Option<&[u8]>,
+    ) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
         let mut counted = uses
             .map(ShareUses::from_bytes)
             .transpose()?
@@ -207,12 +210,12 @@ impl LogShareOperation {
         counted.record(&self.event);
         Ok(vec![
             (
-                SHARE_EVENT_KEYSPACE.to_string(),
+                SHARE_EVENT_KEYSPACE,
                 event_key(self.share_id, self.entry_id).into(),
                 self.event.to_bytes()?.into(),
             ),
             (
-                SHARE_USE_KEYSPACE.to_string(),
+                SHARE_USE_KEYSPACE,
                 self.share_id.to_bytes().to_vec().into(),
                 counted.to_bytes()?.into(),
             ),
@@ -268,12 +271,7 @@ impl Operation for ReadUsesOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ShareStoreError> {
         let reads = (self.ids.iter())
-            .map(|id| {
-                (
-                    SHARE_USE_KEYSPACE.to_string(),
-                    id.to_bytes().to_vec().into(),
-                )
-            })
+            .map(|id| (SHARE_USE_KEYSPACE, id.to_bytes().to_vec().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -333,7 +331,7 @@ impl Operation for ShareEventsOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ShareStoreError> {
         Ok(Next::Call(IoCall::Page {
-            space: SHARE_EVENT_KEYSPACE.to_string(),
+            space: SHARE_EVENT_KEYSPACE,
             prefix: self.share_id.to_bytes().to_vec().into(),
             after: (self.after).map(|after| event_key(self.share_id, after).into()),
             limit: self.limit,

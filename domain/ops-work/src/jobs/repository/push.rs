@@ -29,9 +29,9 @@ use crate::jobs::store::mutation_error::JobMutationError;
 use aruna_core::jobs::JobRunOutcome;
 
 /// The row of an export job's checkpoint.
-fn checkpoint_row(job_id: JobId) -> (String, aruna_core::types::Key) {
+fn checkpoint_row(job_id: JobId) -> (&'static str, aruna_core::types::Key) {
     (
-        JOB_STATE_KEYSPACE.to_string(),
+        JOB_STATE_KEYSPACE,
         ByteView::from(job_id.to_bytes().to_vec()),
     )
 }

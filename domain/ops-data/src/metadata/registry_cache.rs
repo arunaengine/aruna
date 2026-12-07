@@ -79,7 +79,7 @@ impl RegistryFillOperation {
         self.stage = Some(FillStage::Registry);
         let limit = (REGISTRY_CANDIDATE_LIMIT.saturating_sub(self.records.len())).saturating_add(1);
         Ok(Next::Call(IoCall::Page {
-            space: METADATA_INDEX_KEYSPACE.to_string(),
+            space: METADATA_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit,

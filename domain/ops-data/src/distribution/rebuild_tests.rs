@@ -58,7 +58,7 @@ async fn repairs_drift() {
     }
     let txn_id = begin(&handle).await;
     let drift = StorageEffect::AddCounters {
-        key_space: RANGE_COUNTER_KEYSPACE.to_string(),
+        key_space: RANGE_COUNTER_KEYSPACE,
         deltas: vec![(generation_key(set(), range_id(), 1).into(), exact(5, 99))],
         txn_id,
     };

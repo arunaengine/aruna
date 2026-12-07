@@ -226,9 +226,9 @@ impl CaptureRun {
     }
 }
 
-fn run_row(run: &PolicyBulkRun) -> Result<(String, Key, Value), ConversionError> {
+fn run_row(run: &PolicyBulkRun) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        BULK_RUN_KEYSPACE.to_string(),
+        BULK_RUN_KEYSPACE,
         PolicyBulkRun::key(run.operation_id)?.into(),
         run.to_bytes()?.into(),
     ))
@@ -241,11 +241,11 @@ impl Operation for CaptureRun {
     fn first(&mut self) -> CaptureTurn {
         let reads = vec![
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 Key::from(self.bucket.as_bytes().to_vec()),
             ),
             (
-                BULK_RUN_KEYSPACE.to_string(),
+                BULK_RUN_KEYSPACE,
                 Key::from(PolicyBulkRun::key(self.operation_id)?),
             ),
         ];
@@ -492,7 +492,7 @@ impl PolicyBulkOperation {
 
     fn scan_heads(&mut self) -> BulkTurn {
         let page = IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: BlobHeadKey::bucket_prefix(&self.config.bucket)?.into(),
             after: self.config.start_after.clone(),
             limit: self.config.limit.clamp(1, BULK_PAGE_LIMIT),
@@ -514,10 +514,7 @@ impl PolicyBulkOperation {
             }
             let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
             let version_key = VersionKey::new(&self.config.bucket, &head.key, pointer.version_id);
-            reads.push((
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                Key::from(version_key.to_bytes()?),
-            ));
+            reads.push((BLOB_VERSIONS_KEYSPACE, Key::from(version_key.to_bytes()?)));
             self.candidates.push(Candidate {
                 key: head.key,
                 pointer,
@@ -595,7 +592,7 @@ impl PolicyBulkOperation {
         let mut reads = Vec::with_capacity(self.candidates.len());
         for candidate in &self.candidates {
             let key = PolicyIntentKey::new(self.config.operation_id, candidate.key.clone());
-            reads.push((BULK_INTENT_KEYSPACE.to_string(), Key::from(key.to_bytes()?)));
+            reads.push((BULK_INTENT_KEYSPACE, Key::from(key.to_bytes()?)));
         }
         self.call(BulkState::ReadIntents, IoCall::Read(reads))
     }
@@ -998,7 +995,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: BUCKET.as_bytes().to_vec().into(),
                 value: bucket.to_bytes().expect("bucket encodes").into(),
                 txn_id: None,
@@ -1116,7 +1113,7 @@ mod tests {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(BUCKET, key)
                     .to_bytes()
                     .expect("key encodes")
@@ -1135,7 +1132,7 @@ mod tests {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(BUCKET, key, version_id)
                     .to_bytes()
                     .expect("key encodes")
@@ -1158,7 +1155,7 @@ mod tests {
         let Event::Storage(StorageEvent::IterResult { values, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 prefix: Some(prefix),
                 start: None,
                 limit: 64,
@@ -1187,7 +1184,7 @@ mod tests {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: MANAGED_COPY_KEYSPACE.to_string(),
+                key_space: MANAGED_COPY_KEYSPACE,
                 key: managed_key.to_bytes().expect("key encodes").into(),
                 txn_id: None,
             })
@@ -1206,7 +1203,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: MANAGED_COPY_KEYSPACE.to_string(),
+                key_space: MANAGED_COPY_KEYSPACE,
                 key: managed_key.to_bytes().expect("key encodes").into(),
                 txn_id: None,
             })
@@ -1218,7 +1215,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: MANAGED_COPY_KEYSPACE.to_string(),
+                key_space: MANAGED_COPY_KEYSPACE,
                 key: record.key().to_bytes().expect("key encodes").into(),
                 value: record.to_bytes().expect("record encodes").into(),
                 txn_id: None,
@@ -1234,7 +1231,7 @@ mod tests {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BULK_INTENT_KEYSPACE.to_string(),
+                key_space: BULK_INTENT_KEYSPACE,
                 key: PolicyIntentKey::new(operation_id, key)
                     .to_bytes()
                     .expect("key encodes")
@@ -1420,7 +1417,7 @@ mod tests {
         }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: BUCKET.as_bytes().to_vec().into(),
                 txn_id: None,
             })
@@ -1433,7 +1430,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: BUCKET.as_bytes().to_vec().into(),
                 value: bucket.to_bytes().expect("bucket encodes").into(),
                 txn_id: None,
@@ -1491,7 +1488,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+                key_space: DISTRIBUTION_FENCE_KEYSPACE,
                 key: set_id.to_bytes().to_vec().into(),
                 value: fence.to_bytes().expect("fence encodes").into(),
                 txn_id: None,
@@ -1556,7 +1553,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: POLICY_CACHE_KEYSPACE.to_string(),
+                key_space: POLICY_CACHE_KEYSPACE,
                 key: cache_key(&policy.policy_ref()),
                 txn_id: None,
             })
@@ -1660,7 +1657,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BULK_INTENT_KEYSPACE.to_string(),
+                key_space: BULK_INTENT_KEYSPACE,
                 key: intent.key().to_bytes().expect("key encodes").into(),
                 value: intent.to_bytes().expect("intent encodes").into(),
                 txn_id: None,
@@ -1677,7 +1674,7 @@ mod tests {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(BUCKET, key, version_id)
                     .to_bytes()
                     .expect("key encodes")

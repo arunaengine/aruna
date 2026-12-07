@@ -105,7 +105,7 @@ impl ChargedRangesOperation {
             .collect();
         let keys: Vec<Vec<u8>> = keys.into_iter().collect();
         let reads = (keys.iter())
-            .map(|key| (RANGE_COUNTER_KEYSPACE.to_string(), key.clone().into()))
+            .map(|key| (RANGE_COUNTER_KEYSPACE, key.clone().into()))
             .collect();
         self.keys = Some(keys);
         Ok(IoCall::Read(reads))
@@ -132,7 +132,7 @@ impl Operation for ChargedRangesOperation {
         let reads = (self.held.iter())
             .map(|range| {
                 let key = account_key(self.set_id, *range).into();
-                (RANGE_ACCOUNT_KEYSPACE.to_string(), key)
+                (RANGE_ACCOUNT_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
@@ -323,21 +323,15 @@ mod tests {
             aruna_core::operation::TransactionMode::Write
         );
         let accounts = IoCall::Read(vec![
+            (RANGE_ACCOUNT_KEYSPACE, account_key(set(), range()).into()),
             (
-                RANGE_ACCOUNT_KEYSPACE.to_string(),
-                account_key(set(), range()).into(),
-            ),
-            (
-                RANGE_ACCOUNT_KEYSPACE.to_string(),
+                RANGE_ACCOUNT_KEYSPACE,
                 account_key(set(), Ulid::nil()).into(),
             ),
         ]);
         assert_eq!(charged.first(), Ok(Next::Call(accounts)));
         let found = IoResult::Values(vec![Some(account().to_bytes().unwrap().into()), None]);
-        let counters = IoCall::Read(vec![(
-            RANGE_COUNTER_KEYSPACE.to_string(),
-            row.clone().into(),
-        )]);
+        let counters = IoCall::Read(vec![(RANGE_COUNTER_KEYSPACE, row.clone().into())]);
         assert_eq!(charged.next(found), Ok(Next::Call(counters)));
         let rows = BTreeMap::from([(row, RangeCounters::default())]);
         let expected = (vec![(range(), account())], rows);

@@ -45,12 +45,12 @@ pub(super) fn audit_rows(
     audit_id: ulid::Ulid,
     value: Value,
     incarnation: Option<u128>,
-) -> Vec<(String, Key, Value)> {
+) -> Vec<(&'static str, Key, Value)> {
     let audit = delete_audit_key(record.group_id, audit_id).into();
-    let mut writes = vec![(DELETE_AUDIT_KEYSPACE.to_string(), audit, value.clone())];
+    let mut writes = vec![(DELETE_AUDIT_KEYSPACE, audit, value.clone())];
     if let Some(incarnation) = incarnation {
         let trail = trail_key(record, incarnation, audit_id).into();
-        writes.push((DELETE_TRAIL_KEYSPACE.to_string(), trail, value));
+        writes.push((DELETE_TRAIL_KEYSPACE, trail, value));
     }
     writes
 }
@@ -95,8 +95,8 @@ impl Operation for WriteAuditOperation {
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let key = Key::from(self.record.bucket.as_bytes().to_vec());
         Ok(Next::Call(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_CREATION_KEYSPACE, key),
         ])))
     }
 
@@ -228,7 +228,7 @@ mod operation_tests {
     }
 
     fn spaces(rows: &Rows) -> Vec<&str> {
-        rows.keys().map(|(space, _)| space.as_str()).collect()
+        rows.keys().map(|(space, _)| *space).collect()
     }
 
     // The trail row is written only while the bucket stands in the purged incarnation.
@@ -236,7 +236,7 @@ mod operation_tests {
     fn trails_standing_incarnation() {
         let id = Ulid::from_parts(3, 3);
         let standing = incarnation(None);
-        let bucket = (S3_BUCKET_KEYSPACE.to_string(), b"b".to_vec());
+        let bucket = (S3_BUCKET_KEYSPACE, b"b".to_vec());
         let operation = WriteAuditOperation::new(record(), id, Some(standing)).unwrap();
         assert_eq!(operation.transaction(), TransactionMode::Write);
         let mut rows = Rows::from([(bucket.clone(), vec![1])]);

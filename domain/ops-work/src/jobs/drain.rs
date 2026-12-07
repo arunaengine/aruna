@@ -123,7 +123,7 @@ pub struct DrainJobsOperation {
 type DrainNext = Result<Next<JobDrainResult>, DrainError>;
 
 fn drop_row(key: Key) -> IoCall {
-    let row = (SCHEDULE_INDEX_KEYSPACE.to_string(), key);
+    let row = (SCHEDULE_INDEX_KEYSPACE, key);
     IoCall::child(RowBatch::delete(vec![row]))
 }
 
@@ -1008,7 +1008,7 @@ mod tests {
         let orphan = JobId::from_bytes([9u8; 16]);
         match storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: SCHEDULE_INDEX_KEYSPACE.to_string(),
+                key_space: SCHEDULE_INDEX_KEYSPACE,
                 key: due_index_key(1, orphan),
                 value: ByteView::from(Vec::new()),
                 txn_id: None,

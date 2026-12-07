@@ -59,7 +59,7 @@ impl BackendRecordOperation {
             }
         };
         let row = (
-            COMPUTE_BACKEND_KEYSPACE.to_string(),
+            COMPUTE_BACKEND_KEYSPACE,
             self.key(),
             next.to_bytes()?.into(),
         );

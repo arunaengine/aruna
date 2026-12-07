@@ -170,8 +170,8 @@ impl UnlockIntent {
         }
         let grant = [&key.bucket_id.to_bytes()[..], &caller.to_storage_key()].concat();
         let reads = vec![
-            (BUCKET_KEY_KEYSPACE.to_string(), key.key().into()),
-            (BUCKET_HOLDER_KEYSPACE.to_string(), grant.into()),
+            (BUCKET_KEY_KEYSPACE, key.key().into()),
+            (BUCKET_HOLDER_KEYSPACE, grant.into()),
         ];
         self.call(IntentStep::ReadKey, IoCall::Read(reads))
     }
@@ -196,7 +196,7 @@ impl UnlockIntent {
         let prefix = SealedCopy::user_prefix(record.key, self.input.caller);
         self.record = Some(record);
         let page = IoCall::Page {
-            space: KEY_COPY_KEYSPACE.to_string(),
+            space: KEY_COPY_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: 1,
@@ -240,7 +240,7 @@ impl UnlockIntent {
             (AuditOutcome::Intent, event_id),
         );
         let row = (
-            BUCKET_AUDIT_KEYSPACE.to_string(),
+            BUCKET_AUDIT_KEYSPACE,
             intent.key().into(),
             intent.to_bytes()?.into(),
         );

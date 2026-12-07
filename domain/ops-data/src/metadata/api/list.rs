@@ -170,7 +170,7 @@ impl PendingRecordsOperation {
         let reads = (self.targets.iter())
             .map(|(document_id, event_id)| {
                 let key = event_log_key(*document_id, *event_id);
-                (EVENT_LOG_KEYSPACE.to_string(), key)
+                (EVENT_LOG_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))

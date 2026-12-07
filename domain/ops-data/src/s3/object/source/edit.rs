@@ -126,10 +126,10 @@ impl SourceEditOperation {
     /// Reads the bucket and the new source's connector in the edit transaction.
     fn read_guards(&mut self) -> Step {
         let bucket = ByteView::from(self.input.bucket.as_bytes().to_vec());
-        let mut reads = vec![(S3_BUCKET_KEYSPACE.to_string(), bucket)];
+        let mut reads = vec![(S3_BUCKET_KEYSPACE, bucket)];
         if let SourceChange::Add { connector, .. } = &self.input.change {
             let key = source_connector_key(connector.group_id, connector.connector_id);
-            reads.push((SOURCE_INDEX_KEYSPACE.to_string(), key));
+            reads.push((SOURCE_INDEX_KEYSPACE, key));
         }
         self.state = SourceEditState::Guards;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -165,7 +165,7 @@ impl SourceEditOperation {
         let limit = input.page;
         self.state = SourceEditState::Scan;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit,
@@ -230,11 +230,7 @@ impl SourceEditOperation {
             }
             self.result.changed += 1;
             writes.extend(connector_reference_write(&version, &version_key)?);
-            writes.push((
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                key,
-                version.to_bytes()?.into(),
-            ));
+            writes.push((BLOB_VERSIONS_KEYSPACE, key, version.to_bytes()?.into()));
         }
         if writes.is_empty() {
             return Ok(Next::Done(self.result.clone()));

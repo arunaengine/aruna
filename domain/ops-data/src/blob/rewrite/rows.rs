@@ -28,7 +28,7 @@ impl RewriteVersionOperation {
     fn rows(
         &mut self,
         existing: Option<Vec<u8>>,
-    ) -> Result<Vec<(String, Key, Value)>, RewriteError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, RewriteError> {
         let (Some(old), Some(version)) = (self.old.as_ref(), self.version.as_ref()) else {
             return Err(RewriteError::NotFinished);
         };
@@ -44,7 +44,7 @@ impl RewriteVersionOperation {
             }
             None => {
                 writes.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
+                    BLOB_LOCATIONS_KEYSPACE,
                     new.location_key()?.to_bytes().into(),
                     new.to_bytes()?.into(),
                 ));
@@ -56,11 +56,7 @@ impl RewriteVersionOperation {
         };
         if published.format.bucket_key().is_some() {
             let owner = CopyOwner::new(ArchiveKey::of(&published), self.version_key.clone());
-            writes.push((
-                COPY_OWNER_KEYSPACE.to_string(),
-                owner.key()?.into(),
-                Vec::new().into(),
-            ));
+            writes.push((COPY_OWNER_KEYSPACE, owner.key()?.into(), Vec::new().into()));
         }
         let (envelope, added) = self.envelope_writes(&published, &version.metadata)?;
         writes.extend(envelope);
@@ -76,13 +72,13 @@ impl RewriteVersionOperation {
                 ..copy.clone()
             };
             writes.push((
-                MANAGED_COPY_KEYSPACE.to_string(),
+                MANAGED_COPY_KEYSPACE,
                 copy.key().to_bytes()?.into(),
                 copy.to_bytes()?.into(),
             ));
         }
         writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             self.version_key.to_bytes()?.into(),
             moved.to_bytes()?.into(),
         ));
@@ -90,7 +86,7 @@ impl RewriteVersionOperation {
         if !self.rekey {
             let cleanup = cleanup_key(&self.version_key.bucket, &old_key.to_bytes());
             writes.push((
-                TRANSITION_CLEANUP_KEYSPACE.to_string(),
+                TRANSITION_CLEANUP_KEYSPACE,
                 cleanup.into(),
                 Vec::new().into(),
             ));
@@ -101,7 +97,7 @@ impl RewriteVersionOperation {
             enqueued_at: self.now,
         };
         writes.push((
-            BLOB_RECLAIM_KEYSPACE.to_string(),
+            BLOB_RECLAIM_KEYSPACE,
             candidate.to_bytes().into(),
             enqueued.to_bytes()?.into(),
         ));
@@ -119,7 +115,7 @@ impl RewriteVersionOperation {
         };
         let owner = CopyOwner::new(ArchiveKey::of(old), self.version_key.clone()).key()?;
         self.state = RewriteState::DropOwner;
-        let delete = (COPY_OWNER_KEYSPACE.to_string(), owner.into());
+        let delete = (COPY_OWNER_KEYSPACE, owner.into());
         Ok(Next::Call(IoCall::Delete(vec![delete])))
     }
 

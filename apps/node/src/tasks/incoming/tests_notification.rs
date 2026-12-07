@@ -21,7 +21,7 @@ async fn outbox_rows(
     storage: &aruna_storage::storage::handle::StorageHandle,
 ) -> Vec<(Key, ByteView)> {
     let read = StorageEffect::Iter {
-        key_space: aruna_core::keyspaces::NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::NOTIFICATION_OUTBOX_KEYSPACE,
         prefix: None,
         start: None,
         limit: 1024,
@@ -333,7 +333,7 @@ async fn read_inbox_records(
 ) -> Vec<NotificationRecord> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            key_space: NOTIFICATION_INBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1024,
@@ -415,7 +415,7 @@ async fn device_skips_holders() {
     };
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: config.to_bytes(&actor).expect("config bytes").into(),
             txn_id: None,
@@ -432,7 +432,7 @@ async fn device_skips_holders() {
 
     let timer = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: ByteView::from(
                 postcard::to_allocvec(&TaskKey::RefreshBlobHolders).expect("timer key"),
             ),

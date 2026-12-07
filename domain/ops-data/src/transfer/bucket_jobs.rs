@@ -269,7 +269,7 @@ impl Operation for ActiveJobOperation {
 
     fn first(&mut self) -> JobTurn {
         let key: Key = self.bucket.as_bytes().to_vec().into();
-        let reads = SPACES.map(|space| (space.to_string(), key.clone())).into();
+        let reads = SPACES.map(|space| (space, key.clone())).into();
         self.call(JobStep::Rows, IoCall::Read(reads))
     }
 

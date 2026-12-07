@@ -96,7 +96,7 @@ impl ListUploadsOperation {
             return Err(ListUploadsError::ScanBudgetExceeded);
         }
         Ok(Next::Call(IoCall::Page {
-            space: UPLOAD_KEYSPACE.to_string(),
+            space: UPLOAD_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.scan_cursor.take(),
             limit: self.scan_round_limit.min(remaining),

@@ -36,14 +36,14 @@ pub(crate) fn new_firing_rows(
     let mut rows = vec![
         firing_row(firing)?,
         (
-            AUTOMATION_RUNS_KEYSPACE.to_string(),
+            AUTOMATION_RUNS_KEYSPACE,
             index_key(firing.firing_id),
             auto_bytes.clone(),
         ),
     ];
     if firing.state.is_active() {
         rows.push((
-            AUTOMATION_RUNS_KEYSPACE.to_string(),
+            AUTOMATION_RUNS_KEYSPACE,
             active_key(firing.firing_id),
             auto_bytes,
         ));
@@ -393,7 +393,7 @@ impl AdmitFiringOp {
             AdmitSource::Manual | AdmitSource::Replay { .. } => {}
             AdmitSource::Journal { source, .. } => {
                 writes.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
+                    AUTOMATIONS_KEYSPACE,
                     seen_key(auto.automation_id, source),
                     ByteView::from(self.now_ms.to_be_bytes().to_vec()),
                 ));
@@ -430,39 +430,27 @@ impl Operation for AdmitFiringOp {
         self.step = AdmitStep::Read;
         let (hour_key, day_key) = self.rate_keys.clone();
         let mut reads = vec![
-            (AUTOMATIONS_KEYSPACE.to_string(), record_key(self.auto_id)),
-            (AUTOMATIONS_KEYSPACE.to_string(), hour_key),
-            (AUTOMATIONS_KEYSPACE.to_string(), day_key),
+            (AUTOMATIONS_KEYSPACE, record_key(self.auto_id)),
+            (AUTOMATIONS_KEYSPACE, hour_key),
+            (AUTOMATIONS_KEYSPACE, day_key),
         ];
         match &self.source {
             AdmitSource::Manual => {}
             AdmitSource::Journal { source, .. } => {
-                reads.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
-                    seen_key(self.auto_id, source),
-                ));
+                reads.push((AUTOMATIONS_KEYSPACE, seen_key(self.auto_id, source)));
                 if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE.to_string(), applet_key(*applet_id)));
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
                 }
             }
             AdmitSource::Replay { event_id } => {
-                reads.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
-                    replay_key(self.auto_id, *event_id),
-                ));
-                reads.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
-                    kept_key(self.auto_id, *event_id),
-                ));
+                reads.push((AUTOMATIONS_KEYSPACE, replay_key(self.auto_id, *event_id)));
+                reads.push((AUTOMATIONS_KEYSPACE, kept_key(self.auto_id, *event_id)));
                 if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE.to_string(), applet_key(*applet_id)));
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
                 }
             }
             AdmitSource::Schedule => {
-                reads.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
-                    schedule_cursor_key(self.auto_id),
-                ));
+                reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.auto_id)));
             }
         }
         Ok(Next::Call(IoCall::Read(reads)))
@@ -489,7 +477,7 @@ impl Operation for AdmitFiringOp {
                 {
                     self.step = AdmitStep::LoadExisting;
                     return Ok(Next::Call(IoCall::Read(vec![(
-                        AUTOMATION_RUNS_KEYSPACE.to_string(),
+                        AUTOMATION_RUNS_KEYSPACE,
                         firing_key(self.auto_id, existing_id),
                     )])));
                 }
@@ -674,7 +662,7 @@ impl Operation for AdmitFiringOp {
                 let mut writes = new_firing_rows(&firing)?;
                 for (key, next_val) in counters {
                     writes.push((
-                        AUTOMATIONS_KEYSPACE.to_string(),
+                        AUTOMATIONS_KEYSPACE,
                         key,
                         Value::from(next_val.to_be_bytes().to_vec()),
                     ));
@@ -684,19 +672,19 @@ impl Operation for AdmitFiringOp {
                     AdmitSource::Manual => {}
                     AdmitSource::Journal { source, .. } => {
                         writes.push((
-                            AUTOMATIONS_KEYSPACE.to_string(),
+                            AUTOMATIONS_KEYSPACE,
                             seen_key(auto.automation_id, source),
                             ByteView::from(self.now_ms.to_be_bytes().to_vec()),
                         ));
                     }
                     AdmitSource::Replay { event_id } => {
                         writes.push((
-                            AUTOMATIONS_KEYSPACE.to_string(),
+                            AUTOMATIONS_KEYSPACE,
                             replay_key(auto.automation_id, *event_id),
                             replay_value(firing.firing_id, self.now_ms),
                         ));
                         deletes.push((
-                            AUTOMATIONS_KEYSPACE.to_string(),
+                            AUTOMATIONS_KEYSPACE,
                             kept_key(auto.automation_id, *event_id),
                         ));
                     }

@@ -422,7 +422,7 @@ pub(crate) async fn add_user(context: &DriverContext, user_id: UserId) -> TestRe
         attributes: Default::default(),
     };
     let row = (
-        aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+        aruna_core::keyspaces::USER_KEYSPACE,
         user_id.to_bytes().into(),
         postcard::to_allocvec(&user)?.into(),
     );

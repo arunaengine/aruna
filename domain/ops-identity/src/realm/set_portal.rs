@@ -253,7 +253,7 @@ impl PortalWrite {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -389,7 +389,7 @@ mod tests {
         }
     }
 
-    async fn write(ctx: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+    async fn write(ctx: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
         aruna_runner::testing::write_value(&ctx.storage_handle, key_space, key, value).await;
     }
 

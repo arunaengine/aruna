@@ -431,11 +431,11 @@ mod tests {
 
     async fn read(
         context: &DriverContext,
-        key_space: &str,
+        key_space: &'static str,
         key: &[u8],
     ) -> Option<byteview::ByteView> {
         let read = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         };

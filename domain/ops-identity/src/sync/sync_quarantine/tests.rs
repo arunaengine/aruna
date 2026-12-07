@@ -85,7 +85,7 @@ pub(super) fn usage_bytes(usage: SyncQuarantineUsage) -> Value {
     quarantine_usage_entry(usage).unwrap().2
 }
 
-async fn write_rows(ctx: &DriverContext, writes: Vec<(String, Key, Value)>) {
+async fn write_rows(ctx: &DriverContext, writes: Vec<(&'static str, Key, Value)>) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::BatchWrite {

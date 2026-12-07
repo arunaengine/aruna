@@ -213,13 +213,13 @@ pub(crate) mod tests {
         };
         let row = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == ID_MAPPING_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == ID_MAPPING_KEYSPACE)
             .map(|(_, _, value)| PersistentIdMapping::from_bytes(value).unwrap())
             .unwrap();
         assert!(row.secondary_identifiers.contains(&doi()));
         assert_eq!(row.revision.occurred_at_ms, 51);
         assert!(writes.iter().any(|(keyspace, key, value)| {
-            keyspace == SECONDARY_ID_KEYSPACE
+            *keyspace == SECONDARY_ID_KEYSPACE
                 && key.as_ref() == doi().index_key(document_id)
                 && value.as_ref() == document_id.to_bytes()
         }));

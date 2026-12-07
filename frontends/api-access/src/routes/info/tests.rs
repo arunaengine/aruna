@@ -284,7 +284,7 @@ async fn admin_reports_storage() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "missing".to_string(),
+            key_space: "missing",
             key: b"key".to_vec().into(),
             txn_id: Some(ulid::Ulid::generate()),
         })
@@ -320,7 +320,7 @@ async fn seed_usage_state(state: &Arc<ServerState>) {
     // This node's live local total.
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: global_shard_key(0).into(),
             value: aruna_core::structs::storage::usage::UsageCounters {
                 buckets: 2,
@@ -336,7 +336,7 @@ async fn seed_usage_state(state: &Arc<ServerState>) {
     let remote = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: usage_global_key(remote).into(),
             value: NodeUsageSnapshot {
                 node_id: remote,
@@ -679,7 +679,7 @@ async fn deny_path(state: &ServerState, path: &str) {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -1532,7 +1532,7 @@ async fn anonymous_realm_overview() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: GROUP_KEYSPACE.to_string(),
+            key_space: GROUP_KEYSPACE,
             key: group.group_id.to_bytes().to_vec().into(),
             value: group.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -1627,7 +1627,7 @@ async fn management_urls_follow() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_INFO_KEYSPACE.to_string(),
+            key_space: NODE_INFO_KEYSPACE,
             key: node_info_key(node_id).into(),
             value: document.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1717,7 +1717,7 @@ async fn realm_node_details() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_INFO_KEYSPACE.to_string(),
+            key_space: NODE_INFO_KEYSPACE,
             key: node_info_key(node_id).into(),
             value: document.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1953,7 +1953,7 @@ async fn unresolved_peer_unknown() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -2406,7 +2406,7 @@ async fn owner_names_device() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -2486,7 +2486,7 @@ async fn visitor_realm_totals() {
     ];
     for (key_space, key, value) in rows {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,

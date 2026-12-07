@@ -215,7 +215,7 @@ async fn seed_realm_config(
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*actor.realm_id.as_bytes()).into(),
             value: config.to_bytes(actor)?.into(),
             txn_id: None,

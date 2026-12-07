@@ -285,7 +285,7 @@ fn record_for(
 }
 
 /// `rows` as a call whose failure reaches the action as an answer.
-fn write_call(rows: Vec<(String, Key, aruna_core::types::Value)>) -> IoCall {
+fn write_call(rows: Vec<(&'static str, Key, aruna_core::types::Value)>) -> IoCall {
     outside_call(IoCall::Write(rows))
 }
 
@@ -441,7 +441,7 @@ impl EntryActionOperation {
     fn cleared_rows(
         &self,
         cleared: &SyncBase,
-    ) -> Result<Vec<(String, Key, aruna_core::types::Value)>, ActionError> {
+    ) -> Result<Vec<(&'static str, Key, aruna_core::types::Value)>, ActionError> {
         let record = self.record.as_ref().ok_or(IoError::Unfinished)?;
         let unavailable = |_| ActionError::Unavailable;
         Ok(vec![

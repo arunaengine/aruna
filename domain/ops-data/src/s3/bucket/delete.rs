@@ -113,14 +113,14 @@ pub struct DeleteBucketOperation {
     /// The incarnation of the bucket, whose delete trail goes with it.
     incarnation: u128,
     usage_update: Option<UsageCounterUpdate>,
-    relationship_deletes: Vec<(String, Key)>,
+    relationship_deletes: Vec<(&'static str, Key)>,
     relationships: Vec<SyncRelationship>,
     /// Stable id of an encrypted bucket, whose key rows go with it.
     bucket_id: Option<ulid::Ulid>,
     key_spaces: Vec<&'static str>,
-    key_deletes: Vec<(String, Key)>,
+    key_deletes: Vec<(&'static str, Key)>,
     /// Namespace markers and retirement rows, so a bucket created again starts without them.
-    table_deletes: Vec<(String, Key)>,
+    table_deletes: Vec<(&'static str, Key)>,
     /// Rules that link this bucket whole to a provider bucket; they go with it.
     links: Vec<BackendImport>,
     /// A set deletion deletes only the member bucket of this binding.
@@ -186,12 +186,12 @@ impl DeleteBucketOperation {
     fn page(
         &mut self,
         state: DeleteBucketState,
-        space: &str,
+        space: &'static str,
         prefix: impl Into<Key>,
         (after, limit): (Option<Key>, usize),
     ) -> Turn {
         let page = IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: prefix.into(),
             after,
             limit,
@@ -280,7 +280,7 @@ impl DeleteBucketOperation {
                 let mismatch = "sync relationship key does not match payload".to_string();
                 return Err(ConversionError::FromStrError(mismatch).into());
             }
-            self.relationship_deletes.push((key_space.to_string(), key));
+            self.relationship_deletes.push((key_space, key));
             if !(self.relationships.iter()).any(|existing| existing.id == relationship.id) {
                 self.relationships.push(relationship);
             }
@@ -333,11 +333,10 @@ impl DeleteBucketOperation {
                 let record = BucketKeyRecord::from_bytes(value.as_ref())?;
                 let entries = record.vault_entry.into_iter();
                 let vault = entries.map(|id| VaultEntry::new(VaultPurpose::BucketKey, id));
-                let vault =
-                    vault.map(|entry| (NODE_VAULT_KEYSPACE.to_string(), entry.key().into()));
+                let vault = vault.map(|entry| (NODE_VAULT_KEYSPACE, entry.key().into()));
                 self.key_deletes.extend(vault);
             }
-            self.key_deletes.push((key_space.to_string(), key));
+            self.key_deletes.push((key_space, key));
         }
         if next.is_none() {
             self.key_spaces.pop();
@@ -375,7 +374,7 @@ impl DeleteBucketOperation {
         backends.dedup();
         let reads = backends.into_iter().map(|backend_id| {
             let key = aruna_ops_identity::groups::backends::backend_key(backend_id);
-            (STORAGE_BACKEND_KEYSPACE.to_string(), key)
+            (STORAGE_BACKEND_KEYSPACE, key)
         });
         self.call(
             DeleteBucketState::ReadStorages,
@@ -386,7 +385,7 @@ impl DeleteBucketOperation {
     /// Drops the links with a removal mark for their rows. A provider bucket that Aruna created
     /// on a `delete_empty` storage turns `deleting`, and its mark deletes it once it is empty.
     fn storages_read(&mut self, values: Vec<Option<Value>>) -> Turn {
-        let mut writes: Vec<(String, Key, Value)> = Vec::new();
+        let mut writes: Vec<(&'static str, Key, Value)> = Vec::new();
         let mut providers = Vec::new();
         for value in values.into_iter().flatten() {
             let mut record = GroupStorage::from_bytes(&value)?;
@@ -427,11 +426,10 @@ impl DeleteBucketOperation {
                 cleanup: cleanup.cloned(),
             };
             let value = removal.to_bytes()?;
-            writes.push((IMPORT_REMOVAL_KEYSPACE.to_string(), mark, value.into()));
+            writes.push((IMPORT_REMOVAL_KEYSPACE, mark, value.into()));
+            self.key_deletes.push((BACKEND_IMPORT_KEYSPACE, rule.key()));
             self.key_deletes
-                .push((BACKEND_IMPORT_KEYSPACE.to_string(), rule.key()));
-            self.key_deletes
-                .push((IMPORT_DISCOVERY_KEYSPACE.to_string(), rule.key()));
+                .push((IMPORT_DISCOVERY_KEYSPACE, rule.key()));
         }
         self.call(DeleteBucketState::WriteLinks, IoCall::Write(writes))
     }
@@ -456,7 +454,7 @@ impl DeleteBucketOperation {
     fn table_rows_read(&mut self, space: usize, (rows, next): PageRows) -> Turn {
         let name = TABLE_ROW_SPACES.get(space).copied();
         let name = name.ok_or(DeleteBucketError::DeleteBucketFailed)?;
-        let rows = rows.into_iter().map(|(key, _)| (name.to_string(), key));
+        let rows = rows.into_iter().map(|(key, _)| (name, key));
         self.table_deletes.extend(rows);
         match next {
             Some(after) => self.scan_table_rows(space, Some(after)),
@@ -467,38 +465,32 @@ impl DeleteBucketOperation {
     fn write_bucket_deletes(&mut self) -> Turn {
         let bucket = self.bucket.as_bytes().to_vec();
         let mut deletes = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone().into()),
+            (S3_BUCKET_KEYSPACE, bucket.clone().into()),
             // A bucket created again under this name starts without encryption.
-            (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
-                bucket.clone().into(),
-            ),
-            (RENAME_MOVE_KEYSPACE.to_string(), bucket.clone().into()),
-            (RENAME_TOTAL_KEYSPACE.to_string(), bucket.clone().into()),
-            (MIGRATION_AHEAD_KEYSPACE.to_string(), bucket.clone().into()),
-            (LINKED_JOB_KEYSPACE.to_string(), bucket.clone().into()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket.clone().into()),
+            (RENAME_MOVE_KEYSPACE, bucket.clone().into()),
+            (RENAME_TOTAL_KEYSPACE, bucket.clone().into()),
+            (MIGRATION_AHEAD_KEYSPACE, bucket.clone().into()),
+            (LINKED_JOB_KEYSPACE, bucket.clone().into()),
             // A bucket created again under this name starts without its predecessor's count.
-            (COVERAGE_COUNT_KEYSPACE.to_string(), bucket.clone().into()),
-            (COUNT_QUEUE_KEYSPACE.to_string(), bucket.clone().into()),
+            (COVERAGE_COUNT_KEYSPACE, bucket.clone().into()),
+            (COUNT_QUEUE_KEYSPACE, bucket.clone().into()),
             // A bucket created again under this name is no table bucket unless created as one.
-            (TABLE_BUCKET_KEYSPACE.to_string(), bucket.clone().into()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), bucket.into()),
-            (
-                USAGE_STATS_KEYSPACE.to_string(),
-                usage_bucket_key(&self.bucket).into(),
-            ),
+            (TABLE_BUCKET_KEYSPACE, bucket.clone().into()),
+            (BUCKET_CREATION_KEYSPACE, bucket.into()),
+            (USAGE_STATS_KEYSPACE, usage_bucket_key(&self.bucket).into()),
         ];
         if let Some(group_id) = self.group_id {
             let key = crate::s3::bucket::key::rows::group_bucket_key(group_id, &self.bucket);
-            deletes.push((GROUP_ENCRYPTED_KEYSPACE.to_string(), key));
+            deletes.push((GROUP_ENCRYPTED_KEYSPACE, key));
             let index = group_key(group_id, &self.bucket).into();
-            deletes.push((TABLE_GROUP_KEYSPACE.to_string(), index));
+            deletes.push((TABLE_GROUP_KEYSPACE, index));
         }
         if let Some(bucket_id) = self.bucket_id {
             let id: Key = bucket_id.to_bytes().to_vec().into();
-            deletes.push((ABE_DUE_KEYSPACE.to_string(), id.clone()));
-            deletes.push((ABE_REISSUE_KEYSPACE.to_string(), id.clone()));
-            deletes.push((ABE_REKEY_KEYSPACE.to_string(), id));
+            deletes.push((ABE_DUE_KEYSPACE, id.clone()));
+            deletes.push((ABE_REISSUE_KEYSPACE, id.clone()));
+            deletes.push((ABE_REKEY_KEYSPACE, id));
         }
         deletes.append(&mut self.relationship_deletes);
         deletes.append(&mut self.key_deletes);
@@ -537,7 +529,7 @@ impl DeleteBucketOperation {
             incarnation: self.incarnation,
         };
         let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
+            BLOB_CLEANUP_KEYSPACE,
             self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
             work.to_bytes()?.into(),
         );
@@ -623,8 +615,8 @@ impl Operation for DeleteBucketOperation {
     fn first(&mut self) -> Turn {
         let key: Key = self.bucket.as_bytes().into();
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_CREATION_KEYSPACE, key),
         ];
         self.call(DeleteBucketState::ReadBucket, IoCall::Read(reads))
     }
@@ -800,7 +792,11 @@ mod link_tests {
 
     /// Deletes bucket `x` linked to `team-a-x`; answers the link writes, the deletes and the
     /// calls after the commit.
-    type Deleted = (Vec<(String, Key, Value)>, Vec<(String, Key)>, Vec<IoCall>);
+    type Deleted = (
+        Vec<(&'static str, Key, Value)>,
+        Vec<(&'static str, Key)>,
+        Vec<IoCall>,
+    );
 
     fn delete(mode: &str) -> Deleted {
         let mut operation = DeleteBucketOperation::new("x".to_string());
@@ -833,7 +829,7 @@ mod link_tests {
         let [(key_space, _, value)] = trail.as_slice() else {
             panic!("expected one trail row, got {trail:?}");
         };
-        assert_eq!(key_space, BLOB_CLEANUP_KEYSPACE);
+        assert_eq!(*key_space, BLOB_CLEANUP_KEYSPACE);
         let work = BlobCleanupWork::from_bytes(value).unwrap();
         assert!(matches!(work, BlobCleanupWork::DropTrail { bucket: Some(ref b), .. } if b == "x"));
         let Ok(Next::Then { calls, .. }) = operation.next(IoResult::Done) else {
@@ -849,7 +845,7 @@ mod link_tests {
         let (_, deletes, _) = delete("keep");
         for space in [COVERAGE_COUNT_KEYSPACE, COUNT_QUEUE_KEYSPACE] {
             let dropped =
-                (deletes.iter()).any(|(key_space, key)| key_space == space && &key[..] == b"x");
+                (deletes.iter()).any(|(key_space, key)| *key_space == space && &key[..] == b"x");
             assert!(dropped, "{space} keeps the deleted bucket's row");
         }
     }
@@ -885,7 +881,7 @@ mod link_tests {
             panic!("expected one read, got {reads:?}");
         };
         assert_eq!(
-            (key_space.as_str(), key.as_ref()),
+            (*key_space, key.as_ref()),
             (AUTH_KEYSPACE, &GROUP.to_bytes()[..])
         );
         let document = Some(document.to_bytes(&actor).unwrap().into());
@@ -915,10 +911,10 @@ mod link_tests {
     }
 
     /// The provider bucket the link's removal mark still has to delete.
-    fn mark_cleanup(writes: &[(String, Key, Value)]) -> Option<ProviderCleanup> {
+    fn mark_cleanup(writes: &[(&'static str, Key, Value)]) -> Option<ProviderCleanup> {
         let (_, _, value) = writes
             .iter()
-            .find(|(space, ..)| space == IMPORT_REMOVAL_KEYSPACE)
+            .find(|(space, ..)| *space == IMPORT_REMOVAL_KEYSPACE)
             .unwrap();
         RemovalMark::from_bytes(value).unwrap().cleanup
     }
@@ -926,17 +922,17 @@ mod link_tests {
     #[test]
     fn deletes_empty_provider() {
         let (writes, deletes, calls) = delete("delete_empty");
-        assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE.to_string(), rule().key())));
-        assert!(deletes.contains(&(IMPORT_DISCOVERY_KEYSPACE.to_string(), rule().key())));
-        let marker = (RENAME_MOVE_KEYSPACE.to_string(), b"x".to_vec().into());
+        assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE, rule().key())));
+        assert!(deletes.contains(&(IMPORT_DISCOVERY_KEYSPACE, rule().key())));
+        let marker = (RENAME_MOVE_KEYSPACE, b"x".to_vec().into());
         assert!(deletes.contains(&marker));
-        let total = (RENAME_TOTAL_KEYSPACE.to_string(), b"x".to_vec().into());
+        let total = (RENAME_TOTAL_KEYSPACE, b"x".to_vec().into());
         assert!(deletes.contains(&total));
-        let job = (LINKED_JOB_KEYSPACE.to_string(), b"x".to_vec().into());
+        let job = (LINKED_JOB_KEYSPACE, b"x".to_vec().into());
         assert!(deletes.contains(&job));
         let record = writes
             .iter()
-            .find(|(space, ..)| space == STORAGE_BACKEND_KEYSPACE)
+            .find(|(space, ..)| *space == STORAGE_BACKEND_KEYSPACE)
             .map(|(_, _, value)| GroupStorage::from_bytes(value).unwrap())
             .unwrap();
         // The state fences new links until the mark deleted the bucket.
@@ -953,12 +949,12 @@ mod link_tests {
     fn keeps_provider_bucket() {
         let (writes, deletes, _) = delete("keep");
         // The link goes either way; the provider bucket and its record stay.
-        assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE.to_string(), rule().key())));
+        assert!(deletes.contains(&(BACKEND_IMPORT_KEYSPACE, rule().key())));
         let rows = writes.iter();
         assert!(
             !rows
                 .clone()
-                .any(|(space, ..)| space == STORAGE_BACKEND_KEYSPACE)
+                .any(|(space, ..)| *space == STORAGE_BACKEND_KEYSPACE)
         );
         assert_eq!(mark_cleanup(&writes), None);
     }
@@ -1025,7 +1021,7 @@ mod test {
         .unwrap();
         let counter = || {
             storage_handle.send_storage_effect(StorageEffect::Read {
-                key_space: USAGE_STATS_KEYSPACE.to_string(),
+                key_space: USAGE_STATS_KEYSPACE,
                 key: usage_bucket_key(&bucket).into(),
                 txn_id: None,
             })
@@ -1047,7 +1043,7 @@ mod test {
         assert!(value.is_none());
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.clone().into(),
                 txn_id: None,
             })
@@ -1059,7 +1055,7 @@ mod test {
         // A bucket created again under the name gets its own creation id.
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: BUCKET_CREATION_KEYSPACE.to_string(),
+                key_space: BUCKET_CREATION_KEYSPACE,
                 key: bucket.into(),
                 txn_id: None,
             })
@@ -1184,7 +1180,7 @@ mod test {
         for (key_space, key, value) in rows.clone() {
             storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: value.into(),
                     txn_id: None,
@@ -1200,7 +1196,7 @@ mod test {
         for (index, (key_space, key, _)) in rows.into_iter().enumerate() {
             let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     txn_id: None,
                 })
@@ -1249,7 +1245,7 @@ mod test {
         for (key_space, key) in rows.clone() {
             storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: vec![1].into(),
                     txn_id: None,
@@ -1264,7 +1260,7 @@ mod test {
         for (index, (key_space, key)) in rows.into_iter().enumerate() {
             let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     txn_id: None,
                 })
@@ -1334,7 +1330,7 @@ mod test {
 
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.clone().into(),
                 txn_id: None,
             })
@@ -1427,7 +1423,7 @@ mod test {
         for (key_space, key, value) in &keys {
             storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: (*key_space).to_string(),
+                    key_space,
                     key: key.clone().into(),
                     value: value.clone().into(),
                     txn_id: None,
@@ -1442,7 +1438,7 @@ mod test {
         for (key_space, key, _) in keys {
             let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     txn_id: None,
                 })
@@ -1455,7 +1451,7 @@ mod test {
         for relationship in relationships {
             let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+                    key_space: MIRROR_REPAIR_KEYSPACE,
                     key: relationship.id.to_bytes().to_vec().into(),
                     txn_id: None,
                 })
@@ -1486,7 +1482,7 @@ mod test {
         let bucket = "bucket-a".to_string();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.clone().into(),
                 value: BucketInfo {
                     group_id: Ulid::generate(),
@@ -1509,7 +1505,7 @@ mod test {
         let version_id = Ulid::generate();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(&bucket, "key").to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -1520,7 +1516,7 @@ mod test {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&bucket, "key", version_id)
                     .to_bytes()
                     .unwrap()
@@ -1556,7 +1552,7 @@ mod test {
         let bucket = "bucket-a".to_string();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.clone().into(),
                 value: BucketInfo {
                     group_id: Ulid::generate(),
@@ -1577,7 +1573,7 @@ mod test {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&bucket, "deleted-key", Ulid::generate())
                     .to_bytes()
                     .unwrap()

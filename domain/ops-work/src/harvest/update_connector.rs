@@ -88,7 +88,7 @@ impl From<IoError> for UpdateConnectorError {
 enum Stage {
     Read,
     /// The write, then the secret row removal it may need.
-    Write(Vec<(String, Key)>),
+    Write(Vec<(&'static str, Key)>),
     Delete,
 }
 
@@ -148,7 +148,7 @@ impl UpdateRepositoryOperation {
         let mut deletes = Vec::new();
         if stored && !has_secret_config {
             deletes.push((
-                CONNECTOR_SECRET_KEYSPACE.to_string(),
+                CONNECTOR_SECRET_KEYSPACE,
                 connector_secret_key(connector.connector_id),
             ));
         }
@@ -182,12 +182,12 @@ impl Operation for UpdateRepositoryOperation {
         let (group_id, connector_id) = (self.input.group_id, self.input.connector_id);
         Ok(Next::Call(IoCall::Read(vec![
             (
-                CONNECTOR_INDEX_KEYSPACE.to_string(),
+                CONNECTOR_INDEX_KEYSPACE,
                 connector_key(group_id, connector_id),
             ),
             group_fence_key(group_id),
             (
-                CONNECTOR_SECRET_KEYSPACE.to_string(),
+                CONNECTOR_SECRET_KEYSPACE,
                 connector_secret_key(connector_id),
             ),
         ])))

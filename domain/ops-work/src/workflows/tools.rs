@@ -236,7 +236,7 @@ impl Operation for StoreToolsOperation {
         let keys = (self.records.iter())
             .map(|tool| {
                 let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
-                (WORKFLOW_TOOL_KEYSPACE.to_string(), key)
+                (WORKFLOW_TOOL_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(keys)))
@@ -256,11 +256,7 @@ impl Operation for StoreToolsOperation {
         let mut rows = Vec::with_capacity(self.records.len());
         for tool in &self.records {
             let key = tool_key(&tool.tool_id, &tool.version, tool.group_id);
-            rows.push((
-                WORKFLOW_TOOL_KEYSPACE.to_string(),
-                key,
-                tool.to_bytes()?.into(),
-            ));
+            rows.push((WORKFLOW_TOOL_KEYSPACE, key, tool.to_bytes()?.into()));
         }
         self.written = true;
         Ok(Next::Call(IoCall::Write(rows)))
@@ -494,7 +490,7 @@ impl Operation for DeleteToolOperation {
         }
         let writable: Vec<_> = (copies.into_iter())
             .filter(|(_, _, access)| access.write)
-            .map(|(key, _, _)| (WORKFLOW_TOOL_KEYSPACE.to_string(), key))
+            .map(|(key, _, _)| (WORKFLOW_TOOL_KEYSPACE, key))
             .collect();
         if writable.is_empty() {
             return Err(CatalogError::Forbidden);

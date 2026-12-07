@@ -138,7 +138,7 @@ async fn save_config(node: &RecoveryNode, config: &RealmConfigDocument) {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config.to_bytes(&actor).expect("config serializes").into(),
             txn_id: None,
@@ -476,7 +476,7 @@ async fn usage_retry() {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE,
             key: aruna_core::structs::storage::usage::usage_group_key(group_id).into(),
             value: vec![0xff].into(),
             txn_id: None,

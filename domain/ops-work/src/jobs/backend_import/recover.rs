@@ -248,7 +248,7 @@ impl RecoverOperation {
         let note = ListingNote {
             guards: vec![
                 rule_guard(rule)?,
-                (BLOB_VERSIONS_KEYSPACE.to_string(), version_key, Some(value)),
+                (BLOB_VERSIONS_KEYSPACE, version_key, Some(value)),
             ],
             retired,
             ..ListingNote::default()
@@ -293,7 +293,7 @@ impl RecoverOperation {
         let mut guards = vec![
             rule_guard(rule)?,
             (
-                IMPORTED_OBJECT_KEYSPACE.to_string(),
+                IMPORTED_OBJECT_KEYSPACE,
                 object_key(rule.import_id, &self.object.key),
                 self.stored.clone(),
             ),
@@ -304,7 +304,7 @@ impl RecoverOperation {
         // The intent that named the file must still read as chosen: one the write marked
         // refused meanwhile fails the publication, which is skipped.
         if let (Some((intent_key, _)), Some(row)) = (&identity.intent, &identity.intent_row) {
-            let space = IMPORT_INTENT_KEYSPACE.to_string();
+            let space = IMPORT_INTENT_KEYSPACE;
             guards.push((space, intent_key.clone(), Some(row.clone())));
         }
         // Older history joins below a head; a newer file becomes the head. A conditional write

@@ -74,7 +74,7 @@ fn cors_row(
     let mut bucket_info = BucketInfo::from_bytes(bytes)?;
     bucket_info.cors_configuration = config;
     let row = (
-        S3_BUCKET_KEYSPACE.to_string(),
+        S3_BUCKET_KEYSPACE,
         bucket.as_bytes().to_vec().into(),
         bucket_info.to_bytes()?.into(),
     );
@@ -271,7 +271,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.as_bytes().to_vec().into(),
                 value: info.to_bytes().unwrap().into(),
                 txn_id: Some(txn_id),
@@ -295,7 +295,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.as_bytes().to_vec().into(),
                 txn_id: None,
             })

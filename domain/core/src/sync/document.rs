@@ -492,7 +492,7 @@ pub fn applied_sync_entry(
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     let key = Key::from(applied.id.to_bytes().to_vec());
     let value = Value::from(applied.to_bytes()?);
-    Ok((APPLIED_SYNC_KEYSPACE.to_string(), key, value))
+    Ok((APPLIED_SYNC_KEYSPACE, key, value))
 }
 
 /// The counter row of the order `document_id`'s queued follow-ups were accepted in.

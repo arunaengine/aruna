@@ -145,10 +145,10 @@ impl CopyEnvelopeOperation {
         let version = self.version.to_bytes().map_err(|_| AbeError::Context)?;
         let bucket = self.version.bucket.as_bytes().to_vec();
         let mut reads = vec![
-            (ABE_COPY_KEYSPACE.to_string(), row.into()),
-            (BLOB_VERSIONS_KEYSPACE.to_string(), version.into()),
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone().into()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket.into()),
+            (ABE_COPY_KEYSPACE, row.into()),
+            (BLOB_VERSIONS_KEYSPACE, version.into()),
+            (S3_BUCKET_KEYSPACE, bucket.clone().into()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket.into()),
         ];
         reads.extend(abe_reads(self.key()));
         self.state = State::Check;
@@ -296,7 +296,7 @@ impl Operation for CopyEnvelopeOperation {
                 let row =
                     copy_row(self.key().bucket_id, &self.version).map_err(|_| AbeError::Context)?;
                 self.state = State::Delete;
-                let delete = (ABE_COPY_KEYSPACE.to_string(), row.into());
+                let delete = (ABE_COPY_KEYSPACE, row.into());
                 Ok(Next::Call(IoCall::Delete(vec![delete])))
             }
             State::Delete => {

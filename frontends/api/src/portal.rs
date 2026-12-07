@@ -840,7 +840,7 @@ mod tests {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -859,7 +859,7 @@ mod tests {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -1074,7 +1074,7 @@ mod tests {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -1108,7 +1108,7 @@ mod tests {
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,

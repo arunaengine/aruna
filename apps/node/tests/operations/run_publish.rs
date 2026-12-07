@@ -351,7 +351,7 @@ async fn crate_stays_local() -> TestResult<()> {
     };
     storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             txn_id: None,
         })
@@ -367,7 +367,7 @@ async fn crate_stays_local() -> TestResult<()> {
     // Pruning the job record leaves the local crate readable by its owner.
     storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: aruna_core::keyspaces::JOB_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::JOB_KEYSPACE,
             key: aruna_core::structs::execution::job::local::job_record_key(job_id),
             txn_id: None,
         })
@@ -493,7 +493,7 @@ async fn crate_redrive_links() -> TestResult<()> {
     .await?;
     storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: RUN_LINK_KEYSPACE.to_string(),
+            key_space: RUN_LINK_KEYSPACE,
             key: run_crate_key(job_id),
             txn_id: None,
         })
@@ -607,7 +607,7 @@ async fn publishes_local_workflow() -> TestResult<()> {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: WORKFLOW_RUN_KEYSPACE.to_owned(),
+            key_space: WORKFLOW_RUN_KEYSPACE,
             key: run_key(run_id),
             value: record.to_bytes()?.into(),
             txn_id: None,

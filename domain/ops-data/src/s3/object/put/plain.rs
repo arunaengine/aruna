@@ -42,9 +42,9 @@ pub(super) struct PlainWrite {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ImportRows {
     import_id: Ulid,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     /// Values the transaction must still read, or the write fails with `HeadChanged`.
-    guards: Vec<(String, Key, Option<Value>)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
     /// Write intents the committed version makes obsolete.
     retired: Vec<Key>,
 }
@@ -378,14 +378,18 @@ impl PutObjectOperation {
                 PutObjectError::BlobWriteFailed(BlobError::PathTaken)
             });
         }
-        let space = IMPORT_INTENT_KEYSPACE.to_string();
-        let deletes = (self.written_intent.iter()).map(|key| (space.clone(), key.clone()));
+        let space = IMPORT_INTENT_KEYSPACE;
+        let deletes = (self.written_intent.iter()).map(|key| (space, key.clone()));
         let call = IoCall::Delete(deletes.collect());
         self.call(PutObjectState::DropIntent, call)
     }
 
     /// Rows committed with the version only while the import rule `import_id` exists.
-    pub fn with_import_rows(mut self, import_id: Ulid, writes: Vec<(String, Key, Value)>) -> Self {
+    pub fn with_import_rows(
+        mut self,
+        import_id: Ulid,
+        writes: Vec<(&'static str, Key, Value)>,
+    ) -> Self {
         let guards = Vec::new();
         self.import_rows = Some(ImportRows {
             import_id,
@@ -405,14 +409,13 @@ impl PutObjectOperation {
     }
 
     /// The intents of this write and its import rows, gone once the version commits.
-    fn retired_intents(&self) -> Vec<(String, Key)> {
+    fn retired_intents(&self) -> Vec<(&'static str, Key)> {
         let rows = self
             .import_rows
             .iter()
             .flat_map(|rows| rows.retired.clone());
         let keys = rows.chain(self.written_intent.iter().cloned());
-        keys.map(|key| (IMPORT_INTENT_KEYSPACE.to_string(), key))
-            .collect()
+        keys.map(|key| (IMPORT_INTENT_KEYSPACE, key)).collect()
     }
 
     /// The import rows are written; the obsolete intents go in the same transaction.
@@ -432,7 +435,7 @@ impl PutObjectOperation {
     }
 
     /// Values the version transaction must still read before it writes the import rows.
-    pub fn with_import_guards(mut self, guards: Vec<(String, Key, Option<Value>)>) -> Self {
+    pub fn with_import_guards(mut self, guards: Vec<(&'static str, Key, Option<Value>)>) -> Self {
         if let Some(rows) = self.import_rows.as_mut() {
             rows.guards = guards;
         }
@@ -441,7 +444,7 @@ impl PutObjectOperation {
 
     /// Values the version transaction reads with the rule: the import guards, and for a
     /// listed write the records other rules sharing the folder would keep of the written path.
-    fn fence_guards(&self) -> Vec<(String, Key, Option<Value>)> {
+    fn fence_guards(&self) -> Vec<(&'static str, Key, Option<Value>)> {
         let mut guards = self
             .import_rows
             .as_ref()
@@ -451,7 +454,7 @@ impl PutObjectOperation {
             let path = &written.backend_path;
             guards.extend(plain.target.shared.iter().map(|import_id| {
                 let key = object_key(*import_id, path);
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), key, None)
+                (IMPORTED_OBJECT_KEYSPACE, key, None)
             }));
         }
         guards
@@ -476,7 +479,7 @@ impl PutObjectOperation {
         if self.rule_exists.is_none()
             && let Some(key) = self.rule_fence()
         {
-            let rule = (BACKEND_IMPORT_KEYSPACE.to_string(), key);
+            let rule = (BACKEND_IMPORT_KEYSPACE, key);
             let guards = self.fence_guards();
             let guards = guards.into_iter().map(|(space, key, _)| (space, key));
             let reads = std::iter::once(rule).chain(guards).collect();
@@ -500,7 +503,7 @@ impl PutObjectOperation {
             }
             let rows = rows.writes.iter();
             writes.extend(
-                rows.filter(|(space, ..)| fresh || space != BACKEND_VERSION_KEYSPACE)
+                rows.filter(|(space, ..)| fresh || *space != BACKEND_VERSION_KEYSPACE)
                     .cloned(),
             );
         }
@@ -619,7 +622,10 @@ pub struct PlainRecord<'a> {
 impl PlainRecord<'_> {
     /// The backend version lets older versions read their own bytes after an overwrite; the
     /// import row, written only while the rule exists, keeps its importer from importing them.
-    pub fn writes(&self, rule_exists: bool) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+    pub fn writes(
+        &self,
+        rule_exists: bool,
+    ) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
         let mut writes: Vec<_> = self
             .version
             .map(|version| version_row(self.written, version))
@@ -633,11 +639,7 @@ impl PlainRecord<'_> {
                 self.etag.map(str::to_string),
             );
             let row_key = object_key(self.target.import_id, &self.written.backend_path);
-            writes.push((
-                IMPORTED_OBJECT_KEYSPACE.to_string(),
-                row_key,
-                row.to_bytes()?.into(),
-            ));
+            writes.push((IMPORTED_OBJECT_KEYSPACE, row_key, row.to_bytes()?.into()));
         }
         Ok(writes)
     }
@@ -657,23 +659,19 @@ pub fn intent_keys(import_id: Ulid, path: &str, id: Ulid, if_not_exists: bool) -
 pub fn intent_rows(
     keys: &[Key],
     intent: &WriteIntent,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let value: Value = intent.to_bytes()?.into();
-    let space = IMPORT_INTENT_KEYSPACE.to_string();
+    let space = IMPORT_INTENT_KEYSPACE;
     Ok(keys
         .iter()
-        .map(|key| (space.clone(), key.clone(), value.clone()))
+        .map(|key| (space, key.clone(), value.clone()))
         .collect())
 }
 
 /// Pins a plain object to the backend version it was written as.
-pub fn version_row(written: &BackendLocation, version: &str) -> (String, Key, Value) {
+pub fn version_row(written: &BackendLocation, version: &str) -> (&'static str, Key, Value) {
     let value = version.as_bytes().to_vec().into();
-    (
-        BACKEND_VERSION_KEYSPACE.to_string(),
-        version_key(written.ulid),
-        value,
-    )
+    (BACKEND_VERSION_KEYSPACE, version_key(written.ulid), value)
 }
 
 #[cfg(test)]
@@ -843,7 +841,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Page { space, .. })) = &turn else {
             return Some(turn);
         };
-        if space != BACKEND_IMPORT_KEYSPACE {
+        if *space != BACKEND_IMPORT_KEYSPACE {
             return Some(turn);
         }
         let rows = readers
@@ -931,7 +929,7 @@ mod tests {
             let mut operation = operation(DEFAULT_PATTERN)
                 .with_import_rows(Ulid::from_bytes([4u8; 16]), Vec::new())
                 .with_import_guards(vec![(
-                    IMPORTED_OBJECT_KEYSPACE.to_string(),
+                    IMPORTED_OBJECT_KEYSPACE,
                     Key::from(vec![1u8]),
                     Some(Value::from(vec![2u8])),
                 )]);
@@ -1041,10 +1039,10 @@ mod tests {
         else {
             panic!("expected the backend version and the import row")
         };
-        assert_eq!(version_space, BACKEND_VERSION_KEYSPACE);
+        assert_eq!(*version_space, BACKEND_VERSION_KEYSPACE);
         assert_eq!(*version_row, version_key(id));
         assert_eq!(version.as_ref(), b"v1");
-        assert_eq!(row_space, IMPORTED_OBJECT_KEYSPACE);
+        assert_eq!(*row_space, IMPORTED_OBJECT_KEYSPACE);
         assert_eq!(
             *row_key,
             object_key(Ulid::from_bytes([4u8; 16]), "raw/x/one.csv")
@@ -1066,7 +1064,7 @@ mod tests {
         let [(row_space, row_key, _)] = writes.as_slice() else {
             panic!("expected only the import row, got {writes:?}")
         };
-        assert_eq!(row_space, IMPORTED_OBJECT_KEYSPACE);
+        assert_eq!(*row_space, IMPORTED_OBJECT_KEYSPACE);
         assert_eq!(
             *row_key,
             object_key(Ulid::from_bytes([4u8; 16]), "raw/x/one.csv")
@@ -1092,8 +1090,8 @@ mod tests {
             panic!("expected the intent delete, got {turn:?}")
         };
         // Both paths the write could have taken lose their intent.
-        let space = IMPORT_INTENT_KEYSPACE.to_string();
-        let expected: Vec<_> = keys.into_iter().map(|key| (space.clone(), key)).collect();
+        let space = IMPORT_INTENT_KEYSPACE;
+        let expected: Vec<_> = keys.into_iter().map(|key| (space, key)).collect();
         assert_eq!(deletes, expected);
         let turn = put.next(IoResult::Done);
         assert!(matches!(turn, Ok(Next::Then { .. })), "{turn:?}");
@@ -1103,7 +1101,7 @@ mod tests {
     fn fences_import_rows() {
         let import_id = Ulid::from_bytes([4u8; 16]);
         let row_written = (
-            IMPORTED_OBJECT_KEYSPACE.to_string(),
+            IMPORTED_OBJECT_KEYSPACE,
             Key::from(vec![1u8]),
             Value::from(vec![2u8]),
         );
@@ -1128,7 +1126,7 @@ mod tests {
     #[test]
     fn drops_deduplicated_version() {
         let version_written = (
-            BACKEND_VERSION_KEYSPACE.to_string(),
+            BACKEND_VERSION_KEYSPACE,
             version_key(Ulid::from_parts(5, 5)),
             Value::from(b"v1".to_vec()),
         );
@@ -1148,7 +1146,7 @@ mod tests {
         // Dedup keeps an older location, so the new one gets no version row.
         let turn = rows(Ulid::from_parts(6, 6));
         let mut versions = written(&turn).iter();
-        assert!(versions.all(|(space, ..)| space != BACKEND_VERSION_KEYSPACE));
+        assert!(versions.all(|(space, ..)| *space != BACKEND_VERSION_KEYSPACE));
     }
 
     #[test]
@@ -1451,7 +1449,7 @@ mod tests {
         let turn = put.next(row(None));
         assert!(matches!(
             turn,
-            Ok(Next::Call(IoCall::Page { ref space, .. })) if space == DELETE_TRAIL_KEYSPACE
+            Ok(Next::Call(IoCall::Page { space, .. })) if space == DELETE_TRAIL_KEYSPACE
         ));
         let page = || IoResult::Page {
             rows: Vec::new(),

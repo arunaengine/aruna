@@ -21,7 +21,7 @@ fn key(text: &str) -> ByteView {
 async fn put(handle: &StorageHandle, keys: &[&str], txn_id: Option<Ulid>) {
     let writes = keys
         .iter()
-        .map(|name| (SPACE.to_string(), key(name), key("value")))
+        .map(|name| (SPACE, key(name), key("value")))
         .collect();
     let event = handle
         .send_storage_effect(StorageEffect::BatchWrite { writes, txn_id })
@@ -41,7 +41,7 @@ async fn read(
 ) -> (Vec<String>, Option<String>) {
     let event = handle
         .send_storage_effect(StorageEffect::IterRange {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             start,
             end,
             limit: budget.0,

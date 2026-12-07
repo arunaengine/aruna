@@ -73,7 +73,7 @@ pub(crate) fn page_rows(
         let value = postcard::to_allocvec(page)
             .map_err(|error| PageReadError::Storage(error.to_string()))?;
         writes.push((
-            INPUT_PAGE_KEYSPACE.to_string(),
+            INPUT_PAGE_KEYSPACE,
             page_key(submission, &digest),
             value.into(),
         ));

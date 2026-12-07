@@ -105,7 +105,7 @@ async fn seed_receipt(ctx: &DriverContext, family: &Family, launch: &LaunchInten
     let event = ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: FAMILY_RECORD_KEYSPACE.to_string(),
+            key_space: FAMILY_RECORD_KEYSPACE,
             key: record_key(&envelope.key()),
             value: Value::from(to_bytes(&envelope).expect("record encodes").as_slice()),
             txn_id: None,
@@ -159,7 +159,7 @@ async fn advertise(ctx: &DriverContext, document: &NodeInfoDocument) {
     let event = ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: NODE_INFO_KEYSPACE.to_string(),
+            key_space: NODE_INFO_KEYSPACE,
             key: Key::from(node_info_key(document.node_id)),
             value: Value::from(document.to_bytes().expect("document validates").as_slice()),
             txn_id: None,
@@ -233,7 +233,7 @@ async fn cancellation_read_required() {
             let event = driver
                 .storage_handle
                 .send_effect(Effect::Storage(StorageEffect::Write {
-                    key_space: FAMILY_RECORD_KEYSPACE.to_string(),
+                    key_space: FAMILY_RECORD_KEYSPACE,
                     key,
                     value: Value::from([0xffu8; 16].as_slice()),
                     txn_id: None,

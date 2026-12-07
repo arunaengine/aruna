@@ -308,7 +308,7 @@ impl SuccessorMint {
         }
     }
 
-    fn read(&mut self, state: MintState, space: &str, key: impl Into<Key>) -> Step {
+    fn read(&mut self, state: MintState, space: &'static str, key: impl Into<Key>) -> Step {
         self.state = state;
         Ok(Some(read_row(space, key)))
     }
@@ -355,7 +355,7 @@ impl SuccessorMint {
     fn read_head(&mut self) -> Step {
         let key = self.plan.context.head_key().to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            (BLOB_HEAD_KEYSPACE, key.into()),
             crate::s3::watch_entry(&self.plan.context.bucket, &self.plan.context.key)?,
         ];
         self.state = MintState::ReadHead;
@@ -382,11 +382,8 @@ impl SuccessorMint {
         // The destination bucket and the local subject, so the commit re-checks both.
         let bucket = self.plan.context.bucket.as_bytes();
         Ok(Some(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.into()),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (S3_BUCKET_KEYSPACE, bucket.into()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ])))
     }
 
@@ -497,7 +494,7 @@ impl SuccessorMint {
         let scope = version_scope(&self.plan.version_key(self.plan.expected_head.version_id))?;
         self.state = MintState::ScanCopies;
         Ok(Some(IoCall::Page {
-            space: MANAGED_COPY_KEYSPACE.to_string(),
+            space: MANAGED_COPY_KEYSPACE,
             prefix: scope,
             after: None,
             limit: COPY_PAGE_LIMIT,
@@ -561,7 +558,7 @@ impl SuccessorMint {
         let mut record = intent.clone();
         record.outcome = PolicyIntentOutcome::Blocked(reason);
         let writes = vec![(
-            BULK_INTENT_KEYSPACE.to_string(),
+            BULK_INTENT_KEYSPACE,
             Key::from(record.key().to_bytes()?),
             Value::from(record.to_bytes()?),
         )];
@@ -599,22 +596,22 @@ impl SuccessorMint {
             next.generation,
             self.epoch,
         );
-        let mut writes: Vec<(String, Key, Value)> = Vec::with_capacity(7);
+        let mut writes: Vec<(&'static str, Key, Value)> = Vec::with_capacity(7);
         let version_key = self.plan.version_key(version_id);
         writes.extend(connector_reference_write(&successor, &version_key)?);
         writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             successor.to_bytes()?.into(),
         ));
         // The expected pointer makes this transaction advance exactly one generation.
         writes.push((
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             self.plan.context.head_key().to_bytes()?.into(),
             next.to_bytes()?.into(),
         ));
         writes.push((
-            POLICY_MUTATION_KEYSPACE.to_string(),
+            POLICY_MUTATION_KEYSPACE,
             PolicyMutationRecord::key(self.plan.mutation_id)?.into(),
             PolicyMutationRecord {
                 mutation_id: self.plan.mutation_id,
@@ -632,7 +629,7 @@ impl SuccessorMint {
                 .copied()
                 .ok_or(SuccessorError::VersionMissing)?;
             writes.push((
-                PATHS_INDEX_KEYSPACE.to_string(),
+                PATHS_INDEX_KEYSPACE,
                 self.plan
                     .context
                     .path_index_key(hash, version_id)
@@ -672,7 +669,7 @@ impl SuccessorMint {
                 materialized: location.is_some(),
             };
             writes.push((
-                BULK_INTENT_KEYSPACE.to_string(),
+                BULK_INTENT_KEYSPACE,
                 receipt.key().to_bytes()?.into(),
                 receipt.to_bytes()?.into(),
             ));
@@ -1264,7 +1261,7 @@ mod pure_tests {
         }
     }
 
-    fn batch_writes(call: IoCall) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    fn batch_writes(call: IoCall) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
         let IoCall::Write(writes) = call else {
             panic!("expected a batch write");
         };
@@ -1719,19 +1716,19 @@ mod pure_tests {
         let effect = first_effect(mint.step_calls(copies(vec![row])).expect("scan decides"));
         let writes = batch_writes(effect);
 
-        let spaces: Vec<&str> = writes.iter().map(|(space, ..)| space.as_str()).collect();
+        let spaces: Vec<&str> = writes.iter().map(|(space, ..)| *space).collect();
         assert!(spaces.contains(&BLOB_VERSIONS_KEYSPACE));
         assert!(spaces.contains(&BLOB_HEAD_KEYSPACE));
         assert!(spaces.contains(&MANAGED_COPY_KEYSPACE));
         let (_, _, value) = writes
             .iter()
-            .find(|(space, ..)| space == BLOB_VERSIONS_KEYSPACE)
+            .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE)
             .expect("successor write");
         let successor = BlobVersion::from_bytes(value).expect("successor decodes");
         assert_eq!(successor.placement_policies, vec![policy.policy_ref()]);
         let (_, _, value) = writes
             .iter()
-            .find(|(space, ..)| space == BLOB_HEAD_KEYSPACE)
+            .find(|(space, ..)| *space == BLOB_HEAD_KEYSPACE)
             .expect("head write");
         let pointer = CurrentVersionPointer::from_bytes(value).expect("pointer decodes");
         assert_eq!(pointer.version_id, mint.plan.successor_version_id);
@@ -1915,7 +1912,7 @@ mod pure_tests {
         assert!(
             writes
                 .iter()
-                .all(|(space, ..)| space != MANAGED_COPY_KEYSPACE)
+                .all(|(space, ..)| *space != MANAGED_COPY_KEYSPACE)
         );
         assert_eq!(
             mint.outcome(),

@@ -648,32 +648,32 @@ mod tests {
         let alias = HashIndex::new(hash, version_id, realm_id, group_id, node_id, BUCKET, KEY);
         let writes = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 realm_id.as_bytes().to_vec().into(),
                 config.to_bytes(&actor).unwrap().into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 realm_id.as_bytes().to_vec().into(),
                 realm_auth.to_bytes(&actor).unwrap().into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 group_id.to_bytes().to_vec().into(),
                 group_auth.to_bytes(&actor).unwrap().into(),
             ),
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().to_vec().into(),
                 group.to_bytes(&actor).unwrap().into(),
             ),
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 BUCKET.as_bytes().to_vec().into(),
                 bucket.to_bytes().unwrap().into(),
             ),
             (
-                PATHS_INDEX_KEYSPACE.to_string(),
+                PATHS_INDEX_KEYSPACE,
                 alias.to_bytes().unwrap().into(),
                 Vec::new().into(),
             ),
@@ -816,7 +816,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: PATHS_INDEX_KEYSPACE.to_string(),
+                key_space: PATHS_INDEX_KEYSPACE,
                 key: alias.to_bytes().unwrap().into(),
                 value: Vec::<u8>::new().into(),
                 txn_id: None,
@@ -852,7 +852,7 @@ mod tests {
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: GROUP_KEYSPACE.to_string(),
+                key_space: GROUP_KEYSPACE,
                 key: Ulid::from_bytes([63; 16]).to_bytes().into(),
                 txn_id: None,
             })

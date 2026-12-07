@@ -717,7 +717,7 @@ pub struct RunTaskOperation {
 }
 
 type TaskNext = Result<Next<HostRpcResult>, CatalogError>;
-type ManifestWrites = Vec<(String, Key, ByteView)>;
+type ManifestWrites = Vec<(&'static str, Key, ByteView)>;
 
 impl RunTaskOperation {
     pub fn new(run: WorkflowRunRecord, node: IngressNode, request: Box<StartTask>) -> Self {
@@ -1027,12 +1027,7 @@ impl RunTaskOperation {
         }
         let rows = buckets
             .into_iter()
-            .map(|bucket| {
-                (
-                    BUCKET_ENCRYPTION_KEYSPACE.to_string(),
-                    Key::from(bucket.into_bytes()),
-                )
-            })
+            .map(|bucket| (BUCKET_ENCRYPTION_KEYSPACE, Key::from(bucket.into_bytes())))
             .collect();
         self.step = TaskStep::CheckEncryption(spec);
         Ok(Next::Call(IoCall::Read(rows)))
@@ -1316,7 +1311,7 @@ impl RunTaskOperation {
         let mut writes = Vec::new();
         let task_id = task_number(&self.request);
         let attempt = self.request.attempt;
-        let space = RUN_LOG_KEYSPACE.to_string();
+        let space = RUN_LOG_KEYSPACE;
         for (index, (file, (_, directory))) in files.iter().zip(manifest).enumerate() {
             if *directory && file.node_id.is_some_and(|node| node != self.run.node_id) {
                 let dir_bucket = file.bucket.as_deref().unwrap_or_default();
@@ -1391,7 +1386,7 @@ impl RunTaskOperation {
                         let bytes = serde_json::to_vec(&stored)
                             .map_err(|error| CatalogError::Storage(error.to_string()))?;
                         writes.push((
-                            space.clone(),
+                            space,
                             dir_page_key(
                                 self.run.run_id,
                                 task_id,
@@ -1588,7 +1583,7 @@ impl Operation for RunTaskOperation {
         let key = task_key(self.run.run_id, task_number(&self.request));
         self.step = TaskStep::Stored;
         Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_TASK_KEYSPACE.to_string(),
+            WORKFLOW_TASK_KEYSPACE,
             key,
         )])))
     }
@@ -1721,10 +1716,7 @@ impl Operation for DirPageOperation {
             ))));
         };
         let key = dir_page_key(self.run_id, task_id, attempt, output_index, self.page);
-        Ok(Next::Call(IoCall::Read(vec![(
-            RUN_LOG_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(RUN_LOG_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> TaskNext {

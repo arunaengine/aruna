@@ -43,7 +43,7 @@ pub(crate) fn automation_row(
     automation: &Automation,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        AUTOMATIONS_KEYSPACE.to_string(),
+        AUTOMATIONS_KEYSPACE,
         automation_record_key(automation.automation_id),
         ByteView::from(automation.to_bytes()?),
     ))

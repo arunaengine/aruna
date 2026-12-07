@@ -33,7 +33,7 @@ use crate::jobs::records::prune::pass::PruneFamiliesOperation;
 use crate::jobs::route::JobRouteError;
 use crate::tests::records::{Family, REALM, context, read_row, user};
 
-pub(crate) async fn write(ctx: &DriverContext, writes: Vec<(String, Key, Value)>) {
+pub(crate) async fn write(ctx: &DriverContext, writes: Vec<(&'static str, Key, Value)>) {
     let effect = StorageEffect::BatchWrite {
         writes,
         txn_id: None,
@@ -46,15 +46,15 @@ pub(crate) async fn write(ctx: &DriverContext, writes: Vec<(String, Key, Value)>
 }
 
 /// The index rows that make `family` due at `due_ms`.
-pub(crate) fn index(family: &Family, due_ms: u64) -> Vec<(String, Key, Value)> {
+pub(crate) fn index(family: &Family, due_ms: u64) -> Vec<(&'static str, Key, Value)> {
     vec![
         (
-            FAMILY_PRUNE_KEYSPACE.to_string(),
+            FAMILY_PRUNE_KEYSPACE,
             prune_due_key(due_ms, &family.family()),
             Value::from(&[][..]),
         ),
         (
-            FAMILY_PRUNE_KEYSPACE.to_string(),
+            FAMILY_PRUNE_KEYSPACE,
             prune_slot_key(&family.family()),
             Value::from(due_ms.to_be_bytes().as_slice()),
         ),
@@ -63,19 +63,15 @@ pub(crate) fn index(family: &Family, due_ms: u64) -> Vec<(String, Key, Value)> {
 
 /// Stores `records`, the alias of the family's job and an index row due at `due_ms`.
 async fn seed(ctx: &DriverContext, family: &Family, records: &[JobRecordEnvelope], due_ms: u64) {
-    let mut writes: Vec<(String, Key, Value)> = (records.iter())
+    let mut writes: Vec<(&'static str, Key, Value)> = (records.iter())
         .map(|envelope| {
             let bytes = to_bytes(envelope).expect("record encodes");
             let key = record_key(&envelope.key());
-            (
-                FAMILY_RECORD_KEYSPACE.to_string(),
-                key,
-                Value::from(bytes.as_slice()),
-            )
+            (FAMILY_RECORD_KEYSPACE, key, Value::from(bytes.as_slice()))
         })
         .collect();
     writes.push((
-        FAMILY_ALIAS_KEYSPACE.to_string(),
+        FAMILY_ALIAS_KEYSPACE,
         alias_key(family.job_id, &family.family()),
         Value::from(&[][..]),
     ));
@@ -83,7 +79,7 @@ async fn seed(ctx: &DriverContext, family: &Family, records: &[JobRecordEnvelope
     write(ctx, writes).await;
 }
 
-async fn rows(ctx: &DriverContext, key_space: &str, family: &Family) -> usize {
+async fn rows(ctx: &DriverContext, key_space: &'static str, family: &Family) -> usize {
     let prefix = Some(family_prefix(&family.family()));
     let page = iter_prefix_page(&ctx.storage_handle, key_space, prefix, None, 512, None);
     page.await.expect("rows read").0.len()
@@ -195,11 +191,7 @@ async fn expires_tombstone() {
     };
     let value = Value::from(to_bytes(&finished).expect("tombstone encodes").as_slice());
     let prefix = family_prefix(&family.family());
-    write(
-        &ctx,
-        vec![(FAMILY_TOMBSTONE_KEYSPACE.to_string(), prefix, value)],
-    )
-    .await;
+    write(&ctx, vec![(FAMILY_TOMBSTONE_KEYSPACE, prefix, value)]).await;
 
     assert_eq!(pass(&ctx).await.pruned, 1);
     assert_eq!(tombstone(&ctx, &family).await, None);
@@ -238,11 +230,7 @@ async fn keeps_old_aliases() {
     };
     let encoded = Value::from(to_bytes(&previous).expect("tombstone encodes").as_slice());
     let prefix = family_prefix(&family.family());
-    write(
-        &ctx,
-        vec![(FAMILY_TOMBSTONE_KEYSPACE.to_string(), prefix, encoded)],
-    )
-    .await;
+    write(&ctx, vec![(FAMILY_TOMBSTONE_KEYSPACE, prefix, encoded)]).await;
     seed(&ctx, &family, &family.stopped_run(), 2_000).await;
     for _ in 0..3 {
         pass(&ctx).await;
@@ -364,7 +352,7 @@ async fn prunes_input_pages() {
     seed(&ctx, &family, &records, 2_000).await;
     let other_value = Value::from(to_bytes(&other).unwrap().as_slice());
     let other_row = (
-        FAMILY_RECORD_KEYSPACE.to_string(),
+        FAMILY_RECORD_KEYSPACE,
         record_key(&other.key()),
         other_value,
     );

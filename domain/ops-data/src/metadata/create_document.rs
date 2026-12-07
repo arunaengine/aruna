@@ -282,7 +282,7 @@ impl CreateDocumentOperation {
                 self.stage = CreateStage::Existing;
                 let key = metadata_document_key(self.config.document_id);
                 Ok(Next::Call(IoCall::Read(vec![(
-                    DOCUMENT_INDEX_KEYSPACE.to_string(),
+                    DOCUMENT_INDEX_KEYSPACE,
                     key,
                 )])))
             }
@@ -487,19 +487,16 @@ impl CreateCommitOperation {
     /// The realm config joins the fence read set read-only: it is never written
     /// back, so concurrent creates stay conflict-free, while a real config change
     /// conflicts the commit and makes the retry re-choose its placement.
-    fn fence_reads(&self) -> Vec<(String, Key)> {
+    fn fence_reads(&self) -> Vec<(&'static str, Key)> {
         let realm_target = DocumentTarget::RealmConfig {
             realm_id: self.config.actor.realm_id,
         };
         vec![
             (
-                CREATE_ACCEPTANCE_KEYSPACE.to_string(),
+                CREATE_ACCEPTANCE_KEYSPACE,
                 create_acceptance_key(self.config.document_id),
             ),
-            (
-                realm_target.storage_keyspace().to_string(),
-                realm_target.storage_key(),
-            ),
+            (realm_target.storage_keyspace(), realm_target.storage_key()),
             aruna_ops_identity::groups::fence::group_fence_key(self.config.group_id),
         ]
     }
@@ -641,7 +638,7 @@ impl CreateCommitOperation {
         &mut self,
         realm_config: &RealmConfigDocument,
         create_event: &MetadataEventRecord,
-    ) -> Result<Vec<(String, Key, Value)>, aruna_core::errors::ConversionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, aruna_core::errors::ConversionError> {
         let profile = match &self.config.payload {
             CreateDocumentPayload::Scaffold { .. } => false,
             CreateDocumentPayload::RoCrate { jsonld } => {
@@ -965,7 +962,7 @@ mod tests {
 
     use aruna_runner::driver::{DriverContext, drive};
 
-    type Rows = Vec<(String, Key, Value)>;
+    type Rows = Vec<(&'static str, Key, Value)>;
 
     fn actor(realm_id: RealmId, key_byte: u8) -> Actor {
         Actor {
@@ -1079,10 +1076,7 @@ mod tests {
             panic!("expected the create fence read");
         };
         assert_eq!(
-            reads
-                .iter()
-                .map(|(space, _)| space.as_str())
-                .collect::<Vec<_>>(),
+            reads.iter().map(|(space, _)| *space).collect::<Vec<_>>(),
             [
                 CREATE_ACCEPTANCE_KEYSPACE,
                 REALM_CONFIG_KEYSPACE,
@@ -1109,9 +1103,9 @@ mod tests {
         }
     }
 
-    fn row<'a>(rows: &'a Rows, key_space: &str) -> &'a (String, Key, Value) {
+    fn row<'a>(rows: &'a Rows, key_space: &str) -> &'a (&'static str, Key, Value) {
         rows.iter()
-            .find(|(space, _, _)| space == key_space)
+            .find(|(space, _, _)| *space == key_space)
             .unwrap_or_else(|| panic!("missing {key_space}"))
     }
 
@@ -1128,7 +1122,7 @@ mod tests {
         assert!(
             !rows
                 .iter()
-                .any(|(space, _, _)| space == REALM_CONFIG_KEYSPACE)
+                .any(|(space, _, _)| *space == REALM_CONFIG_KEYSPACE)
         );
         let (_, key, value) = row(rows, EVENT_LOG_KEYSPACE);
         assert!(
@@ -1161,7 +1155,7 @@ mod tests {
         ));
         assert_eq!(
             rows.iter()
-                .filter(|(space, _, _)| space == JOB_KEYSPACE)
+                .filter(|(space, _, _)| *space == JOB_KEYSPACE)
                 .count(),
             1,
             "one create attempt carries one PID job"
@@ -1212,10 +1206,7 @@ mod tests {
             request.durability,
             MetadataRequestDurability::WalAlreadyDurable
         );
-        let existing = vec![(
-            DOCUMENT_INDEX_KEYSPACE.to_string(),
-            metadata_document_key(document_id),
-        )];
+        let existing = vec![(DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id))];
         assert_eq!(
             operation.next(validation_result(document_id)),
             Ok(Next::Call(IoCall::Read(existing)))
@@ -1418,7 +1409,7 @@ mod tests {
         let (_, rows) = create_rows(config, &actor, &realm_config);
         let mappings = rows
             .iter()
-            .filter(|(space, _, _)| space == ID_MAPPING_KEYSPACE)
+            .filter(|(space, _, _)| *space == ID_MAPPING_KEYSPACE)
             .map(|(_, _, value)| PersistentIdMapping::from_bytes(value).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(mappings.len(), 1);

@@ -224,10 +224,10 @@ pub async fn apply(
 }
 
 #[cfg(test)]
-pub async fn get(handle: &StorageHandle, key_space: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+pub async fn get(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             txn_id: None,
         })
@@ -348,11 +348,7 @@ pub async fn crowd_sample(handle: &StorageHandle, set_id: Ulid, range_seed: u8, 
                 key: format!("k/{priority:05}"),
             };
             let key = entry.row_key(set_id, range_id);
-            (
-                KEY_SAMPLE_KEYSPACE.to_string(),
-                key.into(),
-                Vec::new().into(),
-            )
+            (KEY_SAMPLE_KEYSPACE, key.into(), Vec::new().into())
         })
         .collect();
     let event = handle

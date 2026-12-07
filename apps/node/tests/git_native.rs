@@ -98,7 +98,7 @@ async fn native_clients() -> TestResult<()> {
         ])?;
         shared::wait_until("automatic ARC repository", shared::WAIT_CAP, || async {
             matches!(seed.context.storage_handle.send_storage_effect(StorageEffect::Read {
-                key_space: aruna_core::git::STATUS.into(), key: id.parse::<ulid::Ulid>().expect("document ID").to_bytes().to_vec().into(), txn_id: None,
+                key_space: aruna_core::git::STATUS, key: id.parse::<ulid::Ulid>().expect("document ID").to_bytes().to_vec().into(), txn_id: None,
             }).await, Event::Storage(StorageEvent::ReadResult { value: Some(_), .. }))
         }).await?;
         // The status row is stored before the projection writes the refs to disk.
@@ -129,7 +129,7 @@ async fn native_clients() -> TestResult<()> {
             return Err(std::io::Error::other("native Git/LFS client test failed").into());
         }
         let event = seed.context.storage_handle.send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::GIT_RECORD_KEYSPACE.into(),
+            key_space: aruna_core::keyspaces::GIT_RECORD_KEYSPACE,
             prefix: Some(aruna_core::git::git_record_prefix(id.parse()?)), start: None, limit: 1000, txn_id: None,
         }).await;
         let Event::Storage(StorageEvent::IterResult { values, .. }) = event else {

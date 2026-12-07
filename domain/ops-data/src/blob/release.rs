@@ -87,21 +87,17 @@ impl ReleaseFile {
 fn claim_call(claim: &Claim, value: Option<&[u8]>) -> IoCall {
     let Some(value) = value else {
         return IoCall::Delete(vec![
-            (DELETE_CLAIM_KEYSPACE.to_string(), claim.key.clone()),
-            (CLAIM_INDEX_KEYSPACE.to_string(), claim.index.clone()),
+            (DELETE_CLAIM_KEYSPACE, claim.key.clone()),
+            (CLAIM_INDEX_KEYSPACE, claim.index.clone()),
         ]);
     };
     IoCall::Write(vec![
         (
-            DELETE_CLAIM_KEYSPACE.to_string(),
+            DELETE_CLAIM_KEYSPACE,
             claim.key.clone(),
             value.to_vec().into(),
         ),
-        (
-            CLAIM_INDEX_KEYSPACE.to_string(),
-            claim.index.clone(),
-            Vec::new().into(),
-        ),
+        (CLAIM_INDEX_KEYSPACE, claim.index.clone(), Vec::new().into()),
     ])
 }
 
@@ -700,7 +696,7 @@ impl Operation for DropClaimsOperation {
                     })
                     .collect();
                 let reads = (keys.iter())
-                    .map(|(_, claim)| (DELETE_CLAIM_KEYSPACE.to_string(), claim.clone()))
+                    .map(|(_, claim)| (DELETE_CLAIM_KEYSPACE, claim.clone()))
                     .collect();
                 self.step = DropStep::Claims(keys);
                 Ok(Next::Call(IoCall::Read(reads)))
@@ -711,8 +707,8 @@ impl Operation for DropClaimsOperation {
                     if value.as_deref() == Some(DELETING) {
                         continue;
                     }
-                    deletes.push((DELETE_CLAIM_KEYSPACE.to_string(), claim));
-                    deletes.push((CLAIM_INDEX_KEYSPACE.to_string(), key));
+                    deletes.push((DELETE_CLAIM_KEYSPACE, claim));
+                    deletes.push((CLAIM_INDEX_KEYSPACE, key));
                 }
                 if deletes.is_empty() {
                     return self.next_page();
@@ -974,7 +970,7 @@ impl PinnedOperation {
         self.wanted = key.to_bytes();
         self.step = PinnedStep::Page;
         let scan = StorageEffect::Iter {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             prefix: Some(key.blake3_hash.to_vec().into()),
             start: self.start.take().map(IterStart::After),
             limit: RULE_PAGE,
@@ -1072,7 +1068,7 @@ impl Operation for DropRowOperation {
             return Ok(Next::Done(true));
         }
         self.deleting = true;
-        let row = (IMPORTED_OBJECT_KEYSPACE.to_string(), self.key.clone());
+        let row = (IMPORTED_OBJECT_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -1171,11 +1167,11 @@ mod tests {
 
     async fn read_value(
         context: &DriverContext,
-        key_space: &str,
+        key_space: &'static str,
         key: Key,
     ) -> Result<Option<Vec<u8>>, String> {
         let read = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         };
@@ -1263,9 +1259,9 @@ mod tests {
         }
     }
 
-    async fn put(context: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+    async fn put(context: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value: value.into(),
             txn_id: None,

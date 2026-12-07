@@ -131,10 +131,10 @@ impl PruneNotificationsOperation {
         }
     }
 
-    fn page(&mut self, state: PruneState, space: &str, after: Option<Key>) -> Turn {
+    fn page(&mut self, state: PruneState, space: KeySpace, after: Option<Key>) -> Turn {
         self.state = state;
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: Key::from(Vec::new()),
             after,
             limit: self.page_size,
@@ -156,7 +156,7 @@ impl PruneNotificationsOperation {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     warn!(%error, key = ?key.as_ref(), "Deleting malformed notification prune index row");
-                    self.deletes.push((PRUNE_INDEX_KEYSPACE.to_string(), key));
+                    self.deletes.push((PRUNE_INDEX_KEYSPACE, key));
                     continue;
                 }
             };
@@ -186,7 +186,7 @@ impl PruneNotificationsOperation {
         if candidates.is_empty() {
             return self.index_continue(scan);
         }
-        let space = || NOTIFICATION_INBOX_KEYSPACE.to_string();
+        let space = || NOTIFICATION_INBOX_KEYSPACE;
         let reads = (candidates.iter())
             .flat_map(|row| {
                 [
@@ -207,8 +207,7 @@ impl PruneNotificationsOperation {
     ) -> Turn {
         let exists = |at: usize| values.get(at).is_some_and(Option::is_some);
         for (at, row) in candidates.into_iter().enumerate() {
-            self.deletes
-                .push((PRUNE_INDEX_KEYSPACE.to_string(), row.index));
+            self.deletes.push((PRUNE_INDEX_KEYSPACE, row.index));
             let inbox = if exists(at * 2) {
                 Some(row.direct)
             } else if exists(at * 2 + 1) {
@@ -218,8 +217,7 @@ impl PruneNotificationsOperation {
             };
             match inbox {
                 Some(key) => {
-                    self.deletes
-                        .push((NOTIFICATION_INBOX_KEYSPACE.to_string(), key));
+                    self.deletes.push((NOTIFICATION_INBOX_KEYSPACE, key));
                     self.outcome.expired = self.outcome.expired.saturating_add(1);
                 }
                 None => warn!("Deleting orphan notification prune index row"),
@@ -268,14 +266,9 @@ impl PruneNotificationsOperation {
                     continue;
                 }
             };
-            let index = || {
-                (
-                    PRUNE_INDEX_KEYSPACE.to_string(),
-                    notification_prune_key(&record),
-                )
-            };
+            let index = || (PRUNE_INDEX_KEYSPACE, notification_prune_key(&record));
             if record.expires_at_ms() <= self.now_ms {
-                deletes.push((NOTIFICATION_INBOX_KEYSPACE.to_string(), key));
+                deletes.push((NOTIFICATION_INBOX_KEYSPACE, key));
                 deletes.push(index());
                 self.outcome.expired = self.outcome.expired.saturating_add(1);
                 continue;
@@ -283,7 +276,7 @@ impl PruneNotificationsOperation {
             if record.class == NotificationClass::Transient {
                 self.transient_seen = self.transient_seen.saturating_add(1);
                 if self.transient_seen > TRANSIENT_USER_CAP {
-                    deletes.push((NOTIFICATION_INBOX_KEYSPACE.to_string(), key));
+                    deletes.push((NOTIFICATION_INBOX_KEYSPACE, key));
                     deletes.push(index());
                     self.outcome.capped = self.outcome.capped.saturating_add(1);
                 }
@@ -383,7 +376,7 @@ impl Operation for CutoffPruneOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let space = || NOTIFICATION_CUTOFF_KEYSPACE.to_string();
+        let space = || NOTIFICATION_CUTOFF_KEYSPACE;
         let reads = self.keys.iter().map(|key| (space(), key.clone())).collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -394,7 +387,7 @@ impl Operation for CutoffPruneOperation {
                 let deletes: Vec<(KeySpace, Key)> = (std::mem::take(&mut self.keys).into_iter())
                     .zip(values)
                     .filter(|(_, value)| cutoff_expired(value.as_ref(), self.now_ms))
-                    .map(|(key, _)| (NOTIFICATION_CUTOFF_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (NOTIFICATION_CUTOFF_KEYSPACE, key))
                     .collect();
                 self.deleting = true;
                 Ok(Next::Call(IoCall::Delete(deletes)))
@@ -464,7 +457,7 @@ impl RestorePruneOperation {
             Err(error) => {
                 warn!(%error, key = ?key.as_ref(), "Deleting malformed notification prune index row during restore");
                 self.state = RestoreState::Delete;
-                let deletes = vec![(PRUNE_INDEX_KEYSPACE.to_string(), key)];
+                let deletes = vec![(PRUNE_INDEX_KEYSPACE, key)];
                 Ok(Next::Call(IoCall::Delete(deletes)))
             }
         }
@@ -477,7 +470,7 @@ impl Operation for RestorePruneOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: PRUNE_INDEX_KEYSPACE.to_string(),
+            space: PRUNE_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,
@@ -589,10 +582,10 @@ mod tests {
         write_primary_only(storage, &read).await;
     }
 
-    async fn key_exists(storage: &StorageHandle, key_space: &str, key: Key) -> bool {
+    async fn key_exists(storage: &StorageHandle, key_space: KeySpace, key: Key) -> bool {
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 txn_id: None,
             })
@@ -650,13 +643,13 @@ mod tests {
 
     async fn iter_page(
         storage: &StorageHandle,
-        key_space: &str,
+        key_space: KeySpace,
         start_after: Option<Key>,
         limit: usize,
     ) -> Result<(Vec<(Key, Value)>, Option<Key>), String> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: None,
                 start: start_after.map(IterStart::After),
                 limit,
@@ -742,7 +735,7 @@ mod tests {
         let row = |seed: u8, at: u64| {
             let key = vec![seed; 4].into();
             let value = at.to_be_bytes().to_vec().into();
-            (NOTIFICATION_CUTOFF_KEYSPACE.to_string(), key, value)
+            (NOTIFICATION_CUTOFF_KEYSPACE, key, value)
         };
         let writes = vec![row(1, now - 91 * DAY_MS), row(2, now - DAY_MS)];
         let write = StorageEffect::BatchWrite {
@@ -1027,9 +1020,9 @@ mod call_tests {
 
     const NOW_MS: u64 = 400 * 24 * 60 * 60 * 1000;
 
-    fn page_call(space: &str, after: Option<Key>) -> Turn {
+    fn page_call(space: KeySpace, after: Option<Key>) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: Key::from(Vec::new()),
             after,
             limit: 4,
@@ -1040,8 +1033,8 @@ mod call_tests {
         IoResult::Page { rows, next }
     }
 
-    fn space(key_space: &str, key: Key) -> (KeySpace, Key) {
-        (key_space.to_string(), key)
+    fn space(key_space: KeySpace, key: Key) -> (KeySpace, Key) {
+        (key_space, key)
     }
 
     fn outlived() -> Value {

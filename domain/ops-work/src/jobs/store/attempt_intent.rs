@@ -90,7 +90,7 @@ impl RecordIntentOperation {
             let key = ByteView::from(attempt_control_key(self.job_id, intent.attempt_epoch));
             self.record = Some(record);
             self.step = IntentStep::Control;
-            let row = (ATTEMPT_CONTROL_KEYSPACE.to_string(), key);
+            let row = (ATTEMPT_CONTROL_KEYSPACE, key);
             return Ok(Next::Call(IoCall::Read(vec![row])));
         }
         if record.cancel_requested {
@@ -122,11 +122,11 @@ impl RecordIntentOperation {
         let (mut writes, deletes) = index_deltas(&old, &record).map_err(storage)?;
         let key = ByteView::from(attempt_control_key(self.job_id, epoch));
         let value = ByteView::from(control.to_bytes().map_err(storage)?);
-        writes.push((ATTEMPT_CONTROL_KEYSPACE.to_string(), key.clone(), value));
+        writes.push((ATTEMPT_CONTROL_KEYSPACE, key.clone(), value));
         // The launch facts belong to exactly the epoch this guarded commit assigns.
         if let Some(launch) = &self.launch {
             let value = ByteView::from(launch.to_bytes().map_err(storage)?);
-            writes.push((LAUNCH_RECORD_KEYSPACE.to_string(), key, value));
+            writes.push((LAUNCH_RECORD_KEYSPACE, key, value));
         }
         self.deletes = deletes;
         self.commit = Some((record, control));

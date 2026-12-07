@@ -343,7 +343,7 @@ async fn admin_keeps_email() {
     });
     let target = DocumentTarget::RealmConfig { realm_id };
     let write = StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: config.to_bytes(&actor).unwrap().into(),
         txn_id: None,

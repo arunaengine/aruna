@@ -254,7 +254,7 @@ mod tests {
         let documents = [realm_id.as_bytes().to_vec(), group_id.to_bytes().to_vec()];
         for (key, (_, value)) in documents.into_iter().zip(rows.into_iter().skip(2)) {
             let write = StorageEffect::Write {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: key.into(),
                 value: value.unwrap(),
                 txn_id: None,
@@ -304,7 +304,7 @@ mod tests {
         let sealed = drive(seal, &context).await;
         assert_eq!(sealed, Ok(vec!["sealed".to_string()]));
         let copies = StorageEffect::Iter {
-            key_space: KEY_COPY_KEYSPACE.to_string(),
+            key_space: KEY_COPY_KEYSPACE,
             prefix: Some(key.key().into()),
             start: None,
             limit: 8,
@@ -331,7 +331,7 @@ mod tests {
 
     fn scan_call(after: Option<Key>) -> Step {
         Ok(Next::Call(IoCall::Page {
-            space: BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            space: BUCKET_ENCRYPTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: PAGE,

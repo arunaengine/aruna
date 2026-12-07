@@ -254,7 +254,7 @@ impl ResolveLocalOperation {
             .to_bytes()
             .map_err(|error| ResolveError::Permanent(error.to_string()))?;
         self.step = ResolveStep::Version;
-        let row = (BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(key));
+        let row = (BLOB_VERSIONS_KEYSPACE, Key::from(key));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -276,10 +276,7 @@ impl ResolveLocalOperation {
             return self.missing();
         };
         self.step = ResolveStep::Location;
-        let row = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
-            Key::from(location_key.to_bytes()),
-        );
+        let row = (BLOB_LOCATIONS_KEYSPACE, Key::from(location_key.to_bytes()));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -343,7 +340,7 @@ impl Operation for ResolveLocalOperation {
             return self.authorize();
         };
         let row = (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             Key::from(exact.bucket.as_bytes().to_vec()),
         );
         Ok(Next::Call(IoCall::Read(vec![row])))
@@ -456,11 +453,8 @@ impl OpenLocalOperation {
         VersionKey::new(bucket, key, candidate.version_id)
     }
 
-    fn read(space: &str, key: impl Into<Key>) -> OpenNext {
-        Ok(Next::Call(IoCall::Read(vec![(
-            space.to_string(),
-            key.into(),
-        )])))
+    fn read(space: &'static str, key: impl Into<Key>) -> OpenNext {
+        Ok(Next::Call(IoCall::Read(vec![(space, key.into())])))
     }
 
     fn bucket(&mut self, value: Option<Value>) -> OpenNext {

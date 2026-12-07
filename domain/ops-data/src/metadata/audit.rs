@@ -153,7 +153,7 @@ fn audit_iter_effect(
     limit: usize,
 ) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: METADATA_AUDIT_KEYSPACE.to_string(),
+        key_space: METADATA_AUDIT_KEYSPACE,
         prefix: Some(audit_prefix(group_id, document_id).into()),
         start: start_after.clone().map(|key| IterStart::After(key.into())),
         limit,
@@ -231,7 +231,7 @@ impl Operation for LocalPageOperation {
 
     fn first(&mut self) -> Result<Next<AuditPageResponse>, ListAuditError> {
         Ok(Next::Call(IoCall::Page {
-            space: METADATA_AUDIT_KEYSPACE.to_string(),
+            space: METADATA_AUDIT_KEYSPACE,
             prefix: audit_prefix(self.group_id, self.document_id).into(),
             after: self.start_after.clone().map(Key::from),
             limit: self.limit,
@@ -1353,7 +1353,7 @@ mod tests {
             assert!(matches!(
                 storage
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -1540,7 +1540,7 @@ mod tests {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Page {
-                space: METADATA_AUDIT_KEYSPACE.to_string(),
+                space: METADATA_AUDIT_KEYSPACE,
                 prefix: prefix.into(),
                 after: after.map(Key::from),
                 limit: 1,

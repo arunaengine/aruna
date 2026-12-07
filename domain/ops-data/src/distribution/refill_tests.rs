@@ -21,7 +21,7 @@ fn range_id() -> Ulid {
 async fn sample(handle: &StorageHandle) -> Vec<(Key, Value)> {
     let event = handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: KEY_SAMPLE_KEYSPACE.to_string(),
+            key_space: KEY_SAMPLE_KEYSPACE,
             prefix: Some(sample_prefix(set(), range_id()).into()),
             start: None,
             limit: usize::MAX,
@@ -58,7 +58,7 @@ async fn restores_lost_sample() {
     let written = sample(&handle).await;
     assert!(!written.is_empty());
     let deletes = (written.iter())
-        .map(|(key, _)| (KEY_SAMPLE_KEYSPACE.to_string(), key.clone()))
+        .map(|(key, _)| (KEY_SAMPLE_KEYSPACE, key.clone()))
         .collect();
     let event = handle
         .send_storage_effect(StorageEffect::BatchDelete {

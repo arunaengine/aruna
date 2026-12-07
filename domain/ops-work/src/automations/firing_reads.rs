@@ -57,7 +57,7 @@ impl Operation for GetFiringOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, AutomationError> {
         Ok(Next::Call(IoCall::Read(vec![(
-            AUTOMATION_RUNS_KEYSPACE.to_string(),
+            AUTOMATION_RUNS_KEYSPACE,
             index_key(self.firing_id),
         )])))
     }
@@ -77,7 +77,7 @@ impl Operation for GetFiringOperation {
                 let key = firing_key(auto.automation_id, self.firing_id);
                 self.step = GetStep::Firing(Box::new(auto));
                 Ok(Next::Call(IoCall::Read(vec![(
-                    AUTOMATION_RUNS_KEYSPACE.to_string(),
+                    AUTOMATION_RUNS_KEYSPACE,
                     key,
                 )])))
             }
@@ -145,7 +145,7 @@ impl ListFiringsOperation {
             None => Key::from(vec![FIRING_ROW]),
         };
         Next::Call(IoCall::Page {
-            space: AUTOMATION_RUNS_KEYSPACE.to_string(),
+            space: AUTOMATION_RUNS_KEYSPACE,
             prefix,
             after,
             limit: 256,
@@ -253,7 +253,7 @@ impl ListEventsOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<KeptEvent>> {
         Next::Call(IoCall::Page {
-            space: AUTOMATIONS_KEYSPACE.to_string(),
+            space: AUTOMATIONS_KEYSPACE,
             prefix: kept_prefix(self.id),
             after,
             limit: if self.paged { self.limit + 1 } else { 256 },

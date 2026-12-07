@@ -93,7 +93,7 @@ async fn group_tombstone_replays() {
         &storage,
         vec![
             (
-                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
                 group_id.to_bytes().into(),
                 prepared.to_bytes().unwrap().into(),
             ),
@@ -406,7 +406,7 @@ async fn seed_rename_group(
                 config.to_bytes(&actor).expect("config serializes").into(),
             ),
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().into(),
                 group.to_bytes(&actor).expect("group serializes").into(),
             ),
@@ -580,7 +580,7 @@ async fn existing_roles_update() {
     batch_write_to(
         &storage,
         vec![(
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().into(),
             group.to_bytes(&actor).expect("group serializes").into(),
         )],
@@ -752,12 +752,12 @@ async fn role_removal_updates() {
         &storage,
         vec![
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().into(),
                 group.to_bytes(&actor).expect("group serializes").into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 group_id.to_bytes().into(),
                 auth_doc
                     .to_bytes(&actor)
@@ -828,7 +828,7 @@ async fn user_operation_materializes() {
     batch_write_to(
         &storage,
         vec![(
-            USER_KEYSPACE.to_string(),
+            USER_KEYSPACE,
             user_id.to_bytes().into(),
             original.to_bytes(&actor).expect("user serializes").into(),
         )],
@@ -1014,12 +1014,12 @@ async fn subject_remove_cleans() {
         &storage,
         vec![
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 user_id.to_bytes().into(),
                 original.to_bytes(&actor).expect("user serializes").into(),
             ),
             (
-                SUBJECT_INDEX_KEYSPACE.to_string(),
+                SUBJECT_INDEX_KEYSPACE,
                 subject_index_key("subject-removed"),
                 subject_index_value(user_id),
             ),
@@ -1121,7 +1121,7 @@ async fn merge_needs_role() {
                     auth.to_bytes(&actor).expect("auth serializes").into(),
                 ),
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     group_id.to_bytes().into(),
                     group.to_bytes(&actor).expect("group serializes").into(),
                 ),
@@ -1197,12 +1197,12 @@ async fn hand_over_subject(
         &storage,
         vec![
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 merged.to_bytes().into(),
                 record.to_bytes(&actor).expect("user serializes").into(),
             ),
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 primary.to_bytes().into(),
                 primary_record
                     .to_bytes(&actor)
@@ -1210,7 +1210,7 @@ async fn hand_over_subject(
                     .into(),
             ),
             (
-                SUBJECT_INDEX_KEYSPACE.to_string(),
+                SUBJECT_INDEX_KEYSPACE,
                 subject_index_key("subject-moved"),
                 subject_index_value(merged),
             ),
@@ -1355,14 +1355,14 @@ async fn apply_with_claims(
         .iter()
         .map(|user| {
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 user.user_id.to_bytes().into(),
                 user.to_bytes(&actor).expect("user serializes").into(),
             )
         })
         .collect();
     rows.push((
-        SUBJECT_CLAIMS_KEYSPACE.to_string(),
+        SUBJECT_CLAIMS_KEYSPACE,
         subject_index_key("subject-moved"),
         postcard::to_allocvec(&claims)
             .expect("claims encode")

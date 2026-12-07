@@ -61,7 +61,7 @@ async fn fixture(context: &DriverContext) -> Fixture {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config.into(),
             txn_id: None,

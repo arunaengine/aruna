@@ -358,11 +358,7 @@ impl PublishStageOperation {
             .ok_or(VfsError::Conflict)?
             .into_config(Some(body));
         let key = stage_key(&scope, &stage);
-        let guard = (
-            NFS_STATE_KEYSPACE.to_string(),
-            state_key(&key)?,
-            Some(value),
-        );
+        let guard = (NFS_STATE_KEYSPACE, state_key(&key)?, Some(value));
         let fence = RowFence::new(vec![guard], Vec::new()).with_deletes(vec![state_delete(&key)?]);
         let mut put = PutObjectOperation::new(config)
             .with_bucket_guard(grant.bucket.clone())

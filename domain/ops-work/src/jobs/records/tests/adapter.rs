@@ -69,7 +69,7 @@ async fn seed_config(
     };
     storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config.to_bytes(&actor).expect("config encodes").into(),
             txn_id: None,

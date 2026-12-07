@@ -68,7 +68,7 @@ impl StartKeptOperation {
         };
         let Some((spec, resume)) = self.kept.ready.first().cloned() else {
             self.step = StartStep::Dropped;
-            let row = (NODE_STATE_KEYSPACE.to_string(), self.key.clone());
+            let row = (NODE_STATE_KEYSPACE, self.key.clone());
             return Ok(Next::Call(IoCall::child(RowBatch::delete(vec![row]))));
         };
         let spec = StagingJobSpec {
@@ -90,11 +90,7 @@ impl StartKeptOperation {
         self.kept.ready.remove(0);
         let value =
             postcard::to_allocvec(&self.kept).map_err(|error| StartKeptError(error.to_string()))?;
-        let row = (
-            NODE_STATE_KEYSPACE.to_string(),
-            self.key.clone(),
-            Value::from(value),
-        );
+        let row = (NODE_STATE_KEYSPACE, self.key.clone(), Value::from(value));
         self.step = StartStep::Kept;
         let write = RowBatch::write(Ok(vec![row]));
         Ok(Next::Call(IoCall::child(write)))

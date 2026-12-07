@@ -243,7 +243,7 @@ async fn import(keys: Vec<String>, prefixes: &[(&str, &str)]) -> u64 {
         };
         let head = BlobHeadKey::new(&spec.bucket, &target).to_bytes().unwrap();
         let read = aruna_core::effects::StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: head.into(),
             txn_id: None,
         };

@@ -205,7 +205,7 @@ impl Operation for StorePoliciesOperation {
         let value = record.to_bytes().map_err(UploadPartError::from)?;
         self.writing = true;
         let key = Key::from(self.upload_id.to_bytes().to_vec());
-        let row = (UPLOAD_KEYSPACE.to_string(), key, Value::from(value));
+        let row = (UPLOAD_KEYSPACE, key, Value::from(value));
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -484,7 +484,7 @@ mod test {
 
     async fn stored_upload(context: &DriverContext, upload_id: Ulid) -> MultipartUpload {
         let read = StorageEffect::Read {
-            key_space: UPLOAD_KEYSPACE.to_string(),
+            key_space: UPLOAD_KEYSPACE,
             key: upload_id.to_bytes().to_vec().into(),
             txn_id: None,
         };
@@ -638,7 +638,7 @@ mod test {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: UPLOAD_KEYSPACE.to_string(),
+                key_space: UPLOAD_KEYSPACE,
                 key: upload_id.to_bytes().to_vec().into(),
                 value: record.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -702,7 +702,7 @@ mod test {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: UPLOAD_PART_KEYSPACE.to_string(),
+                key_space: UPLOAD_PART_KEYSPACE,
                 key: MultipartPartKey::new(upload_id, 1)
                     .to_bytes()
                     .unwrap()
@@ -790,7 +790,7 @@ mod test {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: UPLOAD_KEYSPACE.to_string(),
+                key_space: UPLOAD_KEYSPACE,
                 key: upload_id.to_bytes().to_vec().into(),
                 txn_id: None,
             })
@@ -889,7 +889,7 @@ mod test {
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: UPLOAD_PART_KEYSPACE.to_string(),
+                key_space: UPLOAD_PART_KEYSPACE,
                 key: MultipartPartKey::new(upload_id, 1)
                     .to_bytes()
                     .unwrap()
@@ -1006,7 +1006,7 @@ mod test {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
                 key: b"bucket".to_vec().into(),
                 value: bucket.to_bytes().unwrap().into(),
                 txn_id: None,

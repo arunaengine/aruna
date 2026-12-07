@@ -25,7 +25,7 @@ impl KeyOperation {
         };
         self.state = State::Heads;
         let scan = IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: start.into(),
             after: None,
             limit: HEADS + 1,
@@ -60,7 +60,7 @@ impl KeyOperation {
         let mut reads = Vec::new();
         for (key, version) in &heads {
             match VersionKey::new(&self.bucket, key, *version).to_bytes() {
-                Ok(row) => reads.push((ABE_VERSION_KEYSPACE.to_string(), row.into())),
+                Ok(row) => reads.push((ABE_VERSION_KEYSPACE, row.into())),
                 Err(_) => return self.fail(KeyError::Storage),
             }
         }
@@ -78,12 +78,7 @@ impl KeyOperation {
             }
         }
         let reads = (self.listed.iter())
-            .map(|(_, id)| {
-                (
-                    ABE_ENVELOPE_KEYSPACE.to_string(),
-                    id.to_bytes().to_vec().into(),
-                )
-            })
+            .map(|(_, id)| (ABE_ENVELOPE_KEYSPACE, id.to_bytes().to_vec().into()))
             .collect();
         self.state = State::Envelopes;
         self.batch(reads)
@@ -118,7 +113,7 @@ impl KeyOperation {
         self.read_keys()
     }
 
-    fn batch(&mut self, reads: Vec<(String, Key)>) -> KeyTurn {
+    fn batch(&mut self, reads: Vec<(&'static str, Key)>) -> KeyTurn {
         if reads.is_empty() {
             return self.envelopes_read(Vec::new());
         }
@@ -457,10 +452,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
             panic!("one delete batch: {turn:?}");
         };
-        assert_eq!(
-            deletes,
-            vec![(ABE_GRANT_KEYSPACE.to_string(), values[1].0.clone())]
-        );
+        assert_eq!(deletes, vec![(ABE_GRANT_KEYSPACE, values[1].0.clone())]);
         assert_eq!(operation.result, Some(KeyResult::Grants(Vec::new(), None)));
         // The human session still lists it.
         let (mut operation, _) = assistant(KeyAction::Grants(None));

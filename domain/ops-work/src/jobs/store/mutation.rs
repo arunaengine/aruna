@@ -208,7 +208,7 @@ where
                     (true, Some(epoch)) => {
                         self.step = Step::Guard;
                         let key = ByteView::from(attempt_control_key(self.job_id, epoch));
-                        let row = (ATTEMPT_CONTROL_KEYSPACE.to_string(), key);
+                        let row = (ATTEMPT_CONTROL_KEYSPACE, key);
                         Ok(Next::Call(IoCall::Read(vec![row])))
                     }
                     (true, None) => {
@@ -246,7 +246,7 @@ where
     fn report_page(&mut self, after: Option<Key>) -> Next<JobRecord> {
         self.step = Step::Digest;
         Next::Call(IoCall::Page {
-            space: JOB_ENTRY_KEYSPACE.to_string(),
+            space: JOB_ENTRY_KEYSPACE,
             prefix: job_entry_prefix(self.job_id),
             after,
             limit: REPORT_PAGE,
@@ -290,7 +290,7 @@ where
             Some(spec) => {
                 self.step = Step::Fence;
                 let bucket = aruna_ops_data::s3::purge_fence::fence_key(spec.scope.bucket());
-                let row = (PURGE_FENCE_KEYSPACE.to_string(), bucket);
+                let row = (PURGE_FENCE_KEYSPACE, bucket);
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             None => self.write(),
@@ -307,7 +307,7 @@ where
                 .map_err(|error| JobMutationError::Storage(error.to_string()))?;
         self.terminal_deletes.extend(owned);
         self.terminal_deletes.push((
-            PURGE_CHECKPOINT_KEYSPACE.to_string(),
+            PURGE_CHECKPOINT_KEYSPACE,
             ByteView::from(record.job_id.to_bytes().to_vec()),
         ));
         Ok(())
@@ -348,7 +348,7 @@ where
         match &record.payload {
             JobPayload::WriteRunCrate { for_job } if self.settled() && failed => {
                 self.step = Step::CrateRead;
-                let row = (RUN_CRATE_KEYSPACE.to_string(), run_crate_key(*for_job));
+                let row = (RUN_CRATE_KEYSPACE, run_crate_key(*for_job));
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             _ => self.dedup_read(),
@@ -384,7 +384,7 @@ where
             .to_bytes()
             .map_err(|error| JobMutationError::Storage(error.to_string()))?;
         let row = (
-            RUN_CRATE_KEYSPACE.to_string(),
+            RUN_CRATE_KEYSPACE,
             run_crate_key(*for_job),
             ByteView::from(bytes),
         );
@@ -404,10 +404,7 @@ where
         }
         let key = dedup_index_key(old.created_by, dedup_key);
         self.step = Step::DedupRead;
-        Ok(Next::Call(IoCall::Read(vec![(
-            DEDUP_INDEX_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(DEDUP_INDEX_KEYSPACE, key)])))
     }
 
     fn dedup_delete(&mut self, value: Option<&[u8]>) -> Mutated {
@@ -421,7 +418,7 @@ where
         let key = dedup_index_key(old.created_by, dedup_key);
         self.step = Step::DedupDelete;
         Ok(Next::Call(IoCall::Delete(vec![(
-            DEDUP_INDEX_KEYSPACE.to_string(),
+            DEDUP_INDEX_KEYSPACE,
             key,
         )])))
     }
@@ -457,7 +454,7 @@ fn crate_obligation(record: &JobRecord) -> Result<JobWrites, JobMutationError> {
     let mut writes = job_insert_entries(&child).map_err(storage)?;
     let pending = RunCrateStatus::Pending.to_bytes().map_err(storage)?;
     writes.push((
-        RUN_CRATE_KEYSPACE.to_string(),
+        RUN_CRATE_KEYSPACE,
         run_crate_key(record.job_id),
         ByteView::from(pending),
     ));
@@ -491,7 +488,7 @@ fn cleanup_obligation(record: &JobRecord) -> Result<JobWrites, JobMutationError>
 
 /// The read of one job row.
 pub(super) fn record_read(job_id: JobId) -> IoCall {
-    IoCall::Read(vec![(JOB_KEYSPACE.to_string(), job_record_key(job_id))])
+    IoCall::Read(vec![(JOB_KEYSPACE, job_record_key(job_id))])
 }
 
 /// The job record of a row read; a malformed row reads as missing and is kept.
@@ -646,7 +643,7 @@ pub(crate) fn forward<T>(next: Next<JobRecord>) -> Result<Next<T>, JobMutationEr
 
 /// Rows of an in-memory store, by key space and key.
 #[cfg(test)]
-pub(crate) type Rows = std::collections::BTreeMap<(String, Vec<u8>), Vec<u8>>;
+pub(crate) type Rows = std::collections::BTreeMap<(&'static str, Vec<u8>), Vec<u8>>;
 
 /// Runs `operation` against `rows`, answering reads, pages, writes and deletes as storage would.
 #[cfg(test)]
@@ -746,7 +743,7 @@ mod tests {
 
     fn stored(rows: &Rows, job_id: JobId) -> JobRecord {
         let row = rows
-            .get(&(JOB_KEYSPACE.to_string(), job_record_key(job_id).to_vec()))
+            .get(&(JOB_KEYSPACE, job_record_key(job_id).to_vec()))
             .expect("job row");
         JobRecord::from_bytes(row).expect("job row decodes")
     }

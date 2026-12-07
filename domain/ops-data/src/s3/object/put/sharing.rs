@@ -54,7 +54,7 @@ impl ReaderScan {
     /// The next page of the group's rules, as a call.
     pub fn page_call(&self, group_id: Ulid) -> IoCall {
         IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: group_id.to_bytes().to_vec().into(),
             after: self.after.clone(),
             limit: RULE_PAGE,
@@ -92,7 +92,7 @@ impl PutObjectOperation {
     pub(super) fn rule_page(&mut self) -> Option<Turn> {
         let scan = self.rule_scan.as_ref().filter(|scan| !scan.done)?;
         let page = IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: scan.rule.group_id.to_bytes().to_vec().into(),
             after: scan.after.clone(),
             limit: RULE_PAGE,

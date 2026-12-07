@@ -176,7 +176,7 @@ impl Operation for VisitorRunOperation {
 
     fn first(&mut self) -> Result<Next<WorkflowRunRecord>, AppletError> {
         Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_RUN_KEYSPACE.to_string(),
+            WORKFLOW_RUN_KEYSPACE,
             run_key(self.run_id),
         )])))
     }
@@ -242,7 +242,7 @@ impl VisitorRunsOperation {
             .saturating_add(1);
         self.step = VisitorRunsStep::Scan;
         Next::Call(IoCall::Page {
-            space: APPLETS_KEYSPACE.to_string(),
+            space: APPLETS_KEYSPACE,
             prefix: self.prefix.clone(),
             after,
             limit: need.clamp(1, 256),
@@ -266,7 +266,7 @@ impl Operation for VisitorRunsOperation {
                 let reads: Vec<_> = rows
                     .into_iter()
                     .filter_map(|(key, _)| visitor_run_id(&self.prefix, &key))
-                    .map(|run_id| (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(run_id)))
+                    .map(|run_id| (WORKFLOW_RUN_KEYSPACE, run_key(run_id)))
                     .collect();
                 if reads.is_empty() {
                     return match more {

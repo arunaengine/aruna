@@ -29,7 +29,7 @@ pub const DOMAIN_CHECK_MS: u64 = 3_600_000;
 
 fn notices_page() -> IoCall {
     IoCall::Page {
-        space: APPLETS_KEYSPACE.to_string(),
+        space: APPLETS_KEYSPACE,
         prefix: notice_prefix(),
         after: None,
         limit: PAGE,
@@ -90,7 +90,7 @@ impl UpkeepOperation {
     fn records(&mut self, after: Option<Key>) -> IoCall {
         self.phase = Phase::Records(after.clone());
         IoCall::Page {
-            space: APPLETS_KEYSPACE.to_string(),
+            space: APPLETS_KEYSPACE,
             prefix: record_prefix(),
             after,
             limit: PAGE,
@@ -129,7 +129,7 @@ impl UpkeepOperation {
             Task::Identity => IoCall::child(SyncIdentityOperation::new(applet, self.local)),
             Task::Replicate => IoCall::child(ReplicateAppletOperation::new(applet, self.local)),
             Task::Counters(after) => IoCall::Page {
-                space: APPLETS_KEYSPACE.to_string(),
+                space: APPLETS_KEYSPACE,
                 prefix: usage_prefix(id),
                 after: after.clone(),
                 limit: PAGE,
@@ -189,7 +189,7 @@ impl UpkeepOperation {
                 let (rows, next) = result.page()?;
                 let ended: Vec<_> = (rows.into_iter())
                     .filter(|(key, _)| usage_ended(key, self.now_ms))
-                    .map(|(key, _)| (APPLETS_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (APPLETS_KEYSPACE, key))
                     .collect();
                 if next.is_some() {
                     self.tasks.push_front(Task::Counters(next));
@@ -236,7 +236,7 @@ impl Operation for UpkeepOperation {
                 let (rows, _) = result.page()?;
                 let old: Vec<_> = (rows.into_iter())
                     .filter(|(key, _)| *key < cut)
-                    .map(|(key, _)| (APPLETS_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (APPLETS_KEYSPACE, key))
                     .collect();
                 if old.is_empty() {
                     return Ok(Next::Done(self.report));

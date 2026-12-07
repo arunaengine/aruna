@@ -702,12 +702,12 @@ impl Operation for CopyBytesOperation {
 
     fn first(&mut self) -> CopyTurn<CopyResultData> {
         let mut reads = vec![(
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             self.input.dest_bucket.as_bytes().to_vec().into(),
         )];
         if self.input.source_bucket != self.input.dest_bucket {
             reads.push((
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 self.input.source_bucket.as_bytes().to_vec().into(),
             ));
         }
@@ -905,14 +905,11 @@ impl Operation for AdmitSourceOperation {
 
     fn first(&mut self) -> CopyTurn<()> {
         let mut reads = vec![(
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             self.bucket.as_bytes().to_vec().into(),
         )];
         if let Some(dest) = &self.dest_bucket {
-            reads.push((
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
-                dest.as_bytes().to_vec().into(),
-            ));
+            reads.push((BUCKET_ENCRYPTION_KEYSPACE, dest.as_bytes().to_vec().into()));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }

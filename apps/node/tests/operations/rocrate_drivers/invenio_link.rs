@@ -606,7 +606,7 @@ async fn queued_push_recovers() -> Result<(), Box<dyn std::error::Error>> {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: REPOSITORY_LINK_KEYSPACE.into(),
+            key_space: REPOSITORY_LINK_KEYSPACE,
             key: link_key(link.document_id, link.link_id).into(),
             txn_id: None,
         })
@@ -948,12 +948,12 @@ async fn missing_file_fails() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Whether `key_space` still holds a row keyed by the link id.
-async fn has_row(fixture: &Fixture, key_space: &str, link: &RepositoryLink) -> bool {
+async fn has_row(fixture: &Fixture, key_space: &'static str, link: &RepositoryLink) -> bool {
     let event = fixture
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: link.link_id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -997,7 +997,7 @@ async fn cancelled_queue_settles() -> Result<(), Box<dyn std::error::Error>> {
             ..
         }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: LINK_QUEUE_KEYSPACE.to_string(),
+                key_space: LINK_QUEUE_KEYSPACE,
                 key: key.clone().into(),
                 txn_id: None,
             })
@@ -1038,7 +1038,7 @@ async fn deleted_dataset_unlinks() -> Result<(), Box<dyn std::error::Error>> {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: LINK_QUEUE_KEYSPACE.to_string(),
+            key_space: LINK_QUEUE_KEYSPACE,
             key: link.link_id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -1074,7 +1074,7 @@ async fn paged_links_unlinked() -> Result<(), Box<dyn std::error::Error>> {
         ..
     }) = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: LINK_SECRET_KEYSPACE.to_string(),
+            key_space: LINK_SECRET_KEYSPACE,
             key: link.link_id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -1096,7 +1096,7 @@ async fn paged_links_unlinked() -> Result<(), Box<dyn std::error::Error>> {
     // The original link sorts last; without its creation check only the deletion queues it.
     storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: LINK_QUEUE_KEYSPACE.to_string(),
+            key_space: LINK_QUEUE_KEYSPACE,
             key: link.link_id.to_bytes().to_vec().into(),
             txn_id: None,
         })

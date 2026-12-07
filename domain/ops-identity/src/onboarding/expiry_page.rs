@@ -59,8 +59,8 @@ impl ExpiryPageOperation {
             let id = Ulid::from_bytes(id.ok_or_else(|| {
                 ConversionError::InvalidOperationConversion("short expiry index key".into())
             })?);
-            reads.push((ONBOARDING_KEYSPACE.to_string(), secret_record_key(id)));
-            reads.push((ONBOARDING_KEYSPACE.to_string(), secret_state_key(id)));
+            reads.push((ONBOARDING_KEYSPACE, secret_record_key(id)));
+            reads.push((ONBOARDING_KEYSPACE, secret_state_key(id)));
             self.ids.push(id);
         }
         Ok(IoCall::Read(reads))
@@ -78,7 +78,7 @@ impl Operation for ExpiryPageOperation {
     fn first(&mut self) -> Result<Next<SecretPage>, ListSecretsError> {
         self.phase = Phase::Index;
         Ok(Next::Call(IoCall::Page {
-            space: ONBOARDING_KEYSPACE.to_string(),
+            space: ONBOARDING_KEYSPACE,
             prefix: ByteView::from(SECRET_EXPIRY_PREFIX.as_bytes()),
             after: self.after.take(),
             limit: self.limit,

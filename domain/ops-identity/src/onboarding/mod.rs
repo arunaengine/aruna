@@ -22,11 +22,11 @@ pub(crate) fn secret_reads(enrollment_id: ulid::Ulid) -> aruna_core::calls::IoCa
     use aruna_core::keyspaces::ONBOARDING_KEYSPACE;
     aruna_core::calls::IoCall::Read(vec![
         (
-            ONBOARDING_KEYSPACE.to_string(),
+            ONBOARDING_KEYSPACE,
             create_secret::secret_record_key(enrollment_id),
         ),
         (
-            ONBOARDING_KEYSPACE.to_string(),
+            ONBOARDING_KEYSPACE,
             secret_state::secret_state_key(enrollment_id),
         ),
     ])

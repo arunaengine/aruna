@@ -46,8 +46,8 @@ fn call(turn: Turn) -> IoCall {
 /// The key space of the first row a step reads, writes or deletes.
 fn space(turn: &Turn) -> &str {
     match turn {
-        Ok(Next::Call(IoCall::Read(rows) | IoCall::Delete(rows))) => &rows[0].0,
-        Ok(Next::Call(IoCall::Write(rows))) => &rows[0].0,
+        Ok(Next::Call(IoCall::Read(rows) | IoCall::Delete(rows))) => rows[0].0,
+        Ok(Next::Call(IoCall::Write(rows))) => rows[0].0,
         Ok(Next::Call(IoCall::Page { space, .. })) => space,
         other => panic!("expected a storage call, got {other:?}"),
     }
@@ -132,9 +132,9 @@ fn audit_record(written: &IoCall) -> aruna_core::structs::storage::delete_audit:
     let [(audit_space, _, value), (trail_space, trail, indexed)] = writes.as_slice() else {
         panic!("expected the audit row and its trail entry, got {writes:?}")
     };
-    assert_eq!(audit_space, DELETE_AUDIT_KEYSPACE);
+    assert_eq!(*audit_space, DELETE_AUDIT_KEYSPACE);
     // The same record is indexed by its object key in the same transaction.
-    assert_eq!(trail_space, aruna_core::keyspaces::DELETE_TRAIL_KEYSPACE);
+    assert_eq!(*trail_space, aruna_core::keyspaces::DELETE_TRAIL_KEYSPACE);
     assert_eq!(value, indexed);
     let record =
         aruna_core::structs::storage::delete_audit::BlobAuditRecord::from_bytes(value.as_ref())
@@ -187,12 +187,12 @@ fn fence_refuses_marker() {
     // A pulled delete whose receipt another commit already wrote rolls back instead of
     // stacking a second marker; a free receipt records the marker id before the commit.
     let receipt: aruna_core::types::Key = b"receipt".to_vec().into();
-    let space = "receipts".to_string();
+    let space = "receipts";
     let marker = Ulid::generate();
     let fenced = || {
         let mut operation = audit_op(None).with_fence(
-            vec![(space.clone(), receipt.clone(), None)],
-            vec![(space.clone(), receipt.clone())],
+            vec![(space, receipt.clone(), None)],
+            vec![(space, receipt.clone())],
         );
         operation.version_id = Some(marker);
         operation.state = DeleteObjectState::ReadCurrentLookup;
@@ -391,7 +391,7 @@ fn delete_stages_debit() {
     assert!(
         writes
             .iter()
-            .all(|(key_space, ..)| key_space == NODE_STATS_KEYSPACE)
+            .all(|(key_space, ..)| *key_space == NODE_STATS_KEYSPACE)
     );
 
     let turn = op.usage_updated(IoResult::Done);
@@ -432,7 +432,7 @@ fn queues_deleted_copy() {
     let [(key_space, key_written, _)] = rows.as_slice() else {
         panic!("expected one candidate row, got {rows:?}")
     };
-    assert_eq!(key_space, BLOB_RECLAIM_KEYSPACE);
+    assert_eq!(*key_space, BLOB_RECLAIM_KEYSPACE);
     assert_eq!(
         key_written.as_ref(),
         ReclaimCandidateKey::new(key.backend, key.encoding, key.blake3_hash)
@@ -455,13 +455,13 @@ fn marker_queues_nothing() {
 
 async fn read_value(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
 ) -> Option<aruna_core::types::Value> {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         })
@@ -567,7 +567,7 @@ fn rewrites_current_pointer() {
     let [(key_space, _, value)] = rows.as_slice() else {
         panic!("expected only the head row, got {rows:?}");
     };
-    assert_eq!(key_space, BLOB_HEAD_KEYSPACE);
+    assert_eq!(*key_space, BLOB_HEAD_KEYSPACE);
     let head = CurrentVersionPointer::from_bytes(value.as_ref()).unwrap();
     assert_eq!(
         head,
@@ -1179,7 +1179,7 @@ async fn seed_pending(
     let current = *versions.last().unwrap();
     let mut effects = vec![
         StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("bucket", "sealed")
                 .to_bytes()
                 .unwrap()
@@ -1191,7 +1191,7 @@ async fn seed_pending(
             txn_id: None,
         },
         StorageEffect::Write {
-            key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+            key_space: PENDING_LOCATION_KEYSPACE,
             key: archive.to_bytes().into(),
             value: location.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1200,7 +1200,7 @@ async fn seed_pending(
     for version_id in versions {
         let version_key = VersionKey::new("bucket", "sealed", *version_id);
         effects.push(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: version_key.to_bytes().unwrap().into(),
             value: version.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1316,7 +1316,7 @@ async fn pending_archive_shared() {
         async move {
             let Event::Storage(StorageEvent::IterResult { values, .. }) = storage_handle
                 .send_storage_effect(StorageEffect::Iter {
-                    key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                    key_space: BLOB_CLEANUP_KEYSPACE,
                     prefix: None,
                     start: None,
                     limit: 16,
@@ -1385,7 +1385,7 @@ async fn malformed_owner_aborts() {
     let malformed = [CopyOwner::prefix(&archive), vec![0xFF; 3]].concat();
     storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: COPY_OWNER_KEYSPACE.to_string(),
+            key_space: COPY_OWNER_KEYSPACE,
             key: malformed.into(),
             value: Vec::new().into(),
             txn_id: None,
@@ -1445,7 +1445,7 @@ async fn removes_envelope_rows() {
     for (key_space, key, value) in &rows {
         storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.clone().into(),
                 value: value.clone().into(),
                 txn_id: None,
@@ -1520,7 +1520,7 @@ async fn removes_pending_copy() {
         ] {
             storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: value.into(),
                     txn_id: None,
@@ -1740,15 +1740,11 @@ fn marker_needs_life() {
 #[test]
 fn fence_rows_commit() {
     // The fence's rows and deletes follow the audit rows in the delete transaction.
-    let nfs = "nfs_state".to_string();
+    let nfs = "nfs_state";
     let (marker_row, watch): (Key, Key) = (b"m".to_vec().into(), b"w".to_vec().into());
-    let fence = RowFence::new(vec![(nfs.clone(), watch.clone(), None)], Vec::new())
-        .with_writes(vec![(
-            nfs.clone(),
-            marker_row.clone(),
-            Value::from(Vec::new()),
-        )])
-        .with_deletes(vec![(nfs.clone(), watch.clone())]);
+    let fence = RowFence::new(vec![(nfs, watch.clone(), None)], Vec::new())
+        .with_writes(vec![(nfs, marker_row.clone(), Value::from(Vec::new()))])
+        .with_deletes(vec![(nfs, watch.clone())]);
     let mut operation = audit_op(None).with_row_fence(fence);
     let marker = Ulid::generate();
     operation.version_id = Some(marker);
@@ -1756,10 +1752,8 @@ fn fence_rows_commit() {
     operation.pending_version_id = Some(marker);
     assert_eq!(space(&operation.next(head_read(None))), nfs);
     let taken: Value = b"token".to_vec().into();
-    let mut refused = audit_op(None).with_row_fence(RowFence::new(
-        vec![(nfs.clone(), watch.clone(), None)],
-        Vec::new(),
-    ));
+    let mut refused =
+        audit_op(None).with_row_fence(RowFence::new(vec![(nfs, watch.clone(), None)], Vec::new()));
     refused.state = DeleteObjectState::ReadCurrentLookup;
     refused.pending_version_id = Some(marker);
     refused.next(head_read(None)).unwrap();
@@ -1775,7 +1769,7 @@ fn fence_rows_commit() {
     let IoCall::Delete(deletes) = call(operation.next(IoResult::Done)) else {
         panic!("the fence deletes follow its writes");
     };
-    assert_eq!(deletes, [(nfs, watch)]);
+    assert_eq!(*deletes, [(nfs, watch)]);
     assert!(matches!(
         operation.next(IoResult::Done),
         Ok(Next::Then { .. })

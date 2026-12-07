@@ -21,7 +21,7 @@ use ulid::Ulid;
 use aruna_core::structs::execution::job::input::{upload_key, upload_stale};
 use aruna_core::transfer::GrantRecord;
 
-type Writes = Vec<(String, Key, Value)>;
+type Writes = Vec<(&'static str, Key, Value)>;
 
 /// One conditional change of a transfer record.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,8 +111,8 @@ pub(crate) struct RecordOperation {
     pending: Option<RecordOutcome>,
 }
 
-fn entry(key: &[u8], value: Value) -> (String, Key, Value) {
-    (FEDERATION_KEYSPACE.to_string(), key.to_vec().into(), value)
+fn entry(key: &[u8], value: Value) -> (&'static str, Key, Value) {
+    (FEDERATION_KEYSPACE, key.to_vec().into(), value)
 }
 
 impl RecordOperation {
@@ -253,19 +253,13 @@ impl Operation for RecordOperation {
     type Error = RecordError;
 
     fn first(&mut self) -> Turn {
-        let key = (
-            FEDERATION_KEYSPACE.to_string(),
-            self.change.key().to_vec().into(),
-        );
+        let key = (FEDERATION_KEYSPACE, self.change.key().to_vec().into());
         // A stale upload is read in this transaction, so a racing claim conflicts.
         let reads = match self.stale() {
             Some(stale) => vec![
                 key,
-                (
-                    ROCRATE_UPLOAD_KEYSPACE.to_string(),
-                    upload_key(stale.upload_id),
-                ),
-                (DEDUP_INDEX_KEYSPACE.to_string(), stale.dedup_key.into()),
+                (ROCRATE_UPLOAD_KEYSPACE, upload_key(stale.upload_id)),
+                (DEDUP_INDEX_KEYSPACE, stale.dedup_key.into()),
             ],
             None => vec![key],
         };
@@ -366,7 +360,7 @@ mod tests {
             record: record.clone(),
         };
         let mut operation = RecordOperation::new(change.clone());
-        let read = vec![(FEDERATION_KEYSPACE.to_string(), b"grant".to_vec().into())];
+        let read = vec![(FEDERATION_KEYSPACE, b"grant".to_vec().into())];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
         assert!(wrote(&operation.next(stored(vec![None]))).is_some());
         assert_eq!(

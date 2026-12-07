@@ -300,7 +300,7 @@ impl RegisterBucketOperation {
             created_by: self.input.user_id,
         };
         let row = (
-            OFFERED_DIRECTORY_KEYSPACE.to_string(),
+            OFFERED_DIRECTORY_KEYSPACE,
             offer_key(&self.input.bucket),
             Value::from(record.to_bytes()?),
         );
@@ -337,8 +337,8 @@ impl Operation for RegisterBucketOperation {
     fn first(&mut self) -> RegisterTurn {
         let key = offer_key(&self.input.bucket);
         Ok(Next::Call(IoCall::Read(vec![
-            (OFFERED_DIRECTORY_KEYSPACE.to_string(), key.clone()),
-            (S3_BUCKET_KEYSPACE.to_string(), key),
+            (OFFERED_DIRECTORY_KEYSPACE, key.clone()),
+            (S3_BUCKET_KEYSPACE, key),
         ])))
     }
 
@@ -401,7 +401,7 @@ impl SweepOperation {
 
     fn page(&self) -> SweepTurn {
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: self.prefix.clone().ok_or(IoError::Unfinished)?,
             after: self.after.clone(),
             limit: LIST_PAGE,
@@ -493,7 +493,7 @@ impl Operation for WithdrawOfferOperation {
                     .ok_or_else(|| OfferError::NotOffered(bucket.clone()))?;
                 self.group_id = Some(OfferedDirectory::from_bytes(&row)?.group_id);
                 self.step = WithdrawStep::Delete;
-                let row = (OFFERED_DIRECTORY_KEYSPACE.to_string(), offer_key(bucket));
+                let row = (OFFERED_DIRECTORY_KEYSPACE, offer_key(bucket));
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
             WithdrawStep::Delete => {

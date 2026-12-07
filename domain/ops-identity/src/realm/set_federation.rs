@@ -277,7 +277,7 @@ impl FederationWrite {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -507,7 +507,7 @@ mod tests {
         }
     }
 
-    async fn write(ctx: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn write(ctx: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&ctx.storage_handle, key_space, key, value).await;
     }
 
@@ -690,7 +690,7 @@ mod tests {
         let stored = RealmConfigDocument::from_bytes(&writes[0].2).unwrap();
         let ops = writes
             .iter()
-            .filter(|(key_space, _, _)| key_space == SYNC_OUTBOX_KEYSPACE)
+            .filter(|(key_space, _, _)| *key_space == SYNC_OUTBOX_KEYSPACE)
             .map(|(_, _, value)| {
                 let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
                 match record.event {

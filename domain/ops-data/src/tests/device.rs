@@ -59,7 +59,7 @@ pub(crate) fn record() -> MetadataRegistryRecord {
 /// Stores rows outside any transaction; `true` once storage took them.
 pub(crate) async fn write_rows(
     context: &DriverContext,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     txn_id: Option<TxnId>,
 ) -> bool {
     let write = StorageEffect::BatchWrite { writes, txn_id };
@@ -72,7 +72,7 @@ pub(crate) async fn write_rows(
 /// Deletes rows outside any transaction; `true` once storage took the deletes.
 pub(crate) async fn delete_rows(
     context: &DriverContext,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     txn_id: Option<TxnId>,
 ) -> bool {
     let delete = StorageEffect::BatchDelete { deletes, txn_id };
@@ -85,12 +85,12 @@ pub(crate) async fn delete_rows(
 /// One row, or `None` when it is absent or the read failed.
 pub(crate) async fn read_value(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     txn_id: Option<TxnId>,
 ) -> Option<Value> {
     let read = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key,
         txn_id,
     };

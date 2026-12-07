@@ -232,7 +232,7 @@ async fn shuffled_retirement_replays() {
                             continue;
                         }
                         assert_eq!(
-                            read_storage_value(&holder.storage, &keyspace, key).await,
+                            read_storage_value(&holder.storage, keyspace, key).await,
                             Some(expected),
                             "revision {} retains its {keyspace} row",
                             record.revision_id

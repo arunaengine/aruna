@@ -75,7 +75,7 @@ mod tests {
             distribution: Some(binding(&snapshot, 1, 5)),
         };
         let write = StorageEffect::Write {
-            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
             key: b"refseq".to_vec().into(),
             value: bucket.to_bytes().unwrap().into(),
             txn_id: None,

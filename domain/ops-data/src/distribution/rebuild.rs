@@ -82,8 +82,8 @@ enum Walk {
 /// What the open transaction commits: the next account rows and the deletes that go along.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Plan {
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     counters: Vec<(Key, RangeCounters)>,
 }
 
@@ -124,7 +124,7 @@ fn walk_read(config: &RebuildConfig, walk: Walk, account: &RangeAccount, end: It
         Walk::Uploads => UPLOAD_INVENTORY_KEYSPACE,
     };
     let range = StorageEffect::IterRange {
-        key_space: key_space.to_string(),
+        key_space,
         start,
         end,
         limit: config.page_rows,
@@ -226,7 +226,7 @@ impl RebuildStepOperation {
             return self.finish();
         }
         let add = IoCall::AddCounters {
-            space: RANGE_COUNTER_KEYSPACE.to_string(),
+            space: RANGE_COUNTER_KEYSPACE,
             deltas,
         };
         self.call(StepState::Count, add)
@@ -278,7 +278,7 @@ impl RebuildStepOperation {
                     if let Some(group) = self.config.group_id {
                         let key = dirty_share_key(group).into();
                         let generation = self.mint.mint(self.now_ms).to_bytes().to_vec().into();
-                        let marker = (NODE_STATS_KEYSPACE.to_string(), key, generation);
+                        let marker = (NODE_STATS_KEYSPACE, key, generation);
                         activation.writes.push(marker);
                     }
                     self.plan = Plan {
@@ -357,7 +357,7 @@ impl Operation for RebuildStepOperation {
             StepKind::Activate => activation_reads(set_id, range_id, &self.account),
             _ => {
                 let key = account_key(set_id, range_id).into();
-                vec![(RANGE_ACCOUNT_KEYSPACE.to_string(), key)]
+                vec![(RANGE_ACCOUNT_KEYSPACE, key)]
             }
         };
         Ok(Next::Call(IoCall::Read(reads)))

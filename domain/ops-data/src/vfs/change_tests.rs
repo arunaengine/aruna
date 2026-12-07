@@ -69,9 +69,9 @@ fn stage(key: &str) -> NfsStageRecord {
 fn guarded_write_refused() {
     let key = Key::from(b"k".to_vec());
     let plan = MovePlan {
-        guards: vec![("nfs".to_string(), key.clone(), None)],
-        writes: vec![("nfs".to_string(), key.clone(), Value::from(b"v".to_vec()))],
-        deletes: vec![("nfs".to_string(), Key::from(b"old".to_vec()))],
+        guards: vec![("nfs", key.clone(), None)],
+        writes: vec![("nfs", key.clone(), Value::from(b"v".to_vec()))],
+        deletes: vec![("nfs", Key::from(b"old".to_vec()))],
     };
     let mut operation = GuardedWriteOperation::new(plan.clone());
     assert_eq!(operation.transaction(), TransactionMode::Write);

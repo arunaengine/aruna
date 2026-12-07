@@ -119,7 +119,7 @@ impl Operation for FamilyAuditOperation {
             .transpose()?
             .map(|key| record_key(&key));
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: self.config.scope.prefix(),
             after,
             limit: self.config.limit.get(),
@@ -137,7 +137,7 @@ impl Operation for FamilyAuditOperation {
                 // A plain storage effect, so a failed conflict read comes back as an event.
                 Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
                     StorageEffect::Iter {
-                        key_space: FAMILY_CONFLICT_KEYSPACE.to_string(),
+                        key_space: FAMILY_CONFLICT_KEYSPACE,
                         prefix: Some(self.config.scope.prefix()),
                         start: None,
                         limit: MAX_CONFLICT_ROWS,

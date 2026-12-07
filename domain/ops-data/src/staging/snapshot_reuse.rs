@@ -68,9 +68,9 @@ impl SnapshotReuseOperation {
         }
     }
 
-    fn read(&mut self, step: ReuseStep, key_space: &str, key: Key) -> Next<Reusable> {
+    fn read(&mut self, step: ReuseStep, key_space: &'static str, key: Key) -> Next<Reusable> {
         self.step = step;
-        Next::Call(IoCall::Read(vec![(key_space.to_string(), key)]))
+        Next::Call(IoCall::Read(vec![(key_space, key)]))
     }
 
     /// The next read, or the answer once a row is missing or does not match.
@@ -151,7 +151,7 @@ mod tests {
     fn missing_head_ignored() {
         let mut reuse = operation();
         let head = BlobHeadKey::new("bucket", "key").to_bytes().unwrap();
-        let read = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())]);
+        let read = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE, head.into())]);
         assert_eq!(reuse.first(), Ok(Next::Call(read)));
         assert_eq!(
             reuse.next(IoResult::Values(vec![None])),

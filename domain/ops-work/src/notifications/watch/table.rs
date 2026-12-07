@@ -69,7 +69,7 @@ impl RebuildTableOperation {
     fn scan(&mut self, after: Option<Key>) -> Next<WatchInterestTable> {
         self.state = TableState::Scan;
         Next::Call(IoCall::Page {
-            space: WATCH_INTEREST_KEYSPACE.to_string(),
+            space: WATCH_INTEREST_KEYSPACE,
             prefix: Key::from(self.prefix.clone()),
             after,
             limit: TABLE_PAGE,
@@ -97,7 +97,7 @@ impl RebuildTableOperation {
                 self.rows.push_front((key, value));
                 self.state = TableState::Config(realm_id);
                 let key = Key::from(realm_id.as_bytes().to_vec());
-                return Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE.to_string(), key)]));
+                return Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)]));
             };
             if eligible
                 .as_ref()
@@ -174,7 +174,7 @@ mod call_tests {
 
     fn scan(after: Option<Key>) -> Next<WatchInterestTable> {
         Next::Call(IoCall::Page {
-            space: WATCH_INTEREST_KEYSPACE.to_string(),
+            space: WATCH_INTEREST_KEYSPACE,
             prefix: Key::from(interest_node_prefix()),
             after,
             limit: TABLE_PAGE,
@@ -190,7 +190,7 @@ mod call_tests {
             rows: vec![digest_row(node_id(1)), digest_row(node_id(2))],
             next: None,
         };
-        let config = IoCall::Read(vec![(REALM_CONFIG_KEYSPACE.to_string(), config_key)]);
+        let config = IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, config_key)]);
         assert_eq!(rebuild.next(page), Ok(Next::Call(config)));
         assert_eq!(
             rebuild.next(IoResult::Values(vec![None])),

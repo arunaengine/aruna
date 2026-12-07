@@ -51,7 +51,7 @@ impl ServePolicyOperation {
         }
         self.config_read = true;
         let target = placement_policy_target(self.policy_ref.policy_id);
-        let row = (target.storage_keyspace().to_string(), target.storage_key());
+        let row = (target.storage_keyspace(), target.storage_key());
         Next::Call(IoCall::Read(vec![row]))
     }
 

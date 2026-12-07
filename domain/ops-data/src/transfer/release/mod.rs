@@ -234,7 +234,7 @@ impl ReleaseMembersOperation {
     fn read_rows(&mut self, after: Option<Key>) -> Next<MembersOutput> {
         self.state = MembersState::Rows;
         Next::Call(IoCall::Page {
-            space: BUCKET_RELEASE_KEYSPACE.to_string(),
+            space: BUCKET_RELEASE_KEYSPACE,
             prefix: release_prefix(&self.config.bucket).into(),
             after,
             limit: ROW_PAGE,
@@ -502,11 +502,11 @@ impl Operation for ReleaseMembersOperation {
         self.state = MembersState::ReadSet;
         Ok(Next::Call(IoCall::Read(vec![
             (
-                DISTRIBUTION_KEYSPACE.to_string(),
+                DISTRIBUTION_KEYSPACE,
                 binding.set_id.to_bytes().to_vec().into(),
             ),
             (
-                DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+                DISTRIBUTION_FENCE_KEYSPACE,
                 LocalFence::key(binding.set_id).into(),
             ),
         ])))

@@ -322,11 +322,7 @@ impl Operation for PatchRowOperation {
         }
         record.updated_at_ms = self.now_ms;
         let key = workflow_key(self.workflow_id);
-        let row = (
-            WORKFLOW_KEYSPACE.to_string(),
-            key,
-            record.to_bytes()?.into(),
-        );
+        let row = (WORKFLOW_KEYSPACE, key, record.to_bytes()?.into());
         self.record = Some(record);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -410,13 +406,10 @@ struct DeleteRowsOperation {
 
 impl DeleteRowsOperation {
     fn start_delete(&mut self) -> Next<()> {
-        let mut rows = vec![(
-            WORKFLOW_KEYSPACE.to_string(),
-            workflow_key(self.workflow_id),
-        )];
+        let mut rows = vec![(WORKFLOW_KEYSPACE, workflow_key(self.workflow_id))];
         for key in std::mem::take(&mut self.keys) {
-            rows.push((WORKFLOW_VERSION_KEYSPACE.into(), key.clone()));
-            rows.push((WORKFLOW_SOURCE_KEYSPACE.into(), key));
+            rows.push((WORKFLOW_VERSION_KEYSPACE, key.clone()));
+            rows.push((WORKFLOW_SOURCE_KEYSPACE, key));
         }
         self.step = DeleteStep::DeleteRows;
         Next::Call(IoCall::Delete(rows))

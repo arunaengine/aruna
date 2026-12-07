@@ -186,16 +186,13 @@ impl UploadPartOperation {
         check_fence_row(value.as_deref(), &input.bucket, &input.key)?;
         let id: Key = input.upload_id.to_bytes().to_vec().into();
         let reads = vec![
-            (UPLOAD_KEYSPACE.to_string(), id.clone()),
+            (UPLOAD_KEYSPACE, id.clone()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
             (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
-            (
-                UPLOAD_PART_KEYSPACE.to_string(),
+                UPLOAD_PART_KEYSPACE,
                 part_key(input.upload_id, input.part_number)?,
             ),
-            (ABE_PENDING_KEYSPACE.to_string(), id),
+            (ABE_PENDING_KEYSPACE, id),
         ];
         self.call(PartStep::ReadUpload, IoCall::Read(reads))
     }
@@ -259,7 +256,7 @@ impl UploadPartOperation {
         let prefix = MultipartPartKey::prefix(self.input.upload_id)?;
         self.sealing = Some((resolved, blob));
         let page = IoCall::Page {
-            space: UPLOAD_PART_KEYSPACE.to_string(),
+            space: UPLOAD_PART_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: 10_000,
@@ -448,7 +445,7 @@ impl UploadPartOperation {
         let work = reconcile_work(location, self.input.upload_id, self.input.part_number);
         match work.to_bytes() {
             Ok(value) => {
-                let row = (BLOB_CLEANUP_KEYSPACE.to_string(), key, value.into());
+                let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
                 Some(IoCall::Write(vec![row]))
             }
             Err(error) => {
@@ -609,12 +606,12 @@ impl PartRecordWrite {
         let reconcile = reconcile_work(self.location.clone(), self.upload_id, self.part_number);
         let mut writes = vec![
             (
-                UPLOAD_PART_KEYSPACE.to_string(),
+                UPLOAD_PART_KEYSPACE,
                 part_key(self.upload_id, self.part_number)?,
                 record.to_bytes()?.into(),
             ),
             (
-                BLOB_CLEANUP_KEYSPACE.to_string(),
+                BLOB_CLEANUP_KEYSPACE,
                 self.location.ulid.to_bytes().to_vec().into(),
                 reconcile.to_bytes()?.into(),
             ),
@@ -622,7 +619,7 @@ impl PartRecordWrite {
         if let Some(location) = replaced {
             let work = BlobCleanupWork::DeleteBlob { location };
             writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
+                BLOB_CLEANUP_KEYSPACE,
                 self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
                 work.to_bytes()?.into(),
             ));
@@ -810,14 +807,14 @@ mod test {
         }
     }
 
-    fn written_rows(turn: RecordTurn) -> Vec<(String, Key, Value)> {
+    fn written_rows(turn: RecordTurn) -> Vec<(&'static str, Key, Value)> {
         match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes,
             other => panic!("expected the part rows, got {other:?}"),
         }
     }
 
-    fn cleanup_work(row: &(String, Key, Value)) -> BlobCleanupWork {
+    fn cleanup_work(row: &(&'static str, Key, Value)) -> BlobCleanupWork {
         assert_eq!(row.0, BLOB_CLEANUP_KEYSPACE);
         BlobCleanupWork::from_bytes(row.2.as_ref()).unwrap()
     }

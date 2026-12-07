@@ -93,12 +93,12 @@ pub fn refusing(real: StorageHandle, key_space: &'static str) -> StorageHandle {
         }
         | StorageEffect::Delete {
             key_space: space, ..
-        } => space == key_space,
+        } => *space == key_space,
         StorageEffect::BatchWrite { writes, .. } => {
-            writes.iter().any(|(space, ..)| space == key_space)
+            writes.iter().any(|(space, ..)| *space == key_space)
         }
         StorageEffect::BatchDelete { deletes, .. } => {
-            deletes.iter().any(|(space, _)| space == key_space)
+            deletes.iter().any(|(space, _)| *space == key_space)
         }
         _ => false,
     })

@@ -86,7 +86,7 @@ impl MarkReadOperation {
 
     fn scan(&self, after: Option<Key>) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_INBOX_KEYSPACE,
             prefix: notification_inbox_prefix(self.input.recipient),
             after,
             limit: MARK_PAGE_SIZE,
@@ -205,7 +205,7 @@ mod tests {
     async fn read_all(storage: &StorageHandle, recipient: UserId) -> Vec<NotificationRecord> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_INBOX_KEYSPACE,
                 prefix: Some(notification_inbox_prefix(recipient)),
                 start: None,
                 limit: 4096,
@@ -224,7 +224,7 @@ mod tests {
     async fn read_prune_index(storage: &StorageHandle) -> Vec<(Vec<u8>, Vec<u8>)> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: PRUNE_INDEX_KEYSPACE.to_string(),
+                key_space: PRUNE_INDEX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 4096,
@@ -505,7 +505,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                    key_space: NOTIFICATION_INBOX_KEYSPACE,
                     key: notification_inbox_key(
                         recipient,
                         original.created_at_ms,

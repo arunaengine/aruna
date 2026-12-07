@@ -906,7 +906,7 @@ mod tests {
         assert!(readiness.is_draining());
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "late".to_string(),
+                key_space: "late",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -938,7 +938,7 @@ mod tests {
             // before the close rather than behind it.
             child_storage
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: "child".to_string(),
+                    key_space: "child",
                     key: b"key".to_vec().into(),
                     value: b"value".to_vec().into(),
                     txn_id: None,

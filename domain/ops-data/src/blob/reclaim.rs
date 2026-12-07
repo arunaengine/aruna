@@ -146,10 +146,7 @@ impl ReclaimBlobOperation {
     /// location row stays.
     fn drop_candidate(&mut self, verdict: ReclaimVerdict) -> Turn {
         self.verdict = Some(verdict);
-        let delete = vec![(
-            BLOB_RECLAIM_KEYSPACE.to_string(),
-            self.key.to_bytes().into(),
-        )];
+        let delete = vec![(BLOB_RECLAIM_KEYSPACE, self.key.to_bytes().into())];
         self.call(ReclaimState::DeleteRows, IoCall::Delete(delete))
     }
 
@@ -211,7 +208,7 @@ impl ReclaimBlobOperation {
 
     fn scan_aliases(&mut self, start: Option<Key>) -> Turn {
         let page = IoCall::Page {
-            space: PATHS_INDEX_KEYSPACE.to_string(),
+            space: PATHS_INDEX_KEYSPACE,
             prefix: HashIndex::hash_prefix(&self.key.blake3)?.into(),
             after: start,
             limit: ALIAS_PAGE,
@@ -226,10 +223,7 @@ impl ReclaimBlobOperation {
             .map(|(key, _)| {
                 let alias = HashIndex::from_bytes(key.as_ref())?;
                 let version = VersionKey::new(&alias.bucket, &alias.key, alias.version_id);
-                Ok((
-                    BLOB_VERSIONS_KEYSPACE.to_string(),
-                    version.to_bytes()?.into(),
-                ))
+                Ok((BLOB_VERSIONS_KEYSPACE, version.to_bytes()?.into()))
             })
             .collect::<Result<Vec<_>, ConversionError>>()?;
         if reads.is_empty() {
@@ -264,7 +258,7 @@ impl ReclaimBlobOperation {
         let location = self.location.as_ref().ok_or(ReclaimBlobError::Failed)?;
         let archive = ArchiveKey::of(location);
         let page = IoCall::Page {
-            space: COPY_OWNER_KEYSPACE.to_string(),
+            space: COPY_OWNER_KEYSPACE,
             prefix: CopyOwner::prefix(&archive).into(),
             after: None,
             limit: 2,
@@ -282,17 +276,14 @@ impl ReclaimBlobOperation {
         });
         let mut deletes = vec![
             (
-                BLOB_LOCATIONS_KEYSPACE.to_string(),
+                BLOB_LOCATIONS_KEYSPACE,
                 self.location_key().to_bytes().into(),
             ),
-            (
-                BLOB_RECLAIM_KEYSPACE.to_string(),
-                self.key.to_bytes().into(),
-            ),
+            (BLOB_RECLAIM_KEYSPACE, self.key.to_bytes().into()),
         ];
         if location.is_external() {
             let key = version_key(location.ulid);
-            deletes.push((BACKEND_VERSION_KEYSPACE.to_string(), key));
+            deletes.push((BACKEND_VERSION_KEYSPACE, key));
         }
         self.call(ReclaimState::DeleteRows, IoCall::Delete(deletes))
     }
@@ -311,7 +302,7 @@ impl ReclaimBlobOperation {
         }
         let work = (BlobCleanupWork::DeleteBlob { location }).to_bytes()?;
         let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
+            BLOB_CLEANUP_KEYSPACE,
             self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
             work.into(),
         );
@@ -454,7 +445,7 @@ mod tests {
     /// The key space of the first row a step reads.
     fn space(turn: &Turn) -> &str {
         match turn {
-            Ok(Next::Call(IoCall::Read(rows))) => &rows[0].0,
+            Ok(Next::Call(IoCall::Read(rows))) => rows[0].0,
             other => panic!("expected a read, got {other:?}"),
         }
     }
@@ -489,15 +480,15 @@ mod tests {
         ReclaimCandidateKey::new(BackendRef::node_default(), EncodingClass::Raw, HASH)
     }
 
-    async fn write(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn write(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
-    async fn read(context: &DriverContext, key_space: &str, key: Vec<u8>) -> Option<Value> {
+    async fn read(context: &DriverContext, key_space: &'static str, key: Vec<u8>) -> Option<Value> {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 txn_id: None,
             })
@@ -778,7 +769,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("bucket", "key", version_id)
                     .to_bytes()
                     .unwrap()

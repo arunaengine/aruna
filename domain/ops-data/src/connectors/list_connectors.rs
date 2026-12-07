@@ -73,7 +73,7 @@ impl ListSourceOperation {
 
     fn page(&self, after: Option<Key>) -> Next<ListSourceResult> {
         Next::Call(IoCall::Page {
-            space: SOURCE_INDEX_KEYSPACE.to_string(),
+            space: SOURCE_INDEX_KEYSPACE,
             prefix: source_connector_prefix(self.input.group_id),
             after,
             limit: LIST_CONNECTOR_SIZE.min(self.limit.saturating_sub(self.connectors.len())),

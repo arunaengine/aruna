@@ -51,13 +51,13 @@ pub fn overflow_key(topic_id: irokle::TopicId) -> ByteView {
 }
 
 fn write_row(key: Key, value: Value) -> IoCall {
-    IoCall::Write(vec![(APPLIED_OPS_KEYSPACE.to_string(), key, value)])
+    IoCall::Write(vec![(APPLIED_OPS_KEYSPACE, key, value)])
 }
 
 fn delete_rows(keys: Vec<Key>) -> IoCall {
     IoCall::Delete(
         keys.into_iter()
-            .map(|key| (APPLIED_OPS_KEYSPACE.to_string(), key))
+            .map(|key| (APPLIED_OPS_KEYSPACE, key))
             .collect(),
     )
 }
@@ -184,7 +184,7 @@ impl ReplayOverflowOperation {
             topic_cursor_key(topic_id),
         ]
         .into_iter()
-        .map(|key| (APPLIED_OPS_KEYSPACE.to_string(), key))
+        .map(|key| (APPLIED_OPS_KEYSPACE, key))
         .collect();
         self.sweep = Some(Sweep {
             topic_id,
@@ -335,7 +335,7 @@ impl Operation for ReplayOverflowOperation {
 
     fn first(&mut self) -> ReplayNext {
         Ok(Next::Call(IoCall::Page {
-            space: APPLIED_OPS_KEYSPACE.to_string(),
+            space: APPLIED_OPS_KEYSPACE,
             prefix: ByteView::from(OVERFLOW_PREFIX.to_vec()),
             after: None,
             limit: MAX_OVERFLOW_TOPICS,

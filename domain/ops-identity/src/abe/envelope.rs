@@ -45,8 +45,8 @@ impl EnvelopeOperation {
         self.id = Some(id);
         let key = id.to_bytes().to_vec();
         Ok(Next::Call(IoCall::Read(vec![
-            (ABE_ENVELOPE_KEYSPACE.to_string(), key.clone().into()),
-            (ABE_ARCHIVE_KEYSPACE.to_string(), key.into()),
+            (ABE_ENVELOPE_KEYSPACE, key.clone().into()),
+            (ABE_ARCHIVE_KEYSPACE, key.into()),
         ])))
     }
     fn read_anchor(
@@ -66,7 +66,7 @@ impl EnvelopeOperation {
         }
         let key = envelope.context.parameters.key.key();
         self.result = Some((envelope, archive));
-        let read = (ABE_PARAMETERS_KEYSPACE.to_string(), key.into());
+        let read = (ABE_PARAMETERS_KEYSPACE, key.into());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 }
@@ -80,8 +80,8 @@ impl Operation for EnvelopeOperation {
     fn first(&mut self) -> Result<Next<Envelope>, AbeError> {
         let key = self.version.to_bytes().map_err(|_| AbeError::Context)?;
         Ok(Next::Call(IoCall::Read(vec![
-            (BLOB_VERSIONS_KEYSPACE.to_string(), key.clone().into()),
-            (ABE_VERSION_KEYSPACE.to_string(), key.into()),
+            (BLOB_VERSIONS_KEYSPACE, key.clone().into()),
+            (ABE_VERSION_KEYSPACE, key.into()),
         ])))
     }
     fn next(&mut self, result: IoResult) -> Result<Next<Envelope>, AbeError> {

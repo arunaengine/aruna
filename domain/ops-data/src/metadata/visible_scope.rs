@@ -42,7 +42,7 @@ impl DeletedGraphsOperation {
 
     fn page(after: Option<Key>) -> Turn<DeletedGraphs> {
         Ok(Next::Call(IoCall::Page {
-            space: GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+            space: GRAPH_LIFECYCLE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: REGISTRY_CANDIDATE_LIMIT.saturating_add(1),

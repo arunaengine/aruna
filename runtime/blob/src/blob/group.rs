@@ -395,7 +395,7 @@ impl BlobHandler {
         let record = self
             .storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: STORAGE_BACKEND_KEYSPACE.to_string(),
+                key_space: STORAGE_BACKEND_KEYSPACE,
                 key,
                 txn_id,
             })

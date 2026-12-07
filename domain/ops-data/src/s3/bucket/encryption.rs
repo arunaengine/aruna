@@ -310,7 +310,7 @@ impl EnableEncryptionOperation {
     fn scan_versions(&mut self) -> EnableTurn {
         let prefix = VersionKey::bucket_prefix(&self.input.bucket)?;
         let page = IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: prefix.into(),
             after: self.size_cursor.clone(),
             limit: SIZE_PAGE,
@@ -333,7 +333,7 @@ impl EnableEncryptionOperation {
         }
         let reads = locations
             .into_iter()
-            .map(|key| (BLOB_LOCATIONS_KEYSPACE.to_string(), key.into()))
+            .map(|key| (BLOB_LOCATIONS_KEYSPACE, key.into()))
             .collect();
         self.call(EnableState::ReadSizes, IoCall::Read(reads))
     }
@@ -535,11 +535,7 @@ impl EnableEncryptionOperation {
             writes.push(row)
         }
         let group = group_bucket_key(self.input.group_id, &self.input.bucket);
-        writes.push((
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            group,
-            Vec::new().into(),
-        ));
+        writes.push((GROUP_ENCRYPTED_KEYSPACE, group, Vec::new().into()));
         self.result = Some(EnableResult {
             settings: self.settings.clone(),
             key: record,
@@ -725,7 +721,7 @@ pub(crate) fn stage_page(bucket: &str, incarnation: u128) -> Option<IoCall> {
     let scope = BucketScope::new(bucket, incarnation);
     let prefix = VfsKey::scope_prefix(STAGE_TAG, &scope).ok()?;
     Some(IoCall::Page {
-        space: NFS_STATE_KEYSPACE.to_string(),
+        space: NFS_STATE_KEYSPACE,
         prefix: prefix.into(),
         after: None,
         limit: 1,
@@ -740,7 +736,7 @@ fn encrypt_rows(
     record: &BucketKeyRecord,
     compression: Compression,
     now_ms: u64,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let plan = aruna_core::structs::storage::encryption::SealPlan::capture(settings, record)
         .map_err(ConversionError::from)?;
     let target = aruna_core::structs::storage::transition::TransitionTarget { compression, plan };
@@ -750,12 +746,12 @@ fn encrypt_rows(
     let key: Key = bucket.as_bytes().to_vec().into();
     Ok(vec![
         (
-            aruna_core::keyspaces::TRANSITION_KEYSPACE.to_string(),
+            aruna_core::keyspaces::TRANSITION_KEYSPACE,
             key.clone(),
             transition.to_bytes()?.into(),
         ),
         (
-            aruna_core::keyspaces::TRANSITION_QUEUE_KEYSPACE.to_string(),
+            aruna_core::keyspaces::TRANSITION_QUEUE_KEYSPACE,
             key,
             Vec::new().into(),
         ),

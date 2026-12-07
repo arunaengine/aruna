@@ -169,7 +169,7 @@ impl Operation for WitnessDrainOperation {
 
     fn first(&mut self) -> DrainNext {
         Ok(Next::Call(IoCall::Page {
-            space: WITNESS_DEADLINE_KEYSPACE.to_string(),
+            space: WITNESS_DEADLINE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: WITNESS_DRAIN_BATCH,

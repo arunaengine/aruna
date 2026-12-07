@@ -1002,7 +1002,7 @@ impl PlacementWrite {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.actor)?.into(),
             ),
@@ -1076,7 +1076,7 @@ impl PlacementWrite {
         Ok(self.scan(Stage::Registry, METADATA_INDEX_KEYSPACE))
     }
 
-    fn scan(&mut self, stage: Stage, space: &str) -> Next<RealmConfigDocument> {
+    fn scan(&mut self, stage: Stage, space: KeySpace) -> Next<RealmConfigDocument> {
         let pages = PrefixPages::new(space, Key::from(Vec::new()), STRATEGY_PAGE_SIZE);
         let call = pages.call();
         self.pages = Some(pages);
@@ -1133,7 +1133,7 @@ impl PlacementWrite {
         }
         let keys: Vec<Key> = rows.into_iter().map(|(key, _)| key).collect();
         let reads = (keys.iter())
-            .map(|key| (EVENT_LOG_KEYSPACE.to_string(), key.clone()))
+            .map(|key| (EVENT_LOG_KEYSPACE, key.clone()))
             .collect();
         self.pending = Some(keys);
         self.stage = Stage::PendingEvents;

@@ -386,7 +386,7 @@ struct PromotePage {
 
 impl PromotePage {
     /// Reads `reads` and keeps their keys for the answer.
-    fn read(&mut self, step: PageStep, reads: Vec<(String, Key)>) -> Turn<PageEnd> {
+    fn read(&mut self, step: PageStep, reads: Vec<(&'static str, Key)>) -> Turn<PageEnd> {
         self.asked = reads.iter().map(|(_, key)| key.clone()).collect();
         self.step = step;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -413,11 +413,8 @@ impl PromotePage {
             .bucket_key()
             .ok_or(PromoteError::NoKey)?;
         let reads = vec![
-            (BUCKET_KEY_KEYSPACE.to_string(), key.key().into()),
-            (
-                PENDING_CLAIM_KEYSPACE.to_string(),
-                self.archive.to_bytes().into(),
-            ),
+            (BUCKET_KEY_KEYSPACE, key.key().into()),
+            (PENDING_CLAIM_KEYSPACE, self.archive.to_bytes().into()),
         ];
         self.read(PageStep::ReadKey, reads)
     }
@@ -442,7 +439,7 @@ impl PromotePage {
         known.hashes.extend(self.hashes.clone());
         let key = BlobLocationKey::new(self.blake3, known.format.encoding(), known.backend.clone());
         let row = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             key.to_bytes().into(),
             known.to_bytes()?.into(),
         );
@@ -453,7 +450,7 @@ impl PromotePage {
     fn scan_owners(&mut self) -> Turn<PageEnd> {
         self.step = PageStep::ScanOwners;
         Ok(Next::Call(IoCall::Page {
-            space: COPY_OWNER_KEYSPACE.to_string(),
+            space: COPY_OWNER_KEYSPACE,
             prefix: CopyOwner::prefix(&self.archive).into(),
             after: self.cursor.clone(),
             limit: PROMOTE_PAGE,
@@ -470,10 +467,7 @@ impl PromotePage {
             .iter()
             .map(|(key, _)| {
                 let owner = CopyOwner::from_key(key)?;
-                Ok((
-                    BLOB_VERSIONS_KEYSPACE.to_string(),
-                    owner.version.to_bytes()?.into(),
-                ))
+                Ok((BLOB_VERSIONS_KEYSPACE, owner.version.to_bytes()?.into()))
             })
             .collect::<Result<Vec<_>, ConversionError>>()?;
         if reads.is_empty() {
@@ -503,7 +497,7 @@ impl PromotePage {
         }
         let reads = buckets
             .into_iter()
-            .map(|bucket| (S3_BUCKET_KEYSPACE.to_string(), bucket.into_bytes().into()))
+            .map(|bucket| (S3_BUCKET_KEYSPACE, bucket.into_bytes().into()))
             .collect();
         self.read(PageStep::ReadBuckets, reads)
     }
@@ -531,15 +525,12 @@ impl PromotePage {
             .map(|(key, _)| {
                 let version = VersionKey::from_bytes(key)?;
                 let managed = ManagedCopyKey::new(version, backend.clone());
-                Ok((
-                    MANAGED_COPY_KEYSPACE.to_string(),
-                    managed.to_bytes()?.into(),
-                ))
+                Ok((MANAGED_COPY_KEYSPACE, managed.to_bytes()?.into()))
             })
             .collect::<Result<Vec<_>, ConversionError>>()?;
         // Each version's envelope id follows, in the same order.
         let envelopes = self.pending.iter();
-        reads.extend(envelopes.map(|(key, _)| (ABE_VERSION_KEYSPACE.to_string(), key.clone())));
+        reads.extend(envelopes.map(|(key, _)| (ABE_VERSION_KEYSPACE, key.clone())));
         self.read(PageStep::ReadManaged, reads)
     }
 
@@ -566,11 +557,7 @@ impl PromotePage {
             let mut record = ManagedCopyRecord::from_bytes(&value)?;
             if record.location.same_object(location) {
                 record.location.hashes.extend(self.hashes.clone());
-                writes.push((
-                    MANAGED_COPY_KEYSPACE.to_string(),
-                    key,
-                    record.to_bytes()?.into(),
-                ));
+                writes.push((MANAGED_COPY_KEYSPACE, key, record.to_bytes()?.into()));
             }
         }
         let groups = std::mem::take(&mut self.groups);
@@ -581,7 +568,7 @@ impl PromotePage {
             };
             let version_key = VersionKey::from_bytes(&key)?;
             if let Some(id) = envelope {
-                writes.push((ABE_ARCHIVE_KEYSPACE.to_string(), id, mapping.clone().into()));
+                writes.push((ABE_ARCHIVE_KEYSPACE, id, mapping.clone().into()));
             }
             version.state = BlobVersionState::Materialized {
                 blob_hash: blake3,
@@ -600,11 +587,7 @@ impl PromotePage {
                 };
                 self.learned.push((version_key.clone(), *set_id, added));
             }
-            writes.push((
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                key,
-                version.to_bytes()?.into(),
-            ));
+            writes.push((BLOB_VERSIONS_KEYSPACE, key, version.to_bytes()?.into()));
             // A bucket that is gone keeps its promoted version but gets no hash alias.
             if let Some(group_id) = groups.get(&version_key.bucket) {
                 let alias = HeadAliasContext::new(
@@ -640,7 +623,7 @@ impl PromotePage {
         let reads = (self.learned.iter())
             .map(|(key, _, _)| {
                 let head = BlobHeadKey::new(&key.bucket, &key.key).to_bytes()?;
-                Ok((BLOB_HEAD_KEYSPACE.to_string(), head.into()))
+                Ok((BLOB_HEAD_KEYSPACE, head.into()))
             })
             .collect::<Result<Vec<_>, ConversionError>>()?;
         self.read(PageStep::ReadHeads, reads)
@@ -723,8 +706,8 @@ impl PromotePage {
         self.step = PageStep::DeletePending;
         let key = self.archive.to_bytes();
         Ok(Next::Call(IoCall::Delete(vec![
-            (PENDING_LOCATION_KEYSPACE.to_string(), key.clone().into()),
-            (PENDING_CLAIM_KEYSPACE.to_string(), key.into()),
+            (PENDING_LOCATION_KEYSPACE, key.clone().into()),
+            (PENDING_CLAIM_KEYSPACE, key.into()),
         ])))
     }
 }
@@ -817,7 +800,7 @@ impl RejectOwnersOperation {
     fn scan(&mut self) -> Turn<Vec<VersionKey>> {
         self.state = RejectState::Scan;
         Ok(Next::Call(IoCall::Page {
-            space: COPY_OWNER_KEYSPACE.to_string(),
+            space: COPY_OWNER_KEYSPACE,
             prefix: CopyOwner::prefix(&self.archive).into(),
             after: self.cursor.clone(),
             limit: PROMOTE_PAGE,
@@ -846,7 +829,7 @@ impl Operation for RejectOwnersOperation {
                 }
                 self.state = RejectState::Write;
                 let (key, value) = self.row.clone();
-                let row = (BLOB_QUARANTINE_KEYSPACE.to_string(), key, value);
+                let row = (BLOB_QUARANTINE_KEYSPACE, key, value);
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             RejectState::Write => {

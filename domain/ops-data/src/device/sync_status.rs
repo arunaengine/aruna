@@ -466,11 +466,7 @@ impl SyncRunOperation {
         let Ok(bytes) = postcard::to_allocvec(&self.state) else {
             return self.next_timer();
         };
-        let row = (
-            SYNC_STATE_KEYSPACE.to_string(),
-            sync_state_key(),
-            ByteView::from(bytes),
-        );
+        let row = (SYNC_STATE_KEYSPACE, sync_state_key(), ByteView::from(bytes));
         Ok(Next::Call(outside_call(IoCall::Write(vec![row]))))
     }
 

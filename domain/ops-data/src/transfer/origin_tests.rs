@@ -18,7 +18,7 @@ use aruna_runner::driver::DriverContext;
 const BUCKET: &str = "bakrep";
 const KEY: &str = "genes/SAMN15803895.faa.gz";
 
-async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
 }
 

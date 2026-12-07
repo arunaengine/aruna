@@ -36,9 +36,9 @@ impl MembershipFence {
     pub fn entry(
         &self,
         realm_id: RealmId,
-    ) -> Result<(String, crate::types::Key, crate::types::Value), ConversionError> {
+    ) -> Result<(&'static str, crate::types::Key, crate::types::Value), ConversionError> {
         Ok((
-            crate::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+            crate::keyspaces::GROUP_DELETE_KEYSPACE,
             Self::key(realm_id),
             postcard::to_allocvec(self)?.into(),
         ))

@@ -68,7 +68,7 @@ impl HeadAliasContext {
 
 pub fn owner_write_effect(owner: &CopyOwner) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: COPY_OWNER_KEYSPACE.to_string(),
+        key_space: COPY_OWNER_KEYSPACE,
         key: ByteView::from(owner.key()?),
         value: ByteView::from(Vec::new()),
         txn_id: None,
@@ -77,7 +77,7 @@ pub fn owner_write_effect(owner: &CopyOwner) -> Result<Effect, ConversionError> 
 
 pub fn owners_scan_effect(archive: &ArchiveKey) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: COPY_OWNER_KEYSPACE.to_string(),
+        key_space: COPY_OWNER_KEYSPACE,
         prefix: Some(ByteView::from(CopyOwner::prefix(archive))),
         start: None,
         limit: 2,
@@ -91,7 +91,7 @@ pub fn write_head_effect(
     pointer: CurrentVersionPointer,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         key: context.head_key().to_bytes()?.into(),
         value: pointer.to_bytes()?.into(),
         txn_id: None,
@@ -100,7 +100,7 @@ pub fn write_head_effect(
 
 fn delete_head_effect(context: &HeadAliasContext) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Delete {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         key: context.head_key().to_bytes()?.into(),
         txn_id: None,
     }))
@@ -111,7 +111,7 @@ pub fn write_version_effect(
     version: &BlobVersion,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+        key_space: BLOB_VERSIONS_KEYSPACE,
         key: version_key.to_bytes()?.into(),
         value: version.to_bytes()?.into(),
         txn_id: None,
@@ -124,16 +124,16 @@ pub fn write_version_effect(
 pub fn release_rows(
     version_key: &VersionKey,
     version: &BlobVersion,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let Some(pointer) = ReleasePointer::of(&version_key.key, &version.metadata) else {
         return Ok(Vec::new());
     };
-    let space = BUCKET_RELEASE_KEYSPACE.to_string();
+    let space = BUCKET_RELEASE_KEYSPACE;
     let key = release_key(&version_key.bucket, version_key.version_id).into();
     let marker = release_marker(&version_key.bucket).into();
     let id = version_key.version_id.to_bytes().to_vec().into();
     Ok(vec![
-        (space.clone(), key, pointer.to_bytes()?.into()),
+        (space, key, pointer.to_bytes()?.into()),
         (space, marker, id),
     ])
 }
@@ -144,7 +144,7 @@ pub fn add_index_effect(
     version_id: Ulid,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: PATHS_INDEX_KEYSPACE.to_string(),
+        key_space: PATHS_INDEX_KEYSPACE,
         key: context
             .path_index_key(blake3_hash, version_id)
             .to_bytes()?
@@ -167,7 +167,7 @@ pub fn iter_hash_page(
     limit: usize,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Iter {
-        key_space: PATHS_INDEX_KEYSPACE.to_string(),
+        key_space: PATHS_INDEX_KEYSPACE,
         prefix: Some(HashIndex::hash_prefix(blake3_hash)?.into()),
         start: start_after.map(IterStart::After),
         limit,

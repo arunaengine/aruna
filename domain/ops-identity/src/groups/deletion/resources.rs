@@ -100,7 +100,7 @@ impl EmptyCheck {
             if space == PENDING_PROJECTION_KEYSPACE && !rows.is_empty() {
                 self.pending = true;
                 let reads = (rows.into_iter())
-                    .map(|(key, _)| (EVENT_LOG_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (EVENT_LOG_KEYSPACE, key))
                     .collect();
                 return Ok(Some(IoCall::Read(reads)));
             }

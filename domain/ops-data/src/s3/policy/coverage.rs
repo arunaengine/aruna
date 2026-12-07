@@ -316,7 +316,7 @@ impl CoverageScan {
             }
         };
         let page = IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: prefix.into(),
             after: self.input.start_after.clone(),
             limit: self.input.limit.clamp(1, COVERAGE_PAGE_LIMIT),
@@ -345,10 +345,7 @@ impl CoverageScan {
             }
             let pointer = CurrentVersionPointer::from_bytes(value.as_ref())?;
             let version_key = VersionKey::new(&self.input.bucket, &head.key, pointer.version_id);
-            reads.push((
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                version_key.to_bytes()?.into(),
-            ));
+            reads.push((BLOB_VERSIONS_KEYSPACE, version_key.to_bytes()?.into()));
             self.entries.push(Observed {
                 key: head.key,
                 version_id: pointer.version_id,
@@ -371,7 +368,7 @@ impl CoverageScan {
             }
             let version = BlobVersion::from_bytes(value.as_ref())?;
             let head = BlobHeadKey::new(&self.input.bucket, &version_key.key).to_bytes()?;
-            reads.push((BLOB_HEAD_KEYSPACE.to_string(), head.into()));
+            reads.push((BLOB_HEAD_KEYSPACE, head.into()));
             self.entries.push(Observed {
                 key: version_key.key,
                 version_id: version_key.version_id,
@@ -447,7 +444,7 @@ impl CoverageScan {
                 VersionKey::new(&self.input.bucket, &entry.key, entry.version_id),
                 backend.clone(),
             );
-            reads.push((MANAGED_COPY_KEYSPACE.to_string(), key.to_bytes()?.into()));
+            reads.push((MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()));
         }
         if reads.is_empty() {
             return self.classify(Vec::new());

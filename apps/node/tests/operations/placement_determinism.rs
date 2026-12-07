@@ -287,7 +287,7 @@ async fn wait_for_document(
             .context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 txn_id: None,
             }))

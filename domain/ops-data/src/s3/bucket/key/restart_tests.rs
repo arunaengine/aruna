@@ -133,7 +133,7 @@ fn scanned(buckets: Vec<(Vec<u8>, Vec<u8>)>) -> (RestartScanOperation, Step) {
 }
 
 fn scans(turn: &Step, key_space: &str) -> bool {
-    matches!(turn, Ok(Next::Call(IoCall::Page { space, .. })) if space == key_space)
+    matches!(turn, Ok(Next::Call(IoCall::Page { space, .. })) if *space == key_space)
 }
 
 fn bucket_row(info: &BucketInfo) -> IoResult {
@@ -316,12 +316,12 @@ fn unresolved_restart_notified() {
         };
         assert_eq!(writes.len(), 2);
         let (space, _, value) = &writes[0];
-        assert_eq!(space, BUCKET_AUDIT_KEYSPACE);
+        assert_eq!(*space, BUCKET_AUDIT_KEYSPACE);
         let record = BucketAuditRecord::from_bytes(value).unwrap();
         assert_eq!(record.action, AuditAction::RestartLock);
         assert_eq!(record.generation, Some(1));
         let (space, _, value) = &writes[1];
-        assert_eq!(space, NOTIFICATION_OUTBOX_KEYSPACE);
+        assert_eq!(*space, NOTIFICATION_OUTBOX_KEYSPACE);
         let record = NotificationOutboxRecord::from_bytes(value).unwrap();
         assert_eq!(record.record.recipient, user(1));
         assert_eq!(record.record.kind.name(), "bucket_locked_by_restart");

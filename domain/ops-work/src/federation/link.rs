@@ -70,18 +70,15 @@ pub enum LinkLoginError {
 
 super::io_failure!(LinkLoginError);
 
-fn user_read(user_id: &UserId) -> (String, ByteView) {
-    (
-        USER_KEYSPACE.to_string(),
-        ByteView::from(user_id.to_bytes()),
-    )
+fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
+    (USER_KEYSPACE, ByteView::from(user_id.to_bytes()))
 }
 
-fn config_read(auth: &AuthContext) -> (String, ByteView) {
+fn config_read(auth: &AuthContext) -> (&'static str, ByteView) {
     let target = DocumentTarget::RealmConfig {
         realm_id: auth.realm_id,
     };
-    (target.storage_keyspace().to_string(), target.storage_key())
+    (target.storage_keyspace(), target.storage_key())
 }
 
 /// An active account that is not a service account.
@@ -518,7 +515,7 @@ mod tests {
         }
     }
 
-    async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn put(context: &DriverContext, key_space: KeySpace, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
@@ -710,11 +707,11 @@ mod tests {
     }
 
     /// The realm config with a cutoff of the foreign login after `now`.
-    async fn cutoff_config(context: &DriverContext, now: u64) -> (String, Vec<u8>, Vec<u8>) {
+    async fn cutoff_config(context: &DriverContext, now: u64) -> (&'static str, Vec<u8>, Vec<u8>) {
         let target = DocumentTarget::RealmConfig { realm_id: realm() };
         let key = target.storage_key().to_vec();
-        let keyspace = target.storage_keyspace().to_string();
-        let row = crate::tests::records::read_row(context, &keyspace, key.clone());
+        let keyspace = target.storage_keyspace();
+        let row = crate::tests::records::read_row(context, keyspace, key.clone());
         let mut config = RealmConfigDocument::from_bytes(&row.await.unwrap().unwrap()).unwrap();
         config
             .revoked_tokens
@@ -734,7 +731,7 @@ mod tests {
             .await
             .unwrap();
         let (keyspace, key, bytes) = cutoff_config(&context, now).await;
-        put(&context, &keyspace, key, bytes).await;
+        put(&context, keyspace, key, bytes).await;
         let linked = drive(link(local(2), confirmation, now), &context).await;
         assert_eq!(linked, Err(LinkLoginError::CutOff));
     }
@@ -806,7 +803,7 @@ mod tests {
         let build = || Racing {
             update: UserWrite::new(input.clone(), local(2)),
             write: std::mem::take(&mut first)
-                .then(|| (key_space.clone(), key.clone().into(), value.clone().into())),
+                .then(|| (key_space, key.clone().into(), value.clone().into())),
             held: None,
         };
         let linked = drive_retry(build, &context, b"racing")

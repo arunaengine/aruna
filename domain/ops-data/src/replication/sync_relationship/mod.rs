@@ -100,7 +100,7 @@ fn write_call(
     relationship: &SyncRelationship,
 ) -> Result<IoCall, ConversionError> {
     let row = (
-        direction.keyspace().to_string(),
+        direction.keyspace(),
         storage_key(direction, relationship)?,
         ByteView::from(relationship.to_bytes()?),
     );
@@ -113,10 +113,7 @@ fn delete_call(
     relationship: &SyncRelationship,
 ) -> Result<IoCall, ConversionError> {
     relationship.validate()?;
-    let row = (
-        direction.keyspace().to_string(),
-        storage_key(direction, relationship)?,
-    );
+    let row = (direction.keyspace(), storage_key(direction, relationship)?);
     Ok(IoCall::Delete(vec![row]))
 }
 

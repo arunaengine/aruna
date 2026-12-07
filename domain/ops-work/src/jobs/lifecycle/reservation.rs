@@ -153,7 +153,7 @@ impl ReserveExecutionOperation {
     fn scan(&mut self, after: Option<Key>) -> Step<Ulid> {
         self.state = ReserveState::Scan;
         Ok(Next::Call(IoCall::Page {
-            space: JOB_RESERVATION_KEYSPACE.to_string(),
+            space: JOB_RESERVATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: MAX_RESERVATION_SCAN,
@@ -196,7 +196,7 @@ impl ReserveExecutionOperation {
         self.state = ReserveState::ReadTask;
         let (space, key) = task_place(install_id, row.work_id);
         Ok(Next::Call(IoCall::Read(vec![(
-            space.to_string(),
+            space,
             Key::from(key.as_slice()),
         )])))
     }
@@ -215,12 +215,12 @@ impl ReserveExecutionOperation {
     fn read_cache(&mut self) -> Step<Ulid> {
         self.state = ReserveState::ReadCache;
         Ok(Next::Call(IoCall::Read(vec![(
-            FAMILY_PROJECTION_KEYSPACE.to_string(),
+            FAMILY_PROJECTION_KEYSPACE,
             family_prefix(&self.family()),
         )])))
     }
 
-    fn batch_writes(&self) -> Result<Vec<(String, Key, Value)>, LifecycleError> {
+    fn batch_writes(&self) -> Result<Vec<(&'static str, Key, Value)>, LifecycleError> {
         let Some(view) = self.view.as_ref() else {
             return Err(LifecycleError::NotHolder);
         };
@@ -241,7 +241,7 @@ impl ReserveExecutionOperation {
         let key = record_key(&receipt.key());
         let mut writes = vec![
             (
-                JOB_RESERVATION_KEYSPACE.to_string(),
+                JOB_RESERVATION_KEYSPACE,
                 reservation_key(self.config.execution_id),
                 Value::from(
                     to_bytes(&JobReservationRecord {
@@ -261,12 +261,12 @@ impl ReserveExecutionOperation {
                 ),
             ),
             (
-                FAMILY_RECORD_KEYSPACE.to_string(),
+                FAMILY_RECORD_KEYSPACE,
                 key.clone(),
                 Value::from(to_bytes(receipt)?.as_slice()),
             ),
             (
-                FAMILY_OUTBOX_KEYSPACE.to_string(),
+                FAMILY_OUTBOX_KEYSPACE,
                 key,
                 Value::from(
                     to_bytes(&OutboxEntry {
@@ -279,7 +279,7 @@ impl ReserveExecutionOperation {
                 ),
             ),
             (
-                FAMILY_PROJECTION_KEYSPACE.to_string(),
+                FAMILY_PROJECTION_KEYSPACE,
                 family_prefix(&self.family()),
                 Value::from(
                     to_bytes(&ProjectionCache::invalidated(self.cache.as_ref()))?.as_slice(),
@@ -296,7 +296,7 @@ impl ReserveExecutionOperation {
                 run_crate: None,
             };
             writes.push((
-                RUN_LINK_KEYSPACE.to_string(),
+                RUN_LINK_KEYSPACE,
                 run_crate_key(self.config.job_id),
                 Value::from(link.to_bytes()?.as_slice()),
             ));
@@ -304,7 +304,9 @@ impl ReserveExecutionOperation {
         writes.extend(
             job_insert_entries(self.config.record.as_ref())?
                 .into_iter()
-                .filter(|(key_space, _, _)| key_space != aruna_core::keyspaces::JOB_INDEX_KEYSPACE),
+                .filter(|(key_space, _, _)| {
+                    *key_space != aruna_core::keyspaces::JOB_INDEX_KEYSPACE
+                }),
         );
         Ok(writes)
     }
@@ -337,7 +339,7 @@ impl Operation for ReserveExecutionOperation {
         };
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
             StorageEffect::Read {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 txn_id: None,
             },
@@ -405,11 +407,8 @@ impl ReleaseExecutionOperation {
         }
     }
 
-    fn row(&self) -> (String, Key) {
-        (
-            JOB_RESERVATION_KEYSPACE.to_string(),
-            reservation_key(self.execution_id),
-        )
+    fn row(&self) -> (&'static str, Key) {
+        (JOB_RESERVATION_KEYSPACE, reservation_key(self.execution_id))
     }
 }
 

@@ -119,7 +119,7 @@ impl RecoveryNoticeOperation {
         }
     }
 
-    fn scan(&mut self, step: RecoveryStep, key_space: &str, prefix: Vec<u8>) -> Step {
+    fn scan(&mut self, step: RecoveryStep, key_space: &'static str, prefix: Vec<u8>) -> Step {
         self.step = step;
         Ok(Next::Call(scan_call(key_space, prefix.into())))
     }
@@ -154,16 +154,10 @@ impl RecoveryNoticeOperation {
         let call = match recovery.state {
             RecoveryState::Unknown => return Ok(Next::Done(Vec::new())),
             RecoveryState::Met if told.is_none() => return Ok(Next::Done(Vec::new())),
-            RecoveryState::Met => {
-                IoCall::Delete(vec![(BUCKET_RECOVERY_KEYSPACE.to_string(), marker_key)])
-            }
+            RecoveryState::Met => IoCall::Delete(vec![(BUCKET_RECOVERY_KEYSPACE, marker_key)]),
             RecoveryState::Degraded => {
                 let weakened = told.is_none_or(|told| ready.0 < told.0 || ready.1 < told.1);
-                let mut writes = vec![(
-                    BUCKET_RECOVERY_KEYSPACE.to_string(),
-                    marker_key,
-                    marker(ready).into(),
-                )];
+                let mut writes = vec![(BUCKET_RECOVERY_KEYSPACE, marker_key, marker(ready).into())];
                 // Users of another realm have no inbox here.
                 let realm_id = self.input.realm_id;
                 let told: Vec<_> = match weakened {

@@ -328,8 +328,8 @@ impl AuthorizeVfsOperation {
         self.bucket = Some(bucket);
         let key = || Key::from(self.request.bucket.as_bytes().to_vec());
         let reads = vec![
-            (BUCKET_CREATION_KEYSPACE.to_string(), key()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key()),
+            (BUCKET_CREATION_KEYSPACE, key()),
+            (BUCKET_ENCRYPTION_KEYSPACE, key()),
         ];
         self.call(AuthStep::Rows, IoCall::Read(reads))
     }

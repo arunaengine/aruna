@@ -876,7 +876,7 @@ mod tests {
         let event = ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -1028,11 +1028,11 @@ mod tests {
         }
     }
 
-    async fn rows(ctx: &DriverContext, key_space: &str) -> usize {
+    async fn rows(ctx: &DriverContext, key_space: &'static str) -> usize {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: None,
                 start: None,
                 limit: 16,
@@ -1212,7 +1212,7 @@ mod tests {
             let _ = ctx
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: row_key.into(),
                     value: value.into(),
                     txn_id: None,

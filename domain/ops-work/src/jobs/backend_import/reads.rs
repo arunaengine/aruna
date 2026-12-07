@@ -25,7 +25,7 @@ use aruna_core::structs::storage::blob::{
 };
 use aruna_core::structs::storage::delete_audit::BlobAuditRecord;
 use aruna_core::structs::storage::format::EncodingClass;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use ulid::Ulid;
 
 use super::{
@@ -42,12 +42,8 @@ use aruna_ops_data::s3::object::delete::{
 use aruna_ops_data::s3::object::put::trail::{Trail, trail_ranges};
 
 /// Reads these rows in one batch.
-pub(super) fn read_call<'a>(reads: impl IntoIterator<Item = (&'a str, Key)>) -> IoCall {
-    let reads = reads
-        .into_iter()
-        .map(|(key_space, key)| (key_space.to_string(), key))
-        .collect();
-    IoCall::Read(reads)
+pub(super) fn read_call(reads: impl IntoIterator<Item = (KeySpace, Key)>) -> IoCall {
+    IoCall::Read(reads.into_iter().collect())
 }
 
 /// Reads the head of `key`.
@@ -153,7 +149,7 @@ pub(super) struct PrefixRowsOperation {
 }
 
 impl PrefixRowsOperation {
-    pub(super) fn new(key_space: &str, prefix: Key, limit: usize) -> Self {
+    pub(super) fn new(key_space: &'static str, prefix: Key, limit: usize) -> Self {
         Self {
             pages: PrefixPages::new(key_space, prefix, limit),
             rows: Vec::new(),
@@ -704,7 +700,7 @@ impl TakenPathsOperation {
     fn range(&self, start: IterStart) -> Option<IoCall> {
         let import_id = *self.rules.get(self.rule)?;
         let iter = StorageEffect::Iter {
-            key_space: TAKEN_SPACES[self.space].to_string(),
+            key_space: TAKEN_SPACES[self.space],
             prefix: Some(object_prefix(import_id)),
             start: Some(start),
             limit: LIST_PAGE,

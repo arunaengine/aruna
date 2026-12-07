@@ -391,7 +391,7 @@ async fn credential_fixture() -> CredentialFixture {
     ] {
         let _ = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -473,7 +473,7 @@ async fn device_checks_grant() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -532,7 +532,7 @@ async fn credential_reuses_secret() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: USER_ACCESS_KEYSPACE.to_string(),
+            key_space: USER_ACCESS_KEYSPACE,
             key: expired.access_key.as_bytes().into(),
             value: expired.to_bytes().unwrap().into(),
             txn_id: None,
@@ -598,7 +598,7 @@ async fn rejects_foreign_key() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: USER_ACCESS_KEYSPACE.to_string(),
+            key_space: USER_ACCESS_KEYSPACE,
             key: access.access_key.as_bytes().into(),
             value: access.to_bytes().unwrap().into(),
             txn_id: None,

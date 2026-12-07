@@ -331,7 +331,7 @@ pub async fn put_state<T: Serialize>(
     context: &DriverContext,
     job_id: JobId,
     token: Ulid,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     row: &T,
 ) -> Result<(), JobMutationError> {
@@ -415,7 +415,7 @@ pub async fn read_run_link(
 
 pub async fn read_state<T: DeserializeOwned + Send + std::fmt::Debug + 'static>(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     _label: &str,
 ) -> Result<Option<T>, String> {

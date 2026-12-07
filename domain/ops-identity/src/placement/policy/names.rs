@@ -73,7 +73,7 @@ impl Operation for PolicyNamesOperation {
                 let target = DocumentTarget::PlacementPolicy {
                     policy_id: *policy_id,
                 };
-                (target.storage_keyspace().to_string(), target.storage_key())
+                (target.storage_keyspace(), target.storage_key())
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))

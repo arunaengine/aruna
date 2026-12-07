@@ -428,7 +428,7 @@ async fn reservations_keep_pending() {
             let event = context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+                    key_space: PENDING_LOCATION_KEYSPACE,
                     key: ArchiveKey::of(&location).to_bytes().into(),
                     value: location.to_bytes().unwrap().into(),
                     txn_id: None,

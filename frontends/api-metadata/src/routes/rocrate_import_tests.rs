@@ -298,12 +298,12 @@ fn test_limits() -> RoCrateLimits {
     }
 }
 
-async fn write_doc(state: &ServerState, key_space: &str, key: ByteView, value: ByteView) {
+async fn write_doc(state: &ServerState, key_space: &'static str, key: ByteView, value: ByteView) {
     let event = state
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value,
             txn_id: None,

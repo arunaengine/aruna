@@ -60,7 +60,7 @@ async fn version(handle: &StorageHandle, key: &str, seed: u8, generation: u64, h
         None,
     );
     let write = StorageEffect::Write {
-        key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+        key_space: BLOB_VERSIONS_KEYSPACE,
         key: VersionKey::new("spire", key, id(seed))
             .to_bytes()
             .unwrap()

@@ -886,7 +886,7 @@ impl Operation for ReadDataOperation {
                     let key = aruna_core::types::Key::from(pin.bucket.as_bytes().to_vec());
                     self.step = Some(ReadStep::PinEncrypt(pin, target));
                     Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
                         key,
                     )])))
                 }
@@ -933,7 +933,7 @@ impl Operation for ReadDataOperation {
                     let key = aruna_core::types::Key::from(target.bucket.as_bytes().to_vec());
                     self.step = Some(ReadStep::Encryption(target, Box::new(info)));
                     Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
                         key,
                     )])))
                 }
@@ -1282,7 +1282,7 @@ impl Operation for WriteObjectOperation {
                     let key = aruna_core::types::Key::from(source.bucket.as_bytes().to_vec());
                     self.step = WriteStep::SourceEncryption(info);
                     return Ok(Next::Call(IoCall::Read(vec![(
-                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                        aruna_core::keyspaces::BUCKET_ENCRYPTION_KEYSPACE,
                         key,
                     )])));
                 }

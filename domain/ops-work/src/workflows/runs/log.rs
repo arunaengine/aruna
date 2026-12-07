@@ -49,7 +49,7 @@ impl AppendLogOperation {
     }
 
     fn row(&self, key: Key) -> IoCall {
-        IoCall::Read(vec![(RUN_LOG_KEYSPACE.to_string(), key)])
+        IoCall::Read(vec![(RUN_LOG_KEYSPACE, key)])
     }
 
     fn seen(&self, head: &LogHead) -> bool {
@@ -81,10 +81,10 @@ impl AppendLogOperation {
             RunLogEntry::Begin { .. } => head.begun = true,
             RunLogEntry::Change { seq, .. } => head.last_seq = Some(*seq),
         }
-        let space = RUN_LOG_KEYSPACE.to_string();
+        let space = RUN_LOG_KEYSPACE;
         let writes = vec![
             (
-                space.clone(),
+                space,
                 page_key(self.run_id, head.pages - 1),
                 ByteView::from(encode_page(&page)?),
             ),
@@ -169,9 +169,9 @@ impl LoadLogOperation {
 
     fn read_batch(&mut self, total: u32, next: u32) -> Next<Vec<RunLogPage>> {
         let end = total.min(next.saturating_add(READ_ROWS as u32));
-        let space = RUN_LOG_KEYSPACE.to_string();
+        let space = RUN_LOG_KEYSPACE;
         let reads = (next..end)
-            .map(|page| (space.clone(), page_key(self.run_id, page)))
+            .map(|page| (space, page_key(self.run_id, page)))
             .collect();
         self.step = LoadStep::Pages { total, next: end };
         Next::Call(IoCall::Read(reads))
@@ -185,7 +185,7 @@ impl Operation for LoadLogOperation {
     fn first(&mut self) -> Result<Next<Vec<RunLogPage>>, CatalogError> {
         self.step = LoadStep::Head;
         Ok(Next::Call(IoCall::Read(vec![(
-            RUN_LOG_KEYSPACE.to_string(),
+            RUN_LOG_KEYSPACE,
             head_key(self.run_id),
         )])))
     }

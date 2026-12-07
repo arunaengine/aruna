@@ -147,8 +147,8 @@ impl RekeyOperation {
     fn read_settings(&mut self) -> RekeyTurn {
         let name: Key = self.scope.bucket.as_bytes().to_vec().into();
         let reads = vec![
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), name.clone()),
-            (S3_BUCKET_KEYSPACE.to_string(), name),
+            (BUCKET_ENCRYPTION_KEYSPACE, name.clone()),
+            (S3_BUCKET_KEYSPACE, name),
         ];
         self.call(Step::Settings, IoCall::Read(reads))
     }
@@ -173,8 +173,8 @@ impl RekeyOperation {
         self.id = key.bucket_id.to_bytes().to_vec().into();
         self.settings = Some((settings, info));
         let reads = vec![
-            (BUCKET_KEY_KEYSPACE.to_string(), key.key().into()),
-            (ABE_EPOCH_KEYSPACE.to_string(), self.id.clone()),
+            (BUCKET_KEY_KEYSPACE, key.key().into()),
+            (ABE_EPOCH_KEYSPACE, self.id.clone()),
         ];
         self.call(Step::Rows, IoCall::Read(reads))
     }
@@ -310,7 +310,7 @@ impl ClaimRekey {
             .map_err(|_| KeyError::Storage)?
             .into();
         self.claimed = Some((progress, row.clone()));
-        let write = (ABE_REKEY_KEYSPACE.to_string(), self.id.clone(), row);
+        let write = (ABE_REKEY_KEYSPACE, self.id.clone(), row);
         Ok(Next::Call(IoCall::Write(vec![write])))
     }
 }
@@ -352,7 +352,7 @@ impl Operation for VersionScan {
 
     fn first(&mut self) -> Result<Next<(Vec<Key>, bool)>, KeyError> {
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: self.prefix.clone(),
             after: self.after.clone(),
             limit: SCAN,
@@ -593,10 +593,10 @@ impl SaveRekey {
         progress.revision = progress.revision.wrapping_add(1);
         let done = !self.more && !restart;
         let call = if done {
-            IoCall::Delete(vec![(ABE_REKEY_KEYSPACE.to_string(), self.id.clone())])
+            IoCall::Delete(vec![(ABE_REKEY_KEYSPACE, self.id.clone())])
         } else {
             let row = postcard::to_allocvec(&progress).map_err(|_| KeyError::Storage)?;
-            let write = (ABE_REKEY_KEYSPACE.to_string(), self.id.clone(), row.into());
+            let write = (ABE_REKEY_KEYSPACE, self.id.clone(), row.into());
             IoCall::Write(vec![write])
         };
         self.saved = Some((progress, done));
@@ -610,9 +610,9 @@ impl Operation for SaveRekey {
 
     fn first(&mut self) -> SaveTurn {
         let reads = vec![
-            (ABE_REKEY_KEYSPACE.to_string(), self.id.clone()),
-            (ABE_EPOCH_KEYSPACE.to_string(), self.id.clone()),
-            (ABE_DUE_KEYSPACE.to_string(), self.id.clone()),
+            (ABE_REKEY_KEYSPACE, self.id.clone()),
+            (ABE_EPOCH_KEYSPACE, self.id.clone()),
+            (ABE_DUE_KEYSPACE, self.id.clone()),
         ];
         Ok(Next::Call(IoCall::Read(reads)))
     }

@@ -85,7 +85,7 @@ impl ReclaimPendingOperation {
                 .unwrap_or_default()
                 .as_millis() as u64;
             let row = (
-                PENDING_RECLAIM_KEYSPACE.to_string(),
+                PENDING_RECLAIM_KEYSPACE,
                 self.key(),
                 millis.to_be_bytes().to_vec().into(),
             );
@@ -102,8 +102,8 @@ impl ReclaimPendingOperation {
             .as_ref()
             .map_or(0, |location| location.stored_size());
         let deletes = vec![
-            (PENDING_LOCATION_KEYSPACE.to_string(), self.key()),
-            (PENDING_RECLAIM_KEYSPACE.to_string(), self.key()),
+            (PENDING_LOCATION_KEYSPACE, self.key()),
+            (PENDING_RECLAIM_KEYSPACE, self.key()),
         ];
         self.settle(ReclaimVerdict::Freed { bytes }, IoCall::Delete(deletes))
     }
@@ -116,7 +116,7 @@ impl ReclaimPendingOperation {
         let work = (BlobCleanupWork::DeleteBlob { location }).to_bytes()?;
         self.state = State::QueueCleanup;
         let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
+            BLOB_CLEANUP_KEYSPACE,
             self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
             work.into(),
         );
@@ -150,13 +150,13 @@ impl Operation for ReclaimPendingOperation {
         match self.state {
             State::ReadPending => {
                 let Some(value) = result.value()? else {
-                    let delete = (PENDING_RECLAIM_KEYSPACE.to_string(), self.key());
+                    let delete = (PENDING_RECLAIM_KEYSPACE, self.key());
                     return self.settle(ReclaimVerdict::Dropped, IoCall::Delete(vec![delete]));
                 };
                 self.location = Some(BackendLocation::from_bytes(&value)?);
                 self.state = State::ScanOwners;
                 Ok(Next::Call(IoCall::Page {
-                    space: COPY_OWNER_KEYSPACE.to_string(),
+                    space: COPY_OWNER_KEYSPACE,
                     prefix: CopyOwner::prefix(&self.archive).into(),
                     after: None,
                     limit: 2,
@@ -166,7 +166,7 @@ impl Operation for ReclaimPendingOperation {
                 let (owners, _) = result.page()?;
                 if !owners.is_empty() {
                     // An owner returned: the grace starts again when it leaves.
-                    let delete = (PENDING_RECLAIM_KEYSPACE.to_string(), self.key());
+                    let delete = (PENDING_RECLAIM_KEYSPACE, self.key());
                     return self.settle(ReclaimVerdict::Pinned, IoCall::Delete(vec![delete]));
                 }
                 self.state = State::ReadMarker;
@@ -216,13 +216,13 @@ mod tests {
     use std::collections::HashMap;
     use ulid::Ulid;
 
-    async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn put(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
-    async fn present(context: &DriverContext, key_space: &str, key: Vec<u8>) -> bool {
+    async fn present(context: &DriverContext, key_space: &'static str, key: Vec<u8>) -> bool {
         let effect = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         };
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(run(at(1_100)).await, Ok(ReclaimVerdict::Pinned));
         assert!(!present(&context, PENDING_RECLAIM_KEYSPACE, row.clone()).await);
         let effect = StorageEffect::Delete {
-            key_space: COPY_OWNER_KEYSPACE.to_string(),
+            key_space: COPY_OWNER_KEYSPACE,
             key: owner.into(),
             txn_id: None,
         };

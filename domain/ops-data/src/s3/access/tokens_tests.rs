@@ -46,9 +46,9 @@ struct Fixture {
     now: u64,
 }
 
-async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let effect = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -60,9 +60,9 @@ async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<
     ));
 }
 
-async fn read(context: &DriverContext, key_space: &str, key: &[u8]) -> Option<Vec<u8>> {
+async fn read(context: &DriverContext, key_space: &'static str, key: &[u8]) -> Option<Vec<u8>> {
     let effect = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.to_vec().into(),
         txn_id: None,
     };
@@ -72,7 +72,7 @@ async fn read(context: &DriverContext, key_space: &str, key: &[u8]) -> Option<Ve
     }
 }
 
-async fn exists(context: &DriverContext, key_space: &str, key: &str) -> bool {
+async fn exists(context: &DriverContext, key_space: &'static str, key: &str) -> bool {
     read(context, key_space, key.as_bytes()).await.is_some()
 }
 

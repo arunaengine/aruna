@@ -48,7 +48,7 @@ async fn cursor(handle: &Handle) -> BootstrapCursor {
 async fn deliver(handle: &Handle) {
     let pending = cursor(handle).await.pending;
     let deletes = (pending.into_iter())
-        .map(|key| (REPLICATION_JOB_KEYSPACE.to_string(), Key::from(key)))
+        .map(|key| (REPLICATION_JOB_KEYSPACE, Key::from(key)))
         .collect();
     let event = handle
         .send_storage_effect(StorageEffect::BatchDelete {
@@ -138,7 +138,7 @@ fn cursor_row(value: Option<Vec<u8>>) -> IoResult {
 fn reads_stored_cursor() {
     let stored = BootstrapCursor::start([3; 32], 7);
     let mut operation = ReadCursorOperation::new(b"cursor".to_vec());
-    let read = vec![(BOOTSTRAP_KEYSPACE.to_string(), b"cursor".to_vec().into())];
+    let read = vec![(BOOTSTRAP_KEYSPACE, b"cursor".to_vec().into())];
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
     let answer = operation.next(cursor_row(Some(stored.to_bytes().unwrap())));
     assert_eq!(answer, Ok(Next::Done(Some(stored))));
@@ -180,7 +180,7 @@ fn cursor_page(members: &[u8]) -> IoResult {
 fn deleted(members: &[u8]) -> Next<bool> {
     Next::Call(IoCall::Delete(
         (members.iter())
-            .map(|member| (BOOTSTRAP_KEYSPACE.to_string(), cursor_key(*member)))
+            .map(|member| (BOOTSTRAP_KEYSPACE, cursor_key(*member)))
             .collect(),
     ))
 }
@@ -188,7 +188,7 @@ fn deleted(members: &[u8]) -> Next<bool> {
 #[test]
 fn clears_set_cursors() {
     let scan = IoCall::Page {
-        space: BOOTSTRAP_KEYSPACE.to_string(),
+        space: BOOTSTRAP_KEYSPACE,
         prefix: bootstrap_prefix(set()).into(),
         after: None,
         limit: 2,

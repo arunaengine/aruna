@@ -835,11 +835,16 @@ async fn seed_upload(
     upload
 }
 
-async fn write_value(storage: &StorageHandle, keyspace: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_value(
+    storage: &StorageHandle,
+    keyspace: &'static str,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) {
     assert!(matches!(
         storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: keyspace.to_string(),
+                key_space: keyspace,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -928,7 +933,7 @@ async fn seed_linked(context: &TestContext, key: &str, version_id: Ulid) -> Back
 async fn releases(storage: &StorageHandle) -> Vec<BackendLocation> {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             prefix: None,
             start: None,
             limit: 100,
@@ -1039,7 +1044,7 @@ async fn list_linked(context: &TestContext) -> Vec<(String, Ulid)> {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             prefix: Some(prefix.into()),
             start: None,
             limit: 10,
@@ -1176,7 +1181,7 @@ async fn seed_copy(
     for (space, key, value) in
         aruna_ops_identity::groups::backends::record_writes(&backend).unwrap()
     {
-        write_value(storage, &space, key.to_vec(), value.to_vec()).await;
+        write_value(storage, space, key.to_vec(), value.to_vec()).await;
     }
     let rule = BackendImport {
         import_id: Ulid::from_parts(4, 4),

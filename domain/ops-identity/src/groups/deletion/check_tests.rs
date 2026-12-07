@@ -136,7 +136,7 @@ async fn check_scans_devices() {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: GROUP_KEYSPACE.into(),
+            key_space: GROUP_KEYSPACE,
             key: group_id.to_bytes().to_vec().into(),
             txn_id: None,
         })

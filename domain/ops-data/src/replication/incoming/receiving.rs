@@ -139,13 +139,10 @@ impl IncomingVersionOperation {
     pub(super) fn check_drift(&mut self) -> Turn {
         let bucket: Key = self.manifest.bucket.as_bytes().to_vec().into();
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
             // Encryption enabled since the negotiation must still refuse the replica.
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket),
         ];
         // The envelope is published only under the parameters and epoch read here.
         if let (Some(plan), Some(_)) = (self.seal_plan, &self.envelope) {

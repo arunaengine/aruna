@@ -63,7 +63,7 @@ where
     type Error = StateReadError;
 
     fn first(&mut self) -> Result<Next<Option<T>>, StateReadError> {
-        let row = (JOB_STATE_KEYSPACE.to_string(), self.key.clone());
+        let row = (JOB_STATE_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -81,9 +81,9 @@ where
 pub(crate) fn state_row<T: serde::Serialize>(
     key: Key,
     row: &T,
-) -> Result<(String, Key, Value), String> {
+) -> Result<(&'static str, Key, Value), String> {
     let value = postcard::to_allocvec(row).map_err(|error| error.to_string())?;
-    Ok((JOB_STATE_KEYSPACE.to_string(), key, ByteView::from(value)))
+    Ok((JOB_STATE_KEYSPACE, key, ByteView::from(value)))
 }
 
 /// The state row a job keeps under its id, as [`ReadStateOperation`] reads it.
@@ -273,7 +273,7 @@ mod tests {
         let job_id = JobId::from_bytes([1; 16]);
         let read = || ReadStateOperation::<u32>::new(job_id);
         let key = ByteView::from(job_id.to_bytes().to_vec());
-        let row = (JOB_STATE_KEYSPACE.to_string(), key);
+        let row = (JOB_STATE_KEYSPACE, key);
         assert_eq!(read().first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         let value = ByteView::from(postcard::to_allocvec(&7u32).unwrap());
         let found = IoResult::Values(vec![Some(value)]);

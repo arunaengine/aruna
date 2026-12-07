@@ -97,11 +97,11 @@ impl PutMetadataOperation {
 
     /// The bucket, the creation and metadata rows, then the admin roles: all read in the
     /// write's transaction, so a revoked admin conflicts the commit.
-    fn reads(&self) -> Result<Vec<(String, Key)>, PutMetadataError> {
+    fn reads(&self) -> Result<Vec<(&'static str, Key)>, PutMetadataError> {
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), self.key()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), self.key()),
-            (BUCKET_METADATA_KEYSPACE.to_string(), self.key()),
+            (S3_BUCKET_KEYSPACE, self.key()),
+            (BUCKET_CREATION_KEYSPACE, self.key()),
+            (BUCKET_METADATA_KEYSPACE, self.key()),
         ];
         let roles = self.check().reads();
         reads.extend(roles.map_err(|_| PutMetadataError::Forbidden)?);
@@ -133,20 +133,13 @@ impl PutMetadataOperation {
         }
         let key = self.key();
         let Some(metadata) = self.metadata.take() else {
-            return Ok(IoCall::Delete(vec![(
-                BUCKET_METADATA_KEYSPACE.to_string(),
-                key,
-            )]));
+            return Ok(IoCall::Delete(vec![(BUCKET_METADATA_KEYSPACE, key)]));
         };
         let stored = StoredMetadata {
             incarnation: incarnation(creation.as_ref().map(|value| value.as_ref())),
             metadata,
         };
-        let row = (
-            BUCKET_METADATA_KEYSPACE.to_string(),
-            key,
-            stored.to_bytes()?.into(),
-        );
+        let row = (BUCKET_METADATA_KEYSPACE, key, stored.to_bytes()?.into());
         Ok(IoCall::Write(vec![row]))
     }
 }
@@ -193,7 +186,7 @@ impl Operation for ReadIncarnationOperation {
     fn first(&mut self) -> Result<Next<u128>, IoError> {
         let key = Key::from(self.bucket.as_bytes().to_vec());
         Ok(Next::Call(IoCall::Read(vec![(
-            BUCKET_CREATION_KEYSPACE.to_string(),
+            BUCKET_CREATION_KEYSPACE,
             key,
         )])))
     }
@@ -218,7 +211,7 @@ mod tests {
     use std::time::SystemTime;
     use ulid::Ulid;
 
-    async fn write(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn write(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
@@ -322,7 +315,7 @@ mod tests {
         // The creation row names the incarnation; an absent or older row reads as 0.
         let mut read = ReadIncarnationOperation::new("lake");
         let key = Key::from(b"lake".to_vec());
-        let call = IoCall::Read(vec![(BUCKET_CREATION_KEYSPACE.to_string(), key)]);
+        let call = IoCall::Read(vec![(BUCKET_CREATION_KEYSPACE, key)]);
         assert_eq!(read.first(), Ok(Next::Call(call)));
         let row = Some(Value::from(7u128.to_be_bytes().to_vec()));
         assert_eq!(read.next(IoResult::Values(vec![row])), Ok(Next::Done(7)));

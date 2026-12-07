@@ -332,7 +332,7 @@ fn moved(mut change: StageMoveOperation, row: &NfsStageRecord) -> (VfsKey, NfsSt
         panic!("expected the old row's delete");
     };
     let live = state_key(&VfsKey::LiveStage(scope(), 4)).unwrap();
-    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE.to_string(), live)]);
+    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE, live)]);
     let Ok(Next::Call(IoCall::Write(writes))) = change.next(IoResult::Done) else {
         panic!("expected the replacement row");
     };

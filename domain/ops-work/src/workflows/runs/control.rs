@@ -113,7 +113,7 @@ impl FollowRunOperation {
         if let Some(id) = applet_id {
             self.step = FollowStep::Applet(Box::new(source), id, outside_input);
             return Ok(Next::Call(IoCall::Read(vec![(
-                APPLETS_KEYSPACE.to_string(),
+                APPLETS_KEYSPACE,
                 applet_key(id),
             )])));
         }

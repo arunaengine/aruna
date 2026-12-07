@@ -546,7 +546,7 @@ async fn lost_eviction_replays() {
         topic_id,
         genesis(loser_node),
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id))
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
             .await
             .expect("cursor read"),
     )
@@ -590,7 +590,7 @@ async fn lost_eviction_replays() {
     );
     assert!(
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id),)
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
             .await
             .expect("cursor read")
             .is_some(),
@@ -603,7 +603,7 @@ async fn lost_eviction_replays() {
         .expect("the winning chain reconciles");
     let stored: AppliedCursor = postcard::from_bytes(
         &loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id))
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
             .await
             .expect("cursor read")
             .expect("reconcile rewrites the cursor"),
@@ -629,8 +629,7 @@ async fn lost_eviction_replays() {
 
     // The loser's own advance runs only now, after the reset and the winner's progress: first
     // with its old position empty on the winner, then with other ops of the loser in it.
-    let read_cursor =
-        || loser.storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id));
+    let read_cursor = || loser.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
     let winning = read_cursor().await.expect("cursor read");
     let own_seq = own.signed.body.actor_seq;
     for fill in [false, true] {

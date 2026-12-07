@@ -76,7 +76,7 @@ type OidcTurn = Result<Next<User>, GetOidcError>;
 
 fn user_read(user_id: UserId) -> IoCall {
     let key = ByteView::from(user_id.to_storage_key());
-    IoCall::Read(vec![(USER_KEYSPACE.to_string(), key)])
+    IoCall::Read(vec![(USER_KEYSPACE, key)])
 }
 
 impl GetOidcOperation {
@@ -128,7 +128,7 @@ impl Operation for GetOidcOperation {
     fn first(&mut self) -> OidcTurn {
         let key = ByteView::from(self.subject_key()?.into_bytes());
         Ok(Next::Call(IoCall::Read(vec![(
-            SUBJECT_INDEX_KEYSPACE.to_string(),
+            SUBJECT_INDEX_KEYSPACE,
             key,
         )])))
     }

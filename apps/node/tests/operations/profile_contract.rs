@@ -1465,17 +1465,17 @@ async fn seed_group(test: &TestContext, group_id: Ulid) -> Result<(), Box<dyn st
     };
     let writes = vec![
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             test.actor.realm_id.as_bytes().to_vec().into(),
             realm.to_bytes(&test.actor)?.into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             auth.to_bytes(&test.actor)?.into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group.to_bytes(&test.actor)?.into(),
         ),
@@ -1683,7 +1683,7 @@ async fn event_count(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: EVENT_LOG_KEYSPACE.to_string(),
+            key_space: EVENT_LOG_KEYSPACE,
             prefix: Some(event_log_prefix(document_id)),
             start: None,
             limit: 10,
@@ -1724,7 +1724,7 @@ async fn build_context(
     config.seed_job_control(node_id, 0);
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(*realm_id.as_bytes()),
             value: ByteView::from(config.to_bytes(&actor)?),
             txn_id: None,

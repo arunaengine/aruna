@@ -50,8 +50,8 @@ impl IncomingVersionOperation {
     pub(super) fn read_destination_bucket(&mut self) -> Turn {
         let key: Key = self.manifest.bucket.as_bytes().to_vec().into();
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, key),
         ];
         self.reads(IncomingVersionState::ReadDestinationBucket, reads)
     }

@@ -51,15 +51,12 @@ fn turn_key(user_id: UserId, chat_id: &str, seq: u32) -> Key {
 }
 
 fn read_head(user_id: UserId, chat_id: &str) -> IoCall {
-    IoCall::Read(vec![(
-        CHAT_HEAD_KEYSPACE.to_string(),
-        head_key(user_id, chat_id),
-    )])
+    IoCall::Read(vec![(CHAT_HEAD_KEYSPACE, head_key(user_id, chat_id))])
 }
 
 fn heads_page(user_id: UserId) -> IoCall {
     IoCall::Page {
-        space: CHAT_HEAD_KEYSPACE.to_string(),
+        space: CHAT_HEAD_KEYSPACE,
         prefix: ByteView::from(head_prefix(user_id)),
         after: None,
         limit: usize::MAX,
@@ -69,7 +66,7 @@ fn heads_page(user_id: UserId) -> IoCall {
 /// At most `limit` turns of one chat from `seq` on.
 fn turns_page(user_id: UserId, chat_id: &str, seq: u32, limit: usize) -> IoCall {
     IoCall::Page {
-        space: CHAT_TURN_KEYSPACE.to_string(),
+        space: CHAT_TURN_KEYSPACE,
         prefix: ByteView::from(turn_prefix(user_id, chat_id)),
         after: (seq.checked_sub(1)).map(|before| turn_key(user_id, chat_id, before)),
         limit,
@@ -96,13 +93,9 @@ fn live_head(value: Option<Value>) -> Result<AssistantChatHead, ChatStoreError> 
 fn totals_entry(
     user_id: UserId,
     totals: AssistantChatTotals,
-) -> Result<(String, Key, Value), ChatStoreError> {
+) -> Result<(&'static str, Key, Value), ChatStoreError> {
     let key = ByteView::from(user_id.to_storage_key());
-    Ok((
-        CHAT_TOTAL_KEYSPACE.to_string(),
-        key,
-        totals.to_bytes()?.into(),
-    ))
+    Ok((CHAT_TOTAL_KEYSPACE, key, totals.to_bytes()?.into()))
 }
 
 /// What reading a user's chat totals needs next.
@@ -134,12 +127,12 @@ impl TotalsRead {
 
     fn call(&self) -> IoCall {
         let key = ByteView::from(self.user_id.to_storage_key());
-        IoCall::Read(vec![(CHAT_TOTAL_KEYSPACE.to_string(), key)])
+        IoCall::Read(vec![(CHAT_TOTAL_KEYSPACE, key)])
     }
 
     fn page(&self) -> IoCall {
         IoCall::Page {
-            space: CHAT_HEAD_KEYSPACE.to_string(),
+            space: CHAT_HEAD_KEYSPACE,
             prefix: ByteView::from(head_prefix(self.user_id)),
             after: self.after.clone(),
             limit: TOTALS_PAGE,

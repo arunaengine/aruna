@@ -142,7 +142,7 @@ async fn enabled_context() -> (
         .into_iter()
         .zip(authority_documents(&info, creator))
     {
-        let key_space = aruna_core::keyspaces::AUTH_KEYSPACE.to_string();
+        let key_space = aruna_core::keyspaces::AUTH_KEYSPACE;
         let write = StorageEffect::Write {
             key_space,
             key: key.into(),
@@ -278,7 +278,7 @@ async fn install_wakes_parked() {
         .unwrap();
     assert_eq!(job.state, JobState::Queued);
     let scheduled = StorageEffect::Read {
-        key_space: aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::SCHEDULE_INDEX_KEYSPACE,
         key: due_index_key(job.due_at_ms, job_id),
         txn_id: None,
     };
@@ -307,7 +307,7 @@ async fn install_wakes_parked() {
         aruna_core::structs::storage::holders::HolderState::Ready
     );
     let rows = StorageEffect::Iter {
-        key_space: KEY_COPY_KEYSPACE.to_string(),
+        key_space: KEY_COPY_KEYSPACE,
         prefix: Some(key.key.key().into()),
         start: None,
         limit: 8,
@@ -386,17 +386,17 @@ async fn unlock_resumes_rewrite() {
     );
     let writes = vec![
         (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             location.location_key().unwrap().to_bytes().into(),
             location.to_bytes().unwrap().into(),
         ),
         (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes().unwrap().into(),
             version.to_bytes().unwrap().into(),
         ),
         (
-            TRANSITION_KEYSPACE.to_string(),
+            TRANSITION_KEYSPACE,
             b"sealed".to_vec().into(),
             transition.to_bytes().unwrap().into(),
         ),

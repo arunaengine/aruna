@@ -146,7 +146,7 @@ impl ConsumeSecretOperation {
         self.claimed = Some(record);
         Ok(Next::Call(IoCall::Write(vec![
             (
-                ONBOARDING_KEYSPACE.to_string(),
+                ONBOARDING_KEYSPACE,
                 secret_record_key(self.input.enrollment_id),
                 ByteView::from(value),
             ),

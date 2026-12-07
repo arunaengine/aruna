@@ -35,15 +35,15 @@ pub fn member_reads(
     let target = aruna_core::admin_documents::AdminDocumentTarget::Group { group_id };
     aruna_core::calls::IoCall::Read(vec![
         (
-            aruna_core::keyspaces::AUTH_KEYSPACE.to_string(),
+            aruna_core::keyspaces::AUTH_KEYSPACE,
             ByteView::from(group_id.to_bytes()),
         ),
         (
-            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE.to_string(),
+            aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE,
             aruna_core::storage_entries::reducer_state_key(&target),
         ),
         (
-            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             ByteView::from(*realm_id.as_bytes()),
         ),
     ])

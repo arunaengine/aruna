@@ -147,9 +147,9 @@ impl PutCompressionOperation {
 
     fn read_settings(&mut self) -> CompressionTurn {
         let reads = vec![
-            (COMPRESSION_MIGRATION_KEYSPACE.to_string(), self.key()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), self.key()),
-            (TRANSITION_KEYSPACE.to_string(), self.key()),
+            (COMPRESSION_MIGRATION_KEYSPACE, self.key()),
+            (BUCKET_ENCRYPTION_KEYSPACE, self.key()),
+            (TRANSITION_KEYSPACE, self.key()),
         ];
         self.call(PutCompressionState::ReadMigration, IoCall::Read(reads))
     }
@@ -206,7 +206,7 @@ impl PutCompressionOperation {
     fn sealed_rows(
         &mut self,
         value: Option<Value>,
-    ) -> Result<Vec<(String, Key, Value)>, PutCompressionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, PutCompressionError> {
         let record = BucketKeyRecord::from_bytes(&value.ok_or(PutCompressionError::NotFinished)?)?;
         let (Some(mut info), Some(mut settings)) = (self.info.take(), self.settings.take()) else {
             return Err(PutCompressionError::NotFinished);
@@ -222,26 +222,18 @@ impl PutCompressionOperation {
         let transition =
             EncryptionTransition::new(kind, Some(record.key), target, generation, self.now_ms);
         Ok(vec![
+            (S3_BUCKET_KEYSPACE, self.key(), info.to_bytes()?.into()),
             (
-                S3_BUCKET_KEYSPACE.to_string(),
-                self.key(),
-                info.to_bytes()?.into(),
-            ),
-            (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 self.key(),
                 settings.to_bytes()?.into(),
             ),
             (
-                TRANSITION_KEYSPACE.to_string(),
+                TRANSITION_KEYSPACE,
                 self.key(),
                 transition.to_bytes()?.into(),
             ),
-            (
-                TRANSITION_QUEUE_KEYSPACE.to_string(),
-                self.key(),
-                Vec::new().into(),
-            ),
+            (TRANSITION_QUEUE_KEYSPACE, self.key(), Vec::new().into()),
         ])
     }
 
@@ -257,11 +249,7 @@ impl PutCompressionOperation {
         let stored = stored.filter(|record| record.target == self.compression);
         let mut info = self.info.take().ok_or(PutCompressionError::NotFinished)?;
         let previous = std::mem::replace(&mut info.compression, self.compression);
-        let mut writes = vec![(
-            S3_BUCKET_KEYSPACE.to_string(),
-            self.key(),
-            info.to_bytes()?.into(),
-        )];
+        let mut writes = vec![(S3_BUCKET_KEYSPACE, self.key(), info.to_bytes()?.into())];
         // A change, or a run that finished or waits with failed versions, starts a fresh run;
         // the record is replaced atomically with the setting. A running pass is only woken.
         let retry = stored.as_ref().is_some_and(|record| {
@@ -274,7 +262,7 @@ impl PutCompressionOperation {
                     (record.moving, record.prefix) = (true, prefix);
                 }
                 writes.push((
-                    COMPRESSION_MIGRATION_KEYSPACE.to_string(),
+                    COMPRESSION_MIGRATION_KEYSPACE,
                     self.key(),
                     record.to_bytes()?.into(),
                 ));
@@ -285,7 +273,7 @@ impl PutCompressionOperation {
         self.wake = (migration.as_ref()).is_some_and(|record| record.finished_at_ms.is_none());
         if self.wake {
             writes.push((
-                COMPRESSION_QUEUE_KEYSPACE.to_string(),
+                COMPRESSION_QUEUE_KEYSPACE,
                 self.key(),
                 Vec::<u8>::new().into(),
             ));
@@ -441,7 +429,7 @@ mod tests {
         IoResult::Values(vec![migration, settings, transition])
     }
 
-    fn written(turn: &CompressionTurn) -> &Vec<(String, Key, Value)> {
+    fn written(turn: &CompressionTurn) -> &Vec<(&'static str, Key, Value)> {
         match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes,
             other => panic!("expected one write, got {other:?}"),
@@ -564,7 +552,7 @@ mod tests {
 
         let turn = operation.next(row(Some(record.to_bytes().unwrap())));
         let writes = written(&turn);
-        let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+        let spaces: Vec<&str> = writes.iter().map(|(space, _, _)| *space).collect();
         assert_eq!(
             spaces,
             [
@@ -611,9 +599,9 @@ mod tests {
         let [(_, _, info), (space, _, record), (queue, _, _)] = written(&turn).as_slice() else {
             panic!("expected bucket, migration and queue rows, got {turn:?}")
         };
-        assert_eq!(queue, COMPRESSION_QUEUE_KEYSPACE);
+        assert_eq!(*queue, COMPRESSION_QUEUE_KEYSPACE);
         assert_eq!(BucketInfo::from_bytes(info).unwrap().compression, zstd);
-        assert_eq!(space, COMPRESSION_MIGRATION_KEYSPACE);
+        assert_eq!(*space, COMPRESSION_MIGRATION_KEYSPACE);
         assert_eq!(
             CompressionMigration::from_bytes(record).unwrap(),
             CompressionMigration::new(zstd, 5)

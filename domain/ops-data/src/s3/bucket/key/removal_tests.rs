@@ -172,11 +172,11 @@ fn run_by(case: Case, admin: bool) -> (RemoveHolderOperation, Step) {
     (operation, turn)
 }
 
-fn deleted(turn: &Step) -> Vec<String> {
+fn deleted(turn: &Step) -> Vec<&'static str> {
     let Ok(Next::Call(IoCall::Delete(deletes))) = turn else {
         panic!("expected the delete batch, got {turn:?}");
     };
-    deletes.iter().map(|(space, _)| space.clone()).collect()
+    deletes.iter().map(|(space, _)| *space).collect()
 }
 
 #[test]
@@ -212,7 +212,7 @@ fn removal_needs_confirmation() {
     let [(key_space, _, value)] = writes.as_slice() else {
         panic!("expected one audit record, got {turn:?}");
     };
-    assert_eq!(key_space, BUCKET_AUDIT_KEYSPACE);
+    assert_eq!(*key_space, BUCKET_AUDIT_KEYSPACE);
     let record = BucketAuditRecord::from_bytes(value).unwrap();
     assert_eq!(
         (record.action, record.actor),

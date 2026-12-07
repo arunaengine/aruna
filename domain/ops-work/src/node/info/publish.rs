@@ -38,9 +38,9 @@ fn owed_revision(value: Option<&Value>) -> Option<u64> {
     value.map(|bytes| <[u8; 8]>::try_from(bytes.as_ref()).map_or(0, u64::from_be_bytes))
 }
 
-fn owed_row() -> (String, Key) {
+fn owed_row() -> (&'static str, Key) {
     let key = Key::from(PUBLISH_OWED_KEY.to_vec());
-    (COMPUTE_DEPARTURE_KEYSPACE.to_string(), key)
+    (COMPUTE_DEPARTURE_KEYSPACE, key)
 }
 
 fn replicated(result: Result<(), ReplicateDocumentsError>) -> Event {
@@ -158,7 +158,7 @@ impl Operation for PublishInfoOperation {
         let config = DocumentTarget::RealmConfig {
             realm_id: self.realm_id,
         };
-        let config = (config.storage_keyspace().to_string(), config.storage_key());
+        let config = (config.storage_keyspace(), config.storage_key());
         Ok(Next::Call(IoCall::Read(vec![owed_row(), config])))
     }
 
@@ -280,7 +280,7 @@ mod state_machine_tests {
         let mut operation = PublishInfoOperation::new(REALM, node(), false);
         let config_target = DocumentTarget::RealmConfig { realm_id: REALM };
         let config_row = (
-            config_target.storage_keyspace().to_string(),
+            config_target.storage_keyspace(),
             config_target.storage_key(),
         );
         let first = Ok(Next::Call(IoCall::Read(vec![owed_row(), config_row])));

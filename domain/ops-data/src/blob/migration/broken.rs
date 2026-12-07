@@ -91,7 +91,7 @@ impl Operation for ProcessChecksOperation {
 
     fn first(&mut self) -> Turn<Option<Duration>> {
         Ok(Next::Call(IoCall::Page {
-            space: CHECK_QUEUE_KEYSPACE.to_string(),
+            space: CHECK_QUEUE_KEYSPACE,
             prefix: empty_prefix(),
             after: None,
             limit: BUCKET_PAGE,
@@ -211,7 +211,7 @@ impl Operation for CheckPageOperation {
     fn first(&mut self) -> Turn<bool> {
         let prefix = BlobHeadKey::bucket_prefix(&self.bucket)?.into();
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix,
             after: self.record.cursor.clone().map(Into::into),
             limit: MIGRATION_PAGE,
@@ -296,7 +296,7 @@ impl Operation for StoreCheckOperation {
                 }
                 self.step = StoreStep::Written;
                 let row = (
-                    STORAGE_CHECK_KEYSPACE.to_string(),
+                    STORAGE_CHECK_KEYSPACE,
                     self.key.clone(),
                     self.record.to_bytes()?.into(),
                 );
@@ -308,7 +308,7 @@ impl Operation for StoreCheckOperation {
                     return Ok(Next::Done(()));
                 }
                 self.step = StoreStep::Left;
-                let row = (CHECK_QUEUE_KEYSPACE.to_string(), self.key.clone());
+                let row = (CHECK_QUEUE_KEYSPACE, self.key.clone());
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
             StoreStep::Left => {
@@ -331,7 +331,7 @@ fn broken_rows(
 
 fn broken_page(bucket: &str, after: Option<Key>, limit: usize) -> Result<IoCall, MigrationError> {
     Ok(IoCall::Page {
-        space: BROKEN_VERSION_KEYSPACE.to_string(),
+        space: BROKEN_VERSION_KEYSPACE,
         prefix: VersionKey::bucket_prefix(bucket)?.into(),
         after,
         limit,
@@ -547,7 +547,7 @@ impl CleanBrokenOperation {
                 return self.handled_row(&key);
             }
         };
-        let row = (BROKEN_VERSION_KEYSPACE.to_string(), key.to_bytes()?.into());
+        let row = (BROKEN_VERSION_KEYSPACE, key.to_bytes()?.into());
         self.step = CleanStep::Cleared(key, deleted);
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }

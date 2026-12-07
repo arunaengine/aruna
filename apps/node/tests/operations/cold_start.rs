@@ -94,7 +94,7 @@ async fn write_registry_records(
             .iter()
             .map(|record| {
                 Ok((
-                    METADATA_INDEX_KEYSPACE.to_string(),
+                    METADATA_INDEX_KEYSPACE,
                     metadata_registry_key(record.group_id, record.document_id),
                     postcard::to_allocvec(record)?.into(),
                 ))

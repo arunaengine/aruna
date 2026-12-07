@@ -131,7 +131,7 @@ fn store_job(path: &Path, job_id: JobId) {
     };
     let record = JobRecord::new(job_id, payload, user, secret().public(), 1_000, 1_000, None);
     for (keyspace, key, value) in job_insert_entries(&record).unwrap() {
-        write(path, &keyspace, vec![(key.as_ref(), value.to_vec())]);
+        write(path, keyspace, vec![(key.as_ref(), value.to_vec())]);
     }
 }
 
@@ -256,7 +256,7 @@ fn deletes_unnamed_jobs() {
             true => unnamed_intent(&without_name(&value[..value.len() - 1])),
             false => value.to_vec(),
         };
-        write(&path, &keyspace, vec![(key.as_ref(), value)]);
+        write(&path, keyspace, vec![(key.as_ref(), value)]);
         old_keys.push((keyspace, key.to_vec()));
     }
     let launch = LaunchRecord {
@@ -646,7 +646,7 @@ fn keeps_other_jobs() {
             true => value[..value.len() - 1].to_vec(),
             false => value.to_vec(),
         };
-        write(&path, &keyspace, vec![(key.as_ref(), value)]);
+        write(&path, keyspace, vec![(key.as_ref(), value)]);
         keys.push((keyspace, key.to_vec()));
     }
 
@@ -661,7 +661,7 @@ fn keeps_other_jobs() {
     for (keyspace, key) in &keys {
         let rows = read(&path, keyspace);
         let row = rows.get(key).expect("the job's row stays");
-        if keyspace == JOB_KEYSPACE {
+        if *keyspace == JOB_KEYSPACE {
             assert_eq!(JobRecord::from_bytes(row).unwrap(), record);
         }
     }
@@ -963,7 +963,7 @@ fn deletes_recent_specs() {
                 true => strip(&row_value, &backend_bytes, stripped),
                 false => row_value.to_vec(),
             };
-            write(&path, &space, vec![(row_key.as_ref(), value)]);
+            write(&path, space, vec![(row_key.as_ref(), value)]);
             old_keys.push((space, row_key.to_vec()));
         }
     }
@@ -1080,7 +1080,7 @@ fn deletes_older_specs() {
             true => strip(&strip(&row_value, &exec_bytes, 2), &comp_bytes, 1),
             false => row_value.to_vec(),
         };
-        write(&path, &space, vec![(row_key.as_ref(), value)]);
+        write(&path, space, vec![(row_key.as_ref(), value)]);
     }
     let reservation = JobReservationRecord {
         execution_id: Ulid::from_bytes([53u8; 16]),

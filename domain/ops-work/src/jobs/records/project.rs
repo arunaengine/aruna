@@ -115,7 +115,7 @@ impl ProjectFamilyOperation {
         let family = self.family()?;
         self.state = ProjectState::ReadCache;
         Ok(outside(StorageEffect::Read {
-            key_space: FAMILY_PROJECTION_KEYSPACE.to_string(),
+            key_space: FAMILY_PROJECTION_KEYSPACE,
             key: family_prefix(&family),
             txn_id: None,
         }))
@@ -137,10 +137,7 @@ impl ProjectFamilyOperation {
     fn recheck(&mut self) -> Step {
         let family = self.family()?;
         self.state = ProjectState::Recheck;
-        let cache = (
-            FAMILY_PROJECTION_KEYSPACE.to_string(),
-            family_prefix(&family),
-        );
+        let cache = (FAMILY_PROJECTION_KEYSPACE, family_prefix(&family));
         Ok(Next::Call(IoCall::Read(vec![cache])))
     }
 
@@ -148,7 +145,7 @@ impl ProjectFamilyOperation {
         let family = self.family()?;
         self.state = ProjectState::Page;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: family_prefix(&family),
             after: self.cursor.map(|key| record_key(&key)),
             limit: RECORD_PAGE_SIZE,
@@ -180,12 +177,12 @@ impl ProjectFamilyOperation {
         if self.truncated {
             return self.settle(false);
         }
-        let reads: Vec<(String, Key)> = self
+        let reads: Vec<(&'static str, Key)> = self
             .projection
             .iter()
             .flat_map(|projection| projection.aliases.iter())
             .take(MAX_BRIDGED_ALIASES)
-            .map(|job_id| (JOB_KEYSPACE.to_string(), job_record_key(*job_id)))
+            .map(|job_id| (JOB_KEYSPACE, job_record_key(*job_id)))
             .collect();
         if reads.is_empty() {
             return self.write(Vec::new());
@@ -231,7 +228,7 @@ impl ProjectFamilyOperation {
                 continue;
             };
             writes.push((
-                JOB_KEYSPACE.to_string(),
+                JOB_KEYSPACE,
                 job_record_key(bridged.job_id),
                 Value::from(bytes.as_slice()),
             ));
@@ -248,7 +245,7 @@ impl ProjectFamilyOperation {
             .updated(self.projection.clone());
         let bytes = to_bytes(&cache)?;
         writes.push((
-            FAMILY_PROJECTION_KEYSPACE.to_string(),
+            FAMILY_PROJECTION_KEYSPACE,
             family_prefix(&family),
             Value::from(bytes.as_slice()),
         ));
@@ -341,7 +338,7 @@ impl Operation for ProjectFamilyOperation {
         match self.config.family {
             FamilyRef::Family(_) => self.read_cache(),
             FamilyRef::Alias(job_id) => Ok(outside(StorageEffect::Iter {
-                key_space: FAMILY_ALIAS_KEYSPACE.to_string(),
+                key_space: FAMILY_ALIAS_KEYSPACE,
                 prefix: Some(alias_prefix(job_id)),
                 start: None,
                 limit: MAX_ALIAS_FAMILIES,

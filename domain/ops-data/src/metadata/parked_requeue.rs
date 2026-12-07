@@ -68,7 +68,7 @@ impl RequeueParkedOperation {
     pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<usize> {
         self.stage = RequeueStage::Page;
         Ok(Next::Call(IoCall::Page {
-            space: DEAD_LETTER_KEYSPACE.to_string(),
+            space: DEAD_LETTER_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: REQUEUE_PAGE_SIZE,
@@ -80,7 +80,7 @@ impl RequeueParkedOperation {
             let Ok(dead_letter) = postcard::from_bytes::<DeadLetterRecord>(&value) else {
                 warn!(key = ?key.to_vec(), "Deleting malformed metadata materialization dead letter");
                 self.stage = RequeueStage::Malformed;
-                let delete = (DEAD_LETTER_KEYSPACE.to_string(), key);
+                let delete = (DEAD_LETTER_KEYSPACE, key);
                 return Ok(Next::Call(IoCall::Delete(vec![delete])));
             };
             if dead_letter.requeue_at_ms > self.due_ms {
@@ -210,7 +210,7 @@ impl RequeueJobOperation {
         self.stage = ParkedStage::Dropped;
         let key = dead_letter_key(job.document_id, job.event_id);
         Ok(Next::Call(IoCall::Delete(vec![(
-            DEAD_LETTER_KEYSPACE.to_string(),
+            DEAD_LETTER_KEYSPACE,
             key,
         )])))
     }
@@ -283,7 +283,7 @@ impl Operation for RequeueJobOperation {
                 self.stage = ParkedStage::Requeued;
                 let key = dead_letter_key(job.document_id, job.event_id);
                 Ok(Next::Call(IoCall::Delete(vec![(
-                    DEAD_LETTER_KEYSPACE.to_string(),
+                    DEAD_LETTER_KEYSPACE,
                     key,
                 )])))
             }

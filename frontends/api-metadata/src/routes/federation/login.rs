@@ -426,7 +426,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -470,7 +470,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -641,11 +641,11 @@ mod tests {
             attributes: Default::default(),
         };
         let context = state.get_ctx();
-        let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| {
+        let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: value.into(),
                     txn_id: None,

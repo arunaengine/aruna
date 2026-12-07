@@ -324,7 +324,7 @@ async fn releases_pin_versions() -> TestResult<()> {
         },
     );
     let write = StorageEffect::Write {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         key: group_id.to_bytes().to_vec().into(),
         value: postcard::to_allocvec(&doc)?.into(),
         txn_id: None,

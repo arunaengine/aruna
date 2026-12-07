@@ -507,10 +507,7 @@ impl CreateMultipartOperation {
             return self.fence_backend();
         };
         // A fence, transfer or replaced bucket since the first check conflicts the commit.
-        let bucket = (
-            S3_BUCKET_KEYSPACE.to_string(),
-            self.input.bucket.as_bytes().into(),
-        );
+        let bucket = (S3_BUCKET_KEYSPACE, self.input.bucket.as_bytes().into());
         let mut reads = vec![bucket];
         reads.extend(authority_reads(authority.binding.set_id));
         self.call(CreateMultipartState::CheckAuthority, IoCall::Read(reads))
@@ -599,7 +596,7 @@ impl CreateMultipartOperation {
             encryption: self.encryption,
         };
         let row = (
-            UPLOAD_KEYSPACE.to_string(),
+            UPLOAD_KEYSPACE,
             record.upload_id.to_bytes().to_vec().into(),
             record.to_bytes()?.into(),
         );
@@ -638,7 +635,7 @@ impl CreateMultipartOperation {
         if let Some(envelope) = self.envelope.take() {
             let value = envelope.to_bytes().map_err(BlobError::from)?;
             let row = (
-                ABE_PENDING_KEYSPACE.to_string(),
+                ABE_PENDING_KEYSPACE,
                 self.upload_id.to_bytes().to_vec().into(),
                 value.into(),
             );
@@ -698,8 +695,8 @@ impl Operation for CreateMultipartOperation {
         // can ever be written under a rule this node was never admitted for.
         let key: Key = self.input.bucket.as_bytes().to_vec().into();
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, key),
         ];
         self.call(
             CreateMultipartState::ReadGateBucket,
@@ -877,7 +874,7 @@ mod pure_tests {
     /// The key space of the first row a step reads in the transaction.
     fn space(turn: &Turn) -> &str {
         match turn {
-            Ok(Next::Call(IoCall::Read(rows))) => &rows[0].0,
+            Ok(Next::Call(IoCall::Read(rows))) => rows[0].0,
             other => panic!("expected a read, got {other:?}"),
         }
     }
@@ -890,7 +887,13 @@ mod pure_tests {
         }
     }
 
-    fn written(turn: Turn) -> Vec<(String, aruna_core::types::Key, aruna_core::types::Value)> {
+    fn written(
+        turn: Turn,
+    ) -> Vec<(
+        &'static str,
+        aruna_core::types::Key,
+        aruna_core::types::Value,
+    )> {
         match call(turn) {
             IoCall::Write(rows) => rows,
             other => panic!("expected a write, got {other:?}"),
@@ -1183,7 +1186,7 @@ mod pure_tests {
         let [(key_space, key, value)] = rows.as_slice() else {
             panic!("expected the pending envelope, got {rows:?}")
         };
-        assert_eq!(key_space, ABE_PENDING_KEYSPACE);
+        assert_eq!(*key_space, ABE_PENDING_KEYSPACE);
         assert_eq!(key.as_ref(), upload.upload_id.to_bytes());
         let envelope = ObjectEnvelope::from_bytes(value.as_ref()).unwrap();
         assert_eq!(envelope.context.object_key, upload.key);

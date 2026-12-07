@@ -226,7 +226,7 @@ impl ComputeWrite {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -443,7 +443,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: (*realm_id.as_bytes()).into(),
                 value: document.to_bytes(&actor).unwrap().into(),
                 txn_id: None,

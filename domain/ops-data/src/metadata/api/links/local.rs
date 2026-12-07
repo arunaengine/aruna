@@ -46,9 +46,9 @@ fn internal(error: impl ToString) -> MetadataApiError {
     MetadataApiError::Internal(error.to_string())
 }
 
-fn iter(prefix: Vec<u8>, start: Option<IterStart>, limit: usize, space: &str) -> Effect {
+fn iter(prefix: Vec<u8>, start: Option<IterStart>, limit: usize, space: &'static str) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: space.to_string(),
+        key_space: space,
         prefix: (!prefix.is_empty()).then(|| Key::from(prefix)),
         start,
         limit,

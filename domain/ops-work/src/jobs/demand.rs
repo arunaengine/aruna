@@ -88,7 +88,7 @@ impl DemandSnapshotOperation {
     fn page(&mut self) -> Step {
         self.state = DemandState::Page;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PROJECTION_KEYSPACE.to_string(),
+            space: FAMILY_PROJECTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: SNAPSHOT_PAGE_SIZE,
@@ -129,7 +129,7 @@ impl DemandSnapshotOperation {
         self.family = Some(family);
         self.state = DemandState::Spec;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: kind_prefix(&family, JobRecordKind::Spec),
             after: None,
             limit: SNAPSHOT_PAGE_SIZE,

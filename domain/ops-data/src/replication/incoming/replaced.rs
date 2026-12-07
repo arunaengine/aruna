@@ -30,7 +30,7 @@ impl IncomingVersionOperation {
             Err(error) => return self.fail(error.into()),
         };
         let scan = IoCall::Page {
-            space: OBJECT_METADATA_KEYSPACE.to_string(),
+            space: OBJECT_METADATA_KEYSPACE,
             prefix,
             after: None,
             limit: 10_000,
@@ -56,11 +56,11 @@ impl IncomingVersionOperation {
             Ok(key) => key.into(),
             Err(error) => return self.fail(error.into()),
         };
-        deletes.push((OBJECT_METADATA_KEYSPACE.to_string(), summary_key));
+        deletes.push((OBJECT_METADATA_KEYSPACE, summary_key));
         deletes.extend(
             values
                 .into_iter()
-                .map(|(key, _)| (OBJECT_METADATA_KEYSPACE.to_string(), key)),
+                .map(|(key, _)| (OBJECT_METADATA_KEYSPACE, key)),
         );
         deletes.append(&mut self.replaced_envelope);
         if let Some(hash) = self
@@ -79,7 +79,7 @@ impl IncomingVersionOperation {
                 Ok(key) => key.into(),
                 Err(error) => return self.fail(error.into()),
             };
-            deletes.push((PATHS_INDEX_KEYSPACE.to_string(), key));
+            deletes.push((PATHS_INDEX_KEYSPACE, key));
         }
         self.call(
             IncomingVersionState::DeleteReplacedMetadata,
@@ -109,11 +109,7 @@ impl IncomingVersionOperation {
             Ok(value) => value,
             Err(error) => return self.fail(error.into()),
         };
-        let row = (
-            BLOB_RECLAIM_KEYSPACE.to_string(),
-            key.to_bytes().into(),
-            value.into(),
-        );
+        let row = (BLOB_RECLAIM_KEYSPACE, key.to_bytes().into(), value.into());
         self.write(IncomingVersionState::WriteReclaimCandidate, vec![row])
     }
 
@@ -148,8 +144,8 @@ impl IncomingVersionOperation {
         };
         let bucket = self.manifest.bucket.as_bytes().to_vec();
         let reads = vec![
-            (ABE_VERSION_KEYSPACE.to_string(), key.into()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket.into()),
+            (ABE_VERSION_KEYSPACE, key.into()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket.into()),
         ];
         self.replaced_reads = reads.clone();
         self.reads(IncomingVersionState::ReadReplacedEnvelope, reads)
@@ -162,10 +158,10 @@ impl IncomingVersionOperation {
         };
         let reads = match id {
             Some(id) => {
-                self.replaced_envelope = vec![(ABE_VERSION_KEYSPACE.to_string(), key.clone())];
+                self.replaced_envelope = vec![(ABE_VERSION_KEYSPACE, key.clone())];
                 vec![
-                    (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()),
-                    (ABE_ARCHIVE_KEYSPACE.to_string(), id.clone()),
+                    (ABE_ENVELOPE_KEYSPACE, id.clone()),
+                    (ABE_ARCHIVE_KEYSPACE, id.clone()),
                 ]
             }
             None => {
@@ -182,7 +178,7 @@ impl IncomingVersionOperation {
                     self.manifest.version_id,
                 );
                 match copy_row(bucket_id, &version) {
-                    Ok(row) => vec![(ABE_COPY_KEYSPACE.to_string(), row.into())],
+                    Ok(row) => vec![(ABE_COPY_KEYSPACE, row.into())],
                     Err(error) => return self.fail(error.into()),
                 }
             }
@@ -198,13 +194,13 @@ impl IncomingVersionOperation {
                 let Some(pending) = pending else {
                     return self.read_replaced_metadata();
                 };
-                self.replaced_envelope = vec![(ABE_COPY_KEYSPACE.to_string(), row.clone())];
+                self.replaced_envelope = vec![(ABE_COPY_KEYSPACE, row.clone())];
                 pending.len() as u64
             }
             ([envelope, archive], [(_, id), _]) => {
                 self.replaced_envelope.extend([
-                    (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()),
-                    (ABE_ARCHIVE_KEYSPACE.to_string(), id.clone()),
+                    (ABE_ENVELOPE_KEYSPACE, id.clone()),
+                    (ABE_ARCHIVE_KEYSPACE, id.clone()),
                 ]);
                 envelope_charge(
                     envelope.as_deref().unwrap_or_default(),

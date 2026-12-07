@@ -71,7 +71,7 @@ impl Operation for ObligationWrite {
         }
         self.writing = true;
         Ok(Next::Call(IoCall::Write(vec![(
-            REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            REPLICATION_OBLIGATION_KEYSPACE,
             self.key.clone(),
             self.value.clone(),
         )])))
@@ -235,12 +235,12 @@ mod tests {
         assert_eq!(missing.transaction(), TransactionMode::Write);
         assert_eq!(
             missing.first(),
-            Ok(Next::Call(read_row(&space, key.clone())))
+            Ok(Next::Call(read_row(space, key.clone())))
         );
         assert_eq!(
             missing.next(IoResult::Values(vec![None])),
             Ok(Next::Call(IoCall::Write(vec![(
-                space.clone(),
+                space,
                 key.clone(),
                 value.clone()
             )])))

@@ -167,8 +167,8 @@ struct Sampling {
 struct KeyPlan {
     change: InventoryChange,
     range_id: Ulid,
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     counters: Vec<(Key, RangeCounters)>,
     /// A key that gained a head and may enter the sample.
     candidate: Option<SampleEntry>,
@@ -189,16 +189,16 @@ pub struct InventoryUpdate {
     ranges: Vec<(Ulid, Ulid)>,
     sampling: VecDeque<Sampling>,
     phase: Phase,
-    writes: Vec<(String, Key, Value)>,
-    deletes: Vec<(String, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
     counters: Vec<(Key, RangeCounters)>,
     /// Net entries earlier rounds staged in each range's sample, keyed by every range whose
     /// sample they changed; the committed rows do not show them yet.
     sampled: BTreeMap<Ulid, i128>,
 }
 
-fn row(key_space: &str, key: Vec<u8>, value: Vec<u8>) -> (String, Key, Value) {
-    (key_space.to_string(), key.into(), value.into())
+fn row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> (&'static str, Key, Value) {
+    (key_space, key.into(), value.into())
 }
 
 impl InventoryUpdate {
@@ -340,7 +340,7 @@ impl InventoryUpdate {
         self.phase = Phase::Locate;
         let set_id = change.set_id;
         StagedCall::InTransaction(IoCall::Page {
-            space: RANGE_INDEX_KEYSPACE.to_string(),
+            space: RANGE_INDEX_KEYSPACE,
             prefix: set_id.to_bytes().to_vec().into(),
             after: Some(slot_seek(set_id, &change.key).into()),
             limit: 1,
@@ -385,9 +385,9 @@ impl InventoryUpdate {
         }
         let accounts = (self.ranges.iter()).map(|(set_id, range_id)| {
             let key = account_key(*set_id, *range_id);
-            (RANGE_ACCOUNT_KEYSPACE.to_string(), key.into())
+            (RANGE_ACCOUNT_KEYSPACE, key.into())
         });
-        let mut reads: Vec<(String, Key)> = accounts.collect();
+        let mut reads: Vec<(&'static str, Key)> = accounts.collect();
         for key in &self.keys {
             reads.extend(key.reads());
         }
@@ -452,7 +452,7 @@ impl InventoryUpdate {
         self.phase = Phase::SampleCount;
         let reads = (self.sampling.iter())
             .map(|at| sample_count_key(at.set_id, at.range_id))
-            .map(|key| (RANGE_COUNTER_KEYSPACE.to_string(), key.into()));
+            .map(|key| (RANGE_COUNTER_KEYSPACE, key.into()));
         Some(StagedCall::Outside(IoCall::Read(reads.collect())))
     }
 
@@ -494,7 +494,7 @@ impl InventoryUpdate {
         if !probed && full && !self.sampled.contains_key(&range_id) {
             self.phase = Phase::SampleProbe;
             let last = Effect::Storage(StorageEffect::Last {
-                key_space: KEY_SAMPLE_KEYSPACE.to_string(),
+                key_space: KEY_SAMPLE_KEYSPACE,
                 prefix: Some(prefix.into()),
                 txn_id: None,
             });
@@ -513,7 +513,7 @@ impl InventoryUpdate {
         self.phase = Phase::SampleRead;
         // Without a transaction id the range read joins the host's transaction.
         let range = Effect::Storage(StorageEffect::IterRange {
-            key_space: KEY_SAMPLE_KEYSPACE.to_string(),
+            key_space: KEY_SAMPLE_KEYSPACE,
             start: IterStart::At(start.into()),
             end: IterEnd::Before(end.into()),
             limit: SAMPLE_READ_ROWS,
@@ -552,7 +552,7 @@ impl InventoryUpdate {
                     entries += 1;
                 }
                 (false, false) => {
-                    self.deletes.push((KEY_SAMPLE_KEYSPACE.into(), key.into()));
+                    self.deletes.push((KEY_SAMPLE_KEYSPACE, key.into()));
                     entries -= 1;
                 }
                 _ => continue,
@@ -592,7 +592,7 @@ impl InventoryUpdate {
             self.phase = Phase::Count;
             let deltas = std::mem::take(&mut self.counters);
             return Some(StagedCall::InTransaction(IoCall::AddCounters {
-                space: RANGE_COUNTER_KEYSPACE.to_string(),
+                space: RANGE_COUNTER_KEYSPACE,
                 deltas,
             }));
         }
@@ -614,25 +614,22 @@ impl KeyPlan {
     }
 
     /// The key's own rows, read after the account rows of the round's ranges.
-    fn reads(&self) -> Vec<(String, Key)> {
+    fn reads(&self) -> Vec<(&'static str, Key)> {
         let (set_id, key) = (self.change.set_id, &self.change.key);
         let mut reads = Vec::new();
         if self.change.head != HeadChange::Keep {
-            reads.push((
-                INVENTORY_KEYSPACE.to_string(),
-                head_position(set_id, key).into(),
-            ));
+            reads.push((INVENTORY_KEYSPACE, head_position(set_id, key).into()));
             let sample = SampleEntry::of_key(key).row_key(set_id, self.range_id);
-            reads.push((KEY_SAMPLE_KEYSPACE.to_string(), sample.into()));
+            reads.push((KEY_SAMPLE_KEYSPACE, sample.into()));
         }
         if let Some((upload_id, _)) = self.change.upload {
             let position = upload_position(set_id, key, upload_id);
-            reads.push((UPLOAD_INVENTORY_KEYSPACE.to_string(), position.into()));
+            reads.push((UPLOAD_INVENTORY_KEYSPACE, position.into()));
         }
         let ids = self.change.added.iter().map(|added| added.version_id);
         for version_id in ids.chain(self.change.removed.iter().copied()) {
             let index = index_key(set_id, version_id);
-            reads.push((VERSION_INDEX_KEYSPACE.to_string(), index.into()));
+            reads.push((VERSION_INDEX_KEYSPACE, index.into()));
         }
         reads
     }
@@ -654,7 +651,7 @@ impl KeyPlan {
             // Opening an open upload or closing an absent one changes nothing.
             if next().is_some() != opened {
                 let position = upload_position(self.change.set_id, &self.change.key, upload_id);
-                let space = UPLOAD_INVENTORY_KEYSPACE.to_string();
+                let space = UPLOAD_INVENTORY_KEYSPACE;
                 match opened {
                     true => self
                         .writes
@@ -719,8 +716,7 @@ impl KeyPlan {
                     && added.entry.identity != Some(identity)
                 {
                     let content = content_key(set_id, &identity, added.version_id);
-                    self.deletes
-                        .push((CONTENT_INDEX_KEYSPACE.into(), content.into()));
+                    self.deletes.push((CONTENT_INDEX_KEYSPACE, content.into()));
                 }
                 old = Some(RangeCounters::of_version(added.epoch, &existing.version));
                 position = existing.position;
@@ -756,13 +752,11 @@ impl KeyPlan {
             };
             let index = index_key(set_id, version_id);
             self.deletes
-                .push((INVENTORY_KEYSPACE.into(), entry.position.clone().into()));
-            self.deletes
-                .push((VERSION_INDEX_KEYSPACE.into(), index.into()));
+                .push((INVENTORY_KEYSPACE, entry.position.clone().into()));
+            self.deletes.push((VERSION_INDEX_KEYSPACE, index.into()));
             if let Some(identity) = entry.version.identity {
                 let content = content_key(set_id, &identity, version_id);
-                self.deletes
-                    .push((CONTENT_INDEX_KEYSPACE.into(), content.into()));
+                self.deletes.push((CONTENT_INDEX_KEYSPACE, content.into()));
             }
             let counters = RangeCounters::of_version(epoch, &entry.version).negate()?;
             contributions.push((Walk::Versions, entry.position, counters));
@@ -800,7 +794,7 @@ impl KeyPlan {
             }
             None => self
                 .deletes
-                .push((INVENTORY_KEYSPACE.into(), position.clone().into())),
+                .push((INVENTORY_KEYSPACE, position.clone().into())),
         }
         let removed = old.map_or_else(RangeCounters::default, |old| RangeCounters::of_head(&old));
         let added = new.map_or_else(RangeCounters::default, |new| RangeCounters::of_head(&new));
@@ -816,7 +810,7 @@ impl KeyPlan {
             (HeadChange::Remove, _, true) => {
                 let (set_id, range_id) = (self.change.set_id, self.range_id);
                 let key = entry.row_key(set_id, range_id);
-                self.deletes.push((KEY_SAMPLE_KEYSPACE.into(), key.into()));
+                self.deletes.push((KEY_SAMPLE_KEYSPACE, key.into()));
                 let delta = RangeCounters {
                     sampled: -1,
                     ..RangeCounters::default()
@@ -962,7 +956,7 @@ pub fn version_written(
 pub fn open_ranges(
     set_id: Ulid,
     ranges: &[KeyRange],
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let mut writes = Vec::with_capacity(ranges.len() * 2);
     for range in ranges {
         let slot = RangeSlot {

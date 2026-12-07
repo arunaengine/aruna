@@ -205,10 +205,7 @@ impl Operation for ReceiptOperation {
         let Some(key) = self.key.take() else {
             return Ok(Next::Done(None));
         };
-        Ok(Next::Call(IoCall::Read(vec![(
-            SYNC_RECEIPT_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(SYNC_RECEIPT_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<Ulid>>, PullError> {
@@ -466,13 +463,16 @@ pub fn receipt_of(request: &SyncPull) -> Result<Key, SyncRefusal> {
 }
 
 /// Guard rows and receipt keys of one fenced write.
-type FenceRows = (Vec<(String, Key, Option<Value>)>, Vec<(String, Key)>);
+type FenceRows = (
+    Vec<(&'static str, Key, Option<Value>)>,
+    Vec<(&'static str, Key)>,
+);
 
 /// The receipt must still be absent in the write's transaction, which then records it.
 fn pull_fence(request: &SyncPull) -> Result<FenceRows, SyncRefusal> {
     let key = receipt_of(request)?;
-    let space = SYNC_RECEIPT_KEYSPACE.to_string();
-    Ok((vec![(space.clone(), key.clone(), None)], vec![(space, key)]))
+    let space = SYNC_RECEIPT_KEYSPACE;
+    Ok((vec![(space, key.clone(), None)], vec![(space, key)]))
 }
 
 #[derive(Debug, PartialEq)]
@@ -1308,17 +1308,17 @@ mod tests {
             .send_storage_effect(StorageEffect::BatchWrite {
                 writes: vec![
                     (
-                        REALM_CONFIG_KEYSPACE.to_string(),
+                        REALM_CONFIG_KEYSPACE,
                         realm_id.as_bytes().to_vec().into(),
                         realm.to_bytes(&actor).unwrap().into(),
                     ),
                     (
-                        GROUP_KEYSPACE.to_string(),
+                        GROUP_KEYSPACE,
                         group_id.to_bytes().to_vec().into(),
                         group.to_bytes(&actor).unwrap().into(),
                     ),
                     (
-                        AUTH_KEYSPACE.to_string(),
+                        AUTH_KEYSPACE,
                         realm_id.as_bytes().to_vec().into(),
                         RealmAuthorizationDocument::default_realm_doc(realm_id)
                             .to_bytes(&actor)
@@ -1326,7 +1326,7 @@ mod tests {
                             .into(),
                     ),
                     (
-                        AUTH_KEYSPACE.to_string(),
+                        AUTH_KEYSPACE,
                         group_id.to_bytes().to_vec().into(),
                         auth_doc.to_bytes(&actor).unwrap().into(),
                     ),
@@ -1427,7 +1427,7 @@ mod tests {
         let stored = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: SYNC_RECEIPT_KEYSPACE.to_string(),
+                key_space: SYNC_RECEIPT_KEYSPACE,
                 key: receipt_of(request).unwrap(),
                 value: version_id.to_bytes().to_vec().into(),
                 txn_id: None,

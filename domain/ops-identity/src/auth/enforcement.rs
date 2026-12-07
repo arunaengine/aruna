@@ -107,10 +107,7 @@ pub fn policy_reads(realm_id: RealmId, group_id: Option<GroupId>) -> Vec<(KeySpa
 /// The group row and its authorization row.
 fn group_reads(group_id: GroupId) -> [(KeySpace, Key); 2] {
     let key = Key::from(group_id.to_bytes().to_vec());
-    [
-        (GROUP_KEYSPACE.to_string(), key.clone()),
-        (AUTH_KEYSPACE.to_string(), key),
-    ]
+    [(GROUP_KEYSPACE, key.clone()), (AUTH_KEYSPACE, key)]
 }
 
 /// The policy sets of the rows [`policy_reads`] named, answered in that order; compile them with

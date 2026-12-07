@@ -84,7 +84,7 @@ impl InstallGraphOperation {
             return Next::Done(false);
         };
         let size = (
-            DEVICE_GRAPH_KEYSPACE.to_string(),
+            DEVICE_GRAPH_KEYSPACE,
             replica_key(document_id),
             ByteView::from(self.graph_bytes.to_be_bytes().to_vec()),
         );

@@ -20,7 +20,7 @@ pub(super) async fn dispatch_storage(effect: StorageEffect, context: &DriverCont
             value,
             txn_id: None,
             ..
-        } if key_space == REALM_CONFIG_KEYSPACE => Some(value.clone()),
+        } if *key_space == REALM_CONFIG_KEYSPACE => Some(value.clone()),
         _ => None,
     };
     let refresh_after_commit = matches!(&effect, StorageEffect::CommitTransaction { .. });
@@ -101,7 +101,7 @@ mod tests {
 
         fn first(&mut self) -> Result<Next<()>, IoError> {
             let row = (
-                "default".to_string(),
+                "default",
                 ByteView::from(*b"commit-outcome"),
                 ByteView::from(*b"committed"),
             );
@@ -124,7 +124,7 @@ mod tests {
             },
         )));
         assert!(managed_effect(&Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(*b"realm"),
             value: ByteView::from(*b"config"),
             txn_id: None,
@@ -151,7 +151,7 @@ mod tests {
                     && matches!(
                         &effect,
                         StorageEffect::Read { key_space, .. }
-                            if key_space == REALM_CONFIG_KEYSPACE
+                            if *key_space == REALM_CONFIG_KEYSPACE
                     );
                 if gated {
                     if let Some(sender) = started_tx.take() {
@@ -242,7 +242,7 @@ mod tests {
         actor.join().unwrap();
     }
 
-    async fn commit_write(context: &DriverContext, key_space: &str, value: Vec<u8>) {
+    async fn commit_write(context: &DriverContext, key_space: &'static str, value: Vec<u8>) {
         let txn_id = match dispatch_storage(
             StorageEffect::StartTransaction { read: false },
             context,
@@ -254,7 +254,7 @@ mod tests {
         };
         let realm_id = *context.net_handle.as_ref().unwrap().realm_id();
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: value.into(),
             txn_id: Some(txn_id),
@@ -319,7 +319,7 @@ mod tests {
         assert!(matches!(
             storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                    key_space: REALM_CONFIG_KEYSPACE,
                     key: ByteView::from(realm_id.as_bytes().to_vec()),
                     value: bytes.into(),
                     txn_id: None,
@@ -354,7 +354,7 @@ mod tests {
 
         let event = dispatch_storage(
             StorageEffect::Read {
-                key_space: "default".to_string(),
+                key_space: "default",
                 key: ByteView::from(*b"missing"),
                 txn_id: None,
             },

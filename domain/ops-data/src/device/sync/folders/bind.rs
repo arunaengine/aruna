@@ -213,7 +213,7 @@ impl ReserveBindingOperation {
 
     fn page(after: Option<Key>) -> Next<()> {
         Next::Call(IoCall::Page {
-            space: SYNCED_FOLDER_KEYSPACE.to_string(),
+            space: SYNCED_FOLDER_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: MAX_SYNCED_FOLDERS,
@@ -696,10 +696,7 @@ impl Operation for DropBindingOperation {
             return Ok(Next::Done(()));
         }
         self.deleting = true;
-        let row = (
-            SYNCED_FOLDER_KEYSPACE.to_string(),
-            folder_key(self.folder_id),
-        );
+        let row = (SYNCED_FOLDER_KEYSPACE, folder_key(self.folder_id));
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }

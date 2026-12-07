@@ -126,17 +126,17 @@ async fn setup_auth(expression: Option<&str>) -> (tempfile::TempDir, DriverConte
         .send_storage_effect(StorageEffect::BatchWrite {
             writes: vec![
                 (
-                    REALM_CONFIG_KEYSPACE.to_string(),
+                    REALM_CONFIG_KEYSPACE,
                     realm_id.as_bytes().to_vec().into(),
                     realm.to_bytes(&actor).unwrap().into(),
                 ),
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     group_id.to_bytes().to_vec().into(),
                     group.to_bytes(&actor).unwrap().into(),
                 ),
                 (
-                    AUTH_KEYSPACE.to_string(),
+                    AUTH_KEYSPACE,
                     realm_id.as_bytes().to_vec().into(),
                     RealmAuthorizationDocument::default_realm_doc(realm_id)
                         .to_bytes(&actor)
@@ -144,17 +144,17 @@ async fn setup_auth(expression: Option<&str>) -> (tempfile::TempDir, DriverConte
                         .into(),
                 ),
                 (
-                    AUTH_KEYSPACE.to_string(),
+                    AUTH_KEYSPACE,
                     group_id.to_bytes().to_vec().into(),
                     auth_doc.to_bytes(&actor).unwrap().into(),
                 ),
                 (
-                    S3_BUCKET_KEYSPACE.to_string(),
+                    S3_BUCKET_KEYSPACE,
                     source_bucket.as_bytes().into(),
                     bucket_info.to_bytes().unwrap().into(),
                 ),
                 (
-                    S3_BUCKET_KEYSPACE.to_string(),
+                    S3_BUCKET_KEYSPACE,
                     bucket.as_bytes().into(),
                     bucket_info.to_bytes().unwrap().into(),
                 ),
@@ -187,9 +187,9 @@ fn storage_context() -> (tempfile::TempDir, DriverContext) {
     (tempdir, context)
 }
 
-async fn read_value(context: &DriverContext, space: &str, key: Key) -> Option<Value> {
+async fn read_value(context: &DriverContext, space: &'static str, key: Key) -> Option<Value> {
     let read = StorageEffect::Read {
-        key_space: space.to_string(),
+        key_space: space,
         key,
         txn_id: None,
     };
@@ -220,7 +220,7 @@ async fn stage(context: &DriverContext, relationship: &SyncRelationship, intent:
 /// Writes `record` as it is, so a test can set its due time and error.
 async fn store_record(context: &DriverContext, record: SyncMirrorRecord) {
     let row = (
-        MIRROR_REPAIR_KEYSPACE.to_string(),
+        MIRROR_REPAIR_KEYSPACE,
         repair_key(&record.relationship),
         record.to_bytes().unwrap().into(),
     );
@@ -458,7 +458,7 @@ async fn delete_supersedes_reconcile() {
         value: Some(value), ..
     }) = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+            key_space: MIRROR_REPAIR_KEYSPACE,
             key: relationship.id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -782,7 +782,7 @@ async fn repair_backs_off() {
         value: Some(value), ..
     }) = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+            key_space: MIRROR_REPAIR_KEYSPACE,
             key: relationship.id.to_bytes().to_vec().into(),
             txn_id: None,
         })

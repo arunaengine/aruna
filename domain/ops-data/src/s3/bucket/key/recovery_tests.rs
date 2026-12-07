@@ -85,12 +85,12 @@ fn written(turn: &Step) -> (Vec<UserId>, Vec<u8>) {
     };
     let recipients = writes
         .iter()
-        .filter(|(space, _, _)| space == NOTIFICATION_OUTBOX_KEYSPACE)
+        .filter(|(space, _, _)| *space == NOTIFICATION_OUTBOX_KEYSPACE)
         .map(|(_, _, value)| NotificationOutboxRecord::from_bytes(value).unwrap())
         .map(|outbox| outbox.record.recipient)
         .collect();
     let (space, _, marker) = &writes[0];
-    assert_eq!(space, BUCKET_RECOVERY_KEYSPACE);
+    assert_eq!(*space, BUCKET_RECOVERY_KEYSPACE);
     (recipients, marker.to_vec())
 }
 

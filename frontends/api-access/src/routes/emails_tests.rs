@@ -45,7 +45,7 @@ async fn store_config(context: &aruna_runner::driver::DriverContext, actor: &Act
         realm_id: actor.realm_id,
     };
     let write = StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: config.to_bytes(actor).unwrap().into(),
         txn_id: None,
@@ -103,7 +103,7 @@ async fn seed_user(context: &aruna_runner::driver::DriverContext, actor: &Actor)
     context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             key: actor.user_id.to_bytes().into(),
             value: user.to_bytes(actor).unwrap().into(),
             txn_id: None,
@@ -238,7 +238,7 @@ async fn get_shows_current() {
         };
         let target = SettingChannel::Email.target(actor.user_id, id);
         let write = StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: preference.to_bytes().unwrap().into(),
             txn_id: None,

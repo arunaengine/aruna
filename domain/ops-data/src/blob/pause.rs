@@ -48,7 +48,7 @@ impl Operation for PausePurgeOperation {
 
     fn first(&mut self) -> Result<Next<()>, PauseError> {
         let key = pause_key(self.job_id);
-        let space = PURGE_FILES_KEYSPACE.to_string();
+        let space = PURGE_FILES_KEYSPACE;
         Ok(Next::Call(match self.paused {
             true => IoCall::Write(vec![(space, key, Vec::new().into())]),
             false => IoCall::Delete(vec![(space, key)]),
@@ -78,7 +78,7 @@ impl Operation for PausedOperation {
     type Error = PauseError;
 
     fn first(&mut self) -> Result<Next<bool>, PauseError> {
-        let read = (PURGE_FILES_KEYSPACE.to_string(), pause_key(self.job_id));
+        let read = (PURGE_FILES_KEYSPACE, pause_key(self.job_id));
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -94,7 +94,7 @@ mod tests {
     #[test]
     fn pause_marks_reads() {
         let job_id = Ulid::from_parts(5, 5);
-        let space = || PURGE_FILES_KEYSPACE.to_string();
+        let space = || PURGE_FILES_KEYSPACE;
         let mut pause = PausePurgeOperation::new(job_id, true);
         let write = IoCall::Write(vec![(space(), pause_key(job_id), Vec::new().into())]);
         assert_eq!(pause.first(), Ok(Next::Call(write)));

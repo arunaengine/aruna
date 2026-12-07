@@ -50,7 +50,7 @@ impl Operation for ResolvePathsOperation {
 
     fn first(&mut self) -> Result<Next<Vec<HashIndex>>, ResolvePathsError> {
         Ok(Next::Call(IoCall::Page {
-            space: PATHS_INDEX_KEYSPACE.to_string(),
+            space: PATHS_INDEX_KEYSPACE,
             prefix: HashIndex::hash_prefix(&self.blake3_hash)?.into(),
             after: None,
             limit: MAX_HASH_ALIASES.saturating_add(1),

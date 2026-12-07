@@ -59,13 +59,13 @@ fn credential(access_key: &str) -> Credential {
 
 async fn write_row(
     storage: &aruna_storage::storage::handle::StorageHandle,
-    space: &str,
+    space: &'static str,
     key: &[u8],
     value: Vec<u8>,
 ) {
     storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -404,7 +404,7 @@ async fn read_pending_row(
         .to_bytes()
         .expect("pending close key encodes");
     let read = StorageEffect::Read {
-        key_space: NFS_STATE_KEYSPACE.to_string(),
+        key_space: NFS_STATE_KEYSPACE,
         key: key.as_slice().into(),
         txn_id: None,
     };
@@ -656,7 +656,7 @@ async fn applied_retry_completes() {
         .expect("the close stays queued");
     assert_eq!(updated.prior_publish, None);
     let read = StorageEffect::Read {
-        key_space: NFS_STATE_KEYSPACE.to_string(),
+        key_space: NFS_STATE_KEYSPACE,
         key: row_key.as_slice().into(),
         txn_id: None,
     };

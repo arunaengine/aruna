@@ -80,7 +80,7 @@ impl ClaimFillOperation {
         }
         self.written = true;
         let row = (
-            FILL_CLAIM_KEYSPACE.to_string(),
+            FILL_CLAIM_KEYSPACE,
             self.key.clone().into(),
             self.claim.to_bytes()?.into(),
         );
@@ -149,7 +149,7 @@ enum PublishStep {
     ReadCache,
     Evict,
     /// Deletes the claim and the evicted rows, then writes these rows, if any.
-    Delete(Vec<(String, Key, Value)>),
+    Delete(Vec<(&'static str, Key, Value)>),
     Write,
 }
 
@@ -188,10 +188,7 @@ impl PublishKeptOperation {
     fn unkept(&mut self) -> PublishNext {
         self.output = Some(Published::Unkept);
         self.step = PublishStep::Write;
-        let claim = (
-            FILL_CLAIM_KEYSPACE.to_string(),
-            self.copy.claim_key.clone().into(),
-        );
+        let claim = (FILL_CLAIM_KEYSPACE, self.copy.claim_key.clone().into());
         Ok(Next::Call(IoCall::Delete(vec![claim])))
     }
 
@@ -202,7 +199,7 @@ impl PublishKeptOperation {
         self.pages += 1;
         self.step = PublishStep::Evict;
         Ok(Next::Call(IoCall::Page {
-            space: CACHE_ORDER_KEYSPACE.to_string(),
+            space: CACHE_ORDER_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.take(),
             limit: EVICTION_PAGE,
@@ -227,14 +224,8 @@ impl PublishKeptOperation {
         }
         self.step = PublishStep::ReadCache;
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                CACHE_ENTRY_KEYSPACE.to_string(),
-                self.copy.identity.to_vec().into(),
-            ),
-            (
-                CACHE_ENTRY_KEYSPACE.to_string(),
-                CACHE_TOTALS_KEY.to_vec().into(),
-            ),
+            (CACHE_ENTRY_KEYSPACE, self.copy.identity.to_vec().into()),
+            (CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec().into()),
         ])))
     }
 
@@ -281,10 +272,7 @@ impl PublishKeptOperation {
     fn write_kept(&mut self) -> PublishNext {
         let copy = &self.copy;
         let mut writes = Vec::new();
-        let mut deletes = vec![(
-            FILL_CLAIM_KEYSPACE.to_string(),
-            copy.claim_key.clone().into(),
-        )];
+        let mut deletes = vec![(FILL_CLAIM_KEYSPACE, copy.claim_key.clone().into())];
         match copy.kind {
             KeptKind::Attachment => {
                 let value = Attachment {
@@ -293,7 +281,7 @@ impl PublishKeptOperation {
                 }
                 .to_bytes()?;
                 let key = attachment_key(copy.set_id, copy.version_id);
-                writes.push((ATTACHMENT_KEYSPACE.to_string(), key.into(), value.into()));
+                writes.push((ATTACHMENT_KEYSPACE, key.into(), value.into()));
             }
             KeptKind::Cache => self.cache_rows(&mut writes, &mut deletes)?,
         }
@@ -308,17 +296,14 @@ impl PublishKeptOperation {
     /// The rows of a new cache entry, the evictions and the new totals.
     fn cache_rows(
         &self,
-        writes: &mut Vec<(String, Key, Value)>,
-        deletes: &mut Vec<(String, Key)>,
+        writes: &mut Vec<(&'static str, Key, Value)>,
+        deletes: &mut Vec<(&'static str, Key)>,
     ) -> Result<(), ConversionError> {
         let copy = &self.copy;
         let mut totals = self.totals;
         for entry in &self.evicted {
-            deletes.push((CACHE_ENTRY_KEYSPACE.to_string(), entry.key.to_vec().into()));
-            deletes.push((
-                CACHE_ORDER_KEYSPACE.to_string(),
-                entry.order.to_bytes().to_vec().into(),
-            ));
+            deletes.push((CACHE_ENTRY_KEYSPACE, entry.key.to_vec().into()));
+            deletes.push((CACHE_ORDER_KEYSPACE, entry.order.to_bytes().to_vec().into()));
             totals.bytes = totals.bytes.saturating_sub(entry.size);
             totals.entries = totals.entries.saturating_sub(1);
         }
@@ -334,13 +319,13 @@ impl PublishKeptOperation {
         totals.entries = totals.entries.saturating_add(1);
         let order = copy.order.to_bytes().to_vec();
         writes.push((
-            CACHE_ENTRY_KEYSPACE.to_string(),
+            CACHE_ENTRY_KEYSPACE,
             copy.identity.to_vec().into(),
             entry.clone().into(),
         ));
-        writes.push((CACHE_ORDER_KEYSPACE.to_string(), order.into(), entry.into()));
+        writes.push((CACHE_ORDER_KEYSPACE, order.into(), entry.into()));
         writes.push((
-            CACHE_ENTRY_KEYSPACE.to_string(),
+            CACHE_ENTRY_KEYSPACE,
             CACHE_TOTALS_KEY.to_vec().into(),
             totals.to_bytes()?.into(),
         ));
@@ -355,11 +340,8 @@ impl Operation for PublishKeptOperation {
     fn first(&mut self) -> PublishNext {
         let set_key = LocalFence::key(self.copy.set_id);
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                DISTRIBUTION_FENCE_KEYSPACE.to_string(),
-                set_key.clone().into(),
-            ),
-            (DISTRIBUTION_KEYSPACE.to_string(), set_key.into()),
+            (DISTRIBUTION_FENCE_KEYSPACE, set_key.clone().into()),
+            (DISTRIBUTION_KEYSPACE, set_key.into()),
         ])))
     }
 

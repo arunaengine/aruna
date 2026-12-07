@@ -81,10 +81,7 @@ impl Operation for RemoveWatchOperation {
             ));
         }
         let key = Key::from(realm_id.as_bytes().to_vec());
-        Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> AnswerTurn {
@@ -132,10 +129,7 @@ mod call_tests {
         let mut operation = remove();
         assert_eq!(
             operation.first(),
-            Ok(Next::Call(IoCall::Read(vec![(
-                REALM_CONFIG_KEYSPACE.to_string(),
-                key
-            )])))
+            Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
         );
         let turn = operation.next(IoResult::Values(vec![None]));
         assert!(rejected(turn).contains("config unavailable"));

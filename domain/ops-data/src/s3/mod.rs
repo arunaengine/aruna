@@ -35,11 +35,11 @@ use aruna_core::types::Key;
 use aruna_core::vfs_effects::VfsEffect;
 
 /// The watch key row for `(bucket, key)` in `VFS_WATCH_KEYSPACE`.
-pub(crate) fn watch_entry(bucket: &str, key: &str) -> Result<(String, Key), ConversionError> {
+pub(crate) fn watch_entry(bucket: &str, key: &str) -> Result<(&'static str, Key), ConversionError> {
     let bytes = VfsWatchKey::new(bucket, key)
         .to_bytes()
         .map_err(|error| ConversionError::InvalidLength(error.to_string()))?;
-    Ok((VFS_WATCH_KEYSPACE.to_string(), Key::from(bytes)))
+    Ok((VFS_WATCH_KEYSPACE, Key::from(bytes)))
 }
 
 /// Notifies the file server adapter that heads under `bucket` changed.

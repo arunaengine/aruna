@@ -42,8 +42,8 @@ impl Operation for LoadGroupOperation {
     fn first(&mut self) -> Result<Next<LoadedGroup>, GroupDeletionError> {
         let key = Key::from(self.group_id.to_bytes().to_vec());
         Ok(Next::Call(IoCall::Read(vec![
-            (GROUP_KEYSPACE.to_string(), key.clone()),
-            (GROUP_DELETE_KEYSPACE.to_string(), key),
+            (GROUP_KEYSPACE, key.clone()),
+            (GROUP_DELETE_KEYSPACE, key),
         ])))
     }
 

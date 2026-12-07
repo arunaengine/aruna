@@ -379,7 +379,7 @@ impl MemberAddition {
         let stale_conflict_deletes =
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
         let mut writes = vec![
-            (AUTH_KEYSPACE.to_string(), key, value),
+            (AUTH_KEYSPACE, key, value),
             reducer_state_entry(&reducer_state)?,
         ];
         let document_target = DocumentTarget::GroupAuthorization {
@@ -728,7 +728,7 @@ pub mod test {
         let outbox_records: Vec<DocumentOutboxRecord> = match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes
                 .iter()
-                .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                 .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
                 .collect(),
             other => panic!("unexpected write call: {other:?}"),
@@ -827,20 +827,20 @@ pub mod test {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 let auth_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == AUTH_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == AUTH_KEYSPACE)
                     .expect("auth doc write is included");
                 let reducer_state_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == DOCUMENT_STATE_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == DOCUMENT_STATE_KEYSPACE)
                     .expect("reducer state write is included");
                 let outbox_records: Vec<DocumentOutboxRecord> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
                     .collect();
                 let conflict_writes: Vec<_> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == DOCUMENT_CONFLICT_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == DOCUMENT_CONFLICT_KEYSPACE)
                     .collect();
                 assert_eq!(conflict_writes.len(), 1);
                 let conflict: AdminConflict =
@@ -895,7 +895,7 @@ pub mod test {
         );
 
         let deletes = vec![(
-            DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+            DOCUMENT_CONFLICT_KEYSPACE,
             reducer_conflict_key(&target, &assignment_path(role_id, assigned_user_id)),
         )];
         assert_eq!(

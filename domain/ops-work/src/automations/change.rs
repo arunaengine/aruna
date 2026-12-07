@@ -88,7 +88,7 @@ pub(crate) fn draft_automation(input: DraftAutoInput) -> Automation {
 
 fn workflow_row(record: &WorkflowRecord) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
-        WORKFLOW_KEYSPACE.to_string(),
+        WORKFLOW_KEYSPACE,
         workflow_key(record.workflow_id),
         record.to_bytes()?.into(),
     ))
@@ -603,10 +603,10 @@ impl WriteAutoOperation {
         if old_workflow != new_workflow {
             let mut reads = Vec::new();
             if let Some(previous_id) = old_workflow {
-                reads.push((WORKFLOW_KEYSPACE.to_string(), workflow_key(previous_id)));
+                reads.push((WORKFLOW_KEYSPACE, workflow_key(previous_id)));
             }
             if let Some(target_id) = new_workflow {
-                reads.push((WORKFLOW_KEYSPACE.to_string(), workflow_key(target_id)));
+                reads.push((WORKFLOW_KEYSPACE, workflow_key(target_id)));
             }
             self.step = WriteStep::ReadWorkflows {
                 auto: Box::new(auto),
@@ -649,7 +649,7 @@ impl WriteAutoOperation {
         };
         if auto.lifecycle == Lifecycle::Removed {
             deletes.push((
-                AUTOMATIONS_KEYSPACE.to_string(),
+                AUTOMATIONS_KEYSPACE,
                 group_auto_key(auto.group_id, auto.automation_id),
             ));
         }
@@ -676,11 +676,8 @@ impl Operation for WriteAutoOperation {
     fn first(&mut self) -> Result<Next<Automation>, AutomationError> {
         self.step = WriteStep::Read;
         Ok(Next::Call(IoCall::Read(vec![
-            (AUTOMATIONS_KEYSPACE.to_string(), record_key(self.id)),
-            (
-                AUTOMATIONS_KEYSPACE.to_string(),
-                schedule_cursor_key(self.id),
-            ),
+            (AUTOMATIONS_KEYSPACE, record_key(self.id)),
+            (AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.id)),
         ])))
     }
 

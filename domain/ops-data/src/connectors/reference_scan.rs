@@ -60,7 +60,7 @@ impl ReferenceScan {
     pub fn start(&mut self) -> IoCall {
         self.phase = ScanPhase::Rows;
         IoCall::Page {
-            space: CONNECTOR_REFERENCE_KEYSPACE.to_string(),
+            space: CONNECTOR_REFERENCE_KEYSPACE,
             prefix: ByteView::from(self.connector_id.to_bytes().to_vec()),
             after: None,
             limit: REFERENCE_PAGE_SIZE,
@@ -80,10 +80,7 @@ impl ReferenceScan {
                 let reads = (self.rows.iter())
                     .map(|row| {
                         let version_key = row.get(ROW_PREFIX..).unwrap_or_default();
-                        (
-                            BLOB_VERSIONS_KEYSPACE.to_string(),
-                            ByteView::from(version_key.to_vec()),
-                        )
+                        (BLOB_VERSIONS_KEYSPACE, ByteView::from(version_key.to_vec()))
                     })
                     .collect();
                 Ok(ScanStep::Next(IoCall::Read(reads)))
@@ -99,7 +96,7 @@ impl ReferenceScan {
                         Some(version) if references_connector(&version, self.connector_id) => {
                             return Ok(ScanStep::Referenced);
                         }
-                        _ => stale.push((CONNECTOR_REFERENCE_KEYSPACE.to_string(), row.clone())),
+                        _ => stale.push((CONNECTOR_REFERENCE_KEYSPACE, row.clone())),
                     }
                 }
                 self.phase = ScanPhase::Prune;
@@ -222,7 +219,7 @@ mod tests {
         let [(key_space, _, value)] = queued.as_slice() else {
             panic!("expected one queue write");
         };
-        assert_eq!(key_space, CONNECTOR_PRUNE_KEYSPACE);
+        assert_eq!(*key_space, CONNECTOR_PRUNE_KEYSPACE);
         assert_eq!(value.as_ref(), next.as_ref());
         assert_eq!(scan.step(IoResult::Done), Ok(ScanStep::Deferred));
     }

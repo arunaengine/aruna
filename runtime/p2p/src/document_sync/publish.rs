@@ -568,10 +568,8 @@ impl DocumentSyncService {
         let mut writes = Vec::with_capacity(published.len());
         for (topic_id, ops) in published {
             let cursor_key = topic_cursor_key(topic_id);
-            let key_space = APPLIED_OPS_KEYSPACE.to_string();
-            let stored = self
-                .storage_read(key_space.clone(), cursor_key.clone())
-                .await?;
+            let key_space = APPLIED_OPS_KEYSPACE;
+            let stored = self.storage_read(key_space, cursor_key.clone()).await?;
             if let Some(cursor) = self.advanced_cursor(topic_id, &ops, stored)? {
                 writes.push((key_space, cursor_key, cursor_bytes(&cursor)?));
             }

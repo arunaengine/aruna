@@ -227,7 +227,7 @@ impl ServiceWrite {
             initial_sync_change(actor, placement, self.now_ms, self.ids.mint(self.now_ms));
         let mut writes = vec![
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 ByteView::from(user.user_id.to_bytes()),
                 ByteView::from(user.to_bytes(actor)?),
             ),
@@ -303,10 +303,7 @@ impl Operation for ServiceWrite {
 
     fn first(&mut self) -> ServiceTurn {
         let key = ByteView::from(*self.config.actor.realm_id.as_bytes());
-        Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> ServiceTurn {

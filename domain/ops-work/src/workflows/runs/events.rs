@@ -155,7 +155,7 @@ pub(crate) fn push(
         payload_json: payload.to_string(),
     };
     writes.push((
-        RUN_EVENT_KEYSPACE.to_string(),
+        RUN_EVENT_KEYSPACE,
         event_key(record.run_id, row.seq),
         ByteView::from(row.to_bytes()?),
     ));
@@ -208,7 +208,7 @@ impl Operation for ReadEventsOperation {
             self.record = Some(record);
             let after = (self.after > 0).then(|| event_key(self.run_id, self.after));
             return Ok(Next::Call(IoCall::Page {
-                space: RUN_EVENT_KEYSPACE.to_string(),
+                space: RUN_EVENT_KEYSPACE,
                 prefix: run_prefix(self.run_id),
                 after,
                 limit: self.limit,

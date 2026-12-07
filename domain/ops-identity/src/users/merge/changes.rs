@@ -213,7 +213,7 @@ impl MergeUsersOperation {
         let revision =
             local_sync_change(previous.as_ref(), &actor, placement, self.now_ms, event_id);
         self.batch.writes.push((
-            document.storage_keyspace().to_string(),
+            document.storage_keyspace(),
             document.storage_key(),
             user.to_bytes(&actor)?.into(),
         ));
@@ -249,17 +249,15 @@ impl MergeUsersOperation {
             let key = subject_index_key(subject_id);
             let owner = claims.first().copied().unwrap_or(survivor);
             self.batch.writes.push((
-                SUBJECT_CLAIMS_KEYSPACE.to_string(),
+                SUBJECT_CLAIMS_KEYSPACE,
                 key.clone(),
                 postcard::to_allocvec(&claims)
                     .map_err(ConversionError::from)?
                     .into(),
             ));
-            self.batch.writes.push((
-                SUBJECT_INDEX_KEYSPACE.to_string(),
-                key,
-                subject_index_value(owner),
-            ));
+            self.batch
+                .writes
+                .push((SUBJECT_INDEX_KEYSPACE, key, subject_index_value(owner)));
         }
         Ok(())
     }
@@ -293,7 +291,7 @@ impl MergeUsersOperation {
         )?;
         let document = DocumentTarget::RealmAuthorization { realm_id };
         self.batch.writes.push((
-            document.storage_keyspace().to_string(),
+            document.storage_keyspace(),
             document.storage_key(),
             realm_auth.to_bytes(&actor)?.into(),
         ));
@@ -330,7 +328,7 @@ impl MergeUsersOperation {
             let document = DocumentTarget::GroupAuthorization { group_id };
             let placement = self.placement(config, &document);
             self.batch.writes.push((
-                document.storage_keyspace().to_string(),
+                document.storage_keyspace(),
                 document.storage_key(),
                 group.to_bytes(&actor)?.into(),
             ));
@@ -384,7 +382,7 @@ impl MergeUsersOperation {
         let document = DocumentTarget::RealmConfig { realm_id };
         let placement = target_placement_ref(&documents.config, &document, Default::default());
         self.batch.writes.push((
-            document.storage_keyspace().to_string(),
+            document.storage_keyspace(),
             document.storage_key(),
             documents.config.to_bytes(&actor)?.into(),
         ));

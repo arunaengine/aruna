@@ -173,9 +173,9 @@ fn owner_token(realm_id: RealmId, folder: &SyncedFolder) -> AuthToken {
     })
 }
 
-fn upload_row(upload: &SyncUpload) -> (String, Key) {
+fn upload_row(upload: &SyncUpload) -> (&'static str, Key) {
     (
-        SYNC_UPLOAD_KEYSPACE.to_string(),
+        SYNC_UPLOAD_KEYSPACE,
         base_key(upload.folder_id, &upload.relative),
     )
 }
@@ -470,7 +470,7 @@ impl Operation for SettleUploadOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![
-            (SYNC_BASE_KEYSPACE.to_string(), self.base_key()),
+            (SYNC_BASE_KEYSPACE, self.base_key()),
             upload_row(&self.upload),
         ])))
     }
@@ -518,7 +518,7 @@ impl Operation for SettleUploadOperation {
 
 /// Which local file the acknowledged version came from, kept on this device only. A delete
 /// leaves no file to name.
-fn origin_row(upload: &SyncUpload, ack: &SyncPullAck) -> Option<(String, Key, Value)> {
+fn origin_row(upload: &SyncUpload, ack: &SyncPullAck) -> Option<(&'static str, Key, Value)> {
     let origin = LocalOrigin {
         folder_id: upload.folder_id,
         relative: upload.relative.clone(),
@@ -529,7 +529,7 @@ fn origin_row(upload: &SyncUpload, ack: &SyncPullAck) -> Option<(String, Key, Va
         .then(|| origin.to_bytes().ok())
         .flatten()?;
     let key = ack.version_id.to_bytes().to_vec().into();
-    Some((SYNC_ORIGIN_KEYSPACE.to_string(), key, bytes.into()))
+    Some((SYNC_ORIGIN_KEYSPACE, key, bytes.into()))
 }
 
 /// The local file this device published as a realm version, if it did.

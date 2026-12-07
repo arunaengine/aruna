@@ -113,7 +113,7 @@ fn roles(list: Vec<Role>) -> HashMap<Ulid, Role> {
 
 type Turn = Result<Next<MergeOutcome>, MergeError>;
 
-fn writes(turn: &Turn) -> Vec<(String, ByteView, ByteView)> {
+fn writes(turn: &Turn) -> Vec<(&'static str, ByteView, ByteView)> {
     match turn {
         Ok(Next::Call(IoCall::Write(writes))) => writes.clone(),
         _ => panic!("expected a batch write"),
@@ -121,13 +121,13 @@ fn writes(turn: &Turn) -> Vec<(String, ByteView, ByteView)> {
 }
 
 fn written<'a>(
-    rows: &'a [(String, ByteView, ByteView)],
+    rows: &'a [(&'static str, ByteView, ByteView)],
     key_space: &str,
     key: &[u8],
 ) -> &'a ByteView {
     &rows
         .iter()
-        .find(|(space, row_key, _)| space == key_space && row_key.as_ref() == key)
+        .find(|(space, row_key, _)| *space == key_space && row_key.as_ref() == key)
         .unwrap_or_else(|| panic!("no row in {key_space}"))
         .2
 }
@@ -711,7 +711,7 @@ fn merge_moves_everything() {
     // The group grant is authored by B, so peers check that B held the role.
     let grant = rows
         .iter()
-        .filter(|(space, _, _)| space == SYNC_OUTBOX_KEYSPACE)
+        .filter(|(space, _, _)| *space == SYNC_OUTBOX_KEYSPACE)
         .filter_map(|(_, _, value)| postcard::from_bytes::<DocumentOutboxRecord>(value).ok())
         .filter_map(|record| match record.event {
             DocumentOutboxEvent::AdminOperation { event, .. } => Some(*event),
@@ -789,7 +789,7 @@ fn hand_off_in(
     };
     let state = writes
         .iter()
-        .find(|(space, _, _)| space == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
+        .find(|(space, _, _)| *space == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
         .map(|(_, _, value)| aruna_core::reducer::decode_reducer_state(value).unwrap())
         .unwrap();
     Ok(state.materialized_merge_coordinator())

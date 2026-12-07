@@ -84,7 +84,7 @@ async fn rejects_bad_lifecycle() {
     write_entry(
         &test,
         (
-            GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+            GRAPH_LIFECYCLE_KEYSPACE,
             graph_lifecycle_key(&record.graph_iri),
             ByteView::from(vec![1u8]),
         ),
@@ -116,7 +116,7 @@ async fn foreign_lifecycle_rejected() {
     write_entry(
         &test,
         (
-            GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+            GRAPH_LIFECYCLE_KEYSPACE,
             graph_lifecycle_key(&graph_record.graph_iri),
             ByteView::from(postcard::to_allocvec(&tombstone).expect("tombstone encodes")),
         ),
@@ -132,7 +132,7 @@ async fn foreign_lifecycle_rejected() {
     write_entry(
         &test,
         (
-            DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+            DOCUMENT_LIFECYCLE_KEYSPACE,
             document_lifecycle_key(document_record.document_id),
             ByteView::from(postcard::to_allocvec(&lifecycle).expect("lifecycle encodes")),
         ),
@@ -1008,7 +1008,7 @@ pub(super) async fn write_policy_docs(
             .context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 value: value.into(),
                 txn_id: None,

@@ -213,7 +213,7 @@ impl Operation for RebuildStatsOperation {
         let Some(counters) = self.walked.take() else {
             self.walked = Some(result.child::<UsageCounters, RebuildStatsError>()??);
             return storage(StorageEffect::FinishUsageRebuild {
-                key_space: USAGE_STATS_KEYSPACE.to_string(),
+                key_space: USAGE_STATS_KEYSPACE,
             });
         };
         match result.event()? {
@@ -317,7 +317,7 @@ impl UsageWalkOperation {
         };
         self.state = RebuildStatsState::ReadConfig;
         storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: DocumentTarget::RealmConfig { realm_id }.storage_key(),
             txn_id: None,
         })
@@ -350,7 +350,7 @@ impl UsageWalkOperation {
         };
         self.state = RebuildStatsState::Page;
         storage(StorageEffect::Iter {
-            key_space: self.walk.key_space().to_string(),
+            key_space: self.walk.key_space(),
             prefix,
             start: self.cursor.clone(),
             limit: PAGE_LIMIT,
@@ -377,7 +377,7 @@ impl UsageWalkOperation {
         }
         let effect = StorageEffect::BatchRead {
             reads: (reads.iter())
-                .map(|(key_space, key)| (key_space.to_string(), Key::from(key.clone())))
+                .map(|(key_space, key)| (*key_space, Key::from(key.clone())))
                 .collect(),
             txn_id: None,
         };
@@ -502,7 +502,7 @@ impl UsageWalkOperation {
         };
         self.state = RebuildStatsState::Fallback;
         storage(StorageEffect::Iter {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             prefix: Some(Key::from(hash.to_vec())),
             start: self.copy_cursor.clone(),
             limit: COPY_LIMIT,
@@ -688,7 +688,7 @@ impl Operation for UsageWalkOperation {
     fn first(&mut self) -> Walking {
         self.state = RebuildStatsState::ReadProgress;
         storage(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: Key::from(USAGE_PROGRESS_KEY.to_vec()),
             txn_id: None,
         })
@@ -749,10 +749,7 @@ impl Operation for BookPageOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, RebuildStatsError> {
-        let marker = (
-            USAGE_STATS_KEYSPACE.to_string(),
-            Key::from(USAGE_PROGRESS_KEY.to_vec()),
-        );
+        let marker = (USAGE_STATS_KEYSPACE, Key::from(USAGE_PROGRESS_KEY.to_vec()));
         Ok(Next::Call(IoCall::Read(vec![marker])))
     }
 
@@ -767,7 +764,7 @@ impl Operation for BookPageOperation {
                     self.deltas.take().ok_or(RebuildStatsError::RebuildFailed)?;
                 self.step = BookStep::Added;
                 Ok(Next::Call(IoCall::AddUsage {
-                    space: USAGE_STATS_KEYSPACE.to_string(),
+                    space: USAGE_STATS_KEYSPACE,
                     deltas,
                     buckets,
                 }))
@@ -777,7 +774,7 @@ impl Operation for BookPageOperation {
                 self.step = BookStep::Saved;
                 let progress = std::mem::take(&mut self.progress);
                 let key = Key::from(USAGE_PROGRESS_KEY.to_vec());
-                let row = (USAGE_STATS_KEYSPACE.to_string(), key, Value::from(progress));
+                let row = (USAGE_STATS_KEYSPACE, key, Value::from(progress));
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             BookStep::Saved => {

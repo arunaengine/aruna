@@ -187,12 +187,12 @@ pub(crate) async fn write_registry_record(
 
 pub(crate) async fn read_storage_value(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: ByteView,
 ) -> Option<Value> {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         })
@@ -209,7 +209,7 @@ pub(crate) async fn reset_test_cursor(service: &DocumentSyncService, topic_id: :
     match service
         .storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: APPLIED_OPS_KEYSPACE.to_string(),
+            key_space: APPLIED_OPS_KEYSPACE,
             key: topic_cursor_key(topic_id),
             txn_id: None,
         })
@@ -383,7 +383,7 @@ pub(crate) fn test_discovery(node_seed: u8, endpoint_addr: &str) -> RealmDiscove
 
 pub(crate) async fn read_registry_record(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: ByteView,
 ) -> MetadataRegistryRecord {
     let value = read_storage_value(storage, key_space, key)
@@ -735,12 +735,12 @@ pub(crate) async fn write_realm_view(
     };
     let writes = vec![
         (
-            config_target.storage_keyspace().to_string(),
+            config_target.storage_keyspace(),
             config_target.storage_key(),
             Value::from(config.to_bytes(&actor).expect("config encodes")),
         ),
         (
-            auth_target.storage_keyspace().to_string(),
+            auth_target.storage_keyspace(),
             auth_target.storage_key(),
             Value::from(auth.to_bytes(&actor).expect("authorization encodes")),
         ),
@@ -792,7 +792,7 @@ pub(crate) async fn policy_service(
 pub(crate) async fn quarantine_rows(storage: &StorageHandle) -> Vec<SyncQuarantineRecord> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: SYNC_QUARANTINE_KEYSPACE.to_string(),
+            key_space: SYNC_QUARANTINE_KEYSPACE,
             prefix: None,
             start: None,
             limit: 256,
@@ -827,7 +827,7 @@ pub(crate) async fn write_usage(storage: &StorageHandle, usage: SyncQuarantineUs
     batch_write_to(
         storage,
         vec![(
-            QUARANTINE_USAGE_KEYSPACE.to_string(),
+            QUARANTINE_USAGE_KEYSPACE,
             ByteView::from(QUARANTINE_USAGE_KEY),
             ByteView::from(usage.to_bytes().expect("usage serializes")),
         )],

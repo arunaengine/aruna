@@ -49,7 +49,7 @@ impl RecordReadableOperation {
         }
     }
 
-    fn policy_reads(&self) -> Vec<(String, aruna_core::types::Key)> {
+    fn policy_reads(&self) -> Vec<(&'static str, aruna_core::types::Key)> {
         policy_reads(self.realm_id, Some(self.record.group_id))
     }
 }

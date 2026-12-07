@@ -75,10 +75,10 @@ pub(super) fn create_event(document_id: Ulid, event_id: Ulid, name: &str) -> Met
 }
 
 // The row a job writes before it publishes its graph to Git.
-fn capture_mark(document_id: Ulid, event_id: Ulid) -> (String, ByteView, ByteView) {
+fn capture_mark(document_id: Ulid, event_id: Ulid) -> (&'static str, ByteView, ByteView) {
     let key = document_job_key(document_id, event_id);
     (
-        MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+        MATERIALIZATION_CAPTURE_KEYSPACE,
         key,
         ByteView::from(Vec::new()),
     )
@@ -123,7 +123,7 @@ async fn finish_chunk(
 async fn finish_racing(
     storage: &StorageHandle,
     chunk: Vec<FinishedMaterializationJob>,
-    racing: Vec<(String, ByteView, ByteView)>,
+    racing: Vec<(&'static str, ByteView, ByteView)>,
 ) -> Result<(), MetadataMaterializationError> {
     let (mut run, mut effects) = Stepper::new(CommitFinishOperation::new(chunk));
     let mut racing = Some(racing);
@@ -192,7 +192,7 @@ async fn capture_pending(
 ) -> Result<bool, MetadataMaterializationError> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            key_space: MATERIALIZATION_CAPTURE_KEYSPACE,
             prefix: Some(document_job_prefix(document_id)),
             start: None,
             limit: 1,
@@ -244,12 +244,12 @@ async fn read_dead_letter(
 
 async fn read_record<T: serde::de::DeserializeOwned>(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: ByteView,
 ) -> Result<Option<T>, MetadataMaterializationError> {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         })
@@ -290,7 +290,7 @@ async fn older_exists(
 async fn index_job_keys(storage: &StorageHandle) -> Vec<(u64, Ulid, Ulid)> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            key_space: MATERIALIZATION_JOB_KEYSPACE,
             prefix: None,
             start: None,
             limit: 4096,
@@ -313,7 +313,7 @@ async fn corrupt_job_only() {
     write_entries(
         &storage,
         vec![(
-            MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            MATERIALIZATION_JOB_KEYSPACE,
             ByteView::from(corrupt_key.clone()),
             ByteView::from(vec![1, 2, 3]),
         )],
@@ -355,7 +355,7 @@ async fn jobs_exist_deletes() {
         &storage,
         vec![
             (
-                MATERIALIZATION_JOB_KEYSPACE.to_string(),
+                MATERIALIZATION_JOB_KEYSPACE,
                 ByteView::from(corrupt_key.clone()),
                 ByteView::from(vec![1, 2, 3]),
             ),
@@ -390,7 +390,7 @@ async fn corrupt_global_job() {
         &storage,
         vec![
             (
-                MATERIALIZATION_JOB_KEYSPACE.to_string(),
+                MATERIALIZATION_JOB_KEYSPACE,
                 global_key.clone(),
                 ByteView::from(vec![1, 2, 3]),
             ),
@@ -435,7 +435,7 @@ async fn orphan_malformed_sidecar() {
     write_entries(
         &storage,
         vec![(
-            DOCUMENT_JOB_KEYSPACE.to_string(),
+            DOCUMENT_JOB_KEYSPACE,
             document_key.clone(),
             ByteView::from(vec![1, 2, 3]),
         )],
@@ -530,7 +530,7 @@ async fn corrupt_job_deleted() {
     write_entries(
         &storage,
         vec![(
-            DOCUMENT_JOB_KEYSPACE.to_string(),
+            DOCUMENT_JOB_KEYSPACE,
             ByteView::from(corrupt_key.clone()),
             ByteView::from(vec![1, 2, 3]),
         )],
@@ -1194,10 +1194,7 @@ fn requeue_reads_guard() {
     let Ok(Next::Call(IoCall::Write(rows))) = written else {
         panic!("expected the requeue rows, got {written:?}");
     };
-    let keyspaces: Vec<_> = rows
-        .iter()
-        .map(|(key_space, _, _)| key_space.as_str())
-        .collect();
+    let keyspaces: Vec<_> = rows.iter().map(|(key_space, _, _)| *key_space).collect();
     assert_eq!(
         keyspaces,
         [
@@ -1210,7 +1207,7 @@ fn requeue_reads_guard() {
     assert_eq!(
         deleted,
         Ok(Next::Call(IoCall::Delete(vec![(
-            DEAD_LETTER_KEYSPACE.to_string(),
+            DEAD_LETTER_KEYSPACE,
             dead_letter_key(document_id, event_id),
         )])))
     );
@@ -1708,13 +1705,13 @@ async fn finish_not_regress() {
                     unix_timestamp_millis(),
                 )),
                 iri_index_writes: vec![(
-                    IRI_INDEX_KEYSPACE.to_string(),
+                    IRI_INDEX_KEYSPACE,
                     ByteView::from(stale_index_key.clone()),
                     ByteView::from(vec![1]),
                 )],
                 link_deletes: Vec::new(),
                 raw_state_write: Some((
-                    RAW_REVISION_KEYSPACE.to_string(),
+                    RAW_REVISION_KEYSPACE,
                     raw_state_key.clone(),
                     ByteView::from(vec![1]),
                 )),
@@ -1738,7 +1735,7 @@ async fn finish_not_regress() {
     assert!(!storage_key_exists(&storage, RAW_REVISION_KEYSPACE, raw_state_key.to_vec(),).await);
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            key_space: MATERIALIZATION_JOB_KEYSPACE,
             key: old_job_key,
             txn_id: None,
         })
@@ -1749,7 +1746,7 @@ async fn finish_not_regress() {
     }
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: DOCUMENT_JOB_KEYSPACE.to_string(),
+            key_space: DOCUMENT_JOB_KEYSPACE,
             key: document_job_key(old_job.document_id, old_job.event_id),
             txn_id: None,
         })
@@ -1801,7 +1798,7 @@ async fn finish_stores_merge() {
         iri_index_writes: Vec::new(),
         link_deletes: Vec::new(),
         raw_state_write: Some((
-            RAW_REVISION_KEYSPACE.to_string(),
+            RAW_REVISION_KEYSPACE,
             raw_state_key.clone(),
             ByteView::from(vec![1]),
         )),
@@ -2092,7 +2089,7 @@ async fn supersedes_prior_rows() {
             iri_index_writes: rows.writes,
             link_deletes: rows.deletes,
             raw_state_write: Some((
-                RAW_REVISION_KEYSPACE.to_string(),
+                RAW_REVISION_KEYSPACE,
                 raw_revision_key(document_id),
                 ByteView::from(event_id.to_bytes().to_vec()),
             )),
@@ -2139,7 +2136,7 @@ async fn supersedes_prior_rows() {
     assert!(storage_key_exists(&storage, DOCUMENT_IRI_KEYSPACE, document_row("o2")).await);
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: RAW_REVISION_KEYSPACE.to_string(),
+            key_space: RAW_REVISION_KEYSPACE,
             key: raw_revision_key(document_id),
             txn_id: None,
         })

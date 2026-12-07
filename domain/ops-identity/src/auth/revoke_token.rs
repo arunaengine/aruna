@@ -324,14 +324,8 @@ impl Revocation {
         let document = self.document_ref();
         let target = self.admin_target();
         IoCall::Read(vec![
-            (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
         ])
     }
 
@@ -352,7 +346,7 @@ impl Revocation {
                 }
                 self.index_keys = rows.into_iter().map(|(key, _)| key).collect();
                 let reads = (self.index_keys.iter())
-                    .map(|key| (SYNC_OUTBOX_KEYSPACE.to_string(), key.clone()))
+                    .map(|key| (SYNC_OUTBOX_KEYSPACE, key.clone()))
                     .collect();
                 self.stage = Stage::Records;
                 Ok(Some(IoCall::Read(reads)))
@@ -500,28 +494,28 @@ impl Revocation {
             // The outbox record shares the key of its index row.
             let outbox_key = index_key.clone();
             let Some(value) = value else {
-                pending_deletes.push((OUTBOX_INDEX_KEYSPACE.to_string(), index_key));
+                pending_deletes.push((OUTBOX_INDEX_KEYSPACE, index_key));
                 continue;
             };
             let Ok(record) = postcard::from_bytes::<DocumentOutboxRecord>(&value) else {
                 pending_deletes.extend([
-                    (SYNC_OUTBOX_KEYSPACE.to_string(), outbox_key),
-                    (OUTBOX_INDEX_KEYSPACE.to_string(), index_key),
+                    (SYNC_OUTBOX_KEYSPACE, outbox_key),
+                    (OUTBOX_INDEX_KEYSPACE, index_key),
                 ]);
                 continue;
             };
             let Some((token_hash, expires_at, token_owner)) = self.pending_revocation(&record)
             else {
                 pending_deletes.extend([
-                    (SYNC_OUTBOX_KEYSPACE.to_string(), outbox_key),
-                    (OUTBOX_INDEX_KEYSPACE.to_string(), index_key),
+                    (SYNC_OUTBOX_KEYSPACE, outbox_key),
+                    (OUTBOX_INDEX_KEYSPACE, index_key),
                 ]);
                 continue;
             };
             if !revocation_retained(expires_at, self.config.now) {
                 pending_deletes.extend([
-                    (SYNC_OUTBOX_KEYSPACE.to_string(), outbox_key),
-                    (OUTBOX_INDEX_KEYSPACE.to_string(), index_key),
+                    (SYNC_OUTBOX_KEYSPACE, outbox_key),
+                    (OUTBOX_INDEX_KEYSPACE, index_key),
                 ]);
             } else {
                 pending_live
@@ -630,7 +624,7 @@ impl Revocation {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -805,11 +799,7 @@ mod tests {
             .map(|index| {
                 let mut key = prefix.to_vec();
                 key.extend_from_slice(&(index as u64).to_be_bytes());
-                (
-                    OUTBOX_INDEX_KEYSPACE.to_string(),
-                    key.into(),
-                    vec![1u8].into(),
-                )
+                (OUTBOX_INDEX_KEYSPACE, key.into(), vec![1u8].into())
             })
             .collect();
         match context
@@ -827,13 +817,13 @@ mod tests {
 
     async fn iter_values(
         context: &DriverContext,
-        key_space: &str,
+        key_space: &'static str,
         prefix: Option<Key>,
     ) -> Vec<(Key, Value)> {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix,
                 start: None,
                 limit: REVOCATIONS_PER_ORIGIN.saturating_add(1),
@@ -1307,7 +1297,7 @@ mod tests {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: DOCUMENT_STATE_KEYSPACE.to_string(),
+                key_space: DOCUMENT_STATE_KEYSPACE,
                 key: reducer_state_key(&target),
                 txn_id: None,
             })
@@ -1337,15 +1327,11 @@ mod tests {
         let index = [&Ulid::from_bytes([9u8; 16]).to_bytes()[..], b"bucket-a"].concat();
         let writes = vec![
             (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 b"bucket-a".to_vec().into(),
                 settings.to_bytes().unwrap().into(),
             ),
-            (
-                GROUP_ENCRYPTED_KEYSPACE.to_string(),
-                index.into(),
-                Vec::new().into(),
-            ),
+            (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
         ];
         let event = context
             .storage_handle
@@ -1377,7 +1363,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: ABE_DUE_KEYSPACE.to_string(),
+                key_space: ABE_DUE_KEYSPACE,
                 key: Ulid::from_bytes([8u8; 16]).to_bytes().to_vec().into(),
                 txn_id: None,
             })

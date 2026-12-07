@@ -631,15 +631,11 @@ async fn policy_replay_unmarked() {
     let index = [&Ulid::from_parts(1_615, 1).to_bytes()[..], b"bucket-a"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-a".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
     batch_write_to(&storage, rows).await.unwrap();
     let settings_set = AdminDocumentOperation::ConfigSettingsSet {
@@ -687,7 +683,7 @@ async fn policy_replay_unmarked() {
     state.revocation_floor = 0;
     let rows = vec![aruna_core::storage_entries::reducer_state_entry(&state).unwrap()];
     batch_write_to(&storage, rows).await.unwrap();
-    batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE.to_string(), due.clone())])
+    batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE, due.clone())])
         .await
         .unwrap();
     apply_admin_operation(&storage, document_target, policy_event)
@@ -726,15 +722,11 @@ async fn cutoff_marks_due() {
     let index = [&Ulid::from_parts(1_642, 1).to_bytes()[..], b"bucket-a"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-a".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
     batch_write_to(&storage, rows).await.unwrap();
     let bootstrap = [
@@ -787,7 +779,7 @@ async fn cutoff_marks_due() {
             .is_some()
     );
 
-    batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE.to_string(), due.clone())])
+    batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE, due.clone())])
         .await
         .unwrap();
     apply_admin_operation(&storage, document_target, cutoff)
@@ -822,15 +814,11 @@ async fn deactivation_marks_due() {
     let index = [&Ulid::from_parts(1_652, 1).to_bytes()[..], b"bucket-a"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-a".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
     batch_write_to(&storage, rows).await.unwrap();
     let document_target = DocumentTarget::User { user_id };
@@ -858,7 +846,7 @@ async fn deactivation_marks_due() {
     );
 
     for event in [first, deactivate(2, 2)] {
-        batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE.to_string(), due.clone())])
+        batch_delete_to(&storage, vec![(ABE_DUE_KEYSPACE, due.clone())])
             .await
             .unwrap();
         apply_admin_operation(&storage, document_target.clone(), event)
@@ -894,15 +882,11 @@ async fn deactivation_rescans_retry() {
     let index = [&Ulid::from_parts(1_662, 1).to_bytes()[..], b"bucket-b"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-b".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
 
     let (storage, receivers) = StorageHandle::new();
@@ -1836,15 +1820,11 @@ async fn group_policies_replicate() {
     let index = [&group_id.to_bytes()[..], b"bucket-a"].concat();
     let rows = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             b"bucket-a".to_vec().into(),
             settings.to_bytes().unwrap().into(),
         ),
-        (
-            GROUP_ENCRYPTED_KEYSPACE.to_string(),
-            index.into(),
-            Vec::new().into(),
-        ),
+        (GROUP_ENCRYPTED_KEYSPACE, index.into(), Vec::new().into()),
     ];
     crate::document_sync::storage::batch_write_to(&storage, rows)
         .await
@@ -1933,7 +1913,7 @@ async fn join_authority_replication() {
             ),
             target_write_entry(document.clone(), auth.to_bytes(&owner).unwrap().into()),
             (
-                GROUP_KEYSPACE.into(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().into(),
                 group.to_bytes(&owner).unwrap().into(),
             ),
@@ -2075,7 +2055,7 @@ async fn policies_authority_gate() {
                     .into(),
             ),
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().into(),
                 group.to_bytes(&actor).expect("group serializes").into(),
             ),

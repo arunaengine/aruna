@@ -236,7 +236,7 @@ impl Operation for ReadVaultOperation {
             realm_id: self.config.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
         )])))
     }
@@ -336,7 +336,7 @@ fn page_call(user_id: UserId, heads: bool, after: Option<Key>) -> IoCall {
         false => (USER_KEY_KEYSPACE, MAX_KEY_RECORDS),
     };
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: user_record_prefix(user_id),
         after,
         limit,

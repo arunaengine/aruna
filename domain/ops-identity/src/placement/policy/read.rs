@@ -238,7 +238,7 @@ impl ReadPolicyOperation {
             }),
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
         )])))
     }
@@ -367,9 +367,9 @@ impl Operation for ReadPolicyOperation {
             realm_id: self.config.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![
-            (target.storage_keyspace().to_string(), target.storage_key()),
-            (config.storage_keyspace().to_string(), config.storage_key()),
-            (auth.storage_keyspace().to_string(), auth.storage_key()),
+            (target.storage_keyspace(), target.storage_key()),
+            (config.storage_keyspace(), config.storage_key()),
+            (auth.storage_keyspace(), auth.storage_key()),
         ])))
     }
 

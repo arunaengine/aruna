@@ -263,7 +263,7 @@ async fn notes_listing_guarded() {
     let write = write_value(&context, IMPORT_INTENT_KEYSPACE, intent.clone(), vec![1]);
     assert!(write.await.is_ok());
     let version = (
-        BLOB_VERSIONS_KEYSPACE.to_string(),
+        BLOB_VERSIONS_KEYSPACE,
         Key::from(vec![7u8]),
         Some(Value::from(vec![8u8])),
     );
@@ -709,7 +709,7 @@ async fn finds_copy_candidates() {
             let key = VersionKey::new("bucket", "in/a", Ulid::from_parts(0, at));
             let value = filler.to_bytes().unwrap().into();
             let key = key.to_bytes().unwrap().into();
-            (BLOB_VERSIONS_KEYSPACE.to_string(), key, value)
+            (BLOB_VERSIONS_KEYSPACE, key, value)
         })
         .collect();
     let write = StorageEffect::BatchWrite {
@@ -1186,12 +1186,12 @@ fn job_of(spec: &BackendImportSpec) -> ImportJob {
 
 async fn write_value(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     value: Vec<u8>,
 ) -> Result<(), ItemError> {
     let write = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key,
         value: value.into(),
         txn_id: None,
@@ -1204,12 +1204,9 @@ async fn write_value(
 
 async fn read_values<const N: usize>(
     context: &DriverContext,
-    reads: [(&str, Key); N],
+    reads: [(&'static str, Key); N],
 ) -> Result<[Option<Value>; N], ItemError> {
-    let reads = reads
-        .into_iter()
-        .map(|(key_space, key)| (key_space.to_string(), key))
-        .collect();
+    let reads = reads.into_iter().collect();
     let read = StorageEffect::BatchRead {
         reads,
         txn_id: None,

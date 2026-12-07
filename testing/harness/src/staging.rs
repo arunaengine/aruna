@@ -501,7 +501,7 @@ impl Fixture {
         let bucket = self.spec.bucket.clone();
         let (version_id, _) = self.head(&bucket, key).await.unwrap();
         let read = aruna_core::effects::StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(&bucket, key, version_id)
                 .to_bytes()
                 .unwrap()

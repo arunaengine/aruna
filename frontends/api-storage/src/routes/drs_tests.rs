@@ -85,12 +85,12 @@ async fn test_state() -> (TempDir, Arc<ServerState>) {
     (dir, Arc::new(state))
 }
 
-async fn write_fixture(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_fixture(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     match state
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -1104,7 +1104,7 @@ mod global {
             .to_bytes()
             .unwrap();
         let delete = StorageEffect::Delete {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         };

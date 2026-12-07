@@ -187,7 +187,7 @@ impl Operation for VfsMkdirOperation {
             MkdirStep::Permit => {
                 self.held.permit_taken(result)?;
                 let bucket = bucket_of(&self.context)?;
-                let space = || BLOB_HEAD_KEYSPACE.to_string();
+                let space = || BLOB_HEAD_KEYSPACE;
                 let reads = vec![
                     (space(), head_key(&bucket, &self.key)?),
                     (space(), head_key(&bucket, &marker_key(&self.key))?),
@@ -385,10 +385,7 @@ impl VfsRemoveOperation {
         };
         reads.extend(name_reads(&scope.bucket, &self.target())?);
         if let Some(marker) = self.marker_needed() {
-            reads.push((
-                BLOB_HEAD_KEYSPACE.to_string(),
-                head_key(&scope.bucket, &marker)?,
-            ));
+            reads.push((BLOB_HEAD_KEYSPACE, head_key(&scope.bucket, &marker)?));
         }
         self.call(RemoveStep::Rows, IoCall::Read(reads))
     }
@@ -444,7 +441,7 @@ impl VfsRemoveOperation {
             && let Some(key) = parent_marker
         {
             plan.guards.push((
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 head_key(&scope.bucket, &key)?,
                 parent_row,
             ));
@@ -472,12 +469,12 @@ impl VfsRemoveOperation {
         let seed = self.input.attempt_id.to_bytes();
         match self.input.identity.clone() {
             HandleIdentity::File(FileIdentity::Unpublished { .. }) => {
-                let heads = BLOB_HEAD_KEYSPACE.to_string();
-                let watches = VFS_WATCH_KEYSPACE.to_string();
+                let heads = BLOB_HEAD_KEYSPACE;
+                let watches = VFS_WATCH_KEYSPACE;
                 plan.guards
                     .push((heads, head_key(&scope.bucket, &target)?, head));
                 plan.guards
-                    .push((watches.clone(), watch_key(&scope.bucket, &target)?, watch));
+                    .push((watches, watch_key(&scope.bucket, &target)?, watch));
                 plan.deletes
                     .push((watches, watch_key(&scope.bucket, &target)?));
                 let change = GuardedWriteOperation::new(plan);
@@ -705,7 +702,7 @@ fn page_scan(result: IoResult, own: &Key) -> Result<Scan, VfsError> {
 /// One page of raw heads below the directory `below`, after `after` when given.
 fn head_page(bucket: &str, below: &str, after: Option<Key>) -> Result<IoCall, VfsError> {
     Ok(IoCall::Page {
-        space: BLOB_HEAD_KEYSPACE.to_string(),
+        space: BLOB_HEAD_KEYSPACE,
         prefix: BlobHeadKey::object_prefix(bucket, below)?.into(),
         after,
         limit: STATE_PAGE,
@@ -729,7 +726,7 @@ fn share_checked(result: IoResult, own_smb: bool) -> Result<(), VfsError> {
 /// The head range below `prefix` of `bucket`, which must hold no live head but `exclude`.
 fn head_range(bucket: &str, prefix: &str, exclude: Option<Key>) -> Result<RangeGuard, VfsError> {
     Ok(RangeGuard {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         prefix: BlobHeadKey::object_prefix(bucket, prefix)?.into(),
         exclude_key: exclude,
     })
@@ -812,15 +809,15 @@ pub(crate) fn unlink_rows(
 /// The exact rows one namespace transaction guards, writes and deletes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct MovePlan {
-    pub guards: Vec<(String, Key, Option<Value>)>,
-    pub writes: Vec<(String, Key, Value)>,
-    pub deletes: Vec<(String, Key)>,
+    pub guards: Vec<(&'static str, Key, Option<Value>)>,
+    pub writes: Vec<(&'static str, Key, Value)>,
+    pub deletes: Vec<(&'static str, Key)>,
 }
 
 impl MovePlan {
     pub(crate) fn guard(&mut self, key: &VfsKey, value: Option<Value>) -> Result<(), VfsError> {
         self.guards
-            .push((NFS_STATE_KEYSPACE.to_string(), state_key(key)?, value));
+            .push((NFS_STATE_KEYSPACE, state_key(key)?, value));
         Ok(())
     }
 }
@@ -855,7 +852,7 @@ impl Operation for GuardedWriteOperation {
 
     fn first(&mut self) -> Result<Next<()>, VfsError> {
         let reads = self.plan.guards.iter();
-        let reads = reads.map(|(space, key, _)| (space.clone(), key.clone()));
+        let reads = reads.map(|(space, key, _)| (*space, key.clone()));
         Ok(Next::Call(IoCall::Read(reads.collect())))
     }
 
@@ -1051,7 +1048,7 @@ impl VfsRenameOperation {
         let mut reads = name_reads(&scope.bucket, &source)?;
         reads.extend(name_reads(&scope.bucket, to)?);
         reads.push((
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             head_key(&scope.bucket, &marker_key(to))?,
         ));
         let mut keys = vec![
@@ -1246,7 +1243,7 @@ impl VfsRenameOperation {
             return self.read_rows();
         };
         let bucket = bucket_of(&self.input.context)?;
-        let read = (BLOB_HEAD_KEYSPACE.to_string(), head_key(&bucket, &parent)?);
+        let read = (BLOB_HEAD_KEYSPACE, head_key(&bucket, &parent)?);
         self.call(RenameStep::Parent, IoCall::Read(vec![read]))
     }
 
@@ -1561,16 +1558,16 @@ pub(crate) fn unpublished_move(
     let at = |index: usize| rows.get(index).cloned().flatten();
     let head = head_of(at(2).as_ref())?;
     let predecessor = head.as_ref().map(|head| head.version_id);
-    let heads = BLOB_HEAD_KEYSPACE.to_string();
-    let watches = VFS_WATCH_KEYSPACE.to_string();
+    let heads = BLOB_HEAD_KEYSPACE;
+    let watches = VFS_WATCH_KEYSPACE;
     let mut plan = MovePlan::default();
     for (index, (key, watch)) in [(&from, false), (&from, true), (&to, false), (&to, true)]
         .into_iter()
         .enumerate()
     {
         let (space, row) = match watch {
-            true => (watches.clone(), watch_key(&scope.bucket, key)?),
-            false => (heads.clone(), head_key(&scope.bucket, key)?),
+            true => (watches, watch_key(&scope.bucket, key)?),
+            false => (heads, head_key(&scope.bucket, key)?),
         };
         plan.guards.push((space, row, at(index)));
     }
@@ -1636,8 +1633,7 @@ pub(crate) fn committed_move(
     let mut plan = MovePlan::default();
     // A staged destination name is displaced; its token goes with the head write.
     let watch = watch_key(&scope.bucket, &to)?;
-    plan.guards
-        .push((VFS_WATCH_KEYSPACE.to_string(), watch, at(3)));
+    plan.guards.push((VFS_WATCH_KEYSPACE, watch, at(3)));
     plan.guard(&VfsKey::Receipt(input.attempt_id), None)?;
     plan.guard(&VfsKey::Name(scope.clone(), from.clone()), at(6))?;
     plan.guard(&VfsKey::Name(scope.clone(), to.clone()), at(7))?;
@@ -1652,13 +1648,12 @@ pub(crate) fn committed_move(
         .filter(|_| input.kind == HandleKind::File);
     let stage_id = stage.as_ref().map(|stage| stage.stage_id);
     if let HandleIdentity::File(FileIdentity::Unpublished { .. }) = input.identity {
-        let heads = BLOB_HEAD_KEYSPACE.to_string();
-        let watches = VFS_WATCH_KEYSPACE.to_string();
+        let heads = BLOB_HEAD_KEYSPACE;
+        let watches = VFS_WATCH_KEYSPACE;
         let source_watch = watch_key(&scope.bucket, &from)?;
         plan.guards
             .push((heads, head_key(&scope.bucket, &from)?, at(0)));
-        plan.guards
-            .push((watches.clone(), source_watch.clone(), at(1)));
+        plan.guards.push((watches, source_watch.clone(), at(1)));
         plan.deletes.push((watches, source_watch));
         // The put publishes the stage image, so the live stage row goes with it.
         if let Some(stage) = stage {
@@ -1746,7 +1741,7 @@ fn moved_handle(
         }
         let name = Value::from(encode_handle_id(handle_id).to_vec());
         plan.writes.push((
-            NFS_STATE_KEYSPACE.to_string(),
+            NFS_STATE_KEYSPACE,
             state_key(&VfsKey::Name(scope.clone(), to.clone()))?,
             name,
         ));

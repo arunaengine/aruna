@@ -166,7 +166,7 @@ impl ClaimInitialOperation {
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 ByteView::from(*auth_doc.realm_id.as_bytes()),
                 auth_doc.to_bytes(&self.input.actor)?.into(),
             ),
@@ -229,11 +229,8 @@ impl Operation for ClaimInitialOperation {
         };
         let auth_key = ByteView::from(*self.input.actor.realm_id.as_bytes());
         Ok(Next::Call(IoCall::Read(vec![
-            (AUTH_KEYSPACE.to_string(), auth_key),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
+            (AUTH_KEYSPACE, auth_key),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
         ])))
     }
 
@@ -452,11 +449,11 @@ mod tests {
                 assert!(
                     writes
                         .iter()
-                        .any(|(keyspace, _, _)| keyspace == DOCUMENT_STATE_KEYSPACE)
+                        .any(|(keyspace, _, _)| *keyspace == DOCUMENT_STATE_KEYSPACE)
                 );
                 writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value.as_ref()).unwrap())
                     .collect::<Vec<DocumentOutboxRecord>>()
             }

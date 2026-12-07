@@ -360,11 +360,8 @@ impl SealedCopyOperation {
         };
         let source = self.source_version();
         let mut reads = vec![
-            (ABE_VERSION_KEYSPACE.to_string(), source.to_bytes()?.into()),
-            (
-                ABE_COPY_KEYSPACE.to_string(),
-                copy_row(key.bucket_id, &source)?.into(),
-            ),
+            (ABE_VERSION_KEYSPACE, source.to_bytes()?.into()),
+            (ABE_COPY_KEYSPACE, copy_row(key.bucket_id, &source)?.into()),
         ];
         reads.extend(abe_reads(key));
         self.step = Step::ReadAbe;
@@ -490,11 +487,8 @@ impl SealedCopyOperation {
         let head = BlobHeadKey::new(&self.input.bucket, &self.input.dest_key);
         self.step = Step::ReadSource;
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                source.to_bytes()?.into(),
-            ),
-            (BLOB_HEAD_KEYSPACE.to_string(), head.to_bytes()?.into()),
+            (BLOB_VERSIONS_KEYSPACE, source.to_bytes()?.into()),
+            (BLOB_HEAD_KEYSPACE, head.to_bytes()?.into()),
             crate::s3::watch_entry(&self.input.bucket, &self.input.dest_key)?,
         ])))
     }
@@ -678,14 +672,14 @@ impl SealedCopyOperation {
             let value = pending.to_bytes().map_err(abe)?;
             self.envelope_bytes = value.len() as u64;
             self.step = Step::WriteEnvelope;
-            let row = (ABE_COPY_KEYSPACE.to_string(), key.into(), value.into());
+            let row = (ABE_COPY_KEYSPACE, key.into(), value.into());
             return Ok(Next::Call(IoCall::Write(vec![row])));
         }
         let Some(envelope) = &self.envelope else {
             return self.register();
         };
         let bucket = self.input.bucket.as_bytes().to_vec();
-        let mut reads = vec![(BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket.into())];
+        let mut reads = vec![(BUCKET_ENCRYPTION_KEYSPACE, bucket.into())];
         reads.extend(abe_reads(envelope.context.parameters.key));
         self.step = Step::FenceAbe;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -742,7 +736,7 @@ impl SealedCopyOperation {
         progress.revision = progress.revision.wrapping_add(1);
         let value = postcard::to_allocvec(&progress).map_err(|_| abe(AbeError::Context))?;
         self.step = Step::ResetRekey;
-        let row = (ABE_REKEY_KEYSPACE.to_string(), key, value.into());
+        let row = (ABE_REKEY_KEYSPACE, key, value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 

@@ -91,7 +91,7 @@ impl ListBucketsOperation {
         }
         let prefix = self.input.prefix.clone().unwrap_or_default().into_bytes();
         Ok(Next::Call(IoCall::Page {
-            space: S3_BUCKET_KEYSPACE.to_string(),
+            space: S3_BUCKET_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit: Self::SCAN_LIMIT.min(remaining),
@@ -252,7 +252,7 @@ mod test {
         ] {
             let _ = storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: S3_BUCKET_KEYSPACE.to_string(),
+                    key_space: S3_BUCKET_KEYSPACE,
                     key: bucket.into(),
                     value: bucket_info.to_bytes().unwrap().into(),
                     txn_id: None,

@@ -118,11 +118,7 @@ async fn stored(
         writes.push(document_job_entry(&job).unwrap());
         if captured {
             let key = document_job_key(job.document_id, event_id);
-            let mark = (
-                MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
-                key,
-                Vec::new().into(),
-            );
+            let mark = (MATERIALIZATION_CAPTURE_KEYSPACE, key, Vec::new().into());
             writes.push(mark);
         }
     }
@@ -216,7 +212,7 @@ async fn waits_for_merge() {
     let removed = context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            key_space: MATERIALIZATION_CAPTURE_KEYSPACE,
             key: document_job_key(document.document_id, late),
             txn_id: None,
         })

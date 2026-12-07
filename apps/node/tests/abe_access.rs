@@ -1260,7 +1260,7 @@ async fn abe_issuance_reissues() -> TestResult<()> {
         // A synced removal left the bucket due; the next node issuance raises and reissues.
         let id = bucket_id.to_bytes().to_vec();
         let due = || StorageEffect::Write {
-            key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE,
             key: id.clone().into(),
             value: vec![1].into(),
             txn_id: None,
@@ -1558,7 +1558,7 @@ async fn abe_members() -> TestResult<()> {
             if mode == "vault_locked" {
                 let key = [&plain_id.to_bytes()[..], bucket.as_bytes()].concat();
                 let unindex = StorageEffect::Delete {
-                    key_space: aruna_core::keyspaces::GROUP_ENCRYPTED_KEYSPACE.to_string(),
+                    key_space: aruna_core::keyspaces::GROUP_ENCRYPTED_KEYSPACE,
                     key: key.into(),
                     txn_id: None,
                 };
@@ -1854,9 +1854,9 @@ async fn abe_conversion() -> TestResult<()> {
     result
 }
 
-async fn stored(seed: &SeedNode, space: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+async fn stored(seed: &SeedNode, space: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let read = StorageEffect::Read {
-        key_space: space.to_string(),
+        key_space: space,
         key: key.into(),
         txn_id: None,
     };
@@ -2171,7 +2171,7 @@ async fn abe_epochs() -> TestResult<()> {
         // A removal's marker is a blind write of the due row.
         let mark = || {
             let write = StorageEffect::Write {
-                key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE,
                 key: id.clone().into(),
                 value: vec![1].into(),
                 txn_id: None,
@@ -2587,7 +2587,7 @@ async fn publish_racing(
 /// The epoch sets of the stored grants of `user` in the bucket `bucket_id`.
 async fn grant_epochs(seed: &SeedNode, bucket_id: Ulid, user: UserId) -> Vec<Vec<u64>> {
     let iter = StorageEffect::Iter {
-        key_space: aruna_core::keyspaces::ABE_GRANT_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::ABE_GRANT_KEYSPACE,
         prefix: Some(bucket_id.to_bytes().to_vec().into()),
         start: None,
         limit: MAX_REQUESTS,
