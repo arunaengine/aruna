@@ -32,7 +32,7 @@ use crate::auth::{ValidatedBearer, ensure_permission, require_realm_auth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::management_relay::RELAY_HOP_HEADER;
-use crate::routes::storage::relay::{RestForward, relay_get};
+use crate::routes::relay::{RestForward, relay_get};
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -517,7 +517,7 @@ pub async fn get_bucket_usage(
             "held is only accepted from another member".into(),
         ));
     }
-    crate::routes::storage::relay::relayed_set(&info, &headers)?;
+    crate::routes::relay::relayed_set(&info, &headers)?;
     let ranges = drive(held_ranges(&bucket), &state.get_ctx()).await;
     match ranges.map_err(|error| ServerError::InternalError(error.into()))? {
         Some((_, _, ranges)) if held => {

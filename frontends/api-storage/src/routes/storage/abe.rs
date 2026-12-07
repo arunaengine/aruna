@@ -3,11 +3,11 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 mod content;
-pub(crate) mod records;
+pub mod records;
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::storage::relay::{RestRead, holder_json, missed_json};
+use crate::routes::relay::{RestRead, holder_json, missed_json};
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::GetBucketOperation;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -66,7 +66,7 @@ fn abe_error(error: AbeError) -> ServerError {
     ServerError::Refused(status, code, error.to_string())
 }
 /// Runs a key action, rerunning it from the start after a transaction conflict.
-pub(crate) async fn drive_key(
+pub async fn drive_key(
     bucket: String,
     auth: AuthContext,
     node: aruna_core::id::NodeId,
@@ -80,7 +80,7 @@ pub(crate) async fn drive_key(
     };
     drive_retry(build, context, &seed).await
 }
-pub(crate) fn key_error(error: KeyError) -> ServerError {
+pub fn key_error(error: KeyError) -> ServerError {
     let message = error.to_string();
     match error {
         KeyError::Abe(e) => abe_error(e),
@@ -135,7 +135,7 @@ fn version_path(route: &str, query: &VersionQuery) -> String {
         ("key", &query.key),
         ("version_id", &query.version_id),
     ];
-    crate::routes::storage::relay::query_path(route, &pairs)
+    crate::routes::relay::query_path(route, &pairs)
 }
 async fn read_envelope(
     state: &ServerState,

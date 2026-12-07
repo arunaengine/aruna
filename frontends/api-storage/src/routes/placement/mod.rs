@@ -8,7 +8,7 @@ use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::metadata::forwarded_auth_token;
-use crate::routes::storage::relay::{RestRead, holder_json, missed_json, query_path};
+use crate::routes::relay::{RestRead, holder_json, missed_json, query_path};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
@@ -16,32 +16,27 @@ use aruna_core::structs::identity::features::Feature;
 use aruna_core::structs::placement::policy::attachment::{PolicyBlockedReason, PolicyStatus};
 use aruna_core::structs::placement::policy::document::PlacementPolicyDocument;
 use aruna_core::structs::placement::policy::{
-    PlacementPolicy, PlacementPolicyError, PlacementPolicyRef, PlacementSelector,
+    PlacementPolicy, PlacementPolicyRef, PlacementSelector,
 };
 use aruna_core::structs::placement::record::LabelMatch;
 use aruna_core::structs::storage::blob::{CurrentVersionPointer, VersionKey};
 use aruna_core::structs::storage::distribution::hint::mint_version;
-use aruna_ops_data::s3::bucket::placement::{
-    PutPlacementError, PutPlacementInput, PutPlacementOperation,
-};
+use aruna_ops_data::s3::bucket::placement::{PutPlacementInput, PutPlacementOperation};
 use aruna_ops_data::s3::object::placement::{
     ObjectPlacementError, ObjectPlacementInput, ObjectPlacementOperation,
 };
-use aruna_ops_data::s3::policy::bulk::{BulkConfig, BulkError, PolicyBulkOperation};
+use aruna_ops_data::s3::policy::bulk::{BulkConfig, PolicyBulkOperation};
 use aruna_ops_data::s3::policy::coverage::{
     CoverageError, CoverageInput, CoverageScope, PolicyCoverageOperation,
 };
-use aruna_ops_data::s3::policy::mutation::{
-    PolicyMutationConfig, PolicyMutationError, PolicyMutationOperation,
-};
-use aruna_ops_data::s3::policy::successor::{SuccessorError, SuccessorOutcome};
-use aruna_ops_identity::forward::routing::HolderWriteError;
-use aruna_ops_identity::placement::policy::create::{CreatePolicyConfig, CreatePolicyError};
+use aruna_ops_data::s3::policy::mutation::{PolicyMutationConfig, PolicyMutationOperation};
+use aruna_ops_data::s3::policy::successor::SuccessorOutcome;
+use aruna_ops_identity::placement::policy::create::CreatePolicyConfig;
 use aruna_ops_identity::placement::policy::diagnostics::{
     DiagnosticsError, DiagnosticsInput, PolicyDiagnosticsOperation,
 };
-use aruna_ops_identity::placement::policy::forward::{CreateRoutedOperation, PolicyForwardError};
-use aruna_ops_identity::placement::policy::gate::{GateOperation, PolicyGateError};
+use aruna_ops_identity::placement::policy::forward::CreateRoutedOperation;
+use aruna_ops_identity::placement::policy::gate::GateOperation;
 use aruna_ops_identity::placement::policy::list::{
     ListPoliciesError, ListPoliciesInput, ListPoliciesOperation, POLICY_LIST_DEFAULT,
 };
@@ -49,9 +44,7 @@ use aruna_ops_identity::placement::policy::names::PolicyNamesOperation;
 use aruna_ops_identity::placement::policy::quarantine::{
     QuarantineError, ResolveQuarantineConfig, ResolveQuarantineOperation,
 };
-use aruna_ops_identity::placement::policy::read::{
-    ReadPolicyConfig, ReadPolicyError, ReadPolicyOperation,
-};
+use aruna_ops_identity::placement::policy::read::{ReadPolicyConfig, ReadPolicyOperation};
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
@@ -482,84 +475,6 @@ fn policy_response(document: &PlacementPolicyDocument) -> ServerResult<PolicyRes
     })
 }
 
-impl From<PolicyForwardError> for ServerError {
-    fn from(error: PolicyForwardError) -> Self {
-        match error {
-            PolicyForwardError::Create(CreatePolicyError::Unauthorized) => ServerError::Forbidden,
-            PolicyForwardError::Create(CreatePolicyError::Policy(
-                PlacementPolicyError::PolicyIdReuse { .. },
-            )) => ServerError::Conflict("policy id already carries another definition".to_string()),
-            PolicyForwardError::Create(CreatePolicyError::Policy(reason)) => {
-                ServerError::BadRequestReason(reason.to_string())
-            }
-            PolicyForwardError::Forward(HolderWriteError::Unauthorized) => {
-                ServerError::Unauthorized
-            }
-            PolicyForwardError::Forward(HolderWriteError::Forbidden) => ServerError::Forbidden,
-            other => ServerError::ServiceUnavailableReason(other.to_string()),
-        }
-    }
-}
-
-impl From<ReadPolicyError> for ServerError {
-    fn from(error: ReadPolicyError) -> Self {
-        match error {
-            ReadPolicyError::NotFound { .. }
-            | ReadPolicyError::DigestMismatch
-            | ReadPolicyError::RealmMismatch => ServerError::NotFound,
-            ReadPolicyError::Unavailable(_) | ReadPolicyError::PlacementUnavailable => {
-                ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
-            }
-            ReadPolicyError::Authority(_) => {
-                ServerError::ServiceUnavailableReason("placement_policy_unverified".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<PutPlacementError> for ServerError {
-    fn from(error: PutPlacementError) -> Self {
-        match error {
-            PutPlacementError::Unauthorized => ServerError::Forbidden,
-            PutPlacementError::NoSuchBucket | PutPlacementError::GroupMismatch => {
-                ServerError::NotFound
-            }
-            PutPlacementError::GenerationConflict { .. }
-            | PutPlacementError::GenerationExhausted => ServerError::Conflict(error.to_string()),
-            PutPlacementError::PolicyUnavailable { .. } => {
-                ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
-            }
-            PutPlacementError::Policy(_) => policy_denied(),
-            PutPlacementError::ForeignPolicy { .. } => foreign_policy(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<SuccessorError> for ServerError {
-    fn from(error: SuccessorError) -> Self {
-        match error {
-            SuccessorError::HeadConflict { .. }
-            | SuccessorError::BucketChanged
-            | SuccessorError::DefaultChanged { .. }
-            | SuccessorError::MutationConflict(_)
-            | SuccessorError::VersionCollision(_)
-            | SuccessorError::IntentConflict
-            | SuccessorError::HeadDeleted => ServerError::Conflict(error.to_string()),
-            SuccessorError::VersionMissing => ServerError::NotFound,
-            SuccessorError::Policy(_) => policy_denied(),
-            // The subject moved under the plan, so the evaluation it carries is
-            // stale rather than wrong; nothing was written.
-            SuccessorError::SubjectDrift => {
-                ServerError::ServiceUnavailableReason("placement_subject_drift".to_string())
-            }
-            SuccessorError::Gate(error) => ServerError::from(error),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 /// Bucket defaults name policy ids: a realm-configuration reader may see them,
 /// and so may an administrator of the group that owns the bucket, who is also
 /// the one allowed to change them.
@@ -585,67 +500,6 @@ async fn ensure_placement_read(
         aruna_core::structs::identity::auth::Permission::READ,
     )
     .await
-}
-
-/// A group-owned rule governs only its owner's buckets. The reason is readable
-/// because the caller supplied the reference or already reads the default.
-fn foreign_policy() -> ServerError {
-    ServerError::BadRequestReason(
-        "a placement policy owned by another group cannot govern this bucket".to_string(),
-    )
-}
-
-/// A refusal never names a policy, a ref or a node; only its retryability is
-/// disclosed.
-fn policy_denied() -> ServerError {
-    ServerError::BadRequestReason("placement_policy_denied".to_string())
-}
-
-impl From<PolicyGateError> for ServerError {
-    fn from(error: PolicyGateError) -> Self {
-        match error {
-            PolicyGateError::ForeignPolicy { .. } => foreign_policy(),
-            PolicyGateError::Denied { .. }
-            | PolicyGateError::NoSubject
-            | PolicyGateError::Invalid
-            | PolicyGateError::Policy(_) => policy_denied(),
-            PolicyGateError::Unavailable { .. }
-            | PolicyGateError::Required { .. }
-            | PolicyGateError::Drift
-            | PolicyGateError::AdmissionStopped
-            | PolicyGateError::Read(_) => {
-                ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<PolicyMutationError> for ServerError {
-    fn from(error: PolicyMutationError) -> Self {
-        match error {
-            PolicyMutationError::Unauthorized => ServerError::Forbidden,
-            PolicyMutationError::PolicyUnavailable { .. } => {
-                ServerError::ServiceUnavailableReason("placement_policy_unavailable".to_string())
-            }
-            PolicyMutationError::Successor(error) => ServerError::from(error),
-            PolicyMutationError::ForeignPolicy { .. } => foreign_policy(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<BulkError> for ServerError {
-    fn from(error: BulkError) -> Self {
-        match error {
-            BulkError::Unauthorized => ServerError::Forbidden,
-            BulkError::NoSuchBucket => ServerError::NotFound,
-            BulkError::BucketChanged => ServerError::Conflict(error.to_string()),
-            BulkError::ForeignPolicy { .. } => foreign_policy(),
-            BulkError::Distribution(error) => ServerError::from(error),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 fn blocked_reason(reason: PolicyBlockedReason) -> String {
@@ -686,7 +540,7 @@ async fn ensure_placement_writer(
     {
         return Ok(());
     }
-    let path = match crate::routes::access::groups::get_bucket_group(state, bucket).await? {
+    let path = match crate::lookup::get_bucket_group(state, bucket).await? {
         Some(group_id) => {
             aruna_core::structs::placement::policy::document::group_admin_path(realm_id, group_id)
         }
@@ -1283,16 +1137,11 @@ pub async fn mint_object_placement(
     let realm_id = auth.realm_id;
     let info = bucket_info(&state, &bucket).await?;
     // In a distributed bucket the coordinator of the key's range mints the successor.
-    let forward = crate::routes::storage::relay::rest_target(&state, &info, &request.key, &headers);
+    let forward = crate::routes::relay::rest_target(&state, &info, &request.key, &headers);
     if let Some(forward) = forward.await? {
         let path = format!("/data/buckets/{bucket}/placement/objects");
-        let relayed = crate::routes::storage::relay::relay_json(
-            &state,
-            &forward,
-            &path,
-            bearer.as_ref(),
-            &request,
-        );
+        let relayed =
+            crate::routes::relay::relay_json(&state, &forward, &path, bearer.as_ref(), &request);
         return Ok(Json(relayed.await?.1));
     }
     let subject = local_subject(&state, auth.realm_id).await?;
@@ -1444,7 +1293,7 @@ pub async fn run_bucket_placement(
 ) -> ServerResult<Json<BulkRunResponse>> {
     ensure_placement_writer(&state, &auth, &bucket).await?;
     let info = bucket_info(&state, &bucket).await?;
-    crate::routes::storage::relay::relayed_set(&info, &headers)?;
+    crate::routes::relay::relayed_set(&info, &headers)?;
     Ulid::from_string(&request.operation_id).map_err(|_| ServerError::BadRequest)?;
     let relayed = headers.contains_key(crate::routes::management_relay::RELAY_HOP_HEADER);
     let answer = match info.distribution.as_ref().filter(|_| !relayed) {
@@ -1613,7 +1462,7 @@ pub async fn get_placement_coverage(
     )
     .await?;
     let info = bucket_info(&state, &bucket).await?;
-    crate::routes::storage::relay::relayed_set(&info, &headers)?;
+    crate::routes::relay::relayed_set(&info, &headers)?;
     let relayed = headers.contains_key(crate::routes::management_relay::RELAY_HOP_HEADER);
     let answer = match info.distribution.as_ref().filter(|_| !relayed) {
         Some(binding) => {

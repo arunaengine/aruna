@@ -3,12 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::backend_import::TokenGrant;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::transfer::archive::{
     OpenArchiveOperation, SelectionEntry, WriteSelectionOperation, validate_selection,
@@ -19,8 +17,6 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio_util::task::AbortOnDropHandle;
@@ -30,18 +26,16 @@ use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
-use crate::download::{self, AdmissionError, DownloadPermit};
+use crate::download::rfc3339;
+use crate::download::{self, AdmissionError, DownloadPermit, PendingLink};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::rate_limit::LocalKey;
-use crate::routes::shares::rfc3339;
 use crate::routes::storage::objects::{bearer_access, page_node};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_ops_identity::auth::bearer_token::GrantValidOperation;
 use aruna_runner::driver::drive;
 
-/// Seconds an archive link works at most.
-const LINK_SECS: u64 = 60;
 const DOWNLOAD_PATH: &str = "/api/v1/data/archives/download";
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -347,93 +341,6 @@ pub async fn download_link(
     }
     let caller = (link.auth, Some(link.bearer));
     archive_response(state, caller, link.entries, permit).await
-}
-
-/// What an unredeemed link runs as. The bearer stays in memory for relayed listings and is
-/// never stored or logged, so this has no `Debug`.
-pub(crate) struct PendingLink {
-    pub auth: AuthContext,
-    pub grant: TokenGrant,
-    pub bearer: ValidatedBearer,
-    pub entries: Vec<SelectionEntry>,
-    /// Unix seconds; set when the link is created.
-    pub expires_at: u64,
-}
-
-/// The unredeemed archive links of this node, at most one per user.
-#[derive(Default)]
-pub(crate) struct ArchiveLinks {
-    table: Mutex<LinkTable>,
-}
-
-// Shows only the number of links, never a ticket or token.
-impl std::fmt::Debug for ArchiveLinks {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let links = self.table().tickets.len();
-        formatter
-            .debug_struct("ArchiveLinks")
-            .field("links", &links)
-            .finish()
-    }
-}
-
-#[derive(Default)]
-struct LinkTable {
-    tickets: HashMap<[u8; 32], PendingLink>,
-    users: HashMap<UserId, [u8; 32]>,
-}
-
-impl LinkTable {
-    fn prune(&mut self, now: u64) {
-        self.tickets.retain(|_, link| link.expires_at > now);
-        let tickets = &self.tickets;
-        self.users.retain(|_, ticket| tickets.contains_key(ticket));
-    }
-}
-
-/// Tickets are kept by digest, so the table never holds one that could be replayed.
-fn ticket_digest(ticket: &str) -> [u8; 32] {
-    blake3::hash(ticket.as_bytes()).into()
-}
-
-impl ArchiveLinks {
-    fn table(&self) -> std::sync::MutexGuard<'_, LinkTable> {
-        self.table.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Keeps `link` as its user's only link and returns its ticket and expiry; `now` is Unix
-    /// seconds.
-    pub(crate) fn create(&self, mut link: PendingLink, now: u64) -> (String, u64) {
-        let ticket = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
-        link.expires_at = (now + LINK_SECS).min(link.grant.expires_at_secs);
-        let expires_at = link.expires_at;
-        let user_id = link.auth.user_id;
-        let digest = ticket_digest(&ticket);
-        let mut table = self.table();
-        table.prune(now);
-        if let Some(older) = table.users.insert(user_id, digest) {
-            table.tickets.remove(&older);
-        }
-        table.tickets.insert(digest, link);
-        (ticket, expires_at)
-    }
-
-    /// The user an unexpired ticket belongs to, without using it.
-    pub(crate) fn creator(&self, ticket: &str, now: u64) -> Option<UserId> {
-        let mut table = self.table();
-        table.prune(now);
-        let link = table.tickets.get(&ticket_digest(ticket))?;
-        Some(link.auth.user_id)
-    }
-
-    /// Uses an unexpired ticket once.
-    pub(crate) fn redeem(&self, ticket: &str, now: u64) -> Option<PendingLink> {
-        let mut table = self.table();
-        table.prune(now);
-        let link = table.tickets.remove(&ticket_digest(ticket))?;
-        table.users.remove(&link.auth.user_id);
-        Some(link)
-    }
 }
 
 #[cfg(test)]

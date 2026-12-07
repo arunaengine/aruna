@@ -6,7 +6,6 @@ use super::{abe_error, drive_key, key_error, parameter_view};
 use crate::auth::RealmAuth;
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::access::groups::KeyRequestFailure;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::storage::abe::AbeError;
@@ -158,9 +157,16 @@ async fn execute(
         .await
         .map_err(key_error)
 }
+/// A bucket and member whose key request could not be opened; granting again retries it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct KeyRequestFailure {
+    pub bucket: String,
+    pub user_id: String,
+}
+
 /// The key requests a member grant opened, the pairs that failed, and whether all were opened.
 #[derive(Debug, Default)]
-pub(crate) struct MemberKeyRequests {
+pub struct MemberKeyRequests {
     pub opened: Vec<String>,
     pub failed: Vec<KeyRequestFailure>,
     pub complete: bool,
@@ -178,7 +184,7 @@ impl MemberKeyRequests {
 
 /// Opens key requests for members in the group's encrypted buckets; the membership change holds
 /// whatever fails, and the failed pairs are named so the caller can retry them.
-pub(crate) async fn member_requests(
+pub async fn member_requests(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,
@@ -205,7 +211,7 @@ pub(crate) async fn member_requests(
     }
 }
 /// Raises the epoch when instant or due, then reopens requests page by page until done.
-pub(crate) async fn epoch_run(
+pub async fn epoch_run(
     state: &ServerState,
     auth: &AuthContext,
     bucket: &str,
@@ -240,7 +246,7 @@ async fn raise_run(
 }
 /// Raises the node managed buckets of a group, or of every group without one, after the change
 /// that lost a READ scope marked them due in its transaction.
-pub(crate) async fn epoch_due(state: &ServerState, auth: &AuthContext, group_id: Option<Ulid>) {
+pub async fn epoch_due(state: &ServerState, auth: &AuthContext, group_id: Option<Ulid>) {
     let now = aruna_clock::unix_timestamp_millis();
     let managed = match drive(EpochDueOperation::new(group_id, now), &state.get_ctx()).await {
         Ok(managed) => managed,

@@ -11,12 +11,11 @@ use crate::job_service::{list_owned_jobs, read_staging_routed, submit_staging_jo
 use crate::jobs::{decode_cursor as decode_job_cursor, encode_cursor as encode_job_cursor};
 use crate::lookup::bucket_info;
 use crate::routes::management_relay::RELAY_HOP_HEADER;
+use crate::routes::relay::{RestForward, relay_json, rest_target};
 use crate::routes::storage::connectors::{
     ApiConnectorKind, CreateConnectorRequest, SourceConnectorResponse,
 };
-use crate::routes::storage::relay::{RestForward, relay_json, rest_target};
 use crate::server::state::ServerState;
-use aruna_core::errors::{SourceResolutionError, StagingSourceError};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::SubmitJobError;
 use aruna_core::live_version::LiveVersionInput;
@@ -38,21 +37,16 @@ use aruna_core::structs::storage::distribution::route::ReadRoute;
 use aruna_ops_data::connectors::get_connector::{GetSourceOperation, GetSourceResult};
 use aruna_ops_data::distribution::routing::{bound_view, route_read};
 use aruna_ops_data::replication::live_queue::QueueLiveOperation;
-use aruna_ops_data::s3::object::head_source::HeadSourceError;
 use aruna_ops_data::s3::object::list::{
     ListBucketInput, ListBucketOperation, ListContinuationToken,
 };
-use aruna_ops_data::s3::object::put::PutObjectError;
 use aruna_ops_data::s3::object::reference::{
-    MaterializeReferenceError, MaterializeReferenceInput, MaterializeReferenceOperation,
+    MaterializeReferenceInput, MaterializeReferenceOperation,
 };
 use aruna_ops_data::staging::list_source::{
     ListStagingError, ListStagingInput, ListStagingOperation,
 };
-use aruna_ops_data::staging::read_source::ReadSourceError;
-use aruna_ops_data::staging::snapshot::{
-    MaterializeSnapshotError, MaterializeSnapshotInput, stage_snapshot_blob,
-};
+use aruna_ops_data::staging::snapshot::{MaterializeSnapshotInput, stage_snapshot_blob};
 use aruna_ops_identity::auth::request_authorization::rules_operation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_runner::driver::{drive, node_routing};
@@ -900,7 +894,7 @@ pub async fn submit_staging(
         ensure_prefix_permission(&state, &auth, group_id, mirror_id, prefix).await?;
     }
 
-    crate::routes::storage::relay::relayed_set(&bucket_info, &headers)?;
+    crate::routes::relay::relayed_set(&bucket_info, &headers)?;
     let source = local_connector(&state, group_id, connector_id).await?;
     // A distributed bucket imports by range: every coordinator runs a job for its own keys.
     let fan_out =
@@ -1886,96 +1880,7 @@ fn validate_source_path(source_path: &str) -> ServerResult<()> {
         .ok_or(ServerError::BadRequest)
 }
 
-impl From<MaterializeSnapshotError> for ServerError {
-    fn from(error: MaterializeSnapshotError) -> Self {
-        match error {
-            MaterializeSnapshotError::Read(error) => ServerError::from(error),
-            MaterializeSnapshotError::Write(PutObjectError::QuotaExceeded { .. }) => {
-                ServerError::Forbidden
-            }
-            MaterializeSnapshotError::Write(error) => ServerError::InternalError(error.into()),
-            MaterializeSnapshotError::Storage(error) => ServerError::InternalError(error.into()),
-            MaterializeSnapshotError::Conversion(error) => ServerError::InternalError(error.into()),
-            MaterializeSnapshotError::Routing(error) => ServerError::InternalError(error.into()),
-            // A node revalidating its inventory admits nothing governed; the client
-            // learns only that this node is busy, never which rule applies.
-            MaterializeSnapshotError::Gate(_) => ServerError::ServiceUnavailable,
-        }
-    }
-}
-
-impl From<MaterializeReferenceError> for ServerError {
-    fn from(error: MaterializeReferenceError) -> Self {
-        match error {
-            MaterializeReferenceError::Head(error) => ServerError::from(error),
-            MaterializeReferenceError::Storage(error) => ServerError::InternalError(error.into()),
-            MaterializeReferenceError::Conversion(error) => {
-                ServerError::InternalError(error.into())
-            }
-            MaterializeReferenceError::Usage(error) => ServerError::InternalError(error.into()),
-            // A policy error names the ids it conflicts on, which a client must
-            // never learn: the refusal is reported without them.
-            MaterializeReferenceError::Policy(_) => ServerError::Forbidden,
-            MaterializeReferenceError::Purge(_) => ServerError::ServiceUnavailable,
-            MaterializeReferenceError::Distribution(error) => ServerError::from(error),
-            MaterializeReferenceError::PreconditionFailed => {
-                ServerError::PreconditionFailed("destination object already exists".to_string())
-            }
-        }
-    }
-}
-
-impl From<HeadSourceError> for ServerError {
-    fn from(error: HeadSourceError) -> Self {
-        match error {
-            HeadSourceError::Resolve(error) => ServerError::from(error),
-            HeadSourceError::Staging(error) => ServerError::from(error),
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-impl From<ReadSourceError> for ServerError {
-    fn from(error: ReadSourceError) -> Self {
-        match error {
-            ReadSourceError::Resolve(error) => ServerError::from(error),
-            ReadSourceError::Staging(error) => ServerError::from(error),
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-impl From<SourceResolutionError> for ServerError {
-    fn from(error: SourceResolutionError) -> Self {
-        match error {
-            SourceResolutionError::NotFound => ServerError::NotFound,
-            SourceResolutionError::InvalidSourcePath
-            | SourceResolutionError::UnsupportedConnectorKind(_) => ServerError::BadRequest,
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-impl From<StagingSourceError> for ServerError {
-    fn from(error: StagingSourceError) -> Self {
-        match error {
-            StagingSourceError::NotFound => ServerError::NotFound,
-            _ => ServerError::BadGateway,
-        }
-    }
-}
-
-impl From<ListStagingError> for ServerError {
-    fn from(error: ListStagingError) -> Self {
-        match error {
-            ListStagingError::Resolve(error) => ServerError::from(error),
-            ListStagingError::Staging(error) => ServerError::from(error),
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-pub(crate) async fn queue_live_replication(
+pub async fn queue_live_replication(
     state: &ServerState,
     auth_context: AuthContext,
     bucket: String,

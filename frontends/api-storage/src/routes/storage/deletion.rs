@@ -40,7 +40,7 @@ use crate::auth::{ValidatedBearer, permission_granted};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::metadata::bearer_token_string;
-use crate::routes::metadata::links::DataLinkDocument;
+use crate::metadata::model::DataLinkDocument;
 use crate::server::state::ServerState;
 use aruna_ops_identity::auth::request_authorization::BucketAccessOperation;
 

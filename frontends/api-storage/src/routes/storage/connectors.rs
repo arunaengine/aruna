@@ -17,14 +17,12 @@ use aruna_core::structs::execution::source_access::{
 use aruna_core::structs::execution::source_connector::{SourceConnector, SourceConnectorKind};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_ops_data::connectors::create_connector::{
-    SourceConnectorError, SourceConnectorInput, SourceConnectorOperation,
+    SourceConnectorInput, SourceConnectorOperation,
 };
 use aruna_ops_data::connectors::delete_connector::{
     DeleteSourceError, DeleteSourceInput, DeleteSourceOperation,
 };
-use aruna_ops_data::connectors::get_connector::{
-    GetSourceError, GetSourceInput, GetSourceOperation,
-};
+use aruna_ops_data::connectors::get_connector::{GetSourceInput, GetSourceOperation};
 use aruna_ops_data::connectors::list_connectors::{
     ListSourceError, ListSourceInput, ListSourceOperation,
 };
@@ -34,7 +32,7 @@ use aruna_ops_data::connectors::replace_connector::{
 use aruna_ops_data::connectors::resolver::{
     ResolveConnectorInput, ResolveConnectorOperation, resolve_inline_access, validate_source_path,
 };
-use aruna_ops_data::connectors::secret_config::{HasConfigError, HasConfigOperation};
+use aruna_ops_data::connectors::secret_config::HasConfigOperation;
 use aruna_ops_data::connectors::validation::validate_connector_input;
 use aruna_ops_data::staging::check_source::CheckSourceOperation;
 use aruna_ops_data::staging::list_source::{
@@ -1209,12 +1207,6 @@ async fn connector_has_secret(state: &ServerState, connector_id: Ulid) -> Server
         .map_err(ServerError::from)
 }
 
-impl From<HasConfigError> for ServerError {
-    fn from(error: HasConfigError) -> Self {
-        ServerError::InternalError(error.into())
-    }
-}
-
 fn map_connector_response(
     connector: SourceConnector,
     has_secret_config: bool,
@@ -1236,56 +1228,8 @@ fn format_system_time(value: std::time::SystemTime) -> String {
     chrono::DateTime::<chrono::Utc>::from(value).to_rfc3339()
 }
 
-impl From<SourceConnectorError> for ServerError {
-    fn from(error: SourceConnectorError) -> Self {
-        match error {
-            SourceConnectorError::ValidationError(_) => ServerError::BadRequest,
-            SourceConnectorError::IdTaken => ServerError::Conflict(error.to_string()),
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
 fn map_connector_list(error: ListSourceError) -> ServerError {
     ServerError::InternalError(error.into())
-}
-
-impl From<aruna_ops_data::connectors::get_connector::GetSourceError> for ServerError {
-    fn from(error: aruna_ops_data::connectors::get_connector::GetSourceError) -> Self {
-        match error {
-            GetSourceError::NotFound => ServerError::NotFound,
-            GetSourceError::StorageError(_) | GetSourceError::ConversionError(_) => {
-                ServerError::InternalError(error.into())
-            }
-        }
-    }
-}
-
-impl From<ReplaceSourceError> for ServerError {
-    fn from(error: ReplaceSourceError) -> Self {
-        match error {
-            ReplaceSourceError::ValidationError(_) => ServerError::BadRequest,
-            ReplaceSourceError::NotFound => ServerError::NotFound,
-            ReplaceSourceError::ReferencedObjectVersion => ServerError::Conflict(error.to_string()),
-            ReplaceSourceError::ReferencesPending => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-impl From<DeleteSourceError> for ServerError {
-    fn from(error: DeleteSourceError) -> Self {
-        match error {
-            DeleteSourceError::NotFound => ServerError::NotFound,
-            DeleteSourceError::ReferencedObjectVersion => ServerError::Conflict(error.to_string()),
-            DeleteSourceError::ReferencesPending => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            _ => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 fn map_list_error(error: ListStagingError) -> ServerError {
