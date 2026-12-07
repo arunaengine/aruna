@@ -396,3 +396,359 @@ impl From<OfferedDirectoryError> for ServerError {
     }
 }
 
+impl From<ActionError> for ServerError {
+    fn from(error: ActionError) -> Self {
+        match error {
+            ActionError::NotFound => ServerError::NotFound,
+            ActionError::NoRemoteVersion | ActionError::ExpectedMissing => {
+                ServerError::BadRequestReason(error.to_string())
+            }
+            ActionError::RemoteUnavailable | ActionError::Unavailable => {
+                ServerError::ServiceUnavailableReason(error.to_string())
+            }
+            ActionError::Folder(folder) => ServerError::from(folder),
+            ActionError::Storage(error) => ServerError::InternalError(error.into()),
+        }
+    }
+}
+
+impl From<SetEmailError> for ServerError {
+    fn from(error: SetEmailError) -> Self {
+        match error {
+            SetEmailError::ConfigMissing => ServerError::NotFound,
+            SetEmailError::Unauthorized | SetEmailError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            SetEmailError::InvalidProfile { .. } | SetEmailError::PasswordRequired => {
+                ServerError::BadRequestReason(error.to_string())
+            }
+            SetEmailError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::config_conflict()
+            }
+            SetEmailError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<EmailError> for ServerError {
+    fn from(error: EmailError) -> Self {
+        match error {
+            EmailError::InvalidCategories | EmailError::NotVerified => {
+                ServerError::BadRequestReason(error.to_string())
+            }
+            EmailError::NotConfigured => ServerError::Conflict(error.to_string()),
+            EmailError::Setting(error) => setting_error(error),
+            EmailError::Storage(_) | EmailError::Conversion(_) => {
+                ServerError::InternalError(error.into())
+            }
+        }
+    }
+}
+
+impl From<HandleAllocationError> for ServerError {
+    fn from(error: HandleAllocationError) -> Self {
+        match error {
+            HandleAllocationError::StrategyNotFound(strategy_id) => ServerError::BadRequestReason(
+                format!("placement strategy {strategy_id} does not exist"),
+            ),
+            HandleAllocationError::PlacementHandleExhausted { .. } => {
+                ServerError::Conflict("placement handle space is exhausted".to_string())
+            }
+            HandleAllocationError::Append(error) => ServerError::from(error),
+            HandleAllocationError::ReadConfig(
+                aruna_ops_identity::document_repository::GetConfigError::DocumentNotFound,
+            ) => ServerError::NotFound,
+            HandleAllocationError::Storage(StorageError::TransactionConflict) => {
+                ServerError::Conflict(
+                    "concurrent placement provisioning conflict; retry".to_string(),
+                )
+            }
+            HandleAllocationError::Storage(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<MutatePlacementError> for ServerError {
+    fn from(error: MutatePlacementError) -> Self {
+        match error {
+            MutatePlacementError::ConfigMissing => ServerError::NotFound,
+            MutatePlacementError::InvalidInput(reason) => ServerError::BadRequestReason(reason),
+            error @ (MutatePlacementError::AdminDocumentError(_)
+            | MutatePlacementError::EmptyShardHolders { .. }
+            | MutatePlacementError::UnknownTransition { .. }
+            | MutatePlacementError::ForceWithoutProof { .. }) => {
+                ServerError::BadRequestReason(error.to_string())
+            }
+            MutatePlacementError::Unauthorized { .. } => ServerError::Forbidden,
+            MutatePlacementError::StrategyReferenced { strategy_id } => ServerError::Conflict(
+                format!("placement strategy {strategy_id} is currently referenced"),
+            ),
+            MutatePlacementError::JobFamilyImmutable { strategy_id } => ServerError::Conflict(
+                format!("placement strategy {strategy_id} is the immutable job-family strategy"),
+            ),
+            error @ MutatePlacementError::TransitionInFlight { .. } => {
+                ServerError::Conflict(error.to_string())
+            }
+            MutatePlacementError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict(
+                    "concurrent realm placement update conflict; retry".to_string(),
+                )
+            }
+            MutatePlacementError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<SetQuotaError> for ServerError {
+    fn from(error: SetQuotaError) -> Self {
+        match error {
+            SetQuotaError::ConfigMissing => ServerError::NotFound,
+            SetQuotaError::Unauthorized | SetQuotaError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            SetQuotaError::InvalidQuota { reason } => ServerError::BadRequestReason(reason),
+            SetQuotaError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent realm quota update conflict; retry".to_string())
+            }
+            SetQuotaError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<NodeNameError> for ServerError {
+    fn from(error: NodeNameError) -> Self {
+        match error {
+            error @ (NodeNameError::InvalidName
+            | NodeNameError::InvalidCoordinates
+            | NodeNameError::EmptyChange) => ServerError::BadRequestReason(error.to_string()),
+            NodeNameError::UnknownNode { .. } | NodeNameError::ConfigMissing => {
+                ServerError::NotFound
+            }
+            NodeNameError::Unauthorized | NodeNameError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            NodeNameError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent realm configuration update; retry".to_string())
+            }
+            NodeNameError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<SetProviderError> for ServerError {
+    fn from(error: SetProviderError) -> Self {
+        match error {
+            SetProviderError::ConfigMissing | SetProviderError::UnknownProvider => {
+                ServerError::NotFound
+            }
+            SetProviderError::Unauthorized | SetProviderError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            SetProviderError::InvalidProvider { reason } => ServerError::BadRequestReason(reason),
+            SetProviderError::LastProvider => ServerError::Conflict(error.to_string()),
+            SetProviderError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::config_conflict()
+            }
+            SetProviderError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<ConsumeSecretError> for ServerError {
+    fn from(error: ConsumeSecretError) -> Self {
+        match error {
+            ConsumeSecretError::NotFound
+            | ConsumeSecretError::Expired
+            | ConsumeSecretError::AlreadyClaimed
+            | ConsumeSecretError::InvalidSecret => ServerError::Unauthorized,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<BootstrapFinalizeError> for ServerError {
+    fn from(error: BootstrapFinalizeError) -> Self {
+        match error {
+            BootstrapFinalizeError::Reserve(
+                ReserveSecretError::NotFound
+                | ReserveSecretError::Expired
+                | ReserveSecretError::AlreadyClaimed
+                | ReserveSecretError::InvalidSecret,
+            ) => ServerError::Unauthorized,
+            BootstrapFinalizeError::Reserve(ReserveSecretError::DeviceCapExceeded { .. }) => {
+                ServerError::Conflict(error.to_string())
+            }
+            // The cap re-check reads a range, so a concurrent mint or redemption on
+            // this node can lose the transaction; the joiner may simply retry.
+            BootstrapFinalizeError::Reserve(ReserveSecretError::StorageError(
+                StorageError::TransactionConflict,
+            )) => ServerError::Conflict("concurrent enrollment conflict; retry".to_string()),
+            BootstrapFinalizeError::Reserve(ReserveSecretError::StorageError(error)) => {
+                error.into()
+            }
+            BootstrapFinalizeError::Consume(error) => ServerError::from(error),
+            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::DeletionPending) => {
+                ServerError::Conflict("group deletion is pending; retry enrollment".into())
+            }
+            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::NodeKindMismatch {
+                ..
+            }) => ServerError::BadRequest,
+            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::HandleSpaceExhausted) => {
+                ServerError::Conflict("realm handle space is exhausted".to_string())
+            }
+            BootstrapFinalizeError::ReservedNodeLabel(label) => ServerError::ReservedLabel(label),
+            BootstrapFinalizeError::LongNodeLocation => ServerError::BadRequest,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<InspectSecretError> for ServerError {
+    fn from(error: InspectSecretError) -> Self {
+        match error {
+            InspectSecretError::NotFound
+            | InspectSecretError::Expired
+            | InspectSecretError::AlreadyClaimed
+            | InspectSecretError::InvalidSecret => ServerError::Unauthorized,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<CreateSecretError> for ServerError {
+    fn from(error: CreateSecretError) -> Self {
+        match error {
+            CreateSecretError::DeviceCapExceeded { .. } => ServerError::Conflict(error.to_string()),
+            CreateSecretError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict("concurrent enrollment secret conflict; retry".to_string())
+            }
+            CreateSecretError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<DeleteSecretError> for ServerError {
+    fn from(error: DeleteSecretError) -> Self {
+        match error {
+            DeleteSecretError::NotFound => ServerError::NotFound,
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<SetPortalError> for ServerError {
+    fn from(error: SetPortalError) -> Self {
+        match error {
+            SetPortalError::ConfigMissing => ServerError::NotFound,
+            SetPortalError::Unauthorized | SetPortalError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            SetPortalError::PolicyChanged => ServerError::Conflict(error.to_string()),
+            SetPortalError::InvalidFeatures { reason } => ServerError::BadRequestReason(reason),
+            SetPortalError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::config_conflict()
+            }
+            SetPortalError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<PromoteNodeError> for ServerError {
+    fn from(error: PromoteNodeError) -> Self {
+        match error {
+            PromoteNodeError::ConfigMissing | PromoteNodeError::NodeNotFound { .. } => {
+                ServerError::NotFound
+            }
+            PromoteNodeError::NotManagementNode => ServerError::Forbidden,
+            PromoteNodeError::NotServer => {
+                ServerError::Conflict("only another server node can be promoted".to_string())
+            }
+            error @ PromoteNodeError::OwnerChange => ServerError::Conflict(error.to_string()),
+            PromoteNodeError::Unreachable(_) | PromoteNodeError::Refused(_) => {
+                ServerError::ServiceUnavailableReason(
+                    "the node did not take the realm key; the realm is unchanged, retry".to_string(),
+                )
+            }
+            PromoteNodeError::KeyUncertain(_) => ServerError::Refused(
+                StatusCode::BAD_GATEWAY,
+                "realm_key_uncertain",
+                "the node's answer was lost, so it may already hold the realm key, which cannot be taken \
+                 back; the realm configuration is unchanged, repeat the call to finish the promotion"
+                    .to_string(),
+            ),
+            PromoteNodeError::Ensure(EnsureConfigError::DeletionPending) => {
+                ServerError::Conflict("group deletion is pending; retry the promotion".to_string())
+            }
+            PromoteNodeError::Ensure(EnsureConfigError::StorageError(
+                StorageError::TransactionConflict,
+            )) => ServerError::Conflict("concurrent realm configuration update; retry".to_string()),
+            PromoteNodeError::Ensure(EnsureConfigError::StorageError(error)) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<SetAdminError> for ServerError {
+    fn from(error: SetAdminError) -> Self {
+        match error {
+            SetAdminError::InvalidUser => ServerError::BadRequest,
+            SetAdminError::Unauthorized | SetAdminError::NotManagementNode => {
+                ServerError::Forbidden
+            }
+            SetAdminError::DocumentMissing | SetAdminError::RoleMissing => ServerError::NotFound,
+            SetAdminError::LastAdmin => ServerError::Conflict(error.to_string()),
+            SetAdminError::StorageError(StorageError::TransactionConflict) => {
+                ServerError::Conflict(
+                    "concurrent realm authorization update conflict; retry".to_string(),
+                )
+            }
+            SetAdminError::StorageError(error) => error.into(),
+            other => ServerError::InternalError(other.into()),
+        }
+    }
+}
+
+impl From<WebhookError> for ServerError {
+    fn from(error: WebhookError) -> Self {
+        match error {
+            WebhookError::InvalidUrl => ServerError::BadRequestReason(error.to_string()),
+            WebhookError::Setting(error) => setting_error(error),
+            WebhookError::Conversion(_) => ServerError::InternalError(error.into()),
+        }
+    }
+}
+
+pub fn setting_error(error: SettingError) -> ServerError {
+    match error {
+        SettingError::Config(_) => ServerError::ServiceUnavailableReason(error.to_string()),
+        SettingError::Register(_) => ServerError::Conflict(error.to_string()),
+        // The write is one local batch, so a failed one stored nothing.
+        SettingError::Build(_) | SettingError::Storage(_) | SettingError::Io(_) => {
+            ServerError::InternalError(error.into())
+        }
+    }
+}
+
+pub fn map_revocation(message: String) -> ServerError {
+    match message == RevokeTokenError::CapacityReached.to_string() {
+        true => ServerError::ServiceUnavailableReason("token_revocation_capacity_reached".into()),
+        false => ServerError::InternalError(message.into()),
+    }
+}
+
+/// A coordinated call that reached a node which does not coordinate merges.
+pub fn not_coordinator(message: String) -> ServerError {
+    ServerError::Refused(StatusCode::SERVICE_UNAVAILABLE, "not_coordinator", message)
+}
+
+pub fn refused(message: String) -> ServerError {
+    ServerError::Refused(StatusCode::FORBIDDEN, "merge_refused", message)
+}
