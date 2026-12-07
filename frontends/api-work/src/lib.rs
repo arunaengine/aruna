@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-// The `json!` examples of the job routes exceed the default macro recursion depth.
+// Fresh builds overflow the default query depth in nested async layouts and job examples.
 #![recursion_limit = "512"]
 #![allow(clippy::result_large_err)]
 

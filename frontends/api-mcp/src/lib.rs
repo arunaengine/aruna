@@ -2,6 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+// Fresh builds overflow the default query depth in nested async layouts.
+#![recursion_limit = "512"]
 #![allow(clippy::result_large_err)]
 
 // The shared modules keep the paths the tools had inside the former single API crate.
