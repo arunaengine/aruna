@@ -694,10 +694,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      # The coordinator is a workspace of its own, so the cache needs its target directory.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
           shared-key: coordinator
+          workspaces: apps/coordinator
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
@@ -709,11 +711,11 @@ jobs:
           rustup component add clippy
           cargo clippy --manifest-path apps/coordinator/Cargo.toml --all-targets --locked -- -D warnings
 
+      # The integration test build also builds the binary the real-binary tests below run.
       - name: Test coordinator
-        run: cargo test --manifest-path apps/coordinator/Cargo.toml --locked
-
-      - name: Build coordinator binary
-        run: cargo build --manifest-path apps/coordinator/Cargo.toml --locked
+        run: |
+          cargo test --manifest-path apps/coordinator/Cargo.toml --locked
+          test -x apps/coordinator/target/debug/aruna-coordinator
 
       - name: Download the crate test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

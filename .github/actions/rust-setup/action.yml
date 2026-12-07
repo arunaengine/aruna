@@ -13,6 +13,10 @@ inputs:
     description: Save the Rust cache on main; set false when another job owns the same shared-key.
     required: false
     default: "true"
+  workspaces:
+    description: Cargo workspaces to cache, as rust-cache takes them; empty caches the root one.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
@@ -35,4 +39,5 @@ runs:
       uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       with:
         shared-key: ${{ inputs.shared-key }}
+        workspaces: ${{ inputs.workspaces }}
         save-if: ${{ inputs.save == 'true' && github.ref == 'refs/heads/main' }}
