@@ -1301,8 +1301,9 @@ jobs:
     env:
       # The cache keys and cleans by the active compiler, which must be the nightly Clippy uses.
       RUSTUP_TOOLCHAIN: nightly-2026-09-14
-      # Cap parallel rustc jobs so clippy stays inside ubuntu-latest RAM.
-      CARGO_BUILD_JOBS: "2"
+      # Clippy skips code generation, with which one API crate build peaked at 3.8 GB, so four
+      # jobs fit 15.7 GB plus 8 GB of swap. The memory log below records the real peak.
+      CARGO_BUILD_JOBS: "4"
 
     steps:
       - name: Check out repository
@@ -1323,8 +1324,20 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
 
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
       - name: Run clippy
         run: cargo +nightly-2026-09-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-clippy
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
 
   # Builds the release binaries on main for the cluster and compose start checks;
   # pull requests start the node test build's binaries instead.
