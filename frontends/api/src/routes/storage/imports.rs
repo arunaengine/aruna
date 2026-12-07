@@ -248,6 +248,7 @@ async fn describe(state: &ServerState, rule: BackendImport) -> ServerResult<Impo
 #[utoipa::path(
     post,
     path = "/data/groups/{group_id}/storage/imports",
+    operation_id = "create_storage_import",
     tag = "data/storage",
     summary = "Import a storage backend folder in place",
     description = r#"Creates a rule that registers the objects of a group storage backend folder in a bucket of this node without copying them.

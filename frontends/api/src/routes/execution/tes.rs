@@ -484,6 +484,7 @@ fn parse_tag_filters(raw_query: Option<&str>) -> Vec<(String, String)> {
 #[utoipa::path(
     get,
     path = "/ga4gh/tes/v1/service-info",
+    operation_id = "tes_service_info",
     tag = "tes",
     summary = "Describe this GA4GH TES endpoint",
     description = r#"Describes this TES endpoint, the realm it serves and its conformance deviations.
@@ -807,6 +808,7 @@ pub async fn create_task(
 #[utoipa::path(
     get,
     path = "/ga4gh/tes/v1/tasks/{id}",
+    operation_id = "tes_get_task",
     tag = "tes",
     summary = "Get a single TES task",
     description = r#"Returns one task of the calling user, projected to the requested view.
@@ -1039,6 +1041,7 @@ async fn list_derived(
 #[utoipa::path(
     get,
     path = "/ga4gh/tes/v1/tasks",
+    operation_id = "tes_list_tasks",
     tag = "tes",
     summary = "List the caller's TES tasks",
     description = r#"Lists the tasks the calling user created, newest first.

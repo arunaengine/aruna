@@ -347,6 +347,7 @@ fn comparison_view(comparison: Comparison) -> ComparisonView {
 }
 
 #[utoipa::path(get, path = "/metadata/{document_id}/versions", tag = "metadata/versions",
+    operation_id = "list_document_versions",
     security(("bearer_auth" = [])), summary = "List dataset versions",
     description = "Lists the versions of one branch of the dataset's ARC history, newest first.\n\n**Authentication**: realm bearer token with READ on the metadata document.\n\n**Behavior**: a version is one commit. `main` holds the live metadata; other branches are drafts. The cursor pins the branch head the first page started from.",
     params(("document_id" = String, Path, description = "Metadata document ID"), ListQuery),

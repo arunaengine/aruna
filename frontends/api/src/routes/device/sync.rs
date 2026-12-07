@@ -203,6 +203,7 @@ async fn get_sync_status(
 #[utoipa::path(
     post,
     path = "/device/sync/run",
+    operation_id = "run_device_sync",
     tag = "device",
     summary = "Exchange everything with the realm now",
     description = r#"Asks this device to publish what it has queued and refresh what it keeps offline.

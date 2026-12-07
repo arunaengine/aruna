@@ -154,6 +154,7 @@ pub async fn create_confirmation(
 #[utoipa::path(
     post,
     path = "/federation/links",
+    operation_id = "create_federation_link",
     tag = "federation",
     summary = "Link a confirmed login of another realm",
     description = r#"Links the confirmed login of another realm to the caller's local account.
@@ -256,6 +257,7 @@ pub async fn list_links(
 #[utoipa::path(
     delete,
     path = "/federation/links/{user_id}/{login}",
+    operation_id = "delete_federation_link",
     tag = "federation",
     summary = "Remove a linked login",
     description = r#"Removes a login of another realm from a local account.

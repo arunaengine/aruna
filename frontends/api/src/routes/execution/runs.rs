@@ -51,6 +51,7 @@ pub struct RunResponse {
 #[utoipa::path(
     get,
     path = "/compute/runs/{run_id}",
+    operation_id = "get_compute_run",
     tag = "compute/jobs",
     summary = "Read where a run leads",
     description = r#"Returns the run crate of one run, by the run id a file's origin names.

@@ -205,6 +205,7 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ServerError> {
 #[utoipa::path(
     post,
     path = "/compute/workflow-runs",
+    operation_id = "start_workflow_run",
     tag = "compute/workflow-runs",
     summary = "Start a workflow run",
     description = r#"Starts one run of a workflow version on this node and answers at once.
@@ -288,6 +289,7 @@ pub async fn start_run(
 #[utoipa::path(
     get,
     path = "/compute/workflow-runs",
+    operation_id = "list_workflow_runs",
     tag = "compute/workflow-runs",
     summary = "List workflow runs",
     description = r#"Lists the runs of this node whose group the caller reads, newest first.
@@ -363,6 +365,7 @@ pub async fn list_runs(
 #[utoipa::path(
     get,
     path = "/compute/workflow-runs/{run_id}",
+    operation_id = "get_workflow_run",
     tag = "compute/workflow-runs",
     summary = "Read a workflow run",
     description = r#"Returns a run with its steps, inputs, outputs and provenance in one read.
@@ -517,6 +520,7 @@ pub async fn run_origin(
 #[utoipa::path(
     post,
     path = "/compute/workflow-runs/{run_id}/cancel",
+    operation_id = "cancel_workflow_run",
     tag = "compute/workflow-runs",
     summary = "Cancel a workflow run",
     description = r#"Stops a run, which turns `cancelling` and ends `cancelled` once its tasks stopped.

@@ -56,6 +56,7 @@ async fn apply_change(
 #[utoipa::path(
     post,
     path = "/compute/automations/{automation_id}/request-approval",
+    operation_id = "request_automation_approval",
     tag = "automations",
     summary = "Submit an automation for approval",
     description = r#"Submits a draft automation or pending widening change for human group admin approval.

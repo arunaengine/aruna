@@ -447,6 +447,7 @@ pub async fn create_intent(
 #[utoipa::path(
     post,
     path = "/federation/imports",
+    operation_id = "create_federation_import",
     tag = "federation",
     summary = "Import another realm's export",
     description = r#"Admits the source realm's grant for the caller's intent and starts the upload-backed import.

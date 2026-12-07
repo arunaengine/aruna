@@ -181,6 +181,10 @@ allowed). `S3_HOST` must match the hostname (and port, if non-default) of `S3_PU
 connecting by raw IP address send no SNI hostname and are refused on `8443`, so always point health
 probes at port `3002`.
 
+Set `API_PUBLIC_URL` on every node of a realm. A GA4GH DRS lookup or download of an object that
+another node holds points the client at that node's published API URL, and answers `503` when that
+node published none.
+
 ### Complete port matrix
 
 | Purpose | Container port | Host exposure | Protocol | Notes |
@@ -1042,6 +1046,7 @@ authorization:
 | Infrastructure nodes | May assert which user a read, copy, or forwarded request acts for; the receiving node independently checks that user's permissions and path restrictions. |
 | User devices | May act only for their configured owner node identity. Devices never push copies to other nodes and never learn where other replicas live. |
 | Forwarded bearer tokens | Any configured node (including a device) may forward a user's valid bearer token (for example during search or metadata fan-out). The receiver validates the token directly. |
+| DRS download tickets | A node that redirects a DRS download to the node holding the bytes signs a single-use ticket for the caller, valid for a few seconds. The receiver checks the signature, the token's revocation, and that user's permissions. |
 
 > [!WARNING]
 > Because a configured infrastructure node can assert requests for any user in its realm, protect

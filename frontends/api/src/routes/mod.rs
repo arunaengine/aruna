@@ -238,6 +238,10 @@ fn routes_at(
 }
 
 #[cfg(test)]
+#[path = "client_tests.rs"]
+mod client_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
 
     use super::rest_openapi;

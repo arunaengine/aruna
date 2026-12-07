@@ -540,6 +540,7 @@ pub(in crate::routes) async fn job_response(
 
 #[utoipa::path(
     post, path = "/metadata/{document_id}/repository/links", tag = "metadata/repository",
+    operation_id = "create_repository_link",
     summary = "Link a dataset to a repository",
     description = r#"Creates a lasting link that pushes each later dataset change to one open repository draft.
 

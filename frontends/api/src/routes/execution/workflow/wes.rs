@@ -212,6 +212,7 @@ fn wes_state(state: RunState) -> &'static str {
 #[utoipa::path(
     get,
     path = "/ga4gh/wes/v1/service-info",
+    operation_id = "wes_service_info",
     tag = "wes",
     summary = "Describe this GA4GH WES endpoint",
     description = r#"Describes this WES endpoint: its version and the workflow types it runs.
@@ -269,6 +270,7 @@ pub async fn service_info() -> Json<WesServiceInfo> {
 #[utoipa::path(
     get,
     path = "/ga4gh/wes/v1/runs",
+    operation_id = "wes_list_runs",
     tag = "wes",
     summary = "List workflow runs",
     description = r#"Lists the runs of this node whose group the caller reads, newest first.
@@ -319,6 +321,7 @@ pub async fn list_runs(
 #[utoipa::path(
     post,
     path = "/ga4gh/wes/v1/runs",
+    operation_id = "wes_start_run",
     tag = "wes",
     summary = "Start a workflow run",
     description = r#"Starts a run of a registered workflow version on this node, like `POST /compute/workflow-runs`.
@@ -390,6 +393,7 @@ pub async fn start_run(
 #[utoipa::path(
     get,
     path = "/ga4gh/wes/v1/runs/{run_id}",
+    operation_id = "wes_get_run",
     tag = "wes",
     summary = "Read a workflow run",
     description = r#"Returns a run's request, state, times and delivered outputs.
@@ -436,6 +440,7 @@ pub async fn get_run(
 #[utoipa::path(
     get,
     path = "/ga4gh/wes/v1/runs/{run_id}/status",
+    operation_id = "wes_get_run_status",
     tag = "wes",
     summary = "Read the state of a workflow run",
     description = r#"Returns the WES state of a run.
@@ -471,6 +476,7 @@ pub async fn run_status(
 #[utoipa::path(
     post,
     path = "/ga4gh/wes/v1/runs/{run_id}/cancel",
+    operation_id = "wes_cancel_run",
     tag = "wes",
     summary = "Cancel a workflow run",
     description = r#"Cancels a run that has not ended, like `POST /compute/workflow-runs/{run_id}/cancel`.

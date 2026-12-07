@@ -239,6 +239,7 @@ async fn queue_draft(
 #[utoipa::path(
     get,
     path = "/device/drafts",
+    operation_id = "list_device_drafts",
     tag = "device",
     summary = "List the drafts queued on this device",
     description = r#"Lists every authoring intent this device holds, oldest first.
@@ -329,6 +330,7 @@ async fn get_draft(
 #[utoipa::path(
     delete,
     path = "/device/drafts/{draft_id}",
+    operation_id = "delete_device_draft",
     tag = "device",
     summary = "Remove a queued draft",
     description = r#"Removes one authoring intent from the device's queue.
