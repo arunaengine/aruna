@@ -98,7 +98,7 @@ struct OidcDiscoveryDocument {
 }
 
 #[derive(Clone)]
-pub(crate) struct PortalSecurity {
+pub struct PortalSecurity {
     state: Arc<ServerState>,
     config: Arc<PortalCspConfig>,
     client: reqwest::Client,
@@ -107,7 +107,7 @@ pub(crate) struct PortalSecurity {
 }
 
 impl PortalSecurity {
-    pub(crate) fn new(state: Arc<ServerState>, config: PortalCspConfig) -> Self {
+    pub fn new(state: Arc<ServerState>, config: PortalCspConfig) -> Self {
         Self {
             state,
             config: Arc::new(config),
@@ -240,7 +240,7 @@ impl PortalSecurity {
     }
 }
 
-pub(crate) async fn portal_security_headers(
+pub async fn portal_security_headers(
     State(security): State<PortalSecurity>,
     request: Request,
     next: Next,
@@ -274,7 +274,7 @@ pub(crate) async fn portal_security_headers(
 /// Headers every response carries, regardless of route: swagger and api-docs
 /// serve inline-script HTML on this origin and still need nosniff and the
 /// anti-clickjacking baseline. The strict portal policy stays portal-only.
-pub(crate) async fn baseline_security_headers(request: Request, next: Next) -> Response {
+pub async fn baseline_security_headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(

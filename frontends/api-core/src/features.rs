@@ -94,7 +94,7 @@ pub(crate) const GATES: &[(Option<&str>, &str, Feature)] = &[
 
 /// Refuses the call when `feature` is off on this node or for `group`, at realm level without
 /// one. A realm config that cannot be read refuses it too.
-pub(crate) async fn require(
+pub async fn require(
     state: &ServerState,
     feature: Feature,
     group: Option<GroupId>,
@@ -130,7 +130,7 @@ async fn realm_config(
 
 /// Runs the gates of [`GATES`] and, for writes to a document under `profiles/`, the `profiles`
 /// gate. The group comes from the path: a group id, a bucket or a document.
-pub(crate) async fn gate_middleware(
+pub async fn gate_middleware(
     State(state): State<Arc<ServerState>>,
     request: Request,
     next: Next,
@@ -196,7 +196,7 @@ async fn path_group(
             }
             (_, "{bucket}") => {
                 let value = decode_segment(raw)?;
-                let group = crate::routes::access::groups::get_bucket_group(state, &value).await?;
+                let group = crate::lookup::get_bucket_group(state, &value).await?;
                 return Ok((group, false));
             }
             (_, "{document_id}") => {
@@ -234,7 +234,7 @@ async fn document_group(
 }
 
 /// Refuses a write to a document under `profiles/` while `profiles` is off for its group.
-pub(crate) async fn profile_write(state: &ServerState, document_id: Ulid) -> ServerResult<()> {
+pub async fn profile_write(state: &ServerState, document_id: Ulid) -> ServerResult<()> {
     match document_group(state, document_id).await? {
         (group, true) => require(state, Feature::Profiles, group).await,
         (_, false) => Ok(()),
@@ -284,7 +284,7 @@ mod tests {
     fn gates_name_routes() {
         // Every gate names a documented route, so a renamed route cannot drop its gate.
         let documented: Vec<String> =
-            (crate::routes::rest_openapi().paths.paths.into_keys()).collect();
+            (aruna_api::routes::rest_openapi().paths.paths.into_keys()).collect();
         for (_, prefix, feature) in GATES {
             let prefix = prefix.replace("{*path}", "{path}");
             let named = (documented.iter())

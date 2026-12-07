@@ -3,15 +3,27 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::ValidatedBearer;
 use crate::rate_limit::{LocalKey, LocalPermit};
 use crate::server::state::ServerState;
 use aruna_core::download_slots::SlotPermit;
 use aruna_core::stream::{BackendStream, StreamError};
+use aruna_core::structs::identity::auth::AuthContext;
+use aruna_core::structs::storage::backend_import::TokenGrant;
+use aruna_core::structs::storage::object_read::ObjectRangeRequest;
+use aruna_core::user::id::UserId;
+use aruna_ops_data::transfer::archive::SelectionEntry;
 use axum::body::Body;
+use axum::http::HeaderMap;
+use axum::http::header::RANGE;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::StreamExt;
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -20,17 +32,17 @@ const IDLE_LIMIT: Duration = Duration::from_secs(20);
 const LIFETIME_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdmissionError {
+pub enum AdmissionError {
     Total,
     User,
 }
 
-pub(crate) struct DownloadPermit {
+pub struct DownloadPermit {
     total: SlotPermit,
     user: Option<LocalPermit>,
 }
 
-pub(crate) fn admit(state: &ServerState, key: LocalKey) -> Result<DownloadPermit, AdmissionError> {
+pub fn admit(state: &ServerState, key: LocalKey) -> Result<DownloadPermit, AdmissionError> {
     let total = state.try_acquire_download().ok_or(AdmissionError::Total)?;
     let user = match state.rate_limits().try_acquire_local(key) {
         Some(permit) => Some(permit),
@@ -42,10 +54,7 @@ pub(crate) fn admit(state: &ServerState, key: LocalKey) -> Result<DownloadPermit
     Ok(DownloadPermit { total, user })
 }
 
-pub(crate) fn body(
-    source: BackendStream<Result<Bytes, StreamError>>,
-    permit: DownloadPermit,
-) -> Body {
+pub fn body(source: BackendStream<Result<Bytes, StreamError>>, permit: DownloadPermit) -> Body {
     let (sender, receiver) = mpsc::channel(CHANNEL_SIZE);
     tokio::spawn(pump(source, sender, permit));
     Body::from_stream(futures_util::stream::unfold(
@@ -57,7 +66,7 @@ pub(crate) fn body(
 /// A body without a lifetime bound, for archives that take as long as their selection. Only a
 /// client that stops reading for the idle limit stalls it; then, or on any other cut, the body
 /// ends with an error, never with a clean end a client could take for a complete archive.
-pub(crate) fn archive_body(
+pub fn archive_body(
     source: BackendStream<Result<Bytes, StreamError>>,
     permit: DownloadPermit,
 ) -> Body {
@@ -164,6 +173,132 @@ async fn pump(
             break;
         }
     }
+}
+
+/// Seconds an archive link works at most.
+pub const LINK_SECS: u64 = 60;
+
+/// What an unredeemed link runs as. The bearer stays in memory for relayed listings and is
+/// never stored or logged, so this has no `Debug`.
+pub struct PendingLink {
+    pub auth: AuthContext,
+    pub grant: TokenGrant,
+    pub bearer: ValidatedBearer,
+    pub entries: Vec<SelectionEntry>,
+    /// Unix seconds; set when the link is created.
+    pub expires_at: u64,
+}
+
+/// The unredeemed archive links of this node, at most one per user.
+#[derive(Default)]
+pub struct ArchiveLinks {
+    table: Mutex<LinkTable>,
+}
+
+// Shows only the number of links, never a ticket or token.
+impl std::fmt::Debug for ArchiveLinks {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let links = self.table().tickets.len();
+        formatter
+            .debug_struct("ArchiveLinks")
+            .field("links", &links)
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct LinkTable {
+    tickets: HashMap<[u8; 32], PendingLink>,
+    users: HashMap<UserId, [u8; 32]>,
+}
+
+impl LinkTable {
+    fn prune(&mut self, now: u64) {
+        self.tickets.retain(|_, link| link.expires_at > now);
+        let tickets = &self.tickets;
+        self.users.retain(|_, ticket| tickets.contains_key(ticket));
+    }
+}
+
+/// Tickets are kept by digest, so the table never holds one that could be replayed.
+fn ticket_digest(ticket: &str) -> [u8; 32] {
+    blake3::hash(ticket.as_bytes()).into()
+}
+
+impl ArchiveLinks {
+    fn table(&self) -> std::sync::MutexGuard<'_, LinkTable> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `link` as its user's only link and returns its ticket and expiry; `now` is Unix
+    /// seconds.
+    pub fn create(&self, mut link: PendingLink, now: u64) -> (String, u64) {
+        let ticket = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+        link.expires_at = (now + LINK_SECS).min(link.grant.expires_at_secs);
+        let expires_at = link.expires_at;
+        let user_id = link.auth.user_id;
+        let digest = ticket_digest(&ticket);
+        let mut table = self.table();
+        table.prune(now);
+        if let Some(older) = table.users.insert(user_id, digest) {
+            table.tickets.remove(&older);
+        }
+        table.tickets.insert(digest, link);
+        (ticket, expires_at)
+    }
+
+    /// The user an unexpired ticket belongs to, without using it.
+    pub fn creator(&self, ticket: &str, now: u64) -> Option<UserId> {
+        let mut table = self.table();
+        table.prune(now);
+        let link = table.tickets.get(&ticket_digest(ticket))?;
+        Some(link.auth.user_id)
+    }
+
+    /// Uses an unexpired ticket once.
+    pub fn redeem(&self, ticket: &str, now: u64) -> Option<PendingLink> {
+        let mut table = self.table();
+        table.prune(now);
+        let link = table.tickets.remove(&ticket_digest(ticket))?;
+        table.users.remove(&link.auth.user_id);
+        Some(link)
+    }
+}
+
+/// The byte range a `Range` header asks for; `Err` for one this API does not serve.
+pub fn range_request(headers: &HeaderMap) -> Result<Option<ObjectRangeRequest>, ()> {
+    let Some(value) = headers.get(RANGE) else {
+        return Ok(None);
+    };
+    let value = value.to_str().map_err(|_| ())?;
+    let range = value.strip_prefix("bytes=").ok_or(())?;
+    if range.contains(',') {
+        return Err(());
+    }
+    let (start, end) = range.split_once('-').ok_or(())?;
+    match (start, end) {
+        ("", "") => Err(()),
+        ("", end) => end
+            .parse::<u64>()
+            .map(|length| Some(ObjectRangeRequest::Suffix { length }))
+            .map_err(|_| ()),
+        (start, "") => start
+            .parse::<u64>()
+            .map(|start| Some(ObjectRangeRequest::Start { start }))
+            .map_err(|_| ()),
+        (start, end) => {
+            let start = start.parse::<u64>().map_err(|_| ())?;
+            let end = end.parse::<u64>().map_err(|_| ())?;
+            Ok(Some(ObjectRangeRequest::StartEnd { start, end }))
+        }
+    }
+}
+
+/// Unix seconds as an RFC 3339 timestamp, as share and archive links show their times.
+pub fn rfc3339(secs: u64) -> String {
+    DateTime::<Utc>::from_timestamp(secs as i64, 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 #[cfg(test)]

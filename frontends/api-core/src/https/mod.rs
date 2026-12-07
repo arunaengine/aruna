@@ -6,9 +6,6 @@ pub mod certificate;
 pub mod listener;
 pub mod redirect;
 
-#[cfg(test)]
-mod tests;
-
 use std::sync::Arc;
 
 use aruna_core::listener::{HostRoute, HostRoutes};

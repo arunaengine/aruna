@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
+use aruna_core::outbound::RangeEntry;
 use aruna_core::structs::checksum::{HASH_BLAKE3, HASH_MD5};
 use aruna_core::structs::identity::auth::{Actor, AuthContext};
 use aruna_core::structs::storage::blob::BucketInfo;
@@ -11,6 +12,7 @@ use aruna_core::structs::storage::distribution::route::RouteError;
 use aruna_ops_data::distribution::guard::GuardError;
 use aruna_ops_data::metadata::forward::holders::origin_holds_document;
 use aruna_ops_data::s3::object::list::ListedObject;
+use aruna_ops_data::s3::object::pages::PageObject;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::forward::routing::is_user_origin;
 use aruna_runner::driver::drive;
@@ -23,7 +25,7 @@ use crate::server::state::ServerState;
 
 /// Whether this node is a device, from the current realm config; a node the config does not list
 /// is unavailable.
-pub(crate) async fn user_origin(state: &ServerState) -> ServerResult<bool> {
+pub async fn user_origin(state: &ServerState) -> ServerResult<bool> {
     let config = drive(
         GetConfigOperation::new(state.get_realm_id()),
         &state.get_ctx(),
@@ -35,7 +37,7 @@ pub(crate) async fn user_origin(state: &ServerState) -> ServerResult<bool> {
 
 /// Whether this node holds a structured metadata document's bucket; `None` when the realm config
 /// is unreadable or does not place the document here.
-pub(crate) async fn origin_holds(state: &ServerState, document_id: Ulid) -> Option<bool> {
+pub async fn origin_holds(state: &ServerState, document_id: Ulid) -> Option<bool> {
     let realm_id = state.get_realm_id();
     let config = drive(GetConfigOperation::new(realm_id), &state.get_ctx())
         .await
@@ -44,7 +46,7 @@ pub(crate) async fn origin_holds(state: &ServerState, document_id: Ulid) -> Opti
 }
 
 /// The bucket a name resolves to on this node; an unknown name is 404.
-pub(crate) async fn bucket_info(state: &ServerState, bucket: &str) -> ServerResult<BucketInfo> {
+pub async fn bucket_info(state: &ServerState, bucket: &str) -> ServerResult<BucketInfo> {
     match drive(
         GetBucketOperation::new(bucket.to_string()),
         &state.get_ctx(),
@@ -58,7 +60,7 @@ pub(crate) async fn bucket_info(state: &ServerState, bucket: &str) -> ServerResu
 }
 
 /// The actor for an operation that `auth` starts on this node.
-pub(crate) fn actor(state: &ServerState, auth: &AuthContext) -> Actor {
+pub fn actor(state: &ServerState, auth: &AuthContext) -> Actor {
     Actor {
         node_id: state.get_node_id(),
         user_id: auth.user_id,
@@ -106,7 +108,7 @@ pub struct ObjectOutput {
 }
 
 /// One listed object as the listing tools and the REST object listing show it.
-pub(crate) fn object_output(object: &ListedObject) -> ObjectOutput {
+pub fn object_output(object: &ListedObject) -> ObjectOutput {
     let size = entry_size(object);
     let etag = object
         .location
@@ -167,4 +169,49 @@ fn entry_time(object: &ListedObject) -> Option<std::time::SystemTime> {
                 .as_ref()
                 .and_then(|metadata| metadata.last_modified)
         })
+}
+
+/// The group owning `bucket`, or `None` when no such bucket exists.
+pub async fn get_bucket_group(state: &ServerState, bucket: &str) -> ServerResult<Option<Ulid>> {
+    match drive(
+        GetBucketOperation::new(bucket.to_string()),
+        &state.get_ctx(),
+    )
+    .await
+    {
+        Ok(info) => Ok(Some(info.group_id)),
+        Err(GetBucketError::NotFound) => Ok(None),
+        Err(err) => Err(ServerError::InternalError(err.into())),
+    }
+}
+
+impl From<&ListedObject> for ObjectOutput {
+    fn from(object: &ListedObject) -> Self {
+        object_output(object)
+    }
+}
+
+/// An entry another member listed; its time reads like a time listed here.
+impl From<RangeEntry> for ObjectOutput {
+    fn from(entry: RangeEntry) -> Self {
+        Self {
+            key: entry.key,
+            version_id: entry.version_id,
+            size: entry.size,
+            etag: entry.etag,
+            last_modified: (entry.last_modified)
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(&time).ok())
+                .map(|time| time.with_timezone(&chrono::Utc).to_rfc3339()),
+            content_type: entry.content_type,
+            referenced: entry.referenced,
+            content_id: entry.content_id,
+            link: None,
+        }
+    }
+}
+
+impl PageObject for ObjectOutput {
+    fn key(&self) -> &str {
+        &self.key
+    }
 }

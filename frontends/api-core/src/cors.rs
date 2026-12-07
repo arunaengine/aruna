@@ -2,7 +2,6 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::routes::federation::export::INTENT_HEADER;
 use aruna_core::listener::{cors_allows, cors_origin};
 use aruna_ops_work::federation::import::GRANT_HEADER;
 use axum::http::Method;
@@ -13,6 +12,8 @@ use http::header;
 use std::time::Duration;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+/// Header carrying a signed import intent as unpadded base64url JSON.
+pub const INTENT_HEADER: &str = "x-aruna-import-intent";
 const CORS_MAX_AGE: Duration = Duration::from_secs(3600);
 const S3_ALLOWED_METHODS: &str = "GET,HEAD,PUT,POST,DELETE,OPTIONS";
 const S3_ALLOWED_HEADERS: &str = "authorization,content-type,content-md5,range,\
@@ -21,7 +22,7 @@ const S3_EXPOSED_HEADERS: &str = "etag,content-range,accept-ranges,content-lengt
      x-amz-request-id,x-amz-version-id,x-amz-delete-marker,aruna-source-content-type,\
      aruna-source-etag,aruna-source-last-modified,aruna-last-refresh,x-aruna-bucket-locked,\
      x-amz-server-side-encryption,x-aruna-stale";
-pub(crate) const S3_PREFLIGHT_VARY: &[HeaderName] = &[
+pub const S3_PREFLIGHT_VARY: &[HeaderName] = &[
     header::ORIGIN,
     header::ACCESS_CONTROL_REQUEST_METHOD,
     header::ACCESS_CONTROL_REQUEST_HEADERS,
@@ -109,7 +110,7 @@ impl CorsConfig {
             .collect()
     }
 
-    pub(crate) fn mcp_origins(&self) -> Vec<String> {
+    pub fn mcp_origins(&self) -> Vec<String> {
         if self.allow_any {
             return Vec::new();
         }
@@ -239,7 +240,7 @@ impl CorsConfig {
     }
 }
 
-pub(crate) fn append_vary_headers(headers: &mut HeaderMap, values: &[HeaderName]) {
+pub fn append_vary_headers(headers: &mut HeaderMap, values: &[HeaderName]) {
     let mut vary_values = headers
         .get(header::VARY)
         .and_then(|value| value.to_str().ok())

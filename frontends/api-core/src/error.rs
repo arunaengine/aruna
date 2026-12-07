@@ -456,11 +456,11 @@ impl IntoResponse for ServerError {
 
 impl ServerError {
     /// A realm configuration write that lost to a concurrent one; the caller may retry.
-    pub(crate) fn config_conflict() -> Self {
+    pub fn config_conflict() -> Self {
         Self::Conflict("concurrent realm configuration update conflict; retry".to_string())
     }
 
-    pub(crate) fn response_body(&self) -> ErrorResponse {
+    pub fn response_body(&self) -> ErrorResponse {
         let mut body = ErrorResponse::new(self.public_message()).with_code(self.error_code());
         if let ServerError::MetadataValidation(violations) = self {
             body = body.with_violations(violations.iter().cloned().map(Into::into).collect());
@@ -488,7 +488,7 @@ impl ServerError {
         body
     }
 
-    pub(crate) fn status_code(&self) -> StatusCode {
+    pub fn status_code(&self) -> StatusCode {
         match self {
             ServerError::Unimplemented => StatusCode::NOT_IMPLEMENTED,
             ServerError::NotFound | ServerError::FeatureDisabled(_) => StatusCode::NOT_FOUND,
@@ -566,7 +566,7 @@ impl ServerError {
         }
     }
 
-    pub(crate) fn public_message(&self) -> String {
+    pub fn public_message(&self) -> String {
         match self {
             ServerError::InternalError(_) => "Internal server error".to_string(),
             ServerError::BadGateway => "Bad gateway".to_string(),

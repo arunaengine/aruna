@@ -58,12 +58,12 @@ use serde::Serialize;
 use utoipa::ToSchema;
 
 /// An output path count bound shared with the transport documentation.
-pub(crate) const MAX_OUTPUT_PREFIXES: usize = 32;
+pub const MAX_OUTPUT_PREFIXES: usize = 32;
 
 /// The transport-independent outcome of a refused admission or session read.
 /// Each transport maps it to its own status or tool result.
 #[derive(Debug)]
-pub(crate) enum JobRequestError {
+pub enum JobRequestError {
     /// Malformed caller input with no reason beyond "bad request".
     BadRequest,
     /// Malformed caller input whose reason the caller can act on.
@@ -130,7 +130,7 @@ impl JobRequestError {
     }
 
     /// Categorizes an admission refusal from the job store.
-    pub(crate) fn from_submit(error: SubmitJobError) -> Self {
+    pub fn from_submit(error: SubmitJobError) -> Self {
         match error {
             SubmitJobError::JobPlanConflict { existing_job_id } => Self::JobPlanConflict(format!(
                 "idempotency key already bound to job {existing_job_id}"
@@ -201,7 +201,7 @@ impl JobRequestError {
 /// The transport-independent admission decision shared by REST and MCP. The
 /// outcome carries the application answer; each transport maps it to its own
 /// status/response contract.
-pub(crate) async fn admit_execution(
+pub async fn admit_execution(
     state: &ServerState,
     auth: Option<AuthContext>,
     bearer: Option<ValidatedBearer>,
@@ -357,14 +357,14 @@ pub(crate) async fn admit_execution(
 }
 
 /// How a realm run is submitted: its replay key and its workspace.
-pub(crate) struct RealmSubmit {
+pub struct RealmSubmit {
     pub idempotency_key: Option<String>,
     pub workspace_mode: WorkspaceMode,
     pub workspace_bucket: Option<String>,
 }
 
 /// Submits a realm run of `spec`, whose admission the caller has already checked.
-pub(crate) async fn submit_realm(
+pub async fn submit_realm(
     state: &ServerState,
     auth: &AuthContext,
     bearer: Option<ValidatedBearer>,
@@ -453,7 +453,7 @@ async fn local_submit(
 
 /// The caller's session job on this node. Absence and foreign ownership are
 /// deliberately indistinguishable.
-pub(crate) async fn owned_session_job(
+pub async fn owned_session_job(
     state: &ServerState,
     auth: &AuthContext,
     raw_job_id: &str,
@@ -466,7 +466,7 @@ pub(crate) async fn owned_session_job(
 }
 
 /// The family report of one alias; `None` when the alias names no family on this node.
-pub(crate) async fn family_report(
+pub async fn family_report(
     context: &DriverContext,
     auth: &AuthContext,
     job_id: JobId,
@@ -478,7 +478,7 @@ pub(crate) async fn family_report(
 
 /// Normalizes, authorizes and admits one external execution request.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn submit_external_job(
+pub async fn submit_external_job(
     state: &ServerState,
     spec: ExecutionSpec,
     created_by: UserId,
@@ -516,7 +516,7 @@ pub(crate) async fn submit_external_job(
 
 /// The answer of the caller's live session on this node, for callers that have no coded
 /// answer of their own. Absence reads as 404 like every other session route.
-pub(crate) async fn caller_session(
+pub async fn caller_session(
     state: &ServerState,
     auth: &AuthContext,
     raw_job_id: &str,
@@ -534,7 +534,7 @@ pub(crate) async fn caller_session(
 }
 
 /// Asks the live session of `job_id` on this node one request.
-pub(crate) async fn session_call(
+pub async fn session_call(
     state: &ServerState,
     job_id: JobId,
     request: SessionRequest,
@@ -555,7 +555,7 @@ fn trimmed(value: Option<String>) -> Option<String> {
 
 /// The permission path of the mounted bucket folder: the bucket path itself for
 /// the whole bucket, else the folder below it, shaped like an object path.
-pub(crate) fn mount_permission_path(bucket_path: String, prefix: &str) -> String {
+pub fn mount_permission_path(bucket_path: String, prefix: &str) -> String {
     match prefix.trim_end_matches('/') {
         "" => bucket_path,
         folder => format!("{bucket_path}/{folder}"),
@@ -563,7 +563,7 @@ pub(crate) fn mount_permission_path(bucket_path: String, prefix: &str) -> String
 }
 
 /// An omitted workspace block runs without a bucket of the run's own.
-pub(crate) fn workspace_request(
+pub fn workspace_request(
     workspace: Option<WorkspaceSpec>,
 ) -> Result<(WorkspaceMode, Option<String>), JobRequestError> {
     let Some(workspace) = workspace else {
@@ -581,7 +581,7 @@ pub(crate) fn workspace_request(
 /// A bucket the run writes into: it must exist, belong to the execution group,
 /// and grant the caller WRITE. Both the workspace and every explicit output
 /// destination pass this gate.
-pub(crate) async fn validate_owned_bucket(
+pub async fn validate_owned_bucket(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,
@@ -628,7 +628,7 @@ async fn ensure_group_bucket(
 
 /// What a path-restricted caller may start: no workspace, and every input and output on this
 /// node, in the execution group, and inside its restrictions as an exact object path.
-pub(crate) async fn restricted_scope(
+pub async fn restricted_scope(
     state: &ServerState,
     auth: &AuthContext,
     spec: &ExecutionSpec,
@@ -694,7 +694,7 @@ fn container_path(path: &str) -> Result<String, JobRequestError> {
 
 /// Native inputs land in the container at the given path, defaulting to
 /// `/inputs/<dest_key>` so `load_inputs` always stages them.
-pub(crate) fn native_input(input: ExecutionInput) -> Result<InputSelection, JobRequestError> {
+pub fn native_input(input: ExecutionInput) -> Result<InputSelection, JobRequestError> {
     if input.dest_key.is_empty() {
         return Err(JobRequestError::BadRequest);
     }
@@ -779,7 +779,7 @@ fn native_output(
 
 /// Splits the declared outputs into bucket-qualified destinations and workspace
 /// intents. Container paths are unique across both, destinations within each.
-pub(crate) fn native_outputs(
+pub fn native_outputs(
     outputs: Vec<ExecutionOutput>,
     mode: WorkspaceMode,
 ) -> Result<(Vec<OutputSelection>, Vec<WorkspaceOutput>), JobRequestError> {
@@ -821,7 +821,7 @@ pub(crate) fn native_outputs(
 }
 
 /// Every bucket the run writes into, the workspace bucket first.
-pub(crate) fn output_buckets(workspace: Option<&str>, outputs: &[OutputSelection]) -> Vec<String> {
+pub fn output_buckets(workspace: Option<&str>, outputs: &[OutputSelection]) -> Vec<String> {
     let mut buckets: Vec<String> = workspace.map(str::to_string).into_iter().collect();
     for output in outputs {
         let OutputDestination::S3 { bucket, .. } = &output.destination else {
@@ -834,9 +834,7 @@ pub(crate) fn output_buckets(workspace: Option<&str>, outputs: &[OutputSelection
     buckets
 }
 
-pub(crate) fn validate_output_prefixes(
-    prefixes: Vec<String>,
-) -> Result<Vec<String>, JobRequestError> {
+pub fn validate_output_prefixes(prefixes: Vec<String>) -> Result<Vec<String>, JobRequestError> {
     if prefixes.len() > MAX_OUTPUT_PREFIXES || prefixes.iter().any(String::is_empty) {
         return Err(JobRequestError::BadRequest);
     }
@@ -850,11 +848,11 @@ pub(crate) fn validate_output_prefixes(
 }
 
 /// A caller-supplied job id; a malformed id is absence to a reader.
-pub(crate) fn parse_job_id(raw: &str) -> Result<JobId, JobRequestError> {
+pub fn parse_job_id(raw: &str) -> Result<JobId, JobRequestError> {
     JobId::from_str(raw).map_err(|_| JobRequestError::NotFound)
 }
 
-pub(crate) fn hex32(bytes: &[u8; 32]) -> String {
+pub fn hex32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -1125,17 +1123,17 @@ pub struct JobListResponse {
     pub next_cursor: Option<String>,
 }
 
-pub(crate) fn rfc3339(ms: u64) -> String {
+pub fn rfc3339(ms: u64) -> String {
     chrono::DateTime::from_timestamp_millis(ms as i64)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_default()
 }
 
-pub(crate) fn job_status_response(record: &JobRecord) -> JobStatusResponse {
+pub fn job_status_response(record: &JobRecord) -> JobStatusResponse {
     job_view_response(&JobStatusView::from(record))
 }
 
-pub(crate) fn job_view_response(job: &JobStatusView) -> JobStatusResponse {
+pub fn job_view_response(job: &JobStatusView) -> JobStatusResponse {
     JobStatusResponse {
         job_id: job.job_id.to_string(),
         kind: job.kind.name().to_string(),
@@ -1176,7 +1174,7 @@ pub(crate) fn job_view_response(job: &JobStatusView) -> JobStatusResponse {
     }
 }
 
-pub(crate) fn output_response(
+pub fn output_response(
     output: &aruna_core::structs::execution::job::local::OutputObject,
     endpoint_url: Option<&String>,
 ) -> JobOutputResponse {
@@ -1195,7 +1193,7 @@ pub(crate) fn output_response(
 
 /// Projects the reduced family. Node ids of the executions and of the placement
 /// are disclosed, because a caller needs them to tell one run from another.
-pub(crate) fn family_response(report: &FamilyReport) -> JobFamilyResponse {
+pub fn family_response(report: &FamilyReport) -> JobFamilyResponse {
     // A missing endpoint only leaves that output unaddressable; the succeeded
     // family stays readable on any responder.
     let outputs = report
@@ -1278,7 +1276,7 @@ pub(crate) fn family_response(report: &FamilyReport) -> JobFamilyResponse {
     }
 }
 
-pub(crate) fn bind_output_routes(
+pub fn bind_output_routes(
     result: &mut Option<serde_json::Value>,
     outputs: &[JobOutputResponse],
 ) -> Result<(), JobRouteError> {
@@ -1291,7 +1289,7 @@ pub(crate) fn bind_output_routes(
     Ok(())
 }
 
-pub(crate) fn parse_state(value: &str) -> ServerResult<JobState> {
+pub fn parse_state(value: &str) -> ServerResult<JobState> {
     match value {
         "queued" => Ok(JobState::Queued),
         "claimed" => Ok(JobState::Claimed),
@@ -1308,7 +1306,7 @@ pub(crate) fn parse_state(value: &str) -> ServerResult<JobState> {
     }
 }
 
-pub(crate) fn decode_cursor(cursor: Option<&str>) -> ServerResult<Option<Vec<u8>>> {
+pub fn decode_cursor(cursor: Option<&str>) -> ServerResult<Option<Vec<u8>>> {
     match cursor {
         Some(cursor) => {
             let bytes = aruna_core::cursor::decode(cursor).map_err(|_| ServerError::BadRequest)?;
@@ -1321,11 +1319,11 @@ pub(crate) fn decode_cursor(cursor: Option<&str>) -> ServerResult<Option<Vec<u8>
     }
 }
 
-pub(crate) fn encode_cursor(cursor: Option<Vec<u8>>) -> Option<String> {
+pub fn encode_cursor(cursor: Option<Vec<u8>>) -> Option<String> {
     cursor.map(aruna_core::cursor::encode)
 }
 
-pub(crate) fn forwarded_job_auth(
+pub fn forwarded_job_auth(
     bearer: Option<ValidatedBearer>,
 ) -> ServerResult<Option<aruna_core::metadata::AuthToken>> {
     aruna_ops_data::metadata::api::fanout_types::forwarded_bearer(
@@ -1334,7 +1332,7 @@ pub(crate) fn forwarded_job_auth(
     .map_err(ServerError::from)
 }
 
-pub(crate) fn map_job_route(error: JobRouteError) -> ServerError {
+pub fn map_job_route(error: JobRouteError) -> ServerError {
     match error {
         JobRouteError::Unauthorized => ServerError::Unauthorized,
         JobRouteError::Forbidden => ServerError::Forbidden,

@@ -6,9 +6,12 @@ use crate::error::{OidcError, ServerError, ServerResult, TokenError};
 use crate::server::state::ServerState;
 use crate::telemetry::record_auth_context;
 use aruna_core::errors::ConversionError;
+use aruna_core::federation::AcceptedRealms;
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission, TokenClaims};
-use aruna_core::structs::identity::realm::OidcProviderConfig;
+use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmId};
+use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::object_permission_path;
+use aruna_core::user::id::UserId;
 use aruna_ops_identity::auth::error::AuthorizeError;
 use aruna_ops_identity::auth::request_authorization::AuthorizeOperation;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
@@ -17,6 +20,7 @@ use axum::Extension;
 use axum::extract::{FromRequestParts, Request};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, SecondsFormat, Utc};
 use http::HeaderMap;
 use http::request::Parts;
 use jsonwebtoken::dangerous::insecure_decode;
@@ -32,6 +36,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use ulid::Ulid;
+use utoipa::ToSchema;
 
 const HTTP_TIMEOUT_SECS: u64 = 5;
 const CONNECT_TIMEOUT_SECS: u64 = 2;
@@ -653,7 +658,7 @@ async fn extract_auth_parts(
 }
 
 /// The caller a bearer token names now, checked in full: signature, expiry and revocation.
-pub(crate) async fn bearer_auth(
+pub async fn bearer_auth(
     state: &ServerState,
     token: &str,
 ) -> Option<(AuthContext, ValidatedBearer)> {
@@ -676,7 +681,7 @@ pub async fn handle_token(state: &ServerState, token: &str) -> Result<TokenClaim
 
 /// Fully verified claims of a token that may already be revoked, so revoking it
 /// again is authorized against the same subject as the first time.
-pub(crate) async fn claims_for_revocation(
+pub async fn claims_for_revocation(
     state: &ServerState,
     token: &str,
 ) -> Result<TokenClaims, TokenError> {
@@ -701,15 +706,15 @@ pub async fn auth_middleware(
     next.run(request).await
 }
 
-pub(crate) fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
+pub fn parse_group_id(group_id: &str) -> ServerResult<Ulid> {
     Ulid::from_str(group_id).map_err(|_| ServerError::BadRequest)
 }
 
-pub(crate) fn parse_connector_id(connector_id: &str) -> ServerResult<Ulid> {
+pub fn parse_connector_id(connector_id: &str) -> ServerResult<Ulid> {
     Ulid::from_str(connector_id).map_err(|_| ServerError::BadRequest)
 }
 
-pub(crate) fn require_realm_auth(
+pub fn require_realm_auth(
     state: &ServerState,
     auth: Option<AuthContext>,
 ) -> ServerResult<AuthContext> {
@@ -723,7 +728,7 @@ pub(crate) fn require_realm_auth(
 /// Realm auth that additionally rejects path-restricted (delegated) tokens. User-scoped
 /// surfaces cannot honour a token's path confinement, so a delegated token must not reach
 /// them even when a per-resource permission check would otherwise pass.
-pub(crate) fn require_unrestricted_auth(
+pub fn require_unrestricted_auth(
     state: &ServerState,
     auth: Option<AuthContext>,
 ) -> ServerResult<AuthContext> {
@@ -737,7 +742,7 @@ pub(crate) fn require_unrestricted_auth(
 /// Reads the device owner from local replicated realm configuration.
 /// This authorizes the device surface only for its bound user on a User-kind node.
 /// Local reads keep the device plane available while the realm is unreachable.
-pub(crate) async fn require_owner(
+pub async fn require_owner(
     state: &ServerState,
     auth: Option<AuthContext>,
 ) -> ServerResult<AuthContext> {
@@ -851,8 +856,8 @@ impl FromRequestParts<Arc<ServerState>> for OwnerAuth {
 }
 
 /// Runs an auth extractor on a request that carries `auth` as the middleware leaves it.
-#[cfg(test)]
-pub(crate) async fn extract<T>(
+#[cfg(any(test, feature = "test-hooks"))]
+pub async fn extract<T>(
     state: &Arc<ServerState>,
     auth: Option<AuthContext>,
 ) -> Result<T, axum::http::StatusCode>
@@ -866,7 +871,7 @@ where
         .map_err(|response| response.status())
 }
 
-pub(crate) async fn ensure_permission(
+pub async fn ensure_permission(
     state: &ServerState,
     auth: &AuthContext,
     path: String,
@@ -885,7 +890,7 @@ pub(crate) async fn ensure_permission(
 /// Single REST authorization choke point: ordinary RBAC and public visibility
 /// first, then the realm and group request policies, sharing the one
 /// operations-owned boundary with the S3 hook.
-pub(crate) async fn ensure_permission_with(
+pub async fn ensure_permission_with(
     state: &ServerState,
     auth: &AuthContext,
     path: String,
@@ -925,7 +930,7 @@ impl From<AuthorizeError> for ServerError {
 /// Boolean form of [`ensure_permission`] for the routes that grade a caller
 /// instead of rejecting it. Every denial, including one from a request policy,
 /// reads as not authorized; only a failed check stays an internal error.
-pub(crate) async fn permission_granted(
+pub async fn permission_granted(
     state: &ServerState,
     auth: &AuthContext,
     path: String,
@@ -938,7 +943,7 @@ pub(crate) async fn permission_granted(
     }
 }
 
-pub(crate) fn blob_permission_path(
+pub fn blob_permission_path(
     state: &ServerState,
     group_id: Ulid,
     bucket: &str,
@@ -951,6 +956,122 @@ pub(crate) fn blob_permission_path(
         bucket,
         key,
     )
+}
+
+/// The shortest directory or search query, in characters.
+pub const MIN_QUERY_CHARS: usize = 2;
+
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+pub struct CreateSessionResponse {
+    pub session_id: String,
+    pub kind: String,
+    pub label: String,
+    pub token: String,
+    #[schema(example = "2026-04-09T12:00:00Z")]
+    pub expires_at: String,
+}
+
+/// Unix seconds as the RFC 3339 form every other route uses.
+pub fn unix_rfc3339(secs: u64) -> String {
+    DateTime::<Utc>::from_timestamp(i64::try_from(secs).unwrap_or(i64::MAX), 0)
+        .unwrap_or_default()
+        .to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Lets a local unrestricted caller read the user directory, or one user's entry, by policy.
+pub async fn authorize_directory(
+    state: &ServerState,
+    auth: &AuthContext,
+    user_id: Option<&str>,
+) -> ServerResult<()> {
+    require_unrestricted_auth(state, Some(auth.clone()))?;
+    if auth.user_id.is_nil() || auth.user_id.realm_id != auth.realm_id {
+        return Err(ServerError::Forbidden);
+    }
+    let path = format!(
+        "/{}/admin/u/{}",
+        state.get_realm_id(),
+        user_id.unwrap_or("**")
+    );
+    drive(
+        aruna_ops_identity::auth::enforcement::EnforcePolicyOperation::new(
+            state.get_realm_id(),
+            aruna_core::request_policy::policy_request_with(
+                &path,
+                &Permission::READ,
+                Some(auth),
+                aruna_core::request_policy::PolicyRequestExtras::rest(),
+            )
+            .clone(),
+        ),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| match error {
+        aruna_ops_identity::auth::error::PolicyEnforcementError::Denied { .. } => {
+            ServerError::Forbidden
+        }
+        other => ServerError::InternalError(other.into()),
+    })
+}
+
+/// Who may log in here as a foreign user.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum AcceptedRealmsSetting {
+    #[default]
+    None,
+    Only {
+        realms: Vec<String>,
+    },
+    Any,
+}
+
+impl From<&AcceptedRealms> for AcceptedRealmsSetting {
+    fn from(accepted: &AcceptedRealms) -> Self {
+        match accepted {
+            AcceptedRealms::None => Self::None,
+            AcceptedRealms::Any => Self::Any,
+            AcceptedRealms::Only(realms) => Self::Only {
+                realms: realms.iter().map(RealmId::to_string).collect(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct LinkedLoginsResponse {
+    pub user_id: String,
+    /// Logins of other realms that open sessions of this account.
+    pub linked_logins: Vec<String>,
+}
+
+/// The account's logins of other realms, without the local aliases of merged sign-ins.
+pub fn linked_logins(user: &User) -> LinkedLoginsResponse {
+    let mut logins = user
+        .alias_user_ids
+        .iter()
+        .filter(|alias| alias.realm_id != user.user_id.realm_id)
+        .map(UserId::to_string)
+        .collect::<Vec<_>>();
+    logins.sort();
+    LinkedLoginsResponse {
+        user_id: user.user_id.to_string(),
+        linked_logins: logins,
+    }
+}
+
+/// The primary login time in the verified claims of the caller's own bearer token.
+pub async fn bearer_auth_time(
+    state: &ServerState,
+    bearer: Option<ValidatedBearer>,
+) -> ServerResult<Option<u64>> {
+    let bearer = bearer.ok_or(ServerError::Unauthorized)?;
+    let claims = state
+        .decode_token(bearer.as_str())
+        .await
+        .map_err(|_| ServerError::Unauthorized)?;
+    Ok(claims.auth_time)
 }
 
 #[cfg(test)]

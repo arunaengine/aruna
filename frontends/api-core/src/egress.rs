@@ -12,7 +12,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The client the assistant proxy and the ChatGPT login flow share. A server
 /// node resolves through [`PublicDns`], so a stored base URL cannot reach a
 /// private address; a user node deliberately may build local providers.
-pub(crate) fn outbound_client(node_capabilities: &NodeCapabilities) -> Option<reqwest::Client> {
+pub fn outbound_client(node_capabilities: &NodeCapabilities) -> Option<reqwest::Client> {
     let client = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
@@ -54,7 +54,7 @@ impl Resolve for PublicDns {
     }
 }
 
-pub(crate) fn public_address(address: IpAddr) -> bool {
+pub fn public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => public_ipv4(address),
         IpAddr::V6(address) => public_ipv6(address),

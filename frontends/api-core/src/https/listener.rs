@@ -47,7 +47,7 @@ impl RoutedListener {
         Self::bounded(check, ROUTE_QUEUE)
     }
 
-    pub(crate) fn bounded(
+    pub fn bounded(
         check: HostCheck,
         capacity: usize,
     ) -> (mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>, Self) {
@@ -113,7 +113,7 @@ impl axum::serve::Listener for CombinedListener {
 
 /// Serves `plain` on plain connections and `tls`, when set, on TLS ones. Both
 /// get the client's TCP address as `ConnectInfo`, as axum's connect-info service adds it.
-pub(crate) async fn serve_routers(
+pub async fn serve_routers(
     listener: CombinedListener,
     plain: Router,
     tls: Option<Router>,
@@ -168,7 +168,7 @@ impl HttpsHandle {
         )
     }
 
-    pub(crate) fn spawn_with(
+    pub fn spawn_with(
         listener: TcpListener,
         store: Arc<CertificateStore>,
         senders: HashMap<HostRoute, mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>>,
