@@ -40,6 +40,14 @@ const MIB: usize = 1 << 20;
 /// Multipart parts use fixed blocks, so equal parts line up with the whole file.
 pub(in crate::blob) const PART_BLOCK: usize = 4 * MIB;
 
+/// The writer a sealed part streams into, whether a failed write abandoned it, and the hash
+/// of the bytes written so far; the caller cleans up a partial object from it.
+struct PartSink {
+    writer: Option<Writer>,
+    abandoned: bool,
+    hasher: Hasher,
+}
+
 impl BlobHandler {
     /// Writes a keyless Pithos piece keyed by part number, with a tree at `content_offset` if given.
     /// The location carries the original size and checksums.
@@ -150,31 +158,25 @@ impl BlobHandler {
         share: &Share,
     ) -> Result<(BackendLocation, Piece), BlobError> {
         let path = self.object_path(&location)?;
-        let (mut writer, mut abandoned) = (None, false);
-        let mut hasher = Hasher::new();
+        let mut sink = PartSink {
+            writer: None,
+            abandoned: false,
+            hasher: Hasher::new(),
+        };
         let sealed = self
-            .seal_blocks(
-                &operator,
-                &path,
-                &mut writer,
-                &mut abandoned,
-                encoder,
-                blob,
-                &mut hasher,
-                share,
-            )
+            .seal_blocks(&operator, &path, &mut sink, encoder, blob, share)
             .await;
         match sealed {
             Ok((size, piece)) => {
                 location.blob_size = size;
-                location.hashes = hasher.to_map();
+                location.hashes = sink.hasher.to_map();
                 Ok((location, piece))
             }
             Err(error) => {
                 let cleaned = self
                     .clean_partial(
-                        writer.as_mut(),
-                        abandoned,
+                        sink.writer.as_mut(),
+                        sink.abandoned,
                         Some(&operator),
                         Some(&path),
                         Some(&location),
@@ -191,18 +193,20 @@ impl BlobHandler {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn seal_blocks(
         &self,
         operator: &Operator,
         path: &str,
-        writer: &mut Option<Writer>,
-        abandoned: &mut bool,
+        sink: &mut PartSink,
         mut encoder: PieceEncoder,
         mut blob: BackendStream<Result<Bytes, StreamError>>,
-        hasher: &mut Hasher,
         share: &Share,
     ) -> Result<(u64, Piece), BlobError> {
+        let PartSink {
+            writer,
+            abandoned,
+            hasher,
+        } = sink;
         let writer = match timeout(self.io_timeout(), operator.writer(path)).await {
             Ok(Ok(opened)) => writer.insert(opened),
             Ok(Err(error)) => return Err(BlobError::OperatorCreationFailed(error.to_string())),
