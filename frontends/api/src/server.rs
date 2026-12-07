@@ -5,12 +5,13 @@
 use crate::cors::CorsConfig;
 use crate::csp::baseline_security_headers;
 use crate::error::ServerSetupError;
-use crate::routes::{iceberg_router, rest_router};
-pub mod state;
 use crate::forwarded::DirectOrigin;
 use crate::https::check_host;
 use crate::https::listener::CombinedListener;
-use crate::server::state::{ServerState, swagger_ui};
+use crate::openapi::ApiDoc;
+use crate::routes::{iceberg_router, rest_router};
+use crate::server::state::ServerState;
+pub use aruna_api_core::server::state;
 use aruna_core::listener::HostRoute;
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request};
 use axum::http::{Method, StatusCode};
@@ -23,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use utoipa_swagger_ui::SwaggerUi;
 
 // Backstop for handler response creation; interactive operations use tighter deadlines.
 // Streaming bodies are unbounded, and handler-owned request bodies use exempt routes.
@@ -183,6 +185,12 @@ async fn rest_timeout(request: Request, next: Next) -> Response {
         Ok(response) => response,
         Err(_) => StatusCode::REQUEST_TIMEOUT.into_response(),
     }
+}
+
+/// Creates Swagger UI for the REST/Admin and S3 OpenAPI specifications.
+/// Serves them at `/api-docs/openapi.json` and `/api-docs/s3-openapi.json`.
+pub fn swagger_ui() -> SwaggerUi {
+    SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi())
 }
 
 async fn redirect_swagger(request: Request, next: Next) -> Response {

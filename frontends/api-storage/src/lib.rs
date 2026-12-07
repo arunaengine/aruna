@@ -1,0 +1,17 @@
+//! Crate root for the storage routes: buckets, objects, tables, placement, staging, sync, DRS
+//! and identifier rules.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+#![allow(clippy::result_large_err)]
+
+// The shared modules keep the paths these routes had inside the former single API crate.
+use aruna_api_core::{
+    auth, download, error, features, forwarded, job_service, jobs, lookup, metadata, object_key,
+    rate_limit, server,
+};
+
+pub mod routes;
+
+#[cfg(test)]
+pub mod tests;

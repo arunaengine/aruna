@@ -8,55 +8,14 @@ use crate::telemetry::request_tracing_middleware;
 use axum::Router;
 use axum::middleware::from_fn_with_state;
 use std::sync::Arc;
-use utoipa::openapi::{Components, OpenApi};
-use utoipa_axum::router::{OpenApiRouter, UtoipaMethodRouter};
+use utoipa::openapi::OpenApi;
+use utoipa_axum::router::OpenApiRouter;
 
-pub mod access;
-pub mod applets;
-pub mod assistant;
-pub mod audit;
-pub mod device;
-pub mod drs;
-pub mod email_profile;
-pub mod emails;
-pub mod execution;
-pub mod features;
-pub mod federation;
-pub mod git;
-pub mod hooks;
-pub mod iceberg;
-pub mod identifiers;
-pub mod info;
-pub mod install_changes;
-pub mod inventory;
-pub mod link_routes;
-pub mod management_relay;
-pub mod metadata;
-pub mod node_names;
-pub(crate) mod notification_calls;
-pub mod notifications;
-pub mod oai;
-pub mod oidc_providers;
-pub mod onboarding;
-pub mod pid;
-pub mod placement;
-pub mod plugin_installs;
-pub mod plugin_runs;
-pub mod plugins;
-pub mod policies;
-pub mod portal;
-pub mod promotion;
-pub mod realm_admins;
-pub mod repository;
-pub mod rocrate_import;
-pub mod running_jobs;
-pub mod search;
-pub mod secrets;
-pub mod shares;
-pub mod staging;
-pub mod storage;
-pub mod sync;
-pub mod webhooks;
+pub use aruna_api_access::routes::*;
+pub use aruna_api_core::routes::{inventory, management_relay};
+pub use aruna_api_metadata::routes::*;
+pub use aruna_api_storage::routes::*;
+pub use aruna_api_work::routes::*;
 
 // Temporary aliases for the pre-family module paths; the access, execution
 // and storage families own these modules now. Remove once consumers migrate.
@@ -109,7 +68,7 @@ fn rest_api() -> OpenApiRouter<Arc<ServerState>> {
         .merge(storage::origin::router())
         .merge(storage::source_edit::router())
         .merge(storage::source_health::router())
-        .merge(storage::provenance::router())
+        .merge(provenance::router())
         .merge(storage::routing::router())
         .merge(sync::router())
         .merge(sync::quarantine::router())
@@ -213,29 +172,13 @@ pub fn rest_openapi() -> OpenApi {
     rest_api().into_openapi()
 }
 
-/// Registers documented handlers under a runtime template that differs from the
-/// documented path. Catch-all ids and the TES `:cancel` suffix use it; all are
-/// asserted by `preserves_route_inventory`.
-fn routes_at(
-    mut router: OpenApiRouter<Arc<ServerState>>,
-    path: &str,
-    (schemas, paths, method_router): UtoipaMethodRouter<Arc<ServerState>>,
-) -> OpenApiRouter<Arc<ServerState>> {
-    let api = router.get_openapi_mut();
-    for (documented, item) in paths.paths {
-        match api.paths.paths.get_mut(&documented) {
-            Some(existing) => existing.merge_operations(item),
-            None => {
-                api.paths.paths.insert(documented, item);
-            }
-        }
-    }
-    api.components
-        .get_or_insert_with(Components::new)
-        .schemas
-        .extend(schemas);
-    router.route(path, method_router)
-}
+#[cfg(test)]
+#[path = "management_relay_tests.rs"]
+mod management_relay_tests;
+
+#[cfg(test)]
+#[path = "relay_routes_tests.rs"]
+mod relay_routes_tests;
 
 #[cfg(test)]
 #[path = "client_tests.rs"]
