@@ -78,6 +78,12 @@ pub fn rust_library(project: &Path) -> Result<(), BuildError> {
 /// its pinned toolchain, then packages the output as `<name>-<version>.wasm`: beside cargo's
 /// module, or in the project folder.
 pub fn build_project(project: &Path) -> Result<Built, BuildError> {
+    build_with(project, &host()?)
+}
+
+/// [`build_project`], checking the artifact on `runtime`: its cache keeps the compiled code, so
+/// preparing the artifact there does not compile it again.
+pub fn build_with(project: &Path, runtime: &Runtime) -> Result<Built, BuildError> {
     let mut manifest = load_manifest(project)?;
     let file = format!("{}-{}.wasm", manifest.name, manifest.version);
     let (output, path) = match project.join("Cargo.toml") {
@@ -90,7 +96,7 @@ pub fn build_project(project: &Path) -> Result<Built, BuildError> {
         _ => (component(project, &manifest)?, project.join(file)),
     };
     let bytes = std::fs::read(&output)?;
-    let artifact = package(&mut manifest, &bytes)?;
+    let artifact = package_with(runtime, &mut manifest, &bytes)?;
     std::fs::write(&path, &artifact)?;
     Ok(Built {
         manifest,
@@ -103,6 +109,14 @@ pub fn build_project(project: &Path) -> Result<Built, BuildError> {
 /// an artifact: manifest checked and embedded, imports checked, whole artifact checked, and the
 /// triggers the code registered compared with the manifest's.
 pub fn package(manifest: &mut Manifest, bytes: &[u8]) -> Result<Vec<u8>, BuildError> {
+    package_with(&host()?, manifest, bytes)
+}
+
+fn package_with(
+    runtime: &Runtime,
+    manifest: &mut Manifest,
+    bytes: &[u8],
+) -> Result<Vec<u8>, BuildError> {
     let component = if Parser::is_core_wasm(bytes) {
         wit_component::ComponentEncoder::default()
             .module(bytes)
@@ -119,11 +133,15 @@ pub fn package(manifest: &mut Manifest, bytes: &[u8]) -> Result<Vec<u8>, BuildEr
     let artifact = attach_manifest(&component, manifest)?;
     check_artifact(&artifact)?;
     // Compiling against the host linker type-checks every import and both exports.
-    let config = RuntimeConfig::default();
-    let runtime = Runtime::new(config).map_err(|err| BuildError::Host(err.to_string()))?;
     let compiled = (runtime.compile(&artifact)).map_err(|err| BuildError::Host(err.to_string()))?;
-    manifest.check_triggers(&registered(&runtime, &compiled)?)?;
+    manifest.check_triggers(&registered(runtime, &compiled)?)?;
     Ok(artifact)
+}
+
+/// The host a build checks against when the caller brings no runtime.
+fn host() -> Result<Runtime, BuildError> {
+    let runtime = Runtime::new(RuntimeConfig::default());
+    runtime.map_err(|err| BuildError::Host(err.to_string()))
 }
 
 /// Asks the compiled code for its triggers on a thread of its own, since a build may already run
