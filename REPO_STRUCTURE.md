@@ -198,7 +198,8 @@ crates remain forbidden even as dev-dependencies. The current state:
 2. Put an MCP tool in `frontends/api-mcp/src/mcp/<area>.rs` and register the area router in
    `frontends/api-mcp/src/mcp/mod.rs::router`. Reuse the operation call of the REST route.
 3. Map operation errors to responses explicitly, with a `From<Error> for ServerError`
-   impl beside the handler. Test allowed, denied and
+   impl in the route family's file in `frontends/api-core/src/` (for example
+   `storage_errors.rs`), since `ServerError` lives there. Test allowed, denied and
    public cases and the error shape.
 
 ## Add a background queue or timer
