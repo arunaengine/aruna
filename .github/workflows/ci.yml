@@ -102,8 +102,8 @@ jobs:
     # Hang cap for one node test build, not a performance budget.
     timeout-minutes: 90
     env:
-      # Cap parallel rustc jobs so aruna-api compiles inside ubuntu-latest RAM.
-      CARGO_BUILD_JOBS: "2"
+      # Serialize rustc jobs so instrumented aruna-api and aruna builds fit in runner RAM.
+      CARGO_BUILD_JOBS: "1"
 
     steps:
       - name: Check out repository
