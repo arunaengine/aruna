@@ -17,6 +17,10 @@ inputs:
     description: Cargo workspaces to cache, as rust-cache takes them; empty caches the root one.
     required: false
     default: ""
+outputs:
+  cache-hit:
+    description: Whether the Rust cache was restored from an exact key match.
+    value: ${{ steps.cache.outputs.cache-hit }}
 runs:
   using: composite
   steps:
@@ -36,6 +40,7 @@ runs:
     # Pull requests restore the caches of main and never save their own, so the
     # repository stays below the cache limit and main's caches are not evicted.
     - name: Cache Rust build artifacts
+      id: cache
       uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
       with:
         shared-key: ${{ inputs.shared-key }}

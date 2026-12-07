@@ -24,11 +24,53 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  # Compiles every instrumented crate test binary except the node's; the jobs below run parts of it.
-  # Examples and benches are left to clippy, which compiles all targets.
+  # The three Linux test builds select different packages, so Cargo resolves different features
+  # for many shared crates and no single build holds the others' crates. Main builds the
+  # third-party crates of all three into the one cache they read.
+  test-deps:
+    name: Cache test dependencies
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    # Hang cap for one cold dependency build, not a performance budget.
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Set up Rust
+        id: rust
+        uses: ./.github/actions/rust-setup
+        with:
+          shared-key: tests-linux
+
+      # The selections match the test builds below. The wrapper fails every workspace crate at
+      # once and --keep-going still builds every third-party crate, so the failures are expected.
+      - name: Build the test dependencies
+        if: steps.rust.outputs.cache-hit != 'true'
+        env:
+          RUSTC_WORKSPACE_WRAPPER: /usr/bin/false
+        run: |
+          cargo build --keep-going --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor \
+            --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access \
+            --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp \
+            --lib --bins --tests --all-features --locked || true
+          cargo build --keep-going -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 \
+            -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp \
+            --lib --tests --all-features --locked || true
+          cargo build --keep-going -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked || true
+
+  # Compiles every instrumented crate test binary except the API and node ones; the jobs below
+  # run parts of it. Examples and benches are left to clippy, which compiles all targets.
   test-build-crates:
     name: Build crate tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Hang cap for one workspace test build, not a performance budget.
     timeout-minutes: 90
 
@@ -46,7 +88,8 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: tests-crates
+          shared-key: tests-linux
+          save: "false"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
@@ -97,17 +140,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  # Compiles the instrumented node, API and doctor test binaries beside the crate build.
-  test-build-node:
-    name: Build node tests
-    # Ubuntu 24.04 (glibc 2.39) stays within the distroless/cc-debian13 (glibc 2.41) floor,
-    # so the pull request start checks can run the node binaries this job builds.
+  # Compiles the instrumented API test binaries beside the crate and node builds.
+  test-build-api:
+    name: Build API tests
     runs-on: ubuntu-24.04
-    # Hang cap for one node test build, not a performance budget.
+    # Hang cap for one API test build, not a performance budget.
     timeout-minutes: 90
-    env:
-      # Serialize rustc jobs so instrumented aruna-api and aruna builds fit in runner RAM.
-      CARGO_BUILD_JOBS: "1"
 
     steps:
       - name: Check out repository
@@ -122,7 +160,8 @@ jobs:
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: tests-node
+          shared-key: tests-linux
+          save: "false"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
@@ -132,29 +171,31 @@ jobs:
       - name: Sample memory use
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
+      # One instrumented API crate peaked at 3.8 GB above the idle 1.5 GB with one rustc job,
+      # so three jobs stay below the runner's 15.7 GB. Step env keeps the cache key unchanged.
       - name: Build the test archive
         env:
+          CARGO_BUILD_JOBS: "3"
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
-          cargo nextest archive -p aruna-api -p aruna -p aruna-doctor
-          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
-          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
-          --lib --bins --tests --all-features --locked --archive-file nextest-node.tar.zst
+          cargo nextest archive -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3
+          -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
+          --lib --tests --all-features --locked --archive-file nextest-api.tar.zst
 
       - name: Run doctests
         env:
+          CARGO_BUILD_JOBS: "3"
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
-          cargo test -p aruna-api -p aruna -p aruna-doctor
-          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
-          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
+          cargo test -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3
+          -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
           --all-features --locked --doc
 
       - name: Upload the test archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: nextest-node
-          path: nextest-node.tar.zst
+          name: nextest-api
+          path: nextest-api.tar.zst
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -167,10 +208,9 @@ jobs:
           LLVM_PROFILE_FILE: /dev/null
           RUST_MIN_STACK: 8388608
         run: >-
-          cargo nextest run -p aruna-api -p aruna -p aruna-doctor
-          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
-          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
-          --lib --bins --tests --all-features --locked
+          cargo nextest run -p aruna-api -p aruna-api-core -p aruna-api-storage -p aruna-api-s3
+          -p aruna-api-access -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
+          --lib --tests --all-features --locked
           -E 'package(aruna-api) & test(=openapi::tests::serializes_api_doc)'
 
       - name: Upload the OpenAPI document
@@ -180,17 +220,82 @@ jobs:
           path: target/openapi.json
           if-no-files-found: error
 
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-build-api
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Compiles the instrumented node and doctor test binaries beside the crate and API builds.
+  test-build-node:
+    name: Build node tests
+    # Ubuntu 24.04 (glibc 2.39) stays within the distroless/cc-debian13 (glibc 2.41) floor,
+    # so the pull request start checks can run the node binaries this job builds.
+    runs-on: ubuntu-24.04
+    # Hang cap for one node test build, not a performance budget.
+    timeout-minutes: 90
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Free disk space
+        uses: ./.github/actions/free-disk
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Set up Rust
+        uses: ./.github/actions/rust-setup
+        with:
+          shared-key: tests-linux
+          save: "false"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        with:
+          tool: cargo-nextest@0.9.140
+
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
+      # Two rustc jobs keep two instrumented API crates in memory at most. Step env keeps the
+      # cache key unchanged.
+      - name: Build the test archive
+        env:
+          CARGO_BUILD_JOBS: "2"
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+        run: >-
+          cargo nextest archive -p aruna -p aruna-doctor
+          --lib --bins --tests --all-features --locked --archive-file nextest-node.tar.zst
+
+      - name: Run doctests
+        env:
+          CARGO_BUILD_JOBS: "2"
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+        run: cargo test -p aruna -p aruna-doctor --all-features --locked --doc
+
+      - name: Upload the test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-node
+          path: nextest-node.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
       # Pull request start checks run these binaries instead of a release build. The archive's
       # target set keeps its feature resolution, so only the plain aruna-doctor binary is new.
       - name: Build the node binaries
         if: github.event_name == 'pull_request'
         env:
+          CARGO_BUILD_JOBS: "2"
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: |
-          cargo build -p aruna-api -p aruna -p aruna-doctor \
-            -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access \
-            -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp \
-            --lib --bins --tests --all-features --locked
+          cargo build -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked
           # A tarball keeps the executable bits that artifacts drop.
           tar -cf node-binaries.tar -C target/debug aruna aruna-doctor
 
@@ -370,8 +475,110 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  # The API crates hold no slow multi-node tests, so two shards keep pace with the node shards.
+  tests-api:
+    name: API tests (${{ matrix.shard }}/2)
+    needs: test-build-api
+    runs-on: ubuntu-latest
+    # Job-level hang cap, not a performance budget. Per-test concurrency and the
+    # 15 minute per-test hang cap live in .config/nextest.toml.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      LLVM_PROFILE_FILE: cargo-test-%m.profraw
+      RUST_MIN_STACK: 8388608
+      ARUNA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      ARUNA_TEST_S3_ACCESS_KEY: aruna-test
+      ARUNA_TEST_S3_SECRET_KEY: aruna-test-secret
+      ARUNA_TEST_S3_REGION: us-east-1
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
+
+      - name: Install coverage tools
+        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
+        with:
+          tool: grcov@0.10.7,cargo-nextest@0.9.140
+
+      - name: Download the test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nextest-api
+
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
+      # Counted partitions deal each binary's tests out in turn, so slow neighbours spread out.
+      - name: Run the test shard
+        run: >-
+          cargo-nextest nextest run --archive-file nextest-api.tar.zst --workspace-remap . --extract-to . --extract-overwrite
+          --profile ci --partition count:${{ matrix.shard }}/2
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Collect coverage
+        env:
+          RAYON_NUM_THREADS: 1
+        run: |
+          grcov . \
+            --threads 4 \
+            --binary-path ./target/debug/deps/ \
+            --source-dir . \
+            --output-type lcov \
+            --output-path coverage.lcov \
+            --branch \
+            --ignore-not-existing \
+            --ignore "/*" \
+            --ignore "target/*" \
+            --keep-only "*/src/*"
+          source_files="$(grep '^SF:' coverage.lcov | sed 's/^SF://' | sort -u)"
+          printf 'coverage source files: %s\n' "$(printf '%s\n' "$source_files" | wc -l)"
+          printf '%s\n' "$source_files" > coverage-sources.txt
+          records=$(grep -c '^DA:' coverage.lcov || true)
+          if [ "$records" -lt 1000 ]; then
+            echo "coverage.lcov has only $records DA records" >&2
+            exit 1
+          fi
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lcov-api-${{ matrix.shard }}
+          path: |
+            coverage.lcov
+            coverage-sources.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-api-${{ matrix.shard }}
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload JUnit report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-api-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The slow multi-node tests all live in the node's regimes binary, so it gets the most shards.
   tests-node:
-    name: node tests (${{ matrix.shard }}/4)
+    name: node tests (${{ matrix.shard }}/6)
     needs: test-build-node
     runs-on: ubuntu-latest
     # Job-level hang cap, not a performance budget. Per-test concurrency and the
@@ -380,7 +587,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       LLVM_PROFILE_FILE: cargo-test-%m.profraw
       RUST_MIN_STACK: 8388608
@@ -418,11 +625,12 @@ jobs:
       - name: Sample memory use
         run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
-      # Extract once; the follow-up runs reuse the extracted metadata.
+      # Extract once; the follow-up runs reuse the extracted metadata. Counted partitions deal
+      # each binary's tests out in turn, so a module of slow cluster tests spreads over the shards.
       - name: Run the test shard
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --profile ci --partition hash:${{ matrix.shard }}/4
+          --profile ci --partition count:${{ matrix.shard }}/6
 
       # Every node S3 backend case runs in one shard, so a filter that matches nothing fails.
       - name: Run the S3 backend cases
@@ -456,7 +664,7 @@ jobs:
           --cargo-metadata target/nextest/cargo-metadata.json
           --binaries-metadata target/nextest/binaries-metadata.json
           --target-dir-remap target --workspace-remap .
-          --profile ci --run-ignored only --no-tests pass --partition hash:${{ matrix.shard }}/4
+          --profile ci --run-ignored only --no-tests pass --partition count:${{ matrix.shard }}/6
           -E 'package(aruna) & binary(regimes) & test(/^compute_regime::(compute_execution|mcp_artifacts)::/)'
 
       - name: Add swap space
@@ -678,8 +886,10 @@ jobs:
   report:
     name: Generate Coverage Report
     environment: coverage
-    needs: [tests-crates, tests-node, native-git]
-    if: ${{ needs.tests-crates.result == 'success' && needs.tests-node.result == 'success' && needs.native-git.result == 'success' }}
+    needs: [tests-crates, tests-api, tests-node, native-git]
+    if: >-
+      ${{ needs.tests-crates.result == 'success' && needs.tests-api.result == 'success'
+      && needs.tests-node.result == 'success' && needs.native-git.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -693,7 +903,7 @@ jobs:
           pattern: lcov-*
           path: coverage-parts
 
-      # Two crate shards, four node shards and the native Git run make seven parts.
+      # Two crate shards, two API shards, six node shards and the native Git run make eleven parts.
       - name: Validate coverage
         run: |
           set -euo pipefail
@@ -710,7 +920,7 @@ jobs:
               | diff -u "$part/coverage-sources.txt" -
             files="$files${files:+,}$part/coverage.lcov"
           done
-          [ "$parts" = 7 ] || { echo "expected 7 coverage parts, found $parts" >&2; exit 1; }
+          [ "$parts" = 11 ] || { echo "expected 11 coverage parts, found $parts" >&2; exit 1; }
           echo "COVERAGE_FILES=$files" >> "$GITHUB_ENV"
 
       - name: Upload coverage report
@@ -725,7 +935,7 @@ jobs:
   # Builds, lints, and tests the standalone workflow coordinator and the real-binary tests against it.
   coordinator:
     name: Workflow coordinator
-    needs: [test-build-crates, test-build-node]
+    needs: [test-build-crates, test-build-api]
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -761,10 +971,10 @@ jobs:
         with:
           name: nextest-crates
 
-      - name: Download the node test archive
+      - name: Download the API test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: nextest-node
+          name: nextest-api
 
       # The instrumented archives need the larger stack; no job reads these counters.
       - name: Run real coordinator runtime tests
@@ -783,7 +993,7 @@ jobs:
           LLVM_PROFILE_FILE: /dev/null
           RUST_MIN_STACK: 8388608
         run: >-
-          cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
+          cargo-nextest nextest run --archive-file nextest-api.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored only --no-tests fail
           -E 'package(aruna-api-work) & kind(lib) & (test(=routes::execution::workflow::tests::drives_real_coordinator) | test(=routes::execution::workflow::runs_tests::drives_real_run) | test(=routes::execution::workflow::runs_tests::plans_real_run) | test(=routes::execution::workflow::runs_tests::reports_real_runs))'
 
