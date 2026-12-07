@@ -111,7 +111,8 @@ fn mints_from_placement() {
 async fn caps_declared_outputs() {
     // The declaration bound is the immutable record's bound, so a valid
     // local success can never be impossible to publish.
-    let (storage_handle, _receivers) = aruna_storage::storage::handle::StorageHandle::new();
+    // No worker serves storage, so a submission past validation fails at once, not on timeout.
+    let (storage_handle, _) = aruna_storage::storage::handle::StorageHandle::new();
     let context = DriverContext {
         storage_handle,
         net_handle: None,
