@@ -1457,13 +1457,12 @@ pub async fn replicate_config(nodes: &[TestNode], realm_id: RealmId) {
     .await;
     let topic =
         DocumentTarget::RealmConfig { realm_id }.sync_topic_id(realm_id, &PlacementRef::NIL);
-    join_all(
-        nodes
-            .iter()
-            .filter(|node| node.is_sync_eligible())
-            .map(|node| sync_topics(node.context.as_ref(), vec![topic], Vec::new())),
-    )
-    .await;
+    // Pull from the running fixture nodes only: a stopped realm node would hold every poll
+    // for the full peer sync timeout, while the reconciler under test still dials it.
+    let eligible = nodes.iter().filter(|node| node.is_sync_eligible());
+    let peers: Vec<NodeId> = eligible.clone().map(TestNode::node_id).collect();
+    join_all(eligible.map(|node| sync_topics(node.context.as_ref(), vec![topic], peers.clone())))
+        .await;
 }
 
 pub async fn write(
