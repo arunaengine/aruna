@@ -56,8 +56,9 @@ fn outcome(end: TransferEnd) -> JobRunOutcome {
     }
 }
 
-fn outbound(ctx: &JobContext) -> Result<&OutboundHandle, JobRunOutcome> {
-    (ctx.driver.outbound_handle.as_ref()).ok_or_else(|| retryable("this node sends no requests"))
+fn outbound(ctx: &JobContext) -> Result<&OutboundHandle, Box<JobRunOutcome>> {
+    (ctx.driver.outbound_handle.as_ref())
+        .ok_or_else(|| Box::new(retryable("this node sends no requests")))
 }
 
 /// Downloads the answer of the row's request into a new version of the target, as the account
@@ -87,7 +88,7 @@ pub async fn download_work(
     };
     let backend = match outbound(ctx) {
         Ok(backend) => backend,
-        Err(outcome) => return outcome,
+        Err(outcome) => return *outcome,
     };
     let opened = tokio::select! {
         opened = backend.open_download(plan.outgoing, download.max_bytes) => opened,
@@ -250,7 +251,7 @@ pub async fn upload_work(
     }
     let backend = match outbound(ctx) {
         Ok(backend) => backend,
-        Err(outcome) => return outcome,
+        Err(outcome) => return *outcome,
     };
     let body = UploadBody {
         bytes: source.blob,

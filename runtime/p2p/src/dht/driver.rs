@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use aruna_core::alpn::Alpn;
+use aruna_core::backoff::capped_backoff;
 use aruna_core::effects::DhtGetOptions;
 use aruna_core::effects::{Effect, StorageEffect};
 use aruna_core::errors::StorageError;
@@ -1753,10 +1754,15 @@ async fn mutate_storage_checked(
 }
 
 fn conflict_backoff(op_id: OpId, key: DhtKeyId, attempt: usize) -> Duration {
-    let shift = attempt.min(5) as u32;
-    let base_ms = 2u64 << shift;
+    let attempt = u32::try_from(attempt).unwrap_or(u32::MAX);
+    let base = capped_backoff(
+        Duration::from_millis(2),
+        Duration::from_millis(64),
+        attempt,
+        0,
+    );
     let jitter = (op_id ^ u64::from(key.as_bytes()[0])).wrapping_mul(17) % 7;
-    Duration::from_millis(base_ms + jitter)
+    base + Duration::from_millis(jitter)
 }
 
 async fn mutate_storage_with(

@@ -1482,7 +1482,7 @@ pub async fn get_user(
 ) -> ServerResult<(StatusCode, Json<GetUserResponse>)> {
     let realm_id = state.get_realm_id();
     if auth.realm_id != realm_id {
-        // TODO: Forwarding for foreign realm users
+        // Forwarding to the token's realm is cross-realm work, parked with multi-realm support.
         return Err(ServerError::Unimplemented);
     }
     let target = UserId::from_string(&user_id).map_err(|_| ServerError::BadRequest)?;
