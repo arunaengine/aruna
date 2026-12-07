@@ -850,17 +850,21 @@ mod tests {
         use aruna_core::structs::execution::harvest::{HarvestJobSpec, HarvestSelector};
         let storage = MemoryStorage::open();
         let ctx = context(storage.clone());
-        let source = HarvestSource::new(
-            Ulid::from_bytes([6u8; 16]),
-            Ulid::from_bytes([3u8; 16]),
-            Ulid::from_bytes([5u8; 16]),
-            "zenodo".to_string(),
-            "imported".to_string(),
-            HarvestSelector::default(),
-            None,
-            std::time::SystemTime::UNIX_EPOCH,
-            spec(None).created_by,
-        );
+        let source = HarvestSource {
+            source_id: Ulid::from_bytes([6u8; 16]),
+            group_id: Ulid::from_bytes([3u8; 16]),
+            connector_id: Ulid::from_bytes([5u8; 16]),
+            namespace: "zenodo".to_string(),
+            target_prefix: "imported".to_string(),
+            selector: HarvestSelector::default(),
+            schedule_interval_ms: None,
+            granularity: None,
+            cursor: None,
+            created_at: std::time::SystemTime::UNIX_EPOCH,
+            updated_at: std::time::SystemTime::UNIX_EPOCH,
+            created_by: spec(None).created_by,
+            last_job: None,
+        };
         let run = || SubmitJobSpec {
             payload: JobPayload::Harvest(HarvestJobSpec {
                 source_id: source.source_id,

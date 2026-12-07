@@ -56,7 +56,6 @@ fn connector() -> SourceConnector {
         SourceConnectorKind::S3,
         HashMap::from([("bucket".to_string(), "public".to_string())]),
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         Default::default(),
     )
 }
@@ -1324,7 +1323,6 @@ fn mirror_connector_rechecked() {
         "mirror".to_string(),
         SourceConnectorKind::S3,
         HashMap::from([("bucket".to_string(), "mirror".to_string())]),
-        SystemTime::UNIX_EPOCH,
         SystemTime::UNIX_EPOCH,
         Default::default(),
     );

@@ -157,17 +157,21 @@ impl CreateSourceOperation {
         if reread {
             return Err(CreateSourceError::Failed);
         }
-        let source = HarvestSource::new(
-            source_id(self.input.connector_id, &self.input.namespace),
-            self.input.group_id,
-            self.input.connector_id,
-            self.input.namespace.clone(),
-            self.input.target_prefix.clone(),
-            self.input.selector.clone(),
-            self.input.schedule_interval_ms,
-            SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
-            self.input.created_by,
-        );
+        let source = HarvestSource {
+            source_id: source_id(self.input.connector_id, &self.input.namespace),
+            group_id: self.input.group_id,
+            connector_id: self.input.connector_id,
+            namespace: self.input.namespace.clone(),
+            target_prefix: self.input.target_prefix.clone(),
+            selector: self.input.selector.clone(),
+            schedule_interval_ms: self.input.schedule_interval_ms,
+            granularity: None,
+            cursor: None,
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
+            updated_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
+            created_by: self.input.created_by,
+            last_job: None,
+        };
         let (keyspace, key) = self.source_row();
         let row = (keyspace, key.clone(), source.to_bytes()?.into());
         let write = write_group_new(self.input.group_id, vec![row], None, (keyspace, key));
@@ -436,17 +440,17 @@ mod tests {
     #[test]
     fn invenio_connector_refused() {
         let group = ulid::Ulid::generate();
-        let connector = RepositoryConnector::new(
-            ulid::Ulid::generate(),
-            group,
-            "zenodo".to_string(),
-            RepositoryConnectorKind::Invenio,
-            "https://zenodo.org/api/".to_string(),
-            HashMap::new(),
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
-            Default::default(),
-        );
+        let connector = RepositoryConnector {
+            connector_id: ulid::Ulid::generate(),
+            group_id: group,
+            name: "zenodo".to_string(),
+            kind: RepositoryConnectorKind::Invenio,
+            endpoint: "https://zenodo.org/api/".to_string(),
+            public_config: HashMap::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+        };
         let mut op = CreateSourceOperation::new(input(group, connector.connector_id));
         op.first().unwrap();
         let stored = Some(connector.to_bytes().unwrap().into());
@@ -460,17 +464,17 @@ mod tests {
     fn taken_source_reread() {
         // A concurrent first submission wins the create; this one rereads and compares.
         let group = ulid::Ulid::generate();
-        let connector = RepositoryConnector::new(
-            ulid::Ulid::generate(),
-            group,
-            "zenodo".to_string(),
-            RepositoryConnectorKind::OaiPmh,
-            "https://zenodo.org/oai2d".to_string(),
-            HashMap::new(),
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
-            Default::default(),
-        );
+        let connector = RepositoryConnector {
+            connector_id: ulid::Ulid::generate(),
+            group_id: group,
+            name: "zenodo".to_string(),
+            kind: RepositoryConnectorKind::OaiPmh,
+            endpoint: "https://zenodo.org/oai2d".to_string(),
+            public_config: HashMap::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: Default::default(),
+        };
         let taken = || {
             IoResult::Event(Box::new(Event::SubOperation(
                 SubOperationEvent::GroupWritten {

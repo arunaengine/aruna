@@ -198,7 +198,6 @@ impl SourceConnectorOperation {
             self.input.kind,
             self.input.public_config.clone(),
             now,
-            now,
             self.input.created_by,
         )
         .with_namespace(&self.input.secret_config);

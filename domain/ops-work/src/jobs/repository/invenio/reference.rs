@@ -120,7 +120,6 @@ impl WriteRepositoryReference {
                 (REFERENCE_FILE.to_string(), name.to_string()),
             ]),
             SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
             self.spec.auth_context.user_id,
         );
         let source = build_source_binding(

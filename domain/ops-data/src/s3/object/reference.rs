@@ -857,7 +857,6 @@ mod tests {
                 ("region".to_string(), "eu-central-1".to_string()),
             ]),
             SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
             Default::default(),
         )
     }

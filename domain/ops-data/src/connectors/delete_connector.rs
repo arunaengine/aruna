@@ -235,7 +235,6 @@ mod tests {
             SourceConnectorKind::Ftp,
             HashMap::new(),
             SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
             Default::default(),
         );
         let source = build_source_binding(
@@ -263,7 +262,6 @@ mod tests {
             "ftp-source".to_string(),
             SourceConnectorKind::Ftp,
             HashMap::new(),
-            SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
             Default::default(),
         );

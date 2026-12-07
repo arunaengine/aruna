@@ -162,7 +162,6 @@ pub fn sample_connector() -> SourceConnector {
         SourceConnectorKind::Http,
         HashMap::from([("endpoint".to_string(), "http://127.0.0.1:1".to_string())]),
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         Default::default(),
     )
 }

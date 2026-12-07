@@ -142,7 +142,6 @@ async fn connector_name_read() {
             ("bucket".to_string(), "bakrep".to_string()),
         ]),
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         actor.user_id,
     );
     let key = source_connector_key(group_id, connector_id).to_vec();

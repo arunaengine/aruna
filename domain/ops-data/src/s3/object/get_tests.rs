@@ -3147,7 +3147,6 @@ fn connector_weight_counts() {
         SourceConnectorKind::Http,
         config,
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         UserId::default(),
     );
     let accesses = vec![

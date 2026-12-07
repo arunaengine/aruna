@@ -21,7 +21,6 @@ fn connector(byte: u8, endpoint: &str) -> SourceConnector {
         SourceConnectorKind::Http,
         HashMap::from([("endpoint".to_string(), endpoint.to_string())]),
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         Default::default(),
     )
 }

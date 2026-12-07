@@ -367,17 +367,17 @@ fn list_page(records: &[String], token: Option<&str>) -> String {
 // ------------------------------------------------------------- seed + read
 
 async fn seed_source(fixture: &Fixture, endpoint: &str) -> Result<HarvestSource, BoxError> {
-    let connector = RepositoryConnector::new(
-        Ulid::generate(),
-        fixture.group_id,
-        "fixture".to_string(),
-        RepositoryConnectorKind::OaiPmh,
-        endpoint.to_string(),
-        HashMap::new(),
-        SystemTime::now(),
-        SystemTime::now(),
-        fixture.actor.user_id,
-    );
+    let connector = RepositoryConnector {
+        connector_id: Ulid::generate(),
+        group_id: fixture.group_id,
+        name: "fixture".to_string(),
+        kind: RepositoryConnectorKind::OaiPmh,
+        endpoint: endpoint.to_string(),
+        public_config: HashMap::new(),
+        created_at: SystemTime::now(),
+        updated_at: SystemTime::now(),
+        created_by: fixture.actor.user_id,
+    };
     for (key_space, key, value) in connector_writes(&connector, None)? {
         write_value(
             &fixture.context.storage_handle,
@@ -387,17 +387,22 @@ async fn seed_source(fixture: &Fixture, endpoint: &str) -> Result<HarvestSource,
         )
         .await?;
     }
-    let source = HarvestSource::new(
-        Ulid::generate(),
-        fixture.group_id,
-        connector.connector_id,
-        NAMESPACE.to_string(),
-        PREFIX.to_string(),
-        HarvestSelector::default(),
-        None,
-        SystemTime::now(),
-        fixture.actor.user_id,
-    );
+    let now = SystemTime::now();
+    let source = HarvestSource {
+        source_id: Ulid::generate(),
+        group_id: fixture.group_id,
+        connector_id: connector.connector_id,
+        namespace: NAMESPACE.to_string(),
+        target_prefix: PREFIX.to_string(),
+        selector: HarvestSelector::default(),
+        schedule_interval_ms: None,
+        granularity: None,
+        cursor: None,
+        created_at: now,
+        updated_at: now,
+        created_by: fixture.actor.user_id,
+        last_job: None,
+    };
     expect_write(
         fixture
             .context
@@ -816,28 +821,33 @@ async fn groups_separate_provenance() -> Result<(), BoxError> {
     let first = seed_source(&fixture, &provider.endpoint).await?;
     let other_group = Ulid::generate();
     seed_auth(&fixture.context.storage_handle, &fixture.actor, other_group).await?;
-    let second = HarvestSource::new(
-        Ulid::generate(),
-        other_group,
-        first.connector_id,
-        NAMESPACE.to_string(),
-        PREFIX.to_string(),
-        HarvestSelector::default(),
-        None,
-        SystemTime::now(),
-        fixture.actor.user_id,
-    );
-    let mut connector_for_second = RepositoryConnector::new(
-        first.connector_id,
-        other_group,
-        "fixture".to_string(),
-        RepositoryConnectorKind::OaiPmh,
-        provider.endpoint.clone(),
-        HashMap::new(),
-        SystemTime::now(),
-        SystemTime::now(),
-        fixture.actor.user_id,
-    );
+    let now = SystemTime::now();
+    let second = HarvestSource {
+        source_id: Ulid::generate(),
+        group_id: other_group,
+        connector_id: first.connector_id,
+        namespace: NAMESPACE.to_string(),
+        target_prefix: PREFIX.to_string(),
+        selector: HarvestSelector::default(),
+        schedule_interval_ms: None,
+        granularity: None,
+        cursor: None,
+        created_at: now,
+        updated_at: now,
+        created_by: fixture.actor.user_id,
+        last_job: None,
+    };
+    let mut connector_for_second = RepositoryConnector {
+        connector_id: first.connector_id,
+        group_id: other_group,
+        name: "fixture".to_string(),
+        kind: RepositoryConnectorKind::OaiPmh,
+        endpoint: provider.endpoint.clone(),
+        public_config: HashMap::new(),
+        created_at: SystemTime::now(),
+        updated_at: SystemTime::now(),
+        created_by: fixture.actor.user_id,
+    };
     connector_for_second.connector_id = first.connector_id;
     for (key_space, key, value) in connector_writes(&connector_for_second, None)? {
         write_value(

@@ -77,7 +77,6 @@ mod pure_tests {
                 ("root".to_string(), "/datasets".to_string()),
             ]),
             SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
             Default::default(),
         )
     }
