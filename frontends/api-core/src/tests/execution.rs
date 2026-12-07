@@ -13,15 +13,15 @@ use aruna_storage::storage::memory::MemoryStorage;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-pub(crate) fn realm() -> RealmId {
+pub fn realm() -> RealmId {
     RealmId([1u8; 32])
 }
 
-pub(crate) fn node_id() -> NodeId {
+pub fn node_id() -> NodeId {
     iroh::SecretKey::from_bytes(&[7u8; 32]).public()
 }
 
-pub(crate) fn auth_for(user_id: UserId) -> Option<AuthContext> {
+pub fn auth_for(user_id: UserId) -> Option<AuthContext> {
     Some(AuthContext {
         user_id,
         realm_id: realm(),
@@ -31,12 +31,12 @@ pub(crate) fn auth_for(user_id: UserId) -> Option<AuthContext> {
 }
 
 /// A user node state on a fresh store.
-pub(crate) async fn build_state() -> (TempDir, Arc<ServerState>) {
+pub async fn build_state() -> (TempDir, Arc<ServerState>) {
     node_state(NodeCapabilities::user_node(realm()).unwrap()).await
 }
 
 /// A management node state on a fresh store.
-pub(crate) async fn management_state() -> (TempDir, Arc<ServerState>) {
+pub async fn management_state() -> (TempDir, Arc<ServerState>) {
     let signing_key = aruna_core::keys::generate_signing_key();
     node_state(NodeCapabilities::management_node(signing_key).unwrap()).await
 }

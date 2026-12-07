@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use ulid::Ulid;
 
-pub(crate) async fn setup_state() -> (TempDir, ServerState, AuthContext) {
+pub async fn setup_state() -> (TempDir, ServerState, AuthContext) {
     let (dir, storage) = test_storage();
     let realm_id = RealmId::from_bytes([3; 32]);
     let user_id = UserId::local(Ulid::from_bytes([4; 16]), realm_id);
@@ -34,7 +34,7 @@ pub(crate) async fn setup_state() -> (TempDir, ServerState, AuthContext) {
     (dir, state, auth)
 }
 
-pub(crate) async fn spawn_mock(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+pub async fn spawn_mock(router: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

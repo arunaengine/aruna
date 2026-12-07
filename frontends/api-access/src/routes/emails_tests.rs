@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::access_errors::setting_error;
 use crate::auth::UnrestrictedAuth;
 use crate::tests::routes::{test_state, test_storage};
 use aruna_core::document::DocumentTarget;
@@ -18,6 +19,7 @@ use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNo
 use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::{EMAIL_HASH_ATTRIBUTE, email_hash};
+use aruna_ops_work::notifications::setting_rows::SettingError;
 use aruna_runner::testing::test_context;
 use ed25519_dalek::SigningKey;
 use tempfile::TempDir;

@@ -12,16 +12,16 @@ use super::{
 use crate::auth::extract;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::ServerError;
-use crate::openapi::ApiDoc;
-use crate::routes::federation::{
-    AcceptedRealmsSetting, RealmFederation, RegistrationSetting, get_realm_federation,
-    set_realm_federation,
-};
 use crate::routes::node_names::{NodeNameRequest, name_own_device, name_realm_node};
 use crate::routes::promotion::promote_server_node;
 use crate::server::state::ServerState;
 use crate::tests::routes::{test_state, test_storage};
 use crate::tests::users::foreign_auth;
+use aruna_api::openapi::ApiDoc;
+use aruna_api::routes::federation::{
+    AcceptedRealmsSetting, RealmFederation, RegistrationSetting, get_realm_federation,
+    set_realm_federation,
+};
 use aruna_core::effects::StorageEffect;
 use aruna_core::errors::StorageError;
 use aruna_core::events::{Event, StorageEvent};
@@ -1086,7 +1086,7 @@ async fn placement_rejects_invalid() {
 #[tokio::test]
 async fn placement_route_registered() {
     let (state, _realm_id, _admin, _tempdir) = setup_management_state().await;
-    let response = crate::routes::rest_router(state)
+    let response = aruna_api::routes::rest_router(state)
         .oneshot(
             axum::http::Request::builder()
                 .uri("/system/realm/placement")

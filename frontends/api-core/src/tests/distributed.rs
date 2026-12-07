@@ -48,13 +48,13 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 /// The secret of the fixture node, which publishes the set and is member 1.
-pub(crate) const LOCAL: [u8; 32] = [11; 32];
+pub const LOCAL: [u8; 32] = [11; 32];
 /// The peer that is member 2 and coordinates every key from `m` on.
-pub(crate) const PEER: [u8; 32] = [12; 32];
+pub const PEER: [u8; 32] = [12; 32];
 /// The incarnation both members are admitted with.
 const INCARNATION: u128 = 5;
 
-pub(crate) fn node_id(seed: [u8; 32]) -> NodeId {
+pub fn node_id(seed: [u8; 32]) -> NodeId {
     iroh::SecretKey::from_bytes(&seed).public()
 }
 
@@ -63,20 +63,20 @@ fn member(seed: u8) -> Ulid {
 }
 
 /// The ordinary local bucket of the fixture's group.
-pub(crate) const BUCKET: &str = "routed";
+pub const BUCKET: &str = "routed";
 
 /// A node with blob and metadata planes and the `LOCAL` key, a group owned by `owner` and its
 /// bucket.
-pub(crate) struct Node {
+pub struct Node {
     _dir: TempDir,
-    pub(crate) state: Arc<ServerState>,
-    pub(crate) owner: AuthContext,
+    pub state: Arc<ServerState>,
+    pub owner: AuthContext,
     /// A realm user with no grant in the group.
-    pub(crate) stranger: AuthContext,
-    pub(crate) group_id: Ulid,
+    pub stranger: AuthContext,
+    pub group_id: Ulid,
 }
 
-pub(crate) async fn node_state() -> Node {
+pub async fn node_state() -> Node {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let storage = MemoryStorage::open();
@@ -178,7 +178,7 @@ pub(crate) async fn node_state() -> Node {
 }
 
 /// Writes a link at `key` to a target in a group the owner cannot read.
-pub(crate) async fn hidden_link(node: &Node, key: &str) {
+pub async fn hidden_link(node: &Node, key: &str) {
     use aruna_core::structs::storage::link::LinkTarget;
     use aruna_core::structs::storage::replication::VersionedObjectArn;
     use aruna_ops_data::s3::object::reference::{ReferenceWrite, WriteReferenceOperation};
@@ -224,7 +224,7 @@ pub(crate) async fn hidden_link(node: &Node, key: &str) {
     .unwrap();
 }
 
-pub(crate) fn bucket_info(group_id: Ulid, distribution: Option<DistributionBinding>) -> BucketInfo {
+pub fn bucket_info(group_id: Ulid, distribution: Option<DistributionBinding>) -> BucketInfo {
     BucketInfo {
         group_id,
         created_at: std::time::SystemTime::UNIX_EPOCH,
@@ -239,7 +239,7 @@ pub(crate) fn bucket_info(group_id: Ulid, distribution: Option<DistributionBindi
 }
 
 /// Stores the placement subject of the local node, so placement may choose it.
-pub(crate) async fn advertise(node: &Node) {
+pub async fn advertise(node: &Node) {
     let record = NodeSubjectRecord::seed(PlacementSubject {
         node_id: node_id(LOCAL),
         generation: 1,
@@ -253,7 +253,7 @@ pub(crate) async fn advertise(node: &Node) {
     write(&node.state, NODE_SUBJECT_KEYSPACE, key, value).await;
 }
 
-pub(crate) async fn write(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+pub async fn write(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
     let write = StorageEffect::Write {
         key_space: key_space.to_string(),
         key: key.into(),
@@ -331,7 +331,7 @@ fn record(state: &ServerState, owner_group: Ulid, bucket: &str, split: Split) ->
 }
 
 /// Splits `bucket` into two shards: this node coordinates keys below `m`, the peer the rest.
-pub(crate) async fn distribute(
+pub async fn distribute(
     state: &ServerState,
     owner_group: Ulid,
     bucket: &str,
@@ -340,7 +340,7 @@ pub(crate) async fn distribute(
 }
 
 /// Makes `bucket` one range the peer coordinates, which this node keeps a copy of.
-pub(crate) async fn replicate(
+pub async fn replicate(
     state: &ServerState,
     owner_group: Ulid,
     bucket: &str,
@@ -349,11 +349,7 @@ pub(crate) async fn replicate(
 }
 
 /// Makes `bucket` one range this node coordinates, which the peer keeps a copy of.
-pub(crate) async fn mirror(
-    state: &ServerState,
-    owner_group: Ulid,
-    bucket: &str,
-) -> DistributionSnapshot {
+pub async fn mirror(state: &ServerState, owner_group: Ulid, bucket: &str) -> DistributionSnapshot {
     install(state, owner_group, bucket, Split::LocalOnly).await
 }
 
@@ -412,16 +408,12 @@ async fn install(
 }
 
 /// Publishes `api` as the api url of `node_id` in its node info document.
-pub(crate) async fn publish_api(state: &ServerState, node_id: NodeId, api: &str) {
+pub async fn publish_api(state: &ServerState, node_id: NodeId, api: &str) {
     publish_urls(state, node_id, (api, None)).await;
 }
 
 /// Publishes the api and S3 urls of `node_id` in its node info document.
-pub(crate) async fn publish_urls(
-    state: &ServerState,
-    node_id: NodeId,
-    (api, s3): (&str, Option<&str>),
-) {
+pub async fn publish_urls(state: &ServerState, node_id: NodeId, (api, s3): (&str, Option<&str>)) {
     let document = NodeInfoDocument {
         node_id,
         executors: Vec::new(),
@@ -454,9 +446,9 @@ pub(crate) async fn publish_urls(
 }
 
 /// A peer api that answers every request with one status and body and records the paths.
-pub(crate) struct MockPeer {
-    pub(crate) url: String,
-    pub(crate) paths: Arc<Mutex<Vec<String>>>,
+pub struct MockPeer {
+    pub url: String,
+    pub paths: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -466,7 +458,7 @@ impl Drop for MockPeer {
     }
 }
 
-pub(crate) async fn mock_peer(status: StatusCode, body: &str) -> MockPeer {
+pub async fn mock_peer(status: StatusCode, body: &str) -> MockPeer {
     let paths = Arc::new(Mutex::new(Vec::new()));
     let seen = paths.clone();
     let body = body.to_string();
@@ -483,11 +475,11 @@ pub(crate) async fn mock_peer(status: StatusCode, body: &str) -> MockPeer {
 }
 
 /// An api url nothing can connect to: port 0 is never a listening port.
-pub(crate) const CLOSED_API: &str = "http://127.0.0.1:0";
+pub const CLOSED_API: &str = "http://127.0.0.1:0";
 
 /// Makes the peer a realm peer with a fresh heartbeat and free download slots, so it can be
 /// chosen to serve downloads.
-pub(crate) async fn peer_heartbeat(state: &ServerState) {
+pub async fn peer_heartbeat(state: &ServerState) {
     let net = state.get_ctx().net_handle.clone().unwrap();
     net.reload_realm_peers().await.unwrap();
     let now = aruna_clock::unix_timestamp_millis();
@@ -521,7 +513,7 @@ pub(crate) async fn peer_heartbeat(state: &ServerState) {
 
 /// A bearer token of `auth`'s user whose claims parse; nothing in these tests checks its
 /// signature.
-pub(crate) fn unsigned_token(auth: &AuthContext) -> String {
+pub fn unsigned_token(auth: &AuthContext) -> String {
     use base64::Engine;
     let now = aruna_clock::unix_timestamp_secs();
     let claims = TokenClaims {
