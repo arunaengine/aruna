@@ -155,6 +155,7 @@ jobs:
           ARUNA_OPENAPI_ARTIFACT: ${{ github.workspace }}/target/openapi.json
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
           LLVM_PROFILE_FILE: /dev/null
+          RUST_MIN_STACK: 8388608
         run: >-
           cargo nextest run -p aruna-api -p aruna -p aruna-doctor
           --lib --bins --tests --all-features --locked
