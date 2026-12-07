@@ -65,6 +65,7 @@ s3s = { workspace = true }
 
 [dev-dependencies]
 aruna-api = { workspace = true }
+aruna-test-harness = { workspace = true }
 aruna-core = { workspace = true, features = ["test-hooks"] }
 iroh = { workspace = true }
 aruna-rdf-graph = { workspace = true }

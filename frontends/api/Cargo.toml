@@ -40,6 +40,7 @@ tower-http = { workspace = true }
 tower = { workspace = true }
 
 [dev-dependencies]
+aruna-api-core = { workspace = true, features = ["test-hooks"] }
 aruna-api-storage = { workspace = true, features = ["test-hooks"] }
 aruna-api-work = { workspace = true, features = ["test-hooks"] }
 aruna-api-s3 = { workspace = true, features = ["test-hooks"] }
