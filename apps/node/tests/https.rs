@@ -12,7 +12,7 @@ use aruna_api::cors::CorsConfig;
 use aruna_api::https::HostCheck;
 use aruna_api::https::certificate::CertificateStore;
 use aruna_api::https::listener::{CombinedListener, HttpsHandle, RoutedListener};
-use aruna_api::s3::server::{S3Server, S3ServerHandle};
+use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_core::listener::{HostRoute, HostRoutes};
 use aruna_scheduler::shutdown::Shutdown;
 use aws_sdk_s3::Client as S3Client;
@@ -139,11 +139,13 @@ async fn tls_s3(
         plain_address.to_string().as_str(),
         domain,
         context,
-        realm_id,
-        node_id,
-        encryption_key,
-        Default::default(),
-        CorsConfig::default(),
+        S3Settings {
+            realm_id,
+            node_id,
+            encryption_key,
+            rocrate_limits: Default::default(),
+            cors: CorsConfig::default(),
+        },
         Arc::new(aruna_core::metrics::NodeMetrics::new()),
     )
     .await?;

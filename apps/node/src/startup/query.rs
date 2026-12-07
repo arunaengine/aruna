@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use aruna_api::cors::CorsConfig;
 use aruna_api::s3::query_keys::QueryKeys;
-use aruna_api::s3::server::{S3Server, S3ServerHandle};
+use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_config::Config;
 use aruna_core::metrics::NodeMetrics;
 use aruna_runner::driver::DriverContext;
@@ -46,13 +46,15 @@ pub async fn serve(
         &address.to_string(),
         "localhost",
         driver_ctx,
-        config.realm_id,
-        config.node_id,
-        aruna_core::credential_encryption::CredentialEncryptionKey::derive(
-            &config.node_state.net_secret_key,
-        ),
-        config.rocrate_limits.clone(),
-        CorsConfig::new(Vec::new()),
+        S3Settings {
+            realm_id: config.realm_id,
+            node_id: config.node_id,
+            encryption_key: aruna_core::credential_encryption::CredentialEncryptionKey::derive(
+                &config.node_state.net_secret_key,
+            ),
+            rocrate_limits: config.rocrate_limits.clone(),
+            cors: CorsConfig::new(Vec::new()),
+        },
         metrics,
     )
     .await?

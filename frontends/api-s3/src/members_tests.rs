@@ -42,7 +42,7 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::s3::server::{S3Server, S3ServerHandle};
+use crate::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use crate::s3::service::ArunaS3Service;
 use crate::tests::routes::{seed_group_docs, seed_realm_auth, write_doc};
 use aruna_api_core::cors::CorsConfig;
@@ -309,11 +309,13 @@ pub async fn members(count: u8, boundaries: &[&str], replicas: usize) -> Members
             "127.0.0.1:0",
             format!("127.0.0.1:{port}"),
             node.context.clone(),
-            realm_id,
-            node.secret.public(),
-            CredentialEncryptionKey::random(),
-            RoCrateLimits::default(),
-            CorsConfig::default(),
+            S3Settings {
+                realm_id,
+                node_id: node.secret.public(),
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: RoCrateLimits::default(),
+                cors: CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await

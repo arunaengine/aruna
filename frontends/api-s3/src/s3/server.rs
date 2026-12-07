@@ -629,23 +629,40 @@ fn sig_v2_config() -> Arc<StaticConfigProvider> {
     Arc::new(StaticConfigProvider::new(Arc::new(config)))
 }
 
+/// The node an S3 server answers for and the settings it serves with.
+pub struct S3Settings {
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub encryption_key: CredentialEncryptionKey,
+    pub rocrate_limits: RoCrateLimits,
+    pub cors: CorsConfig,
+}
+
 impl S3Server {
     #[tracing::instrument(
         level = "trace",
-        skip(address, hostname, driver_ctx, encryption_key, metrics)
+        skip(address, hostname, driver_ctx, settings, metrics),
+        fields(
+            realm_id = ?settings.realm_id,
+            node_id = ?settings.node_id,
+            rocrate_limits = ?settings.rocrate_limits,
+            cors = ?settings.cors,
+        )
     )]
-    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         address: impl Into<String> + Copy,
         hostname: impl Into<String>,
         driver_ctx: Arc<DriverContext>,
-        realm_id: RealmId,
-        node_id: NodeId,
-        encryption_key: CredentialEncryptionKey,
-        rocrate_limits: RoCrateLimits,
-        cors: CorsConfig,
+        settings: S3Settings,
         metrics: Arc<NodeMetrics>,
     ) -> Result<Self, S3ServerError> {
+        let S3Settings {
+            realm_id,
+            node_id,
+            encryption_key,
+            rocrate_limits,
+            cors,
+        } = settings;
         let aruna_service = ArunaS3Service::new(driver_ctx.clone(), realm_id, node_id)
             .await
             .with_rocrate_limits(rocrate_limits);
@@ -1571,11 +1588,13 @@ mod tests {
             "127.0.0.1:0",
             format!("localhost:{}", address.port()),
             driver_ctx,
-            RealmId([5u8; 32]),
-            iroh::SecretKey::generate().public(),
-            CredentialEncryptionKey::random(),
-            RoCrateLimits::default(),
-            CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId([5u8; 32]),
+                node_id: iroh::SecretKey::generate().public(),
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: RoCrateLimits::default(),
+                cors: CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await
@@ -1638,11 +1657,13 @@ mod tests {
             "127.0.0.1:0",
             format!("localhost:{}", address.port()),
             driver_ctx,
-            RealmId([6u8; 32]),
-            iroh::SecretKey::generate().public(),
-            CredentialEncryptionKey::random(),
-            RoCrateLimits::default(),
-            CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId([6u8; 32]),
+                node_id: iroh::SecretKey::generate().public(),
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: RoCrateLimits::default(),
+                cors: CorsConfig::default(),
+            },
             metrics.clone(),
         )
         .await
@@ -1699,11 +1720,13 @@ mod tests {
             "127.0.0.1:0",
             "localhost".to_string(),
             driver_ctx,
-            RealmId([9u8; 32]),
-            node_id,
-            CredentialEncryptionKey::random(),
-            Default::default(),
-            crate::cors::CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId([9u8; 32]),
+                node_id,
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: Default::default(),
+                cors: crate::cors::CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await
@@ -1764,11 +1787,13 @@ mod tests {
             "127.0.0.1:0",
             "localhost".to_string(),
             driver_ctx,
-            RealmId([0x56; 32]),
-            node_id,
-            CredentialEncryptionKey::random(),
-            Default::default(),
-            crate::cors::CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId([0x56; 32]),
+                node_id,
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: Default::default(),
+                cors: crate::cors::CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await
@@ -1827,11 +1852,13 @@ mod tests {
             "127.0.0.1:0",
             "localhost".to_string(),
             driver_ctx,
-            RealmId([0x57; 32]),
-            node_id,
-            CredentialEncryptionKey::random(),
-            Default::default(),
-            crate::cors::CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId([0x57; 32]),
+                node_id,
+                encryption_key: CredentialEncryptionKey::random(),
+                rocrate_limits: Default::default(),
+                cors: crate::cors::CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await

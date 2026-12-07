@@ -8,7 +8,7 @@ use aruna_api::auth::OidcValidator;
 use aruna_api::cors::CorsConfig;
 use aruna_api::csp::PortalCspConfig;
 use aruna_api::https::listener::{CombinedListener, HttpsHandle};
-use aruna_api::s3::server::{S3Server, S3ServerHandle};
+use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_api::server::state::ServerState;
 use aruna_api::server::{Server, ServerConfig};
 use aruna_core::device_wipe::DeviceWipe;
@@ -200,11 +200,13 @@ async fn bind_session_s3(
         &address.to_string(),
         s3_host,
         driver_ctx,
-        session.realm_id,
-        session.node_id,
-        session.key,
-        session.rocrate_limits,
-        cors,
+        S3Settings {
+            realm_id: session.realm_id,
+            node_id: session.node_id,
+            encryption_key: session.key,
+            rocrate_limits: session.rocrate_limits,
+            cors,
+        },
         metrics,
     )
     .await
@@ -482,13 +484,16 @@ impl StartedListeners {
                 s3_address,
                 s3_host,
                 driver_ctx,
-                config.realm_id,
-                config.node_id,
-                aruna_core::credential_encryption::CredentialEncryptionKey::derive(
-                    &config.node_state.net_secret_key,
-                ),
-                config.rocrate_limits.clone(),
-                cors,
+                S3Settings {
+                    realm_id: config.realm_id,
+                    node_id: config.node_id,
+                    encryption_key:
+                        aruna_core::credential_encryption::CredentialEncryptionKey::derive(
+                            &config.node_state.net_secret_key,
+                        ),
+                    rocrate_limits: config.rocrate_limits.clone(),
+                    cors,
+                },
                 metrics,
             )
             .await?
