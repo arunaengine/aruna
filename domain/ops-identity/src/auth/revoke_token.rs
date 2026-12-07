@@ -763,15 +763,18 @@ mod tests {
             realm_id: actor.realm_id,
         };
         let mut state = AdminDocumentState::new(target);
+        // A kept index makes seeding linear; a plain apply rebuilds it for every revocation.
+        let mut revocations = state.revocation_index(state.revocation_floor);
         for index in 0..count {
             state
-                .apply_operation(
+                .apply_revocation_operation(
                     actor,
                     AdminDocumentOperation::ConfigTokenRevoked {
                         token_hash: bearer_token_hash(&format!("seed-token-{index}")),
                         expires_at: 2_000,
                         token_owner,
                     },
+                    &mut revocations,
                     ulid::Ulid::generate(),
                 )
                 .unwrap();
