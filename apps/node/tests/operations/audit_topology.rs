@@ -5,6 +5,7 @@
 use crate::topology;
 
 use crate::metadata_calls::list_audit;
+use aruna_core::audit::AuditPageRequest;
 use aruna_core::metadata::api::CreateDocumentPayload;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::audit::{
@@ -208,16 +209,18 @@ async fn fan_out(
                 FAN_OUT_DEADLINE,
                 drive(
                     ListAuditOperation::new(
-                        realm.realm_id,
+                        AuditPageRequest {
+                            auth_token: Some(realm.bearer_token()),
+                            config_digest: realm.config.digest()?,
+                            realm_id: realm.realm_id,
+                            group_id,
+                            document_id: None,
+                            start_after: None,
+                            limit: AUDIT_PAGE_LIMIT,
+                        },
                         reader.node_id(),
                         true,
-                        group_id,
-                        None,
                         peers.to_vec(),
-                        None,
-                        AUDIT_PAGE_LIMIT,
-                        Some(realm.bearer_token()),
-                        realm.config.digest()?,
                     ),
                     reader.context.as_ref(),
                 ),
