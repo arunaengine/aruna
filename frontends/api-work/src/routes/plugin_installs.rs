@@ -7,25 +7,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::plugin_installs::PluginInstall;
 use aruna_core::reducer::targets::InstallEntry;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::types::GroupId;
-use aruna_core::user::id::UserId;
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::users::service_account::group_admin_path;
-use aruna_ops_work::plugins::account::PluginAccount;
-use aruna_ops_work::plugins::grants::GrantError;
 use aruna_ops_work::plugins::install::{
     InstallCaller, InstallError, InstallPrepared, InstallRequest, PrepareInstall, Summary,
     installed_summary, pick_version, prepared_summary, read_manifest,
 };
 use aruna_ops_work::plugins::lifecycle::{RemoveConflicted, RemoveInstall};
 use aruna_ops_work::plugins::receiver::lost_reason;
-use aruna_ops_work::plugins::records::{ReadEntry, RecordError};
+use aruna_ops_work::plugins::records::ReadEntry;
 use aruna_runner::driver::{DriverContext, drive};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -634,65 +630,6 @@ fn view_in(config: &RealmConfigDocument, install: PluginInstall) -> InstallView 
     }
 }
 
-impl From<InstallError> for ServerError {
-    fn from(error: InstallError) -> Self {
-        let message = error.to_string();
-        match error {
-            InstallError::Unauthorized | InstallError::NotHeld(_) => ServerError::Forbidden,
-            InstallError::NotPublished | InstallError::NotFound => ServerError::NotFound,
-            InstallError::Grant(GrantError::Unsupported(_))
-            | InstallError::Grant(_)
-            | InstallError::Setting(_)
-            | InstallError::Binding(_) => ServerError::BadRequestReason(message),
-            InstallError::Changed | InstallError::State(_) | InstallError::Step { .. } => {
-                ServerError::Conflict(message)
-            }
-            InstallError::Record(RecordError::Unauthorized | RecordError::NotManagementNode) => {
-                ServerError::Forbidden
-            }
-            InstallError::Record(
-                RecordError::Stale(_)
-                | RecordError::Retired
-                | RecordError::Unproven
-                | RecordError::StorageError(StorageError::TransactionConflict),
-            ) => ServerError::Conflict(message),
-            InstallError::Unavailable(_) => ServerError::ServiceUnavailableReason(message),
-            InstallError::Manifest(_) | InstallError::Record(_) => {
-                ServerError::InternalError(message.into())
-            }
-        }
-    }
-}
-
-/// Refuses member, role, admin and token changes of a plugin account; its install manages it.
-pub(crate) async fn refuse_plugin_account(
-    state: &ServerState,
-    user_id: UserId,
-) -> ServerResult<()> {
-    match drive(PluginAccount(user_id), &state.get_ctx()).await {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(ServerError::Conflict(
-            "the account acts for a plugin install; change the install instead".into(),
-        )),
-        Err(error) => Err(ServerError::InternalError(error.0.into())),
-    }
-}
-
-/// Refuses deleting the role a plugin install computed for its account.
-pub(crate) async fn refuse_plugin_role(state: &ServerState, role_id: Ulid) -> ServerResult<()> {
-    let config = load_config(state).await?;
-    match config
-        .installs
-        .iter()
-        .any(|install| install.role_id == role_id)
-    {
-        false => Ok(()),
-        true => Err(ServerError::Conflict(
-            "the role belongs to a plugin install; change its grants instead".into(),
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -706,6 +643,7 @@ mod tests {
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::identity::auth::{NodeCapabilities, PathRestriction};
     use aruna_core::structs::identity::realm::RealmId;
+    use aruna_core::user::id::UserId;
     use aruna_runner::testing::test_context;
 
     /// A state with one active install whose manifest declares a secret slot, and a session of

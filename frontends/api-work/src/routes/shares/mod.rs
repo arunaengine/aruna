@@ -3,6 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+pub(crate) use crate::download::rfc3339;
 use crate::routes::inventory::InventoryQuery;
 use std::sync::Arc;
 
@@ -209,12 +210,6 @@ pub struct ShareLogQuery {
     pub after: Option<String>,
     /// Entries per page, 1 to 1000; defaults to 100.
     pub limit: Option<usize>,
-}
-
-pub(crate) fn rfc3339(secs: u64) -> String {
-    DateTime::<Utc>::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 pub(crate) fn share_info(link: &ShareLink, uses: ShareUses, now: u64) -> ShareInfo {

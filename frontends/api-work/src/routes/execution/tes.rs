@@ -2317,8 +2317,8 @@ fn tes_json_response<T: Serialize>(status: StatusCode, value: T) -> Response {
     response
 }
 
-#[cfg(test)]
-pub(crate) fn cancel_response() -> Response {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn cancel_response() -> Response {
     tes_json_response(StatusCode::OK, TesCancelResponse {})
 }
 

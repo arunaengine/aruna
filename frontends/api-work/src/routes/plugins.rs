@@ -4,18 +4,13 @@
 
 use std::sync::Arc;
 
-use aruna_core::errors::StorageError;
-use aruna_core::plugins::{MAX_ARTIFACT, MemoryPermit, PublishedPlugin};
-use aruna_core::structs::identity::auth::{AuthContext, Permission};
-use aruna_core::structs::placement::policy::document::policy_admin_path;
+use aruna_core::plugins::{MAX_ARTIFACT, PublishedPlugin};
+use aruna_core::structs::identity::auth::AuthContext;
 use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_work::plugins::artifacts::ArtifactError;
-use aruna_ops_work::plugins::copies::ReserveMemory;
-use aruna_ops_work::plugins::publish::{EntryError, PublishError, PublishPlugin};
+use aruna_ops_work::plugins::publish::PublishPlugin;
 use aruna_runner::driver::drive;
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -23,9 +18,9 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 use crate::auth::RealmAuth;
-use crate::auth::{ensure_permission, require_unrestricted_auth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::actor;
+use crate::routes::management_relay::read_upload;
 use crate::server::state::ServerState;
 
 const DEFAULT_LIMIT: usize = 100;
@@ -145,39 +140,6 @@ pub async fn publish(
     Ok((StatusCode::CREATED, Json(published.into())))
 }
 
-/// Reads an artifact upload only after the caller may publish and this node reserved memory for
-/// it; the permit is held until the caller drops it, also when the request is cancelled.
-pub(crate) async fn read_upload(
-    state: &ServerState,
-    auth: Option<AuthContext>,
-    request: Request,
-) -> ServerResult<(AuthContext, Bytes, MemoryPermit)> {
-    let auth = require_unrestricted_auth(state, auth)?;
-    // Request policies live at this boundary; the operation only checks roles.
-    let path = policy_admin_path(state.get_realm_id());
-    ensure_permission(state, &auth, path, Permission::WRITE).await?;
-    let too_large =
-        || ServerError::PayloadTooLarge(format!("the artifact exceeds {} MiB", MAX_ARTIFACT >> 20));
-    let declared = (request.headers().get(header::CONTENT_LENGTH))
-        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok());
-    if declared.is_some_and(|length| length > MAX_ARTIFACT) {
-        return Err(too_large());
-    }
-    let busy = || {
-        ServerError::ServiceUnavailableReason(
-            "artifact uploads use this node's memory; retry later".into(),
-        )
-    };
-    let reserve = ReserveMemory::new(declared.unwrap_or(MAX_ARTIFACT) as u64);
-    let reserved = drive(reserve, state.get_ctx().as_ref()).await;
-    let memory = reserved.ok().flatten().ok_or_else(busy)?;
-    let limit = declared.unwrap_or(MAX_ARTIFACT);
-    let body = axum::body::to_bytes(request.into_body(), limit)
-        .await
-        .map_err(|_| too_large())?;
-    Ok((auth, body, memory))
-}
-
 #[utoipa::path(
     get,
     path = "/plugins",
@@ -247,35 +209,6 @@ fn page(plugins: Vec<PublishedPlugin>, query: &PluginQuery, limit: usize) -> Plu
     }
 }
 
-impl From<PublishError> for ServerError {
-    fn from(error: PublishError) -> Self {
-        match error {
-            PublishError::TooLarge => ServerError::PayloadTooLarge(error.to_string()),
-            PublishError::Invalid(_) => ServerError::BadRequestReason(error.to_string()),
-            PublishError::Unauthorized | PublishError::NotManagementNode => ServerError::Forbidden,
-            PublishError::VersionTaken(_) | PublishError::Entry(EntryError::VersionTaken(_)) => {
-                ServerError::Conflict(error.to_string())
-            }
-            PublishError::Entry(EntryError::StorageError(StorageError::TransactionConflict)) => {
-                ServerError::config_conflict()
-            }
-            PublishError::Entry(EntryError::Unauthorized | EntryError::NotManagementNode) => {
-                ServerError::Forbidden
-            }
-            PublishError::TooFewCopies { .. }
-            | PublishError::Entry(EntryError::TooFewCopies { .. })
-            | PublishError::Artifact(ArtifactError::Busy)
-            | PublishError::Unavailable(_) => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            PublishError::Artifact(ArtifactError::Unavailable(_)) => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +218,7 @@ mod tests {
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::user::id::UserId;
     use aruna_runner::testing::test_context;
+    use axum::body::Bytes;
     use ulid::Ulid;
 
     /// An upload whose body fails the test as soon as anything reads it.

@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::download::range_request;
 use crate::job_service::{
     cancel_job_routed, delete_owned_run, list_owned_jobs, read_artifact_routed, read_job_routed,
     read_report_routed, resolve_job_owner,
@@ -18,10 +19,9 @@ use aruna_core::node::state::ReadInfoOperation;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::identity::{JobId, SYSTEM_ENTRY_PREFIX};
 use aruna_core::structs::execution::job::input::{
-    CompositionError, ExportReportRow, ImportReportRow, JobPayload, WORKFLOW_RUN_TAG,
+    ExportReportRow, ImportReportRow, JobPayload, WORKFLOW_RUN_TAG,
 };
 use aruna_core::structs::identity::auth::AuthContext;
-use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_ops_work::jobs::REPORT_MAX_ROWS;
 use aruna_ops_work::jobs::command::{
     CollisionPolicy as CommandCollisionPolicy, ExecutionInput, ExecutionOutput,
@@ -32,13 +32,12 @@ use aruna_ops_work::jobs::export::grant::AdmitGrantOperation;
 use aruna_ops_work::jobs::job::artifacts::{ArtifactLookup, OwnedArtifact};
 use aruna_ops_work::jobs::job::cancel::RoutedCancelOutcome;
 use aruna_ops_work::jobs::job::reports::JobReportLookup;
-use aruna_ops_work::jobs::local_run::LocalExecutionError;
 use aruna_ops_work::jobs::store::RunDelete;
 use aruna_runner::driver::drive;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -480,53 +479,6 @@ fn encode_report_cursor(
         .transpose()
 }
 
-impl From<aruna_core::job_request::SubmitJobError> for ServerError {
-    fn from(error: aruna_core::job_request::SubmitJobError) -> Self {
-        use aruna_core::job_request::SubmitJobError;
-        match error {
-            SubmitJobError::JobPlanConflict { existing_job_id } => ServerError::JobPlanConflict(
-                format!("idempotency key already bound to job {existing_job_id}"),
-            ),
-            SubmitJobError::ActiveJobLimit { limit } => {
-                ServerError::Conflict(format!("active job limit of {limit} reached"))
-            }
-            SubmitJobError::InvalidWorkspace(reason) => ServerError::BadRequestMessage(reason),
-            SubmitJobError::TooManyOutputs { limit } => {
-                ServerError::BadRequestMessage(format!("a job may declare at most {limit} outputs"))
-            }
-            SubmitJobError::Composition(CompositionError::KeyConflict(key)) => {
-                ServerError::Conflict(format!("composition key conflict on {key}"))
-            }
-            SubmitJobError::Composition(other) => ServerError::BadRequestMessage(other.to_string()),
-            SubmitJobError::ClockHealth(_) => {
-                ServerError::ServiceUnavailableReason("structured_id_clock_unhealthy".to_string())
-            }
-            SubmitJobError::PlacementUnavailable(_) => {
-                ServerError::ServiceUnavailableReason("job_placement_unavailable".to_string())
-            }
-            SubmitJobError::QuotaDenied(denied) => ServerError::ComputeQuotaDenied(denied),
-            SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_) => {
-                ServerError::Forbidden
-            }
-            running @ SubmitJobError::SourceRunning => ServerError::Conflict(running.to_string()),
-            moving @ SubmitJobError::RangeMoving(_) => {
-                ServerError::ServiceUnavailableReason(moving.to_string())
-            }
-            SubmitJobError::Upload(error) => {
-                use aruna_core::job_request::UploadClaimError;
-                match error {
-                    UploadClaimError::NotFound => ServerError::NotFound,
-                    UploadClaimError::WrongOwner => ServerError::Forbidden,
-                    UploadClaimError::Expired => ServerError::BadRequestReason(error.to_string()),
-                    UploadClaimError::AlreadyClaimed => ServerError::Conflict(error.to_string()),
-                    other => ServerError::InternalError(other.into()),
-                }
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/compute/jobs",
@@ -871,30 +823,6 @@ pub async fn submit_job(
             status_url: urls.status_url,
         }),
     ))
-}
-
-impl From<LocalExecutionError> for ServerError {
-    fn from(error: LocalExecutionError) -> Self {
-        match error {
-            LocalExecutionError::NotADevice => ServerError::BadRequestMessage(
-                "target `local` is served by a user device only".to_string(),
-            ),
-            LocalExecutionError::NotOwner => ServerError::Forbidden,
-            LocalExecutionError::Paused | LocalExecutionError::NoExecutor => {
-                ServerError::Conflict(error.to_string())
-            }
-            LocalExecutionError::Unsupported(_)
-            | LocalExecutionError::Refused(_)
-            | LocalExecutionError::InputNotLocal { .. }
-            | LocalExecutionError::InputRefused { .. } => {
-                ServerError::BadRequestMessage(error.to_string())
-            }
-            LocalExecutionError::Unavailable(_) => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            LocalExecutionError::Submit(error) => ServerError::from(error),
-        }
-    }
 }
 
 #[utoipa::path(
@@ -1367,34 +1295,6 @@ pub async fn get_job_report(
                 }),
             )
                 .into_response())
-        }
-    }
-}
-
-pub(crate) fn range_request(headers: &HeaderMap) -> Result<Option<ObjectRangeRequest>, ()> {
-    let Some(value) = headers.get(RANGE) else {
-        return Ok(None);
-    };
-    let value = value.to_str().map_err(|_| ())?;
-    let range = value.strip_prefix("bytes=").ok_or(())?;
-    if range.contains(',') {
-        return Err(());
-    }
-    let (start, end) = range.split_once('-').ok_or(())?;
-    match (start, end) {
-        ("", "") => Err(()),
-        ("", end) => end
-            .parse::<u64>()
-            .map(|length| Some(ObjectRangeRequest::Suffix { length }))
-            .map_err(|_| ()),
-        (start, "") => start
-            .parse::<u64>()
-            .map(|start| Some(ObjectRangeRequest::Start { start }))
-            .map_err(|_| ()),
-        (start, end) => {
-            let start = start.parse::<u64>().map_err(|_| ())?;
-            let end = end.parse::<u64>().map_err(|_| ())?;
-            Ok(Some(ObjectRangeRequest::StartEnd { start, end }))
         }
     }
 }

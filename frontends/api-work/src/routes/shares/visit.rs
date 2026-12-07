@@ -59,9 +59,9 @@ use crate::download::{self, AdmissionError};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::forwarded::client_ip;
 use crate::lookup::{ObjectOutput, bucket_info};
-use crate::mcp::data::store_stream;
 use crate::rate_limit::LocalKey;
 use crate::routes::storage::objects::{page_error, page_node};
+use crate::routes::storage::writes::store_stream;
 use crate::s3::service::ArunaS3Service;
 use crate::s3::service::forward::reads::delegated_caller;
 use crate::server::state::ServerState;
@@ -908,7 +908,7 @@ pub async fn upload_file(
     }
     let wanted = upload_key(&link.target, &query.name)
         .map_err(|error| ServerError::BadRequestReason(error.to_string()))?;
-    crate::s3::util::validate_object_key(&wanted)
+    crate::object_key::validate_object_key(&wanted)
         .map_err(|_| ServerError::BadRequestReason("the name is not a valid object key".into()))?;
     let (bucket, info, auth) = visit_scope(&state, &link).await?;
     drive(
