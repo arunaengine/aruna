@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use aruna_ops_identity::realm::set_compute::SetComputeError;
 
 #[test]
 fn config_round_trips() {

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::{MANAGEMENT_URL_TTL, healthy_first};
 use crate::error::{ErrorResponse, ServerError};
+use crate::routes::management_relay::{MANAGEMENT_URL_TTL, healthy_first};
 use aruna_ops_data::s3::object::member::rest::API_PREFIX;
 use aruna_ops_work::relay::management::{RELAYED_ROUTES, relay_route};
 use axum::body::to_bytes;

@@ -106,7 +106,7 @@ async fn node_reads_relay() {
     assert_eq!(named, node_id(PEER).to_string());
     assert!(
         headers
-            .get(crate::routes::storage::relay::RELAY_SET_HEADER)
+            .get(crate::routes::relay::RELAY_SET_HEADER)
             .is_none()
     );
     task.abort();

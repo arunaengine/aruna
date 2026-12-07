@@ -434,7 +434,7 @@ async fn serves_tool_catalog() {
     assert_eq!(status, StatusCode::OK, "{cmd_detail}");
     assert_eq!(cmd_detail["command"]["base"], json!(["sort"]));
     assert_eq!(cmd_detail["definition"]["command"]["base"], json!(["sort"]));
-    let openapi = serde_json::to_value(crate::routes::rest_openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::routes::rest_openapi()).unwrap();
     assert!(
         openapi["components"]["schemas"]["ToolSummary"]["properties"]["command"].is_object(),
         "ToolSummary OpenAPI schema must document command"

@@ -114,7 +114,7 @@ mod coverage {
 
     #[tokio::test]
     async fn live_namespace_blocks() {
-        use crate::mcp::data::{WriteObjectInput, store_text};
+        use crate::routes::storage::writes::{WriteObjectInput, store_text};
         use crate::tests::distributed::{bucket_info, write};
         use aruna_core::keyspaces::TABLE_BUCKET_KEYSPACE;
         use aruna_core::structs::storage::table_bucket::{TableBucket, bucket_key, namespace_key};

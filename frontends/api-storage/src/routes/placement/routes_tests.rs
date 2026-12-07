@@ -5,8 +5,8 @@
 use super::{ObjectPlacementQuery, get_object_placement};
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
-use crate::openapi::ApiDoc;
 use crate::server::state::ServerState;
+use aruna_api::openapi::ApiDoc;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::keyspaces::{
@@ -342,7 +342,7 @@ mod mint {
     use crate::auth::{RealmAuth, ValidatedBearer};
     use crate::error::ServerError;
     use crate::lookup::bucket_info;
-    use crate::mcp::data::{WriteObjectInput, store_text};
+    use crate::routes::storage::writes::{WriteObjectInput, store_text};
     use crate::tests::distributed::{
         BUCKET, Node, PEER, advertise, distribute, mock_peer, node_id, node_state, publish_api,
     };

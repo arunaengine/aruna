@@ -191,7 +191,7 @@ async fn update_needs_write() {
 
 #[test]
 fn invenio_openapi_contract() {
-    let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
     let search = "/metadata/groups/{group_id}/repositories/{connector_id}/records";
     assert!(openapi["paths"][search]["get"]["responses"]["200"].is_object());
     for path in [
@@ -258,7 +258,7 @@ fn invenio_login_private() {
             .is_none()
     );
     assert!(!format!("{request:?}").contains("author-private-token"));
-    let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
     assert_eq!(
         openapi["components"]["schemas"]["RepositoryExportRequest"]["properties"]["access_token"]["writeOnly"],
         true
@@ -1134,7 +1134,7 @@ fn upload_accepts_types() {
 
 #[test]
 fn upload_openapi_types() {
-    let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
     let content = &openapi["paths"]["/metadata/rocrate/uploads"]["post"]["requestBody"]["content"];
     assert!(content.get(ZIP_MEDIA_TYPE).is_some());
     assert!(content.get(ELN_MEDIA_TYPE).is_some());

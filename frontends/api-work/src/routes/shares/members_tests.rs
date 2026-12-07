@@ -654,7 +654,7 @@ async fn listing_peer(group: Ulid) -> (String, tokio::task::JoinHandle<()>) {
 /// Shares a dataset whose folder part lies in another member's range of a bucket in
 /// `bucket_group`, then browses and downloads that part through the link's member.
 async fn member_part(
-    test: &crate::routes::metadata::tests::TestState,
+    test: &crate::tests::metadata_state::TestState,
     bucket_group: Ulid,
 ) -> ServerResult<Vec<u8>> {
     use super::dataset::{
@@ -718,7 +718,7 @@ async fn member_part(
 // through the link's member.
 #[tokio::test]
 async fn dataset_member_folder() {
-    let test = crate::routes::metadata::tests::setup_network_state().await;
+    let test = crate::tests::metadata_state::setup_network_state().await;
     let group = test.group_id;
     assert_eq!(member_part(&test, group).await.unwrap(), b"remote");
 }
@@ -728,7 +728,7 @@ async fn dataset_member_folder() {
 #[tokio::test]
 async fn dataset_part_group() {
     use aruna_core::structs::identity::auth::Actor;
-    let test = crate::routes::metadata::tests::setup_network_state().await;
+    let test = crate::tests::metadata_state::setup_network_state().await;
     let other = Ulid::from_bytes([31; 16]);
     let actor = Actor {
         node_id: test.state.get_node_id(),
@@ -778,7 +778,7 @@ async fn dataset_global_parts() {
     use crate::tests::distributed::{PEER, distribute, node_id, publish_urls};
     use aruna_core::structs::storage::data::identity::content_id;
     use aruna_core::structs::storage::global_id::GlobalId;
-    let test = crate::routes::metadata::tests::setup_network_state().await;
+    let test = crate::tests::metadata_state::setup_network_state().await;
     let state = test.state.clone();
     let set_id = distribute(&state, test.group_id, "spire").await.set_id();
     let hash = [9; 32];
@@ -889,7 +889,7 @@ async fn content_skips_unreadable() {
     use aruna_core::structs::identity::auth::Actor;
     use aruna_core::structs::storage::data::identity::content_id;
     use aruna_core::structs::storage::distribution::statement::SetRoot;
-    let test = crate::routes::metadata::tests::setup_network_state().await;
+    let test = crate::tests::metadata_state::setup_network_state().await;
     let state = test.state.clone();
     let set_of = |owner_group| {
         let publisher = node_id(LOCAL);

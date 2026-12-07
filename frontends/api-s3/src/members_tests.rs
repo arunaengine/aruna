@@ -42,16 +42,16 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
 
-use crate::cors::CorsConfig;
 use crate::s3::server::{S3Server, S3ServerHandle};
 use crate::s3::service::ArunaS3Service;
 use crate::tests::routes::{seed_group_docs, seed_realm_auth, write_doc};
+use aruna_api_core::cors::CorsConfig;
 
 /// The bucket name every member binds to the set.
-pub(crate) const BUCKET: &str = "spire";
+pub const BUCKET: &str = "spire";
 
 /// One member node with its S3 service, called directly as a client's own node.
-pub(crate) struct Node {
+pub struct Node {
     _dir: TempDir,
     pub secret: iroh::SecretKey,
     pub context: Arc<DriverContext>,
@@ -82,7 +82,7 @@ impl Node {
 }
 
 /// A distributed bucket whose ranges, split at `boundaries`, go to the members in turn.
-pub(crate) struct Members {
+pub struct Members {
     pub realm_id: RealmId,
     pub group_id: Ulid,
     pub user: UserAccess,
@@ -251,7 +251,7 @@ fn info_document(node_id: NodeId, url: &str) -> NodeInfoDocument {
 
 /// Starts `count` members of one set split at `boundaries`, each range with `replicas` copies,
 /// every member admitted and the set active.
-pub(crate) async fn members(count: u8, boundaries: &[&str], replicas: usize) -> Members {
+pub async fn members(count: u8, boundaries: &[&str], replicas: usize) -> Members {
     let realm_id = RealmId::from_bytes([3; 32]);
     let mut started = Vec::new();
     for seed in 0..count {

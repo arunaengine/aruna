@@ -30,9 +30,9 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream as ClientStream;
 use tokio_util::sync::CancellationToken;
 
-use super::certificate::{CertificateError, CertificateStore, ReloadOutcome, check_pair};
-use super::listener::{CombinedListener, HttpsHandle, RoutedListener, serve_routers};
-use super::{HostCheck, check_host};
+use crate::https::certificate::{CertificateError, CertificateStore, ReloadOutcome, check_pair};
+use crate::https::listener::{CombinedListener, HttpsHandle, RoutedListener, serve_routers};
+use crate::https::{HostCheck, check_host};
 
 /// 2026-01-01T00:00:00Z, inside every default validity window below.
 const NOW: u64 = 1_767_225_600;
@@ -903,7 +903,7 @@ async fn redirect_once(
     if let Some(host) = host {
         request = request.header(http::header::HOST, host);
     }
-    let response = super::redirect::router(Arc::new(routes))
+    let response = crate::https::redirect::router(Arc::new(routes))
         .oneshot(request.body(Body::empty()).expect("request"))
         .await
         .expect("response");
@@ -979,7 +979,7 @@ async fn redirect_listener_stops() {
         .expect("redirect port");
     let address = listener.local_addr().expect("redirect address");
     let shutdown = CancellationToken::new();
-    let task = tokio::spawn(super::redirect::serve(
+    let task = tokio::spawn(crate::https::redirect::serve(
         listener,
         Arc::new(routes()),
         shutdown.clone(),

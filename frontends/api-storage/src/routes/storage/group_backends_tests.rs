@@ -63,7 +63,7 @@ async fn requires_group_admin() {
 
 #[tokio::test]
 async fn openapi_lists_enable() {
-    let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
 
     for path in ["enable", "reclaim/status", "buckets/{bucket}"] {
         assert!(

@@ -6,9 +6,9 @@
 use crate::auth::RealmAuth;
 use crate::metadata::model::{CreateMetadataRequest, CreateRoCrateRequest};
 use crate::routes::metadata::documents::create_metadata_document;
-use crate::routes::metadata::tests::TestState;
 use crate::tests::distributed::{bucket_info, write};
 use crate::tests::metadata_fixtures::drain_metadata_background;
+use crate::tests::metadata_state::TestState;
 use aruna_core::keyspaces::S3_BUCKET_KEYSPACE;
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -16,7 +16,7 @@ use serde_json::json;
 use ulid::Ulid;
 
 /// An ordinary bucket of the node's group.
-pub(crate) async fn store_bucket(test: &TestState, bucket: &str) {
+pub async fn store_bucket(test: &TestState, bucket: &str) {
     let info = bucket_info(test.group_id, None);
     let key = bucket.as_bytes().to_vec();
     write(
@@ -29,12 +29,12 @@ pub(crate) async fn store_bucket(test: &TestState, bucket: &str) {
 }
 
 /// A dataset at `path` whose root names `link` as a part, with the link postings written.
-pub(crate) async fn describe(test: &TestState, path: &str, public: bool, link: &str) -> Ulid {
+pub async fn describe(test: &TestState, path: &str, public: bool, link: &str) -> Ulid {
     describe_parts(test, path, public, &[(link, "Dataset")]).await
 }
 
 /// A dataset at `path` whose root names each `(id, type)` of `parts` as a part.
-pub(crate) async fn describe_parts(
+pub async fn describe_parts(
     test: &TestState,
     path: &str,
     public: bool,

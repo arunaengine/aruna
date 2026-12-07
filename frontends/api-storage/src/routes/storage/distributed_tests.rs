@@ -4,11 +4,13 @@
 
 use aruna_core::id::NodeId;
 use aruna_core::structs::storage::distribution::DistributionRevision;
+use aruna_core::structs::storage::distribution::request::PublishRefusal;
 use aruna_core::structs::storage::distribution::route::RouteError;
 use aruna_core::structs::storage::distribution::search::IndexProgress;
 use aruna_core::structs::storage::distribution::validate::DistributionError;
 use aruna_ops_data::distribution::guard::GuardError;
 use aruna_ops_data::replication::members::CopyLag;
+use aruna_ops_data::transfer::create::CreateError;
 use aruna_ops_data::transfer::status_view::{
     CopyStatus, DeletionStatus, FillProgress, FillStatus, LifecycleStatus, MemberStatus,
     RangeStatus, TransferStatus,

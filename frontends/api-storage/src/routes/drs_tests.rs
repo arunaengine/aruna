@@ -8,11 +8,11 @@ use super::{
     get_authorizations, get_object, owner_origin, parse_object_id, post_objects, raw_id,
     resolve_object, routed_deadline,
 };
-use crate::openapi::ApiDoc;
 use crate::server::state::ServerState;
 use crate::tests::routes::{
     seed_group_docs, seed_realm_auth, seed_realm_config, test_state as build_state, test_storage,
 };
+use aruna_api::openapi::ApiDoc;
 use aruna_core::effects::StorageEffect;
 use aruna_core::events::{Event, StorageEvent};
 use aruna_core::id::NodeId;
@@ -793,7 +793,7 @@ mod global {
     use super::super::*;
     use crate::auth::ValidatedBearer;
     use crate::lookup::bucket_info;
-    use crate::mcp::data::{WriteObjectInput, store_text};
+    use crate::routes::storage::writes::{WriteObjectInput, store_text};
     use crate::tests::distributed::{
         BUCKET, Node, PEER, distribute, mirror, node_id, node_state, peer_heartbeat, publish_api,
         unsigned_token,

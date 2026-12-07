@@ -17,8 +17,8 @@ use aruna_runner::driver::drive;
 
 use super::*;
 use crate::auth::RealmAuth;
-use crate::mcp::data::{WriteObjectInput, store_text};
 use crate::routes::storage::origin::{OriginParams, OriginResponse, get_origin};
+use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{BUCKET, Node, node_state};
 use axum::extract::Query;
 

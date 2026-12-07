@@ -23,6 +23,7 @@ use aruna_core::structs::execution::job::local::{
 use aruna_core::structs::identity::auth::{PathRestriction, Permission};
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
+use aruna_core::structs::storage::object_read::ObjectRangeRequest;
 use aruna_core::user::id::UserId;
 use aruna_ops_work::jobs::command::{
     ExecutionInput, ExecutionOutput, InputMode, WorkspaceMode as CommandWorkspaceMode,
@@ -33,6 +34,7 @@ use aruna_ops_work::jobs::store::job_calls::ClaimOutcome;
 use aruna_test_harness::jobs::insert_job;
 use aruna_test_harness::jobs::put_job_entry;
 use aruna_test_harness::jobs::{claim_job, complete_job, transition_to_running};
+use axum::http::header::RANGE;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use std::collections::HashMap;
@@ -600,7 +602,7 @@ fn submit_conflict_typed() {
 
 #[test]
 fn report_openapi_union() {
-    let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+    let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
     let schema = &openapi["paths"]["/compute/jobs/{job_id}/report"]["get"]["responses"]["404"]["content"]
         ["application/json"]["schema"];
     assert_eq!(
@@ -1017,7 +1019,7 @@ async fn cancel_terminal_noop() {
 
 #[test]
 fn openapi_has_jobs() {
-    let openapi = crate::openapi::ApiDoc::openapi();
+    let openapi = aruna_api::openapi::ApiDoc::openapi();
     assert!(openapi.paths.paths.contains_key("/compute/jobs"));
     assert!(openapi.paths.paths.contains_key("/compute/jobs/{job_id}"));
     assert!(

@@ -2049,7 +2049,7 @@ fn service_info_shape() {
 
 #[test]
 fn openapi_has_tes() {
-    let openapi = crate::openapi::ApiDoc::openapi();
+    let openapi = aruna_api::openapi::ApiDoc::openapi();
     assert!(
         openapi
             .paths

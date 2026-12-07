@@ -8,9 +8,9 @@ use super::{
 };
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
-use crate::openapi::ApiDoc;
 use crate::server::state::ServerState;
 use crate::tests::routes::write_fixture;
+use aruna_api::openapi::ApiDoc;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, REALM_CONFIG_KEYSPACE, S3_BUCKET_KEYSPACE};
 use aruna_core::replication_protocol::{CopyCompliance, LocationCopyStorage, LocationSummary};
 use aruna_core::request_policy::{PolicyKind, RequestPolicy};

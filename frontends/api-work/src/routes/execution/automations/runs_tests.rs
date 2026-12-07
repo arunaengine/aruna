@@ -24,8 +24,8 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::route_tests::Harness;
-use crate::mcp::{JsonPayload, McpServer, automations as mcp_auto, caller};
 use crate::tests::routes::write_doc;
+use aruna_api::mcp::{JsonPayload, McpServer, automations as mcp_auto, caller};
 
 #[tokio::test]
 async fn runs_and_visitors() {

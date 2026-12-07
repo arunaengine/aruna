@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::auth::RealmAuth;
-use crate::openapi::ApiDoc;
 use crate::tests::storage_routing::setup_state;
+use aruna_api::openapi::ApiDoc;
 
 fn class_rule(class: &str) -> RoutingRuleRequest {
     RoutingRuleRequest {

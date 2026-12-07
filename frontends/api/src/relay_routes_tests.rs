@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::{RELAY_HOP_HEADER, healthy_first, relay_middleware};
+use crate::routes::management_relay::{RELAY_HOP_HEADER, healthy_first, relay_middleware};
 use crate::server::state::ServerState;
 use aruna_core::keyspaces::{MANAGEMENT_URL_KEYSPACE, REALM_CONFIG_KEYSPACE};
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};

@@ -4,10 +4,10 @@
 
 use super::*;
 use crate::auth::{RealmAuth, UnrestrictedAuth};
-use crate::openapi::ApiDoc;
 use crate::tests::routes::{
     seed_group_docs, seed_realm_auth, seed_realm_config, test_state, test_storage,
 };
+use aruna_api::openapi::ApiDoc;
 use aruna_core::structs::identity::auth::{Actor, NodeCapabilities};
 use aruna_core::user::id::UserId;
 use aruna_runner::testing::test_context;

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::auth::RealmAuth;
-use crate::routes::metadata::tests::setup_state;
+use crate::tests::metadata_state::setup_state;
 
 #[tokio::test]
 async fn rules_tried_unstored() {
