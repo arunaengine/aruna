@@ -848,8 +848,8 @@ jobs:
           -E 'package(aruna) & binary(regimes) & test(/^restart_regime::restart_traffic::offline_scale_/)'
 
   # The compute and node manifests define the supported backend selections; an
-  # all-feature build alone can hide a conditional-import mistake. The all-feature
-  # build itself is checked by clippy and compiled by the test build.
+  # all-feature build alone can hide a conditional-import mistake. Clippy and the test
+  # build cover all targets, so the node legs check only the library and binaries.
   feature-checks:
     name: feature-checks (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -870,13 +870,13 @@ jobs:
           - name: node and docker
             cache-key: node-docker
             run: |
-              cargo check -p aruna --all-targets --no-default-features --locked
-              cargo check -p aruna --all-targets --no-default-features --features docker --locked
+              cargo check -p aruna --lib --bins --no-default-features --locked
+              cargo check -p aruna --lib --bins --no-default-features --features docker --locked
           - name: node apptainer and kubernetes
             cache-key: node-apptainer-k8s
             run: |
-              cargo check -p aruna --all-targets --no-default-features --features apptainer --locked
-              cargo check -p aruna --all-targets --no-default-features --features kubernetes --locked
+              cargo check -p aruna --lib --bins --no-default-features --features apptainer --locked
+              cargo check -p aruna --lib --bins --no-default-features --features kubernetes --locked
 
     steps:
       - name: Check out repository

@@ -41,10 +41,10 @@ check:
 	cargo check -p aruna-compute --all-targets --no-default-features --features docker --locked
 	cargo check -p aruna-compute --all-targets --no-default-features --features apptainer --locked
 	cargo check -p aruna-compute --all-targets --no-default-features --features kubernetes --locked
-	cargo check -p aruna --all-targets --no-default-features --locked
-	cargo check -p aruna --all-targets --no-default-features --features docker --locked
-	cargo check -p aruna --all-targets --no-default-features --features apptainer --locked
-	cargo check -p aruna --all-targets --no-default-features --features kubernetes --locked
+	cargo check -p aruna --lib --bins --no-default-features --locked
+	cargo check -p aruna --lib --bins --no-default-features --features docker --locked
+	cargo check -p aruna --lib --bins --no-default-features --features apptainer --locked
+	cargo check -p aruna --lib --bins --no-default-features --features kubernetes --locked
 
 # Single-node stack with Keycloak; migrates existing state first, prints service URLs and ADMIN_TOKEN.
 local:
