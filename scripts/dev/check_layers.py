@@ -48,6 +48,7 @@ ANY_CRATE = "*"
 # Internal normal dependencies the target table (target-architecture.md section 2) allows.
 CRATE_TARGETS = {
     "aruna": ANY_CRATE,
+    # The API facade composes the route, S3 and MCP crates below; each reaches only lower API crates.
     "aruna-api": (
         "aruna-core",
         "aruna-clock",
@@ -59,6 +60,91 @@ CRATE_TARGETS = {
         "aruna-wire",
         "aruna-test-harness",
         "aruna-workflow-contract",
+        "aruna-api-core",
+        "aruna-api-s3",
+        "aruna-api-storage",
+        "aruna-api-access",
+        "aruna-api-metadata",
+        "aruna-api-work",
+        "aruna-api-mcp",
+    ),
+    "aruna-api-core": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-admission",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-wire",
+        "aruna-test-harness",
+    ),
+    "aruna-api-storage": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-api-core",
+    ),
+    "aruna-api-s3": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-api-core",
+        "aruna-api-storage",
+    ),
+    "aruna-api-access": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-wire",
+        "aruna-api-core",
+        "aruna-api-storage",
+    ),
+    "aruna-api-metadata": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-api-core",
+        "aruna-api-storage",
+    ),
+    "aruna-api-work": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-workflow-contract",
+        "aruna-api-core",
+        "aruna-api-s3",
+        "aruna-api-storage",
+        "aruna-api-access",
+        "aruna-api-metadata",
+    ),
+    "aruna-api-mcp": (
+        "aruna-core",
+        "aruna-clock",
+        "aruna-ops-identity",
+        "aruna-ops-data",
+        "aruna-ops-work",
+        "aruna-runner",
+        "aruna-api-core",
+        "aruna-api-storage",
+        "aruna-api-access",
+        "aruna-api-metadata",
+        "aruna-api-work",
     ),
     "aruna-admission": ("aruna-core",),
     "aruna-smb": (
@@ -185,7 +271,19 @@ RUNTIME_FOUNDATIONS = frozenset(
 )
 RUNTIME_EXTRAS = {"aruna-config": ("aruna-wire",)}
 FRONTEND_RUNTIME = frozenset({"aruna-clock", "aruna-runner"})
-API_SRC = ("frontends/api/src/", "frontends/admission/src/", "frontends/smb/src/", "frontends/nfs/src/")
+API_SRC = (
+    "frontends/api/src/",
+    "frontends/api-access/src/",
+    "frontends/api-core/src/",
+    "frontends/api-mcp/src/",
+    "frontends/api-metadata/src/",
+    "frontends/api-s3/src/",
+    "frontends/api-storage/src/",
+    "frontends/api-work/src/",
+    "frontends/admission/src/",
+    "frontends/smb/src/",
+    "frontends/nfs/src/",
+)
 RAW_EFFECT = re.compile(r"(?<![\w#])(?:r#)?(?:Storage|Net|Blob|Vfs)Effect::")
 EFFECT_NAMES = frozenset({"StorageEffect", "NetEffect", "BlobEffect", "VfsEffect"})
 EFFECT_USE = re.compile(r"(?<![\w#.:])\buse\s+([\w:#*{},\s]+?);|[{}]")

@@ -464,6 +464,16 @@ class CratesTest(unittest.TestCase):
                 (["aruna-p2p -> aruna-storage", "aruna-storage -> aruna-p2p"], []),
             )
 
+    def test_api_upward(self):
+        files = {
+            "Cargo.toml": '[workspace]\nmembers = ["frontends/api-storage", "frontends/api-work"]\n',
+            "frontends/api-storage/Cargo.toml": crate_toml("aruna-api-storage", ["aruna-api-work"]),
+            "frontends/api-work/Cargo.toml": crate_toml("aruna-api-work", ["aruna-api-storage"]),
+        }
+        with tempfile.TemporaryDirectory() as root:
+            write_tree(root, files)
+            self.assertEqual(check_layers.crate_findings(root, {}), (["aruna-api-storage -> aruna-api-work"], []))
+
     def test_build_deps(self):
         build = "\n[build-dependencies]\naruna-runner = { workspace = true }\n"
         target = "\n[target.'cfg(unix)'.build-dependencies]\naruna-runner = { workspace = true }\n"
@@ -596,6 +606,7 @@ class EffectsTest(unittest.TestCase):
             "frontends/nfs/src/rpc.rs": "fn run() { let _ = StorageEffect::SyncAll; }\n",
             "frontends/api/src/routes_tests.rs": "fn fixture() { BlobEffect::Write; }\n",
             "frontends/api/tests/flow.rs": "fn flow() { NetEffect::Send; }\n",
+            "frontends/api-storage/src/routes/blobs.rs": "fn read() { BlobEffect::Read; }\n",
             "apps/node/src/serve.rs": "fn serve() { StorageEffect::Read; }\n",
         }
         with tempfile.TemporaryDirectory() as root:
@@ -604,6 +615,7 @@ class EffectsTest(unittest.TestCase):
         self.assertEqual(
             check_layers.raw_effects(sources),
             [
+                "frontends/api-storage/src/routes/blobs.rs:1",
                 "frontends/api/src/routes.rs:2",
                 "frontends/nfs/src/rpc.rs:1",
                 "frontends/smb/src/session.rs:1",

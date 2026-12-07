@@ -64,6 +64,8 @@ jobs:
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
+          --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
+          --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp
           --lib --bins --tests --all-features --locked --archive-file nextest-crates.tar.zst
 
       # nextest never runs doctests; this keeps them in the gate. The wrapper reuses the libraries.
@@ -72,6 +74,8 @@ jobs:
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo test --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
+          --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
+          --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp
           --all-features --locked --doc
 
       - name: Upload the test archive
@@ -133,12 +137,18 @@ jobs:
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive -p aruna-api -p aruna -p aruna-doctor
+          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
+          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
           --lib --bins --tests --all-features --locked --archive-file nextest-node.tar.zst
 
       - name: Run doctests
         env:
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
-        run: cargo test -p aruna-api -p aruna -p aruna-doctor --all-features --locked --doc
+        run: >-
+          cargo test -p aruna-api -p aruna -p aruna-doctor
+          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
+          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
+          --all-features --locked --doc
 
       - name: Upload the test archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -158,6 +168,8 @@ jobs:
           RUST_MIN_STACK: 8388608
         run: >-
           cargo nextest run -p aruna-api -p aruna -p aruna-doctor
+          -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access
+          -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp
           --lib --bins --tests --all-features --locked
           -E 'package(aruna-api) & test(=openapi::tests::serializes_api_doc)'
 
@@ -175,7 +187,10 @@ jobs:
         env:
           RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: |
-          cargo build -p aruna-api -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked
+          cargo build -p aruna-api -p aruna -p aruna-doctor \
+            -p aruna-api-core -p aruna-api-storage -p aruna-api-s3 -p aruna-api-access \
+            -p aruna-api-metadata -p aruna-api-work -p aruna-api-mcp \
+            --lib --bins --tests --all-features --locked
           # A tarball keeps the executable bits that artifacts drop.
           tar -cf node-binaries.tar -C target/debug aruna aruna-doctor
 
@@ -770,7 +785,7 @@ jobs:
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored only --no-tests fail
-          -E 'package(aruna-api) & kind(lib) & (test(=routes::execution::workflow::tests::drives_real_coordinator) | test(=routes::execution::workflow::run_tests::drives_real_run) | test(=routes::execution::workflow::run_tests::plans_real_run) | test(=routes::execution::workflow::run_tests::reports_real_runs))'
+          -E 'package(aruna-api-work) & kind(lib) & (test(=routes::execution::workflow::tests::drives_real_coordinator) | test(=routes::execution::workflow::runs_tests::drives_real_run) | test(=routes::execution::workflow::runs_tests::plans_real_run) | test(=routes::execution::workflow::runs_tests::reports_real_runs))'
 
   # The example's own Python tests; the plugin examples job runs it in the plugin runtime.
   elabftw-python:

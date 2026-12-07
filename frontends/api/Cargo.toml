@@ -1,4 +1,4 @@
-# Manifest of aruna-api, the REST, S3 and MCP transport crate.
+# Manifest of aruna-api, the REST, S3 and MCP transport facade.
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -14,103 +14,64 @@ autotests = false
 
 [features]
 # Exposes the shared metadata test fixtures to the node crate's route tests.
-test-hooks = ["aruna-ops-work/test-hooks", "aruna-runner/test-hooks", "dep:aruna-test-harness"]
+test-hooks = ["aruna-api-metadata/test-hooks", "aruna-api-s3/test-hooks"]
 
 [dependencies]
-zeroize = { workspace = true }
-# Aruna modules
-aruna-admission = { workspace = true }
-aruna-clock = { workspace = true }
+aruna-api-access = { workspace = true }
+aruna-api-core = { workspace = true }
+aruna-api-mcp = { workspace = true }
+aruna-api-metadata = { workspace = true }
+aruna-api-s3 = { workspace = true }
+aruna-api-storage = { workspace = true }
+aruna-api-work = { workspace = true }
 aruna-core = { workspace = true }
-aruna-ops-data = { workspace = true }
 aruna-ops-identity = { workspace = true }
-aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
 aruna-wire = { workspace = true }
-aruna-workflow-contract = { workspace = true }
-aruna-test-harness = { workspace = true, optional = true }
-
-# General
-ahash = { workspace = true }
-base64 = { workspace = true }
-hex.workspace = true
-opentelemetry = { workspace = true }
-parking_lot = { workspace = true }
-percent-encoding = { workspace = true }
-prometheus-client = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-async_zip = { workspace = true }
-tracing = { workspace = true }
-tracing-opentelemetry = { workspace = true }
-ulid = { workspace = true }
-uuid = { workspace = true }
-url = { workspace = true }
-reqwest = { workspace = true }
-rmcp = { workspace = true }
-
-# HTTPS
-rustls = { workspace = true }
-rustls-webpki = { workspace = true }
-tokio-rustls = { workspace = true }
-webpki-roots = { workspace = true }
-
-# REST
 axum = { workspace = true, features = ["multipart", "ws"] }
-byteview = { workspace = true }
-blake3 = { workspace = true }
-bytes = { workspace = true }
-chrono = { workspace = true }
-ed25519-dalek = { workspace = true }
-governor = { workspace = true }
-ipnet = { workspace = true }
-jsonwebtoken = { workspace = true }
-postcard = { workspace = true }
-rand = { workspace = true }
 utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
-
-# S3
-async-trait = { workspace = true }
-futures-core = { workspace = true }
-futures-util = { workspace = true }
-http = { workspace = true }
-httparse = { workspace = true }
-mime = { workspace = true }
-tracing-core = { workspace = true }
 tower-http = { workspace = true }
 tower = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-s3s = { workspace = true }
 
 [dev-dependencies]
+aruna-api-core = { workspace = true, features = ["test-hooks"] }
+aruna-api-storage = { workspace = true, features = ["test-hooks"] }
+aruna-api-work = { workspace = true, features = ["test-hooks"] }
+aruna-api-s3 = { workspace = true, features = ["test-hooks"] }
 aruna-core = { workspace = true, features = ["test-hooks"] }
 iroh = { workspace = true }
-aruna-test-harness = { workspace = true }
 aruna-rdf-graph = { workspace = true }
 aruna-ops-data = { workspace = true, features = ["test-hooks"] }
 aruna-ops-work = { workspace = true, features = ["test-hooks"] }
 aruna-runner = { workspace = true, features = ["test-hooks"] }
 aruna-blob = { workspace = true }
 aruna-compute = { workspace = true, default-features = false }
-aruna-workflow = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 aruna-p2p = { workspace = true, features = ["test-hooks"] }
-tracing-subscriber = { workspace = true }
 aruna-storage = { workspace = true, features = ["test-hooks"] }
 aruna-scheduler = { workspace = true }
-rmcp = { workspace = true, features = [
-    "client",
-    "transport-streamable-http-client-reqwest",
-] }
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
-zip = { workspace = true }
+ulid = { workspace = true }
+url = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+byteview = { workspace = true }
+chrono = { workspace = true }
+ed25519-dalek = { workspace = true }
+postcard = { workspace = true }
+async-trait = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 
 [[test]]
 name = "integration"

@@ -42,7 +42,10 @@ They start an operation in the same way as an HTTP request does.
 
 | Layer | Crate | Owns |
 | --- | --- | --- |
-| Inputs | `frontends/api`, `frontends/wire` | REST, S3 and MCP transports: input checks, auth, error mapping, OpenAPI, wire DTOs |
+| Inputs | `frontends/api`, `frontends/wire` | the REST, S3 and MCP transport facade: composes the router and the OpenAPI document; wire DTOs |
+| Inputs | `frontends/api-core` | server state, auth, error mapping, limits, downloads, metadata models and the route helpers every API crate shares |
+| Inputs | `frontends/api-storage`, `frontends/api-access`, `frontends/api-metadata`, `frontends/api-work` | REST route families: storage, identity and realm, metadata and federation, work and integrations |
+| Inputs | `frontends/api-s3`, `frontends/api-mcp` | the S3 protocol frontend and the MCP server |
 | Inputs | `frontends/smb`, `frontends/nfs`, `frontends/admission` | embedded SMB 3.1.1 and NFSv4.1 file-share servers and shared frontend IP/principal admission limits |
 | Inputs | `frontends/gateway` | the stateless applet gateway (`aruna applet-gateway`): serves applet hosts through the node's edge routes |
 | Inputs | `apps/applet-builder` | the applet builder image and its starter template; no Rust crate |
@@ -64,9 +67,15 @@ and peer arms live in the `apps/node` trigger shells (`apps/node/src/tasks/incom
 and `apps/node/src/inbound.rs`) and are tracked by `scripts/dev/layers_baseline.json`.
 Do not add new async services to the operations crates.
 
+The API crates build in this order, so independent ones compile in parallel:
+`aruna-api-core` -> `aruna-api-storage` -> `aruna-api-s3`, `aruna-api-access` and
+`aruna-api-metadata` -> `aruna-api-work` -> `aruna-api-mcp` -> `aruna-api`. A crate reaches
+only lower ones. Each keeps the module paths of the former single crate (`routes::<domain>`,
+`s3`, `mcp`), and `aruna-api` re-exports them, so `aruna_api::` paths stay stable.
+
 ## Call flows
 
-- **External request.** The `frontends/api` handler (REST under `/api/v1`, S3, MCP and
+- **External request.** The `frontends/api*` handler (REST under `/api/v1`, S3, MCP and
   the Iceberg REST catalog under `/iceberg/v1`) checks the input and builds the
   operation. `aruna_runner::driver::drive` wraps it in `CallRun`, calls `first`,
   sends each effect to its backend, calls `next` with the answering result, and
@@ -98,7 +107,7 @@ Do not add new async services to the operations crates.
 | Retry after a transaction conflict | one rule in the drivers |
 | Background work, queue drains, repair sweeps | a timer trigger and an operation per page |
 | Cache, connection pool, concurrency limit | the backend that owns the resource |
-| Transport checks, auth, error mapping, OpenAPI | `frontends/api` |
+| Transport checks, auth, error mapping, OpenAPI | `frontends/api*` |
 | Settings parsing and wiring | `apps/node` |
 | Shutdown coordination | `runtime/scheduler` |
 
@@ -139,7 +148,7 @@ crates remain forbidden even as dev-dependencies. The current state:
   on storage, p2p or irokle.
 - The `crate_allow` list in `scripts/dev/layers_baseline.json` is empty, so
   `apps/doctor` and every other crate stay inside the target table.
-- `frontends/api` production code builds no raw storage, net or blob effects
+- `frontends/api*` production code builds no raw storage, net or blob effects
   (`api_raw_effects: 0`), and tests hold no real sleeps (`test_sleeps: 0`).
 - Two trigger shell arms still run async code (`trigger_arms: 2`): `Alpn::Bao` and
   `Alpn::DocumentSync` in `apps/node/src/inbound.rs`.
@@ -151,9 +160,10 @@ crates remain forbidden even as dev-dependencies. The current state:
 - bucket, object, multipart and access operations:
   `domain/ops-data/src/s3/{bucket,object,multipart,access}/`;
 - routes: a route domain with several features gets a folder under
-  `frontends/api/src/routes/` (for example `execution/`, `access/`, `storage/` and
-  `info/`); a single-file domain stays flat there;
-- S3 handlers: `frontends/api/src/s3/service/{buckets,lists,reads,writes,uploads}.rs`;
+  `frontends/api-<family>/src/routes/` (for example `execution/`, `access/`, `storage/` and
+  `info/`); a single-file domain stays flat there; a helper two families share goes to
+  `frontends/api-core`;
+- S3 handlers: `frontends/api-s3/src/s3/service/{buckets,lists,reads,writes,uploads}.rs`;
 - persisted records: `domain/core/src/structs/{placement,identity,storage,execution}/`;
 - effect adapters: `runtime/runner/src/effect_adapters/`;
 - test helpers: in a `src/tests/` folder beside the domain when the helper
@@ -180,15 +190,16 @@ crates remain forbidden even as dev-dependencies. The current state:
 
 ## Add a REST route or MCP tool
 
-1. Put a REST handler in `frontends/api/src/routes/<domain>/<feature>.rs` for the
+1. Put a REST handler in `frontends/api-<family>/src/routes/<domain>/<feature>.rs` for the
    execution, access and storage domains (other domains stay flat) and register
    it in that module's `router()` with a `#[utoipa::path]` attribute.
    `frontends/api/src/routes/mod.rs::rest_api` merges the routers, so the runtime router
    and the OpenAPI document cannot diverge.
-2. Put an MCP tool in `frontends/api/src/mcp/<area>.rs` and register the area router in
-   `frontends/api/src/mcp/mod.rs::router`. Reuse the operation call of the REST route.
+2. Put an MCP tool in `frontends/api-mcp/src/mcp/<area>.rs` and register the area router in
+   `frontends/api-mcp/src/mcp/mod.rs::router`. Reuse the operation call of the REST route.
 3. Map operation errors to responses explicitly, with a `From<Error> for ServerError`
-   impl beside the handler. Test allowed, denied and
+   impl in the route family's file in `frontends/api-core/src/` (for example
+   `storage_errors.rs`), since `ServerError` lives there. Test allowed, denied and
    public cases and the error shape.
 
 ## Add a background queue or timer
@@ -244,7 +255,7 @@ crates remain forbidden even as dev-dependencies. The current state:
 
 - `just test-fast` runs the library tests of `aruna-core` and the three
   `aruna-ops-*` crates with the `fast` nextest profile.
-- Most operation tests in `domain/ops-*` and route tests in `frontends/api` run on
+- Most operation tests in `domain/ops-*` and route tests in `frontends/api*` run on
   `MemoryStorage::open()` (`runtime/storage/src/storage/memory.rs`), with no disk.
   Tests of durability, reopen, readiness, backup, filesystem and blob fixtures, and
   manual timing profiles still use `FjallStorage` in temporary folders.

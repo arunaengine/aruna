@@ -11,6 +11,13 @@ members = [
     "apps/compute-helper",
     "frontends/admission",
     "frontends/api",
+    "frontends/api-access",
+    "frontends/api-core",
+    "frontends/api-mcp",
+    "frontends/api-metadata",
+    "frontends/api-s3",
+    "frontends/api-storage",
+    "frontends/api-work",
     "frontends/gateway",
     "frontends/nfs",
     "frontends/smb",
@@ -63,6 +70,13 @@ aruna-kpabe = { path = "domain/kpabe" }
 aruna = { path = "apps/node" }
 aruna-admission = { path = "frontends/admission" }
 aruna-api = { path = "frontends/api" }
+aruna-api-access = { path = "frontends/api-access" }
+aruna-api-core = { path = "frontends/api-core" }
+aruna-api-mcp = { path = "frontends/api-mcp" }
+aruna-api-metadata = { path = "frontends/api-metadata" }
+aruna-api-s3 = { path = "frontends/api-s3" }
+aruna-api-storage = { path = "frontends/api-storage" }
+aruna-api-work = { path = "frontends/api-work" }
 aruna-nfs = { path = "frontends/nfs" }
 aruna-smb = { path = "frontends/smb" }
 aruna-blob = { path = "runtime/blob" }

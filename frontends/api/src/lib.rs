@@ -1,4 +1,5 @@
-//! Crate root for the node transports: REST, MCP, S3, and the shared server state.
+//! Crate root for the node transports: composes REST, MCP, S3 and the Iceberg catalog from the
+//! API crates and keeps their modules at the paths the node and its tests use.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -6,29 +7,19 @@
 #![recursion_limit = "512"]
 #![allow(clippy::result_large_err)]
 
-pub mod auth;
-pub mod cors;
-pub mod csp;
-mod download;
-pub mod error;
-mod features;
-pub mod forwarded;
-pub mod https;
-mod job_service;
-pub mod jobs;
-mod lookup;
-pub mod mcp;
-pub mod metadata;
-pub mod monitoring;
+pub use aruna_api_core::{
+    auth, cors, csp, error, forwarded, https, jobs, metadata, monitoring, rate_limit, telemetry,
+};
+use aruna_api_core::{features, object_key};
+pub use aruna_api_mcp::mcp;
+pub use aruna_api_s3::s3;
+
 pub mod openapi;
 pub mod portal;
-pub mod rate_limit;
 pub mod routes;
-pub mod s3;
 pub mod server;
-pub mod telemetry;
 
+#[cfg(test)]
+mod https_tests;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod tests;
-
-mod object_key;
