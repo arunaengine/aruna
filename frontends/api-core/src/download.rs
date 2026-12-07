@@ -266,7 +266,10 @@ impl ArchiveLinks {
 }
 
 /// The byte range a `Range` header asks for; `Err` for one this API does not serve.
-#[allow(clippy::result_unit_err, reason = "each caller answers a refused range in its own way")]
+#[allow(
+    clippy::result_unit_err,
+    reason = "each caller answers a refused range in its own way"
+)]
 pub fn range_request(headers: &HeaderMap) -> Result<Option<ObjectRangeRequest>, ()> {
     let Some(value) = headers.get(RANGE) else {
         return Ok(None);
