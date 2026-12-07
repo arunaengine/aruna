@@ -5,8 +5,8 @@
 
 use super::*;
 use crate::auth::RealmAuth;
-use crate::routes::metadata::tests::{TestState, setup_state};
 use crate::tests::datasets::{describe, store_bucket};
+use crate::tests::metadata_state::{TestState, setup_state};
 use aruna_core::structs::storage::data::link::LinkScope;
 use aruna_core::user::id::UserId;
 

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mcp::caller;
-use crate::mcp::data::{WriteObjectInput, store_text};
+use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{BUCKET, node_state};
 
 // Only keys ending in .ipynb are found, and a caller without sessions lists none.

@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::mcp::caller;
-use crate::routes::secrets::tests::{CANARY, auth, create, setup_state};
+use crate::tests::secrets::{CANARY, auth, create, setup_state};
 
 // A readable user secret lists with its field names, and its value appears nowhere in the answer.
 #[tokio::test]

@@ -18,16 +18,16 @@ use std::time::SystemTime;
 use tempfile::TempDir;
 use ulid::Ulid;
 
-pub(crate) struct TestState {
+pub struct TestState {
     _storage_dir: TempDir,
-    pub(crate) auth: AuthContext,
-    pub(crate) other_auth: AuthContext,
-    pub(crate) group_id: Ulid,
-    pub(crate) bucket: String,
-    pub(crate) state: Arc<ServerState>,
+    pub auth: AuthContext,
+    pub other_auth: AuthContext,
+    pub group_id: Ulid,
+    pub bucket: String,
+    pub state: Arc<ServerState>,
 }
 
-pub(crate) async fn setup_state() -> TestState {
+pub async fn setup_state() -> TestState {
     let (storage_dir, storage_handle) = test_storage();
     let realm_id = RealmId([3u8; 32]);
     let node_id = iroh::SecretKey::from_bytes(&[11u8; 32]).public();

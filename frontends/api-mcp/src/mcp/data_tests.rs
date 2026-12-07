@@ -4,6 +4,9 @@
 
 use super::*;
 use crate::mcp::caller;
+use crate::routes::storage::writes::put_server_error;
+use aruna_ops_data::s3::object::put::PutObjectError;
+use std::sync::Arc;
 
 fn body(result: CallToolResult) -> serde_json::Value {
     assert_eq!(result.is_error, Some(true));

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use ulid::Ulid;
 
-pub(crate) async fn setup_state() -> (Arc<ServerState>, TempDir) {
+pub async fn setup_state() -> (Arc<ServerState>, TempDir) {
     let (tempdir, storage_handle) = test_storage();
     let driver_ctx = Arc::new(test_context(storage_handle));
     let realm_signing_key = generate_signing_key();
@@ -30,7 +30,7 @@ pub(crate) async fn setup_state() -> (Arc<ServerState>, TempDir) {
     (state, tempdir)
 }
 
-pub(crate) fn realm_auth(realm_id: RealmId) -> AuthContext {
+pub fn realm_auth(realm_id: RealmId) -> AuthContext {
     AuthContext {
         user_id: UserId::local(Ulid::generate(), realm_id),
         realm_id,
@@ -40,6 +40,6 @@ pub(crate) fn realm_auth(realm_id: RealmId) -> AuthContext {
 }
 
 /// The auth of a fresh user in a realm no test state belongs to.
-pub(crate) fn foreign_auth() -> AuthContext {
+pub fn foreign_auth() -> AuthContext {
     realm_auth(RealmId::from_bytes([7u8; 32]))
 }

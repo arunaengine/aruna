@@ -29,14 +29,14 @@ use tower::ServiceExt;
 use ulid::Ulid;
 use utoipa_axum::router::OpenApiRouter;
 
-pub(crate) fn test_storage() -> (TempDir, StorageHandle) {
+pub fn test_storage() -> (TempDir, StorageHandle) {
     let directory = tempfile::tempdir().unwrap();
     let storage = MemoryStorage::open();
     storage.open_vault(aruna_core::node::vault::NodeVaultKey::random());
     (directory, storage)
 }
 
-pub(crate) async fn test_state(
+pub async fn test_state(
     context: Arc<DriverContext>,
     realm_id: RealmId,
     node_id: NodeId,
@@ -54,7 +54,7 @@ pub(crate) async fn test_state(
     .await
 }
 
-pub(crate) async fn write_doc(
+pub async fn write_doc(
     context: &Arc<DriverContext>,
     key_space: &str,
     key: ByteView,
@@ -76,20 +76,11 @@ pub(crate) async fn write_doc(
 }
 
 /// Writes one row through the storage of `state`; panics on any other answer.
-pub(crate) async fn write_fixture(
-    state: &ServerState,
-    key_space: &str,
-    key: ByteView,
-    value: ByteView,
-) {
+pub async fn write_fixture(state: &ServerState, key_space: &str, key: ByteView, value: ByteView) {
     write_doc(&state.get_ctx(), key_space, key, value).await;
 }
 
-pub(crate) async fn seed_realm_auth(
-    context: &Arc<DriverContext>,
-    realm_id: RealmId,
-    actor: &Actor,
-) {
+pub async fn seed_realm_auth(context: &Arc<DriverContext>, realm_id: RealmId, actor: &Actor) {
     write_doc(
         context,
         AUTH_KEYSPACE,
@@ -102,11 +93,7 @@ pub(crate) async fn seed_realm_auth(
     .await;
 }
 
-pub(crate) async fn seed_realm_config(
-    context: &Arc<DriverContext>,
-    realm_id: RealmId,
-    actor: &Actor,
-) {
+pub async fn seed_realm_config(context: &Arc<DriverContext>, realm_id: RealmId, actor: &Actor) {
     write_doc(
         context,
         REALM_CONFIG_KEYSPACE,
@@ -119,7 +106,7 @@ pub(crate) async fn seed_realm_config(
     .await;
 }
 
-pub(crate) async fn seed_group_docs(
+pub async fn seed_group_docs(
     context: &Arc<DriverContext>,
     realm_id: RealmId,
     actor: &Actor,
@@ -152,7 +139,7 @@ pub(crate) async fn seed_group_docs(
 }
 
 /// Rewrites the group's authorization with one more role that lets Everyone READ `paths`.
-pub(crate) async fn open_paths(
+pub async fn open_paths(
     context: &Arc<DriverContext>,
     actor: &Actor,
     group_id: Ulid,
@@ -181,7 +168,7 @@ pub(crate) async fn open_paths(
 }
 
 /// Sends a JSON request through `router` with `auth` and no bearer, as the auth middleware does.
-pub(crate) async fn send_json(
+pub async fn send_json(
     router: OpenApiRouter<Arc<ServerState>>,
     state: Arc<ServerState>,
     auth: Option<AuthContext>,

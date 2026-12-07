@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use ulid::Ulid;
 
 /// A management node on a new realm and the auth of a member without any role.
-pub(crate) async fn member_state() -> (TempDir, Arc<ServerState>, AuthContext) {
+pub async fn member_state() -> (TempDir, Arc<ServerState>, AuthContext) {
     let (dir, storage) = test_storage();
     let context = Arc::new(test_context(storage));
     let signing_key = generate_signing_key();
@@ -60,7 +60,7 @@ pub(crate) async fn member_state() -> (TempDir, Arc<ServerState>, AuthContext) {
 }
 
 /// A management node on a new realm whose initial admin is claimed, with that admin's id.
-pub(crate) async fn admin_state() -> (TempDir, Arc<ServerState>, UserId) {
+pub async fn admin_state() -> (TempDir, Arc<ServerState>, UserId) {
     let (dir, storage) = test_storage();
     let context = Arc::new(test_context(storage));
     let signing_key = generate_signing_key();
@@ -97,7 +97,7 @@ pub(crate) async fn admin_state() -> (TempDir, Arc<ServerState>, UserId) {
 }
 
 /// The auth of `user_id` in the realm of `state`.
-pub(crate) fn state_auth(state: &ServerState, user_id: UserId) -> Option<AuthContext> {
+pub fn state_auth(state: &ServerState, user_id: UserId) -> Option<AuthContext> {
     Some(AuthContext {
         user_id,
         realm_id: state.get_realm_id(),

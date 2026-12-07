@@ -4,7 +4,8 @@
 
 use super::*;
 use crate::mcp::caller;
-use crate::mcp::data::{ListObjectsInput, WriteObjectInput, store_text};
+use crate::mcp::data::ListObjectsInput;
+use crate::routes::storage::writes::{WriteObjectInput, store_text};
 use crate::tests::distributed::{BUCKET, Node, node_state};
 
 async fn seed(node: &Node, key: &str) {
