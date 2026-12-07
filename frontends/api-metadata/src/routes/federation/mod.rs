@@ -7,22 +7,21 @@ pub mod import;
 pub mod link;
 pub mod login;
 
+pub use crate::auth::AcceptedRealmsSetting;
 use crate::auth::RealmAuth;
 use crate::auth::ensure_permission;
 use crate::error::{ServerError, ServerResult};
 use crate::lookup::actor;
+use crate::metadata_errors::config_missing;
 use crate::routes::git::versions::expected;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
-use aruna_core::errors::StorageError;
 use aruna_core::federation::{AcceptedRealms, FederationSettings, RegistrationMode};
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_ops_identity::realm::set_federation::{
-    SetFederationConfig, SetFederationError, SetFederationOperation,
-};
+use aruna_ops_identity::realm::set_federation::{SetFederationConfig, SetFederationOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::State;
@@ -48,30 +47,6 @@ pub enum RegistrationSetting {
     #[default]
     Enabled,
     Disabled,
-}
-
-/// Who may log in here as a foreign user.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum AcceptedRealmsSetting {
-    #[default]
-    None,
-    Only {
-        realms: Vec<String>,
-    },
-    Any,
-}
-
-impl From<&AcceptedRealms> for AcceptedRealmsSetting {
-    fn from(accepted: &AcceptedRealms) -> Self {
-        match accepted {
-            AcceptedRealms::None => Self::None,
-            AcceptedRealms::Any => Self::Any,
-            AcceptedRealms::Only(realms) => Self::Only {
-                realms: realms.iter().map(RealmId::to_string).collect(),
-            },
-        }
-    }
 }
 
 /// Realm federation settings. The request replaces the stored settings; the
@@ -128,14 +103,6 @@ impl RealmFederation {
 
 fn parse_url(value: &str) -> ServerResult<Url> {
     Url::parse(value).map_err(|error| ServerError::BadRequestReason(format!("{value}: {error}")))
-}
-
-fn config_missing() -> ServerError {
-    ServerError::Refused(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "realm_config_missing",
-        "this node holds no configuration document for its realm".to_string(),
-    )
 }
 
 /// Policy checks need the realm config, so its absence is read before they can turn it into 403.
@@ -400,30 +367,6 @@ pub async fn set_realm_federation(
     settings_response(settings)
 }
 
-impl From<SetFederationError> for ServerError {
-    fn from(error: SetFederationError) -> Self {
-        match error {
-            SetFederationError::ConfigMissing => config_missing(),
-            SetFederationError::SettingsChanged => ServerError::Refused(
-                StatusCode::PRECONDITION_FAILED,
-                "settings_changed",
-                "the federation settings changed since they were read; reload them".to_string(),
-            ),
-            SetFederationError::Unauthorized | SetFederationError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetFederationError::InvalidSettings { reason } => ServerError::BadRequestReason(reason),
-            SetFederationError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict(
-                    "concurrent realm federation update conflict; retry".to_string(),
-                )
-            }
-            SetFederationError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/system/realm/descriptor",
@@ -462,7 +405,7 @@ pub async fn get_realm_descriptor(State(state): State<Arc<ServerState>>) -> Resp
 }
 
 /// The stored signed descriptor, readable from any origin.
-pub(crate) async fn descriptor_response(state: &ServerState) -> Response {
+pub async fn descriptor_response(state: &ServerState) -> Response {
     let config = match drive(
         GetConfigOperation::new(state.get_realm_id()),
         &state.get_ctx(),

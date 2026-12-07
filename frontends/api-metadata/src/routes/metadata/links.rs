@@ -2,9 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::metadata::model::DataLinkDocument;
 use std::sync::Arc;
 
-use aruna_core::metadata::api::{LinkDocument, LinkNodeRequest, LinkQuery};
+use aruna_core::metadata::api::{LinkNodeRequest, LinkQuery};
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{bucket_permission_path, object_permission_path};
 use aruna_core::structs::storage::data::link::{DataLink, LinkScope};
@@ -24,7 +25,7 @@ use crate::auth::{ValidatedBearer, ensure_permission, permission_granted, requir
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::metadata::bearer_token_string;
-use crate::routes::storage::relay::{node_read, query_path};
+use crate::routes::relay::{node_read, query_path};
 use crate::server::state::ServerState;
 
 const DEFAULT_LIMIT: usize = 25;
@@ -60,25 +61,6 @@ pub struct BucketLinksParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DataLinkHit {
-    /// The identifier as the dataset names it, in URL or ARN form.
-    pub id: String,
-    /// A linked part: the dataset's files include everything under it.
-    pub part: bool,
-    pub subject_iris: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DataLinkDocument {
-    pub document_id: String,
-    pub group_id: String,
-    pub document_path: String,
-    pub graph_iri: String,
-    pub title: Option<String>,
-    pub links: Vec<DataLinkHit>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DataLinksResponse {
     pub documents: Vec<DataLinkDocument>,
     /// Pass as `after` for the next page; absent on the last page.
@@ -92,27 +74,6 @@ pub struct DataLinksResponse {
     pub failed_materializations: usize,
     /// Documents whose links were cut at 65,536 per document; any of them may match.
     pub truncated_documents: usize,
-}
-
-impl From<LinkDocument> for DataLinkDocument {
-    fn from(document: LinkDocument) -> Self {
-        Self {
-            document_id: document.document_id.to_string(),
-            group_id: document.group_id,
-            document_path: document.document_path,
-            graph_iri: document.graph_iri,
-            title: document.title,
-            links: document
-                .links
-                .into_iter()
-                .map(|link| DataLinkHit {
-                    id: link.id,
-                    part: link.part,
-                    subject_iris: link.subject_iris,
-                })
-                .collect(),
-        }
-    }
 }
 
 impl From<LinkPage> for DataLinksResponse {

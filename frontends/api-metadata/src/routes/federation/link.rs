@@ -5,6 +5,7 @@
 
 use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
+pub use crate::auth::{LinkedLoginsResponse, bearer_auth_time, linked_logins};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::routes::federation::login::SECRET_LEN;
@@ -13,7 +14,6 @@ use aruna_clock::unix_timestamp_secs;
 use aruna_core::federation::Signed;
 use aruna_core::handoff::LoginHandoff;
 use aruna_core::link::LinkConfirmation;
-use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
 use aruna_ops_identity::users::update_user::UpdateUserError;
 use aruna_ops_work::federation::link::{
@@ -24,7 +24,7 @@ use aruna_runner::driver::{drive, drive_retry};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
@@ -52,13 +52,6 @@ pub struct LinkRequest {
     pub confirmation: Signed<LinkConfirmation>,
 }
 
-#[derive(Clone, Debug, Serialize, ToSchema)]
-pub struct LinkedLoginsResponse {
-    pub user_id: String,
-    /// Logins of other realms that open sessions of this account.
-    pub linked_logins: Vec<String>,
-}
-
 fn link_refused(error: LinkLoginError) -> ServerError {
     let message = error.to_string();
     match error {
@@ -78,19 +71,6 @@ fn link_refused(error: LinkLoginError) -> ServerError {
         LinkLoginError::Storage(_) => ServerError::ServiceUnavailableReason(message),
         _ => ServerError::InternalError(message.into()),
     }
-}
-
-/// The primary login time in the verified claims of the caller's own bearer token.
-pub(crate) async fn bearer_auth_time(
-    state: &ServerState,
-    bearer: Option<ValidatedBearer>,
-) -> ServerResult<Option<u64>> {
-    let bearer = bearer.ok_or(ServerError::Unauthorized)?;
-    let claims = state
-        .decode_token(bearer.as_str())
-        .await
-        .map_err(|_| ServerError::Unauthorized)?;
-    Ok(claims.auth_time)
 }
 
 #[utoipa::path(
@@ -203,21 +183,6 @@ pub async fn create_link(
         .await
         .map_err(link_refused)?;
     Ok(Json(linked_logins(&user)))
-}
-
-/// The account's logins of other realms, without the local aliases of merged sign-ins.
-pub(crate) fn linked_logins(user: &User) -> LinkedLoginsResponse {
-    let mut logins = user
-        .alias_user_ids
-        .iter()
-        .filter(|alias| alias.realm_id != user.user_id.realm_id)
-        .map(UserId::to_string)
-        .collect::<Vec<_>>();
-    logins.sort();
-    LinkedLoginsResponse {
-        user_id: user.user_id.to_string(),
-        linked_logins: logins,
-    }
 }
 
 #[utoipa::path(

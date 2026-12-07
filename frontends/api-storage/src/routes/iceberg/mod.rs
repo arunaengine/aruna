@@ -55,7 +55,7 @@ impl FromRequestParts<Arc<ServerState>> for CallerToken {
 
 /// Refuses a route that writes `bucket` outside the table layout when it is a table bucket:
 /// rename, placement successors, imports, sources and compute workspaces or outputs.
-pub(crate) async fn refuse_table(state: &ServerState, bucket: &str) -> ServerResult<()> {
+pub async fn refuse_table(state: &ServerState, bucket: &str) -> ServerResult<()> {
     let read = ReadTableOperation::new(bucket);
     let registration = drive(read, state.get_ctx().as_ref()).await;
     match registration.map_err(|error| ServerError::InternalError(error.into()))? {
@@ -106,7 +106,7 @@ pub(crate) async fn refuse_teardown(
 }
 
 /// One catalog page of table bucket `bucket`: its namespaces, or the tables of `namespace`.
-pub(crate) async fn catalog_page(
+pub async fn catalog_page(
     state: Arc<ServerState>,
     auth: AuthContext,
     (bucket, namespace): (String, Option<String>),
@@ -125,7 +125,7 @@ pub(crate) async fn catalog_page(
 }
 
 /// The current metadata of one table as the catalog loads it.
-pub(crate) async fn catalog_table(
+pub async fn catalog_table(
     state: Arc<ServerState>,
     auth: AuthContext,
     path: (String, String, String),

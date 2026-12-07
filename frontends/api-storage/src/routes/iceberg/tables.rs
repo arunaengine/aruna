@@ -26,8 +26,8 @@ use ulid::Ulid;
 use super::warehouse::ListQuery;
 use super::{Answer, CallerToken, IcebergError, Warehouse, internal, namespace_name};
 use crate::auth::RealmAuth;
-use crate::mcp::data::put_server_error;
 use crate::routes::storage::query::run_catalog;
+use crate::routes::storage::writes::put_server_error;
 use crate::server::state::ServerState;
 
 type TablePath = Path<(String, String, String)>;

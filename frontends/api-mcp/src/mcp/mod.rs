@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod applets;
-pub(crate) mod automations;
+pub mod automations;
 mod buckets;
 mod compute;
 mod context;
@@ -268,10 +268,8 @@ pub(crate) async fn authorize_self(
 }
 
 /// The request parts of a tool call by `auth`, as the MCP router hands them to a tool.
-#[cfg(test)]
-pub(crate) fn caller(
-    auth: &aruna_core::structs::identity::auth::AuthContext,
-) -> http::request::Parts {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn caller(auth: &aruna_core::structs::identity::auth::AuthContext) -> http::request::Parts {
     let (mut parts, ()) = http::Request::new(()).into_parts();
     parts.extensions.insert(Some(auth.clone()));
     parts

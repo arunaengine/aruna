@@ -37,7 +37,7 @@ use super::{Answer, IcebergError, internal, releases};
 use crate::auth::ensure_permission;
 use crate::error::ServerError;
 use crate::lookup::bucket_info;
-use crate::mcp::data::{finish_put, prepare_put, store_stream};
+use crate::routes::storage::writes::{finish_put, prepare_put, store_stream};
 use crate::server::state::ServerState;
 
 #[derive(Debug, Default, Deserialize)]

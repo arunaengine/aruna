@@ -3,14 +3,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::data::{map_get_error, object_error, put_server_error, validate_key};
+use super::data::{map_get_error, object_error, validate_key};
 use super::{
     McpServer, authorize_tool, bad_request, explained, internal_error, request_auth, server_error,
     tool_extras,
 };
 use crate::error::ServerError;
+use crate::routes::relay::{node_directed, rest_target};
 use crate::routes::staging::queue_live_replication;
-use crate::routes::storage::relay::{node_directed, rest_target};
+use crate::routes::storage::writes::put_server_error;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, object_permission_path};

@@ -86,7 +86,7 @@ pub(in crate::s3::service) fn member_key(
 }
 
 /// The caller a read is delegated for.
-pub(crate) fn delegated_caller(user: &UserAccess) -> DelegatedCaller {
+pub fn delegated_caller(user: &UserAccess) -> DelegatedCaller {
     DelegatedCaller {
         user_id: user.user_identity,
         group_id: user.group_id,

@@ -71,9 +71,8 @@ pub struct FederatedExportRequest {
     pub files: Vec<String>,
 }
 
+use crate::cors::INTENT_HEADER;
 use aruna_ops_work::federation::import::GRANT_HEADER;
-/// Header carrying a signed import intent as unpadded base64url JSON.
-pub(crate) const INTENT_HEADER: &str = "x-aruna-import-intent";
 const PUSH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn encode_header<T: Serialize>(value: &T) -> ServerResult<String> {
@@ -96,7 +95,7 @@ pub(crate) fn decode_header<T: DeserializeOwned>(
         .map_err(|_| invalid())
 }
 
-pub(crate) fn grant_header(headers: &HeaderMap) -> ServerResult<Option<Signed<ExportGrant>>> {
+pub fn grant_header(headers: &HeaderMap) -> ServerResult<Option<Signed<ExportGrant>>> {
     decode_header(headers, GRANT_HEADER)
 }
 
@@ -108,7 +107,7 @@ pub(crate) fn transfer_refused(error: TransferError) -> ServerError {
     )
 }
 
-pub(crate) fn grant_refused(error: GrantError) -> ServerError {
+pub fn grant_refused(error: GrantError) -> ServerError {
     let message = error.to_string();
     match error {
         GrantError::Denied => ServerError::Refused(StatusCode::FORBIDDEN, "export_denied", message),
@@ -493,8 +492,8 @@ pub async fn push_export(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::execution::jobs::get_job_artifact;
     use crate::tests::routes::{test_state, test_storage};
+    use aruna_api::routes::execution::jobs::get_job_artifact;
     use aruna_core::structs::identity::auth::NodeCapabilities;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_core::transfer::MAX_TRANSFER_SECS;

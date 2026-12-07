@@ -6,7 +6,7 @@ use std::path::{Component, Path as FsPath};
 use std::sync::{Arc, Mutex};
 
 use crate::job_service::{lookup_job_dedup, read_owned_job, submit_rocrate_import};
-use aruna_core::errors::{BlobError, SourceResolutionError, StagingSourceError};
+use aruna_core::errors::{SourceResolutionError, StagingSourceError};
 use aruna_core::repository::RepositoryPull;
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::execution::job::input::{
@@ -19,14 +19,12 @@ use aruna_core::structs::storage::blob::{bucket_permission_path, object_permissi
 use aruna_core::structs::storage::metadata_registry::MetadataRegistryRecord;
 use aruna_core::structured_id::StructuredId;
 use aruna_ops_data::metadata::create_entry::DocumentMintOperation;
-use aruna_ops_data::s3::object::head::{HeadObjectError, HeadObjectInput, HeadObjectOperation};
+use aruna_ops_data::s3::object::head::{HeadObjectInput, HeadObjectOperation};
 use aruna_ops_data::s3::object::head_source::{
     HeadSourceError, HeadSourceInput, HeadSourceOperation,
 };
 use aruna_ops_work::federation::import::ReadImportOperation;
-use aruna_ops_work::jobs::import::upload::{
-    CreateRoCrateConfig, CreateRoCrateError, CreateRoCrateOperation,
-};
+use aruna_ops_work::jobs::import::upload::{CreateRoCrateConfig, CreateRoCrateOperation};
 use aruna_runner::driver::{drive, drive_until};
 use axum::body::Body;
 use axum::extract::State;
@@ -782,7 +780,7 @@ async fn fast_metadata_check(
     Ok(())
 }
 
-pub(crate) fn upload_body_stream(
+pub fn upload_body_stream(
     body: Body,
     deadline: Instant,
 ) -> BackendStream<Result<Bytes, aruna_core::stream::StreamError>> {
@@ -817,20 +815,6 @@ pub(crate) fn upload_body_stream(
     }))
 }
 
-impl From<CreateRoCrateError> for ServerError {
-    fn from(error: CreateRoCrateError) -> Self {
-        match error {
-            CreateRoCrateError::Blob(BlobError::SizeLimitExceeded { limit }) => {
-                ServerError::PayloadTooLarge(format!("upload exceeds limit {limit}"))
-            }
-            CreateRoCrateError::Blob(BlobError::HandleMissing) => {
-                ServerError::ServiceUnavailableReason("blob storage is unavailable".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 fn parse_media_type(headers: &HeaderMap) -> ServerResult<RoCrateMediaType> {
     let media_type = headers
         .get(CONTENT_TYPE)
@@ -862,18 +846,6 @@ fn validate_source_path(path: &str) -> ServerResult<()> {
         return Err(ServerError::BadRequest);
     }
     Ok(())
-}
-
-/// A missing object reads as 404 like a missing bucket; anything else is the node's own failure.
-impl From<HeadObjectError> for ServerError {
-    fn from(error: HeadObjectError) -> Self {
-        match error {
-            HeadObjectError::NoSuchKey
-            | HeadObjectError::NoSuchVersion
-            | HeadObjectError::DeleteMarker => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 fn map_source_error(error: HeadSourceError) -> ServerError {

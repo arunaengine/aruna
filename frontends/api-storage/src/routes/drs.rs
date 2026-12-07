@@ -128,8 +128,8 @@ pub struct DrsAuthorizationsResponse {
     bearer_auth_issuers: Vec<String>,
 }
 
-#[cfg(test)]
-pub(crate) fn authorizations_response() -> Response {
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn authorizations_response() -> Response {
     drs_json_response(
         StatusCode::OK,
         DrsAuthorizationsResponse {

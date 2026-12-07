@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
+use crate::auth::{CreateSessionResponse, unix_rfc3339};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::access::sessions::{CreateSessionResponse, unix_rfc3339};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::federation::{RealmDescriptor, Signed};
@@ -334,8 +334,8 @@ mod tests {
     use super::*;
     use crate::auth::RealmAuth;
     use crate::auth::handle_token;
-    use crate::routes::access::sessions::{CreateSessionRequest, create_session};
     use crate::tests::routes::{test_state, test_storage};
+    use aruna_api::routes::access::sessions::{CreateSessionRequest, create_session};
     use aruna_core::auth::{REVOCATION_GRACE_SECS, user_cutoff_expiry, user_cutoff_hash};
     use aruna_core::document::DocumentTarget;
     use aruna_core::effects::StorageEffect;

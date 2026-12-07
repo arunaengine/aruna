@@ -221,7 +221,7 @@ pub async fn create_metadata_document(
 }
 
 /// Maps a refused storage location at create; a refused group default says what to change.
-pub(crate) fn map_location_error(error: GitError) -> ServerError {
+pub fn map_location_error(error: GitError) -> ServerError {
     match error {
         GitError::NotFound => ServerError::NotFound,
         GitError::Refused(reason) => ServerError::Conflict(reason),

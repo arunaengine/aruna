@@ -14,7 +14,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::git::GitNode;
-use aruna_ops_data::git::{self, GitError};
+use aruna_ops_data::git::{self};
 use aruna_runner::driver::{drive, node_routing};
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -26,7 +26,7 @@ use ulid::Ulid;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 /// What the Git operations need to know about this node.
-pub(crate) fn git_node(state: &ServerState) -> GitNode {
+pub fn git_node(state: &ServerState) -> GitNode {
     let context = state.get_ctx();
     GitNode {
         ids: context.node_and_realm(),
@@ -95,29 +95,6 @@ fn repository_id(value: &str) -> ServerResult<Ulid> {
         .ok_or(ServerError::BadRequest)?
         .parse()
         .map_err(|_| ServerError::BadRequest)
-}
-
-impl From<GitError> for ServerError {
-    fn from(error: GitError) -> Self {
-        match error {
-            GitError::NotFound => ServerError::NotFound,
-            GitError::Invalid => ServerError::BadRequest,
-            GitError::Conflict => ServerError::Conflict("repository binding differs".into()),
-            GitError::Authorization(error) => ServerError::from(error),
-            GitError::Unavailable | GitError::Full => ServerError::ServiceUnavailable,
-            GitError::NotHolder => ServerError::NotFound,
-            GitError::Locked(path) => {
-                ServerError::Conflict(format!("{path} is locked by another user"))
-            }
-            GitError::Stale => ServerError::PreconditionFailed(error.to_string()),
-            GitError::Exists | GitError::MergeConflict(_) => {
-                ServerError::Conflict(error.to_string())
-            }
-            GitError::Refused(reason) => ServerError::BadRequestMessage(reason),
-            GitError::NotHook => ServerError::Forbidden,
-            GitError::BranchMissing => ServerError::NotFound,
-        }
-    }
 }
 
 async fn api_url(state: &ServerState) -> ServerResult<String> {

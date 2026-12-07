@@ -2,12 +2,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::auth::MIN_QUERY_CHARS;
 use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, parse_group_id, require_realm_auth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::metadata::model::{MetadataQueryMode, SearchHitResponse};
 use crate::metadata::{map_query_mode, map_search_hit};
-use crate::routes::access::users::MIN_QUERY_CHARS;
 use crate::server::state::ServerState;
 use aruna_core::search::ObjectKeyMatch;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
@@ -888,7 +888,7 @@ pub async fn unified_search(
     ))
 }
 
-pub(crate) async fn run_unified(
+pub async fn run_unified(
     state: &ServerState,
     auth: &AuthContext,
     bearer: Option<String>,
@@ -1191,7 +1191,7 @@ async fn run_users(
     if !requested {
         return Ok(None);
     }
-    match crate::routes::access::users::authorize_directory(state, auth, None).await {
+    match crate::auth::authorize_directory(state, auth, None).await {
         Ok(()) => {}
         Err(ServerError::Forbidden) => return Ok(None),
         Err(error) => return Err(error),

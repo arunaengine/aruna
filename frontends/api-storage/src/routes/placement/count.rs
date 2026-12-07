@@ -26,7 +26,7 @@ use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
 use crate::routes::management_relay::{RELAY_HOP_HEADER, passed_text};
-use crate::routes::storage::relay::{relay_get, relay_json_with, relayed_set};
+use crate::routes::relay::{relay_get, relay_json_with, relayed_set};
 use crate::server::state::ServerState;
 
 /// A coordinator's refusal of a start because it keeps a run ordered after it.

@@ -7,7 +7,7 @@ mod bucket;
 mod buckets;
 mod copy;
 mod encryption;
-pub(crate) mod forward;
+pub mod forward;
 mod link;
 mod listing;
 mod lists;

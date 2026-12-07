@@ -8,7 +8,7 @@
 pub(super) mod copy;
 pub(super) mod list;
 pub(super) mod parts;
-pub(crate) mod reads;
+pub mod reads;
 mod uploads;
 mod versions;
 
@@ -272,7 +272,7 @@ pub(super) fn header(response: &MemberBody, name: &str) -> Option<String> {
 impl ArunaS3Service {
     /// The coordinator a write to `key` goes to, or `None` when this node writes it. A request
     /// that arrived with a delegation is never forwarded again.
-    pub(crate) async fn forward_target(
+    pub async fn forward_target(
         &self,
         extensions: &http::Extensions,
         bucket: Option<&BucketInfo>,
@@ -342,7 +342,7 @@ impl ArunaS3Service {
 
     /// Sends a new object `key` to its coordinator for a caller another surface verified;
     /// `If-None-Match: *` makes the coordinator keep a live key as it is.
-    pub(crate) async fn member_put(
+    pub async fn member_put(
         &self,
         user: &UserAccess,
         forward: &Forward,

@@ -4,10 +4,9 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
+use crate::cors::INTENT_HEADER;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::federation::export::{
-    INTENT_HEADER, decode_header, grant_header, transfer_refused,
-};
+use crate::routes::federation::export::{decode_header, grant_header, transfer_refused};
 use crate::routes::rocrate_import::{
     ImportMetadataRequest, ImportSourceRequest, ImportTargetRequest, SubmitImportRequest,
     SubmitImportResponse, UploadRoCrateResponse, owner_node_url, parse_import_metadata,

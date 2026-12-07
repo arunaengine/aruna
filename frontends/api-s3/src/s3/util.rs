@@ -4,7 +4,7 @@
 
 use aruna_core::stream::BackendStream;
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum};
-use aruna_core::structs::storage::blob::{BackendLocation, ensure_confined_path};
+use aruna_core::structs::storage::blob::BackendLocation;
 use aruna_core::structs::storage::format::{StoredEncryption, StoredFormat};
 use aruna_core::structs::storage::multipart::{MultipartChecksumHint, MultipartChecksumType};
 use aruna_core::structs::storage::object_read::ObjectRangeRequest;
@@ -18,22 +18,13 @@ use s3s::dto::{
     ChecksumType, CompletedPart, CopySource, CreateMultipartUploadInput, PartNumber, PutObjectInput,
 };
 use s3s::{S3Error, S3ErrorCode, S3Result, s3_error};
-use std::path::Path;
 use ulid::Ulid;
 
+pub(crate) use crate::object_key::{bucket_name_reason, validate_object_key};
 pub use aruna_ops_data::s3::access::admit::operation_permission;
 
 pub(crate) fn anonymous_read_allowed(operation_name: &str) -> bool {
     matches!(operation_name, "GetObject")
-}
-
-pub(crate) fn validate_object_key(key: &str) -> S3Result<()> {
-    if key.is_empty() {
-        return Err(s3_error!(InvalidArgument, "Object key must not be empty"));
-    }
-
-    ensure_confined_path(Path::new(key))
-        .map_err(|err| s3_error!(InvalidArgument, "{}", err.to_string()))
 }
 
 pub(crate) fn convert_input(mut input: PutObjectInput) -> S3Result<BlobPutObjectInput, S3Error> {
@@ -300,38 +291,6 @@ pub(crate) fn map_checksum_algorithm(algorithm: ChecksumAlgorithm) -> Option<S3C
         )),
         ChecksumAlgorithm::Md5 => None,
     }
-}
-
-/// Names the first bucket-naming rule `name` violates, mirroring the rules the
-/// S3 framework enforces at path parse time so the node can answer with a
-/// reason instead of a bare `InvalidBucketName` code.
-pub(crate) fn bucket_name_reason(name: &str) -> Option<&'static str> {
-    if name.len() < 3 {
-        return Some("Bucket names must contain at least 3 characters.");
-    }
-    if name.len() > 63 {
-        return Some("Bucket names must contain at most 63 characters.");
-    }
-    if !name.bytes().all(|byte| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'-'
-    }) {
-        return Some("Bucket names may only contain lowercase letters, digits, dots and dashes.");
-    }
-    let ends_alphanumeric =
-        |byte: Option<u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric());
-    if !ends_alphanumeric(name.bytes().next()) || !ends_alphanumeric(name.bytes().next_back()) {
-        return Some("Bucket names must start and end with a letter or a digit.");
-    }
-    if name.contains("..") {
-        return Some("Bucket names must not contain two dots in a row.");
-    }
-    if name.parse::<std::net::Ipv4Addr>().is_ok() {
-        return Some("Bucket names must not look like an IP address.");
-    }
-    if name.starts_with("xn--") {
-        return Some("Bucket names must not start with xn--.");
-    }
-    None
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 
 use crate::auth::RealmAuth;
 use crate::error::{ServerError, ServerResult};
+pub use crate::metadata::model::StorageLocationRequest;
 use crate::server::state::ServerState;
 use aruna_core::structs::storage::dataset_location::DatasetLocation;
 use aruna_ops_data::git::GitError;
@@ -33,22 +34,6 @@ impl StorageLocation {
             prefix: location.prefix,
             default,
         }
-    }
-}
-
-/// A chosen storage location. The prefix is normalized: no leading `/`, one trailing `/`.
-#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StorageLocationRequest {
-    pub bucket: String,
-    pub prefix: String,
-}
-
-impl StorageLocationRequest {
-    /// The checked location, or 400 with the rule the input breaks.
-    pub fn location(&self) -> ServerResult<DatasetLocation> {
-        DatasetLocation::new(&self.bucket, &self.prefix)
-            .map_err(|error| ServerError::BadRequestMessage(error.to_string()))
     }
 }
 
