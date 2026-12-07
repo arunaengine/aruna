@@ -50,13 +50,18 @@ jobs:
         with:
           shared-key: tests-linux
 
-      # The selections match the test builds below. The wrapper fails every workspace crate at
-      # once and --keep-going still builds every third-party crate, so the failures are expected.
+      # Same selections as the test builds below. The wrapper passes Cargo's rustc probes and fails
+      # each workspace crate at once; --keep-going still builds every third-party crate.
       - name: Build the test dependencies
         if: steps.rust.outputs.cache-hit != 'true'
-        env:
-          RUSTC_WORKSPACE_WRAPPER: /usr/bin/false
         run: |
+          export RUSTC_WORKSPACE_WRAPPER="$RUNNER_TEMP/rustc-skip"
+          cat > "$RUSTC_WORKSPACE_WRAPPER" <<'EOF'
+          #!/bin/sh
+          case " $* " in *" --crate-name ___ "*) ;; *" --crate-name "*) exit 1 ;; esac
+          exec "$@"
+          EOF
+          chmod +x "$RUSTC_WORKSPACE_WRAPPER"
           cargo build --keep-going --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor \
             --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access \
             --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp \
