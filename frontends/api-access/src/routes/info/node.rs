@@ -102,7 +102,7 @@ pub enum TelemetryState {
 }
 
 impl TelemetryState {
-    pub(crate) fn of(held: Option<&HeldHeartbeat>) -> Self {
+    pub fn of(held: Option<&HeldHeartbeat>) -> Self {
         match held {
             None => Self::Absent,
             Some(held) if u128::from(held.age_ms) <= MAX_HEARTBEAT_AGE.as_millis() => Self::Fresh,
@@ -585,7 +585,7 @@ pub async fn get_info(
     (StatusCode::OK, Json(run_node_info(&state, auth).await))
 }
 
-pub(crate) async fn run_node_info(state: &ServerState, auth: Option<AuthContext>) -> InfoResponse {
+pub async fn run_node_info(state: &ServerState, auth: Option<AuthContext>) -> InfoResponse {
     let access = info_access(state, auth.as_ref()).await;
     let realm = access != InfoAccess::Public;
     let admin = access == InfoAccess::Admin;

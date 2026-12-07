@@ -20,15 +20,12 @@ use crate::auth::OwnerAuth;
 use crate::auth::parse_group_id;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_core::errors::StagingSourceError;
 use aruna_core::id::NodeId;
 use aruna_core::structs::synced_folder::{
     ActionKind, ActionOutcome, ActionScope, FolderMode, FolderState, RemoteBinding,
 };
 use aruna_core::types::Key;
-use aruna_ops_data::device::sync::actions::{
-    ActionError, ApplyActionInput, ExpectedEntry, apply_action,
-};
+use aruna_ops_data::device::sync::actions::{ApplyActionInput, ExpectedEntry, apply_action};
 use aruna_ops_data::device::sync::folders::bind::{bind_folder, finish_binding, request_sync};
 use aruna_ops_data::device::sync::folders::reads::{
     folder_counters, list_actions, list_entries, list_folders, read_bound, read_entry,
@@ -37,7 +34,6 @@ use aruna_ops_data::device::sync::folders::unbind::unbind_folder;
 use aruna_ops_data::device::sync::folders::{
     BindFolderInput, FolderError, set_folder_state, set_propagate_deletes,
 };
-use aruna_ops_data::staging::offered_directory::OfferedDirectoryError;
 
 use super::dto::{
     ActionRecordPage, ActionScopeName, EntryAction, FolderEntryPage, FolderEntryView,
@@ -184,78 +180,6 @@ fn decode_cursor(cursor: Option<String>) -> ServerResult<Option<Key>> {
                 .map_err(|_| ServerError::BadRequestReason("malformed cursor".to_string()))
         })
         .transpose()
-}
-
-impl From<FolderError> for ServerError {
-    fn from(error: FolderError) -> Self {
-        match error {
-            FolderError::NotFound => ServerError::NotFound,
-            FolderError::TooManyFolders(_)
-            | FolderError::RootOverlaps(_)
-            | FolderError::BucketBound(_)
-            | FolderError::RemoteBucketConflict { .. } => ServerError::Conflict(error.to_string()),
-            FolderError::NotRealmNode(_) | FolderError::RemoteBucketMissing { .. } => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            FolderError::RemoteForbidden { .. } => ServerError::Forbidden,
-            FolderError::DownloadOnly | FolderError::StillBinding => {
-                ServerError::Conflict(error.to_string())
-            }
-            FolderError::RemoteUnreachable { .. } => {
-                ServerError::BadGatewayReason(error.to_string())
-            }
-            FolderError::BucketExists { .. } => {
-                ServerError::Refused(StatusCode::CONFLICT, "bucket_exists", error.to_string())
-            }
-            FolderError::Unavailable => ServerError::ServiceUnavailableReason(error.to_string()),
-            FolderError::Offer(offer) => ServerError::from(offer),
-            FolderError::ListVersions(_)
-            | FolderError::DeleteObject(_)
-            | FolderError::DeleteBucket(_)
-            | FolderError::ListUploads(_)
-            | FolderError::AbortUpload(_) => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-/// An unusable directory is the owner's problem, not this node's.
-impl From<OfferedDirectoryError> for ServerError {
-    fn from(error: OfferedDirectoryError) -> Self {
-        match error {
-            OfferedDirectoryError::BucketTaken(_) | OfferedDirectoryError::ReadOnly(_) => {
-                ServerError::Conflict(error.to_string())
-            }
-            OfferedDirectoryError::NotOffered(_) => ServerError::NotFound,
-            OfferedDirectoryError::TooManyFiles(_) => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            OfferedDirectoryError::HandleMissing => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            OfferedDirectoryError::Source(
-                source @ (StagingSourceError::NotFound
-                | StagingSourceError::AccessDenied
-                | StagingSourceError::CheckError(_)),
-            ) => ServerError::BadRequestReason(format!("the directory is unusable: {source}")),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<ActionError> for ServerError {
-    fn from(error: ActionError) -> Self {
-        match error {
-            ActionError::NotFound => ServerError::NotFound,
-            ActionError::NoRemoteVersion | ActionError::ExpectedMissing => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            ActionError::RemoteUnavailable | ActionError::Unavailable => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            ActionError::Folder(folder) => ServerError::from(folder),
-            ActionError::Storage(error) => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 /// One folder with the counters its entries currently add up to.

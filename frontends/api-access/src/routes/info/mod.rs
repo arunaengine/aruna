@@ -10,7 +10,7 @@ mod realm;
 mod tests;
 mod usage;
 
-pub(crate) use self::node::run_node_info;
+pub use self::node::run_node_info;
 pub use self::node::{
     BackendCapabilities, BackendLimits, BackendSuitability, DownloadSlotsResponse,
     ExecutorCapabilityResponse, NodeDocumentResponse, NodeInfoResponse, NodeKindInfo,
@@ -23,7 +23,7 @@ pub use self::placement::{
     RealmPlacementResponse, RealmPlacementStrategy, get_realm_placement, mutate_realm_placement,
 };
 pub use self::quota::{GroupCapOverride, RealmQuotaConfig, RealmQuotaOverride, set_realm_quota};
-pub(crate) use self::realm::run_realm_info;
+pub use self::realm::run_realm_info;
 pub use self::realm::{
     PublicNode, RealmInfoResponse, RealmProviderResponse, RealmPublicOverview,
     RealmReplicationResponse, get_realm_info,
@@ -53,7 +53,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(usage::get_usage))
 }
 
-pub(crate) async fn is_realm_admin(state: &ServerState, auth: &AuthContext) -> ServerResult<bool> {
+pub async fn is_realm_admin(state: &ServerState, auth: &AuthContext) -> ServerResult<bool> {
     let realm_id = state.get_realm_id();
     permission_granted(
         state,
@@ -82,13 +82,13 @@ async fn require_realm_admin(
 /// How much of `/info` a caller may see. Foreign-realm tokens are treated like
 /// anonymous callers: `/info` answers every caller, it just answers with less.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InfoAccess {
+pub enum InfoAccess {
     Public,
     Realm,
     Admin,
 }
 
-pub(crate) async fn info_access(state: &ServerState, auth: Option<&AuthContext>) -> InfoAccess {
+pub async fn info_access(state: &ServerState, auth: Option<&AuthContext>) -> InfoAccess {
     let Some(auth) = auth else {
         return InfoAccess::Public;
     };

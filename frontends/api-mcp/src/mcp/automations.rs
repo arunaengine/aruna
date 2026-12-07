@@ -126,7 +126,7 @@ fn payload<T: Serialize>(value: T) -> Result<Json<JsonPayload>, CallToolResult> 
     Ok(Json(JsonPayload(value)))
 }
 
-pub(crate) fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
+pub fn toolset() -> rmcp::handler::server::router::tool::ToolRouter<McpServer> {
     McpServer::automation_router()
 }
 

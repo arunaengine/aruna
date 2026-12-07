@@ -8,7 +8,7 @@ use aruna_clock::unix_timestamp_millis;
 use aruna_core::compute::SecretBytes;
 use aruna_core::structs::execution::webhook::{WEBHOOK_EVENT, WebhookSubscription};
 use aruna_ops_work::notifications::webhook::{
-    ReadWebhookOperation, RemoveWebhookOperation, SetWebhookOperation, WebhookError,
+    ReadWebhookOperation, RemoveWebhookOperation, SetWebhookOperation,
 };
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -21,7 +21,7 @@ use utoipa_axum::routes;
 
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::routes::emails::{setting_error, settings_node};
+use crate::routes::emails::settings_node;
 use crate::server::state::ServerState;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -205,16 +205,6 @@ fn response(subscription: WebhookSubscription, secret: Option<String>) -> Webhoo
         event: WEBHOOK_EVENT.to_string(),
         created_at_ms: subscription.created_at_ms,
         secret,
-    }
-}
-
-impl From<WebhookError> for ServerError {
-    fn from(error: WebhookError) -> Self {
-        match error {
-            WebhookError::InvalidUrl => ServerError::BadRequestReason(error.to_string()),
-            WebhookError::Setting(error) => setting_error(error),
-            WebhookError::Conversion(_) => ServerError::InternalError(error.into()),
-        }
     }
 }
 

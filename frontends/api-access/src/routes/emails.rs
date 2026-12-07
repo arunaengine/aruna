@@ -10,8 +10,7 @@ use aruna_core::structs::execution::email::EmailPreference;
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities};
 use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_work::notifications::email::{ReadEmailOperation, RemoveEmailOperation};
-use aruna_ops_work::notifications::opt_in::{EmailError, EmailOptIn, SetEmailOperation};
-use aruna_ops_work::notifications::setting_rows::SettingError;
+use aruna_ops_work::notifications::opt_in::{EmailOptIn, SetEmailOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::State;
@@ -206,32 +205,6 @@ fn response(preference: EmailPreference) -> EmailResponse {
     EmailResponse {
         categories: preference.categories,
         created_at_ms: preference.created_at_ms,
-    }
-}
-
-impl From<EmailError> for ServerError {
-    fn from(error: EmailError) -> Self {
-        match error {
-            EmailError::InvalidCategories | EmailError::NotVerified => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            EmailError::NotConfigured => ServerError::Conflict(error.to_string()),
-            EmailError::Setting(error) => setting_error(error),
-            EmailError::Storage(_) | EmailError::Conversion(_) => {
-                ServerError::InternalError(error.into())
-            }
-        }
-    }
-}
-
-pub(crate) fn setting_error(error: SettingError) -> ServerError {
-    match error {
-        SettingError::Config(_) => ServerError::ServiceUnavailableReason(error.to_string()),
-        SettingError::Register(_) => ServerError::Conflict(error.to_string()),
-        // The write is one local batch, so a failed one stored nothing.
-        SettingError::Build(_) | SettingError::Storage(_) | SettingError::Io(_) => {
-            ServerError::InternalError(error.into())
-        }
     }
 }
 

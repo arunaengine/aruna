@@ -5,16 +5,13 @@
 use std::sync::Arc;
 
 use aruna_core::compute::SecretBytes;
-use aruna_core::errors::StorageError;
 use aruna_core::outbound::SmtpSettings;
 use aruna_core::realm_vault::RealmVaultKey;
 use aruna_core::structs::execution::email::{RealmEmailProfile, SmtpTls};
 use aruna_core::structs::identity::auth::{AuthContext, NodeCapabilities, Permission};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_ops_identity::realm::set_email::{
-    EmailInput, SetEmailConfig, SetEmailError, SetEmailOperation,
-};
+use aruna_ops_identity::realm::set_email::{EmailInput, SetEmailConfig, SetEmailOperation};
 use aruna_ops_work::notifications::email::{CheckSmtpOperation, RefreshMailOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -316,25 +313,6 @@ async fn change_profile(
         tracing::warn!(%error, "Mail settings refresh stopped after a profile change");
     }
     Ok(stored)
-}
-
-impl From<SetEmailError> for ServerError {
-    fn from(error: SetEmailError) -> Self {
-        match error {
-            SetEmailError::ConfigMissing => ServerError::NotFound,
-            SetEmailError::Unauthorized | SetEmailError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetEmailError::InvalidProfile { .. } | SetEmailError::PasswordRequired => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            SetEmailError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::config_conflict()
-            }
-            SetEmailError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 #[cfg(test)]

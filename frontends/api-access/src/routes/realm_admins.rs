@@ -5,10 +5,9 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::realm::set_admin::{SetAdminConfig, SetAdminError, SetAdminOperation};
+use aruna_ops_identity::realm::set_admin::{SetAdminConfig, SetAdminOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -108,7 +107,7 @@ async fn change_admin(
 ) -> ServerResult<Json<Vec<String>>> {
     let realm_id = state.get_realm_id();
     let user_id = UserId::from_string(user_id).map_err(|_| ServerError::BadRequest)?;
-    crate::routes::plugin_installs::refuse_plugin_account(state, user_id).await?;
+    crate::routes::access::service_accounts::refuse_plugin_account(state, user_id).await?;
     // Request policies live at this boundary; the operation only checks roles.
     ensure_permission(
         state,
@@ -139,26 +138,6 @@ fn sorted_ids(admins: HashSet<UserId>) -> Vec<String> {
     let mut ids: Vec<String> = admins.iter().map(UserId::to_string).collect();
     ids.sort();
     ids
-}
-
-impl From<SetAdminError> for ServerError {
-    fn from(error: SetAdminError) -> Self {
-        match error {
-            SetAdminError::InvalidUser => ServerError::BadRequest,
-            SetAdminError::Unauthorized | SetAdminError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetAdminError::DocumentMissing | SetAdminError::RoleMissing => ServerError::NotFound,
-            SetAdminError::LastAdmin => ServerError::Conflict(error.to_string()),
-            SetAdminError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict(
-                    "concurrent realm authorization update conflict; retry".to_string(),
-                )
-            }
-            SetAdminError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 #[cfg(test)]

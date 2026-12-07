@@ -11,10 +11,10 @@ use super::{
 use crate::auth::RealmAuth;
 use crate::error::ServerError;
 use crate::routes::iceberg::{catalog_page, catalog_table};
+use crate::routes::relay::node_directed;
 use crate::routes::storage::bucket::dataset::{DescribeBucketRequest, describe_bucket};
 use crate::routes::storage::bucket::metadata::{BucketIdentifierBody, get_bucket_metadata};
 use crate::routes::storage::bucket::usage::{UsageQuery, get_bucket_usage};
-use crate::routes::storage::relay::node_directed;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, bucket_permission_path};

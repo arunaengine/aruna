@@ -4,12 +4,11 @@
 
 use std::sync::Arc;
 
-use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocument};
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::realm::set_provider::{
-    ProviderChange, SetProviderConfig, SetProviderError, SetProviderOperation,
+    ProviderChange, SetProviderConfig, SetProviderOperation,
 };
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -182,26 +181,6 @@ fn provider_list(config: RealmConfigDocument) -> Vec<RealmProviderResponse> {
             discovery_url: provider.discovery_url,
         })
         .collect()
-}
-
-impl From<SetProviderError> for ServerError {
-    fn from(error: SetProviderError) -> Self {
-        match error {
-            SetProviderError::ConfigMissing | SetProviderError::UnknownProvider => {
-                ServerError::NotFound
-            }
-            SetProviderError::Unauthorized | SetProviderError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetProviderError::InvalidProvider { reason } => ServerError::BadRequestReason(reason),
-            SetProviderError::LastProvider => ServerError::Conflict(error.to_string()),
-            SetProviderError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::config_conflict()
-            }
-            SetProviderError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 #[cfg(test)]

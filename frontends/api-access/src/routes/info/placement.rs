@@ -8,19 +8,15 @@ use crate::error::{ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::errors::StorageError;
 use aruna_core::placement::transition::transition_health;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::structs::placement::record::PlacementScope;
 use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::placement::allocate_handle::HandleAllocationError;
 use aruna_ops_identity::placement::mutation::PlacementMutationOperation;
 use aruna_ops_identity::placement::provision::ProvisionBindingOperation;
-use aruna_ops_identity::realm::mutate_placement::{
-    MutatePlacementConfig, MutatePlacementError, RealmPlacementMutation,
-};
+use aruna_ops_identity::realm::mutate_placement::{MutatePlacementConfig, RealmPlacementMutation};
 use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
@@ -735,60 +731,4 @@ pub async fn mutate_realm_placement(
         StatusCode::OK,
         Json(RealmPlacementResponse::from_document(&document)),
     ))
-}
-
-impl From<HandleAllocationError> for ServerError {
-    fn from(error: HandleAllocationError) -> Self {
-        match error {
-            HandleAllocationError::StrategyNotFound(strategy_id) => ServerError::BadRequestReason(
-                format!("placement strategy {strategy_id} does not exist"),
-            ),
-            HandleAllocationError::PlacementHandleExhausted { .. } => {
-                ServerError::Conflict("placement handle space is exhausted".to_string())
-            }
-            HandleAllocationError::Append(error) => ServerError::from(error),
-            HandleAllocationError::ReadConfig(
-                aruna_ops_identity::document_repository::GetConfigError::DocumentNotFound,
-            ) => ServerError::NotFound,
-            HandleAllocationError::Storage(StorageError::TransactionConflict) => {
-                ServerError::Conflict(
-                    "concurrent placement provisioning conflict; retry".to_string(),
-                )
-            }
-            HandleAllocationError::Storage(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<MutatePlacementError> for ServerError {
-    fn from(error: MutatePlacementError) -> Self {
-        match error {
-            MutatePlacementError::ConfigMissing => ServerError::NotFound,
-            MutatePlacementError::InvalidInput(reason) => ServerError::BadRequestReason(reason),
-            error @ (MutatePlacementError::AdminDocumentError(_)
-            | MutatePlacementError::EmptyShardHolders { .. }
-            | MutatePlacementError::UnknownTransition { .. }
-            | MutatePlacementError::ForceWithoutProof { .. }) => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            MutatePlacementError::Unauthorized { .. } => ServerError::Forbidden,
-            MutatePlacementError::StrategyReferenced { strategy_id } => ServerError::Conflict(
-                format!("placement strategy {strategy_id} is currently referenced"),
-            ),
-            MutatePlacementError::JobFamilyImmutable { strategy_id } => ServerError::Conflict(
-                format!("placement strategy {strategy_id} is the immutable job-family strategy"),
-            ),
-            error @ MutatePlacementError::TransitionInFlight { .. } => {
-                ServerError::Conflict(error.to_string())
-            }
-            MutatePlacementError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict(
-                    "concurrent realm placement update conflict; retry".to_string(),
-                )
-            }
-            MutatePlacementError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }

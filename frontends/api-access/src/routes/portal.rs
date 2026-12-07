@@ -5,13 +5,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::features::{Feature, FeatureMode};
 use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_ops_identity::realm::set_portal::{SetPortalConfig, SetPortalError, SetPortalOperation};
+use aruna_ops_identity::realm::set_portal::{SetPortalConfig, SetPortalOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::State;
@@ -142,24 +141,6 @@ fn portal_view(config: &RealmConfigDocument) -> BTreeMap<String, bool> {
         features.insert("compute".to_string(), on);
     }
     features
-}
-
-impl From<SetPortalError> for ServerError {
-    fn from(error: SetPortalError) -> Self {
-        match error {
-            SetPortalError::ConfigMissing => ServerError::NotFound,
-            SetPortalError::Unauthorized | SetPortalError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetPortalError::PolicyChanged => ServerError::Conflict(error.to_string()),
-            SetPortalError::InvalidFeatures { reason } => ServerError::BadRequestReason(reason),
-            SetPortalError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::config_conflict()
-            }
-            SetPortalError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -34,7 +34,7 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
 mod tests {
     #[test]
     fn lists_device_routes() {
-        let openapi = serde_json::to_value(crate::openapi::ApiDoc::openapi()).unwrap();
+        let openapi = serde_json::to_value(aruna_api::openapi::ApiDoc::openapi()).unwrap();
         for path in [
             "/device/buckets",
             "/device/documents",

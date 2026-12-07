@@ -7,7 +7,7 @@ use super::compute::request_bearer;
 use super::data::map_bucket_error;
 use super::{McpServer, explained, internal_error, server_error};
 use crate::error::ServerError;
-use crate::routes::storage::relay::node_directed;
+use crate::routes::relay::node_directed;
 use aruna_core::compute::{SecretBytes, SharedSecret};
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::AuthContext;

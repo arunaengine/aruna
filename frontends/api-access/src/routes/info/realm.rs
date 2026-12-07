@@ -9,8 +9,8 @@ use super::node::{
 };
 use super::quota::RealmQuotaConfig;
 use super::usage::realm_totals;
+use crate::auth::AcceptedRealmsSetting;
 use crate::error::{ServerError, ServerResult};
-use crate::routes::federation::AcceptedRealmsSetting;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_millis;
 use aruna_core::heartbeat::HeldHeartbeat;
@@ -317,7 +317,7 @@ pub async fn get_realm_info(
     Ok((StatusCode::OK, Json(run_realm_info(&state, auth).await?)))
 }
 
-pub(crate) async fn run_realm_info(
+pub async fn run_realm_info(
     state: &ServerState,
     auth: Option<AuthContext>,
 ) -> ServerResult<RealmInfoResponse> {

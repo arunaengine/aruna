@@ -5,7 +5,6 @@
 use crate::error::{ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs as now_timestamp;
-use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::onboarding::{
     BootstrapOnboardingRequest, BootstrapOnboardingResponse, CreateSecretRequest,
@@ -20,24 +19,15 @@ use aruna_core::structs::identity::realm::{
 };
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::onboarding::consume_secret::ConsumeSecretError;
-use aruna_ops_identity::onboarding::create_secret::{
-    CreateSecretError, CreateSecretInput, CreateSecretOperation,
-};
-use aruna_ops_identity::onboarding::delete_secret::{
-    DeleteSecretError, DeleteSecretInput, DeleteSecretOperation,
-};
+use aruna_ops_identity::onboarding::create_secret::{CreateSecretInput, CreateSecretOperation};
+use aruna_ops_identity::onboarding::delete_secret::{DeleteSecretInput, DeleteSecretOperation};
 use aruna_ops_identity::onboarding::expiry_page::ExpiryPageOperation;
 use aruna_ops_identity::onboarding::finalize_bootstrap::{
-    BootstrapFinalizeError, BootstrapFinalizeInput, FinalizeBootstrapOperation,
+    BootstrapFinalizeInput, FinalizeBootstrapOperation,
 };
-use aruna_ops_identity::onboarding::inspect_secret::{
-    InspectSecretError, InspectSecretInput, InspectSecretOperation,
-};
+use aruna_ops_identity::onboarding::inspect_secret::{InspectSecretInput, InspectSecretOperation};
 use aruna_ops_identity::onboarding::live_page::LivePageOperation;
 use aruna_ops_identity::onboarding::read_secret::ReadSecretOperation;
-use aruna_ops_identity::onboarding::reserve_secret::ReserveSecretError;
-use aruna_ops_identity::realm::ensure_config::EnsureConfigError;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -905,89 +895,6 @@ fn declared_endpoints(config: &RealmConfigDocument, joiner: &str) -> Vec<StaticR
         })
         .cloned()
         .collect()
-}
-
-impl From<ConsumeSecretError> for ServerError {
-    fn from(error: ConsumeSecretError) -> Self {
-        match error {
-            ConsumeSecretError::NotFound
-            | ConsumeSecretError::Expired
-            | ConsumeSecretError::AlreadyClaimed
-            | ConsumeSecretError::InvalidSecret => ServerError::Unauthorized,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<BootstrapFinalizeError> for ServerError {
-    fn from(error: BootstrapFinalizeError) -> Self {
-        match error {
-            BootstrapFinalizeError::Reserve(
-                ReserveSecretError::NotFound
-                | ReserveSecretError::Expired
-                | ReserveSecretError::AlreadyClaimed
-                | ReserveSecretError::InvalidSecret,
-            ) => ServerError::Unauthorized,
-            BootstrapFinalizeError::Reserve(ReserveSecretError::DeviceCapExceeded { .. }) => {
-                ServerError::Conflict(error.to_string())
-            }
-            // The cap re-check reads a range, so a concurrent mint or redemption on
-            // this node can lose the transaction; the joiner may simply retry.
-            BootstrapFinalizeError::Reserve(ReserveSecretError::StorageError(
-                StorageError::TransactionConflict,
-            )) => ServerError::Conflict("concurrent enrollment conflict; retry".to_string()),
-            BootstrapFinalizeError::Reserve(ReserveSecretError::StorageError(error)) => {
-                error.into()
-            }
-            BootstrapFinalizeError::Consume(error) => ServerError::from(error),
-            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::DeletionPending) => {
-                ServerError::Conflict("group deletion is pending; retry enrollment".into())
-            }
-            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::NodeKindMismatch {
-                ..
-            }) => ServerError::BadRequest,
-            BootstrapFinalizeError::EnsureRealmConfig(EnsureConfigError::HandleSpaceExhausted) => {
-                ServerError::Conflict("realm handle space is exhausted".to_string())
-            }
-            BootstrapFinalizeError::ReservedNodeLabel(label) => ServerError::ReservedLabel(label),
-            BootstrapFinalizeError::LongNodeLocation => ServerError::BadRequest,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<InspectSecretError> for ServerError {
-    fn from(error: InspectSecretError) -> Self {
-        match error {
-            InspectSecretError::NotFound
-            | InspectSecretError::Expired
-            | InspectSecretError::AlreadyClaimed
-            | InspectSecretError::InvalidSecret => ServerError::Unauthorized,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<CreateSecretError> for ServerError {
-    fn from(error: CreateSecretError) -> Self {
-        match error {
-            CreateSecretError::DeviceCapExceeded { .. } => ServerError::Conflict(error.to_string()),
-            CreateSecretError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict("concurrent enrollment secret conflict; retry".to_string())
-            }
-            CreateSecretError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<DeleteSecretError> for ServerError {
-    fn from(error: DeleteSecretError) -> Self {
-        match error {
-            DeleteSecretError::NotFound => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 fn verify_node_proof(request: &BootstrapOnboardingRequest, node_id: NodeId) -> ServerResult<()> {

@@ -6,14 +6,13 @@ use crate::auth::{RealmAuth, ensure_permission};
 use crate::error::{ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
-use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::Permission;
 use aruna_core::structs::identity::realm::{
     GroupQuotaOverride, QuotaConfig, ReplicaQuota, UserCapOverride,
 };
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::realm::set_quota::{SetQuotaConfig, SetQuotaError, SetQuotaOperation};
+use aruna_ops_identity::realm::set_quota::{SetQuotaConfig, SetQuotaOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::State;
@@ -282,21 +281,4 @@ pub async fn set_realm_quota(
     .map_err(ServerError::from)?;
     let response = RealmQuotaConfig::from(stored.quota).with_replicas(&stored.replica_quota);
     Ok((StatusCode::OK, Json(response)))
-}
-
-impl From<SetQuotaError> for ServerError {
-    fn from(error: SetQuotaError) -> Self {
-        match error {
-            SetQuotaError::ConfigMissing => ServerError::NotFound,
-            SetQuotaError::Unauthorized | SetQuotaError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetQuotaError::InvalidQuota { reason } => ServerError::BadRequestReason(reason),
-            SetQuotaError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict("concurrent realm quota update conflict; retry".to_string())
-            }
-            SetQuotaError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }

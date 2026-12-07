@@ -2,13 +2,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::data::{WriteObjectInput, write_text};
+use super::data::write_text;
 use super::{
     JsonPayload, McpServer, bad_request, empty_extras, explained, internal_error, parse_ulid,
     request_auth, server_error, tool_extras,
 };
 use crate::job_service::{cancel_job_routed, list_owned_jobs, read_job_routed};
 use crate::jobs::family_report;
+use crate::routes::storage::writes::WriteObjectInput;
 use aruna_core::compute::runtimes::{
     QUICK_RUNTIMES, QuickRuntime, SESSION_RUNTIMES, SESSION_TAG, SESSION_TAG_NOTEBOOK,
     SessionRuntime, quick_runtime,

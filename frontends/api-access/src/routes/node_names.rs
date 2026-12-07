@@ -8,7 +8,6 @@ use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::actor;
 use crate::server::state::ServerState;
-use aruna_core::errors::StorageError;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::identity::realm::NodeCoordinates;
@@ -243,25 +242,4 @@ async fn set_name(
             coordinates: place.coordinates.map(CoordinatesBody::from),
         }),
     ))
-}
-
-impl From<NodeNameError> for ServerError {
-    fn from(error: NodeNameError) -> Self {
-        match error {
-            error @ (NodeNameError::InvalidName
-            | NodeNameError::InvalidCoordinates
-            | NodeNameError::EmptyChange) => ServerError::BadRequestReason(error.to_string()),
-            NodeNameError::UnknownNode { .. } | NodeNameError::ConfigMissing => {
-                ServerError::NotFound
-            }
-            NodeNameError::Unauthorized | NodeNameError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            NodeNameError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict("concurrent realm configuration update; retry".to_string())
-            }
-            NodeNameError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
