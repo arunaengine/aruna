@@ -130,6 +130,22 @@ impl OpState {
     }
 }
 
+/// The value a put command stores and how long it lives.
+struct PutCommand {
+    key: DhtKeyId,
+    realm_id: RealmId,
+    value: Vec<u8>,
+    ttl: std::time::Duration,
+}
+
+/// One RPC an operation sends to a peer in one of its phases.
+struct RpcCall {
+    phase: RpcPhase,
+    peer: NodeId,
+    request: DhtRequest,
+    trace_context: Option<DistributedTraceContext>,
+}
+
 #[derive(Debug)]
 struct PutOp {
     key: DhtKeyId,
@@ -362,7 +378,15 @@ impl DhtStateMachine {
                 value,
                 ttl,
                 trace_context,
-            } => self.handle_cmd_put(op_id, key, realm_id, value, ttl, trace_context, out),
+            } => {
+                let put = PutCommand {
+                    key,
+                    realm_id,
+                    value,
+                    ttl,
+                };
+                self.handle_cmd_put(op_id, put, trace_context, out)
+            }
             DhtCmd::Get {
                 op_id,
                 key,
@@ -386,23 +410,31 @@ impl DhtStateMachine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "dht.state.cmd_put",
         level = "debug",
-        skip(self, value, trace_context, out),
-        fields(op_id, key = %key, realm_id = %realm_id, value_len = value.len(), ttl_secs = ttl.as_secs())
+        skip(self, put, trace_context, out),
+        fields(
+            op_id,
+            key = %put.key,
+            realm_id = %put.realm_id,
+            value_len = put.value.len(),
+            ttl_secs = put.ttl.as_secs(),
+        )
     )]
     fn handle_cmd_put(
         &mut self,
         op_id: OpId,
-        key: DhtKeyId,
-        realm_id: RealmId,
-        value: Vec<u8>,
-        ttl: std::time::Duration,
+        put: PutCommand,
         trace_context: Option<DistributedTraceContext>,
         out: &mut SmallVec<[DhtEffect; 4]>,
     ) {
+        let PutCommand {
+            key,
+            realm_id,
+            value,
+            ttl,
+        } = put;
         if self.ops.contains_key(&op_id) {
             out.push(DhtEffect::Output(DhtOutput::Failed {
                 op_id,
@@ -475,7 +507,6 @@ impl DhtStateMachine {
         out.push(DhtEffect::Output(DhtOutput::Failed { op_id, error }));
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "dht.state.cmd_get",
         level = "debug",
@@ -1684,13 +1715,15 @@ impl DhtStateMachine {
             self.queue_rpc_pending(
                 op_id,
                 &mut op.pending,
-                RpcPhase::GetLookup,
-                peer,
-                DhtRequest::GetValue {
-                    key: op.key,
-                    realm_filter: op.realm_filter,
+                RpcCall {
+                    phase: RpcPhase::GetLookup,
+                    peer,
+                    request: DhtRequest::GetValue {
+                        key: op.key,
+                        realm_filter: op.realm_filter,
+                    },
+                    trace_context: op.trace_context.clone(),
                 },
-                op.trace_context.clone(),
                 out,
             );
             op.frontier.sent_queries = op.frontier.sent_queries.saturating_add(1);
@@ -1718,12 +1751,14 @@ impl DhtStateMachine {
             self.queue_rpc_pending(
                 op_id,
                 &mut op.pending,
-                RpcPhase::PutLookup,
-                peer,
-                DhtRequest::FindNode {
-                    target: *op.key.as_bytes(),
+                RpcCall {
+                    phase: RpcPhase::PutLookup,
+                    peer,
+                    request: DhtRequest::FindNode {
+                        target: *op.key.as_bytes(),
+                    },
+                    trace_context: op.trace_context.clone(),
                 },
-                op.trace_context.clone(),
                 out,
             );
             op.frontier.sent_queries = op.frontier.sent_queries.saturating_add(1);
@@ -1763,18 +1798,20 @@ impl DhtStateMachine {
             self.queue_rpc_pending(
                 op_id,
                 &mut op.pending,
-                RpcPhase::PutStore,
-                peer,
-                DhtRequest::PutValue {
-                    key: op.key,
-                    realm_id: op.realm_id,
-                    value: op.value.clone(),
-                    expires_at: op.expires_at,
-                    revision,
-                    publisher: self.local_id,
-                    signature: Some(signature),
+                RpcCall {
+                    phase: RpcPhase::PutStore,
+                    peer,
+                    request: DhtRequest::PutValue {
+                        key: op.key,
+                        realm_id: op.realm_id,
+                        value: op.value.clone(),
+                        expires_at: op.expires_at,
+                        revision,
+                        publisher: self.local_id,
+                        signature: Some(signature),
+                    },
+                    trace_context: op.trace_context.clone(),
                 },
-                op.trace_context.clone(),
                 out,
             );
         }
@@ -2034,31 +2071,40 @@ impl DhtStateMachine {
         self.queue_rpc_pending(
             op_id,
             op.pending_mut(),
-            phase,
-            peer,
-            request,
-            trace_context,
+            RpcCall {
+                phase,
+                peer,
+                request,
+                trace_context,
+            },
             out,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(
         name = "dht.state.queue_rpc_pending",
         level = "debug",
-        skip(self, pending, request, trace_context, out),
-        fields(op_id, phase = ?phase, peer = %peer, request = request_kind(&request))
+        skip(self, pending, call, out),
+        fields(
+            op_id,
+            phase = ?call.phase,
+            peer = %call.peer,
+            request = request_kind(&call.request),
+        )
     )]
     fn queue_rpc_pending(
         &self,
         op_id: OpId,
         pending: &mut PendingMap,
-        phase: RpcPhase,
-        peer: NodeId,
-        request: DhtRequest,
-        trace_context: Option<DistributedTraceContext>,
+        call: RpcCall,
         out: &mut SmallVec<[DhtEffect; 4]>,
     ) {
+        let RpcCall {
+            phase,
+            peer,
+            request,
+            trace_context,
+        } = call;
         let deadline_tick = self.current_tick.saturating_add(RPC_TIMEOUT_TICKS);
         pending.insert(
             PendingKey::Rpc { phase, peer },
@@ -2125,7 +2171,6 @@ impl DhtStateMachine {
         )));
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn queue_storage_merge(
         &self,
         op_id: OpId,

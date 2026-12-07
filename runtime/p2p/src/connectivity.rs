@@ -228,21 +228,26 @@ pub(crate) async fn peer_connectivity_status(
     state.lock().await.status(Instant::now())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What the connectivity manager reaches peers with and records their state in.
+pub(crate) struct Connectivity {
+    pub(crate) dht: Arc<DhtHandle>,
+    pub(crate) address_lookup: MemoryLookup,
+    pub(crate) connection_pool: ConnectionPool,
+    pub(crate) discovery_method: DiscoveryMethod,
+    pub(crate) realm_id: RealmId,
+    pub(crate) signed_authorized_nodes: Arc<RwLock<Vec<NodeId>>>,
+    pub(crate) state: Arc<Mutex<PeerManagerState>>,
+    pub(crate) diagnostics: Arc<Mutex<NetworkDiagnosticsState>>,
+}
+
 pub(crate) async fn run_connectivity_manager(
-    dht: Arc<DhtHandle>,
-    address_lookup: MemoryLookup,
-    connection_pool: ConnectionPool,
-    discovery_method: DiscoveryMethod,
-    realm_id: RealmId,
-    signed_authorized_nodes: Arc<RwLock<Vec<NodeId>>>,
-    state: Arc<Mutex<PeerManagerState>>,
-    diagnostics: Arc<Mutex<NetworkDiagnosticsState>>,
+    connectivity: Connectivity,
     mut event_rx: mpsc::Receiver<PeerEvent>,
     shutdown: CancellationToken,
 ) {
+    let state = &connectivity.state;
     loop {
-        drain_connectivity_events(&state, &mut event_rx).await;
+        drain_connectivity_events(state, &mut event_rx).await;
 
         let now = Instant::now();
         let due_peers = state.lock().await.due_peers(now);
@@ -251,20 +256,10 @@ pub(crate) async fn run_connectivity_manager(
                 if shutdown.is_cancelled() {
                     return;
                 }
-                let authorized_nodes = signed_authorized_nodes.read().clone();
+                let authorized_nodes = connectivity.signed_authorized_nodes.read().clone();
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
-                    _ = run_connectivity_attempt(
-                        &dht,
-                        &address_lookup,
-                        &connection_pool,
-                        &discovery_method,
-                        realm_id,
-                        &authorized_nodes,
-                        &state,
-                        &diagnostics,
-                        peer,
-                    ) => {}
+                    _ = run_connectivity_attempt(&connectivity, &authorized_nodes, peer) => {}
                 }
             }
             continue;
@@ -276,9 +271,9 @@ pub(crate) async fn run_connectivity_manager(
             _ = shutdown.cancelled() => break,
             maybe_event = event_rx.recv() => {
                 let Some(event) = maybe_event else { break };
-                apply_connectivity_event(&state, event).await;
+                apply_connectivity_event(state, event).await;
                 while let Ok(event) = event_rx.try_recv() {
-                    apply_connectivity_event(&state, event).await;
+                    apply_connectivity_event(state, event).await;
                 }
             }
             _ = tokio::time::sleep(wait) => {}
@@ -319,18 +314,21 @@ async fn apply_connectivity_event(state: &Arc<Mutex<PeerManagerState>>, event: P
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_connectivity_attempt(
-    dht: &DhtHandle,
-    address_lookup: &MemoryLookup,
-    connection_pool: &ConnectionPool,
-    discovery_method: &DiscoveryMethod,
-    realm_id: RealmId,
+    connectivity: &Connectivity,
     signed_authorized_nodes: &[NodeId],
-    state: &Arc<Mutex<PeerManagerState>>,
-    diagnostics: &Arc<Mutex<NetworkDiagnosticsState>>,
     peer: NodeId,
 ) {
+    let Connectivity {
+        dht,
+        address_lookup,
+        connection_pool,
+        discovery_method,
+        state,
+        diagnostics,
+        ..
+    } = connectivity;
+    let realm_id = connectivity.realm_id;
     let source = state.lock().await.peer_source(peer);
 
     let mut result = dht.bootstrap_nodes(&[peer]).await;

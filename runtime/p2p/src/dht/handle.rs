@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
 use super::constants::{CMD_CHANNEL_CAPACITY, INBOUND_STREAM_CAPACITY};
-use super::driver::{CallerOutcome, DhtDriver, DriverCmd, DriverCmdSender, InboundSender};
+use super::driver::{
+    CallerOutcome, DhtDriver, DriverCmd, DriverCmdSender, DriverParts, InboundSender,
+};
 use super::protocol::{DhtIoError, DhtOutputValue, DhtPutStats};
 use super::state::DhtStateMachine;
 use super::storage::DhtClock;
@@ -70,16 +72,15 @@ impl DhtHandle {
         let clock = DhtClock::new();
         let mut state = DhtStateMachine::new(local_id, secret_key, clock.current_secs());
         state.set_peer_kinds(peer_kinds);
-        let driver = DhtDriver::with_clock(
-            state,
-            clock,
+        let parts = DriverParts {
             endpoint,
             storage,
             connection_pool,
             cmd_rx,
-            inbound_stream_rx,
-            shutdown.clone(),
-        );
+            inbound_rx: inbound_stream_rx,
+            shutdown: shutdown.clone(),
+        };
+        let driver = DhtDriver::with_clock(state, clock, parts);
 
         let driver_task = tokio::spawn(async move {
             driver.run().await;

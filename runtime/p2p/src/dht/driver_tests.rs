@@ -136,16 +136,15 @@ async fn make_driver(seed: u8) -> (DhtDriver, ConnectionPool, TempDir) {
     );
     let (_cmd_tx, cmd_rx) = mpsc::bounded_blocking_async(CMD_CHANNEL_CAPACITY);
     let (_inbound_tx, inbound_rx) = mpsc::bounded_blocking_async(1);
-    let driver = DhtDriver::with_clock(
-        state,
-        DhtClock::new(),
+    let parts = DriverParts {
         endpoint,
-        storage,
-        pool.clone(),
+        storage: storage.into(),
+        connection_pool: pool.clone(),
         cmd_rx,
         inbound_rx,
-        CancellationToken::new(),
-    );
+        shutdown: CancellationToken::new(),
+    };
+    let driver = DhtDriver::with_clock(state, DhtClock::new(), parts);
     (driver, pool, directory)
 }
 

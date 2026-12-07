@@ -300,7 +300,6 @@ impl std::fmt::Debug for DhtDriver {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn next_driver_event(
     lane: DriverLane,
     shutdown: &CancellationToken,
@@ -382,41 +381,32 @@ async fn next_driver_event(
     }
 }
 
+/// The endpoint, storage, connections, channels and shutdown token a DHT driver runs with.
+#[derive(Debug)]
+pub struct DriverParts {
+    pub endpoint: Endpoint,
+    pub storage: Arc<dyn StoragePort>,
+    pub connection_pool: ConnectionPool,
+    pub cmd_rx: DriverCmdReceiver,
+    pub inbound_rx: InboundReceiver,
+    pub shutdown: CancellationToken,
+}
+
 impl DhtDriver {
-    pub fn new(
-        state: DhtStateMachine,
-        endpoint: Endpoint,
-        storage: impl Into<Arc<dyn StoragePort>>,
-        connection_pool: ConnectionPool,
-        cmd_rx: DriverCmdReceiver,
-        inbound_rx: InboundReceiver,
-        shutdown: CancellationToken,
-    ) -> Self {
+    pub fn new(state: DhtStateMachine, parts: DriverParts) -> Self {
         let clock = DhtClock::from_secs(state.clock_secs());
-        Self::with_clock(
-            state,
-            clock,
+        Self::with_clock(state, clock, parts)
+    }
+
+    pub(crate) fn with_clock(state: DhtStateMachine, clock: DhtClock, parts: DriverParts) -> Self {
+        let DriverParts {
             endpoint,
             storage,
             connection_pool,
             cmd_rx,
             inbound_rx,
             shutdown,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn with_clock(
-        state: DhtStateMachine,
-        clock: DhtClock,
-        endpoint: Endpoint,
-        storage: impl Into<Arc<dyn StoragePort>>,
-        connection_pool: ConnectionPool,
-        cmd_rx: DriverCmdReceiver,
-        inbound_rx: InboundReceiver,
-        shutdown: CancellationToken,
-    ) -> Self {
-        let storage: Arc<dyn StoragePort> = storage.into();
+        } = parts;
         let (io_tx, io_rx) = mpsc::bounded_async(IO_EVENT_CAPACITY);
         let (revision_tx, revision_rx) = tokio::sync::mpsc::channel(CMD_CHANNEL_CAPACITY);
         let revision_task = tokio::spawn(run_revision_allocator(
@@ -1792,18 +1782,15 @@ async fn mutate_storage_with(
             match start_storage_txn(storage, op_id, stage).await {
                 Ok(mut owner) => match owner.id() {
                     Some(txn_id) => {
-                        run_storage_txn(
+                        let request = TxnRequest {
                             storage,
                             op_id,
                             stage,
                             key,
-                            txn_id,
-                            &mut owner,
                             mutation,
                             clock,
-                            defer_count_lock,
-                        )
-                        .await
+                        };
+                        run_storage_txn(request, txn_id, &mut owner, defer_count_lock).await
                     }
                     None => Err(TransactionFailure::Failed(DhtIoError::storage(
                         "DHT transaction owner missing transaction",
@@ -2050,18 +2037,31 @@ async fn reserve_key_slot(
         .map(Some)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_storage_txn(
-    storage: &dyn StoragePort,
+/// One storage mutation of a DHT operation stage, applied in its own transaction.
+#[derive(Clone, Copy)]
+struct TxnRequest<'a> {
+    storage: &'a dyn StoragePort,
     op_id: OpId,
     stage: StorageStage,
     key: DhtKeyId,
+    mutation: &'a StorageMutation,
+    clock: Option<&'a DhtClock>,
+}
+
+async fn run_storage_txn(
+    request: TxnRequest<'_>,
     txn_id: TxnId,
     owner: &mut TransactionOwner,
-    mutation: &StorageMutation,
-    clock: Option<&DhtClock>,
     defer_count_lock: bool,
 ) -> Result<TxnOutcome, TransactionFailure> {
+    let TxnRequest {
+        storage,
+        op_id,
+        stage,
+        key,
+        mutation,
+        clock,
+    } = request;
     let read = Effect::Storage(StorageEffect::Read {
         key_space: DHT_KEYSPACE,
         key: ByteView::from(key.as_bytes().as_slice()),
