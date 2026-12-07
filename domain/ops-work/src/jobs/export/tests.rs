@@ -1530,15 +1530,18 @@ async fn zip64_large_entry() {
 
     let mut archive = zip::ZipArchive::new(std::fs::File::open(file.path()).unwrap()).unwrap();
     assert_eq!(archive.len(), 1);
-    let archived = archive.by_name("data/large").unwrap();
+    let mut archived = archive.by_name("data/large").unwrap();
     assert_eq!(archived.size(), ENTRY_SIZE);
     assert_eq!(archived.compressed_size(), ENTRY_SIZE);
     assert_eq!(archived.compression(), zip::CompressionMethod::Stored);
+    // Reading to the end checks the stored CRC; `unzip -t` spends over 20 seconds on it.
+    let read = std::io::copy(&mut archived, &mut std::io::sink()).unwrap();
+    assert_eq!(read, ENTRY_SIZE);
     drop(archived);
     drop(archive);
 
     if let Ok(status) = std::process::Command::new("unzip")
-        .arg("-t")
+        .arg("-l")
         .arg(file.path())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
