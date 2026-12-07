@@ -31,6 +31,7 @@ use aruna_ops_data::metadata::record_reads::DocumentRecordOperation;
 use aruna_ops_identity::realm::claim_admin::{ClaimInitialInput, ClaimInitialOperation};
 use aruna_runner::driver::{DriverContext, drive};
 use aruna_test_harness::projection::replay_event_log;
+use futures_util::future::join_all;
 use ulid::Ulid;
 
 use crate::convergence::wait_for_convergence;
@@ -301,22 +302,20 @@ async fn authority_loss_unavailable() -> TestResult<()> {
     }
     authority.net.shutdown().await;
 
-    for node in realm
-        .nodes
-        .iter()
-        .filter(|node| node.node_id() != authority.node_id())
-    {
+    // Every node waits out its own dial to the stopped authority, so all of them ask at once.
+    let survivors = (realm.nodes.iter()).filter(|node| node.node_id() != authority.node_id());
+    let answers = join_all(survivors.map(|node| {
+        resolve_pid_routed(
+            &node.context,
+            realm.realm_id,
+            document_id,
+            MetadataRegistryRecord::graph_iri_for(document_id),
+        )
+    }))
+    .await;
+    for answer in answers {
         assert!(
-            matches!(
-                resolve_pid_routed(
-                    &node.context,
-                    realm.realm_id,
-                    document_id,
-                    MetadataRegistryRecord::graph_iri_for(document_id),
-                )
-                .await,
-                Err(MetadataApiError::ServiceUnavailable)
-            ),
+            matches!(answer, Err(MetadataApiError::ServiceUnavailable)),
             "a replica may not answer for the authority"
         );
     }
