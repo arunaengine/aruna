@@ -41,7 +41,7 @@ threads-required = 2
 
 # The longest tests start first instead of trailing the run.
 [[profile.ci.overrides]]
-filter = 'test(/history_passes_cap|authority_loss_unavailable|execution_cancel_terminalizes/)'
+filter = 'test(/history_passes_cap|authority_loss_unavailable|execution_cancel_terminalizes|outage_turnover_bounded/)'
 priority = 100
 
 [profile.ci.junit]
