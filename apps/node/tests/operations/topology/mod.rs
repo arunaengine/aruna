@@ -191,7 +191,7 @@ impl Topology {
             } else {
                 RealmNodeKind::User { owner: user_id }
             };
-            nodes.push(spawn_sync_node(realm_id, kind, sync.clone()).await?);
+            nodes.push(spawn_sync_node(realm_id, kind, sync).await?);
         }
         mesh(nodes.iter().map(|node| &node.net)).await;
 
