@@ -9,12 +9,12 @@ use std::sync::Arc;
 use aruna_core::id::NodeId;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::bucket_permission_path;
-use aruna_core::structs::storage::distribution::request::{PublishRefusal, TransferRole};
+use aruna_core::structs::storage::distribution::request::TransferRole;
 use aruna_core::structs::storage::distribution::{
     DataStrategy, DistributionSettings, MemberState, MetadataCoverage, RangeBehaviour, SetPhase,
 };
 use aruna_ops_data::transfer::create::{
-    CreateError, CreateInput, CreationReport, LayoutKind, admit_pending, create_set,
+    CreateInput, CreationReport, LayoutKind, admit_pending, create_set,
 };
 use aruna_ops_data::transfer::status::{add_progress, read_status};
 use aruna_ops_data::transfer::status_view::{DeletionStatus, DistributionStatus, Reach};
@@ -321,7 +321,7 @@ pub(crate) fn node(value: &str) -> ServerResult<NodeId> {
 
 fn create_input(group_id: Ulid, request: CreateDistributedRequest) -> ServerResult<CreateInput> {
     // Every member serves the bucket over S3, so its name follows the S3 rules.
-    if let Some(reason) = crate::s3::util::bucket_name_reason(&request.bucket) {
+    if let Some(reason) = crate::object_key::bucket_name_reason(&request.bucket) {
         return Err(ServerError::BadRequestMessage(reason.to_string()));
     }
     let nodes = request
@@ -540,25 +540,6 @@ pub(crate) fn status_response(status: DistributionStatus) -> DistributedResponse
             .map(ToString::to_string)
             .collect(),
         publications_closed: status.lifecycle.publications_closed,
-    }
-}
-
-impl From<CreateError> for ServerError {
-    fn from(error: CreateError) -> Self {
-        match error {
-            CreateError::Invalid(message) => ServerError::BadRequestMessage(message),
-            CreateError::Distribution(error) => ServerError::BadRequestMessage(error.to_string()),
-            CreateError::Publish(PublishRefusal::Unauthorized) => ServerError::Unauthorized,
-            CreateError::Publish(PublishRefusal::Forbidden) => ServerError::Forbidden,
-            CreateError::Publish(refusal @ PublishRefusal::Unavailable(_)) => {
-                ServerError::ServiceUnavailableReason(refusal.to_string())
-            }
-            CreateError::Publish(refusal) => ServerError::Conflict(refusal.to_string()),
-            CreateError::UnknownSet(_) => ServerError::NotFound,
-            CreateError::Conflicted => ServerError::Conflict(error.to_string()),
-            CreateError::Status(error) => ServerError::InternalError(error.into()),
-            CreateError::Blocked(message) => ServerError::ServiceUnavailableReason(message),
-        }
     }
 }
 

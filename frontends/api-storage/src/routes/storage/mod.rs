@@ -21,9 +21,7 @@ pub mod nfs;
 pub mod objects;
 pub mod organize;
 pub mod origin;
-pub mod provenance;
 pub mod query;
-pub mod relay;
 pub mod releases;
 pub mod rename;
 pub mod routing;
@@ -35,3 +33,8 @@ pub mod tables;
 pub mod tabular;
 pub mod text;
 pub mod vfs_tunnel;
+pub mod writes;
+
+#[cfg(test)]
+#[path = "reads_tests.rs"]
+mod reads;

@@ -392,7 +392,7 @@ pub(crate) fn blob_refusal(error: BlobError) -> ServerError {
 }
 
 /// The refusal text for an object above the encryption ceiling, in bytes and TiB.
-pub(crate) fn too_large(limit: u64) -> String {
+pub fn too_large(limit: u64) -> String {
     let tib = limit as f64 / (1u64 << 40) as f64;
     format!("an object is larger than the {limit} byte ({tib:.2} TiB) limit of encrypted objects")
 }
@@ -976,7 +976,7 @@ fn change_refusal(error: ChangeError) -> ServerError {
 
 /// Creates key generation 1 sealed to the creator and admins, then installs the new key.
 /// `caller` must still be a group admin inside the enabling transaction.
-pub(crate) async fn enable_bucket(
+pub async fn enable_bucket(
     context: &DriverContext,
     (realm_id, node_id, group_id): (RealmId, NodeId, GroupId),
     caller: UserId,

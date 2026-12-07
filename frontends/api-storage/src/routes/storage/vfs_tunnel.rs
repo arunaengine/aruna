@@ -6,6 +6,7 @@ use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::forwarded::client_ip;
 use crate::server::state::ServerState;
+pub use crate::server::state::{SmbTunnel, SmbTunnelError};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -29,29 +30,12 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// RFC 6455 close code for an unexpected text frame on a binary-only tunnel.
 const CLOSE_UNSUPPORTED: u16 = 1003;
 
-/// Refusal of a tunneled SMB stream before the WebSocket upgrade completes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SmbTunnelError {
-    Limit,
-    Stopped,
-}
-
 /// Query options for opening an SMB WebSocket tunnel.
 #[derive(Clone, Copy, Debug, Default, Deserialize, utoipa::IntoParams)]
 pub struct TunnelQuery {
     /// Enforce read-only access on every share opened over this tunnel.
     #[serde(default)]
     pub read_only: bool,
-}
-
-/// Accepts one upgraded byte stream into the node's embedded SMB server.
-pub trait SmbTunnel: Send + Sync + std::fmt::Debug {
-    fn try_serve(
-        &self,
-        stream: DuplexStream,
-        peer: IpAddr,
-        read_only: bool,
-    ) -> Result<JoinHandle<()>, SmbTunnelError>;
 }
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
@@ -205,7 +189,7 @@ async fn bridge_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::routes::rest_router;
+    use aruna_api::routes::rest_router;
     use aruna_core::structs::identity::auth::NodeCapabilities;
     use aruna_core::structs::identity::realm::RealmId;
     use aruna_runner::driver::DriverContext;

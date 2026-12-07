@@ -20,8 +20,10 @@ use crate::auth::RealmAuth;
 use crate::auth::{ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
-use crate::mcp::data::{TextObjectRequest, WriteObjectInput, WriteObjectOutput, store_text};
-use crate::routes::storage::relay::{relay_json, rest_target};
+use crate::routes::relay::{relay_json, rest_target};
+use crate::routes::storage::writes::{
+    TextObjectRequest, WriteObjectInput, WriteObjectOutput, store_text,
+};
 use crate::server::state::ServerState;
 
 /// The largest text body one write stores, as for the MCP text tool.
@@ -79,7 +81,7 @@ pub async fn write_text_object(
     Path(bucket): Path<String>,
     Json(request): Json<TextObjectRequest>,
 ) -> ServerResult<Json<WriteObjectOutput>> {
-    crate::s3::util::validate_object_key(&request.key)
+    crate::object_key::validate_object_key(&request.key)
         .map_err(|_| ServerError::BadRequestReason("the key is not a valid object key".into()))?;
     if request.text.len() > MAX_TEXT_BYTES {
         return Err(ServerError::PayloadTooLarge(format!(

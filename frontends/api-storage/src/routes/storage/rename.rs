@@ -8,12 +8,10 @@ use crate::auth::ensure_permission;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
-use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::bucket_permission_path;
-use aruna_ops_data::s3::bucket::rename::{RenameError, RenameInput, RenameItem, RenamePlan};
-use aruna_ops_data::transfer::pinned::PinnedError;
-use aruna_ops_data::transfer::rename::{AuthorizedRenameError, AuthorizedRenameOperation};
+use aruna_ops_data::s3::bucket::rename::{RenameInput, RenameItem, RenamePlan};
+use aruna_ops_data::transfer::rename::AuthorizedRenameOperation;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -92,33 +90,6 @@ fn plan_response(bucket: String, plan: RenamePlan) -> RenameResponse {
         bucket,
         items: plan.items.into_iter().map(item_response).collect(),
         truncated: plan.truncated,
-    }
-}
-
-impl From<RenameError> for ServerError {
-    fn from(error: RenameError) -> Self {
-        match error {
-            RenameError::Invalid(message) => ServerError::BadRequestMessage(message),
-            RenameError::Conflict(message) => ServerError::Conflict(message),
-            RenameError::NotFound => ServerError::NotFound,
-            RenameError::Forbidden => ServerError::Forbidden,
-            RenameError::Storage(StorageError::TransactionConflict) => {
-                ServerError::Conflict("the bucket changed during the rename; try again".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<AuthorizedRenameError> for ServerError {
-    fn from(error: AuthorizedRenameError) -> Self {
-        match error {
-            AuthorizedRenameError::Rename(error) => error.into(),
-            AuthorizedRenameError::Pinned(error @ PinnedError::Unchecked(_)) => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-            AuthorizedRenameError::Pinned(error) => ServerError::Conflict(error.to_string()),
-        }
     }
 }
 

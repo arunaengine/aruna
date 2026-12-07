@@ -13,10 +13,8 @@ use aruna_core::structs::placement::compute_config::{
     GroupComputeQuota, LocationLink, RealmComputeConfig,
 };
 use aruna_core::structs::placement::policy::document::policy_admin_path;
-use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
-use aruna_ops_identity::realm::set_compute::{
-    SetComputeConfig, SetComputeError, SetComputeOperation,
-};
+use aruna_ops_identity::document_repository::GetConfigOperation;
+use aruna_ops_identity::realm::set_compute::{SetComputeConfig, SetComputeOperation};
 use aruna_ops_work::node::info::flows::{GroupDemandOperation, OperatorDrainOperation};
 use aruna_runner::driver::drive;
 use aruna_runner::driver::node_facts;
@@ -276,17 +274,6 @@ fn compute_config(body: ComputeConfigBody) -> ServerResult<RealmComputeConfig> {
     })
 }
 
-/// Only a genuinely absent document is a 404; a storage or decode failure must
-/// not read as "this realm has no configuration".
-impl From<GetConfigError> for ServerError {
-    fn from(error: GetConfigError) -> Self {
-        match error {
-            GetConfigError::DocumentNotFound => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 async fn require_config_admin(
     state: &Arc<ServerState>,
     auth: AuthContext,
@@ -488,24 +475,6 @@ pub async fn put_compute_config(
     .await
     .map_err(ServerError::from)?;
     Ok(Json(config_body(&stored.compute)))
-}
-
-impl From<SetComputeError> for ServerError {
-    fn from(error: SetComputeError) -> Self {
-        use aruna_core::errors::StorageError;
-        match error {
-            SetComputeError::ConfigMissing => ServerError::NotFound,
-            SetComputeError::Unauthorized | SetComputeError::NotManagementNode => {
-                ServerError::Forbidden
-            }
-            SetComputeError::InvalidCompute { reason } => ServerError::BadRequestReason(reason),
-            SetComputeError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::config_conflict()
-            }
-            SetComputeError::StorageError(error) => error.into(),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 #[utoipa::path(

@@ -3,8 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aruna_clock::unix_timestamp_secs;
@@ -22,7 +21,6 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
-use ulid::Ulid;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -32,7 +30,7 @@ use super::wire::{AccessBody, GrantsBody};
 use super::{applet_error, applet_id, effective_hosting};
 use crate::auth::UnrestrictedAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
-use crate::server::state::ServerState;
+use crate::server::state::{PendingCode, ServerState};
 
 /// How long a sign-in code lives.
 const CODE_LIFETIME: Duration = Duration::from_secs(30);
@@ -44,51 +42,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         .routes(routes!(signin_info))
         .routes(routes!(signin_code))
         .routes(routes!(redeem_code))
-}
-
-/// Codes minted on this node, redeemed here once; a restart drops them, which only means
-/// signing in again.
-#[derive(Default)]
-pub(crate) struct SigninCodes {
-    table: Mutex<HashMap<String, PendingCode>>,
-}
-
-struct PendingCode {
-    applet_id: Ulid,
-    host: String,
-    user: AuthContext,
-    preview: bool,
-    expires: Instant,
-}
-
-// Shows only how many codes wait, never a code.
-impl std::fmt::Debug for SigninCodes {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let waiting = self
-            .table
-            .lock()
-            .map(|table| table.len())
-            .unwrap_or_default();
-        formatter
-            .debug_struct("SigninCodes")
-            .field("waiting", &waiting)
-            .finish()
-    }
-}
-
-impl SigninCodes {
-    fn insert(&self, code: String, pending: PendingCode) {
-        if let Ok(mut table) = self.table.lock() {
-            let now = Instant::now();
-            table.retain(|_, entry| entry.expires > now);
-            table.insert(code, pending);
-        }
-    }
-
-    fn take(&self, code: &str) -> Option<PendingCode> {
-        let entry = self.table.lock().ok()?.remove(code)?;
-        (entry.expires > Instant::now()).then_some(entry)
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, IntoParams)]
@@ -423,6 +376,8 @@ pub async fn redeem_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::state::SigninCodes;
+    use ulid::Ulid;
 
     fn pending(expires: Instant) -> PendingCode {
         let realm = aruna_core::structs::identity::realm::RealmId([1; 32]);

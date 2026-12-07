@@ -11,13 +11,13 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BackendRef, bucket_permission_path};
 use aruna_core::structs::storage::routing::{RoutingTarget, StorageRoutingRule, target_warnings};
 use aruna_ops_data::s3::bucket::routing::{
-    GetRoutingError, GetRoutingOperation, PutRoutingError, PutRoutingOperation,
+    GetRoutingError, GetRoutingOperation, PutRoutingOperation,
 };
 use aruna_ops_data::transfer::bucket_jobs::{ActiveJob, JobKind};
 use aruna_ops_identity::groups::backends::query::GetBackendOperation;
 use aruna_ops_identity::groups::default_rule::PutDefaultOperation;
 use aruna_ops_identity::groups::storage_routing::{
-    GroupInputsOperation, GroupRoutingOperation, PutGroupError, PutGroupOperation,
+    GroupInputsOperation, GroupRoutingOperation, PutGroupOperation,
 };
 use aruna_runner::driver::{drive, node_routing};
 use axum::Json;
@@ -269,33 +269,6 @@ impl From<StorageRoutingRule> for RoutingRuleRequest {
             key_prefix: value.key_prefix,
             exact: value.exact,
             target: value.target.into(),
-        }
-    }
-}
-
-impl From<PutGroupError> for ServerError {
-    fn from(error: PutGroupError) -> Self {
-        match error {
-            PutGroupError::InvalidTarget(reason) => {
-                ServerError::BadRequestReason(reason.to_string())
-            }
-            PutGroupError::Invalid(message) => ServerError::BadRequestMessage(message),
-            PutGroupError::Unusable(error) => ServerError::BadRequestMessage(error.reason()),
-            PutGroupError::Conflict(message) => ServerError::Conflict(message),
-            PutGroupError::GroupWrite(error) => ServerError::Conflict(error.to_string()),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<PutRoutingError> for ServerError {
-    fn from(error: PutRoutingError) -> Self {
-        match error {
-            PutRoutingError::NoSuchBucket | PutRoutingError::GroupMismatch => ServerError::NotFound,
-            PutRoutingError::InvalidRules(reason) => {
-                ServerError::BadRequestReason(reason.to_string())
-            }
-            other => ServerError::InternalError(other.into()),
         }
     }
 }

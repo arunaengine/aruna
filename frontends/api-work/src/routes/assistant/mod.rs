@@ -5,7 +5,7 @@
 mod central;
 mod chatgpt;
 mod chats;
-pub(crate) mod egress;
+use crate::egress;
 mod proxy;
 
 use central::{
@@ -32,7 +32,7 @@ use aruna_core::structs::assistant_provider::{
 use aruna_core::structs::central_assistant::CENTRAL_PROVIDER_ID;
 use aruna_ops_work::assistant::provider::{
     CreateProviderOperation, DeleteProviderOperation, GetProviderOperation, ListProviderOperation,
-    ProviderStoreError, UpdateProviderOperation,
+    UpdateProviderOperation,
 };
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -49,7 +49,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
-pub(super) const PROXY_BODY_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) use crate::routes::management_relay::PROXY_BODY_LIMIT;
 
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     let router = OpenApiRouter::new()
@@ -340,21 +340,6 @@ pub(super) async fn save_provider(
     )
     .await
     .map_err(ServerError::from)
-}
-
-impl From<ProviderStoreError> for ServerError {
-    fn from(error: ProviderStoreError) -> Self {
-        match error {
-            ProviderStoreError::NotFound => ServerError::NotFound,
-            ProviderStoreError::IdCollision => {
-                ServerError::Conflict("provider id collision".to_string())
-            }
-            ProviderStoreError::Stale => {
-                ServerError::Conflict("provider changed concurrently".to_string())
-            }
-            error => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 fn provider_base_url(

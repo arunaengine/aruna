@@ -46,11 +46,11 @@ use crate::lookup::bucket_info;
 use crate::metadata::forwarded_auth_token;
 use crate::routes::identifiers::IdentifierView;
 use crate::routes::management_relay::RELAY_HOP_HEADER;
+use crate::routes::relay::{
+    self, RestForward, node_directed, node_read, relay_get, relayed_set, stale_miss,
+};
 use crate::routes::storage::bucket::metadata::{
     BucketIdentifierBody, BucketMetadataBody, DatasetDescriptionBody, describe_bucket,
-};
-use crate::routes::storage::relay::{
-    self, RestForward, node_directed, node_read, relay_get, relayed_set, stale_miss,
 };
 use crate::server::state::ServerState;
 use aruna_core::structs::storage::bucket_metadata::ReleaseRef;
@@ -688,7 +688,7 @@ pub async fn get_version_origin(
 }
 
 /// The origin of the version `version` names, read where it lives with the caller's token.
-pub(crate) async fn version_answer(
+pub async fn version_answer(
     state: &Arc<ServerState>,
     auth: &AuthContext,
     bearer: Option<ValidatedBearer>,

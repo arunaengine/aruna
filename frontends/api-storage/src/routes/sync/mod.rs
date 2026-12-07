@@ -1232,21 +1232,6 @@ fn map_mirror_error(error: MetadataError) -> ServerError {
     }
 }
 
-impl From<SyncRelationshipError> for ServerError {
-    fn from(error: SyncRelationshipError) -> Self {
-        match error {
-            SyncRelationshipError::Duplicate => {
-                ServerError::Conflict("sync relationship already exists".to_string())
-            }
-            // The target's answer was lost and repair rolls the mirror back; the caller may retry.
-            SyncRelationshipError::RolledBack => ServerError::BadGatewayReason(
-                "the target did not confirm the mirror and it was rolled back".to_string(),
-            ),
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 async fn queue_relationship(
     state: &ServerState,
     auth: &AuthContext,

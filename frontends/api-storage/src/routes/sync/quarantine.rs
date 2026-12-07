@@ -10,11 +10,11 @@ use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::sync_quarantine::{
     SyncQuarantineCapacity, SyncQuarantineRecord, SyncQuarantineUsage,
 };
+use aruna_ops_identity::sync::sync_quarantine::QuarantinePageRequest;
 use aruna_ops_identity::sync::sync_quarantine::acknowledge::AcknowledgeQuarantineOperation;
 use aruna_ops_identity::sync::sync_quarantine::list::ListQuarantineOperation;
 use aruna_ops_identity::sync::sync_quarantine::prune::PruneQuarantineOperation;
 use aruna_ops_identity::sync::sync_quarantine::read::ReadQuarantineOperation;
-use aruna_ops_identity::sync::sync_quarantine::{QuarantineAdminError, QuarantinePageRequest};
 use aruna_runner::driver::{drive, drive_retry};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -117,16 +117,6 @@ async fn authorize_quarantine_admin(
     )
     .await?;
     Ok(auth)
-}
-
-impl From<QuarantineAdminError> for ServerError {
-    fn from(error: QuarantineAdminError) -> Self {
-        match error {
-            QuarantineAdminError::Storage(error) => ServerError::InternalError(error.into()),
-            QuarantineAdminError::Conversion(error) => ServerError::InternalError(error.into()),
-            QuarantineAdminError::Io(_) => ServerError::ServiceUnavailable,
-        }
-    }
 }
 
 fn page_request(query: &QuarantineQuery) -> ServerResult<QuarantinePageRequest> {

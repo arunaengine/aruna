@@ -32,8 +32,8 @@ use super::query::{PlanReads, TableSource, admit_tables, readable_bucket, run_pl
 use crate::auth::{RealmAuth, ValidatedBearer, ensure_permission};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::jobs::{JobRequestError, RealmSubmit, submit_realm, validate_owned_bucket};
-use crate::mcp::data::store_stream;
 use crate::routes::iceberg::refuse_table;
+use crate::routes::storage::writes::store_stream;
 use crate::server::state::ServerState;
 use aruna_core::structs::identity::features::Feature;
 use aruna_ops_data::s3::object::delete::{DeleteObjectInput, DeleteObjectOperation};

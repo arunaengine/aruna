@@ -87,17 +87,6 @@ pub struct CentralTestResponse {
     pub models: Vec<ProviderModel>,
 }
 
-impl From<CentralStoreError> for ServerError {
-    fn from(error: CentralStoreError) -> Self {
-        match error {
-            CentralStoreError::Stale => {
-                ServerError::Conflict("central assistant changed concurrently".to_string())
-            }
-            error => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
 async fn load_central(state: &ServerState, user_id: UserId) -> ServerResult<CentralRead> {
     drive(GetCentralOperation::new(user_id), &state.get_ctx())
         .await

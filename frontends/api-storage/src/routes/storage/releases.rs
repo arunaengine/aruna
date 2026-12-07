@@ -29,7 +29,7 @@ use crate::auth::RealmAuth;
 use crate::auth::ValidatedBearer;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::bucket_info;
-use crate::routes::storage::relay::{
+use crate::routes::relay::{
     RestRead, holder_json, missed_json, query_path, relay_json, rest_target,
 };
 use crate::server::state::ServerState;

@@ -234,7 +234,7 @@ pub async fn inspect_object(
 }
 
 /// Inspects one file of `bucket` for the caller; the REST route and the MCP tool share it.
-pub(crate) async fn inspect_file(
+pub async fn inspect_file(
     state: &ServerState,
     auth: &AuthContext,
     bearer: Option<&ValidatedBearer>,
@@ -504,7 +504,7 @@ pub async fn run_sql(
 }
 
 /// The answer of one SQL request, decided in full before any byte is sent.
-pub(crate) enum SqlAnswer {
+pub enum SqlAnswer {
     Rows(SqlRows),
     /// One encoded file or stream in a format other than JSON.
     Stream {
@@ -516,7 +516,7 @@ pub(crate) enum SqlAnswer {
 }
 
 /// Admits, runs and answers one SQL request; the REST route and the MCP tool share it.
-pub(crate) async fn answer_sql(
+pub async fn answer_sql(
     state: &ServerState,
     auth: &AuthContext,
     bearer: Option<&ValidatedBearer>,

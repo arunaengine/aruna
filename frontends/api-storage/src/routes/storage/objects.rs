@@ -7,14 +7,13 @@ use aruna_runner::driver::drive;
 use std::sync::Arc;
 
 use aruna_core::compute::{SecretBytes, SharedSecret};
-use aruna_core::outbound::{RangeEntry, RangeRefusal};
+use aruna_core::outbound::RangeRefusal;
 use aruna_core::structs::identity::auth::{AuthContext, Permission};
 use aruna_core::structs::storage::blob::{BucketInfo, common_prefix_of};
 use aruna_ops_data::distribution::routing::{copies_interval, lists_interval};
-use aruna_ops_data::s3::object::list::ListedObject;
 use aruna_ops_data::s3::object::pages::{
-    self, ListRequest, ObjectPage, ObjectPageOperation, PageError, PageNode, PageObject, Resume,
-    encode_resume, listing_path,
+    self, ListRequest, ObjectPage, ObjectPageOperation, PageError, PageNode, Resume, encode_resume,
+    listing_path,
 };
 use aruna_ops_data::s3::object::range_list::MemberAccess;
 use aruna_ops_identity::auth::request_authorization::{BucketAccess, BucketAccessOperation};
@@ -28,10 +27,10 @@ use utoipa_axum::routes;
 
 use crate::auth::{ValidatedBearer, require_realm_auth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::lookup::ObjectOutput;
 use crate::lookup::bucket_info;
-use crate::lookup::{ObjectOutput, object_output};
 use crate::routes::management_relay::RELAY_HOP_HEADER;
-use crate::routes::storage::relay::relayed_set;
+use crate::routes::relay::relayed_set;
 use crate::server::state::ServerState;
 
 /// Entries one page returns by default and at most.
@@ -78,37 +77,6 @@ pub struct ObjectListResponse {
     pub stale_ranges: Vec<String>,
 }
 
-impl From<&ListedObject> for ObjectOutput {
-    fn from(object: &ListedObject) -> Self {
-        object_output(object)
-    }
-}
-
-/// An entry another member listed; its time reads like a time listed here.
-impl From<RangeEntry> for ObjectOutput {
-    fn from(entry: RangeEntry) -> Self {
-        Self {
-            key: entry.key,
-            version_id: entry.version_id,
-            size: entry.size,
-            etag: entry.etag,
-            last_modified: (entry.last_modified)
-                .and_then(|time| chrono::DateTime::parse_from_rfc3339(&time).ok())
-                .map(|time| time.with_timezone(&chrono::Utc).to_rfc3339()),
-            content_type: entry.content_type,
-            referenced: entry.referenced,
-            content_id: entry.content_id,
-            link: None,
-        }
-    }
-}
-
-impl PageObject for ObjectOutput {
-    fn key(&self) -> &str {
-        &self.key
-    }
-}
-
 /// A holder's refusal as this node's answer.
 fn refusal_error(refusal: RangeRefusal) -> ServerError {
     let RangeRefusal {
@@ -130,7 +98,7 @@ fn refusal_error(refusal: RangeRefusal) -> ServerError {
     }
 }
 
-pub(crate) fn page_error(error: PageError) -> ServerError {
+pub fn page_error(error: PageError) -> ServerError {
     match error {
         PageError::Cursor => ServerError::BadRequestReason(error.to_string()),
         PageError::Unanswered { .. } => ServerError::ServiceUnavailableReason(error.to_string()),
@@ -151,7 +119,7 @@ fn listed(bucket: String, page: ObjectPage<ObjectOutput>) -> ObjectListResponse 
 }
 
 /// This node as a listing needs it.
-pub(crate) fn page_node(state: &ServerState) -> PageNode {
+pub fn page_node(state: &ServerState) -> PageNode {
     PageNode {
         realm_id: state.get_realm_id(),
         node_id: state.get_node_id(),
@@ -169,7 +137,7 @@ pub(crate) fn bearer_access(bearer: Option<&ValidatedBearer>) -> MemberAccess {
 
 /// One page of `info`'s objects on this node: local for an ordinary bucket, merged across the
 /// key ranges of a distributed one. With a caller, only what that caller may read shows.
-pub(crate) async fn object_page(
+pub async fn object_page(
     state: &ServerState,
     info: &BucketInfo,
     caller: (Option<&ValidatedBearer>, Option<pages::Caller<'_>>),

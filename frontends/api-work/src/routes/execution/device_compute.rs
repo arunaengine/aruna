@@ -14,12 +14,12 @@ use utoipa_axum::routes;
 
 use aruna_core::compute::ResourceEnvelope;
 use aruna_core::id::NodeId;
-use aruna_core::structs::synced_folder::{RemoteBinding, SyncRefusal};
+use aruna_core::structs::synced_folder::RemoteBinding;
 use aruna_core::user::id::UserId;
 use aruna_ops_work::jobs::local_run::{
     BackendState, ComputeStatus, LocalExecutionError, LocalRunsOperation, status_of,
 };
-use aruna_ops_work::jobs::workflow::publish_run::{PublishRunError, PublishedRun};
+use aruna_ops_work::jobs::workflow::publish_run::PublishedRun;
 use aruna_ops_work::workflows::runs::publish::{self, DevicePublishInput};
 use aruna_runner::driver::{DriverContext, drive};
 use ulid::Ulid;
@@ -204,35 +204,6 @@ impl From<PublishedRun> for PublishRunResponse {
     }
 }
 
-impl From<PublishRunError> for ServerError {
-    fn from(error: PublishRunError) -> Self {
-        match error {
-            PublishRunError::NotFound => ServerError::NotFound,
-            PublishRunError::NotFinished
-            | PublishRunError::Collision(_)
-            | PublishRunError::TargetChanged => ServerError::Conflict(error.to_string()),
-            PublishRunError::NotRealmNode(_)
-            | PublishRunError::Refused {
-                refusal: SyncRefusal::NotFound | SyncRefusal::Invalid(_),
-                ..
-            } => ServerError::BadRequestReason(error.to_string()),
-            PublishRunError::Refused {
-                refusal: SyncRefusal::Unauthorized | SyncRefusal::Forbidden,
-                ..
-            } => ServerError::Forbidden,
-            PublishRunError::Unreachable(_) => ServerError::BadGatewayReason(error.to_string()),
-            PublishRunError::Refused {
-                refusal: SyncRefusal::Unavailable | SyncRefusal::Coordinator(_),
-                ..
-            }
-            | PublishRunError::Crate(_)
-            | PublishRunError::Unavailable(_) => {
-                ServerError::ServiceUnavailableReason(error.to_string())
-            }
-        }
-    }
-}
-
 #[utoipa::path(
     post,
     path = "/device/compute/runs/{job_id}/publish",
@@ -359,7 +330,7 @@ async fn get_local_crate(
 mod tests {
     #[test]
     fn openapi_lists_route() {
-        let openapi = crate::openapi::ApiDoc::openapi();
+        let openapi = aruna_api::openapi::ApiDoc::openapi();
         assert!(openapi.paths.paths.contains_key("/device/compute"));
         assert!(
             openapi

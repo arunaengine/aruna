@@ -8,9 +8,7 @@ use crate::routes::access::sessions::unix_rfc3339;
 use crate::routes::inventory::InventoryQuery;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
-use aruna_core::errors::StorageError;
 use aruna_core::structs::assistant_chat::{AssistantChatHead, AssistantChatTurn};
-use aruna_ops_work::assistant::ChatStoreError;
 use aruna_ops_work::assistant::heads::{
     DeleteChatOperation, ListChatOperation, WriteChatOperation,
 };
@@ -94,24 +92,6 @@ pub struct ChatTurnsQuery {
     /// Return only the turns with a seq above this one.
     #[serde(default)]
     pub after: Option<u32>,
-}
-
-impl From<ChatStoreError> for ServerError {
-    fn from(error: ChatStoreError) -> Self {
-        match error {
-            ChatStoreError::NotFound => ServerError::NotFound,
-            ChatStoreError::Deleted => ServerError::Gone("the chat was deleted".to_string()),
-            ChatStoreError::Stale => {
-                ServerError::Conflict("the chat changed in another browser".to_string())
-            }
-            ChatStoreError::StaleTurn { .. } => ServerError::Conflict(error.to_string()),
-            ChatStoreError::Storage(StorageError::TransactionConflict) => {
-                ServerError::Conflict("the chat is being written concurrently; retry".to_string())
-            }
-            ChatStoreError::TooLarge(cap) => ServerError::PayloadTooLarge(cap.to_string()),
-            error => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 pub(super) fn check_chat_id(id: String) -> ServerResult<String> {

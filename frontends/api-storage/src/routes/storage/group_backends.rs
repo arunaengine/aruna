@@ -13,9 +13,7 @@ use aruna_core::structs::storage::blob::BackendRef;
 use aruna_core::structs::storage::cleanup::CleanupStrategy;
 use aruna_core::structs::storage::group_backend::{GroupBackendKind, GroupStorage, valid_bucket};
 use aruna_ops_data::blob::reclaim_sweep::BackendStatusOperation;
-use aruna_ops_identity::groups::backends::create::{
-    CreateBackendError, CreateBackendInput, CreateBackendOperation,
-};
+use aruna_ops_identity::groups::backends::create::{CreateBackendInput, CreateBackendOperation};
 use aruna_ops_identity::groups::backends::disable::{SetDisabledError, SetDisabledOperation};
 use aruna_ops_identity::groups::backends::query::{
     BucketCheckOperation, GetBackendOperation, ListBackendsOperation,
@@ -196,19 +194,6 @@ impl From<GroupStorage> for GroupBackendResponse {
             public_config: value.public_config,
             disabled: value.disabled,
             cleanup: value.cleanup.into(),
-        }
-    }
-}
-
-impl From<CreateBackendError> for ServerError {
-    fn from(error: CreateBackendError) -> Self {
-        match error {
-            CreateBackendError::NotFound => ServerError::NotFound,
-            CreateBackendError::Invalid(error) => ServerError::BadRequestMessage(error.to_string()),
-            CreateBackendError::Unreachable(error) => {
-                ServerError::BadRequestMessage(error.reason())
-            }
-            other => ServerError::InternalError(other.into()),
         }
     }
 }

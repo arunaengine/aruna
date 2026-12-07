@@ -19,9 +19,7 @@ use aruna_ops_data::s3::imports::change::{ChangeImportOperation, ImportChange};
 use aruna_ops_data::s3::imports::create::{CreateImportInput, CreateImportOperation};
 use aruna_ops_data::s3::imports::cron::next_due;
 use aruna_ops_data::s3::imports::remove::RemoveImportOperation;
-use aruna_ops_data::s3::imports::{
-    ImportRuleError, LastRunOperation, ListImportsOperation, ReadImportOperation,
-};
+use aruna_ops_data::s3::imports::{LastRunOperation, ListImportsOperation, ReadImportOperation};
 use aruna_ops_data::transfer::discovery::{AuthorizedRenamesOperation, RenameGuardsOperation};
 use aruna_ops_identity::auth::error::token_grant;
 use aruna_ops_work::jobs::backend_import::schedule::{
@@ -159,19 +157,6 @@ fn rfc3339(at_ms: u64) -> String {
 fn millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
-}
-
-impl From<ImportRuleError> for ServerError {
-    fn from(error: ImportRuleError) -> Self {
-        match error {
-            ImportRuleError::Invalid(message) => ServerError::BadRequestMessage(message),
-            ImportRuleError::Conflict(message) => ServerError::Conflict(message),
-            ImportRuleError::GroupWrite(error) => ServerError::Conflict(error.to_string()),
-            ImportRuleError::NotFound => ServerError::NotFound,
-            ImportRuleError::Forbidden => ServerError::Forbidden,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 pub(super) async fn admin_of_group(
