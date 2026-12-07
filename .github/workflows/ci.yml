@@ -96,7 +96,9 @@ jobs:
   # Compiles the instrumented node, API and doctor test binaries beside the crate build.
   test-build-node:
     name: Build node tests
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 (glibc 2.39) stays within the distroless/cc-debian13 (glibc 2.41) floor,
+    # so the pull request start checks can run the node binaries this job builds.
+    runs-on: ubuntu-24.04
     # Hang cap for one node test build, not a performance budget.
     timeout-minutes: 90
     env:
@@ -164,6 +166,27 @@ jobs:
           name: openapi
           path: target/openapi.json
           if-no-files-found: error
+
+      # Pull request start checks run these binaries instead of a release build. The archive's
+      # target set keeps its feature resolution, so only the plain aruna-doctor binary is new.
+      - name: Build the node binaries
+        if: github.event_name == 'pull_request'
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+        run: |
+          cargo build -p aruna-api -p aruna -p aruna-doctor --lib --bins --tests --all-features --locked
+          # A tarball keeps the executable bits that artifacts drop.
+          tar -cf node-binaries.tar -C target/debug aruna aruna-doctor
+
+      - name: Upload the node binaries
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: node-binaries
+          path: node-binaries.tar
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
 
       - name: Upload the memory log
         if: ${{ !cancelled() }}
@@ -1054,9 +1077,11 @@ jobs:
       - name: Run clippy
         run: cargo +nightly-2026-09-14 clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-  # Builds the release binaries once for the cluster and compose start checks.
+  # Builds the release binaries on main for the cluster and compose start checks;
+  # pull requests start the node test build's binaries instead.
   release-build:
     name: Build release binaries
+    if: github.event_name == 'push'
     # Ubuntu 24.04 (glibc 2.39) stays within the distroless/cc-debian13 (glibc 2.41) floor.
     runs-on: ubuntu-24.04
     # Hang cap for one release build, not a performance budget.
@@ -1090,11 +1115,19 @@ jobs:
           compression-level: 1
           retention-days: 1
 
+  # Pull requests start the instrumented node test binaries; main starts the release binaries.
   cluster-start:
-    needs: release-build
+    needs: [test-build-node, release-build]
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.test-build-node.result == 'success')
+      || (github.event_name != 'pull_request' && needs.release-build.result == 'success')) }}
     runs-on: ubuntu-latest
     # Hang cap for the four cluster recipes.
     timeout-minutes: 60
+    env:
+      BINARIES: ${{ github.event_name == 'pull_request' && 'node-binaries' || 'release-binaries' }}
+      # Instrumented binaries that inherit this environment write no counters.
+      LLVM_PROFILE_FILE: /dev/null
 
     steps:
       - name: Check out repository
@@ -1105,13 +1138,14 @@ jobs:
         with:
           tool: just@1.58.0
 
-      - name: Download the release binaries
+      - name: Download the binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-binaries
+          name: ${{ env.BINARIES }}
 
-      - name: Place the release binaries
-        run: mkdir -p target/release && tar -xf release-binaries.tar -C target/release
+      # The recipes start target/release/, whichever build the binaries come from.
+      - name: Place the binaries
+        run: mkdir -p target/release && tar -xf "$BINARIES.tar" -C target/release
 
       - name: Start the cluster recipes
         run: |
@@ -1335,10 +1369,16 @@ jobs:
           echo "all cluster recipes started and stopped cleanly"
 
   compose-start:
-    needs: release-build
+    needs: [test-build-node, release-build]
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'pull_request' && needs.test-build-node.result == 'success')
+      || (github.event_name != 'pull_request' && needs.release-build.result == 'success')) }}
     runs-on: ubuntu-latest
     # Hang cap for the container image build plus both compose recipes.
     timeout-minutes: 60
+    env:
+      BINARIES: ${{ github.event_name == 'pull_request' && 'node-binaries' || 'release-binaries' }}
+      LLVM_PROFILE_FILE: /dev/null
 
     steps:
       - name: Check out repository
@@ -1349,10 +1389,10 @@ jobs:
         with:
           tool: just@1.58.0
 
-      - name: Download the release binaries
+      - name: Download the binaries
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-binaries
+          name: ${{ env.BINARIES }}
 
       # iroh-doctor does not depend on this repository; the Dockerfile copies a cached build
       # from .prebuilt/ and compiles it only when none is there.
@@ -1377,7 +1417,7 @@ jobs:
           CACHE_WRITE: ${{ github.ref == 'refs/heads/main' }}
         run: |
           set -euo pipefail
-          mkdir -p .prebuilt && tar -xf release-binaries.tar -C .prebuilt
+          mkdir -p .prebuilt && tar -xf "$BINARIES.tar" -C .prebuilt
           cache_to=()
           if [ "$CACHE_WRITE" = "true" ]; then
             cache_to=(--cache-to "type=gha,scope=compose-image,mode=max,ignore-error=true")
