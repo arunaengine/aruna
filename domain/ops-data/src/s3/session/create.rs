@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    MAX_GROUP_SESSIONS, S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN, build_session,
-    decode_index, encode_index, expiry_key, owner_key, session_age,
+    MAX_GROUP_SESSIONS, NewSession, S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN,
+    build_session, decode_index, encode_index, expiry_key, owner_key, session_age,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::{Secret, draw_secret, drawn_secret};
@@ -88,17 +88,16 @@ impl CreateS3Operation {
         drawn: Secret,
     ) -> Result<Next<S3SessionCredentials>, S3SessionError> {
         let access_key = S3Session::build_access_key(&self.key_id)?;
-        self.pending = Some(build_session(
+        let session = NewSession {
             access_key,
-            self.config.user_identity,
-            self.config.group_id,
-            self.config.expiry,
-            self.config.path_restrictions.clone(),
-            self.config.issued_by,
-            &self.encryption_key,
-            drawn,
-            aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms)),
-        )?);
+            user_identity: self.config.user_identity,
+            group_id: self.config.group_id,
+            expiry: self.config.expiry,
+            path_restrictions: self.config.path_restrictions.clone(),
+            issued_by: self.config.issued_by,
+        };
+        let nonce = aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms));
+        self.pending = Some(build_session(session, &self.encryption_key, drawn, nonce)?);
         let owner = owner_key(self.config.user_identity, self.config.group_id);
         self.phase = CreatePhase::Index;
         Ok(Next::Call(IoCall::Read(vec![

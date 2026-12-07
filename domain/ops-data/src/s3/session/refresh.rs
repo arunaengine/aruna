@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN, build_session, decode_index,
-    expiry_key, owner_key,
+    NewSession, S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN, build_session,
+    decode_index, expiry_key, owner_key,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::{Secret, draw_secret, drawn_secret};
@@ -104,17 +104,17 @@ impl RefreshS3Operation {
         if !index.contains(&self.config.access_key) {
             return Err(S3SessionError::IndexInconsistent);
         }
-        let mut pending = build_session(
-            self.config.access_key.clone(),
-            self.config.user_identity,
-            self.config.group_id,
-            self.config.expiry,
-            self.config.path_restrictions.clone(),
-            self.config.issued_by,
-            &self.encryption_key,
-            self.drawn.take().ok_or(S3SessionError::Failed)?,
-            aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms)),
-        )?;
+        let fields = NewSession {
+            access_key: self.config.access_key.clone(),
+            user_identity: self.config.user_identity,
+            group_id: self.config.group_id,
+            expiry: self.config.expiry,
+            path_restrictions: self.config.path_restrictions.clone(),
+            issued_by: self.config.issued_by,
+        };
+        let drawn = self.drawn.take().ok_or(S3SessionError::Failed)?;
+        let nonce = aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms));
+        let mut pending = build_session(fields, &self.encryption_key, drawn, nonce)?;
         // Requests signed before this refresh stay valid until the old expiry.
         pending.session.previous = Some(PreviousCredential {
             secret: session.secret.clone(),

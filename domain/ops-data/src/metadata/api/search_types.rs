@@ -199,6 +199,18 @@ pub(super) struct ObjectCursorPartition {
     pub(super) observed_at: Option<SystemTime>,
 }
 
+/// How far an object search got, as its next cursor records it.
+pub(super) struct ObjectProgress<'a> {
+    pub(super) as_of: SystemTime,
+    pub(super) partitions: &'a [ObjectPartitionState],
+    pub(super) failed_partitions: &'a [NodeId],
+    pub(super) discovery_failed: bool,
+    pub(super) omitted_partitions: usize,
+    pub(super) pending: &'a [PendingBucket],
+    pub(super) changed_keys: Option<usize>,
+    pub(super) layout: RangeLayout,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct ObjectCursorPayload {
     pub(super) as_of: SystemTime,

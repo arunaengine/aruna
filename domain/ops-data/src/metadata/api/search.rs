@@ -5,8 +5,8 @@
 use super::hidden_token;
 use super::search_types::{
     ObjectCursor, ObjectCursorPartition, ObjectCursorPayload, ObjectExecution,
-    ObjectPartitionCoverage, ObjectPartitionState, ObjectQueryMode, PendingBucket, RangeLayout,
-    SearchQueryRequest,
+    ObjectPartitionCoverage, ObjectPartitionState, ObjectProgress, ObjectQueryMode, PendingBucket,
+    RangeLayout, SearchQueryRequest,
 };
 use super::{
     AuthContext, BlobHeadKey, CursorEnvelopeError, HashMap, HashSet, MetadataApiError,
@@ -131,21 +131,13 @@ impl SignedCursor<ObjectCursorPayload> {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_signed(
         fingerprint: [u8; 32],
-        as_of: SystemTime,
-        partitions: &[ObjectPartitionState],
-        failed_partitions: &[NodeId],
-        discovery_failed: bool,
-        omitted_partitions: usize,
-        pending: &[PendingBucket],
-        (changed_keys, layout): (Option<usize>, RangeLayout),
+        progress: ObjectProgress<'_>,
         signer: NodeId,
         sign: impl FnOnce(&[u8]) -> iroh::Signature,
     ) -> Result<Self, postcard::Error> {
-        let partitions: Vec<ObjectCursorPartition> = partitions
-            .iter()
+        let partitions: Vec<ObjectCursorPartition> = (progress.partitions.iter())
             .map(|partition| ObjectCursorPartition {
                 node_id: *partition.node_id.as_bytes(),
                 start_after: partition.start_after.clone(),
@@ -153,8 +145,7 @@ impl SignedCursor<ObjectCursorPayload> {
                 observed_at: partition.observed_at,
             })
             .collect();
-        let failed_partitions: Vec<[u8; 32]> = failed_partitions
-            .iter()
+        let failed_partitions: Vec<[u8; 32]> = (progress.failed_partitions.iter())
             .map(|node_id| *node_id.as_bytes())
             .collect();
         Self::build_signed(
@@ -162,14 +153,14 @@ impl SignedCursor<ObjectCursorPayload> {
             OBJECT_CURSOR_CONTEXT,
             fingerprint,
             ObjectCursorPayload {
-                as_of,
+                as_of: progress.as_of,
                 partitions,
                 failed_partitions,
-                discovery_failed,
-                omitted_partitions,
-                pending: pending.to_vec(),
-                changed_keys,
-                layout,
+                discovery_failed: progress.discovery_failed,
+                omitted_partitions: progress.omitted_partitions,
+                pending: progress.pending.to_vec(),
+                changed_keys: progress.changed_keys,
+                layout: progress.layout,
             },
             signer,
             sign,
@@ -479,18 +470,17 @@ pub(super) fn assemble_object_execution(
 
     let unfinished = partitions.iter().any(|partition| !partition.exhausted);
     let next_cursor = if unfinished || !pending.is_empty() {
-        let cursor = ObjectCursor::new_signed(
-            plan.fingerprint,
+        let progress = ObjectProgress {
             as_of,
-            &partitions,
-            &failed_partitions,
+            partitions: &partitions,
+            failed_partitions: &failed_partitions,
             discovery_failed,
             omitted_partitions,
-            &pending,
-            (changed_keys, layout),
-            signer,
-            blank_signature,
-        );
+            pending: &pending,
+            changed_keys,
+            layout,
+        };
+        let cursor = ObjectCursor::new_signed(plan.fingerprint, progress, signer, blank_signature);
         Some(cursor.map_err(|error| MetadataApiError::Internal(error.to_string()))?)
     } else {
         None

@@ -194,18 +194,30 @@ fn session_age(session: &S3Session) -> (u128, SystemTime) {
     (issued, session.expiry)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_session(
+/// The stored fields of a session that a new secret is drawn for.
+struct NewSession {
     access_key: String,
     user_identity: UserId,
     group_id: GroupId,
     expiry: SystemTime,
     path_restrictions: Option<Vec<PathRestriction>>,
     issued_by: [u8; 32],
+}
+
+fn build_session(
+    session: NewSession,
     encryption_key: &CredentialEncryptionKey,
     drawn: Secret,
     nonce: [u8; 24],
 ) -> Result<S3SessionCredentials, S3SessionError> {
+    let NewSession {
+        access_key,
+        user_identity,
+        group_id,
+        expiry,
+        path_restrictions,
+        issued_by,
+    } = session;
     if let Some(restrictions) = path_restrictions.as_deref() {
         validate_restriction_limits(restrictions)?;
     }

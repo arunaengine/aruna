@@ -9,6 +9,7 @@ use super::{
     resolve_holders_limit, resolve_shard_holders, select_top_peers, selector_hash,
 };
 use aruna_core::structs::path_claim::resolve_path_claim;
+use aruna_core::structs::placement::record::PlacementStrategy;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MetadataLookupRequest {
@@ -34,17 +35,16 @@ pub(super) struct PathShardView {
     pub(super) candidates: Vec<MetadataPathCandidate>,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_path_holders(
     config: &RealmConfigDocument,
     realm_id: RealmId,
     group_id: GroupId,
     normalized: &str,
-    strategy_id: Ulid,
-    shard_count: u32,
-    replica_count: Option<u32>,
+    strategy: &PlacementStrategy,
     local_node: NodeId,
 ) -> Result<(Vec<PathHolderSelection>, Vec<usize>), MetadataApiError> {
+    let (strategy_id, shard_count) = (strategy.strategy_id, strategy.shard_count);
+    let replica_count = strategy.replica_count;
     if shard_count == 0 {
         return Err(MetadataApiError::ServiceUnavailable);
     }
