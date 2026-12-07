@@ -7,14 +7,16 @@ use crate::auth::{
     ValidatedBearer, ensure_permission, permission_granted, require_unrestricted_auth,
 };
 use crate::error::{ErrorResponse, ServerError, ServerResult};
+use crate::lookup::get_bucket_group;
 use crate::lookup::user_origin;
-use crate::routes::git::location::StorageLocationRequest;
+use crate::metadata::model::StorageLocationRequest;
+use crate::routes::access::service_accounts::{refuse_plugin_account, refuse_plugin_role};
 use crate::routes::inventory::InventoryQuery;
-use crate::routes::plugin_installs::{refuse_plugin_account, refuse_plugin_role};
+pub use crate::routes::storage::abe::records::KeyRequestFailure;
 use crate::routes::storage::objects::object_page;
 use crate::server::state::ServerState;
 use aruna_core::bucket_read::{GetBucketError, GetBucketOperation};
-use aruna_core::errors::{AuthorizationError, StorageError};
+use aruna_core::errors::StorageError;
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission, Role};
 use aruna_core::structs::identity::group::{Group, GroupAuthorizationDocument};
 use aruna_core::structs::identity::realm::RealmId;
@@ -34,22 +36,20 @@ use aruna_ops_data::s3::object::pages::ListRequest;
 use aruna_ops_identity::auth::request_authorization::AuthorizeEitherOperation;
 use aruna_ops_identity::device_node::realm_documents::install_group_docs;
 use aruna_ops_identity::document_repository::GetConfigOperation;
-use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupError, GetGroupOperation};
-use aruna_ops_identity::groups::add_member::{AddUserError, AddUserInput, AddUserOperation};
-use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleError, AddRoleOperation};
+use aruna_ops_identity::document_repository::{GetGroupConfig, GetGroupOperation};
+use aruna_ops_identity::groups::add_member::{AddUserInput, AddUserOperation};
+use aruna_ops_identity::groups::add_role::{AddRoleConfig, AddRoleOperation};
 use aruna_ops_identity::groups::create_group::{
     CreateGroupConfig, CreateGroupError, CreateGroupOperation,
 };
 use aruna_ops_identity::groups::forward::{ForwardGroupError, ForwardGroupOperation};
 use aruna_ops_identity::groups::list_groups::ListGroupOperation;
-use aruna_ops_identity::groups::remove_member::{
-    RemoveFromError, RemoveFromInput, RemoveFromOperation,
-};
+use aruna_ops_identity::groups::remove_member::{RemoveFromInput, RemoveFromOperation};
 use aruna_ops_identity::groups::remove_role::{
     RemoveGroupConfig, RemoveGroupError, RemoveGroupOperation,
 };
 use aruna_ops_identity::groups::update_group::{
-    GroupChange, UpdateGroupConfig, UpdateGroupError, UpdateGroupOperation, normalize_group_name,
+    GroupChange, UpdateGroupConfig, UpdateGroupOperation, normalize_group_name,
 };
 use aruna_ops_identity::users::resolve_users::{ResolveUsersInput, ResolveUsersOperation};
 use aruna_runner::driver::drive;
@@ -112,13 +112,6 @@ pub struct RoleResponse {
     /// requests (it is assigned to the Everyone principal).
     #[serde(default)]
     pub public: bool,
-}
-
-/// A bucket and member whose key request could not be opened; granting again retries it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct KeyRequestFailure {
-    pub bucket: String,
-    pub user_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -379,15 +372,6 @@ pub(crate) async fn load_group(
     )
     .await
     .map_err(ServerError::from)
-}
-
-impl From<GetGroupError> for ServerError {
-    fn from(error: GetGroupError) -> Self {
-        match error {
-            GetGroupError::GroupNotFound | GetGroupError::DocNotFound => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 impl From<(Group, GroupAuthorizationDocument)> for CreateGroupResponse {
@@ -788,7 +772,7 @@ pub async fn get_group(
     ))
 }
 
-pub(crate) async fn run_get_group(
+pub async fn run_get_group(
     state: &ServerState,
     auth: Option<AuthContext>,
     group_id: &str,
@@ -907,7 +891,7 @@ pub async fn update_group(
 
 /// The operation decides again; the boundary refuses early for anyone who is
 /// neither a group admin nor a realm groups administrator, or whom a group policy denies.
-pub(crate) async fn ensure_group_admin(
+pub async fn ensure_group_admin(
     state: &ServerState,
     auth: &AuthContext,
     group_id: Ulid,
@@ -1207,67 +1191,6 @@ pub async fn get_deletion_blockers(
     Ok(Json(DeletionBlockersResponse { nodes }))
 }
 
-impl From<UpdateGroupError> for ServerError {
-    fn from(error: UpdateGroupError) -> Self {
-        match error {
-            UpdateGroupError::Unauthorized => ServerError::Forbidden,
-            UpdateGroupError::GroupNotFound => ServerError::NotFound,
-            UpdateGroupError::InvalidDisplayName
-            | UpdateGroupError::InvalidLocation
-            | UpdateGroupError::ConversionError(_) => ServerError::BadRequest,
-            UpdateGroupError::PlacementFenced => {
-                ServerError::Conflict("the group moved to a new holder set; retry".to_string())
-            }
-            UpdateGroupError::StorageError(StorageError::TransactionConflict) => {
-                ServerError::Conflict("concurrent group update conflict; retry".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<AddUserError> for ServerError {
-    fn from(error: AddUserError) -> Self {
-        match error {
-            AddUserError::Unauthorized => ServerError::Forbidden,
-            AddUserError::InvalidUserId => ServerError::BadRequest,
-            AddUserError::RoleNotFound | AddUserError::DocNotFound => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<AddRoleError> for ServerError {
-    fn from(error: AddRoleError) -> Self {
-        match error {
-            AddRoleError::Unauthorized => ServerError::Forbidden,
-            AddRoleError::InvalidPublicRole
-            | AddRoleError::InvalidAssignedUser
-            | AddRoleError::UnconfinedRolePath
-            | AddRoleError::ReservedRoleName => ServerError::BadRequest,
-            AddRoleError::GroupNotFound => ServerError::NotFound,
-            AddRoleError::CheckPermissionsError(
-                AuthorizationError::GroupNotFound | AuthorizationError::DocNotFound,
-            ) => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<RemoveFromError> for ServerError {
-    fn from(error: RemoveFromError) -> Self {
-        match error {
-            RemoveFromError::Unauthorized => ServerError::Forbidden,
-            RemoveFromError::InvalidUserId => ServerError::BadRequest,
-            RemoveFromError::RoleNotFound | RemoveFromError::DocNotFound => ServerError::NotFound,
-            RemoveFromError::LastAdmin => {
-                ServerError::Conflict("the last admin of a group cannot be removed".to_string())
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/access/groups/{id}/usage",
@@ -1350,7 +1273,7 @@ pub async fn get_group_usage(
     ))
 }
 
-pub(crate) async fn run_group_usage(
+pub async fn run_group_usage(
     state: &ServerState,
     auth: Option<AuthContext>,
     group_id: &str,
@@ -1473,7 +1396,7 @@ pub async fn list_group_members(
     ))
 }
 
-pub(crate) async fn run_group_members(
+pub async fn run_group_members(
     state: &ServerState,
     auth: Option<AuthContext>,
     group_id: &str,
@@ -2354,22 +2277,6 @@ async fn listed_bucket(
     .await
     {
         Ok(info) => Ok(Some(info)),
-        Err(GetBucketError::NotFound) => Ok(None),
-        Err(err) => Err(ServerError::InternalError(err.into())),
-    }
-}
-
-pub(crate) async fn get_bucket_group(
-    state: &ServerState,
-    bucket: &str,
-) -> ServerResult<Option<Ulid>> {
-    match drive(
-        GetBucketOperation::new(bucket.to_string()),
-        &state.get_ctx(),
-    )
-    .await
-    {
-        Ok(info) => Ok(Some(info.group_id)),
         Err(GetBucketError::NotFound) => Ok(None),
         Err(err) => Err(ServerError::InternalError(err.into())),
     }

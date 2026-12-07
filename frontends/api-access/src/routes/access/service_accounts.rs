@@ -17,16 +17,18 @@ use aruna_core::structs::identity::user::User;
 use aruna_core::structs::storage::blob::group_permission_path;
 use aruna_core::user::id::UserId;
 use aruna_ops_data::s3::access::create::{CreateUserConfig, CreateUserError, CreateUserOperation};
+use aruna_ops_identity::document_repository::GetConfigOperation;
 use aruna_ops_identity::session::create::{
     CreateSessionConfig, CreateSessionOperation, MAX_SESSION_TTL, bound_session_expiry,
 };
 use aruna_ops_identity::users::service_account::check::{
-    ServiceCheckConfig, ServiceCheckError, ServiceCheckOperation,
+    ServiceCheckConfig, ServiceCheckOperation,
 };
 use aruna_ops_identity::users::service_account::create::{
     CreateServiceConfig, CreateServiceError, CreateServiceOperation,
 };
 use aruna_ops_identity::users::service_account::list::{ListServiceError, ListServiceOperation};
+use aruna_ops_work::plugins::account::PluginAccount;
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -83,19 +85,6 @@ fn account_response(user: User) -> ServiceAccountResponse {
         active: !user.is_deactivated(),
         id: user.user_id.to_string(),
         name: user.name,
-    }
-}
-
-impl From<ServiceCheckError> for ServerError {
-    fn from(error: ServiceCheckError) -> Self {
-        match error {
-            ServiceCheckError::Refused => ServerError::Forbidden,
-            ServiceCheckError::NotFound => ServerError::NotFound,
-            ServiceCheckError::Deactivated => {
-                ServerError::Conflict("the service account is deactivated".to_string())
-            }
-            error => ServerError::InternalError(error.into()),
-        }
     }
 }
 
@@ -259,7 +248,7 @@ async fn create_token(
 ) -> ServerResult<(StatusCode, Json<CreateSessionResponse>)> {
     let group_id = parse_group_id(&group_id)?;
     let account_id = UserId::from_string(&account_id).map_err(|_| ServerError::BadRequest)?;
-    crate::routes::plugin_installs::refuse_plugin_account(&state, account_id).await?;
+    refuse_plugin_account(&state, account_id).await?;
     drive(
         ServiceCheckOperation::new(ServiceCheckConfig {
             auth_context: auth.clone(),
@@ -374,7 +363,7 @@ async fn create_credential(
 ) -> ServerResult<(StatusCode, Json<CreateS3Response>)> {
     let group_id = parse_group_id(&group_id)?;
     let account_id = UserId::from_string(&account_id).map_err(|_| ServerError::BadRequest)?;
-    crate::routes::plugin_installs::refuse_plugin_account(&state, account_id).await?;
+    refuse_plugin_account(&state, account_id).await?;
     drive(
         ServiceCheckOperation::new(ServiceCheckConfig {
             auth_context: auth.clone(),
@@ -437,6 +426,37 @@ async fn create_credential(
             key_requests: Vec::new(),
         }),
     ))
+}
+
+/// Refuses member, role, admin and token changes of a plugin account; its install manages it.
+pub async fn refuse_plugin_account(state: &ServerState, user_id: UserId) -> ServerResult<()> {
+    match drive(PluginAccount(user_id), &state.get_ctx()).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ServerError::Conflict(
+            "the account acts for a plugin install; change the install instead".into(),
+        )),
+        Err(error) => Err(ServerError::InternalError(error.0.into())),
+    }
+}
+
+/// Refuses deleting the role a plugin install computed for its account.
+pub async fn refuse_plugin_role(state: &ServerState, role_id: Ulid) -> ServerResult<()> {
+    let config = drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::ServiceUnavailableReason(error.to_string()))?;
+    match config
+        .installs
+        .iter()
+        .any(|install| install.role_id == role_id)
+    {
+        false => Ok(()),
+        true => Err(ServerError::Conflict(
+            "the role belongs to a plugin install; change its grants instead".into(),
+        )),
+    }
 }
 
 #[cfg(test)]

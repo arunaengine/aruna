@@ -10,18 +10,15 @@ use crate::metadata::forwarded_auth_token;
 use crate::routes::access::sessions::unix_rfc3339;
 use crate::server::state::ServerState;
 use aruna_core::effects::VaultQuery;
-use aruna_core::errors::StorageError;
 use aruna_core::metadata::AuthToken;
 use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::structs::identity::user::vault::{
-    MAX_PREDECESSORS, MAX_VAULT_BYTES, VaultAppended, VaultChange, VaultRecordError, VaultRecords,
-    VaultRefusal, VaultRevision,
+    MAX_PREDECESSORS, MAX_VAULT_BYTES, VaultAppended, VaultChange, VaultRecords, VaultRevision,
 };
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::forward::routing::HolderWriteError;
-use aruna_ops_identity::users::vault::read::{ReadVaultConfig, ReadVaultError, ReadVaultOperation};
-use aruna_ops_identity::users::vault::route::{AppendRoutedOperation, VaultRouteError};
-use aruna_ops_identity::users::vault::write::{AppendVaultConfig, AppendVaultError};
+use aruna_ops_identity::users::vault::read::{ReadVaultConfig, ReadVaultOperation};
+use aruna_ops_identity::users::vault::route::AppendRoutedOperation;
+use aruna_ops_identity::users::vault::write::AppendVaultConfig;
 use aruna_runner::driver::drive;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -80,56 +77,6 @@ fn vault_response(heads: Vec<VaultRevision>) -> VaultResponse {
         })
         .collect();
     VaultResponse { heads }
-}
-
-impl From<ReadVaultError> for ServerError {
-    fn from(error: ReadVaultError) -> Self {
-        match error {
-            ReadVaultError::Denied => ServerError::Forbidden,
-            ReadVaultError::Unavailable(_)
-            | ReadVaultError::PlacementResolve(_)
-            | ReadVaultError::PlacementUnavailable
-            | ReadVaultError::RealmConfigMissing => {
-                ServerError::ServiceUnavailableReason("vault_unavailable".to_string())
-            }
-            error => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
-impl From<VaultRouteError> for ServerError {
-    fn from(error: VaultRouteError) -> Self {
-        match error {
-            VaultRouteError::Append(AppendVaultError::Record(VaultRecordError::TooLarge)) => {
-                ServerError::PayloadTooLarge("a vault payload may hold at most 64 KiB".to_string())
-            }
-            VaultRouteError::Append(AppendVaultError::Record(error)) => {
-                ServerError::BadRequestReason(error.to_string())
-            }
-            VaultRouteError::Refused(VaultRefusal::Invalid) => {
-                ServerError::BadRequestReason("the vault holder refused the record".to_string())
-            }
-            VaultRouteError::Append(AppendVaultError::TooManyKeys)
-            | VaultRouteError::Refused(VaultRefusal::TooManyKeys) => ServerError::Conflict(
-                "the user has published the most key records allowed".to_string(),
-            ),
-            VaultRouteError::Append(AppendVaultError::Storage(
-                StorageError::TransactionConflict,
-            )) => {
-                ServerError::Conflict("the vault is being written concurrently; retry".to_string())
-            }
-            VaultRouteError::Forward(HolderWriteError::Unauthorized) => ServerError::Unauthorized,
-            VaultRouteError::Forward(HolderWriteError::Forbidden) => ServerError::Forbidden,
-            VaultRouteError::Forward(_)
-            | VaultRouteError::Append(
-                AppendVaultError::PlacementResolve(_)
-                | AppendVaultError::PlacementUnavailable
-                | AppendVaultError::PlacementFenced
-                | AppendVaultError::RealmConfigMissing,
-            ) => ServerError::ServiceUnavailableReason("vault_unavailable".to_string()),
-            error => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 fn parse_predecessors(predecessors: &[String]) -> ServerResult<Vec<Ulid>> {

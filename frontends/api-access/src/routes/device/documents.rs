@@ -17,7 +17,7 @@ use utoipa_axum::routes;
 use crate::auth::OwnerAuth;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::server::state::ServerState;
-use aruna_ops_data::device::replica::{ReplicaOrigin, ReplicaRecord, SelectionError};
+use aruna_ops_data::device::replica::{ReplicaOrigin, ReplicaRecord};
 use aruna_ops_data::device::replica_store::{cache_budget, cache_usage, list_replicas};
 use aruna_ops_data::metadata::device::selection::{deselect_document, select_document};
 
@@ -74,19 +74,6 @@ impl From<ReplicaRecord> for DeviceDocument {
             },
             local_clock_size: replica.local_clock.0.len(),
             realm_clock_size: replica.realm_clock.0.len(),
-        }
-    }
-}
-
-impl From<SelectionError> for ServerError {
-    fn from(error: SelectionError) -> Self {
-        match error {
-            SelectionError::NotFound => ServerError::NotFound,
-            SelectionError::PendingEdits => ServerError::Conflict(error.to_string()),
-            SelectionError::Refused(reason) => ServerError::BadRequestReason(reason),
-            SelectionError::Unavailable => ServerError::ServiceUnavailableReason(
-                "the realm has not served this document to this device yet".to_string(),
-            ),
         }
     }
 }

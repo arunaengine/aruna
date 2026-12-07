@@ -13,9 +13,7 @@ use aruna_core::request_policy::{PolicyRequestExtras, policy_request_with};
 use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
 use aruna_ops_identity::auth::error::PolicyEnforcementError;
-use aruna_ops_identity::groups::join_request::{
-    GroupJoinError, GroupJoinInput, GroupJoinOperation, JoinAction,
-};
+use aruna_ops_identity::groups::join_request::{GroupJoinInput, GroupJoinOperation, JoinAction};
 use aruna_ops_identity::groups::list_requests::{ListJoinError, ListJoinInput, ListJoinOperation};
 use aruna_ops_identity::users::resolve_users::{ResolveUsersInput, ResolveUsersOperation};
 use aruna_runner::driver::drive;
@@ -126,24 +124,6 @@ fn response(entry: JoinRequestState) -> ServerResult<JoinResponse> {
             .map(|decision| timestamp(decision.decided_at))
             .transpose()?,
     })
-}
-
-impl From<GroupJoinError> for ServerError {
-    fn from(error: GroupJoinError) -> Self {
-        match error {
-            GroupJoinError::Unauthorized => ServerError::Forbidden,
-            GroupJoinError::NotFound => ServerError::NotFound,
-            GroupJoinError::Conflict => ServerError::Conflict(error.to_string()),
-            GroupJoinError::Storage(aruna_core::errors::StorageError::TransactionConflict)
-            | GroupJoinError::PlacementFenced => {
-                ServerError::Conflict("concurrent membership update; refresh and retry".into())
-            }
-            GroupJoinError::InvalidMessage | GroupJoinError::InvalidRoles => {
-                ServerError::BadRequest
-            }
-            other => ServerError::InternalError(other.into()),
-        }
-    }
 }
 
 async fn authorize_join(

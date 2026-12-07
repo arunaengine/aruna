@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::ValidatedBearer;
+pub use crate::auth::{CreateSessionResponse, unix_rfc3339};
 use crate::auth::{RealmAuth, UnrestrictedAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::routes::access::credentials::{
@@ -14,18 +15,14 @@ use aruna_core::structs::identity::auth::{
     Actor, AuthContext, PathRestriction, Permission, SessionKind,
 };
 use aruna_core::structs::identity::user::session::UserSession;
-use aruna_ops_identity::auth::create_token::CreateTokenError;
-use aruna_ops_identity::session::create::{
-    CreateSessionConfig, CreateSessionError, bound_session_expiry,
-};
+use aruna_ops_identity::session::create::{CreateSessionConfig, bound_session_expiry};
 use aruna_ops_identity::session::limit::MakeRoomOperation;
 use aruna_ops_identity::session::list::ListSessionOperation;
-use aruna_ops_identity::session::revoke::{RevokeSessionError, RevokeSessionOperation};
+use aruna_ops_identity::session::revoke::RevokeSessionOperation;
 use aruna_runner::driver::drive;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use ulid::Ulid;
@@ -49,16 +46,6 @@ pub struct CreateSessionRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-pub struct CreateSessionResponse {
-    pub session_id: String,
-    pub kind: String,
-    pub label: String,
-    pub token: String,
-    #[schema(example = "2026-04-09T12:00:00Z")]
-    pub expires_at: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 pub struct SessionSummary {
     pub session_id: String,
     pub kind: String,
@@ -74,13 +61,6 @@ pub struct ListSessionsResponse {
     pub sessions: Vec<SessionSummary>,
 }
 
-/// Unix seconds as the RFC 3339 form every other route uses.
-pub(crate) fn unix_rfc3339(secs: u64) -> String {
-    DateTime::<Utc>::from_timestamp(i64::try_from(secs).unwrap_or(i64::MAX), 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
-}
-
 fn parse_session_kind(kind: &str) -> ServerResult<SessionKind> {
     match kind {
         "portal" => Ok(SessionKind::Portal),
@@ -89,25 +69,6 @@ fn parse_session_kind(kind: &str) -> ServerResult<SessionKind> {
         _ => Err(ServerError::BadRequestReason(
             "kind must be portal, assistant, or api".to_string(),
         )),
-    }
-}
-
-impl From<CreateSessionError> for ServerError {
-    fn from(error: CreateSessionError) -> Self {
-        match error {
-            CreateSessionError::InvalidExpiry => {
-                ServerError::BadRequestReason("session expiry is invalid".to_string())
-            }
-            CreateSessionError::LimitReached { .. } => {
-                ServerError::Conflict("active session limit reached".to_string())
-            }
-            CreateSessionError::Token(CreateTokenError::RestrictionsTooLarge) => {
-                ServerError::BadRequestReason(
-                    "path restrictions exceed the allowed size".to_string(),
-                )
-            }
-            error => ServerError::InternalError(error.into()),
-        }
     }
 }
 
@@ -134,15 +95,6 @@ pub(crate) async fn session_restrictions(
         ));
     }
     Ok(Some(narrowed))
-}
-
-impl From<RevokeSessionError> for ServerError {
-    fn from(error: RevokeSessionError) -> Self {
-        match error {
-            RevokeSessionError::NotFound => ServerError::NotFound,
-            error => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 fn session_summary(session: UserSession, current_sid: Option<&str>) -> SessionSummary {

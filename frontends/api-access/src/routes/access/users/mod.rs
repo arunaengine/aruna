@@ -8,6 +8,7 @@ mod status;
 mod vault;
 
 use crate::auth::UnrestrictedAuth;
+pub use crate::auth::{MIN_QUERY_CHARS, authorize_directory};
 use crate::auth::{OidcIdentity, bearer_token, ensure_permission};
 use crate::auth::{RealmAuth, TokenAuth};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -23,8 +24,7 @@ use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
 use aruna_core::structs::identity::user::User;
 use aruna_core::user::id::UserId;
 use aruna_core::user::validation::email_hash;
-use aruna_ops_identity::auth::enforcement::EnforcePolicyOperation;
-use aruna_ops_identity::auth::token_subject::{SubjectCheckError, SubjectCheckOperation};
+use aruna_ops_identity::auth::token_subject::SubjectCheckOperation;
 use aruna_ops_identity::device_node::remove_node::{
     DeviceEvictionScope, RemoveNodeConfig, RemoveNodeError, RemoveNodeOperation,
 };
@@ -37,9 +37,7 @@ use aruna_ops_identity::onboarding::delete_secret::{
 };
 use aruna_ops_identity::onboarding::inspect_secret::{InspectSecretInput, InspectSecretOperation};
 use aruna_ops_identity::onboarding::list_secrets::{ListSecretsOperation, OnboardingSecretEntry};
-use aruna_ops_identity::realm::read_authorization::{
-    ReadAuthorizationError, ReadAuthorizationOperation,
-};
+use aruna_ops_identity::realm::read_authorization::ReadAuthorizationOperation;
 use aruna_ops_identity::session::create::{CreateSessionConfig, CreateSessionError};
 use aruna_ops_identity::session::limit::MakeRoomOperation;
 use aruna_ops_identity::users::get_oidc::{GetOidcError, GetOidcInput, GetOidcOperation};
@@ -240,7 +238,6 @@ pub type PatchUserRequest = UpdateUserRequest;
 
 const LIST_USERS_LIMIT: usize = 100;
 const MAX_USERS_LIMIT: usize = 1_000;
-pub(crate) const MIN_QUERY_CHARS: usize = 2;
 const MAX_SEARCH_USERS: usize = 20;
 const MAX_USER_IDS: usize = 100;
 
@@ -340,7 +337,7 @@ async fn ensure_token_subject(state: &Arc<ServerState>, user_id: UserId) -> Serv
 }
 
 /// Refuses new tokens for a deactivated account; an account this node does not know passes.
-pub(crate) async fn ensure_active(state: &ServerState, user_id: UserId) -> ServerResult<()> {
+pub async fn ensure_active(state: &ServerState, user_id: UserId) -> ServerResult<()> {
     match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
         Ok(user) if user.is_deactivated() => Err(ServerError::Forbidden),
         Ok(_) | Err(ReadUserError::NotFound) => Ok(()),
@@ -363,31 +360,6 @@ async fn read_realm_authorization(
     )
     .await
     .map_err(ServerError::from)
-}
-
-impl From<SubjectCheckError> for ServerError {
-    fn from(error: SubjectCheckError) -> Self {
-        match error {
-            SubjectCheckError::Unauthorized => ServerError::Unauthorized,
-            SubjectCheckError::Forbidden => ServerError::Forbidden,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<ReadUserError> for ServerError {
-    fn from(error: ReadUserError) -> Self {
-        match error {
-            ReadUserError::NotFound => ServerError::NotFound,
-            other => ServerError::InternalError(other.into()),
-        }
-    }
-}
-
-impl From<ReadAuthorizationError> for ServerError {
-    fn from(error: ReadAuthorizationError) -> Self {
-        ServerError::InternalError(error.into())
-    }
 }
 
 fn collect_realm_roles(
@@ -466,7 +438,7 @@ async fn build_user_response(
     let preferences = preferences_from_attributes(&user.attributes);
     let realm_roles = collect_realm_roles(read_realm_authorization(state).await?, auth.user_id);
     let groups = collect_group_memberships(state, auth.user_id).await?;
-    let linked_logins = crate::routes::federation::link::linked_logins(&user).linked_logins;
+    let linked_logins = crate::auth::linked_logins(&user).linked_logins;
     let mut merged_users = Vec::new();
     for user_id in user.merged_user_ids() {
         let name = match drive(ReadUserOperation::new(user_id), &state.get_ctx()).await {
@@ -1220,42 +1192,6 @@ pub async fn list_users(
             next_start_after: output.next_start_after,
         }),
     ))
-}
-
-pub(crate) async fn authorize_directory(
-    state: &ServerState,
-    auth: &AuthContext,
-    user_id: Option<&str>,
-) -> ServerResult<()> {
-    crate::auth::require_unrestricted_auth(state, Some(auth.clone()))?;
-    if auth.user_id.is_nil() || auth.user_id.realm_id != auth.realm_id {
-        return Err(ServerError::Forbidden);
-    }
-    let path = format!(
-        "/{}/admin/u/{}",
-        state.get_realm_id(),
-        user_id.unwrap_or("**")
-    );
-    drive(
-        EnforcePolicyOperation::new(
-            state.get_realm_id(),
-            aruna_core::request_policy::policy_request_with(
-                &path,
-                &Permission::READ,
-                Some(auth),
-                aruna_core::request_policy::PolicyRequestExtras::rest(),
-            )
-            .clone(),
-        ),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| match error {
-        aruna_ops_identity::auth::error::PolicyEnforcementError::Denied { .. } => {
-            ServerError::Forbidden
-        }
-        other => ServerError::InternalError(other.into()),
-    })
 }
 
 #[utoipa::path(

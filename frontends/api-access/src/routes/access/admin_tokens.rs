@@ -2,6 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::access_errors::map_revocation;
 use crate::auth::UnrestrictedAuth;
 use crate::auth::{ensure_permission, parse_group_id, permission_granted};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
@@ -18,8 +19,7 @@ use aruna_ops_data::s3::access::tokens::list::{GroupTokensConfig, ListTokensOper
 use aruna_ops_data::s3::access::tokens::revoke::{
     RevokeTarget, RevokeTokensConfig, RevokeTokensOperation,
 };
-use aruna_ops_data::s3::access::tokens::{GroupToken, GroupTokensError, TokenKind, TokenStatus};
-use aruna_ops_identity::auth::revoke_token::RevokeTokenError;
+use aruna_ops_data::s3::access::tokens::{GroupToken, TokenKind, TokenStatus};
 use aruna_ops_identity::users::revoke_all::{RevokeAllConfig, RevokeAllError, RevokeAllOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
@@ -124,29 +124,6 @@ fn token_response(token: GroupToken) -> GroupTokenResponse {
             TokenStatus::Revoked => "revoked",
         }
         .to_string(),
-    }
-}
-
-fn map_revocation(message: String) -> ServerError {
-    match message == RevokeTokenError::CapacityReached.to_string() {
-        true => ServerError::ServiceUnavailableReason("token_revocation_capacity_reached".into()),
-        false => ServerError::InternalError(message.into()),
-    }
-}
-
-impl From<GroupTokensError> for ServerError {
-    fn from(error: GroupTokensError) -> Self {
-        match error {
-            GroupTokensError::Refused => ServerError::Forbidden,
-            GroupTokensError::NotFound => ServerError::NotFound,
-            GroupTokensError::NotConfined => ServerError::Conflict(
-                "a service account's bearer sessions are not confined to one group; a user \
-                 administrator ends them with DELETE /access/users/{id}/tokens"
-                    .to_string(),
-            ),
-            GroupTokensError::Revocation(message) => map_revocation(message),
-            error => ServerError::InternalError(error.into()),
-        }
     }
 }
 

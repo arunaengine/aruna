@@ -8,9 +8,7 @@ use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::structs::identity::auth::Actor;
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::users::account_status::{
-    AccountStatusConfig, AccountStatusError, AccountStatusOperation,
-};
+use aruna_ops_identity::users::account_status::{AccountStatusConfig, AccountStatusOperation};
 use aruna_runner::driver::drive;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -29,19 +27,6 @@ pub struct AccountStatusRequest {
 
 pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new().routes(routes!(put_status))
-}
-
-impl From<AccountStatusError> for ServerError {
-    fn from(error: AccountStatusError) -> Self {
-        match error {
-            AccountStatusError::NotFound => ServerError::NotFound,
-            AccountStatusError::Unauthorized => ServerError::Forbidden,
-            AccountStatusError::Administrator => ServerError::Conflict(
-                "a realm administrator cannot be deactivated; remove the role first".to_string(),
-            ),
-            error => ServerError::InternalError(error.into()),
-        }
-    }
 }
 
 #[utoipa::path(

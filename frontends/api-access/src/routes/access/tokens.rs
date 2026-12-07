@@ -13,7 +13,7 @@ use aruna_core::structs::identity::auth::{Actor, AuthContext, Permission};
 use aruna_ops_data::metadata::api::MetadataApiError;
 use aruna_ops_data::metadata::api::fanout_types::forwarded_bearer;
 use aruna_ops_identity::auth::revoke_token::{
-    RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenError, RevokeTokenOperation,
+    RevokeTokenAdmission, RevokeTokenConfig, RevokeTokenOperation,
 };
 use aruna_ops_identity::forward::token::ForwardRevokeOperation;
 use aruna_runner::driver::drive;
@@ -160,18 +160,6 @@ fn revokes_self(caller: Option<&ValidatedBearer>, token: &str) -> bool {
     caller.is_some_and(|caller| bearer_token_hash(caller.as_str()) == bearer_token_hash(token))
 }
 
-impl From<RevokeTokenError> for ServerError {
-    fn from(error: RevokeTokenError) -> Self {
-        match error {
-            RevokeTokenError::CapacityReached => ServerError::ServiceUnavailableReason(
-                "token_revocation_capacity_reached".to_string(),
-            ),
-            RevokeTokenError::InvalidTokenExpiry => ServerError::BadRequest,
-            error => ServerError::InternalError(error.into()),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -182,6 +170,7 @@ mod tests {
     use aruna_core::structs::identity::realm::{RealmId, TokenRevocation};
     use aruna_core::user::id::UserId;
     use aruna_ops_identity::auth::create_token::{CreateTokenConfig, CreateTokenOperation};
+    use aruna_ops_identity::auth::revoke_token::RevokeTokenError;
     use aruna_ops_identity::document_repository::GetConfigOperation;
     use aruna_ops_identity::realm::create_realm::{CreateRealmConfig, CreateRealmOperation};
     use aruna_runner::driver::DriverContext;

@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{GetUserResponse, validate_oidc_token};
+use crate::access_errors::{not_coordinator, refused};
 use crate::auth::UnrestrictedAuth;
+use crate::auth::bearer_auth_time;
 use crate::auth::{ValidatedBearer, claims_for_revocation};
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 use crate::lookup::actor;
-use crate::routes::federation::link::bearer_auth_time;
 use crate::server::state::ServerState;
 use aruna_clock::unix_timestamp_secs;
 use aruna_core::link::MAX_LINK_SECS;
@@ -89,43 +90,6 @@ fn charge(state: &ServerState, user_id: UserId) -> ServerResult<()> {
                 "too many attempts; wait a minute".to_string(),
             )
         })
-}
-
-fn refused(message: String) -> ServerError {
-    ServerError::Refused(StatusCode::FORBIDDEN, "merge_refused", message)
-}
-
-/// A coordinated call that reached a node which does not coordinate merges.
-fn not_coordinator(message: String) -> ServerError {
-    ServerError::Refused(StatusCode::SERVICE_UNAVAILABLE, "not_coordinator", message)
-}
-
-impl From<MergeError> for ServerError {
-    fn from(error: MergeError) -> Self {
-        let message = error.to_string();
-        match error {
-            MergeError::StaleLogin
-            | MergeError::TokenInvalid
-            | MergeError::SameAccount
-            | MergeError::OtherRealm
-            | MergeError::Inactive
-            | MergeError::ServiceAccount => refused(message),
-            MergeError::VaultPresent => {
-                ServerError::Refused(StatusCode::CONFLICT, "vault_present", message)
-            }
-            MergeError::RoleConflict(_) => {
-                ServerError::Refused(StatusCode::CONFLICT, "role_conflict", message)
-            }
-            MergeError::NotFound => ServerError::NotFound,
-            MergeError::Unauthorized => ServerError::Forbidden,
-            MergeError::InvalidCoordinator => ServerError::BadRequestReason(message),
-            MergeError::NotCoordinator => not_coordinator(message),
-            MergeError::Storage(_) | MergeError::Vault(_) | MergeError::PlacementFenced => {
-                ServerError::ServiceUnavailableReason(message)
-            }
-            _ => ServerError::InternalError(message.into()),
-        }
-    }
 }
 
 #[utoipa::path(
