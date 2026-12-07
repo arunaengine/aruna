@@ -2,9 +2,23 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::cursor::{applied_cursor_clock, applied_cursor_value};
+use ::irokle::{Event as _, Storage as _};
 use aruna_core::document::{BatchEvent, OverflowPage, ReconcileBatch};
 
-use super::*;
+use super::{
+    DocumentEventBatch, DocumentSyncService, FRAME_LEN_LIMIT, REPLAY_BATCH_LIMIT,
+    ShardPublisherPolicy, node_to_peer,
+};
+use crate::error::{NetError, Result};
+use ::irokle::{PeerId, TopicControl, TopicPayload};
+use aruna_core::document::{DocumentEvent, DocumentNetEvent};
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::id::NodeId;
+use aruna_core::structs::sync_quarantine::{SyncQuarantineIdentity, SyncRejection};
+use aruna_core::types::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 impl DocumentSyncService {
     /// Reconciles shard topic membership to the current holder set: the publisher

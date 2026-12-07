@@ -2,87 +2,50 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use crate::connectors::root_record::{compact_version, root_write};
-use crate::distribution::inventory::{AddedVersion, InventoryChange, version_written};
 use crate::replication::error::ReplicationError;
-use crate::s3::abe_copies::copy_row;
-use crate::s3::bucket::create::CreateBucketOperation;
-use crate::s3::object::put::abe::{abe_reads, keyed, located_rows, parse_abe};
-use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
-use crate::s3::usage::{
-    QuotaGate, QuotaGateError, RowChange, StoredDelta, UsageCounterUpdate, UsageUpdateError,
-    schedule_snapshot_publish,
-};
-use aruna_core::blob_records::{HeadAliasContext, dht_registration_effect, release_rows};
+use crate::s3::purge_fence::PurgeFenceError;
+use crate::s3::usage::{QuotaGate, QuotaGateError, UsageCounterUpdate, UsageUpdateError};
+use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
-use aruna_core::document::DocumentTarget;
 use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::errors::{AuthorizationError, BlobError, ConversionError, StorageError};
-use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent, SubOperationEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
-use aruna_core::keyspaces::{
-    ABE_ARCHIVE_KEYSPACE, ABE_COPY_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_VERSION_KEYSPACE,
-    BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE,
-    BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, BUCKET_KEY_KEYSPACE, COPY_OWNER_KEYSPACE,
-    NODE_SUBJECT_KEYSPACE, OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PENDING_CLAIM_KEYSPACE,
-    PENDING_LOCATION_KEYSPACE, PURGE_FENCE_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-    SYNC_RECEIPT_KEYSPACE,
-};
-use aruna_core::managed_copy::{CopyRegistration, ManagedCopyError, register_entry};
-use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
-use aruna_core::plugin_runs::{SourceEvent, journal_entries};
+use aruna_core::keyspaces::{BLOB_HEAD_KEYSPACE, PATHS_INDEX_KEYSPACE};
+use aruna_core::managed_copy::ManagedCopyError;
+use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::replication_protocol::{VersionReplicationManifest, VersionReplicationMessage};
 use aruna_core::rows::read_row;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
-use aruna_core::structs::execution::table::searchable;
-use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId};
-use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
+use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::placement::policy::PlacementPolicyRef;
-use aruna_core::structs::storage::abe::{
-    AbeEffect, AbeEvent, EnvelopePlan, ObjectEnvelope, envelope_charge,
-};
+use aruna_core::structs::storage::abe::ObjectEnvelope;
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
-    BlobVersion, BlobVersionState, BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer,
-    ResolvedBackend, VersionKey, WriteOwner, bucket_permission_path, object_permission_path,
+    BackendLocation, BlobVersion, BlobVersionState, CurrentVersionPointer, VersionKey,
+    bucket_permission_path, object_permission_path,
 };
-use aruna_core::structs::storage::bucket_metadata::strip_release_keys;
-use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
+use aruna_core::structs::storage::distribution::DistributionBinding;
 use aruna_core::structs::storage::distribution::delivery::AdmissionError;
-use aruna_core::structs::storage::distribution::inventory::{VersionEntry, logical_identity};
+use aruna_core::structs::storage::distribution::inventory::logical_identity;
 use aruna_core::structs::storage::distribution::source_root::RootEntry;
-use aruna_core::structs::storage::distribution::{DistributionBinding, OriginalEpoch};
-use aruna_core::structs::storage::encryption::{
-    BucketEncryption, BucketKeyError, BucketKeyRecord, SealPlan,
-};
-use aruna_core::structs::storage::format::{Compression, EncodingClass, StoredLayout};
+use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError, SealPlan};
+use aruna_core::structs::storage::format::Compression;
 use aruna_core::structs::storage::global_id::GlobalId;
-use aruna_core::structs::storage::group_backend::GroupStorage;
-use aruna_core::structs::storage::multipart::MultipartObjectKey;
 use aruna_core::structs::storage::origin::{OriginVersion, SyncHop};
 use aruna_core::structs::storage::replication::VersionedObjectArn;
 use aruna_core::structs::storage::replication::{
     ReplicationItemKind, ReplicationNegotiationResult,
 };
 use aruna_core::structs::storage::replication_queue::ReferenceAdvance;
-use aruna_core::structs::storage::replication_queue::live_obligation_entry;
-use aruna_core::structs::storage::replication_queue::{LiveObligationRecord, schedule_blob_drain};
 use aruna_core::structs::storage::routing::{
-    GroupRoutingInputs, NodeRouting, RoutingError, StorageRoutingRule, resolve_backend,
+    GroupRoutingInputs, NodeRouting, RoutingError, StorageRoutingRule,
 };
-use aruna_core::structs::storage::usage::UsageDelta;
-use aruna_core::structs::synced_folder::tagged_receipt;
-use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
-use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
-use aruna_ops_identity::groups::storage_routing::load_group_inputs;
+use aruna_ops_identity::groups::backends::BackendFenceError;
 use aruna_ops_identity::placement::policy::gate::{
-    GateContext, GatedBucket, PolicyGateError, PolicyGateOutcome, gate_decision, split_drift_reads,
-    union_refs, write_gate,
+    GateContext, GatedBucket, PolicyGateError, PolicyGateOutcome,
 };
 use aruna_ops_identity::placement::policy::read::ReadPolicyError;
-use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::{debug, warn};
 use ulid::Ulid;

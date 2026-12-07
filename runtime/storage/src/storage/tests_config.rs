@@ -109,7 +109,7 @@ fn unknown_commit_counts() {
     let mut storage = worker(&dir, &handle);
     let txn_id = start(&mut storage);
     storage.process_effect(write(REALM_CONFIG_KEYSPACE, Some(txn_id)));
-    storage.transaction_cleanup.lock().unwrap().insert(
+    storage.transaction_cleanup.lock().insert(
         txn_id,
         CleanupEntry {
             kind: CleanupKind::CommitUnknown,

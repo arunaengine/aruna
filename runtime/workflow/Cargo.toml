@@ -15,7 +15,6 @@ aruna-compute = { workspace = true, default-features = false }
 aruna-core = { workspace = true }
 aruna-workflow-contract = { workspace = true }
 async-trait = { workspace = true }
-serde = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

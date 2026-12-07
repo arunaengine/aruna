@@ -13,16 +13,16 @@ use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE};
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::reducer::{AdminDocumentError, AdminDocumentState};
-use aruna_core::rows::values;
 use aruna_core::storage_entries::{
     conflict_write_entries, reducer_state_entry, reducer_state_key, stale_conflict_deletes,
 };
 use aruna_core::structs::identity::auth::{Actor, Role};
 use aruna_core::structs::identity::realm::RealmAuthorizationDocument;
-use aruna_core::types::{Key, KeySpace, RoleId};
+use aruna_core::types::RoleId;
 use byteview::ByteView;
 use thiserror::Error;
 
+use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -38,24 +38,13 @@ pub enum ClaimInitialResult {
     AlreadyClaimed,
 }
 
-/// What the claim transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-}
-
 /// Claims the realm admin role in one write transaction while no one holds it; a claimed role
 /// answers without a write. The caller reruns it after a lost commit.
 #[derive(Debug, PartialEq)]
 pub struct ClaimInitialOperation {
     input: ClaimInitialInput,
-    stage: Stage,
+    write: WriteStage,
     claimed: Option<RealmAuthorizationDocument>,
-    deletes: Vec<(KeySpace, Key)>,
-    ids: IdMint,
-    now_ms: u64,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -103,11 +92,8 @@ impl ClaimInitialOperation {
     pub fn new(input: ClaimInitialInput) -> Self {
         Self {
             input,
-            stage: Stage::Read,
+            write: WriteStage::default(),
             claimed: None,
-            deletes: Vec::new(),
-            ids: IdMint::default(),
-            now_ms: 0,
         }
     }
 
@@ -166,8 +152,8 @@ impl ClaimInitialOperation {
             &mut reducer_state,
             &self.input.actor,
             &role,
-            &mut self.ids,
-            self.now_ms,
+            &mut self.write.ids,
+            self.write.now_ms,
         )?;
         materialize_admin_assignment(
             &mut auth_doc,
@@ -206,8 +192,7 @@ impl ClaimInitialOperation {
         writes.extend(conflict_write_entries(&reducer_state)?);
 
         self.claimed = Some(auth_doc);
-        self.deletes = stale_conflict_deletes;
-        self.stage = Stage::Write;
+        self.write.written(stale_conflict_deletes, false);
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
@@ -227,11 +212,11 @@ impl Operation for ClaimInitialOperation {
     type Error = ClaimInitialError;
 
     fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+        self.write.ids = IdMint::new(entropy);
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        self.write.now_ms = now_ms;
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -253,22 +238,10 @@ impl Operation for ClaimInitialOperation {
     }
 
     fn next(&mut self, result: IoResult) -> ClaimTurn {
-        match self.stage {
-            Stage::Read => {
-                let [auth_doc, reducer] = values::<2>(result)?;
-                self.emit_auth_write(auth_doc, reducer)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.finish()
-            }
+        match self.write.step(result)? {
+            WriteStep::Read([auth_doc, reducer]) => self.emit_auth_write(auth_doc, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
         }
     }
 }

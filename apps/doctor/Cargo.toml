@@ -22,7 +22,6 @@ aruna-ops-identity = { workspace = true }
 aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
 aruna-wire = { workspace = true }
-async-trait = { workspace = true }
 base64 = { workspace = true }
 blake3 = { workspace = true }
 byteview = { workspace = true }

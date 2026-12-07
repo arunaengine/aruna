@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{PutObjectError, PutObjectOperation, PutObjectState, Turn};
+use aruna_core::calls::IoCall;
+use aruna_core::errors::BlobError;
 use aruna_core::keyspaces::{
     ABE_ARCHIVE_KEYSPACE, ABE_ENVELOPE_KEYSPACE, ABE_EPOCH_KEYSPACE, ABE_PARAMETERS_KEYSPACE,
     ABE_VERSION_KEYSPACE,
@@ -10,8 +12,10 @@ use aruna_core::keyspaces::{
 use aruna_core::structs::storage::abe::{
     AbeError, AbeParameters, EnvelopeArchive, EnvelopePlan, ObjectEnvelope, envelope_charge,
 };
+use aruna_core::structs::storage::blob::{ArchiveKey, BackendLocation, VersionKey};
 use aruna_core::structs::storage::encryption::BucketKeyRef;
 use aruna_core::types::{Key, KeySpace, Value};
+use std::collections::HashMap;
 
 impl PutObjectOperation {
     pub(super) fn read_abe(&mut self, fence: bool) -> Turn {

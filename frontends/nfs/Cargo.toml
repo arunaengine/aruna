@@ -15,7 +15,6 @@ aruna-admission = { workspace = true }
 aruna-clock = { workspace = true }
 aruna-core = { workspace = true }
 aruna-ops-data = { workspace = true }
-aruna-ops-identity = { workspace = true }
 aruna-ops-work = { workspace = true }
 aruna-runner = { workspace = true }
 blake3 = { workspace = true }
@@ -25,7 +24,6 @@ hmac = { workspace = true }
 ipnet = { workspace = true }
 parking_lot = { workspace = true }
 rustls = { workspace = true }
-rustls-webpki = { workspace = true }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }

@@ -2,7 +2,17 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{DocumentSyncService, PendingEviction};
+use crate::error::{NetError, Result};
+use ::irokle::{TopicEviction, TopicPayload};
+use aruna_core::document::{DocumentEvent, DocumentEvictedDocument, DocumentOutboxEvent};
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::effects::StorageEffect;
+use aruna_core::events::{Event, StorageEvent};
+use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
+use aruna_core::reducer::overlay::reduced_admin_target;
+use aruna_core::structs::placement::record::PlacementRef;
+use tracing::{debug, warn};
 
 impl DocumentSyncService {
     /// Takes the genesis tie-break eviction receiver. The embedder calls this

@@ -3,9 +3,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 
 use aruna_core::effects::StorageEffect;
 use aruna_core::keyspaces::{
@@ -56,7 +57,7 @@ impl HotCache {
 
     /// The cached value of `row`: `None` on a miss, `Some(None)` for a cached absent row.
     pub(super) fn get(&self, row: &Row) -> Option<Option<ByteView>> {
-        let state = self.state.read().expect("hot cache lock poisoned");
+        let state = self.state.read();
         match state.writing {
             0 => state.entries.get(row).cloned(),
             _ => None,
@@ -65,7 +66,7 @@ impl HotCache {
 
     /// Looks up many rows under one lock, so all hits come from the same committed state.
     pub(super) fn lookup(&self, rows: &[Option<Row>]) -> Vec<Option<Option<ByteView>>> {
-        let state = self.state.read().expect("hot cache lock poisoned");
+        let state = self.state.read();
         let hit = |row: &Option<Row>| match (row, state.writing) {
             (Some(row), 0) => state.entries.get(row).cloned(),
             _ => None,
@@ -79,7 +80,7 @@ impl HotCache {
         generation: u64,
         values: impl IntoIterator<Item = (Row, Option<ByteView>)>,
     ) {
-        let mut state = self.state.write().expect("hot cache lock poisoned");
+        let mut state = self.state.write();
         if state.writing > 0 || self.generation() != generation {
             return;
         }
@@ -96,7 +97,7 @@ impl HotCache {
         if rows.is_empty() {
             return;
         }
-        let mut state = self.state.write().expect("hot cache lock poisoned");
+        let mut state = self.state.write();
         state.writing += 1;
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
@@ -106,7 +107,7 @@ impl HotCache {
         if rows.is_empty() {
             return;
         }
-        let mut state = self.state.write().expect("hot cache lock poisoned");
+        let mut state = self.state.write();
         for row in rows {
             state.entries.remove(row);
         }
@@ -116,11 +117,7 @@ impl HotCache {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.state
-            .read()
-            .expect("hot cache lock poisoned")
-            .entries
-            .len()
+        self.state.read().entries.len()
     }
 }
 

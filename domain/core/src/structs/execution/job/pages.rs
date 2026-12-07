@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::input::{CapturedInput, InputSelection};
-use super::*;
+use crate::errors::ConversionError;
 use crate::scheduling::PlannedInput;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Encoded input bytes a record keeps inline; larger input lists move into pages.
 pub const INLINE_INPUT_BYTES: usize = 256 * 1024;
@@ -167,8 +169,10 @@ pub fn launch_entries(pages: Vec<InputPage>) -> Result<Vec<PlannedInput>, PageEr
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::structs::execution::job::input::InputContent;
+    use ulid::Ulid;
 
     fn pin(index: u32, padding: usize) -> PlannedInput {
         PlannedInput {

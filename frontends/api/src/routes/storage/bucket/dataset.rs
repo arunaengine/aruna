@@ -49,11 +49,8 @@ type BucketLockMap = HashMap<BucketLockKey, Weak<tokio::sync::Mutex<()>>>;
 
 /// Serializes concurrent dataset creation on one bucket so only the first request mints a dataset.
 fn bucket_lock(realm_id: RealmId, node_id: NodeId, bucket: &str) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<std::sync::Mutex<BucketLockMap>> = OnceLock::new();
-    let mut map = LOCKS
-        .get_or_init(Default::default)
-        .lock()
-        .expect("bucket dataset lock poisoned");
+    static LOCKS: OnceLock<parking_lot::Mutex<BucketLockMap>> = OnceLock::new();
+    let mut map = LOCKS.get_or_init(Default::default).lock();
     map.retain(|_, weak| weak.strong_count() > 0);
     let key = (realm_id, node_id, bucket.to_string());
     if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {

@@ -20,11 +20,12 @@ use aruna_core::structs::identity::realm::{OidcProviderConfig, RealmConfigDocume
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
 use thiserror::Error;
-use tracing::warn;
 use url::Url;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -179,18 +180,12 @@ impl Operation for SetProviderOperation {
                 .child::<RealmConfigDocument, SetProviderError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetProviderError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
-            Err(error) => {
-                warn!(error = %error, "Realm OIDC provider authorization check failed");
-                Err(SetProviderError::Unauthorized)
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm OIDC provider")? {
+            return Err(SetProviderError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

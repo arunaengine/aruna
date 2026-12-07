@@ -25,11 +25,12 @@ use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::Value;
 use thiserror::Error;
-use tracing::warn;
 use url::Url;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -161,18 +162,12 @@ impl Operation for SetFederationOperation {
                 .child::<RealmConfigDocument, SetFederationError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetFederationError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
-            Err(error) => {
-                warn!(error = %error, "Realm federation authorization check failed");
-                Err(SetFederationError::Unauthorized)
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm federation")? {
+            return Err(SetFederationError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

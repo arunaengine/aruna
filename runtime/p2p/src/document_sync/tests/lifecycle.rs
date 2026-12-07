@@ -2,7 +2,13 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::DocumentSyncService;
 use super::*;
+use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
+use aruna_core::persistence::FjallPersistPolicy;
+use std::collections::BTreeSet;
 
 #[tokio::test]
 async fn stale_registry_skipped() {

@@ -2,7 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{DocumentSyncService, node_to_peer};
+use crate::error::{NetError, Result};
+use crate::streams::PeerKinds;
+use ::irokle::PeerId;
+use aruna_core::id::NodeId;
+use aruna_core::structs::identity::realm::RealmNodeKind;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+use tracing::debug;
 
 impl DocumentSyncService {
     /// Shares the realm-config kind table so topic membership and sync fan-out

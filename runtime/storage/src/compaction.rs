@@ -2,10 +2,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -57,10 +58,7 @@ pub(crate) struct CompactorHandle {
 
 impl CompactorHandle {
     pub(crate) fn has_deletes(&self, key_space: &str) -> bool {
-        self.deleted
-            .read()
-            .expect("storage compaction deleted lock poisoned")
-            .contains(key_space)
+        self.deleted.read().contains(key_space)
     }
 
     pub(crate) fn submit_scan(
@@ -90,19 +88,12 @@ impl CompactorHandle {
         db: OptimisticTxDatabase,
         keyspace: OptimisticTxKeyspace,
     ) {
-        let sender = self
-            .sender
-            .lock()
-            .expect("storage compaction sender mutex poisoned")
-            .clone();
+        let sender = self.sender.lock().clone();
         let Some(sender) = sender else {
             return;
         };
         {
-            let mut active = self
-                .active
-                .lock()
-                .expect("storage compaction mutex poisoned");
+            let mut active = self.active.lock();
             if require_deletes && !self.has_deletes(key_space) {
                 return;
             }
@@ -122,10 +113,7 @@ impl CompactorHandle {
             }),
         };
         if sender.send(job).is_err() {
-            self.active
-                .lock()
-                .expect("storage compaction mutex poisoned")
-                .remove(key_space);
+            self.active.lock().remove(key_space);
         }
     }
 }
@@ -274,18 +262,10 @@ impl Compactor {
     }
 
     pub(crate) fn note_deleted(&self, key_space: &str) {
-        if self
-            .deleted
-            .read()
-            .expect("storage compaction deleted lock poisoned")
-            .contains(key_space)
-        {
+        if self.deleted.read().contains(key_space) {
             return;
         }
-        self.deleted
-            .write()
-            .expect("storage compaction deleted lock poisoned")
-            .insert(key_space.to_string());
+        self.deleted.write().insert(key_space.to_string());
     }
 
     pub(crate) fn handle(&self) -> CompactorHandle {
@@ -313,12 +293,7 @@ impl Compactor {
         let Some(sender) = self.sender.as_ref() else {
             return;
         };
-        if !self
-            .active
-            .lock()
-            .expect("storage compaction mutex poisoned")
-            .insert(SWEEP.to_string())
-        {
+        if !self.active.lock().insert(SWEEP.to_string()) {
             return;
         }
         let job = CompactionJob {
@@ -344,19 +319,13 @@ impl Compactor {
     }
 
     fn release(&self, key_space: &str) {
-        self.active
-            .lock()
-            .expect("storage compaction mutex poisoned")
-            .remove(key_space);
+        self.active.lock().remove(key_space);
     }
 
     pub(crate) fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.sender = None;
-        self.shared_sender
-            .lock()
-            .expect("storage compaction sender mutex poisoned")
-            .take();
+        self.shared_sender.lock().take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -419,11 +388,8 @@ pub(crate) fn run_job(
     let had_deletes = {
         // Hold `active` across clearing `deleted` and `active` so a concurrent delete-threshold
         // writer either contributes its `deleted` marker to this run or queues a successor.
-        let mut active_guard = active.lock().expect("storage compaction mutex poisoned");
-        let had_deletes = deleted
-            .write()
-            .expect("storage compaction deleted lock poisoned")
-            .remove(&key_space);
+        let mut active_guard = active.lock();
+        let had_deletes = deleted.write().remove(&key_space);
         active_guard.remove(&key_space);
         had_deletes
     };
@@ -441,10 +407,7 @@ pub(crate) fn run_job(
         ),
         Err(error) => {
             if had_deletes {
-                deleted
-                    .write()
-                    .expect("storage compaction deleted lock poisoned")
-                    .insert(key_space.clone());
+                deleted.write().insert(key_space.clone());
             }
             warn!(
                 event = "storage.keyspace.compact_failed",
@@ -592,11 +555,7 @@ mod tests {
         let mut compactor = Compactor::spawn();
         let (done, finished) = std::sync::mpsc::channel();
         let sender = compactor.sender.clone().expect("compactor accepts jobs");
-        compactor
-            .active
-            .lock()
-            .expect("compaction mutex")
-            .insert("failing".to_string());
+        compactor.active.lock().insert("failing".to_string());
         sender
             .send(CompactionJob {
                 key_space: "failing".to_string(),
@@ -620,13 +579,7 @@ mod tests {
 
         finished.recv().expect("next job ran");
         compactor.shutdown();
-        assert!(
-            compactor
-                .active
-                .lock()
-                .expect("compaction mutex")
-                .is_empty()
-        );
+        assert!(compactor.active.lock().is_empty());
     }
 
     #[test]
@@ -743,11 +696,7 @@ mod tests {
 
         for _ in 0..64 {
             let compactor = Compactor::idle();
-            compactor
-                .active
-                .lock()
-                .expect("compaction mutex")
-                .insert("queue".to_string());
+            compactor.active.lock().insert("queue".to_string());
             let barrier = Arc::new(Barrier::new(2));
             let ran = Arc::new(AtomicUsize::new(0));
 
@@ -771,11 +720,7 @@ mod tests {
 
             barrier.wait();
             compactor.note_deleted("queue");
-            let queued = compactor
-                .active
-                .lock()
-                .expect("compaction mutex")
-                .insert("queue".to_string());
+            let queued = compactor.active.lock().insert("queue".to_string());
             let compacted = scan_thread.join().expect("scan thread joins");
             assert!(
                 compacted || queued,

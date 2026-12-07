@@ -3,22 +3,16 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::distribution::guard::{GuardError, WriteAuthority, authority_reads, record_completion};
-use crate::distribution::inventory::{
-    AddedVersion, InventoryChange, InventoryUpdate, stamp_head, stamp_version, version_written,
-};
+use crate::distribution::inventory::InventoryUpdate;
 use crate::s3::multipart::create::storage_current;
 use crate::s3::multipart::target::{StatusCheck, UploadTargetError, validate_upload};
-use crate::s3::object::head::{HeadMatch, match_head, match_location};
-use crate::s3::object::put::abe::{abe_reads, keyed, located_rows, parse_abe};
-use crate::s3::purge_fence::{
-    PurgeFenceError, check_fence_row, check_published, fence_key, publication_rows,
-};
-use crate::s3::row_fence::{FenceError, RowFence};
+use crate::s3::object::put::abe::{abe_reads, keyed, parse_abe};
+use crate::s3::purge_fence::{PurgeFenceError, check_fence_row, fence_key};
+use crate::s3::row_fence::RowFence;
 use crate::s3::usage::{
-    QuotaGate, QuotaGateError, RowChange, StoredDelta, UsageCounterUpdate, UsageUpdateError,
-    schedule_snapshot_publish, upload_count,
+    QuotaGate, QuotaGateError, UsageCounterUpdate, UsageUpdateError, schedule_snapshot_publish,
 };
-use crate::s3::write_cleanup::{RollbackWrite, WriteCleanup, record_rows};
+use crate::s3::write_cleanup::{RollbackWrite, WriteCleanup};
 use aruna_core::backoff::conflict_backoff;
 use aruna_core::blob_records::HeadAliasContext;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -28,64 +22,51 @@ use aruna_core::events::{BlobEvent, Event, StorageEvent};
 use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
-    ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BLOB_HEAD_KEYSPACE, BLOB_LOCATIONS_KEYSPACE,
-    BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, COPY_OWNER_KEYSPACE, NODE_SUBJECT_KEYSPACE,
-    OBJECT_METADATA_KEYSPACE, PATHS_INDEX_KEYSPACE, PENDING_LOCATION_KEYSPACE,
-    PURGE_FENCE_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+    ABE_PENDING_KEYSPACE, BLOB_CLEANUP_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE, PURGE_FENCE_KEYSPACE,
+    RECEIPT_EXPIRY_KEYSPACE, S3_BUCKET_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE,
+    UPLOAD_RECEIPT_KEYSPACE,
 };
-use aruna_core::managed_copy::{CopyRegistration, ManagedCopyError, register_entry};
+use aruna_core::managed_copy::ManagedCopyError;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::query::ResultFence;
 use aruna_core::rows::read_row;
 use aruna_core::structs::checksum::{ChecksumAlgorithm, ExpectedChecksum, HASH_MD5};
 use aruna_core::structs::checksum::{Hasher, combine_crcs};
 use aruna_core::structs::execution::job::input::RoCrateLimits;
-use aruna_core::structs::execution::table::searchable;
-use aruna_core::structs::identity::auth::{AuthContext, PathRestriction};
+use aruna_core::structs::identity::auth::PathRestriction;
 use aruna_core::structs::identity::realm::RealmId;
-use aruna_core::structs::placement::node_subject::NODE_SUBJECT_KEY;
 use aruna_core::structs::placement::policy::{PlacementPolicyError, PlacementPolicyRef};
 use aruna_core::structs::storage::abe::{AbeError, ObjectEnvelope};
 use aruna_core::structs::storage::backend_import::{ObjectIfMatch, PlainPath};
 use aruna_core::structs::storage::blob::{
-    ArchiveKey, BackendLocation, BackendRef, BlobCleanupWork, BlobHeadKey, BlobLocationKey,
-    BlobVersion, BucketInfo, CopyOrigin, CopyOwner, CurrentVersionPointer, ResolvedBackend,
-    VersionKey, WriteOwner,
+    BackendLocation, BackendRef, BlobCleanupWork, BucketInfo, CurrentVersionPointer,
+    ResolvedBackend, WriteOwner,
 };
 use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
-use aruna_core::structs::storage::distribution::hint::{SetHint, mint_version};
-use aruna_core::structs::storage::distribution::inventory::VersionEntry;
+use aruna_core::structs::storage::distribution::hint::SetHint;
 use aruna_core::structs::storage::distribution::{DistributionBinding, OriginalEpoch};
 use aruna_core::structs::storage::encryption::{BucketEncryption, BucketKeyError, SealPlan};
 use aruna_core::structs::storage::format::{Compression, EncodingClass};
-use aruna_core::structs::storage::group_backend::GroupStorage;
 use aruna_core::structs::storage::multipart::{
-    MAX_PART_SIZE, MultipartChecksumType, MultipartObjectKey, MultipartObjectPart,
-    MultipartObjectSummary, MultipartPart, MultipartPartKey, MultipartUpload,
+    MAX_PART_SIZE, MultipartChecksumType, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus, RECEIPT_TTL_MS, UploadReceipt, UploadReceiptKey, WorkingShare,
     receipt_expiry_key,
 };
 use aruna_core::structs::storage::origin::VersionOrigin;
-use aruna_core::structs::storage::replication_queue::{
-    LiveObligationRecord, live_obligation_entry,
-};
 use aruna_core::structs::storage::routing::{PlainTarget, RoutingSnapshot};
 use aruna_core::structs::storage::table_bucket::TableWrite;
-use aruna_core::structs::storage::usage::UsageDelta;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{Key, Value};
 use aruna_core::user::id::UserId;
-use aruna_ops_identity::groups::backends::{BackendFenceError, RecordReadError, backend_key};
+use aruna_ops_identity::groups::backends::BackendFenceError;
 use aruna_ops_identity::placement::policy::gate::{
-    GateContext, GatedBucket, PolicyGateError, PolicyGateOutcome, gate_decision, split_drift_reads,
-    union_refs, write_gate,
+    GateContext, GatedBucket, PolicyGateError, PolicyGateOutcome, gate_decision, union_refs,
+    write_gate,
 };
 use aruna_ops_identity::placement::policy::read::ReadPolicyError;
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use aruna_core::plugin_runs::{SourceEvent, journal_entries};
 use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;

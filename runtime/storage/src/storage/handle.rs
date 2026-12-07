@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::key_index::RangeIndexes;
+use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -314,12 +315,7 @@ impl StorageHandle {
             channel_closed: self.metrics.channel_closed.load(Ordering::Relaxed),
             closed: self.writes_closed(),
             rejected_writes: self.rejected_writes(),
-            last_error: self
-                .metrics
-                .last_error
-                .lock()
-                .expect("storage metrics mutex poisoned")
-                .clone(),
+            last_error: self.metrics.last_error.lock().clone(),
         }
     }
 
@@ -332,10 +328,7 @@ impl StorageHandle {
         } else {
             CleanupKind::Abort
         };
-        let mut pending = self
-            .transaction_cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned");
+        let mut pending = self.transaction_cleanup.lock();
         if pending.get(&txn_id).is_some_and(|entry| {
             matches!(entry.kind, CleanupKind::Committed(_) | CleanupKind::Aborted)
         }) {
@@ -369,17 +362,13 @@ impl StorageHandle {
 
     /// Number of transaction owners retained by this storage node.
     pub fn pending_transactions(&self) -> usize {
-        self.transaction_cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned")
-            .len()
+        self.transaction_cleanup.lock().len()
     }
 
     /// True after a commit was retained as possibly accepted by storage.
     pub fn commit_unknown(&self, txn_id: Ulid) -> bool {
         self.transaction_cleanup
             .lock()
-            .expect("transaction cleanup mutex poisoned")
             .get(&txn_id)
             .is_some_and(|entry| {
                 matches!(
@@ -582,7 +571,6 @@ impl StorageHandle {
             && let Some(CleanupKind::Committed(sequence)) = self
                 .transaction_cleanup
                 .lock()
-                .expect("transaction cleanup mutex poisoned")
                 .get(txn_id)
                 .map(|entry| entry.kind)
         {
@@ -602,12 +590,8 @@ impl StorageHandle {
         let send_result: Result<(), StorageError> = {
             // Guard held across the close check and the queue send (never an
             // await), so a concurrent `close_writes` cannot slip between them.
-            let _close_guard = storage_effect_mutates(&effect).then(|| {
-                self.metrics
-                    .close_lock
-                    .read()
-                    .expect("storage close lock poisoned")
-            });
+            let _close_guard =
+                storage_effect_mutates(&effect).then(|| self.metrics.close_lock.read());
             if _close_guard.is_some() && self.writes_closed() {
                 self.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
                 warn!(
@@ -619,10 +603,7 @@ impl StorageHandle {
                 });
             }
             if let Some((txn_id, kind)) = cleanup {
-                let mut pending = self
-                    .transaction_cleanup
-                    .lock()
-                    .expect("transaction cleanup mutex poisoned");
+                let mut pending = self.transaction_cleanup.lock();
                 let admission = match reserve_cleanup(&mut pending, txn_id, kind) {
                     Ok(admission) => admission,
                     Err(error) => {
@@ -741,22 +722,15 @@ impl StorageHandle {
     ) -> StorageEvent {
         let cleanup = cleanup_effect(&effect);
         let event = {
-            let close_guard = storage_effect_mutates(&effect).then(|| {
-                self.metrics
-                    .close_lock
-                    .read()
-                    .expect("storage close lock poisoned")
-            });
+            let close_guard =
+                storage_effect_mutates(&effect).then(|| self.metrics.close_lock.read());
             if close_guard.is_some() && self.writes_closed() {
                 self.metrics.rejected_writes.fetch_add(1, Ordering::Relaxed);
                 let error = StorageError::Closed;
                 return self.observe_storage_event(StorageEvent::Error { error });
             }
             if let Some((txn_id, kind)) = cleanup {
-                let mut pending = self
-                    .transaction_cleanup
-                    .lock()
-                    .expect("transaction cleanup mutex poisoned");
+                let mut pending = self.transaction_cleanup.lock();
                 if let Err(error) = reserve_cleanup(&mut pending, txn_id, kind) {
                     drop(pending);
                     return self.observe_storage_event(StorageEvent::Error { error });
@@ -777,10 +751,7 @@ impl StorageHandle {
     }
 
     pub(super) fn enqueue_abort_transaction(&self, txn_id: Ulid, reason: &'static str) {
-        let mut pending = self
-            .transaction_cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned");
+        let mut pending = self.transaction_cleanup.lock();
         let admission = match reserve_cleanup(&mut pending, txn_id, CleanupKind::Abort) {
             Ok(admission) => admission,
             Err(_) => {
@@ -819,10 +790,7 @@ impl StorageHandle {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => self.requeue_warn(txn_id, reason),
             Err(TrySendError::Disconnected(_)) => {
-                self.transaction_cleanup
-                    .lock()
-                    .expect("transaction cleanup mutex poisoned")
-                    .remove(&txn_id);
+                self.transaction_cleanup.lock().remove(&txn_id);
                 warn!(
                     event = "storage.transaction.abort_enqueue_closed",
                     txn_id = %txn_id,
@@ -834,12 +802,7 @@ impl StorageHandle {
     }
 
     fn mark_queued(&self, txn_id: Ulid, queued: bool) {
-        if let Some(entry) = self
-            .transaction_cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned")
-            .get_mut(&txn_id)
-        {
+        if let Some(entry) = self.transaction_cleanup.lock().get_mut(&txn_id) {
             entry.queued = queued;
         }
     }
@@ -858,7 +821,6 @@ impl StorageHandle {
         let retry = self
             .transaction_cleanup
             .lock()
-            .expect("transaction cleanup mutex poisoned")
             .get(&txn_id)
             .is_some_and(|entry| matches!(entry.kind, CleanupKind::Abort));
         if retry {
@@ -891,11 +853,7 @@ impl StorageHandle {
     #[tracing::instrument(name = "storage.handle.observe_error", level = "debug", skip(self), fields(error = %error))]
     fn observe_storage_error(&self, error: &StorageError) {
         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-        *self
-            .metrics
-            .last_error
-            .lock()
-            .expect("storage metrics mutex poisoned") = Some(error.to_string());
+        *self.metrics.last_error.lock() = Some(error.to_string());
 
         if matches!(error, StorageError::TransactionConflict) {
             self.metrics.conflicts_total.fetch_add(1, Ordering::Relaxed);
@@ -1114,7 +1072,7 @@ pub(super) fn observe_cleanup(
     let Some((txn_id, kind)) = cleanup else {
         return false;
     };
-    let mut pending = pending.lock().expect("transaction cleanup mutex poisoned");
+    let mut pending = pending.lock();
     if let Some(entry) = pending.get_mut(&txn_id) {
         entry.queued = false;
     }
@@ -1208,10 +1166,7 @@ pub(super) fn observe_cleanup(
 }
 
 pub(super) fn finish_cleanup(pending: &Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>, txn_id: Ulid) {
-    pending
-        .lock()
-        .expect("transaction cleanup mutex poisoned")
-        .remove(&txn_id);
+    pending.lock().remove(&txn_id);
 }
 
 impl ResponseToken {
@@ -1331,7 +1286,6 @@ impl Drop for ResponseToken {
                     && handle
                         .transaction_cleanup
                         .lock()
-                        .expect("transaction cleanup mutex poisoned")
                         .get(&txn_id)
                         .is_some_and(|entry| matches!(entry.kind, CleanupKind::Abort));
                 let retained = handle.retain_transaction(txn_id, false);

@@ -11,7 +11,7 @@ use aruna_p2p::streams::BiStream;
 use bao_tree::BlockSize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use ulid::Ulid;
@@ -92,7 +92,7 @@ pub struct BlobHandler {
     closed: Arc<AtomicBool>,
     /// Serializes closing against the mutating dispatch: `close_writes` locks it,
     /// each mutation read-locks across the close check and registering itself.
-    close_lock: Arc<StdRwLock<()>>,
+    close_lock: Arc<parking_lot::RwLock<()>>,
     rejected_writes: Arc<AtomicU64>,
     frame_indexes: Arc<StdMutex<frames::IndexCache>>,
     /// Reads that hold kept copies; eviction leaves those copies to the hidden sweep.
@@ -104,7 +104,7 @@ pub struct BlobHandler {
     /// Stops the backend-status monitor at shutdown so its handler clone, and
     /// with it the storage handle, is released before storage closes.
     monitor_cancel: CancellationToken,
-    monitor_task: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>>,
+    monitor_task: Arc<parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Unlocked bucket keys of this node. Memory only, so a restart locks every bucket.
     unlocks: Arc<StdMutex<unlock::UnlockRegistry>>,
     /// Pithos working set in MiB permits, shared by archive opens, encoders and compositions.

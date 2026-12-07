@@ -2,9 +2,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use aruna_core::admin_documents::{
-    AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
-};
+use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::document::{DocumentOutboxEvent, DocumentTarget};
 use aruna_core::errors::{AuthorizationError, ConversionError, StorageError};
@@ -23,11 +21,11 @@ use byteview::ByteView;
 use std::collections::HashSet;
 use thiserror::Error;
 
+use crate::admin_roles::{RoleScope, assign_roles};
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::realm::AfterWrite;
 use crate::realm::write_stage::{WriteStage, WriteStep};
-use crate::sync::outbox::record::{
-    new_identified_record, outbox_write_entry, schedule_drain_effect,
-};
+use crate::sync::outbox::record::{new_identified_record, outbox_write_entry};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AssignRolesInput {
@@ -118,24 +116,18 @@ impl AssignRolesOperation {
         result: IoResult,
     ) -> Result<Next<RealmAuthorizationDocument>, AssignRolesError> {
         let (document, outbox) = result.child::<AssignedRoles, AssignRolesError>()??;
-        if outbox {
-            // A failed drain timer leaves the durable outbox retryable.
-            let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
-            return Ok(Next::Then {
+        match super::after_write(&self.input.actor, document.realm_id, outbox) {
+            Some(AfterWrite::Drain(drain)) => Ok(Next::Then {
                 output: document,
-                calls,
-            });
+                calls: vec![drain],
+            }),
+            Some(AfterWrite::Announce(announce)) => {
+                self.document = Some(document);
+                self.step = Step::Announce;
+                Ok(Next::Call(announce))
+            }
+            None => Err(AssignRolesError::NotFinished),
         }
-        let announce = super::announce_call(
-            &self.input.actor,
-            DocumentTarget::RealmAuthorization {
-                realm_id: document.realm_id,
-            },
-        );
-        let announce = announce.ok_or(AssignRolesError::NotFinished)?;
-        self.document = Some(document);
-        self.step = Step::Announce;
-        Ok(Next::Call(announce))
     }
 
     fn announced(
@@ -249,9 +241,11 @@ impl RoleWrite {
         let mut reducer_state = previous_reducer_state
             .clone()
             .unwrap_or_else(|| AdminDocumentState::new(target));
-        let admin_events = apply_reducer_updates(
+        let admin_events = assign_roles(
             &mut reducer_state,
-            &self.input,
+            RoleScope::Realm,
+            &self.input.actor,
+            self.input.user_id,
             &role_ids,
             &mut self.write.ids,
             self.write.now_ms,
@@ -350,44 +344,6 @@ fn sorted_role_ids(role_ids: &HashSet<RoleId>) -> Vec<RoleId> {
     let mut role_ids: Vec<_> = role_ids.iter().copied().collect();
     role_ids.sort();
     role_ids
-}
-
-fn apply_reducer_updates(
-    state: &mut AdminDocumentState,
-    input: &AssignRolesInput,
-    role_ids: &[RoleId],
-    ids: &mut IdMint,
-    now_ms: u64,
-) -> Result<Vec<AdminDocumentEvent>, AdminDocumentError> {
-    let mut admin_events = Vec::new();
-    for role_id in role_ids {
-        if should_seed_role(state, *role_id) {
-            let event = state.apply_operation(
-                &input.actor,
-                AdminDocumentOperation::RealmRoleAdded { role_id: *role_id },
-                ids.mint(now_ms),
-            )?;
-            admin_events.push(event);
-        }
-        let event = state.apply_operation(
-            &input.actor,
-            AdminDocumentOperation::RealmAssignmentAdded {
-                role_id: *role_id,
-                user_id: input.user_id,
-            },
-            ids.mint(now_ms),
-        )?;
-        admin_events.push(event);
-    }
-
-    Ok(admin_events)
-}
-
-pub fn should_seed_role(state: &AdminDocumentState, role_id: RoleId) -> bool {
-    !state.materialized_realm_roles().contains(&role_id)
-        && !state
-            .conflicts
-            .contains_key(&format!("realm.roles.{role_id}"))
 }
 
 #[cfg(test)]

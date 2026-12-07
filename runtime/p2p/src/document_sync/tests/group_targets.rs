@@ -2,7 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::node_to_peer;
 use super::*;
+use std::collections::BTreeSet;
 
 #[tokio::test]
 async fn group_tombstone_replays() {

@@ -2,7 +2,15 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
+use crate::document_sync::cursor::applied_cursor_clock;
+use crate::document_sync::cursor::applied_cursor_value;
+use aruna_core::document::DocumentEvent;
+use aruna_core::document_apply::cursor::AppliedCursor;
+use aruna_core::persistence::FjallPersistPolicy;
+use aruna_core::types::Value;
+use std::collections::BTreeSet;
 
 // The eager cursor delete is an optimization, not the invariant: a crash leaves
 // the replaced cursor, so reconcile detects the lineage change and replays.

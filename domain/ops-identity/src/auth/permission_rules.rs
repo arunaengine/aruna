@@ -2,8 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::errors::AuthorizationError;
@@ -476,11 +477,7 @@ pub fn read_rules(
         realm_bytes.as_ref(),
         group_bytes.as_ref().map(AsRef::as_ref),
     );
-    if let Some(inner) = rule_cache()
-        .lock()
-        .expect("permission rule cache poisoned")
-        .get(&key)
-    {
+    if let Some(inner) = rule_cache().lock().get(&key) {
         return Ok(PermissionRules { inner });
     }
     let realm = RealmAuthorizationDocument::from_bytes(&realm_bytes)?;
@@ -492,10 +489,7 @@ pub fn read_rules(
         .transpose()?;
     let roles = collect_roles(auth_context, &realm, group.as_ref());
     let rules = PermissionRules::from_roles(roles, auth_context.path_restrictions.as_deref())?;
-    rule_cache()
-        .lock()
-        .expect("permission rule cache poisoned")
-        .insert(key, Arc::clone(&rules.inner));
+    rule_cache().lock().insert(key, Arc::clone(&rules.inner));
     Ok(rules)
 }
 

@@ -20,10 +20,11 @@ use aruna_core::structs::placement::compute_config::RealmComputeConfig;
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
 use thiserror::Error;
-use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -132,18 +133,12 @@ impl Operation for SetComputeOperation {
                 .child::<RealmConfigDocument, SetComputeError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetComputeError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
-            Err(error) => {
-                warn!(error = %error, "Realm compute authorization check failed");
-                Err(SetComputeError::Unauthorized)
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm compute")? {
+            return Err(SetComputeError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

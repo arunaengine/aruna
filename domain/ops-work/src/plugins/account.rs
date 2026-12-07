@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use aruna_core::admin_documents::AdminDocumentTarget;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
+use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     AUTH_KEYSPACE, DOCUMENT_STATE_KEYSPACE, GROUP_KEYSPACE, USER_KEYSPACE,
 };
@@ -86,6 +87,18 @@ fn stored_user(row: Option<Vec<u8>>) -> Result<Option<User>, AccountError> {
 
 fn stored_auth(row: Option<Vec<u8>>) -> Result<Option<GroupAuthorizationDocument>, AccountError> {
     decoded(row, GroupAuthorizationDocument::from_bytes)
+}
+
+/// The actor an account sync acts as: the approver who granted the account, on this node.
+pub(crate) fn approver_actor(
+    granter: Option<UserId>,
+    (node_id, realm_id): (NodeId, RealmId),
+) -> Option<Actor> {
+    granter.map(|user_id| Actor {
+        node_id,
+        user_id,
+        realm_id,
+    })
 }
 
 /// Runs `operation` as a child that answers only whether it worked and why not.

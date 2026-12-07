@@ -22,7 +22,7 @@ use aruna_ops_identity::users::service_account::create::{
 
 use super::AutomationError;
 use super::change::{AutomationChange, WriteAutoOperation};
-use crate::plugins::account::step;
+use crate::plugins::account::{approver_actor, step};
 
 /// Deterministic service account and role ids derived from `auto.automation_id`.
 pub fn identity_ids(auto: &Automation, realm_id: RealmId) -> (UserId, RoleId) {
@@ -57,14 +57,9 @@ pub struct SyncIdentityOperation {
 impl SyncIdentityOperation {
     pub fn new(auto: &Automation, (node_id, realm_id): (NodeId, RealmId)) -> Self {
         let (account, role_id) = identity_ids(auto, realm_id);
-        let actor = auto.granter().map(|user_id| Actor {
-            node_id,
-            user_id,
-            realm_id,
-        });
         Self {
             auto: auto.clone(),
-            actor,
+            actor: approver_actor(auto.granter(), (node_id, realm_id)),
             account,
             role_id,
             tasks: VecDeque::new(),

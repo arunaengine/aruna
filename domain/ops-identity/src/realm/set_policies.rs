@@ -19,10 +19,11 @@ use aruna_core::structs::identity::realm::RealmConfigDocument;
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::{Key, KeySpace, Value};
 use thiserror::Error;
-use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::auth::epoch_due::DueMarks;
 use crate::realm::mutate_placement::is_management;
 use crate::sync::outbox::record::{
@@ -135,20 +136,12 @@ impl Operation for SetPoliciesOperation {
                 .child::<RealmConfigDocument, SetPoliciesError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetPoliciesError::Unauthorized),
-            Err(error) => {
-                warn!(error = %error, "Realm policy authorization check failed");
-                match error {
-                    AuthorizationError::StorageError(error) => Err(error.into()),
-                    _ => Err(SetPoliciesError::Unauthorized),
-                }
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm policy")? {
+            return Err(SetPoliciesError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

@@ -2,13 +2,51 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::raw_events::RawReadError;
+use super::super::raw_revision::{PrepareRawOperation, RawEventPlan, RawStateCache};
+use super::due_scan::{
+    DueJobs, DueJobsOperation, JobsExistOperation, PruneJobsOperation, StaleJob, global_row,
+};
+use super::job_apply::{
+    JobStage, MaterializationJobOperation, MaterializedCreateEvent, OlderJobOperation,
+    graph_materialization_effect, materialization_failure_status, materialization_success_status,
+};
+use super::parked_requeue::{RequeueJobOperation, RequeueParkedOperation};
 use super::tests::{create_event, node};
-use super::*;
+use super::{
+    CommitFinishOperation, CompletedMaterializationJob, CompletedMaterializationSync,
+    FinishedMaterializationJob, GroupJobs, GroupJobsOperation, JobGroupOperation,
+    MATERIALIZATION_PAGE_SIZE, MaterializationBatchOperation, MaterializationGroupOutcome,
+    MaterializationTurn, MetadataDrainResult, MetadataMaterializationError, NextTimerOperation,
+    ProcessedMaterializationJob, REQUEUE_PAGE_SIZE, event_read, graph_call, sidecar_read,
+    status_read,
+};
+use crate::metadata::graph_deleted::GraphDeletedError;
 use crate::metadata::raw_events::RawRevisionState;
-use aruna_core::keyspaces::RAW_REVISION_KEYSPACE;
-use aruna_core::metadata::MetadataBatch;
-use aruna_core::storage_entries::create_event_entry;
-use aruna_core::task::TaskKey;
+use crate::metadata::topic_sync::GraphSyncOperation;
+use aruna_core::calls::{ChildOutcome, IoCall, IoError, IoResult, Next};
+use aruna_core::errors::StorageError;
+use aruna_core::events::{Event, GroupEvent, GroupResult};
+use aruna_core::git::{CaptureMark, GitNode, schedule_capture_drain};
+use aruna_core::keyspaces::{
+    CAPTURE_SEQUENCE_KEYSPACE, DEAD_LETTER_KEYSPACE, DOCUMENT_JOB_KEYSPACE,
+    MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE, RAW_REVISION_KEYSPACE,
+};
+use aruna_core::metadata::{
+    DeadLetterRecord, MaterializationState, MaterializationStatusRecord, MetadataBatch,
+    MetadataEffect, MetadataEvent, MetadataEventRecord, MetadataMaterializationRecord,
+    MetadataRawRevision,
+};
+use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::repository::link::schedule_drain;
+use aruna_core::storage_entries::{
+    capture_key, create_event_entry, dead_letter_entry, dead_letter_key, document_job_entry,
+    document_job_key, document_job_prefix, materialization_job_key, materialization_status_entry,
+};
+use aruna_core::task::{TaskEvent, TaskKey};
+use aruna_core::types::{Key, Value};
+use std::time::Duration;
+use ulid::Ulid;
 
 type Error = MetadataMaterializationError;
 

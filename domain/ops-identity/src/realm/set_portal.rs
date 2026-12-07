@@ -21,10 +21,11 @@ use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
-use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -144,18 +145,12 @@ impl Operation for SetPortalOperation {
                 .child::<RealmConfigDocument, SetPortalError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetPortalError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
-            Err(error) => {
-                warn!(error = %error, "Realm portal features authorization check failed");
-                Err(SetPortalError::Unauthorized)
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm portal features")? {
+            return Err(SetPortalError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

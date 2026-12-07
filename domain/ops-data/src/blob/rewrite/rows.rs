@@ -2,7 +2,19 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{RewriteError, RewriteOutcome, RewriteState, RewriteVersionOperation, Step};
+use crate::s3::usage::StoredDelta;
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, BLOB_RECLAIM_KEYSPACE, BLOB_VERSIONS_KEYSPACE, COPY_OWNER_KEYSPACE,
+    MANAGED_COPY_KEYSPACE, TRANSITION_CLEANUP_KEYSPACE,
+};
+use aruna_core::structs::storage::blob::{
+    ArchiveKey, BackendLocation, BlobVersionState, CopyOwner, ManagedCopyRecord,
+};
+use aruna_core::structs::storage::cleanup::{ReclaimCandidate, ReclaimCandidateKey};
+use aruna_core::structs::storage::transition::cleanup_key;
+use aruna_core::types::{Key, Value};
 
 impl RewriteVersionOperation {
     pub(super) fn handle_target(&mut self, value: Option<Value>) -> Step {

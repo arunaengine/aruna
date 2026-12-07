@@ -3,7 +3,19 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::{DocumentSyncService, PeerSelection};
 use super::*;
+use crate::document_sync::cursor::PeerTopicProbe;
+use crate::document_sync::cursor::classify_probe_responses;
+use crate::document_sync::cursor::finish_batch_sync;
+use crate::document_sync::cursor::summary_is_empty;
+use crate::document_sync::published::event_key;
+use crate::error::NetError;
+use ::irokle::Event as _;
+use ::irokle::sync::SyncMessage;
+use aruna_core::document::DocumentEvent;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 fn sync_summary(
     event_type_id: Option<String>,

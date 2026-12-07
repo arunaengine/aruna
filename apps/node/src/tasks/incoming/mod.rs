@@ -5,23 +5,19 @@
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aruna_clock::unix_timestamp_millis;
-use aruna_core::effects::Effect;
-use aruna_core::events::{Event, StorageEvent};
+use aruna_core::events::Event;
 use aruna_core::handle::Handle;
 use aruna_core::structs::execution::job::identity::JobExecutionClass;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
 use aruna_core::structs::execution::job::local::JobRecord;
 use aruna_core::structs::identity::features::Feature;
 use aruna_core::task::{TaskEffect, TaskEvent, TaskKey};
-use aruna_core::types::Key;
-use aruna_scheduler::shutdown::Shutdown;
 use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use async_trait::async_trait;
-use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
 #[cfg(debug_assertions)]
@@ -40,28 +36,13 @@ impl Drop for OutboxBarrier {
 }
 
 use crate::tasks::runner::{claim_producer, reconcile_lost_attempt, spawn_job};
-use crate::tasks::task_persistence::restore_task_timers;
 use aruna_core::structs::storage::encryption::{BucketKeyRef, KeyTicket};
-use aruna_ops_data::blob::sweep_timer::ArmSweepOperation;
-use aruna_ops_data::metadata::materialization_queue::{
-    NextTimerOperation, RequeueParkedOperation, UNKNOWN_CORES,
-};
-use aruna_ops_data::metadata::projection::ProjectionTimerOperation;
+use aruna_ops_data::metadata::materialization_queue::UNKNOWN_CORES;
 use aruna_ops_data::metadata::prune_queue::PruneTimerOperation as GraphPruneTimerOperation;
-use aruna_ops_data::replication::drain::RestoreDrainOperation;
-use aruna_ops_data::replication::mirror_repair::drain::RestoreTimerOperation;
 use aruna_ops_data::s3::bucket::key::lock::LockBucketOperation;
 use aruna_ops_data::vfs::{STAGE_RETENTION_MS, TOMBSTONE_RETENTION_MS};
-use aruna_ops_identity::sync::document_outbox::OutboxTimerOperation;
 use aruna_ops_identity::sync::outbox::batches::OutboxLimits;
-use aruna_ops_identity::sync::outbox::rotation::OutboxRotation;
-use aruna_ops_work::jobs::drain::DrainTimerOperation;
-use aruna_ops_work::jobs::prune::PruneTimerOperation;
 use aruna_ops_work::jobs::store::job_calls;
-use aruna_ops_work::notifications::outbox::{DELIVERY_RETRY_AFTER, RestoreOutboxOperation};
-use aruna_ops_work::notifications::prune::RestorePruneOperation;
-use aruna_ops_work::notifications::watch::digest::InterestOperation;
-use aruna_ops_work::notifications::watch::table::RebuildTableOperation;
 use aruna_ops_work::triggers::{
     TimerHandoff, TimerInput, TimerMemory, TimerPlan, keeps_earlier, timer_needs, timer_operation,
 };
@@ -71,7 +52,6 @@ use aruna_runner::effect_adapters::task::{arm_unless_stored, change_timer};
 use aruna_runner::jobs::runtime::JobsRuntime;
 use aruna_storage::task_timers::delete_persisted_timer;
 use drained::remove_drained_backends;
-use folder_pass::{restore_publish_timer, restore_sync_timers};
 
 pub(crate) mod drained;
 pub mod folder_pass;

@@ -3,7 +3,12 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::{DocumentSyncService, PublishedOps, node_to_peer};
 use super::*;
+use crate::document_sync::cursor::applied_cursor_clock;
+use crate::error::NetError;
+use aruna_core::document_apply::cursor::AppliedCursor;
+use aruna_core::persistence::FjallPersistPolicy;
 
 #[tokio::test]
 async fn missing_requires_genesis() {

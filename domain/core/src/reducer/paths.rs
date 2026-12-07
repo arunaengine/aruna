@@ -9,7 +9,25 @@ use super::placement::{
     transition_path, transition_proof_path, transition_stall_path,
 };
 use super::revocation::revoked_token_path;
-use super::*;
+use crate::admin_documents::{
+    AdminDocumentDot, AdminDocumentEvent, AdminDocumentOperation, AdminRoleDefinition,
+};
+use crate::id::NodeId;
+use crate::structs::identity::realm::{
+    MetadataReplicationConfig, OidcProviderConfig, QuotaConfig, RealmDiscoveryConfig,
+    RealmNodeKind, ReplicaQuota,
+};
+use crate::structs::placement::compute_config::RealmComputeConfig;
+use crate::structs::placement::record::{
+    BindingScope, DocumentClass, NodePlacementEntry, PlacementBinding, PlacementOverride,
+    PlacementStrategy, StrategyBinding,
+};
+use crate::structs::storage::metadata_registry::MetadataRegistryRecord;
+use crate::types::RoleId;
+use crate::user::id::UserId;
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use ulid::Ulid;
 
 pub const USER_NAME_PATH: &str = "user.name";
 pub const DISPLAY_NAME_PATH: &str = "group.display_name";

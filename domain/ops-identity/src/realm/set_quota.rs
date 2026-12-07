@@ -24,10 +24,11 @@ use aruna_core::structs::identity::realm::{QuotaConfig, RealmConfigDocument, Rep
 use aruna_core::structs::placement::policy::document::policy_admin_path;
 use aruna_core::types::Value;
 use thiserror::Error;
-use tracing::warn;
 
 use super::COMMIT_ATTEMPTS;
-use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
+use crate::auth::check_permissions::{
+    CheckPermissionsConfig, CheckPermissionsOperation, check_verdict,
+};
 use crate::realm::mutate_placement::is_management;
 use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
@@ -137,18 +138,12 @@ impl Operation for SetQuotaOperation {
                 .child::<RealmConfigDocument, SetQuotaError>()?
                 .map(Next::Done);
         }
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => {
-                self.authorized = true;
-                Ok(Next::Call(self.change()))
-            }
-            Ok(false) => Err(SetQuotaError::Unauthorized),
-            Err(AuthorizationError::StorageError(error)) => Err(error.into()),
-            Err(error) => {
-                warn!(error = %error, "Realm quota authorization check failed");
-                Err(SetQuotaError::Unauthorized)
-            }
+        let verdict = result.child::<bool, AuthorizationError>()?;
+        if !check_verdict(verdict, "Realm quota")? {
+            return Err(SetQuotaError::Unauthorized);
         }
+        self.authorized = true;
+        Ok(Next::Call(self.change()))
     }
 }
 

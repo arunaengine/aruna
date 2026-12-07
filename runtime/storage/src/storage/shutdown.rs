@@ -15,11 +15,7 @@ impl StorageHandle {
     /// Closes the store and waits until the worker released it, including the
     /// file lock. Blocks forever when another handle clone is still alive.
     pub async fn close(self) {
-        let worker = self
-            .worker
-            .lock()
-            .expect("storage worker mutex poisoned")
-            .take();
+        let worker = self.worker.lock().take();
         drop(self);
         if let Some(worker) = worker {
             let _ = tokio::task::spawn_blocking(move || worker.join()).await;
@@ -60,11 +56,7 @@ impl StorageHandle {
     /// arrives afterwards is rejected and counted, so a leaked child task can
     /// never commit behind a completed `sync_all`.
     pub fn close_writes(&self) {
-        let _guard = self
-            .metrics
-            .close_lock
-            .write()
-            .expect("storage close lock poisoned");
+        let _guard = self.metrics.close_lock.write();
         self.metrics.closed.store(true, Ordering::SeqCst);
     }
 

@@ -5,11 +5,12 @@
 // Every commit gets the next sequence and each key keeps its versions, so a transaction reads
 // the rows of its start. A commit with changes conflicts when a key it read changed since then.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::iter::Peekable;
 use std::ops::Bound::{self, Excluded, Included, Unbounded};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 
 use aruna_core::effects::{IterEnd, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
@@ -102,7 +103,7 @@ impl MemoryStore {
 
     /// Answers one effect as the worker does: the drain fence, the effect, then the cleanup.
     pub(super) fn run(&self, effect: StorageEffect) -> StorageEvent {
-        let mut state = self.0.lock().expect("memory storage mutex poisoned");
+        let mut state = self.0.lock();
         let cleanup = cleanup_effect(&effect);
         let fenced = state.metrics.mutations_fenced.load(Ordering::SeqCst);
         let event = match storage_effect_mutates(&effect) && fenced {
@@ -804,10 +805,7 @@ impl State {
         self.config_txns.remove(&txn_id);
         self.cache.take(txn_id);
         self.txns.remove(&txn_id);
-        let mut pending = self
-            .cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned");
+        let mut pending = self.cleanup.lock();
         if let Some(entry) = pending.get_mut(&txn_id) {
             (entry.kind, entry.attempts, entry.queued) = (CleanupKind::Aborted, 0, false);
         }
@@ -817,10 +815,7 @@ impl State {
 
     /// Retries aborts and unknown commits the handle left behind, as the worker does.
     fn retry_cleanup(&mut self) {
-        let pending = self
-            .cleanup
-            .lock()
-            .expect("transaction cleanup mutex poisoned");
+        let pending = self.cleanup.lock();
         let retry: Vec<_> = (pending.iter())
             .filter(|(_, entry)| {
                 matches!(entry.kind, CleanupKind::Abort | CleanupKind::CommitUnknown)

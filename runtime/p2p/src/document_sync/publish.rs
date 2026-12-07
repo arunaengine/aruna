@@ -2,8 +2,27 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::cursor::cursor_bytes;
+use super::published::event_key;
+use super::{DocumentSyncService, PublishEventsOutcome, PublishedOps, node_to_peer, persist_mode};
+use crate::error::{NetError, Result};
 use crate::shard_manifest::lineage_root;
+use ::irokle::oplog::Oplog;
+use ::irokle::{
+    Event as _, EventEnvelope, PeerId, ReplicationPolicy, Storage as _, TopicControl, TopicGenesis,
+};
+use aruna_core::admin_documents::AdminDocumentEvent;
+use aruna_core::document::{DocumentEvent, DocumentNetEvent, DocumentSyncPublish, HeldDomains};
+use aruna_core::document_apply::cursor::AppliedCursor;
+use aruna_core::document_apply::topic_cursor_key;
+use aruna_core::id::NodeId;
+use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
+use aruna_core::structs::placement::record::PlacementRef;
+use aruna_core::telemetry::duration_ms;
+use aruna_core::types::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
 
 /// The lineage an appended event may be reported on: the one read after the append, `None` when
 /// the event left it, the read failed, or it differs from the lineage the event was `bound` to.

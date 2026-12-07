@@ -10,6 +10,7 @@ pub mod create_group;
 pub mod default_rule;
 pub mod deletion;
 pub mod fence;
+mod fenced_stage;
 pub mod forward;
 pub mod join_request;
 pub mod list_groups;

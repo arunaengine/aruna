@@ -2,7 +2,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use crate::errors::ConversionError;
+use crate::structured_id::{
+    BucketId, FieldError, JobId as RoutableJobId, PlacementHandle, StructuredId,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
+use ulid::Ulid;
 
 /// Version prefix keeping the record wrappable in a version envelope later (#286).
 pub const RECORD_KEY_PREFIX: &[u8] = b"jobs-v1/";

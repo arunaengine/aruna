@@ -2,8 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::super::{AdminApplyStatus, AdminDocumentError, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget};
 use crate::reducer::paths::user_alias_path;
+use crate::user::validation::{validate_attribute_key, validate_attribute_value};
 
 impl AdminDocumentState {
     pub(super) fn apply_user(

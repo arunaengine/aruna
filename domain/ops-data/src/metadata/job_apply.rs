@@ -2,7 +2,43 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::super::data_links::LinkRows;
+use super::super::iri_index::{MetadataIriError, ProjectRowsOperation};
+use super::super::profile::validation::{
+    MetadataProfilePreview, ProfileAssessOperation, render_verdict, violation_count,
+};
+use super::super::raw_events::RawReadError;
+use super::super::raw_revision::{
+    PrepareMergedOperation, PrepareRawOperation, RawEventPlan, RawStateCache,
+};
+use super::due_scan::{PruneJobsOperation, StaleJob, pruned};
+use super::{
+    CompletedMaterializationJob, CompletedMaterializationSync, GroupJobs,
+    MaterializationJobObsolescence, MaterializationTurn, MetadataMaterializationError,
+    ProcessedMaterializationJob, defer_materialization_job, elapsed, event_policy, event_read,
+    graph_call, graph_event, job_obsolescence, logged_event, merges, status_obsoletes_job,
+    unexpected,
+};
+use crate::metadata::checkpoint::{CheckpointError, CheckpointOperation};
+use crate::metadata::graph_deleted::{GraphDeletedError, GraphDeletedOperation};
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::git::{CaptureMark, GitNode};
+use aruna_core::keyspaces::{MATERIALIZATION_CAPTURE_KEYSPACE, MATERIALIZATION_JOB_KEYSPACE};
+use aruna_core::metadata::{
+    ApplyRoCrateRequest, MaterializationState, MaterializationStatusRecord, MetadataCrateRequest,
+    MetadataEffect, MetadataError, MetadataEvent, MetadataEventPayload, MetadataEventRecord,
+    MetadataMaterializationRecord, MetadataRawRevision, MetadataRequestDurability,
+    ProfileValidationStatus, deterministic_materialization_actor,
+};
+use aruna_core::operation::Operation;
+use aruna_core::storage_entries::{
+    document_job_key, materialization_job_key, profile_validation_entry,
+};
+use byteview::ByteView;
+use std::collections::{BTreeSet, VecDeque};
+use std::time::Duration;
+use tracing::warn;
+use ulid::Ulid;
 
 /// The queued jobs for earlier events of the document that `job` may have to wait for: none
 /// that this batch advanced, and none a final status already covers.

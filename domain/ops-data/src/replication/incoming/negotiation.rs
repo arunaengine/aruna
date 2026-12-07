@@ -2,7 +2,47 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::{
+    IncomingVersionError, IncomingVersionOperation, IncomingVersionState, QuotaProbe, Turn,
+    same_reference,
+};
+use crate::replication::error::ReplicationError;
+use crate::s3::bucket::create::CreateBucketOperation;
+use crate::s3::object::put::abe::{abe_reads, keyed, parse_abe};
+use crate::s3::usage::{QuotaGate, QuotaGateError};
+use aruna_core::calls::IoCall;
+use aruna_core::document::DocumentTarget;
+use aruna_core::effects::BlobEffect;
+use aruna_core::errors::BlobError;
+use aruna_core::events::{BlobEvent, Event, SubOperationEvent};
+use aruna_core::keyspaces::{
+    BLOB_LOCATIONS_KEYSPACE, BLOB_VERSIONS_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE,
+    BUCKET_KEY_KEYSPACE, PENDING_CLAIM_KEYSPACE, S3_BUCKET_KEYSPACE,
+};
+use aruna_core::operation::boxed_suboperation;
+use aruna_core::replication_protocol::VersionReplicationMessage;
+use aruna_core::structs::identity::realm::RealmConfigDocument;
+use aruna_core::structs::storage::abe::{AbeEffect, AbeEvent, EnvelopePlan};
+use aruna_core::structs::storage::blob::{
+    BackendLocation, BlobLocationKey, BlobVersion, BlobVersionState, BucketInfo, ResolvedBackend,
+};
+use aruna_core::structs::storage::bucket_metadata::strip_release_keys;
+use aruna_core::structs::storage::encryption::{
+    BucketEncryption, BucketKeyError, BucketKeyRecord, SealPlan,
+};
+use aruna_core::structs::storage::format::Compression;
+use aruna_core::structs::storage::replication::{
+    ReplicationItemKind, ReplicationNegotiationResult,
+};
+use aruna_core::structs::storage::routing::{RoutingError, resolve_backend};
+use aruna_core::types::{Key, Value};
+use aruna_ops_identity::groups::storage_routing::load_group_inputs;
+use aruna_ops_identity::placement::policy::gate::{
+    GatedBucket, PolicyGateError, PolicyGateOutcome, gate_decision, union_refs, write_gate,
+};
+use aruna_ops_identity::placement::policy::read::ReadPolicyError;
+use tracing::debug;
+use ulid::Ulid;
 
 impl IncomingVersionOperation {
     /// Reads the bucket with its encryption settings, so an encrypting bucket captures its seal

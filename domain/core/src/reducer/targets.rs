@@ -16,7 +16,20 @@ use super::paths::{
     realm_assignment_role, realm_discovery_value, realm_role_path, realm_user_path,
     secret_info_path, user_alias_path, user_attribute_path, user_subject_path,
 };
-use super::*;
+use super::{AdminAttributeVersion, AdminDocumentState};
+use crate::admin_documents::{AdminDocumentDot, AdminDocumentEvent, AdminDocumentTarget};
+use crate::id::NodeId;
+use crate::structs::identity::realm::{
+    MetadataReplicationConfig, NodePlace, OidcProviderConfig, QuotaConfig, RealmDiscoveryConfig,
+    RealmId, RealmNodeKind, ReplicaQuota,
+};
+use crate::structs::placement::compute_config::RealmComputeConfig;
+use crate::structs::storage::distribution::PublisherCutoff;
+use crate::types::RoleId;
+use crate::user::id::UserId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 
 impl AdminDocumentState {
     pub fn materialized_user_name(&self) -> Option<String> {
@@ -154,28 +167,7 @@ impl AdminDocumentState {
             return BTreeMap::new();
         }
 
-        let active_roles = self.materialized_group_roles();
-
-        self.user_subject_ids
-            .iter()
-            .filter_map(|(path, version)| {
-                let role_id = group_assignment_role(path)?;
-                let user_id = version
-                    .value
-                    .as_ref()
-                    .and_then(|value| UserId::from_string(value).ok())?;
-
-                active_roles
-                    .contains(&role_id)
-                    .then_some((role_id, user_id))
-            })
-            .fold(BTreeMap::new(), |mut assignments, (role_id, user_id)| {
-                assignments
-                    .entry(role_id)
-                    .or_insert_with(BTreeSet::new)
-                    .insert(user_id);
-                assignments
-            })
+        self.role_assignments(self.materialized_group_roles(), group_assignment_role)
     }
 }
 
@@ -197,12 +189,18 @@ impl AdminDocumentState {
             return BTreeMap::new();
         }
 
-        let active_roles = self.materialized_realm_roles();
+        self.role_assignments(self.materialized_realm_roles(), realm_assignment_role)
+    }
 
+    fn role_assignments(
+        &self,
+        active_roles: BTreeSet<RoleId>,
+        role_of: fn(&str) -> Option<RoleId>,
+    ) -> BTreeMap<RoleId, BTreeSet<UserId>> {
         self.user_subject_ids
             .iter()
             .filter_map(|(path, version)| {
-                let role_id = realm_assignment_role(path)?;
+                let role_id = role_of(path)?;
                 let user_id = version
                     .value
                     .as_ref()

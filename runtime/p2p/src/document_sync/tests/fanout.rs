@@ -2,7 +2,20 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::super::{
+    DocumentSyncService, INBOUND_FRAME_TIMEOUT, INBOUND_GLOBAL_BYTES, INBOUND_PEER_BYTES,
+    INBOUND_PEER_STREAMS, INBOUND_STREAM_TIMEOUT, InboundByteReservation, InboundSyncBudget,
+    OUTBOUND_PEER_LIMIT, PeerSelection, SYNC_FANOUT_KEYSPACE, select_sync_peers,
+};
 use super::*;
+use crate::document_sync::cursor::advance_cursor;
+use crate::document_sync::cursor::current_cursor;
+use crate::document_sync::cursor::remove_cursor;
+use crate::error::NetError;
+use ::irokle::PeerId;
+use aruna_core::persistence::FjallPersistPolicy;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 fn group_sync_topics<F>(
     topic_ids: &[::irokle::TopicId],

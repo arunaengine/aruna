@@ -98,8 +98,7 @@ pub(crate) struct SettledEntryOperation {
     token: Ulid,
     entry_key: Vec<u8>,
     value: Value,
-    attempt: u32,
-    waiting: bool,
+    retry: ConflictRetry,
 }
 
 impl SettledEntryOperation {
@@ -109,8 +108,7 @@ impl SettledEntryOperation {
             token,
             entry_key: entry_key.to_vec(),
             value,
-            attempt: 0,
-            waiting: false,
+            retry: ConflictRetry::default(),
         }
     }
 
@@ -130,6 +128,31 @@ impl Operation for SettledEntryOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, JobMutationError> {
+        let next = self
+            .retry
+            .next(result, "job entry write exhausted conflict retries")?;
+        Ok(next.unwrap_or_else(|| self.write()))
+    }
+}
+
+/// The longest pause exponent between two attempts: 64 ms.
+const MAX_PAUSE_SHIFT: u32 = 6;
+
+/// The conflict retries of a settled write, with a longer pause after each lost conflict.
+#[derive(Debug, Default, PartialEq)]
+struct ConflictRetry {
+    attempt: u32,
+    waiting: bool,
+}
+
+impl ConflictRetry {
+    /// The answer to `result`, or `None` when the write runs again; `exhausted` is the failure
+    /// after the last attempt.
+    fn next(
+        &mut self,
+        result: IoResult,
+        exhausted: &str,
+    ) -> Result<Option<Next<()>>, JobMutationError> {
         if self.waiting {
             let IoResult::Woke = result else {
                 let got = result.label();
@@ -137,26 +160,23 @@ impl Operation for SettledEntryOperation {
                 return Err(IoError::Unexpected { expected, got }.into());
             };
             self.waiting = false;
-            return Ok(self.write());
+            return Ok(None);
         }
         match result.child::<(), JobMutationError>()? {
-            Ok(()) => Ok(Next::Done(())),
+            Ok(()) => Ok(Some(Next::Done(()))),
             Err(JobMutationError::Conflict) if self.attempt + 1 < MUTATE_MAX_ATTEMPTS => {
                 let pause = Duration::from_millis(1 << self.attempt.min(MAX_PAUSE_SHIFT));
                 self.attempt += 1;
                 self.waiting = true;
-                Ok(Next::Call(IoCall::Delay(pause)))
+                Ok(Some(Next::Call(IoCall::Delay(pause))))
             }
-            Err(JobMutationError::Conflict) => Err(JobMutationError::Storage(
-                "job entry write exhausted conflict retries".to_string(),
-            )),
+            Err(JobMutationError::Conflict) => {
+                Err(JobMutationError::Storage(exhausted.to_string()))
+            }
             Err(error) => Err(error),
         }
     }
 }
-
-/// The longest pause exponent between two attempts: 64 ms.
-const MAX_PAUSE_SHIFT: u32 = 6;
 
 /// Runs [`PutRowsOperation`] until it stops losing conflicts, pausing a little longer each time.
 #[derive(Debug, PartialEq)]
@@ -165,8 +185,7 @@ pub(crate) struct SettledRowsOperation {
     token: Ulid,
     writes: JobWrites,
     deletes: JobDeletes,
-    attempt: u32,
-    waiting: bool,
+    retry: ConflictRetry,
 }
 
 impl SettledRowsOperation {
@@ -176,8 +195,7 @@ impl SettledRowsOperation {
             token,
             writes,
             deletes,
-            attempt: 0,
-            waiting: false,
+            retry: ConflictRetry::default(),
         }
     }
 
@@ -197,28 +215,10 @@ impl Operation for SettledRowsOperation {
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, JobMutationError> {
-        if self.waiting {
-            let IoResult::Woke = result else {
-                let got = result.label();
-                let expected = "IoResult::Woke";
-                return Err(IoError::Unexpected { expected, got }.into());
-            };
-            self.waiting = false;
-            return Ok(self.write());
-        }
-        match result.child::<(), JobMutationError>()? {
-            Ok(()) => Ok(Next::Done(())),
-            Err(JobMutationError::Conflict) if self.attempt + 1 < MUTATE_MAX_ATTEMPTS => {
-                let pause = Duration::from_millis(1 << self.attempt.min(MAX_PAUSE_SHIFT));
-                self.attempt += 1;
-                self.waiting = true;
-                Ok(Next::Call(IoCall::Delay(pause)))
-            }
-            Err(JobMutationError::Conflict) => Err(JobMutationError::Storage(
-                "checkpoint write exhausted conflict retries".to_string(),
-            )),
-            Err(error) => Err(error),
-        }
+        let next = self
+            .retry
+            .next(result, "checkpoint write exhausted conflict retries")?;
+        Ok(next.unwrap_or_else(|| self.write()))
     }
 }
 
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn conflicts_run_out() {
         let mut rows = operation();
-        rows.attempt = MUTATE_MAX_ATTEMPTS - 1;
+        rows.retry.attempt = MUTATE_MAX_ATTEMPTS - 1;
         let ended = rows.next(answer(Some(JobMutationError::Conflict)));
         assert!(matches!(ended, Err(JobMutationError::Storage(_))));
     }

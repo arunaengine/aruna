@@ -2,8 +2,9 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use parking_lot::RwLock;
 use std::future::Future;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -49,10 +50,7 @@ impl Shutdown {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let closed = self
-            .closed
-            .read()
-            .expect("shutdown admission lock poisoned");
+        let closed = self.closed.read();
         if *closed {
             warn!("Rejected a background child spawned after the shutdown drain");
             return;
@@ -70,10 +68,7 @@ impl Shutdown {
     pub fn close_admission(&self) {
         // Closing serializes against `spawn`: a spawn already inside the read
         // guard is tracked, and every later one is rejected.
-        *self
-            .closed
-            .write()
-            .expect("shutdown admission lock poisoned") = true;
+        *self.closed.write() = true;
         self.token.cancel();
         self.tracker.close();
     }

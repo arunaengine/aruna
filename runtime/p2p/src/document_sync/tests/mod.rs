@@ -5,7 +5,9 @@
 use super::storage::*;
 use super::*;
 use crate::test_support::test_endpoint;
+use ::irokle::Storage as _;
 use ::irokle::sync::SyncData;
+use ::irokle::{EventEnvelope, TopicPayload};
 use aruna_clock::{unix_timestamp_millis, unix_timestamp_secs};
 use aruna_core::admin_checks::{has_write_permission, revocation_origin_known};
 use aruna_core::admin_documents::{
@@ -19,16 +21,18 @@ use aruna_core::deferred_topics::{
     register_deferred_topic,
 };
 use aruna_core::document::{
-    DocumentChange, DocumentChangeKind, DocumentSyncRevision, DocumentTarget,
+    DocumentChange, DocumentChangeKind, DocumentNetEvent, DocumentOutboxEvent, DocumentSyncPublish,
+    DocumentSyncRevision, DocumentTarget,
 };
 use aruna_core::document_apply::admin::AdminOperationPlan;
 use aruna_core::document_apply::{deferred_topics_key, topic_cursor_key};
 use aruna_core::errors::StorageError;
+use aruna_core::events::Event;
 use aruna_core::keyspaces::{
-    AUTH_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE, DOCUMENT_INDEX_KEYSPACE,
-    DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE, METADATA_HOLDERS_KEYSPACE,
-    METADATA_INDEX_KEYSPACE, OWNER_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE, SUBJECT_CLAIMS_KEYSPACE,
-    SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
+    APPLIED_OPS_KEYSPACE, AUTH_KEYSPACE, CREATE_ACCEPTANCE_KEYSPACE, DOCUMENT_CONFLICT_KEYSPACE,
+    DOCUMENT_INDEX_KEYSPACE, DOCUMENT_STATE_KEYSPACE, EVENT_LOG_KEYSPACE, GROUP_KEYSPACE,
+    METADATA_HOLDERS_KEYSPACE, METADATA_INDEX_KEYSPACE, OWNER_INDEX_KEYSPACE, PRUNE_JOB_KEYSPACE,
+    SUBJECT_CLAIMS_KEYSPACE, SUBJECT_INDEX_KEYSPACE, USER_KEYSPACE,
 };
 use aruna_core::metadata::{
     GraphLifecycleRecord, GraphPruneRecord, MetadataDeleteRecord, MetadataEventPayload,

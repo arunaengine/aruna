@@ -231,12 +231,12 @@ struct RevisionRequest {
 /// keys to execute concurrently without contention.
 #[derive(Default)]
 pub(super) struct KeyLocks {
-    locks: std::sync::Mutex<HashMap<DhtKeyId, Weak<tokio::sync::Mutex<()>>>>,
+    locks: parking_lot::Mutex<HashMap<DhtKeyId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl KeyLocks {
     pub(super) fn lock_for(&self, key: DhtKeyId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.locks.lock().expect("dht key locks mutex poisoned");
+        let mut map = self.locks.lock();
         if let Some(lock) = map.get(&key).and_then(Weak::upgrade) {
             return lock;
         }

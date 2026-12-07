@@ -23,7 +23,7 @@ use aruna_ops_identity::users::service_account::create::{
 
 use super::AppletError;
 use super::change::{AppletChange, WriteChangeOperation};
-use crate::plugins::account::step;
+use crate::plugins::account::{approver_actor, step};
 
 /// The account and role of an applet, named by its id so every retry names the same ones.
 pub fn identity_ids(applet: &Applet, realm_id: RealmId) -> (UserId, RoleId) {
@@ -57,14 +57,9 @@ pub struct SyncIdentityOperation {
 impl SyncIdentityOperation {
     pub fn new(applet: &Applet, (node_id, realm_id): (NodeId, RealmId)) -> Self {
         let (account, role_id) = identity_ids(applet, realm_id);
-        let actor = applet.granter().map(|user_id| Actor {
-            node_id,
-            user_id,
-            realm_id,
-        });
         Self {
             applet: applet.clone(),
-            actor,
+            actor: approver_actor(applet.granter(), (node_id, realm_id)),
             account,
             role_id,
             tasks: VecDeque::new(),

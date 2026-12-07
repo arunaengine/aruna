@@ -3,7 +3,11 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use super::*;
+use super::DocumentSyncService;
+use crate::error::{NetError, Result};
+use ::irokle::{Storage as _, TopicPayload};
+use aruna_core::document::DocumentEvent;
+use std::collections::BTreeSet;
 
 /// Event keys (topic, then a hash of event id and target) to the op id they became; a topic id
 /// alone keys the mark: the sequence and id of this node's last own op the keyspace covers.

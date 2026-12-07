@@ -21,7 +21,7 @@ use aruna_core::structs::identity::realm::{
     MAX_NODE_NAME, NodeCoordinates, NodePlace, RealmConfigDocument, RealmId, normalize_node_name,
 };
 use aruna_core::structs::placement::policy::document::policy_admin_path;
-use aruna_core::types::{Key, KeySpace, Value};
+use aruna_core::types::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -30,6 +30,7 @@ use tracing::warn;
 use super::COMMIT_ATTEMPTS;
 use crate::auth::check_permissions::{CheckPermissionsConfig, CheckPermissionsOperation};
 use crate::realm::mutate_placement::is_management;
+use crate::realm::write_stage::{WriteStage, WriteStep};
 use crate::sync::outbox::record::{
     new_identified_record, outbox_write_entry, schedule_drain_effect,
 };
@@ -209,35 +210,21 @@ impl Operation for NodeNameOperation {
     }
 }
 
-/// What the name write transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-}
-
 /// Reads the realm config and its admin state, then stores the changed names and places and
 /// their queued admin events in one write transaction.
 #[derive(Debug, PartialEq)]
 struct NameWrite {
     config: Arc<NodeNameConfig>,
-    stage: Stage,
+    write: WriteStage,
     shown: Option<NodeDisplay>,
-    deletes: Vec<(KeySpace, Key)>,
-    ids: IdMint,
-    now_ms: u64,
 }
 
 impl NameWrite {
     fn new(config: Arc<NodeNameConfig>) -> Self {
         Self {
             config,
-            stage: Stage::Read,
+            write: WriteStage::default(),
             shown: None,
-            deletes: Vec::new(),
-            ids: IdMint::default(),
-            now_ms: 0,
         }
     }
 
@@ -321,7 +308,7 @@ impl NameWrite {
             let admin_event = reducer_state.apply_operation(
                 &self.config.actor,
                 operation,
-                self.ids.mint(self.now_ms),
+                self.write.ids.mint(self.write.now_ms),
             )?;
             records.push(new_identified_record(
                 admin_event.event_id,
@@ -340,8 +327,8 @@ impl NameWrite {
         writes.extend(conflict_write_entries(&reducer_state)?);
 
         self.shown = Some(shown);
-        self.deletes = stale_conflict_deletes(previous_state.as_ref(), Some(&reducer_state));
-        self.stage = Stage::Write;
+        let deletes = stale_conflict_deletes(previous_state.as_ref(), Some(&reducer_state));
+        self.write.written(deletes, false);
         Ok(Next::Call(IoCall::Write(writes)))
     }
 
@@ -358,11 +345,11 @@ impl Operation for NameWrite {
     type Error = NodeNameError;
 
     fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
+        self.write.ids = IdMint::new(entropy);
     }
 
     fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+        self.write.now_ms = now_ms;
     }
 
     fn transaction(&self) -> TransactionMode {
@@ -390,22 +377,10 @@ impl Operation for NameWrite {
     }
 
     fn next(&mut self, result: IoResult) -> NameTurn {
-        match self.stage {
-            Stage::Read => {
-                let [document, reducer] = values::<2>(result)?;
-                self.emit_name_write(document, reducer)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.finish()
-            }
+        match self.write.step(result)? {
+            WriteStep::Read([document, reducer]) => self.emit_name_write(document, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
         }
     }
 }

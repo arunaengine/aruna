@@ -8,8 +8,8 @@ use crate::s3::bucket::encryption::{
 };
 use crate::s3::bucket::key::abe::PrepareAbe;
 use crate::s3::bucket::key::rows::{
-    Row, SettingsError, authority_keys, copy_targets, full_scan, generation_rows, group_bucket_key,
-    parse_authority, uploads_open,
+    SettingsError, authority_keys, copy_targets, full_scan, group_bucket_key, parse_authority,
+    uploads_open,
 };
 use crate::s3::object::put::abe::keyed;
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -21,7 +21,7 @@ use aruna_core::id::NodeId;
 use aruna_core::id_mint::IdMint;
 use aruna_core::keyspaces::{
     BUCKET_CREATION_KEYSPACE, BUCKET_HOLDER_KEYSPACE, BUCKET_KEY_KEYSPACE,
-    GROUP_ENCRYPTED_KEYSPACE, TRANSITION_KEYSPACE, TRANSITION_QUEUE_KEYSPACE, UPLOAD_KEYSPACE,
+    GROUP_ENCRYPTED_KEYSPACE, TRANSITION_KEYSPACE, UPLOAD_KEYSPACE,
 };
 use aruna_core::node::vault::{VaultEntry, VaultPurpose};
 use aruna_core::operation::{Operation, TransactionMode};
@@ -30,14 +30,10 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::structs::storage::blob::{BucketInfo, incarnation};
 use aruna_core::structs::storage::encryption::{
     BlockCipher, BlockKeys, BucketEncryption, BucketHolder, BucketKeyError, BucketKeyRecord,
-    BucketKeyRef, EncryptionMode, KeyState, SealPlan, SealedCopy, UnlockStatus,
+    BucketKeyRef, EncryptionMode, SealedCopy, UnlockStatus,
 };
-use aruna_core::structs::storage::holders::{
-    HolderReport, KeyLookup, RecoveryState, resolve_holders,
-};
-use aruna_core::structs::storage::transition::{
-    EncryptionTransition, TransitionKind, TransitionTarget,
-};
+use aruna_core::structs::storage::holders::{HolderReport, KeyLookup, resolve_holders};
+use aruna_core::structs::storage::transition::EncryptionTransition;
 use aruna_core::task::{TaskEffect, TaskKey};
 use aruna_core::types::{GroupId, Key, Value};
 use aruna_core::user::id::UserId;

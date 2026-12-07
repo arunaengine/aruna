@@ -776,7 +776,7 @@ pub struct ProgressReporter {
 
 struct ProgressInner {
     current: AtomicU64,
-    total: Mutex<Option<u64>>,
+    total: parking_lot::Mutex<Option<u64>>,
     unit: String,
     pause: Mutex<Option<SystemTime>>,
     /// Set once this execution committed a resumable checkpoint.
@@ -792,7 +792,7 @@ impl ProgressReporter {
         Self {
             inner: Arc::new(ProgressInner {
                 current: AtomicU64::new(progress.current),
-                total: Mutex::new(progress.total),
+                total: parking_lot::Mutex::new(progress.total),
                 unit: progress.unit.clone(),
                 pause: Mutex::new(None),
                 checkpointed: AtomicBool::new(false),
@@ -803,7 +803,7 @@ impl ProgressReporter {
     }
 
     pub fn set_total(&self, total: u64) {
-        *self.inner.total.lock().expect("progress mutex poisoned") = Some(total);
+        *self.inner.total.lock() = Some(total);
     }
 
     pub fn set_current(&self, current: u64) {
@@ -859,7 +859,7 @@ impl ProgressReporter {
     pub fn snapshot(&self) -> JobProgress {
         JobProgress {
             current: self.inner.current.load(Ordering::Relaxed),
-            total: *self.inner.total.lock().expect("progress mutex poisoned"),
+            total: *self.inner.total.lock(),
             unit: self.inner.unit.clone(),
             paused_until: *self
                 .inner
