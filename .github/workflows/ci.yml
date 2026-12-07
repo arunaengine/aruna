@@ -1,4 +1,4 @@
-# CI workflow: style, formatting, Clippy, feature checks, tests and backend jobs.
+# CI workflow: style, Clippy, feature checks, instrumented tests, coverage and backend jobs.
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -19,11 +19,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Source-based coverage reads __llvm_covmap from the binary, so DWARF is dead weight.
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  # Compiles every crate test binary except the node's; the jobs below run parts of it.
+  # Compiles every instrumented crate test binary except the node's; the jobs below run parts of it.
   # Examples and benches are left to clippy, which compiles all targets.
   test-build-crates:
     name: Build crate tests
@@ -52,13 +53,23 @@ jobs:
         with:
           tool: cargo-nextest@0.9.140
 
+      # Peak memory was never measured; the log shows it when a build fails.
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
+      # Instrument workspace crates only so third-party crates skip coverage codegen, shrinking
+      # compile time, archive size, and grcov memory. The step env keeps the cache key unchanged.
       - name: Build the test archive
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
           --lib --bins --tests --all-features --locked --archive-file nextest-crates.tar.zst
 
-      # nextest never runs doctests; this keeps them in the gate.
+      # nextest never runs doctests; this keeps them in the gate. The wrapper reuses the libraries.
       - name: Run doctests
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo test --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
           --all-features --locked --doc
@@ -73,7 +84,16 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-  # Compiles the node, API and doctor test binaries beside the crate build.
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-build-crates
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Compiles the instrumented node, API and doctor test binaries beside the crate build.
   test-build-node:
     name: Build node tests
     runs-on: ubuntu-latest
@@ -103,12 +123,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.140
 
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
       - name: Build the test archive
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: >-
           cargo nextest archive -p aruna-api -p aruna -p aruna-doctor
           --lib --bins --tests --all-features --locked --archive-file nextest-node.tar.zst
 
       - name: Run doctests
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
         run: cargo test -p aruna-api -p aruna -p aruna-doctor --all-features --locked --doc
 
       - name: Upload the test archive
@@ -120,10 +147,12 @@ jobs:
           compression-level: 0
           retention-days: 1
 
-      # The same selection as the archive reuses its build.
+      # The same selection and wrapper as the archive reuse its instrumented build.
       - name: Generate the OpenAPI document
         env:
           ARUNA_OPENAPI_ARTIFACT: ${{ github.workspace }}/target/openapi.json
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+          LLVM_PROFILE_FILE: /dev/null
         run: >-
           cargo nextest run -p aruna-api -p aruna -p aruna-doctor
           --lib --bins --tests --all-features --locked
@@ -136,6 +165,15 @@ jobs:
           path: target/openapi.json
           if-no-files-found: error
 
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-build-node
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
+
   tests-crates:
     name: crate tests (${{ matrix.shard }}/2)
     needs: test-build-crates
@@ -147,26 +185,142 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2]
+    env:
+      # nextest runs one process per test, so %m merges each binary's counters
+      # into one file instead of writing a profraw per test process.
+      LLVM_PROFILE_FILE: cargo-test-%m.profraw
+      # Instrumented frames are larger, so deep async tests overflow the 2 MiB default.
+      RUST_MIN_STACK: 8388608
+      ARUNA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      ARUNA_TEST_S3_ACCESS_KEY: aruna-test
+      ARUNA_TEST_S3_SECRET_KEY: aruna-test-secret
+      ARUNA_TEST_S3_REGION: us-east-1
 
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - name: Install cargo-nextest
+      - name: Install LLVM tools
+        # rust-toolchain.toml supplies the channel, so the tools match the compiler.
+        run: rustup component add llvm-tools-preview
+
+      - name: Install coverage tools
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
         with:
-          tool: cargo-nextest@0.9.140
+          tool: grcov@0.10.7,cargo-nextest@0.9.140
+
+      # Start MinIO detached before the main suite so it boots while tests run.
+      - name: Start MinIO
+        if: matrix.shard == 1
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=aruna-test \
+            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
+            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 \
+            server /data
 
       - name: Download the test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-crates
 
+      # Shows whether the coverage export stays within memory.
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
       # The archive unpacks at the build job's path, so compile-time paths in tests stay valid.
+      # Extract once; the follow-up runs reuse the extracted metadata.
       - name: Run the test shard
         run: >-
           cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition hash:${{ matrix.shard }}/2
+
+      # Every blob S3 backend case runs in one shard, so a filter that matches nothing fails.
+      - name: Run the S3 backend cases
+        if: matrix.shard == 1
+        run: |
+          set -euo pipefail
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "MinIO did not become ready" >&2
+            docker logs minio >&2 || true
+            exit 1
+          fi
+          cargo-nextest nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --target-dir-remap target --workspace-remap . \
+            --profile ci --run-ignored only --no-tests fail \
+            -E 'package(aruna-blob) & kind(lib) & test(/^blob::tests::(framed::)?s3_/)'
+
+      # The compute Docker backend cases need the runner's daemon; all features include docker.
+      - name: Run the Docker backend cases
+        if: matrix.shard == 2
+        run: >-
+          cargo-nextest nextest run
+          --cargo-metadata target/nextest/cargo-metadata.json
+          --binaries-metadata target/nextest/binaries-metadata.json
+          --target-dir-remap target --workspace-remap .
+          --profile ci --run-ignored only --no-tests fail
+          -E 'package(aruna-compute) & binary(integration) & test(/^docker_backend::/)'
+
+      # The export's memory grows with the code size and reached the runner's 16 GB on main.
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Collect coverage
+        # LLVM exports use Rayon's pool, independently of grcov's parser threads;
+        # one export per core, since every shard exports nearly every test binary.
+        env:
+          RAYON_NUM_THREADS: 1
+        run: |
+          grcov . \
+            --threads 4 \
+            --binary-path ./target/debug/deps/ \
+            --source-dir . \
+            --output-type lcov \
+            --output-path coverage.lcov \
+            --branch \
+            --ignore-not-existing \
+            --ignore "/*" \
+            --ignore "target/*" \
+            --keep-only "*/src/*"
+          # Test modules under src count whether inline or in their own file, as on
+          # main, so moving a test module out of its source file keeps the figure.
+          source_files="$(grep '^SF:' coverage.lcov | sed 's/^SF://' | sort -u)"
+          printf 'coverage source files: %s\n' "$(printf '%s\n' "$source_files" | wc -l)"
+          printf '%s\n' "$source_files" > coverage-sources.txt
+          records=$(grep -c '^DA:' coverage.lcov || true)
+          if [ "$records" -lt 1000 ]; then
+            echo "coverage.lcov has only $records DA records" >&2
+            exit 1
+          fi
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lcov-crates-${{ matrix.shard }}
+          path: |
+            coverage.lcov
+            coverage-sources.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-crates-${{ matrix.shard }}
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload JUnit report
         if: failure()
@@ -188,28 +342,75 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
+    env:
+      LLVM_PROFILE_FILE: cargo-test-%m.profraw
+      RUST_MIN_STACK: 8388608
+      ARUNA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+      ARUNA_TEST_S3_ACCESS_KEY: aruna-test
+      ARUNA_TEST_S3_SECRET_KEY: aruna-test-secret
+      ARUNA_TEST_S3_REGION: us-east-1
 
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - name: Install cargo-nextest
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
+
+      - name: Install coverage tools
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
         with:
-          tool: cargo-nextest@0.9.140
+          tool: grcov@0.10.7,cargo-nextest@0.9.140
+
+      - name: Start MinIO
+        if: matrix.shard == 1
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=aruna-test \
+            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
+            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 \
+            server /data
 
       - name: Download the test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-node
 
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
+
+      # Extract once; the follow-up runs reuse the extracted metadata.
       - name: Run the test shard
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --partition hash:${{ matrix.shard }}/4
 
+      # Every node S3 backend case runs in one shard, so a filter that matches nothing fails.
+      - name: Run the S3 backend cases
+        if: matrix.shard == 1
+        run: |
+          set -euo pipefail
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "MinIO did not become ready" >&2
+            docker logs minio >&2 || true
+            exit 1
+          fi
+          cargo-nextest nextest run \
+            --cargo-metadata target/nextest/cargo-metadata.json \
+            --binaries-metadata target/nextest/binaries-metadata.json \
+            --target-dir-remap target --workspace-remap . \
+            --profile ci --run-ignored only --no-tests fail \
+            -E 'package(aruna) & binary(regimes) & test(/^storage_regime::(multipart::s3_|linked_import::)/)'
+
       # The node's Docker cases are ignored by default; this runner has a daemon.
-      # Reuse the extracted archive metadata from the shard run above.
       - name: Run the node Docker cases
         run: >-
           cargo-nextest nextest run
@@ -218,6 +419,52 @@ jobs:
           --target-dir-remap target --workspace-remap .
           --profile ci --run-ignored only --no-tests pass --partition hash:${{ matrix.shard }}/4
           -E 'package(aruna) & binary(regimes) & test(/^compute_regime::(compute_execution|mcp_artifacts)::/)'
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Collect coverage
+        env:
+          RAYON_NUM_THREADS: 1
+        run: |
+          grcov . \
+            --threads 4 \
+            --binary-path ./target/debug/deps/ \
+            --source-dir . \
+            --output-type lcov \
+            --output-path coverage.lcov \
+            --branch \
+            --ignore-not-existing \
+            --ignore "/*" \
+            --ignore "target/*" \
+            --keep-only "*/src/*"
+          source_files="$(grep '^SF:' coverage.lcov | sed 's/^SF://' | sort -u)"
+          printf 'coverage source files: %s\n' "$(printf '%s\n' "$source_files" | wc -l)"
+          printf '%s\n' "$source_files" > coverage-sources.txt
+          records=$(grep -c '^DA:' coverage.lcov || true)
+          if [ "$records" -lt 1000 ]; then
+            echo "coverage.lcov has only $records DA records" >&2
+            exit 1
+          fi
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lcov-node-${{ matrix.shard }}
+          path: |
+            coverage.lcov
+            coverage-sources.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-node-${{ matrix.shard }}
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Upload JUnit report
         if: failure()
@@ -293,25 +540,35 @@ jobs:
         run: >-
           cargo test -p aruna-cli --profile ci-platform --lib --locked
 
+  # The native Git run, unsharded so only this job needs Python; its coverage is one report part.
   native-git:
     name: Native Git tests
     needs: test-build-node
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      LLVM_PROFILE_FILE: cargo-test-%m.profraw
+      RUST_MIN_STACK: 8388608
 
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      - name: Install cargo-nextest and uv
+      - name: Install LLVM tools
+        run: rustup component add llvm-tools-preview
+
+      - name: Install coverage tools, cargo-nextest and uv
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
         with:
-          tool: cargo-nextest@0.9.140,uv@0.11.28
+          tool: grcov@0.10.7,cargo-nextest@0.9.140,uv@0.11.28
 
       - name: Download the test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-node
+
+      - name: Sample memory use
+        run: nohup sh -c 'while sleep 5; do printf "%s " "$(date +%T)"; free -m | sed -n 2p; done' > memory.log 2>&1 &
 
       # Real Git, Git LFS and ARC clients; the node itself converts ARCs with arctrl.
       - name: Run native Git tests
@@ -322,6 +579,109 @@ jobs:
           exec cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored only --no-tests fail
           -E "package(aruna) & binary(regimes) & test(/^metadata_regime::git_native::/)"'
+
+      - name: Add swap space
+        uses: ./.github/actions/add-swap
+
+      - name: Collect coverage
+        env:
+          RAYON_NUM_THREADS: 1
+        run: |
+          grcov . \
+            --threads 4 \
+            --binary-path ./target/debug/deps/ \
+            --source-dir . \
+            --output-type lcov \
+            --output-path coverage.lcov \
+            --branch \
+            --ignore-not-existing \
+            --ignore "/*" \
+            --ignore "target/*" \
+            --keep-only "*/src/*"
+          source_files="$(grep '^SF:' coverage.lcov | sed 's/^SF://' | sort -u)"
+          printf 'coverage source files: %s\n' "$(printf '%s\n' "$source_files" | wc -l)"
+          printf '%s\n' "$source_files" > coverage-sources.txt
+          records=$(grep -c '^DA:' coverage.lcov || true)
+          if [ "$records" -lt 1000 ]; then
+            echo "coverage.lcov has only $records DA records" >&2
+            exit 1
+          fi
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lcov-git
+          path: |
+            coverage.lcov
+            coverage-sources.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload the memory log
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: memory-git
+          path: memory.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload JUnit report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: junit-git
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Codecov merges the uploads of one commit, so each shard's report is sent as is.
+  report:
+    name: Generate Coverage Report
+    environment: coverage
+    needs: [tests-crates, tests-node, native-git]
+    if: ${{ needs.tests-crates.result == 'success' && needs.tests-node.result == 'success' && needs.native-git.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: lcov-*
+          path: coverage-parts
+
+      # Two crate shards, four node shards and the native Git run make seven parts.
+      - name: Validate coverage
+        run: |
+          set -euo pipefail
+          files=""
+          parts=0
+          for part in coverage-parts/lcov-*; do
+            parts=$((parts + 1))
+            records=$(grep -c '^DA:' "$part/coverage.lcov" || true)
+            if [ "$records" -lt 1000 ]; then
+              echo "$part/coverage.lcov has only $records DA records" >&2
+              exit 1
+            fi
+            grep '^SF:' "$part/coverage.lcov" | sed 's/^SF://' | sort -u \
+              | diff -u "$part/coverage-sources.txt" -
+            files="$files${files:+,}$part/coverage.lcov"
+          done
+          [ "$parts" = 7 ] || { echo "expected 7 coverage parts, found $parts" >&2; exit 1; }
+          echo "COVERAGE_FILES=$files" >> "$GITHUB_ENV"
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: ${{ env.COVERAGE_FILES }}
+          # Only the shard reports: the search would also send any file named like coverage.
+          disable_search: true
+          fail_ci_if_error: true
 
   # Builds, lints, and tests the standalone workflow coordinator and the real-binary tests against it.
   coordinator:
@@ -365,9 +725,12 @@ jobs:
         with:
           name: nextest-node
 
+      # The instrumented archives need the larger stack; no job reads these counters.
       - name: Run real coordinator runtime tests
         env:
           ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ github.workspace }}/apps/coordinator/target/debug/aruna-coordinator
+          LLVM_PROFILE_FILE: /dev/null
+          RUST_MIN_STACK: 8388608
         run: >-
           cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored only --no-tests fail
@@ -376,6 +739,8 @@ jobs:
       - name: Run real coordinator API tests
         env:
           ARUNA_WORKFLOW_COORDINATOR_BIN: ${{ github.workspace }}/apps/coordinator/target/debug/aruna-coordinator
+          LLVM_PROFILE_FILE: /dev/null
+          RUST_MIN_STACK: 8388608
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored only --no-tests fail
@@ -442,6 +807,9 @@ jobs:
         run: node --test tests/*.test.js
 
       - name: Run the examples in the plugin runtime
+        env:
+          LLVM_PROFILE_FILE: /dev/null
+          RUST_MIN_STACK: 8388608
         run: >-
           cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --profile ci --run-ignored all --no-tests fail
@@ -469,115 +837,13 @@ jobs:
           name: nextest-node
 
       - name: Run restart scale tests
+        env:
+          LLVM_PROFILE_FILE: /dev/null
+          RUST_MIN_STACK: 8388608
         run: >-
           cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --run-ignored only --no-tests fail
           -E 'package(aruna) & binary(regimes) & test(/^restart_regime::restart_traffic::offline_scale_/)'
-
-  s3-backend:
-    needs: [test-build-crates, test-build-node]
-    runs-on: ubuntu-latest
-    # Hang cap for the MinIO-backed suite, not a performance budget.
-    timeout-minutes: 30
-    env:
-      ARUNA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
-      ARUNA_TEST_S3_ACCESS_KEY: aruna-test
-      ARUNA_TEST_S3_SECRET_KEY: aruna-test-secret
-      ARUNA_TEST_S3_REGION: us-east-1
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-
-      # Start MinIO detached before downloading the archive so container boot overlaps setup.
-      - name: Start MinIO
-        run: |
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=aruna-test \
-            -e MINIO_ROOT_PASSWORD=aruna-test-secret \
-            cgr.dev/chainguard/minio@sha256:bd014394a80898e68c149f2311fdf8d5a2c2f3bb2c33b9327ae6d02b4b065ae1 \
-            server /data
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
-        with:
-          tool: cargo-nextest@0.9.140
-
-      - name: Download the crate test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: nextest-crates
-
-      - name: Download the node test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: nextest-node
-
-      - name: Wait for MinIO
-        run: |
-          for _ in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:9000/minio/health/live > /dev/null; then
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "MinIO did not become ready" >&2
-          docker logs minio >&2 || true
-          exit 1
-
-      - name: Run the blob s3 backend cases
-        run: >-
-          cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --run-ignored all --no-tests fail
-          -E 'package(aruna-blob) & kind(lib) & (test(=blob::tests::s3_roundtrip_range)
-          | test(=blob::tests::s3_multipart_compose) | test(=blob::tests::s3_group_backend)
-          | test(=blob::tests::s3_backend_routes) | test(=blob::tests::s3_native_multipart)
-          | test(=blob::tests::s3_abort_path) | test(=blob::tests::s3_abandoned_cleanup)
-          | test(=blob::tests::s3_provider_upload) | test(=blob::tests::s3_provider_abort)
-          | test(=blob::tests::s3_abort_streaming) | test(=blob::tests::s3_staged_replacement)
-          | test(=blob::tests::s3_cancelled_write) | test(=blob::tests::s3_overlapping_writes)
-          | test(=blob::tests::s3_delayed_write) | test(=blob::tests::s3_copies_plain)
-          | test(=blob::tests::framed::s3_framed_parts)
-          | test(=blob::tests::framed::s3_framed_table) | test(=blob::tests::framed::s3_decoded_compose)
-          | test(=blob::tests::framed::s3_framed_fallback) | test(=blob::tests::framed::s3_omitted_part)
-          | test(=blob::tests::framed::s3_completion_budget)
-          | test(=blob::tests::framed::s3_bucketless_framed))'
-
-      - name: Run the node s3 backend cases
-        run: >-
-          cargo-nextest nextest run --archive-file nextest-node.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --run-ignored all --no-tests fail
-          -E '(package(aruna) & binary(regimes)
-          & (test(=storage_regime::multipart::s3_provider_flow) | test(=storage_regime::multipart::s3_framed_completion)))
-          | (package(aruna) & binary(regimes) & test(/^storage_regime::linked_import::/))'
-
-  docker-backend:
-    runs-on: ubuntu-latest
-    # Hang cap for the daemon-backed compute suite, not a performance budget.
-    timeout-minutes: 60
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
-
-      - name: Set up Rust
-        uses: ./.github/actions/rust-setup
-
-      # Fails early with a clear message when Docker is unavailable; the cases fail without it too.
-      - name: Require the Docker daemon
-        run: docker info >/dev/null
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20 # v2.83.3
-        with:
-          tool: cargo-nextest@0.9.140
-
-      # Built with the Docker feature alone, as a Docker-only node is.
-      - name: Run the Docker backend cases
-        run: >-
-          cargo nextest run -p aruna-compute --no-default-features --features docker
-          --test integration --locked --run-ignored all --no-tests fail
-          -E 'test(/^docker_backend::(idempotent_submit|resubmit_after_removal|exit_code_capture|file_transfer|wildcard_outputs|chunked_transfer|cancelled_submit|cancel_stops|created_cancel_removes|reconcile_adopts|log_bounds|resource_limits|foreign_not_adopted|wait_is_observational)$/)'
 
   # The compute and node manifests define the supported backend selections; an
   # all-feature build alone can hide a conditional-import mistake. The all-feature
