@@ -23,6 +23,7 @@ use aruna_ops_data::git::GitError;
 use aruna_ops_data::metadata::api::export_types::GetVisibleRequest;
 use aruna_ops_data::metadata::api::path::LookupPathOperation;
 use aruna_ops_data::metadata::api::path_types::MetadataLookupRequest;
+use aruna_ops_data::metadata::forward::authorized_create::DocumentCreate;
 use aruna_ops_data::metadata::forward::routed::read::RoutedReadOperation;
 use aruna_ops_data::metadata::forward::routed::write::RouteDeleteOperation;
 use aruna_runner::driver::drive;
@@ -193,11 +194,13 @@ pub async fn create_metadata_document(
         &auth,
         PolicyRequestExtras::rest(),
         bearer_token,
-        group_id,
-        path,
-        public,
-        payload,
-        message,
+        DocumentCreate {
+            group_id,
+            path,
+            public,
+            payload,
+            commit_message: message,
+        },
     )
     .await?;
     drive(

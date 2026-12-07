@@ -17,6 +17,7 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::bucket_metadata::{BucketMetadata, validate_identifiers};
 use aruna_core::structs::storage::data::link::DataLink;
 use aruna_core::structs::storage::dataset_description::{DatasetDescription, DescriptionError};
+use aruna_ops_data::metadata::forward::authorized_create::DocumentCreate;
 use aruna_ops_data::metadata::forward::read::DatasetSummaryOperation;
 use aruna_ops_data::metadata::forward::routed::write::RouteDeleteOperation;
 use aruna_ops_data::s3::bucket::dataset::BucketMetadataOperation;
@@ -172,13 +173,15 @@ pub async fn describe_bucket(
         &auth,
         PolicyRequestExtras::rest(),
         bearer.clone(),
-        info.group_id,
-        path,
-        request.public,
-        CreateDocumentPayload::RoCrate {
-            jsonld: jsonld.to_string(),
+        DocumentCreate {
+            group_id: info.group_id,
+            path,
+            public: request.public,
+            payload: CreateDocumentPayload::RoCrate {
+                jsonld: jsonld.to_string(),
+            },
+            commit_message: Some(format!("Describe bucket {bucket}")),
         },
-        Some(format!("Describe bucket {bucket}")),
     )
     .await?;
     let dataset = created.document_id;

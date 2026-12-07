@@ -13,8 +13,7 @@ use crate::lookup::origin_holds;
 use crate::server::state::ServerState;
 use aruna_core::errors::StorageError;
 use aruna_core::metadata::api::{
-    CreateDocumentPayload, ExportMetadataResult,
-    RoCrateExportView as OperationMetadataRoCrateExportView,
+    ExportMetadataResult, RoCrateExportView as OperationMetadataRoCrateExportView,
 };
 use aruna_core::metadata::{
     MetadataError, MetadataQueryResults, MetadataRoCratePage, MetadataSearchHit,
@@ -76,27 +75,15 @@ pub fn commit_message(message: Option<String>) -> ServerResult<Option<String>> {
     Ok(Some(message.to_string()))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn run_create_metadata(
     state: &ServerState,
     auth: &AuthContext,
     extras: PolicyRequestExtras,
     bearer_token: Option<ValidatedBearer>,
-    group_id: Ulid,
-    path: String,
-    public: bool,
-    payload: CreateDocumentPayload,
-    message: Option<String>,
+    create: DocumentCreate,
 ) -> ServerResult<MetadataRegistryRecord> {
-    crate::features::profile_create(state, group_id, &path).await?;
+    crate::features::profile_create(state, create.group_id, &create.path).await?;
     let ctx = state.get_ctx();
-    let create = DocumentCreate {
-        group_id,
-        path,
-        public,
-        payload,
-        commit_message: message,
-    };
     let node = (
         state.get_realm_id(),
         state.get_node_id(),
