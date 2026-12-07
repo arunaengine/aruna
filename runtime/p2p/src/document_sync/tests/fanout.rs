@@ -12,8 +12,8 @@ use crate::document_sync::cursor::advance_cursor;
 use crate::document_sync::cursor::current_cursor;
 use crate::document_sync::cursor::remove_cursor;
 use crate::error::NetError;
+use crate::test_support::sync_options;
 use ::irokle::PeerId;
-use aruna_core::persistence::FjallPersistPolicy;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -502,9 +502,7 @@ async fn removed_peer_denied() {
         storage_at(&root.path().join("storage")),
         root.path().join("document-sync"),
         &[startup],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         restart_realm(),
     )
     .expect("service opens");

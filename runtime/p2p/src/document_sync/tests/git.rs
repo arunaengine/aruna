@@ -4,12 +4,12 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::git::{GitChange, GitPackRecord, GitRecord, git_record_entry, record_change};
 use aruna_core::keyspaces::{
     GIT_PACK_KEYSPACE, GIT_RECORD_KEYSPACE, SHARD_MANIFEST_KEYSPACE, SYNC_REVISION_KEYSPACE,
 };
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::storage_entries::{shard_manifest_key, sync_revision_key};
 
 #[tokio::test]
@@ -22,9 +22,7 @@ async fn git_record_manifest() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

@@ -5,13 +5,13 @@
 use crate::document_sync::storage::batch_write_to;
 use crate::document_sync::tests::runner::apply_admin_operation;
 use crate::document_sync::{DocumentSyncService, node_to_peer};
+use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
     AdminRoleDefinition,
 };
-use aruna_core::alpn::Alpn;
 use aruna_core::document::{
     DocumentChange, DocumentChangeKind, DocumentSyncRevision, DocumentTarget,
 };
@@ -50,7 +50,6 @@ use aruna_core::structs::sync_quarantine::{
 use aruna_core::types::Value;
 use aruna_core::user::id::UserId;
 use aruna_storage::storage::handle::StorageHandle;
-use aruna_storage::storage::persistence::FjallPersistPolicy;
 use byteview::ByteView;
 use irokle::PeerId;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -149,9 +148,7 @@ pub(crate) async fn open_restart_service(root: &Path, storage_name: &str) -> Doc
         storage_at(&root.join(storage_name)),
         root.join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         restart_realm(),
     )
     .expect("document sync service opens")
@@ -781,9 +778,7 @@ pub(crate) async fn policy_service(
         storage,
         root.join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens")

@@ -2,8 +2,10 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::document_sync::SyncOptions;
 use aruna_core::alpn::Alpn;
 use aruna_core::id::NodeId;
+use aruna_core::persistence::FjallPersistPolicy;
 use iroh::SecretKey;
 
 pub(crate) fn make_secret(seed: u8) -> SecretKey {
@@ -34,6 +36,15 @@ pub(crate) async fn test_endpoint(seed: u8) -> iroh::Endpoint {
         .bind()
         .await
         .expect("endpoint binds")
+}
+
+/// Document sync options with the sync protocol, the default runtime and buffered persistence.
+pub(crate) fn sync_options() -> SyncOptions {
+    SyncOptions {
+        alpns: vec![Alpn::DocumentSync.as_bytes().to_vec()],
+        runtime: ::irokle::net::IrohRuntimeConfig::default(),
+        persist_policy: FjallPersistPolicy::Buffer,
+    }
 }
 
 pub(crate) async fn unseeded_endpoint() -> iroh::Endpoint {

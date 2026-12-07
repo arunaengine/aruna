@@ -32,7 +32,7 @@ use crate::dht::handle::{DhtHandle, DhtSpawnResources};
 use crate::discovery::{
     SignedPublisher, local_endpoint_addr, read_persisted_peers, spawn_signed_publisher,
 };
-use crate::document_sync::DocumentSyncService;
+use crate::document_sync::{DocumentSyncService, SyncOptions};
 use crate::effect_handlers::{self, NetEffectContext};
 use crate::error::{NetError, Result};
 use crate::eviction::spawn_eviction_maintenance;
@@ -377,14 +377,17 @@ impl NetworkServices {
         // A failed open drops the temporary folder after the database it held.
         let opened = match sync_storage(config.sync_storage_path.clone()) {
             Ok((path, fallback)) => {
+                let options = SyncOptions {
+                    alpns: runtime.app_alpns.clone(),
+                    runtime: config.document_sync_runtime.unwrap_or_default(),
+                    persist_policy: config.fjall_persist_policy,
+                };
                 let service = DocumentSyncService::open_with_policy(
                     runtime.endpoint.clone(),
                     storage.clone(),
                     path,
                     &document_sync_peers,
-                    runtime.app_alpns.clone(),
-                    config.document_sync_runtime.unwrap_or_default(),
-                    config.fjall_persist_policy,
+                    options,
                     config.realm_id,
                 );
                 service.map(|service| (service, fallback))

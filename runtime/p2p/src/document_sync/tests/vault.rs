@@ -4,9 +4,9 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{VAULT_RETIRED_KEYSPACE, VAULT_REVISION_KEYSPACE};
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::identity::user::vault::{VaultRevision, record_rows, user_record_key};
 
 trait Signed {
@@ -42,9 +42,7 @@ impl Holder {
             storage.clone(),
             doc_dir.path().join("document-sync"),
             &[],
-            vec![Alpn::DocumentSync.as_bytes().to_vec()],
-            ::irokle::net::IrohRuntimeConfig::default(),
-            FjallPersistPolicy::Buffer,
+            sync_options(),
             realm_id,
         )
         .expect("document sync service opens");

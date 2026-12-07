@@ -4,10 +4,10 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
-use aruna_core::persistence::FjallPersistPolicy;
 use std::collections::BTreeSet;
 
 #[tokio::test]
@@ -322,9 +322,7 @@ async fn capacity_retains_cursors() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -576,9 +574,7 @@ async fn metadata_placement_defers() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

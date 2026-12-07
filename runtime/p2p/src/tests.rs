@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::config::NetConfig;
+use crate::test_support::sync_options;
 
 #[path = "tests_document_sync.rs"]
 pub(crate) mod document_sync_support;
@@ -130,9 +131,7 @@ async fn eviction_test_service() -> (TempDir, Arc<DocumentSyncService>) {
         storage,
         dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        aruna_storage::storage::persistence::FjallPersistPolicy::Buffer,
+        sync_options(),
         RealmId::from_bytes([123u8; 32]),
     )
     .expect("document sync service opens");

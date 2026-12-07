@@ -4,6 +4,7 @@
 
 use super::storage::*;
 use super::*;
+use crate::test_support::sync_options;
 use crate::test_support::test_endpoint;
 use ::irokle::Storage as _;
 use ::irokle::sync::SyncData;
@@ -13,7 +14,6 @@ use aruna_core::admin_checks::{has_write_permission, revocation_origin_known};
 use aruna_core::admin_documents::{
     AdminDocumentClock, AdminDocumentEvent, AdminDocumentOperation, AdminDocumentTarget,
 };
-use aruna_core::alpn::Alpn;
 use aruna_core::auth::{MAX_TOKEN_LIFETIME, REVOCATION_GRACE_SECS, valid_revocation_expiry};
 use aruna_core::config_authority::{AdminEventValidation, validate_config_authority};
 use aruna_core::deferred_topics::{
@@ -157,9 +157,7 @@ async fn eviction_preserves_event() {
         storage_a,
         doc_a.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service a opens");
@@ -168,9 +166,7 @@ async fn eviction_preserves_event() {
         storage_b,
         doc_b.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service b opens");
@@ -464,9 +460,7 @@ async fn deferred_admin_retries() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -716,9 +710,7 @@ async fn quarantine_malformed_payloads() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

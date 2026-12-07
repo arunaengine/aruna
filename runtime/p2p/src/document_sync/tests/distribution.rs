@@ -5,9 +5,9 @@
 
 use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, DISTRIBUTION_KEYSPACE, PARKED_INDEX_KEYSPACE};
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
 use aruna_core::structs::storage::distribution::publisher_key;
 use aruna_core::structs::storage::distribution::request::{DistributionRequest, next_snapshot};
@@ -381,9 +381,7 @@ async fn parked_cursor_recovers() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -560,9 +558,7 @@ async fn local_membership_retries() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -624,9 +620,7 @@ async fn overflow_replays_snapshot() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -697,9 +691,7 @@ async fn overflow_keeps_forks() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");

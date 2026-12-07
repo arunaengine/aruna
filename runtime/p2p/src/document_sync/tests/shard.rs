@@ -6,11 +6,11 @@ use super::super::{
     DocumentSyncService, FRAME_LEN_LIMIT, PublishedOps, REPLAY_BATCH_LIMIT, node_to_peer,
 };
 use super::*;
+use crate::test_support::sync_options;
 use ::irokle::oplog::Oplog;
 use aruna_core::document::DocumentEvent;
 use aruna_core::effects::StorageEffect;
 use aruna_core::id::NodeId;
-use aruna_core::persistence::FjallPersistPolicy;
 use byteview::ByteView;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -32,9 +32,7 @@ async fn pid_placement_fence() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -253,9 +251,7 @@ async fn capacity_holds_cursor() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -331,9 +327,7 @@ async fn shard_membership_exact() {
         storage,
         doc.path().join("document-sync"),
         &[node(81), node(82)],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -448,9 +442,7 @@ async fn advance_holds_reconcile() {
         proxy,
         doc.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -563,9 +555,7 @@ fn reconcile_survives_cancel() {
             storage,
             doc.path().join("document-sync"),
             &[node(84), node(85)],
-            vec![Alpn::DocumentSync.as_bytes().to_vec()],
-            ::irokle::net::IrohRuntimeConfig::default(),
-            FjallPersistPolicy::Buffer,
+            sync_options(),
             realm_id,
         )
         .expect("document sync service opens");
@@ -803,9 +793,7 @@ async fn stale_publisher_rejected() {
         receiver_storage.clone(),
         receiver_doc.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("receiver opens");
@@ -814,9 +802,7 @@ async fn stale_publisher_rejected() {
         publisher_storage,
         publisher_doc.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("publisher opens");
@@ -951,9 +937,7 @@ async fn verification_gates_cutoff() {
         storage,
         doc.path().join("document-sync"),
         &[node(86)],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service opens");
