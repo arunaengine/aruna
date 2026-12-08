@@ -142,16 +142,26 @@ enum CopyStep {
     SourceBucket,
     DestBucket,
     Head,
-    AuthSource(String, u64, String),
-    AuthDest(String, u64),
-    Config(String, u64),
-    Count(String, u64),
+    AuthSource {
+        target: CopyTarget,
+        dest_path: String,
+    },
+    AuthDest(CopyTarget),
+    Config(CopyTarget),
+    Count(CopyTarget),
     WritePlan(Box<CopiedFile>),
     Copy(Box<CopiedFile>),
     Settle(Box<CopiedFile>),
     CleanPlan(Box<CopiedFile>),
     Drop(String),
     MarkUnknown(String, Box<CopiedFile>),
+}
+
+/// Destination key expanded from the template and the source length in bytes.
+#[derive(Debug, PartialEq)]
+struct CopyTarget {
+    dest_key: String,
+    bytes: u64,
 }
 
 /// Copies the next uncommitted file of a `copy` stage with intent-first durability, bucket owner
@@ -231,6 +241,238 @@ impl CopyStageOp {
         })
     }
 
+    fn intent_begun(
+        &mut self,
+        result: IoResult,
+        item: CopyItem,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        match result
+            .child::<Begun, StoreError>()?
+            .map_err(|e| AutomationError::Storage(e.detail()))?
+        {
+            Begun::Fresh => {
+                let read = GetBucketOperation::new(item.src_bucket);
+                self.step = CopyStep::SourceBucket;
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            Begun::Settled(reply) => {
+                let copied: CopiedFile = serde_json::from_str(&reply)
+                    .map_err(|err| AutomationError::Storage(err.to_string()))?;
+                Ok(Next::Done(StageOutcome::Progress(copied)))
+            }
+            Begun::Changed => Ok(Next::Done(StageOutcome::NeedsAttention(
+                "copy arguments changed across attempts".into(),
+                None,
+            ))),
+            Begun::Unknown(reason) => {
+                self.step = CopyStep::ReadPlan(reason);
+                Ok(Next::Call(IoCall::Read(vec![(
+                    AUTOMATION_RUNS_KEYSPACE,
+                    copy_plan_key(self.stage_id, item.ordinal),
+                )])))
+            }
+        }
+    }
+
+    fn plan_read(result: IoResult, reason: String) -> Result<Next<StageOutcome>, AutomationError> {
+        let planned = result
+            .value()?
+            .and_then(|bytes| postcard::from_bytes::<CopiedFile>(&bytes).ok());
+        Ok(Next::Done(StageOutcome::NeedsAttention(reason, planned)))
+    }
+
+    fn source_bucket_read(
+        &mut self,
+        result: IoResult,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => {
+                self.src_group = Some(info.group_id);
+                let read = GetBucketOperation::new(self.dest_bucket.clone());
+                self.step = CopyStep::DestBucket;
+                Ok(Next::Call(IoCall::child(read)))
+            }
+            Err(err) => Ok(self.drop_intent(intent, format!("source bucket failed: {err}"))),
+        }
+    }
+
+    fn dest_bucket_read(
+        &mut self,
+        result: IoResult,
+        item: CopyItem,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => {
+                self.dest_info = Some(info);
+                let head = HeadObjectOperation::new(HeadObjectInput {
+                    bucket: item.src_bucket,
+                    key: item.src_key,
+                    version_id: Some(item.src_ver),
+                });
+                self.step = CopyStep::Head;
+                Ok(Next::Call(IoCall::child(head)))
+            }
+            Err(err) => Ok(self.drop_intent(intent, format!("dest bucket failed: {err}"))),
+        }
+    }
+
+    fn source_checked(
+        &mut self,
+        result: IoResult,
+        item: &CopyItem,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        let head = match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => head,
+            Err(err) => {
+                return Ok(self.drop_intent(intent, format!("source head failed: {err}")));
+            }
+        };
+        if let (Some(want), Some(loc)) = (&item.digest, &head.location) {
+            let actual = loc
+                .hashes
+                .get("BLAKE3")
+                .or_else(|| loc.hashes.get("blake3"));
+            if let Some(actual) = actual
+                && hex::encode(actual) != *want
+            {
+                return Ok(self.drop_intent(intent, "source digest mismatch".into()));
+            }
+        }
+        let bytes = source_length(&head).unwrap_or(0);
+        let run_str = self.firing_id.to_string();
+        let date = format_date(self.now_ms);
+        let dest_key = match expand_copy(&self.dest_template, &date, &run_str, &item.src_key) {
+            Ok(key) => key,
+            Err(err) => return Ok(self.drop_intent(intent, err)),
+        };
+        let src_group = self.src_group.ok_or(IoError::Unfinished)?;
+        let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
+        let src_path = object_permission_path(
+            self.local.1,
+            src_group,
+            self.local.0,
+            &item.src_bucket,
+            &item.src_key,
+        );
+        let dest_path = object_permission_path(
+            self.local.1,
+            dest_group,
+            self.local.0,
+            &self.dest_bucket,
+            &dest_key,
+        );
+        if !self
+            .spec
+            .scope
+            .write
+            .iter()
+            .any(|p| permission_pattern_matches(p, &dest_path))
+        {
+            return Ok(self.drop_intent(
+                intent,
+                format!("copy target `{dest_path}` outside scope.write"),
+            ));
+        }
+        let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
+        let call = authorize_path(auth, &src_path, Permission::READ);
+        self.step = CopyStep::AuthSource {
+            target: CopyTarget { dest_key, bytes },
+            dest_path,
+        };
+        Ok(Next::Call(call))
+    }
+
+    fn read_authorized(
+        &mut self,
+        result: IoResult,
+        target: CopyTarget,
+        dest_path: &str,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        if !allowed(result)? {
+            return Ok(self.drop_intent(intent, "copy source read denied".into()));
+        }
+        let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
+        let call = authorize_path(auth, dest_path, Permission::WRITE);
+        self.step = CopyStep::AuthDest(target);
+        Ok(Next::Call(call))
+    }
+
+    fn write_authorized(
+        &mut self,
+        result: IoResult,
+        target: CopyTarget,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        if !allowed(result)? {
+            return Ok(self.drop_intent(intent, "copy target write denied".into()));
+        }
+        let cfg = GetConfigOperation::new(self.local.1);
+        self.step = CopyStep::Config(target);
+        Ok(Next::Call(IoCall::child(cfg)))
+    }
+
+    fn config_read(
+        &mut self,
+        result: IoResult,
+        target: CopyTarget,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        let cfg = match result.child::<RealmConfigDocument, GetConfigError>()? {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                return Ok(self.drop_intent(intent, format!("realm config unavailable: {err}")));
+            }
+        };
+        let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
+        self.quota_ceiling = cfg.quota.effective_group_ceiling(&dest_group);
+        let count = CountUsageOperation::copy_bytes(
+            self.auto.automation_id,
+            target.bytes,
+            &self.spec.scope.limits,
+        );
+        self.step = CopyStep::Count(target);
+        Ok(Next::Call(IoCall::retry(
+            count,
+            &self.auto.automation_id.to_bytes(),
+        )))
+    }
+
+    fn usage_counted(
+        &mut self,
+        result: IoResult,
+        item: CopyItem,
+        target: CopyTarget,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        if let Err(err) = result.child::<(), AutomationError>()? {
+            return Ok(self.drop_intent(intent, err.to_string()));
+        }
+        let dest_info = self.dest_info.as_ref().ok_or(IoError::Unfinished)?;
+        let hint = dest_info.distribution.as_ref().map(|d| d.hint());
+        let dest_ver = mint_version(self.ids.mint(self.now_ms), hint);
+        let planned = CopiedFile {
+            source_key: item.src_key,
+            source_version: item.src_ver,
+            dest_bucket: self.dest_bucket.clone(),
+            dest_key: target.dest_key,
+            dest_version: dest_ver,
+            bytes: target.bytes,
+        };
+        let encoded = postcard::to_allocvec(&planned)
+            .map_err(|err| AutomationError::Storage(err.to_string()))?;
+        let plan_row = (
+            AUTOMATION_RUNS_KEYSPACE,
+            copy_plan_key(self.stage_id, item.ordinal),
+            ByteView::from(encoded),
+        );
+        self.step = CopyStep::WritePlan(Box::new(planned));
+        Ok(Next::Call(IoCall::Write(vec![plan_row])))
+    }
+
     fn drop_intent(&mut self, intent: &CallIntent, msg: String) -> Next<StageOutcome> {
         let (space, key) = row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent);
         let drops = vec![
@@ -283,183 +525,17 @@ impl Operation for CopyStageOp {
         let item = self.item.clone().ok_or(IoError::Unfinished)?;
         let intent = self.intent.clone().ok_or(IoError::Unfinished)?;
         match std::mem::replace(&mut self.step, CopyStep::Begin) {
-            CopyStep::Begin => match result
-                .child::<Begun, StoreError>()?
-                .map_err(|e| AutomationError::Storage(e.detail()))?
-            {
-                Begun::Fresh => {
-                    let read = GetBucketOperation::new(item.src_bucket);
-                    self.step = CopyStep::SourceBucket;
-                    Ok(Next::Call(IoCall::child(read)))
-                }
-                Begun::Settled(reply) => {
-                    let copied: CopiedFile = serde_json::from_str(&reply)
-                        .map_err(|err| AutomationError::Storage(err.to_string()))?;
-                    Ok(Next::Done(StageOutcome::Progress(copied)))
-                }
-                Begun::Changed => Ok(Next::Done(StageOutcome::NeedsAttention(
-                    "copy arguments changed across attempts".into(),
-                    None,
-                ))),
-                Begun::Unknown(reason) => {
-                    self.step = CopyStep::ReadPlan(reason);
-                    Ok(Next::Call(IoCall::Read(vec![(
-                        AUTOMATION_RUNS_KEYSPACE,
-                        copy_plan_key(self.stage_id, item.ordinal),
-                    )])))
-                }
-            },
-            CopyStep::ReadPlan(reason) => {
-                let planned = result
-                    .value()?
-                    .and_then(|bytes| postcard::from_bytes::<CopiedFile>(&bytes).ok());
-                Ok(Next::Done(StageOutcome::NeedsAttention(reason, planned)))
+            CopyStep::Begin => self.intent_begun(result, item),
+            CopyStep::ReadPlan(reason) => Self::plan_read(result, reason),
+            CopyStep::SourceBucket => self.source_bucket_read(result, &intent),
+            CopyStep::DestBucket => self.dest_bucket_read(result, item, &intent),
+            CopyStep::Head => self.source_checked(result, &item, &intent),
+            CopyStep::AuthSource { target, dest_path } => {
+                self.read_authorized(result, target, &dest_path, &intent)
             }
-            CopyStep::SourceBucket => match result.child::<BucketInfo, GetBucketError>()? {
-                Ok(info) => {
-                    self.src_group = Some(info.group_id);
-                    let read = GetBucketOperation::new(self.dest_bucket.clone());
-                    self.step = CopyStep::DestBucket;
-                    Ok(Next::Call(IoCall::child(read)))
-                }
-                Err(err) => Ok(self.drop_intent(&intent, format!("source bucket failed: {err}"))),
-            },
-            CopyStep::DestBucket => match result.child::<BucketInfo, GetBucketError>()? {
-                Ok(info) => {
-                    self.dest_info = Some(info);
-                    let head = HeadObjectOperation::new(HeadObjectInput {
-                        bucket: item.src_bucket,
-                        key: item.src_key,
-                        version_id: Some(item.src_ver),
-                    });
-                    self.step = CopyStep::Head;
-                    Ok(Next::Call(IoCall::child(head)))
-                }
-                Err(err) => Ok(self.drop_intent(&intent, format!("dest bucket failed: {err}"))),
-            },
-            CopyStep::Head => {
-                let head = match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(head) => head,
-                    Err(err) => {
-                        return Ok(self.drop_intent(&intent, format!("source head failed: {err}")));
-                    }
-                };
-                if let (Some(want), Some(loc)) = (&item.digest, &head.location) {
-                    let actual = loc
-                        .hashes
-                        .get("BLAKE3")
-                        .or_else(|| loc.hashes.get("blake3"));
-                    if let Some(actual) = actual
-                        && hex::encode(actual) != *want
-                    {
-                        return Ok(self.drop_intent(&intent, "source digest mismatch".into()));
-                    }
-                }
-                let bytes = source_length(&head).unwrap_or(0);
-                let run_str = self.firing_id.to_string();
-                let date = format_date(self.now_ms);
-                let dest_key =
-                    match expand_copy(&self.dest_template, &date, &run_str, &item.src_key) {
-                        Ok(key) => key,
-                        Err(err) => return Ok(self.drop_intent(&intent, err)),
-                    };
-                let src_group = self.src_group.ok_or(IoError::Unfinished)?;
-                let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
-                let src_path = object_permission_path(
-                    self.local.1,
-                    src_group,
-                    self.local.0,
-                    &item.src_bucket,
-                    &item.src_key,
-                );
-                let dest_path = object_permission_path(
-                    self.local.1,
-                    dest_group,
-                    self.local.0,
-                    &self.dest_bucket,
-                    &dest_key,
-                );
-                if !self
-                    .spec
-                    .scope
-                    .write
-                    .iter()
-                    .any(|p| permission_pattern_matches(p, &dest_path))
-                {
-                    return Ok(self.drop_intent(
-                        &intent,
-                        format!("copy target `{dest_path}` outside scope.write"),
-                    ));
-                }
-                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                let call = authorize_path(auth, &src_path, Permission::READ);
-                self.step = CopyStep::AuthSource(dest_key, bytes, dest_path);
-                Ok(Next::Call(call))
-            }
-            CopyStep::AuthSource(dest_key, bytes, dest_path) => {
-                if !allowed(result)? {
-                    return Ok(self.drop_intent(&intent, "copy source read denied".into()));
-                }
-                let auth = self.auth.as_ref().ok_or(IoError::Unfinished)?;
-                let call = authorize_path(auth, &dest_path, Permission::WRITE);
-                self.step = CopyStep::AuthDest(dest_key, bytes);
-                Ok(Next::Call(call))
-            }
-            CopyStep::AuthDest(dest_key, bytes) => {
-                if !allowed(result)? {
-                    return Ok(self.drop_intent(&intent, "copy target write denied".into()));
-                }
-                let cfg = GetConfigOperation::new(self.local.1);
-                self.step = CopyStep::Config(dest_key, bytes);
-                Ok(Next::Call(IoCall::child(cfg)))
-            }
-            CopyStep::Config(dest_key, bytes) => {
-                let cfg = match result.child::<RealmConfigDocument, GetConfigError>()? {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        return Ok(
-                            self.drop_intent(&intent, format!("realm config unavailable: {err}"))
-                        );
-                    }
-                };
-                let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
-                self.quota_ceiling = cfg.quota.effective_group_ceiling(&dest_group);
-                let count = CountUsageOperation::copy_bytes(
-                    self.auto.automation_id,
-                    bytes,
-                    &self.spec.scope.limits,
-                );
-                self.step = CopyStep::Count(dest_key, bytes);
-                Ok(Next::Call(IoCall::retry(
-                    count,
-                    &self.auto.automation_id.to_bytes(),
-                )))
-            }
-            CopyStep::Count(dest_key, bytes) => {
-                if let Err(err) = result.child::<(), AutomationError>()? {
-                    return Ok(self.drop_intent(&intent, err.to_string()));
-                }
-                let dest_info = self.dest_info.as_ref().ok_or(IoError::Unfinished)?;
-                let hint = dest_info.distribution.as_ref().map(|d| d.hint());
-                let dest_ver = mint_version(self.ids.mint(self.now_ms), hint);
-                let planned = CopiedFile {
-                    source_key: item.src_key,
-                    source_version: item.src_ver,
-                    dest_bucket: self.dest_bucket.clone(),
-                    dest_key,
-                    dest_version: dest_ver,
-                    bytes,
-                };
-                let encoded = postcard::to_allocvec(&planned)
-                    .map_err(|err| AutomationError::Storage(err.to_string()))?;
-                let plan_row = (
-                    AUTOMATION_RUNS_KEYSPACE,
-                    copy_plan_key(self.stage_id, item.ordinal),
-                    ByteView::from(encoded),
-                );
-                self.step = CopyStep::WritePlan(Box::new(planned));
-                Ok(Next::Call(IoCall::Write(vec![plan_row])))
-            }
+            CopyStep::AuthDest(target) => self.write_authorized(result, target, &intent),
+            CopyStep::Config(target) => self.config_read(result, target, &intent),
+            CopyStep::Count(target) => self.usage_counted(result, item, target, &intent),
             CopyStep::WritePlan(planned) => {
                 result.done()?;
                 let auth = self.auth.clone().ok_or(IoError::Unfinished)?;
