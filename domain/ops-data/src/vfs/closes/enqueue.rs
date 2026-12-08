@@ -226,6 +226,119 @@ impl EnqueueCloseOperation {
             Err(error) => self.fail_or_cleanup(error),
         }
     }
+
+    /// Collects one base range read for the draft.
+    fn collect_base(&mut self, result: IoResult) -> EnqueueTurn {
+        let Some(range) = self.pending_base.first().copied() else {
+            return self.fail_or_cleanup(VfsError::Conflict);
+        };
+        match collect_call(result, range.length) {
+            Ok(Some(call)) => self.call(EnqueueStep::CollectBase, call),
+            Ok(None) => self.fail_or_cleanup(VfsError::StaleHandle),
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+
+    /// Fills the draft with one collected base range.
+    fn fill_draft(&mut self, result: IoResult) -> EnqueueTurn {
+        match collected(result) {
+            Ok(data) => {
+                let range = self.pending_base.remove(0);
+                if data.len() as u64 != range.length {
+                    return self.fail_or_cleanup(VfsError::StaleHandle);
+                }
+                let Some((_, _, stage_id, generation)) = self.draft else {
+                    return Err(VfsError::Conflict);
+                };
+                let fill = VfsEffect::FillCheckpoint {
+                    stage_id,
+                    generation,
+                    offset: range.offset,
+                    data,
+                };
+                self.call(EnqueueStep::FillDraft, vfs_call(fill))
+            }
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+
+    /// Continues the draft once a base range is filled.
+    fn continue_draft(&mut self, result: IoResult) -> EnqueueTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::Done) => self.step_draft(),
+            Ok(other) => self.fail_or_cleanup(unexpected(&other)),
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+
+    /// Promotes the sealed draft to a durable checkpoint.
+    fn promote_draft(&mut self, result: IoResult) -> EnqueueTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointWritten { size, .. }) => {
+                self.sealed_size = size;
+                let Some((scope, instance_id, stage_id, generation)) = self.draft.clone() else {
+                    return Err(VfsError::Conflict);
+                };
+                let promote = VfsEffect::PromoteCheckpoint {
+                    scope,
+                    instance_id,
+                    stage_id,
+                    generation,
+                    old_generation: None,
+                };
+                self.call(EnqueueStep::PromoteDraft, vfs_call(promote))
+            }
+            Ok(other) => self.fail_or_cleanup(unexpected(&other)),
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+
+    /// Records the promoted checkpoint on the close and inserts the row.
+    fn keep_sealed(&mut self, result: IoResult) -> EnqueueTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::Done) => {
+                let Some((_, _, stage_id, generation)) = self.draft.take() else {
+                    return Err(VfsError::Conflict);
+                };
+                let base = self.publish_base.clone().ok_or(VfsError::Conflict)?;
+                let handle_id = self.summary.as_ref().and_then(|summary| summary.handle_id);
+                self.record.sealed_checkpoint = Some(SealedClose {
+                    stage_id,
+                    generation,
+                    logical_size: self.sealed_size,
+                    base,
+                    handle_id,
+                });
+                self.insert_record()
+            }
+            Ok(other) => self.fail_or_cleanup(unexpected(&other)),
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+
+    /// Releases the held permit and arms the drain once the row is synced.
+    fn release_permit(&mut self, result: IoResult) -> EnqueueTurn {
+        result.done()?;
+        let mut calls = self.held.release();
+        calls.push(arm_drain_call());
+        Ok(Next::Then {
+            output: self.inserted,
+            calls,
+        })
+    }
+
+    /// Removes the aborted draft before returning the failure.
+    fn remove_draft(&mut self, result: IoResult) -> EnqueueTurn {
+        log_cleanup(result, false, "enqueue_abort")?;
+        if let Some((_, _, stage_id, generation)) = self.draft.take() {
+            let remove = VfsEffect::RemoveCheckpoint {
+                stage_id,
+                generation,
+            };
+            return self.call(EnqueueStep::CleanupRemove, vfs_call(remove));
+        }
+        Err(self.failure.take().unwrap_or(VfsError::Conflict))
+    }
 }
 
 impl EnqueueCloseOperation {
@@ -302,103 +415,18 @@ impl Operation for EnqueueCloseOperation {
             EnqueueStep::LookupInstance => self.refresh_record(result),
             EnqueueStep::BeginDraft => self.plan_draft(result),
             EnqueueStep::AuthorizeBase => self.grant_base(result),
-            EnqueueStep::ReadBase => {
-                let Some(range) = self.pending_base.first().copied() else {
-                    return self.fail_or_cleanup(VfsError::Conflict);
-                };
-                match collect_call(result, range.length) {
-                    Ok(Some(call)) => self.call(EnqueueStep::CollectBase, call),
-                    Ok(None) => self.fail_or_cleanup(VfsError::StaleHandle),
-                    Err(error) => self.fail_or_cleanup(error),
-                }
-            }
-            EnqueueStep::CollectBase => match collected(result) {
-                Ok(data) => {
-                    let range = self.pending_base.remove(0);
-                    if data.len() as u64 != range.length {
-                        return self.fail_or_cleanup(VfsError::StaleHandle);
-                    }
-                    let Some((_, _, stage_id, generation)) = self.draft else {
-                        return Err(VfsError::Conflict);
-                    };
-                    let fill = VfsEffect::FillCheckpoint {
-                        stage_id,
-                        generation,
-                        offset: range.offset,
-                        data,
-                    };
-                    self.call(EnqueueStep::FillDraft, vfs_call(fill))
-                }
-                Err(error) => self.fail_or_cleanup(error),
-            },
-            EnqueueStep::FillDraft => match vfs_event(result) {
-                Ok(VfsEvent::Done) => self.step_draft(),
-                Ok(other) => self.fail_or_cleanup(unexpected(&other)),
-                Err(error) => self.fail_or_cleanup(error),
-            },
-            EnqueueStep::SealDraft => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointWritten { size, .. }) => {
-                    self.sealed_size = size;
-                    let Some((scope, instance_id, stage_id, generation)) = self.draft.clone()
-                    else {
-                        return Err(VfsError::Conflict);
-                    };
-                    let promote = VfsEffect::PromoteCheckpoint {
-                        scope,
-                        instance_id,
-                        stage_id,
-                        generation,
-                        old_generation: None,
-                    };
-                    self.call(EnqueueStep::PromoteDraft, vfs_call(promote))
-                }
-                Ok(other) => self.fail_or_cleanup(unexpected(&other)),
-                Err(error) => self.fail_or_cleanup(error),
-            },
-            EnqueueStep::PromoteDraft => match vfs_event(result) {
-                Ok(VfsEvent::Done) => {
-                    let Some((_, _, stage_id, generation)) = self.draft.take() else {
-                        return Err(VfsError::Conflict);
-                    };
-                    let base = self.publish_base.clone().ok_or(VfsError::Conflict)?;
-                    let handle_id = self.summary.as_ref().and_then(|summary| summary.handle_id);
-                    self.record.sealed_checkpoint = Some(SealedClose {
-                        stage_id,
-                        generation,
-                        logical_size: self.sealed_size,
-                        base,
-                        handle_id,
-                    });
-                    self.insert_record()
-                }
-                Ok(other) => self.fail_or_cleanup(unexpected(&other)),
-                Err(error) => self.fail_or_cleanup(error),
-            },
+            EnqueueStep::ReadBase => self.collect_base(result),
+            EnqueueStep::CollectBase => self.fill_draft(result),
+            EnqueueStep::FillDraft => self.continue_draft(result),
+            EnqueueStep::SealDraft => self.promote_draft(result),
+            EnqueueStep::PromoteDraft => self.keep_sealed(result),
             EnqueueStep::Insert => {
                 self.inserted = result.child::<bool, VfsError>()??;
                 // Sync even when Insert saw an existing row so handoff never completes unsynced.
                 self.call(EnqueueStep::Sync, IoCall::Sync)
             }
-            EnqueueStep::Sync => {
-                result.done()?;
-                let mut calls = self.held.release();
-                calls.push(arm_drain_call());
-                Ok(Next::Then {
-                    output: self.inserted,
-                    calls,
-                })
-            }
-            EnqueueStep::CleanupAbort => {
-                log_cleanup(result, false, "enqueue_abort")?;
-                if let Some((_, _, stage_id, generation)) = self.draft.take() {
-                    let remove = VfsEffect::RemoveCheckpoint {
-                        stage_id,
-                        generation,
-                    };
-                    return self.call(EnqueueStep::CleanupRemove, vfs_call(remove));
-                }
-                Err(self.failure.take().unwrap_or(VfsError::Conflict))
-            }
+            EnqueueStep::Sync => self.release_permit(result),
+            EnqueueStep::CleanupAbort => self.remove_draft(result),
             EnqueueStep::CleanupRemove => {
                 log_cleanup(result, false, "enqueue_remove")?;
                 Err(self.failure.take().unwrap_or(VfsError::Conflict))
