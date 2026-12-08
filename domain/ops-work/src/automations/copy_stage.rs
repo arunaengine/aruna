@@ -154,7 +154,10 @@ enum CopyStep {
     Settle(Box<CopiedFile>),
     CleanPlan(Box<CopiedFile>),
     Drop(String),
-    MarkUnknown(String, Box<CopiedFile>),
+    MarkUnknown {
+        reason: String,
+        planned: Box<CopiedFile>,
+    },
 }
 
 /// Destination key expanded from the template and the source length in bytes.
@@ -473,6 +476,110 @@ impl CopyStageOp {
         Ok(Next::Call(IoCall::Write(vec![plan_row])))
     }
 
+    fn plan_written(
+        &mut self,
+        result: IoResult,
+        item: CopyItem,
+        planned: Box<CopiedFile>,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        result.done()?;
+        let auth = self.auth.clone().ok_or(IoError::Unfinished)?;
+        let src_group = self.src_group.ok_or(IoError::Unfinished)?;
+        let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
+        let allow_down = self.allow_downgrade && self.spec.scope.allow_downgrade;
+        let dest_ver = planned.dest_version;
+        let input = CopyObjectInput {
+            source_bucket: item.src_bucket,
+            source_key: item.src_key,
+            source_version_id: Some(item.src_ver),
+            source_group_id: src_group,
+            source_auth_context: auth.clone(),
+            dest_bucket: self.dest_bucket.clone(),
+            dest_key: planned.dest_key.clone(),
+            user_id: auth.user_id,
+            group_id: dest_group,
+            realm_id: self.local.1,
+            node_id: self.local.0,
+            quota_ceiling: self.quota_ceiling,
+            conditions: CopySourceConditions::default(),
+            metadata: None,
+            restrictions: auth.path_restrictions,
+            references: CopyReferences::Preserve,
+            job_id: Some(self.firing_id),
+        };
+        let op = CopyObjectOperation::new(input, NodeRouting::default())
+            .at_version(dest_ver)
+            .allow_downgrade(allow_down);
+        self.step = CopyStep::Copy(planned);
+        Ok(Next::Call(IoCall::child(op)))
+    }
+
+    fn copy_finished(
+        &mut self,
+        result: IoResult,
+        planned: Box<CopiedFile>,
+        intent: &CallIntent,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        match result.child::<CopyResultData, CopyObjectError>()? {
+            Ok(res) => {
+                let copied = CopiedFile {
+                    source_key: planned.source_key,
+                    source_version: planned.source_version,
+                    dest_bucket: planned.dest_bucket,
+                    dest_key: planned.dest_key,
+                    dest_version: res.version_id,
+                    bytes: res.size.max(planned.bytes),
+                };
+                let reply = serde_json::to_string(&copied)
+                    .map_err(|e| AutomationError::Storage(e.to_string()))?;
+                let row = settled_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent, reply)
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
+                self.step = CopyStep::Settle(Box::new(copied));
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+            Err(
+                err @ (CopyObjectError::EncryptionDowngrade
+                | CopyObjectError::PreconditionFailed
+                | CopyObjectError::Put(
+                    PutObjectError::QuotaExceeded { .. }
+                    | PutObjectError::Distribution(_)
+                    | PutObjectError::PolicyError(_)
+                    | PutObjectError::PolicyGate(_),
+                )
+                | CopyObjectError::Get(
+                    GetObjectError::DeleteMarker
+                    | GetObjectError::NoSuchKey
+                    | GetObjectError::NoSuchVersion,
+                )),
+            ) => Ok(self.drop_intent(intent, err.to_string())),
+            Err(err) => {
+                let msg = err.to_string();
+                let row = unknown_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent, &msg)
+                    .map_err(|e| AutomationError::Storage(e.detail()))?;
+                self.step = CopyStep::MarkUnknown {
+                    reason: msg,
+                    planned,
+                };
+                Ok(Next::Call(IoCall::Write(vec![row])))
+            }
+        }
+    }
+
+    fn intent_settled(
+        &mut self,
+        result: IoResult,
+        ordinal: u32,
+        copied: Box<CopiedFile>,
+    ) -> Result<Next<StageOutcome>, AutomationError> {
+        result.done()?;
+        let key = (
+            AUTOMATION_RUNS_KEYSPACE,
+            copy_plan_key(self.stage_id, ordinal).to_vec(),
+        );
+        self.step = CopyStep::CleanPlan(copied);
+        Ok(Next::Call(delete_call(vec![key])))
+    }
+
     fn drop_intent(&mut self, intent: &CallIntent, msg: String) -> Next<StageOutcome> {
         let (space, key) = row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent);
         let drops = vec![
@@ -536,89 +643,9 @@ impl Operation for CopyStageOp {
             CopyStep::AuthDest(target) => self.write_authorized(result, target, &intent),
             CopyStep::Config(target) => self.config_read(result, target, &intent),
             CopyStep::Count(target) => self.usage_counted(result, item, target, &intent),
-            CopyStep::WritePlan(planned) => {
-                result.done()?;
-                let auth = self.auth.clone().ok_or(IoError::Unfinished)?;
-                let src_group = self.src_group.ok_or(IoError::Unfinished)?;
-                let dest_group = self.dest_info.as_ref().ok_or(IoError::Unfinished)?.group_id;
-                let allow_down = self.allow_downgrade && self.spec.scope.allow_downgrade;
-                let dest_ver = planned.dest_version;
-                let input = CopyObjectInput {
-                    source_bucket: item.src_bucket,
-                    source_key: item.src_key,
-                    source_version_id: Some(item.src_ver),
-                    source_group_id: src_group,
-                    source_auth_context: auth.clone(),
-                    dest_bucket: self.dest_bucket.clone(),
-                    dest_key: planned.dest_key.clone(),
-                    user_id: auth.user_id,
-                    group_id: dest_group,
-                    realm_id: self.local.1,
-                    node_id: self.local.0,
-                    quota_ceiling: self.quota_ceiling,
-                    conditions: CopySourceConditions::default(),
-                    metadata: None,
-                    restrictions: auth.path_restrictions,
-                    references: CopyReferences::Preserve,
-                    job_id: Some(self.firing_id),
-                };
-                let op = CopyObjectOperation::new(input, NodeRouting::default())
-                    .at_version(dest_ver)
-                    .allow_downgrade(allow_down);
-                self.step = CopyStep::Copy(planned);
-                Ok(Next::Call(IoCall::child(op)))
-            }
-            CopyStep::Copy(planned) => match result.child::<CopyResultData, CopyObjectError>()? {
-                Ok(res) => {
-                    let copied = CopiedFile {
-                        source_key: planned.source_key,
-                        source_version: planned.source_version,
-                        dest_bucket: planned.dest_bucket,
-                        dest_key: planned.dest_key,
-                        dest_version: res.version_id,
-                        bytes: res.size.max(planned.bytes),
-                    };
-                    let reply = serde_json::to_string(&copied)
-                        .map_err(|e| AutomationError::Storage(e.to_string()))?;
-                    let row =
-                        settled_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &intent, reply)
-                            .map_err(|e| AutomationError::Storage(e.detail()))?;
-                    self.step = CopyStep::Settle(Box::new(copied));
-                    Ok(Next::Call(IoCall::Write(vec![row])))
-                }
-                Err(
-                    err @ (CopyObjectError::EncryptionDowngrade
-                    | CopyObjectError::PreconditionFailed
-                    | CopyObjectError::Put(
-                        PutObjectError::QuotaExceeded { .. }
-                        | PutObjectError::Distribution(_)
-                        | PutObjectError::PolicyError(_)
-                        | PutObjectError::PolicyGate(_),
-                    )
-                    | CopyObjectError::Get(
-                        GetObjectError::DeleteMarker
-                        | GetObjectError::NoSuchKey
-                        | GetObjectError::NoSuchVersion,
-                    )),
-                ) => Ok(self.drop_intent(&intent, err.to_string())),
-                Err(err) => {
-                    let msg = err.to_string();
-                    let row =
-                        unknown_row_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, &intent, &msg)
-                            .map_err(|e| AutomationError::Storage(e.detail()))?;
-                    self.step = CopyStep::MarkUnknown(msg, planned);
-                    Ok(Next::Call(IoCall::Write(vec![row])))
-                }
-            },
-            CopyStep::Settle(copied) => {
-                result.done()?;
-                let key = (
-                    AUTOMATION_RUNS_KEYSPACE,
-                    copy_plan_key(self.stage_id, item.ordinal).to_vec(),
-                );
-                self.step = CopyStep::CleanPlan(copied);
-                Ok(Next::Call(delete_call(vec![key])))
-            }
+            CopyStep::WritePlan(planned) => self.plan_written(result, item, planned),
+            CopyStep::Copy(planned) => self.copy_finished(result, planned, &intent),
+            CopyStep::Settle(copied) => self.intent_settled(result, item.ordinal, copied),
             CopyStep::CleanPlan(copied) => {
                 result.done()?;
                 Ok(Next::Done(StageOutcome::Progress(*copied)))
@@ -627,10 +654,10 @@ impl Operation for CopyStageOp {
                 result.done()?;
                 Ok(Next::Done(StageOutcome::Failed(msg)))
             }
-            CopyStep::MarkUnknown(msg, planned) => {
+            CopyStep::MarkUnknown { reason, planned } => {
                 result.done()?;
                 Ok(Next::Done(StageOutcome::NeedsAttention(
-                    msg,
+                    reason,
                     Some(*planned),
                 )))
             }
