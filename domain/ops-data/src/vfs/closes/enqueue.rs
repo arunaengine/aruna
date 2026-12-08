@@ -24,26 +24,6 @@ use crate::vfs::io::{
 use crate::vfs::policy::{VfsAccess, VfsGrant, VfsRequest, authorize_call, grant_of};
 use crate::vfs::{VfsError, record_of, state_read, unexpected, vfs_call, vfs_event};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EnqueueStep {
-    ReadBoot,
-    Permit,
-    LookupInstance,
-    BeginDraft,
-    AuthorizeBase,
-    ReadBase,
-    CollectBase,
-    FillDraft,
-    SealDraft,
-    PromoteDraft,
-    Insert,
-    Sync,
-    CleanupAbort,
-    CleanupRemove,
-}
-
-type EnqueueTurn = Result<Next<bool>, VfsError>;
-
 /// Durably enqueues a pending SMB close unless one for `(scope, open_id)` already exists,
 /// refreshing effective delete disposition and sealing any dirty volatile SMB overlay into an
 /// immutable checkpoint first. Always waits for a successful `IoCall::Sync` before returning.
@@ -83,6 +63,56 @@ impl EnqueueCloseOperation {
             inserted: false,
             failure: None,
         }
+    }
+}
+
+impl Operation for EnqueueCloseOperation {
+    type Output = bool;
+    type Error = VfsError;
+
+    fn first(&mut self) -> EnqueueTurn {
+        let row_key = VfsKey::PendingClose(self.record.scope.clone(), self.record.open_id);
+        self.call(EnqueueStep::ReadBoot, state_read(&[row_key, VfsKey::Boot])?)
+    }
+
+    fn next(&mut self, result: IoResult) -> EnqueueTurn {
+        match self.step {
+            EnqueueStep::ReadBoot => self.check_existing(result),
+            EnqueueStep::Permit => self.lookup_instance(result),
+            EnqueueStep::LookupInstance => self.refresh_record(result),
+            EnqueueStep::BeginDraft => self.plan_draft(result),
+            EnqueueStep::AuthorizeBase => self.grant_base(result),
+            EnqueueStep::ReadBase => self.collect_base(result),
+            EnqueueStep::CollectBase => self.fill_draft(result),
+            EnqueueStep::FillDraft => self.continue_draft(result),
+            EnqueueStep::SealDraft => self.promote_draft(result),
+            EnqueueStep::PromoteDraft => self.keep_sealed(result),
+            EnqueueStep::Insert => {
+                self.inserted = result.child::<bool, VfsError>()??;
+                // Sync even when Insert saw an existing row so handoff never completes unsynced.
+                self.call(EnqueueStep::Sync, IoCall::Sync)
+            }
+            EnqueueStep::Sync => self.release_permit(result),
+            EnqueueStep::CleanupAbort => self.remove_draft(result),
+            EnqueueStep::CleanupRemove => {
+                log_cleanup(result, false, "enqueue_remove")?;
+                Err(self.failure.take().unwrap_or(VfsError::Conflict))
+            }
+        }
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        let mut calls = abort_draft(&mut self.draft);
+        calls.extend(self.held.release());
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
     }
 }
 
@@ -339,9 +369,7 @@ impl EnqueueCloseOperation {
         }
         Err(self.failure.take().unwrap_or(VfsError::Conflict))
     }
-}
 
-impl EnqueueCloseOperation {
     fn call(&mut self, step: EnqueueStep, call: IoCall) -> EnqueueTurn {
         self.step = step;
         Ok(Next::Call(call))
@@ -399,55 +427,25 @@ impl EnqueueCloseOperation {
     }
 }
 
-impl Operation for EnqueueCloseOperation {
-    type Output = bool;
-    type Error = VfsError;
-
-    fn first(&mut self) -> EnqueueTurn {
-        let row_key = VfsKey::PendingClose(self.record.scope.clone(), self.record.open_id);
-        self.call(EnqueueStep::ReadBoot, state_read(&[row_key, VfsKey::Boot])?)
-    }
-
-    fn next(&mut self, result: IoResult) -> EnqueueTurn {
-        match self.step {
-            EnqueueStep::ReadBoot => self.check_existing(result),
-            EnqueueStep::Permit => self.lookup_instance(result),
-            EnqueueStep::LookupInstance => self.refresh_record(result),
-            EnqueueStep::BeginDraft => self.plan_draft(result),
-            EnqueueStep::AuthorizeBase => self.grant_base(result),
-            EnqueueStep::ReadBase => self.collect_base(result),
-            EnqueueStep::CollectBase => self.fill_draft(result),
-            EnqueueStep::FillDraft => self.continue_draft(result),
-            EnqueueStep::SealDraft => self.promote_draft(result),
-            EnqueueStep::PromoteDraft => self.keep_sealed(result),
-            EnqueueStep::Insert => {
-                self.inserted = result.child::<bool, VfsError>()??;
-                // Sync even when Insert saw an existing row so handoff never completes unsynced.
-                self.call(EnqueueStep::Sync, IoCall::Sync)
-            }
-            EnqueueStep::Sync => self.release_permit(result),
-            EnqueueStep::CleanupAbort => self.remove_draft(result),
-            EnqueueStep::CleanupRemove => {
-                log_cleanup(result, false, "enqueue_remove")?;
-                Err(self.failure.take().unwrap_or(VfsError::Conflict))
-            }
-        }
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        let mut calls = abort_draft(&mut self.draft);
-        calls.extend(self.held.release());
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnqueueStep {
+    ReadBoot,
+    Permit,
+    LookupInstance,
+    BeginDraft,
+    AuthorizeBase,
+    ReadBase,
+    CollectBase,
+    FillDraft,
+    SealDraft,
+    PromoteDraft,
+    Insert,
+    Sync,
+    CleanupAbort,
+    CleanupRemove,
 }
+
+type EnqueueTurn = Result<Next<bool>, VfsError>;
 
 /// True when enqueue must seal dirty volatile bytes so they survive a restart even if another
 /// open later cancels a live instance delete disposition.
