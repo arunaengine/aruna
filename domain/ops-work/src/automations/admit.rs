@@ -28,46 +28,6 @@ use super::{
     firing_row, pinned_retry_after, plan_cursor_transition,
 };
 
-/// Writes a newly created firing along with its active-set (when active) and firing-id index rows.
-pub(crate) fn new_firing_rows(
-    firing: &Firing,
-) -> Result<Vec<(KeySpace, Key, Value)>, AutomationError> {
-    let auto_bytes = ByteView::from(firing.automation_id.to_bytes().to_vec());
-    let mut rows = vec![
-        firing_row(firing)?,
-        (
-            AUTOMATION_RUNS_KEYSPACE,
-            index_key(firing.firing_id),
-            auto_bytes.clone(),
-        ),
-    ];
-    if firing.state.is_active() {
-        rows.push((
-            AUTOMATION_RUNS_KEYSPACE,
-            active_key(firing.firing_id),
-            auto_bytes,
-        ));
-    }
-    Ok(rows)
-}
-
-fn replay_value(firing_id: Ulid, now_ms: u64) -> Value {
-    let mut bytes = Vec::with_capacity(24);
-    bytes.extend_from_slice(&firing_id.to_bytes());
-    bytes.extend_from_slice(&now_ms.to_be_bytes());
-    ByteView::from(bytes)
-}
-
-pub(crate) fn parse_replay(bytes: &[u8]) -> Option<(Ulid, u64)> {
-    let firing_id = decode_ulid(bytes.get(..16)?)?;
-    let at_ms = bytes
-        .get(16..24)
-        .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
-        .map(u64::from_be_bytes)
-        .unwrap_or(0);
-    Some((firing_id, at_ms))
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AdmitSource {
     Manual,
@@ -91,139 +51,6 @@ pub(crate) enum AdmitOutcome {
     ChainDepth,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WriteOutcome {
-    Created,
-    Skipped,
-    Idle(IdleOutcome),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IdleOutcome {
-    AlreadySeen,
-    Unmatched,
-}
-
-fn matches_trigger(
-    auto: &Automation,
-    payload: &TriggerPayload,
-    actor: Option<UserId>,
-    applet: Option<&Applet>,
-) -> bool {
-    if auto.account.is_some() && actor == auto.account {
-        return false;
-    }
-    match payload {
-        TriggerPayload::Manual { .. } => auto
-            .spec
-            .triggers
-            .iter()
-            .any(|trigger| matches!(trigger, Trigger::Manual { .. })),
-        TriggerPayload::Schedule { .. } => auto.spec.has_schedules(),
-        TriggerPayload::DataUploaded { bucket, key, .. } => {
-            let file = key.rsplit('/').next().unwrap_or(key);
-            auto.spec.triggers.iter().any(|trigger| match trigger {
-                Trigger::DataUploaded {
-                    bucket: trigger_bucket,
-                    prefix,
-                    pattern,
-                } => {
-                    bucket == trigger_bucket
-                        && key.starts_with(prefix)
-                        && pattern.as_deref().is_none_or(|glob| glob_match(glob, file))
-                }
-                _ => false,
-            })
-        }
-        TriggerPayload::AppletSubmission { applet_id, .. } => {
-            let linked = applet.is_some_and(|record| {
-                record.lifecycle != AppletLifecycle::TakenDown
-                    && record.group_id == auto.group_id
-                    && record.automations.contains(&auto.automation_id)
-            });
-            auto.spec.triggers.iter().any(|trigger| match trigger {
-                Trigger::AppletSubmission {
-                    applet_id: Some(target_id),
-                } => target_id == applet_id,
-                Trigger::AppletSubmission { applet_id: None } => linked,
-                _ => false,
-            })
-        }
-        TriggerPayload::RunFinished {
-            workflow_id,
-            status,
-            applet_id,
-            ..
-        } => auto.spec.triggers.iter().any(|trigger| match trigger {
-            Trigger::RunFinished {
-                workflow_id: target_workflow,
-                status: want_status,
-                applet_id: want_applet,
-            } => {
-                target_workflow == workflow_id
-                    && want_status.is_none_or(|wanted| wanted == *status)
-                    && want_applet.is_none_or(|wanted| Some(wanted) == *applet_id)
-            }
-            _ => false,
-        }),
-    }
-}
-
-fn is_outside_submission(payload: &TriggerPayload, applet: Option<&Applet>) -> bool {
-    if payload.outside_input() {
-        return true;
-    }
-    matches!(payload, TriggerPayload::AppletSubmission { .. })
-        && applet.is_some_and(|record| record.access == Access::Public || record.guests.is_some())
-}
-
-fn limit_check(kind: ConditionCheckKind, text: String, why: String) -> ConditionCheck {
-    ConditionCheck {
-        kind,
-        text,
-        held: false,
-        why,
-    }
-}
-
-fn missed_reason(missed_count: u64, first_ms: u64, last_ms: u64) -> String {
-    if missed_count == 1 {
-        "Missed scheduled start while the node was unavailable.".into()
-    } else {
-        format!(
-            "Missed {missed_count} scheduled starts between {} and {} while the node was unavailable.",
-            crate::rfc3339(first_ms),
-            crate::rfc3339(last_ms)
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum AdmitStep {
-    Read,
-    LoadExisting,
-    Active(ActiveScan),
-    Write {
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-        deletes: Vec<(KeySpace, Key)>,
-    },
-    DropRows {
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-    },
-}
-
-/// Admission plan held while the active-firing index is paged to count this automation's slots.
-#[derive(Clone, Debug, PartialEq)]
-struct ActiveScan {
-    auto: Box<Automation>,
-    counters: Vec<(Key, u64)>,
-    checks: Vec<ConditionCheck>,
-    schedule_sync: Option<ScheduleSync>,
-    active_count: u32,
-}
-
 /// Atomically verifies lifecycle, triggers, outside-input approval, dedup/replay state,
 /// conditions, chain depth, rate counters, active slots and schedule cursors in one transaction.
 #[derive(Clone, Debug, PartialEq)]
@@ -236,29 +63,6 @@ pub(crate) struct AdmitFiringOp {
     window_ms: u64,
     rate_keys: (Key, Key),
     step: AdmitStep,
-}
-
-fn require_active(auto: &Automation) -> Result<(), AutomationError> {
-    if auto.lifecycle != Lifecycle::Active {
-        return Err(AutomationError::Conflict(
-            "automation must be active to start".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn rate_keys_for(auto_id: Ulid, window_ms: u64) -> (Key, Key) {
-    let hour = counter_key(
-        auto_id,
-        CounterKind::Firings,
-        (Window::Hour, Window::Hour.start(window_ms)),
-    );
-    let day = counter_key(
-        auto_id,
-        CounterKind::Firings,
-        (Window::Day, Window::Day.start(window_ms)),
-    );
-    (hour, day)
 }
 
 impl AdmitFiringOp {
@@ -845,4 +649,200 @@ impl AdmitFiringOp {
         }
         Self::finish_write(firing, outcome)
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AdmitStep {
+    Read,
+    LoadExisting,
+    Active(ActiveScan),
+    Write {
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+        deletes: Vec<(KeySpace, Key)>,
+    },
+    DropRows {
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+    },
+}
+
+/// Admission plan held while the active-firing index is paged to count this automation's slots.
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveScan {
+    auto: Box<Automation>,
+    counters: Vec<(Key, u64)>,
+    checks: Vec<ConditionCheck>,
+    schedule_sync: Option<ScheduleSync>,
+    active_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteOutcome {
+    Created,
+    Skipped,
+    Idle(IdleOutcome),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleOutcome {
+    AlreadySeen,
+    Unmatched,
+}
+
+/// Writes a newly created firing along with its active-set (when active) and firing-id index rows.
+pub(crate) fn new_firing_rows(
+    firing: &Firing,
+) -> Result<Vec<(KeySpace, Key, Value)>, AutomationError> {
+    let auto_bytes = ByteView::from(firing.automation_id.to_bytes().to_vec());
+    let mut rows = vec![
+        firing_row(firing)?,
+        (
+            AUTOMATION_RUNS_KEYSPACE,
+            index_key(firing.firing_id),
+            auto_bytes.clone(),
+        ),
+    ];
+    if firing.state.is_active() {
+        rows.push((
+            AUTOMATION_RUNS_KEYSPACE,
+            active_key(firing.firing_id),
+            auto_bytes,
+        ));
+    }
+    Ok(rows)
+}
+
+fn replay_value(firing_id: Ulid, now_ms: u64) -> Value {
+    let mut bytes = Vec::with_capacity(24);
+    bytes.extend_from_slice(&firing_id.to_bytes());
+    bytes.extend_from_slice(&now_ms.to_be_bytes());
+    ByteView::from(bytes)
+}
+
+pub(crate) fn parse_replay(bytes: &[u8]) -> Option<(Ulid, u64)> {
+    let firing_id = decode_ulid(bytes.get(..16)?)?;
+    let at_ms = bytes
+        .get(16..24)
+        .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+        .map(u64::from_be_bytes)
+        .unwrap_or(0);
+    Some((firing_id, at_ms))
+}
+
+fn matches_trigger(
+    auto: &Automation,
+    payload: &TriggerPayload,
+    actor: Option<UserId>,
+    applet: Option<&Applet>,
+) -> bool {
+    if auto.account.is_some() && actor == auto.account {
+        return false;
+    }
+    match payload {
+        TriggerPayload::Manual { .. } => auto
+            .spec
+            .triggers
+            .iter()
+            .any(|trigger| matches!(trigger, Trigger::Manual { .. })),
+        TriggerPayload::Schedule { .. } => auto.spec.has_schedules(),
+        TriggerPayload::DataUploaded { bucket, key, .. } => {
+            let file = key.rsplit('/').next().unwrap_or(key);
+            auto.spec.triggers.iter().any(|trigger| match trigger {
+                Trigger::DataUploaded {
+                    bucket: trigger_bucket,
+                    prefix,
+                    pattern,
+                } => {
+                    bucket == trigger_bucket
+                        && key.starts_with(prefix)
+                        && pattern.as_deref().is_none_or(|glob| glob_match(glob, file))
+                }
+                _ => false,
+            })
+        }
+        TriggerPayload::AppletSubmission { applet_id, .. } => {
+            let linked = applet.is_some_and(|record| {
+                record.lifecycle != AppletLifecycle::TakenDown
+                    && record.group_id == auto.group_id
+                    && record.automations.contains(&auto.automation_id)
+            });
+            auto.spec.triggers.iter().any(|trigger| match trigger {
+                Trigger::AppletSubmission {
+                    applet_id: Some(target_id),
+                } => target_id == applet_id,
+                Trigger::AppletSubmission { applet_id: None } => linked,
+                _ => false,
+            })
+        }
+        TriggerPayload::RunFinished {
+            workflow_id,
+            status,
+            applet_id,
+            ..
+        } => auto.spec.triggers.iter().any(|trigger| match trigger {
+            Trigger::RunFinished {
+                workflow_id: target_workflow,
+                status: want_status,
+                applet_id: want_applet,
+            } => {
+                target_workflow == workflow_id
+                    && want_status.is_none_or(|wanted| wanted == *status)
+                    && want_applet.is_none_or(|wanted| Some(wanted) == *applet_id)
+            }
+            _ => false,
+        }),
+    }
+}
+
+fn is_outside_submission(payload: &TriggerPayload, applet: Option<&Applet>) -> bool {
+    if payload.outside_input() {
+        return true;
+    }
+    matches!(payload, TriggerPayload::AppletSubmission { .. })
+        && applet.is_some_and(|record| record.access == Access::Public || record.guests.is_some())
+}
+
+fn limit_check(kind: ConditionCheckKind, text: String, why: String) -> ConditionCheck {
+    ConditionCheck {
+        kind,
+        text,
+        held: false,
+        why,
+    }
+}
+
+fn missed_reason(missed_count: u64, first_ms: u64, last_ms: u64) -> String {
+    if missed_count == 1 {
+        "Missed scheduled start while the node was unavailable.".into()
+    } else {
+        format!(
+            "Missed {missed_count} scheduled starts between {} and {} while the node was unavailable.",
+            crate::rfc3339(first_ms),
+            crate::rfc3339(last_ms)
+        )
+    }
+}
+
+fn require_active(auto: &Automation) -> Result<(), AutomationError> {
+    if auto.lifecycle != Lifecycle::Active {
+        return Err(AutomationError::Conflict(
+            "automation must be active to start".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn rate_keys_for(auto_id: Ulid, window_ms: u64) -> (Key, Key) {
+    let hour = counter_key(
+        auto_id,
+        CounterKind::Firings,
+        (Window::Hour, Window::Hour.start(window_ms)),
+    );
+    let day = counter_key(
+        auto_id,
+        CounterKind::Firings,
+        (Window::Day, Window::Day.start(window_ms)),
+    );
+    (hour, day)
 }
