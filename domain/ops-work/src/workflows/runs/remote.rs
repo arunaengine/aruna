@@ -354,50 +354,6 @@ pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractErr
     })
 }
 
-#[derive(Debug, PartialEq)]
-enum CheckPhase {
-    LinkPin,
-    Remote,
-    LocalAccess(Target),
-    LocalEncrypt(Target),
-    LocalHead,
-}
-
-#[derive(Debug, PartialEq)]
-struct DirCheck {
-    entry: Option<ListEntry>,
-    follow_up: Option<Target>,
-    phase: CheckPhase,
-}
-
-#[derive(Debug, PartialEq)]
-struct AuthDir {
-    stat: bool,
-    holder: NodeId,
-    bucket: String,
-    pending: VecDeque<(String, Ulid, Option<ListEntry>)>,
-    checking: Option<DirCheck>,
-    allowed: BTreeMap<String, bool>,
-    any_allowed: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum PinPhase {
-    Remote,
-    LocalAccess(Target),
-    LocalEncrypt(Target),
-    LocalHead,
-}
-
-#[derive(Debug, PartialEq)]
-enum RemoteStep {
-    PinCheck(PinPhase),
-    Head,
-    Read,
-    Collect,
-    AuthList(Box<AuthDir>),
-}
-
 /// Answers a stat or a chunk read of an object another node holds; a listing there is refused.
 #[derive(Debug, PartialEq)]
 pub struct RemoteReadOperation {
@@ -458,7 +414,93 @@ impl RemoteReadOperation {
             step: RemoteStep::Head,
         }
     }
+}
 
+impl Operation for RemoteReadOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> RemoteNext {
+        if matches!(self.call, DataCall::List { .. }) {
+            let Some((holder, bucket, key)) = self.dir_target.clone() else {
+                return Err(IoError::Unfinished.into());
+            };
+            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
+            if checks.is_empty() {
+                return Self::failed(ContractError::unsupported(format!(
+                    "a folder on node {holder} is not listed from here"
+                )));
+            }
+            return self.next_dir_auth(AuthDir {
+                stat: false,
+                holder,
+                bucket,
+                pending: checks.into(),
+                checking: None,
+                allowed: BTreeMap::new(),
+                any_allowed: false,
+            });
+        }
+        if matches!(self.call, DataCall::Stat { .. })
+            && let Some((holder, bucket, key)) = self.dir_target.clone()
+        {
+            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
+            if !checks.is_empty() {
+                return self.next_dir_auth(AuthDir {
+                    stat: true,
+                    holder,
+                    bucket,
+                    pending: checks.into(),
+                    checking: None,
+                    allowed: BTreeMap::new(),
+                    any_allowed: false,
+                });
+            }
+        }
+        if let Some(pin) = self.link_pin.clone() {
+            let holder = pin.node.unwrap_or(self.run.node_id);
+            if holder == self.run.node_id {
+                let access = ObjectAccessOperation::new(
+                    &creator_auth(&self.run),
+                    self.run.node_id,
+                    (&pin.bucket, &pin.key),
+                    Permission::READ,
+                )
+                .owned(pin.owned);
+                self.step = RemoteStep::PinCheck(PinPhase::LocalAccess(pin));
+                return Ok(Next::Call(IoCall::child(access)));
+            }
+            let Some(check) = link_check(&self.run, holder, &pin) else {
+                return Self::failed(ContractError::invalid(
+                    "an object on another node is read by its exact version",
+                ));
+            };
+            self.step = RemoteStep::PinCheck(PinPhase::Remote);
+            return Ok(Next::Call(check));
+        }
+        self.start_head()
+    }
+
+    fn next(&mut self, result: IoResult) -> RemoteNext {
+        match std::mem::replace(&mut self.step, RemoteStep::Head) {
+            RemoteStep::PinCheck(PinPhase::Remote) => self.pin_authorized(result),
+            RemoteStep::PinCheck(PinPhase::LocalAccess(pin)) => self.pin_access(pin, result),
+            RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
+            RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
+            RemoteStep::Head => match read_answer(result)? {
+                Ok(BaoReadOutput::Metadata { size, hashes, .. })
+                | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
+                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
+                Err(error) => Self::failed(error),
+            },
+            RemoteStep::Read => self.collect_chunk(result),
+            RemoteStep::Collect => self.answer_chunk(result),
+            RemoteStep::AuthList(state) => self.check_entry(*state, result),
+        }
+    }
+}
+
+impl RemoteReadOperation {
     fn start_head(&mut self) -> RemoteNext {
         let Some(head) = exact_read(&self.run, self.node, self.target.clone(), (true, None)) else {
             return Self::failed(ContractError::invalid(
@@ -859,88 +901,48 @@ impl RemoteReadOperation {
     }
 }
 
-impl Operation for RemoteReadOperation {
-    type Output = HostRpcResult;
-    type Error = CatalogError;
+#[derive(Debug, PartialEq)]
+enum CheckPhase {
+    LinkPin,
+    Remote,
+    LocalAccess(Target),
+    LocalEncrypt(Target),
+    LocalHead,
+}
 
-    fn first(&mut self) -> RemoteNext {
-        if matches!(self.call, DataCall::List { .. }) {
-            let Some((holder, bucket, key)) = self.dir_target.clone() else {
-                return Err(IoError::Unfinished.into());
-            };
-            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
-            if checks.is_empty() {
-                return Self::failed(ContractError::unsupported(format!(
-                    "a folder on node {holder} is not listed from here"
-                )));
-            }
-            return self.next_dir_auth(AuthDir {
-                stat: false,
-                holder,
-                bucket,
-                pending: checks.into(),
-                checking: None,
-                allowed: BTreeMap::new(),
-                any_allowed: false,
-            });
-        }
-        if matches!(self.call, DataCall::Stat { .. })
-            && let Some((holder, bucket, key)) = self.dir_target.clone()
-        {
-            let checks = remote_dir_checks(&self.run, holder, &bucket, &key);
-            if !checks.is_empty() {
-                return self.next_dir_auth(AuthDir {
-                    stat: true,
-                    holder,
-                    bucket,
-                    pending: checks.into(),
-                    checking: None,
-                    allowed: BTreeMap::new(),
-                    any_allowed: false,
-                });
-            }
-        }
-        if let Some(pin) = self.link_pin.clone() {
-            let holder = pin.node.unwrap_or(self.run.node_id);
-            if holder == self.run.node_id {
-                let access = ObjectAccessOperation::new(
-                    &creator_auth(&self.run),
-                    self.run.node_id,
-                    (&pin.bucket, &pin.key),
-                    Permission::READ,
-                )
-                .owned(pin.owned);
-                self.step = RemoteStep::PinCheck(PinPhase::LocalAccess(pin));
-                return Ok(Next::Call(IoCall::child(access)));
-            }
-            let Some(check) = link_check(&self.run, holder, &pin) else {
-                return Self::failed(ContractError::invalid(
-                    "an object on another node is read by its exact version",
-                ));
-            };
-            self.step = RemoteStep::PinCheck(PinPhase::Remote);
-            return Ok(Next::Call(check));
-        }
-        self.start_head()
-    }
+#[derive(Debug, PartialEq)]
+struct DirCheck {
+    entry: Option<ListEntry>,
+    follow_up: Option<Target>,
+    phase: CheckPhase,
+}
 
-    fn next(&mut self, result: IoResult) -> RemoteNext {
-        match std::mem::replace(&mut self.step, RemoteStep::Head) {
-            RemoteStep::PinCheck(PinPhase::Remote) => self.pin_authorized(result),
-            RemoteStep::PinCheck(PinPhase::LocalAccess(pin)) => self.pin_access(pin, result),
-            RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin)) => self.pin_encryption(pin, result),
-            RemoteStep::PinCheck(PinPhase::LocalHead) => self.pin_exists(result),
-            RemoteStep::Head => match read_answer(result)? {
-                Ok(BaoReadOutput::Metadata { size, hashes, .. })
-                | Ok(BaoReadOutput::Stream { size, hashes, .. }) => self.headed(size, &hashes),
-                Ok(BaoReadOutput::Authorized) => Err(IoError::Unfinished.into()),
-                Err(error) => Self::failed(error),
-            },
-            RemoteStep::Read => self.collect_chunk(result),
-            RemoteStep::Collect => self.answer_chunk(result),
-            RemoteStep::AuthList(state) => self.check_entry(*state, result),
-        }
-    }
+#[derive(Debug, PartialEq)]
+struct AuthDir {
+    stat: bool,
+    holder: NodeId,
+    bucket: String,
+    pending: VecDeque<(String, Ulid, Option<ListEntry>)>,
+    checking: Option<DirCheck>,
+    allowed: BTreeMap<String, bool>,
+    any_allowed: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum PinPhase {
+    Remote,
+    LocalAccess(Target),
+    LocalEncrypt(Target),
+    LocalHead,
+}
+
+#[derive(Debug, PartialEq)]
+enum RemoteStep {
+    PinCheck(PinPhase),
+    Head,
+    Read,
+    Collect,
+    AuthList(Box<AuthDir>),
 }
 
 #[cfg(test)]
