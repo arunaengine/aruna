@@ -44,54 +44,6 @@ use ulid::Ulid;
 
 use super::credential::RunIdentity;
 
-#[derive(Clone, Debug, PartialEq)]
-enum SealedValue {
-    Owner(Box<SecretEntry>),
-    Realm(RealmVaultRecord),
-    Node(Ulid),
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    env_name: String,
-    binding: TaskSecretBinding,
-    scope: SecretScope,
-    kind: SecretKind,
-    incarnation: Option<Ulid>,
-    value_id: Ulid,
-    sealed: SealedValue,
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Idle,
-    VerifyRun,
-    RunConfig,
-    PeerRun {
-        peer: NodeId,
-        rest: Vec<NodeId>,
-        transient: bool,
-    },
-    OwnerEntry {
-        env_name: String,
-        binding: TaskSecretBinding,
-        reader: EntryReader,
-    },
-    RealmConfig {
-        env_name: String,
-        binding: TaskSecretBinding,
-    },
-    NodeRecord {
-        env_name: String,
-        binding: TaskSecretBinding,
-    },
-    Policies(Box<Candidate>),
-    Compile(Box<Candidate>),
-    Audit(Box<Candidate>),
-    RefuseAudit(String),
-    Open(Box<Candidate>),
-}
-
 /// Releases every vault secret bound to a workflow child job attempt, writing an audit row for
 /// every release or refusal before any secret value is opened.
 #[derive(Debug, PartialEq)]
@@ -106,6 +58,56 @@ pub struct ReleaseVaultSecrets {
 }
 
 type SecretNext = Result<Next<BTreeMap<String, Secret>>, JobError>;
+
+impl Operation for ReleaseVaultSecrets {
+    type Output = BTreeMap<String, Secret>;
+    type Error = JobError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> SecretNext {
+        self.step = Step::VerifyRun;
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(self.run_id),
+        )])))
+    }
+
+    fn next(&mut self, result: IoResult) -> SecretNext {
+        match std::mem::replace(&mut self.step, Step::Idle) {
+            Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
+            Step::VerifyRun => self.run_record_read(result),
+            Step::RunConfig => self.run_config_read(result),
+            Step::PeerRun {
+                peer,
+                rest,
+                transient,
+            } => self.peer_answered(result, peer, rest, transient),
+            Step::OwnerEntry {
+                env_name,
+                binding,
+                reader,
+            } => self.owner_entry_read(result, env_name, binding, reader),
+            Step::RealmConfig { env_name, binding } => {
+                self.realm_config_read(result, env_name, binding)
+            }
+            Step::NodeRecord { env_name, binding } => {
+                self.node_record_read(result, env_name, binding)
+            }
+            Step::Policies(candidate) => self.policies_read(result, candidate),
+            Step::Compile(candidate) => self.policies_compiled(result, candidate),
+            Step::Audit(candidate) => self.release_audited(result, candidate),
+            Step::RefuseAudit(message) => self.refusal_audited(result, message),
+            Step::Open(candidate) => self.secret_opened(result, *candidate),
+        }
+    }
+}
 
 impl ReleaseVaultSecrets {
     pub fn new(
@@ -614,54 +616,52 @@ impl ReleaseVaultSecrets {
     }
 }
 
-impl Operation for ReleaseVaultSecrets {
-    type Output = BTreeMap<String, Secret>;
-    type Error = JobError;
+#[derive(Clone, Debug, PartialEq)]
+enum SealedValue {
+    Owner(Box<SecretEntry>),
+    Realm(RealmVaultRecord),
+    Node(Ulid),
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+#[derive(Clone, Debug, PartialEq)]
+struct Candidate {
+    env_name: String,
+    binding: TaskSecretBinding,
+    scope: SecretScope,
+    kind: SecretKind,
+    incarnation: Option<Ulid>,
+    value_id: Ulid,
+    sealed: SealedValue,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> SecretNext {
-        self.step = Step::VerifyRun;
-        Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_RUN_KEYSPACE,
-            run_key(self.run_id),
-        )])))
-    }
-
-    fn next(&mut self, result: IoResult) -> SecretNext {
-        match std::mem::replace(&mut self.step, Step::Idle) {
-            Step::Idle => Err(JobError::retryable(IoError::Unfinished.to_string())),
-            Step::VerifyRun => self.run_record_read(result),
-            Step::RunConfig => self.run_config_read(result),
-            Step::PeerRun {
-                peer,
-                rest,
-                transient,
-            } => self.peer_answered(result, peer, rest, transient),
-            Step::OwnerEntry {
-                env_name,
-                binding,
-                reader,
-            } => self.owner_entry_read(result, env_name, binding, reader),
-            Step::RealmConfig { env_name, binding } => {
-                self.realm_config_read(result, env_name, binding)
-            }
-            Step::NodeRecord { env_name, binding } => {
-                self.node_record_read(result, env_name, binding)
-            }
-            Step::Policies(candidate) => self.policies_read(result, candidate),
-            Step::Compile(candidate) => self.policies_compiled(result, candidate),
-            Step::Audit(candidate) => self.release_audited(result, candidate),
-            Step::RefuseAudit(message) => self.refusal_audited(result, message),
-            Step::Open(candidate) => self.secret_opened(result, *candidate),
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum Step {
+    Idle,
+    VerifyRun,
+    RunConfig,
+    PeerRun {
+        peer: NodeId,
+        rest: Vec<NodeId>,
+        transient: bool,
+    },
+    OwnerEntry {
+        env_name: String,
+        binding: TaskSecretBinding,
+        reader: EntryReader,
+    },
+    RealmConfig {
+        env_name: String,
+        binding: TaskSecretBinding,
+    },
+    NodeRecord {
+        env_name: String,
+        binding: TaskSecretBinding,
+    },
+    Policies(Box<Candidate>),
+    Compile(Box<Candidate>),
+    Audit(Box<Candidate>),
+    RefuseAudit(String),
+    Open(Box<Candidate>),
 }
 
 #[cfg(test)]
