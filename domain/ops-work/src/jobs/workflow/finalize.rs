@@ -683,7 +683,6 @@ impl Operation for FinalizeOperation {
     }
 
     fn next(&mut self, result: IoResult) -> FinalNext {
-        let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, Step::Last) {
             Step::Intent(attempt) => self.intent_answered(result, *attempt),
             Step::Started(status) => self.start_recorded(result, *status),
@@ -695,164 +694,20 @@ impl Operation for FinalizeOperation {
             Step::ExportStops(error) => self.export_stops_read(result, error),
             Step::ExportIntent(error) => self.export_intent_read(result, *error),
             Step::CaptureCancelling => self.capture_cancel_written(result),
-            Step::Control => {
-                self.control_read(result)?;
-                if self.control.is_none() {
-                    return self.control_failed();
-                }
-                self.next_task()
-            }
-            Step::Collect => match result.child::<Vec<OutputObject>, JobError>()? {
-                Ok(outputs) => {
-                    // A plan with a merge keeps both lists; any other keeps the inventory.
-                    match self.plan.front() {
-                        Some(Task::Merge) => self.inventoried = outputs,
-                        _ => self.outputs = outputs,
-                    }
-                    self.next_task()
-                }
-                Err(error) if error.kind == JobErrorKind::Permanent => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed permanently; failing");
-                    self.fail_or_park(error)
-                }
-                Err(error) => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed; parking");
-                    self.park(error)
-                }
-            },
-            Step::Logs => match compute_answer(result)? {
-                ComputeAnswer::Logs(Ok(logs)) => {
-                    self.logs = logs;
-                    self.next_task()
-                }
-                ComputeAnswer::Logs(Err(error)) => {
-                    warn!(job_id = %scope.job_id, error = %error, "Container log capture failed");
-                    let message = format!("container log capture failed: {error}");
-                    self.park(JobError::retryable(message))
-                }
-                _ => self.park(JobError::retryable(
-                    "container log capture failed: backend unavailable",
-                )),
-            },
-            Step::Report => {
-                let _ = result.child::<(), IoError>()?;
-                self.next_task()
-            }
-            Step::StoreRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
-                Ok(Some(record)) => {
-                    let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
-                    let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
-                        return Ok(Next::Done(()));
-                    };
-                    let store = StoreOutputsOperation::new(
-                        &record,
-                        control,
-                        outputs,
-                        scope.wiring.serving,
-                        self.now_ms,
-                    );
-                    self.call(Step::Store(Arc::new(record)), IoCall::child(store))
-                }
-                _ => self.park(JobError::retryable("output record job lookup failed")),
-            },
-            // A success whose immutable output record is not durable must never be published.
-            Step::Store(record) => match result.child::<[u8; 32], JobError>()? {
-                Ok(digest) => {
-                    if let Some(result) = self.result.as_mut() {
-                        name_output_record(result, digest);
-                    }
-                    self.next_task()
-                }
-                Err(error) if error.kind == JobErrorKind::Permanent => {
-                    warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output record store failed; failing");
-                    let bucket = job_bucket(&record);
-                    let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
-                    self.end(RunEnding::Fail { error, result })
-                }
-                Err(error) => self.park(error),
-            },
-            Step::FailRecord(error) => match result
-                .child::<Option<JobRecord>, JobMutationError>()?
-            {
-                Ok(Some(record)) => {
-                    let bucket = job_bucket(&record);
-                    let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
-                    self.end(RunEnding::Fail {
-                        error: *error,
-                        result,
-                    })
-                }
-                _ => self.park(*error),
-            },
-            Step::Progress(payload) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let progress =
-                    record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
-                let success = RunSuccess {
-                    result: (*payload).clone(),
-                    progress,
-                    now_ms: self.now_ms,
-                };
-                let write = complete_execution(scope.job_id, scope.token, success);
-                self.call(Step::Completed(payload), IoCall::child(write))
-            }
-            Step::Completed(payload) => {
-                match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
-                    Ok(ExecutionCompleteOutcome::Completed(record)) => {
-                        let settle = scope.settle(self.now_ms);
-                        let announce = AnnounceTerminalOperation::new(record, settle);
-                        self.call(Step::Last, IoCall::child(announce))
-                    }
-                    // A table job is committed by now, so a late cancel settles it as succeeded.
-                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
-                        self.end(RunEnding::Complete { result: *payload })
-                    }
-                    Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
-                        *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
-                        self.stop_attempt(StopFor::Cancel)
-                    }
-                    Err(error) => {
-                        warn!(job_id = %scope.job_id, error = %error, "Execution complete write failed");
-                        Ok(Next::Done(()))
-                    }
-                }
-            }
-            Step::Receipt(purpose) => {
-                let found = receipt_found(result)?;
-                self.receipt_read(purpose, found)
-            }
-            Step::ReceiptControl => {
-                let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
-                    Ok(read) => read,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let Some(digest) = read.and_then(|control| control.output_record) else {
-                    return self.park(JobError::retryable(
-                        "the committed run has no output record",
-                    ));
-                };
-                let mut result =
-                    execution_result(&scope.bucket, Some(0), Vec::new(), LogTails::default());
-                name_output_record(&mut result, digest);
-                self.end(RunEnding::Complete { result })
-            }
-            Step::TableRecord => match result.child::<Option<JobRecord>, JobMutationError>()? {
-                Ok(Some(record)) => self.commit_table(record),
-                _ => self.park(JobError::retryable("table job lookup failed")),
-            },
-            Step::Table => {
-                let answer = result.child::<(), FinishError>()?;
-                self.table_committed(answer)
-            }
-            Step::Last => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %scope.job_id, %error, "Attempt settlement failed");
-                }
-                Ok(Next::Done(()))
-            }
+            Step::Control => self.control_answered(result),
+            Step::Collect => self.outputs_collected(result),
+            Step::Logs => self.logs_fetched(result),
+            Step::Report => self.report_answered(result),
+            Step::StoreRecord => self.store_record_read(result),
+            Step::Store(record) => self.outputs_stored(result, &record),
+            Step::FailRecord(error) => self.fail_record_read(result, *error),
+            Step::Progress(payload) => self.progress_read(result, payload),
+            Step::Completed(payload) => self.completion_written(result, *payload),
+            Step::Receipt(purpose) => self.receipt_read(purpose, receipt_found(result)?),
+            Step::ReceiptControl => self.receipt_control_read(result),
+            Step::TableRecord => self.table_record_read(result),
+            Step::Table => self.table_committed(result.child::<(), FinishError>()?),
+            Step::Last => self.settlement_ended(result),
         }
     }
 }
@@ -984,6 +839,177 @@ impl FinalizeOperation {
         let bucket = &self.scope.bucket;
         let result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
         self.end(RunEnding::Cancel { result })
+    }
+
+    fn control_answered(&mut self, result: IoResult) -> FinalNext {
+        self.control_read(result)?;
+        if self.control.is_none() {
+            return self.control_failed();
+        }
+        self.next_task()
+    }
+
+    fn outputs_collected(&mut self, result: IoResult) -> FinalNext {
+        let scope = self.scope.clone();
+        match result.child::<Vec<OutputObject>, JobError>()? {
+            Ok(outputs) => {
+                // A plan with a merge keeps both lists; any other keeps the inventory.
+                match self.plan.front() {
+                    Some(Task::Merge) => self.inventoried = outputs,
+                    _ => self.outputs = outputs,
+                }
+                self.next_task()
+            }
+            Err(error) if error.kind == JobErrorKind::Permanent => {
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed permanently; failing");
+                self.fail_or_park(error)
+            }
+            Err(error) => {
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output inventory failed; parking");
+                self.park(error)
+            }
+        }
+    }
+
+    fn logs_fetched(&mut self, result: IoResult) -> FinalNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Logs(Ok(logs)) => {
+                self.logs = logs;
+                self.next_task()
+            }
+            ComputeAnswer::Logs(Err(error)) => {
+                warn!(job_id = %self.scope.job_id, error = %error, "Container log capture failed");
+                let message = format!("container log capture failed: {error}");
+                self.park(JobError::retryable(message))
+            }
+            _ => self.park(JobError::retryable(
+                "container log capture failed: backend unavailable",
+            )),
+        }
+    }
+
+    fn report_answered(&mut self, result: IoResult) -> FinalNext {
+        let _ = result.child::<(), IoError>()?;
+        self.next_task()
+    }
+
+    fn store_record_read(&mut self, result: IoResult) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
+                let Some(JobResultPayload::Execution { outputs, .. }) = &self.result else {
+                    return Ok(Next::Done(()));
+                };
+                let store = StoreOutputsOperation::new(
+                    &record,
+                    control,
+                    outputs,
+                    self.scope.wiring.serving,
+                    self.now_ms,
+                );
+                self.call(Step::Store(Arc::new(record)), IoCall::child(store))
+            }
+            _ => self.park(JobError::retryable("output record job lookup failed")),
+        }
+    }
+
+    /// A success whose immutable output record is not durable must never be published.
+    fn outputs_stored(&mut self, result: IoResult, record: &JobRecord) -> FinalNext {
+        match result.child::<[u8; 32], JobError>()? {
+            Ok(digest) => {
+                if let Some(result) = self.result.as_mut() {
+                    name_output_record(result, digest);
+                }
+                self.next_task()
+            }
+            Err(error) if error.kind == JobErrorKind::Permanent => {
+                let scope = &self.scope;
+                warn!(job_id = %scope.job_id, bucket = %scope.bucket, error = ?error, "Output record store failed; failing");
+                let bucket = job_bucket(record);
+                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                self.end(RunEnding::Fail { error, result })
+            }
+            Err(error) => self.park(error),
+        }
+    }
+
+    fn fail_record_read(&mut self, result: IoResult, error: JobError) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let bucket = job_bucket(&record);
+                let result = execution_result(&bucket, None, Vec::new(), LogTails::default());
+                self.end(RunEnding::Fail { error, result })
+            }
+            _ => self.park(error),
+        }
+    }
+
+    fn progress_read(&mut self, result: IoResult, payload: Box<JobResultPayload>) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let progress = record.map_or_else(|| JobProgress::new("phases"), |record| record.progress);
+        let success = RunSuccess {
+            result: (*payload).clone(),
+            progress,
+            now_ms: self.now_ms,
+        };
+        let write = complete_execution(self.scope.job_id, self.scope.token, success);
+        self.call(Step::Completed(payload), IoCall::child(write))
+    }
+
+    fn completion_written(&mut self, result: IoResult, payload: JobResultPayload) -> FinalNext {
+        let scope = self.scope.clone();
+        match result.child::<ExecutionCompleteOutcome, JobMutationError>()? {
+            Ok(ExecutionCompleteOutcome::Completed(record)) => {
+                let settle = scope.settle(self.now_ms);
+                let announce = AnnounceTerminalOperation::new(record, settle);
+                self.call(Step::Last, IoCall::child(announce))
+            }
+            // A table job is committed by now, so a late cancel settles it as succeeded.
+            Ok(ExecutionCompleteOutcome::CancelRequested(_)) if self.table_job() => {
+                self.end(RunEnding::Complete { result: payload })
+            }
+            Ok(ExecutionCompleteOutcome::CancelRequested(_)) => {
+                *self = Self::new(scope, FinalizeGoal::Cancel).with_clock(self.now_ms);
+                self.stop_attempt(StopFor::Cancel)
+            }
+            Err(error) => {
+                warn!(job_id = %scope.job_id, error = %error, "Execution complete write failed");
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn receipt_control_read(&mut self, result: IoResult) -> FinalNext {
+        let read = match result.child::<Option<AttemptControl>, JobMutationError>()? {
+            Ok(read) => read,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let Some(digest) = read.and_then(|control| control.output_record) else {
+            return self.park(JobError::retryable(
+                "the committed run has no output record",
+            ));
+        };
+        let bucket = &self.scope.bucket;
+        let mut result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
+        name_output_record(&mut result, digest);
+        self.end(RunEnding::Complete { result })
+    }
+
+    fn table_record_read(&mut self, result: IoResult) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => self.commit_table(record),
+            _ => self.park(JobError::retryable("table job lookup failed")),
+        }
+    }
+
+    fn settlement_ended(&mut self, result: IoResult) -> FinalNext {
+        if let Err(error) = result.child::<(), IoError>()? {
+            warn!(job_id = %self.scope.job_id, %error, "Attempt settlement failed");
+        }
+        Ok(Next::Done(()))
     }
 
     fn with_clock(mut self, now_ms: u64) -> Self {
