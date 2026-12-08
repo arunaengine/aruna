@@ -669,6 +669,126 @@ impl RetryCloseOperation {
             Err(error) => self.end_or_cleanup(Err(error)),
         }
     }
+
+    /// Checks that the delete owner's mount still admits this key, then reads its host.
+    fn check_mount(&mut self, result: IoResult) -> RetryCloseTurn {
+        let [row] = aruna_core::rows::values::<1>(result)?;
+        let binding = record_of::<NfsMountBinding>(row.as_ref())?;
+        let owner = self
+            .record
+            .disposition_owner
+            .as_ref()
+            .ok_or(VfsError::Conflict)?;
+        let held = binding.filter(|binding| {
+            binding.revoked_at_ms.is_none()
+                && !binding.read_only
+                && binding.access_key == owner.access_key
+                && binding.owner == owner.user
+                && scope_matches(&binding.target, &self.record.scope)
+                && export_holds(&binding.target, &self.record.scope.bucket, &self.record.key)
+        });
+        let Some(binding) = held else {
+            return self.end_or_cleanup(Err(VfsError::Denied));
+        };
+        let read = state_read(&[VfsKey::Host(binding.host_id)])?;
+        self.owner_binding = Some(binding);
+        self.call(RetryCloseStep::OwnerHost, read)
+    }
+
+    /// Checks that the host still admits the owner's mount, then prepares the delete.
+    fn check_host(&mut self, result: IoResult) -> RetryCloseTurn {
+        let [row] = aruna_core::rows::values::<1>(result)?;
+        let host = record_of::<EnrolledHostRecord>(row.as_ref())?;
+        let binding = self.owner_binding.take().ok_or(VfsError::Conflict)?;
+        if !host.is_some_and(|host| host.admits(&binding)) {
+            return self.end_or_cleanup(Err(VfsError::Denied));
+        }
+        self.delete_target = Some((binding.target, VfsProtocol::Nfs));
+        self.prepare_delete_marker()
+    }
+
+    /// Keeps the prepared parent marker and removes the restored name.
+    fn remove_restored(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => {
+                self.marker = Some(prepared.into_config(Some(BackendStream::empty())));
+                self.run_restored_remove()
+            }
+            Err(PreparePutError::BucketNotFound) => self.end_or_cleanup(Ok(CloseOutcome::Deleted)),
+            Err(PreparePutError::Unavailable(reason)) => {
+                self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
+            }
+        }
+    }
+
+    /// Ends the restored delete; a name that is already gone counts as deleted.
+    fn end_remove(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<(), VfsError>()? {
+            Ok(()) | Err(VfsError::NotFound | VfsError::StaleHandle) => {
+                self.end_or_cleanup(Ok(CloseOutcome::Deleted))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Removes the reclaimed sealed checkpoint once the row deletion is synced.
+    fn remove_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        result.done()?;
+        if let Some((stage_id, generation)) = self.reclaim_sealed.take() {
+            let remove = VfsEffect::RemoveCheckpoint {
+                stage_id,
+                generation,
+            };
+            return self.call(RetryCloseStep::RemoveSealed, vfs_call(remove));
+        }
+        Ok(Next::Done(RetryCloseOutcome::Ended))
+    }
+
+    /// Removes the aborted temporary draft before finishing the attempt.
+    fn remove_draft(&mut self, result: IoResult) -> RetryCloseTurn {
+        log_cleanup(result, false, "retry_cleanup_abort")?;
+        if let Some((_, _, stage_id, generation)) = self.temp_draft.take() {
+            let remove = VfsEffect::RemoveCheckpoint {
+                stage_id,
+                generation,
+            };
+            return self.call(RetryCloseStep::CleanupRemove, vfs_call(remove));
+        }
+        self.finish_attempt()
+    }
+
+    /// Reports the planned next retry once the updated record is saved.
+    fn end_retry(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<u64, VfsError>()? {
+            Ok(generation) => {
+                self.record.generation = generation;
+                Ok(Next::Done(RetryCloseOutcome::Pending {
+                    next_at_ms: self.next_at_ms,
+                }))
+            }
+            Err(VfsError::Conflict) => Ok(Next::Done(RetryCloseOutcome::Skipped)),
+            Err(error) => {
+                warn!(error = %error, "Failed to update pending SMB close retry state");
+                Ok(Next::Done(RetryCloseOutcome::Pending {
+                    next_at_ms: self.next_at_ms,
+                }))
+            }
+        }
+    }
+
+    /// Syncs the row deletion before reclaiming its sealed checkpoint, or ends.
+    fn sync_deleted(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<(), VfsError>()? {
+            Ok(()) => {
+                if self.reclaim_sealed.is_some() {
+                    return self.call(RetryCloseStep::SyncDeleted, IoCall::Sync);
+                }
+                Ok(Next::Done(RetryCloseOutcome::Ended))
+            }
+            Err(VfsError::Conflict) => Ok(Next::Done(RetryCloseOutcome::Skipped)),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 impl RetryCloseOperation {
@@ -1172,118 +1292,22 @@ impl Operation for RetryCloseOperation {
                 self.record.sealed_checkpoint = None;
                 self.end_or_cleanup(Ok(CloseOutcome::Closed))
             }
-            RetryCloseStep::OwnerMount => {
-                let [row] = aruna_core::rows::values::<1>(result)?;
-                let binding = record_of::<NfsMountBinding>(row.as_ref())?;
-                let owner = self
-                    .record
-                    .disposition_owner
-                    .as_ref()
-                    .ok_or(VfsError::Conflict)?;
-                let held = binding.filter(|binding| {
-                    binding.revoked_at_ms.is_none()
-                        && !binding.read_only
-                        && binding.access_key == owner.access_key
-                        && binding.owner == owner.user
-                        && scope_matches(&binding.target, &self.record.scope)
-                        && export_holds(
-                            &binding.target,
-                            &self.record.scope.bucket,
-                            &self.record.key,
-                        )
-                });
-                let Some(binding) = held else {
-                    return self.end_or_cleanup(Err(VfsError::Denied));
-                };
-                let read = state_read(&[VfsKey::Host(binding.host_id)])?;
-                self.owner_binding = Some(binding);
-                self.call(RetryCloseStep::OwnerHost, read)
-            }
-            RetryCloseStep::OwnerHost => {
-                let [row] = aruna_core::rows::values::<1>(result)?;
-                let host = record_of::<EnrolledHostRecord>(row.as_ref())?;
-                let binding = self.owner_binding.take().ok_or(VfsError::Conflict)?;
-                if !host.is_some_and(|host| host.admits(&binding)) {
-                    return self.end_or_cleanup(Err(VfsError::Denied));
-                }
-                self.delete_target = Some((binding.target, VfsProtocol::Nfs));
-                self.prepare_delete_marker()
-            }
-            RetryCloseStep::PrepareDeleteMarker => {
-                match result.child::<PreparedPut, PreparePutError>()? {
-                    Ok(prepared) => {
-                        self.marker = Some(prepared.into_config(Some(BackendStream::empty())));
-                        self.run_restored_remove()
-                    }
-                    Err(PreparePutError::BucketNotFound) => {
-                        self.end_or_cleanup(Ok(CloseOutcome::Deleted))
-                    }
-                    Err(PreparePutError::Unavailable(reason)) => {
-                        self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
-                    }
-                }
-            }
-            RetryCloseStep::RemoveRestored => match result.child::<(), VfsError>()? {
-                Ok(()) | Err(VfsError::NotFound | VfsError::StaleHandle) => {
-                    self.end_or_cleanup(Ok(CloseOutcome::Deleted))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::SyncDeleted => {
-                result.done()?;
-                if let Some((stage_id, generation)) = self.reclaim_sealed.take() {
-                    let remove = VfsEffect::RemoveCheckpoint {
-                        stage_id,
-                        generation,
-                    };
-                    return self.call(RetryCloseStep::RemoveSealed, vfs_call(remove));
-                }
-                Ok(Next::Done(RetryCloseOutcome::Ended))
-            }
+            RetryCloseStep::OwnerMount => self.check_mount(result),
+            RetryCloseStep::OwnerHost => self.check_host(result),
+            RetryCloseStep::PrepareDeleteMarker => self.remove_restored(result),
+            RetryCloseStep::RemoveRestored => self.end_remove(result),
+            RetryCloseStep::SyncDeleted => self.remove_sealed(result),
             RetryCloseStep::RemoveSealed => {
                 log_cleanup(result, true, "retry_remove_sealed")?;
                 Ok(Next::Done(RetryCloseOutcome::Ended))
             }
-            RetryCloseStep::CleanupAbort => {
-                log_cleanup(result, false, "retry_cleanup_abort")?;
-                if let Some((_, _, stage_id, generation)) = self.temp_draft.take() {
-                    let remove = VfsEffect::RemoveCheckpoint {
-                        stage_id,
-                        generation,
-                    };
-                    return self.call(RetryCloseStep::CleanupRemove, vfs_call(remove));
-                }
-                self.finish_attempt()
-            }
+            RetryCloseStep::CleanupAbort => self.remove_draft(result),
             RetryCloseStep::CleanupRemove => {
                 log_cleanup(result, false, "retry_cleanup_remove")?;
                 self.finish_attempt()
             }
-            RetryCloseStep::PersistRetry => match result.child::<u64, VfsError>()? {
-                Ok(generation) => {
-                    self.record.generation = generation;
-                    Ok(Next::Done(RetryCloseOutcome::Pending {
-                        next_at_ms: self.next_at_ms,
-                    }))
-                }
-                Err(VfsError::Conflict) => Ok(Next::Done(RetryCloseOutcome::Skipped)),
-                Err(error) => {
-                    warn!(error = %error, "Failed to update pending SMB close retry state");
-                    Ok(Next::Done(RetryCloseOutcome::Pending {
-                        next_at_ms: self.next_at_ms,
-                    }))
-                }
-            },
-            RetryCloseStep::DeleteRow => match result.child::<(), VfsError>()? {
-                Ok(()) => {
-                    if self.reclaim_sealed.is_some() {
-                        return self.call(RetryCloseStep::SyncDeleted, IoCall::Sync);
-                    }
-                    Ok(Next::Done(RetryCloseOutcome::Ended))
-                }
-                Err(VfsError::Conflict) => Ok(Next::Done(RetryCloseOutcome::Skipped)),
-                Err(error) => Err(error),
-            },
+            RetryCloseStep::PersistRetry => self.end_retry(result),
+            RetryCloseStep::DeleteRow => self.sync_deleted(result),
         }
     }
 
