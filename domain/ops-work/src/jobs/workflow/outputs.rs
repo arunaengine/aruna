@@ -96,26 +96,67 @@ impl CaptureScope {
     }
 }
 
-fn no_backend() -> JobError {
-    JobError::retryable("the attempt's backend is unavailable")
+type CaptureNext = Result<Next<Vec<OutputObject>>, JobError>;
+
+/// Exports every declared file output under one write-ahead commit reservation, so an
+/// interrupted capture replays into the same versions.
+#[derive(Debug, PartialEq)]
+pub struct CaptureOutputsOperation {
+    scope: Arc<CaptureScope>,
+    /// The run area bucket the declared outputs were bound to, which may not exist yet.
+    area: Option<String>,
+    declared: VecDeque<OutputSelection>,
+    selections: Vec<OutputSelection>,
+    destinations: Vec<(NodeId, String, String)>,
+    buckets: VecDeque<String>,
+    hints: BTreeMap<(NodeId, String), SetHint>,
+    control: Option<AttemptControl>,
+    inherited: Vec<PlacementPolicyRef>,
+    queue: VecDeque<(OutputSelection, (NodeId, String, String))>,
+    outputs: Vec<OutputObject>,
+    now_ms: u64,
+    step: CaptureStep,
 }
 
-#[derive(Debug, PartialEq)]
-enum PutStep {
-    Stage,
-    Bucket,
-    Allowed,
-    Config,
-    Fetch,
-    Routing,
-    Gate(Box<RoutingSnapshot>),
-    Put,
-    Source,
-    Quota(Box<SourceAuthorization>),
-    Replicate,
-    DeleteCopy,
-    DeleteStage,
-    Announce,
+impl Operation for CaptureOutputsOperation {
+    type Output = Vec<OutputObject>;
+    type Error = JobError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> CaptureNext {
+        let Some(bucket) = self.area.clone() else {
+            return self.resolve_next();
+        };
+        let run = &self.scope.run;
+        let info = BucketInfo {
+            group_id: run.group_id,
+            created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
+            created_by: run.user_id,
+            cors_configuration: None,
+            storage_routing: Vec::new(),
+            placement_policies: Vec::new(),
+            placement_policy_generation: 0,
+            compression: Compression::Off,
+            distribution: None,
+        };
+        let create = CreateBucketOperation::new(bucket, info);
+        self.call(CaptureStep::Area, IoCall::child(create))
+    }
+
+    fn next(&mut self, result: IoResult) -> CaptureNext {
+        match std::mem::replace(&mut self.step, CaptureStep::Put) {
+            CaptureStep::Area => self.area_created(result),
+            CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
+            CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
+            CaptureStep::Reserve => self.commits_reserved(result),
+            CaptureStep::Role => self.role_read(result),
+            CaptureStep::Stops => self.stops_read(result),
+            CaptureStep::Put => self.output_put(result),
+        }
+    }
 }
 
 type PutNext = Result<Next<OutputObject>, JobError>;
@@ -142,6 +183,61 @@ pub struct PutOutputOperation {
     result: Option<PutObjectResult>,
     now_ms: u64,
     step: PutStep,
+}
+
+impl Operation for PutOutputOperation {
+    type Output = OutputObject;
+    type Error = JobError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> PutNext {
+        let scope = self.scope.clone();
+        if self.remote() {
+            self.write_bucket = output_stage_bucket(&scope.record);
+            self.write_key = self.version_id.to_string();
+            let info = BucketInfo {
+                group_id: scope.run.group_id,
+                created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
+                created_by: scope.run.user_id,
+                cors_configuration: None,
+                storage_routing: Vec::new(),
+                placement_policies: Vec::new(),
+                placement_policy_generation: 0,
+                compression: Compression::Off,
+                distribution: None,
+            };
+            let create = CreateBucketOperation::new(self.write_bucket.clone(), info);
+            return self.call(PutStep::Stage, IoCall::child(create));
+        }
+        let (bucket, key) = self.destination();
+        let (bucket, key) = (bucket.to_string(), key.to_string());
+        self.write_bucket = bucket.clone();
+        self.write_key = key;
+        let read = GetBucketOperation::new(bucket);
+        self.call(PutStep::Bucket, IoCall::child(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> PutNext {
+        match std::mem::replace(&mut self.step, PutStep::Announce) {
+            PutStep::Stage => self.stage_created(result),
+            PutStep::Bucket => self.bucket_read(result),
+            PutStep::Allowed => self.write_allowed(result),
+            PutStep::Config => self.quota_read(result),
+            PutStep::Fetch => self.output_fetched(result),
+            PutStep::Routing => self.routing_read(result),
+            PutStep::Gate(routing) => self.gate_read(result, *routing),
+            PutStep::Put => self.put_answered(result),
+            PutStep::Source => self.source_authorized(result),
+            PutStep::Quota(source) => self.copy_routing_read(result, *source),
+            PutStep::Replicate => self.copy_replicated(result),
+            PutStep::DeleteCopy => self.copy_deleted(result),
+            PutStep::DeleteStage => self.stage_deleted(result),
+            PutStep::Announce => self.put_announced(result),
+        }
+    }
 }
 
 impl PutOutputOperation {
@@ -484,120 +580,22 @@ impl PutOutputOperation {
     }
 }
 
-impl Operation for PutOutputOperation {
-    type Output = OutputObject;
-    type Error = JobError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> PutNext {
-        let scope = self.scope.clone();
-        if self.remote() {
-            self.write_bucket = output_stage_bucket(&scope.record);
-            self.write_key = self.version_id.to_string();
-            let info = BucketInfo {
-                group_id: scope.run.group_id,
-                created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
-                created_by: scope.run.user_id,
-                cors_configuration: None,
-                storage_routing: Vec::new(),
-                placement_policies: Vec::new(),
-                placement_policy_generation: 0,
-                compression: Compression::Off,
-                distribution: None,
-            };
-            let create = CreateBucketOperation::new(self.write_bucket.clone(), info);
-            return self.call(PutStep::Stage, IoCall::child(create));
-        }
-        let (bucket, key) = self.destination();
-        let (bucket, key) = (bucket.to_string(), key.to_string());
-        self.write_bucket = bucket.clone();
-        self.write_key = key;
-        let read = GetBucketOperation::new(bucket);
-        self.call(PutStep::Bucket, IoCall::child(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> PutNext {
-        match std::mem::replace(&mut self.step, PutStep::Announce) {
-            PutStep::Stage => self.stage_created(result),
-            PutStep::Bucket => self.bucket_read(result),
-            PutStep::Allowed => self.write_allowed(result),
-            PutStep::Config => self.quota_read(result),
-            PutStep::Fetch => self.output_fetched(result),
-            PutStep::Routing => self.routing_read(result),
-            PutStep::Gate(routing) => self.gate_read(result, *routing),
-            PutStep::Put => self.put_answered(result),
-            PutStep::Source => self.source_authorized(result),
-            PutStep::Quota(source) => self.copy_routing_read(result, *source),
-            PutStep::Replicate => self.copy_replicated(result),
-            PutStep::DeleteCopy => self.copy_deleted(result),
-            PutStep::DeleteStage => self.stage_deleted(result),
-            PutStep::Announce => self.put_announced(result),
-        }
-    }
-}
-
-/// The first object input the job holds no captured form of; inline inputs are never captured.
-pub(super) fn uncaptured_input<'a>(spec: &'a ExecutionSpec, record: &JobRecord) -> Option<&'a str> {
-    (spec.inputs.iter())
-        .filter(|input| !input.source.is_inline())
-        .find(|input| {
-            !(record.captured_inputs.iter())
-                .any(|captured| captured.destination_key == input.dest_key)
-        })
-        .map(|input| input.dest_key.as_str())
-}
-
-/// Union of the refs the captured inputs carry, so an output is never less constrained than what
-/// produced it, also on a node that holds no copy of an input.
-pub(super) fn input_refs(
-    spec: &ExecutionSpec,
-    record: &JobRecord,
-) -> Result<Vec<PlacementPolicyRef>, JobError> {
-    let refs: Vec<PlacementPolicyRef> = (record.captured_inputs.iter())
-        .filter(|captured| {
-            (spec.inputs.iter()).any(|input| input.dest_key == captured.destination_key)
-        })
-        .flat_map(|captured| captured.policies.iter().copied())
-        .collect();
-    PlacementPolicyRef::canonical_set(&refs)
-        .map_err(|error| JobError::permanent(format!("input policy refs invalid: {error}")))
-}
-
 #[derive(Debug, PartialEq)]
-enum CaptureStep {
-    /// The group's run area bucket on this node is created when it is missing.
-    Area,
-    Resolve(OutputSelection),
-    Hint(String),
-    Reserve,
-    Role,
-    Stops,
+enum PutStep {
+    Stage,
+    Bucket,
+    Allowed,
+    Config,
+    Fetch,
+    Routing,
+    Gate(Box<RoutingSnapshot>),
     Put,
-}
-
-type CaptureNext = Result<Next<Vec<OutputObject>>, JobError>;
-
-/// Exports every declared file output under one write-ahead commit reservation, so an
-/// interrupted capture replays into the same versions.
-#[derive(Debug, PartialEq)]
-pub struct CaptureOutputsOperation {
-    scope: Arc<CaptureScope>,
-    /// The run area bucket the declared outputs were bound to, which may not exist yet.
-    area: Option<String>,
-    declared: VecDeque<OutputSelection>,
-    selections: Vec<OutputSelection>,
-    destinations: Vec<(NodeId, String, String)>,
-    buckets: VecDeque<String>,
-    hints: BTreeMap<(NodeId, String), SetHint>,
-    control: Option<AttemptControl>,
-    inherited: Vec<PlacementPolicyRef>,
-    queue: VecDeque<(OutputSelection, (NodeId, String, String))>,
-    outputs: Vec<OutputObject>,
-    now_ms: u64,
-    step: CaptureStep,
+    Source,
+    Quota(Box<SourceAuthorization>),
+    Replicate,
+    DeleteCopy,
+    DeleteStage,
+    Announce,
 }
 
 impl CaptureOutputsOperation {
@@ -823,45 +821,47 @@ impl CaptureOutputsOperation {
     }
 }
 
-impl Operation for CaptureOutputsOperation {
-    type Output = Vec<OutputObject>;
-    type Error = JobError;
+#[derive(Debug, PartialEq)]
+enum CaptureStep {
+    /// The group's run area bucket on this node is created when it is missing.
+    Area,
+    Resolve(OutputSelection),
+    Hint(String),
+    Reserve,
+    Role,
+    Stops,
+    Put,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+fn no_backend() -> JobError {
+    JobError::retryable("the attempt's backend is unavailable")
+}
 
-    fn first(&mut self) -> CaptureNext {
-        let Some(bucket) = self.area.clone() else {
-            return self.resolve_next();
-        };
-        let run = &self.scope.run;
-        let info = BucketInfo {
-            group_id: run.group_id,
-            created_at: SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms),
-            created_by: run.user_id,
-            cors_configuration: None,
-            storage_routing: Vec::new(),
-            placement_policies: Vec::new(),
-            placement_policy_generation: 0,
-            compression: Compression::Off,
-            distribution: None,
-        };
-        let create = CreateBucketOperation::new(bucket, info);
-        self.call(CaptureStep::Area, IoCall::child(create))
-    }
+/// The first object input the job holds no captured form of; inline inputs are never captured.
+pub(super) fn uncaptured_input<'a>(spec: &'a ExecutionSpec, record: &JobRecord) -> Option<&'a str> {
+    (spec.inputs.iter())
+        .filter(|input| !input.source.is_inline())
+        .find(|input| {
+            !(record.captured_inputs.iter())
+                .any(|captured| captured.destination_key == input.dest_key)
+        })
+        .map(|input| input.dest_key.as_str())
+}
 
-    fn next(&mut self, result: IoResult) -> CaptureNext {
-        match std::mem::replace(&mut self.step, CaptureStep::Put) {
-            CaptureStep::Area => self.area_created(result),
-            CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
-            CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
-            CaptureStep::Reserve => self.commits_reserved(result),
-            CaptureStep::Role => self.role_read(result),
-            CaptureStep::Stops => self.stops_read(result),
-            CaptureStep::Put => self.output_put(result),
-        }
-    }
+/// Union of the refs the captured inputs carry, so an output is never less constrained than what
+/// produced it, also on a node that holds no copy of an input.
+pub(super) fn input_refs(
+    spec: &ExecutionSpec,
+    record: &JobRecord,
+) -> Result<Vec<PlacementPolicyRef>, JobError> {
+    let refs: Vec<PlacementPolicyRef> = (record.captured_inputs.iter())
+        .filter(|captured| {
+            (spec.inputs.iter()).any(|input| input.dest_key == captured.destination_key)
+        })
+        .flat_map(|captured| captured.policies.iter().copied())
+        .collect();
+    PlacementPolicyRef::canonical_set(&refs)
+        .map_err(|error| JobError::permanent(format!("input policy refs invalid: {error}")))
 }
 
 #[cfg(test)]
