@@ -241,17 +241,46 @@ enum AdmitStep {
     Feature,
     Version,
     Key(Box<VersionView>),
-    Existing(Box<VersionView>, [u8; 32]),
+    Existing {
+        view: Box<VersionView>,
+        digest: [u8; 32],
+    },
     Inputs(Box<VersionView>),
-    Head(Box<VersionView>, String, String),
-    DirVersion(Box<VersionView>, String, String, Ulid),
-    DirBucket(Box<VersionView>, String, String),
-    DirList(Box<(VersionView, DirScan)>),
-    DirAuth(Box<(VersionView, DirScan)>),
+    Head {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirVersion {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+    },
+    DirBucket {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirList {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
+    DirAuth {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
     Output(Box<VersionView>),
     Encryption(Box<VersionView>),
-    Config(Box<VersionView>, bool),
-    Remote(Box<VersionView>, bool, bool),
+    Config {
+        view: Box<VersionView>,
+        protected: bool,
+    },
+    Remote {
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+    },
     Record,
     Submit(Box<WorkflowRunRecord>),
     Job(Box<WorkflowRunRecord>),
@@ -479,7 +508,11 @@ impl StartRunOperation {
                 key: key.clone(),
                 version_id: None,
             });
-            self.step = AdmitStep::Head(Box::new(view), bucket, key);
+            self.step = AdmitStep::Head {
+                view: Box::new(view),
+                bucket,
+                key,
+            };
             return Ok(Next::Call(IoCall::child(head)));
         }
         if !self.value_versions.is_empty() {
@@ -496,7 +529,12 @@ impl StartRunOperation {
                 key: key.clone(),
                 version_id: Some(version_id),
             });
-            self.step = AdmitStep::DirVersion(Box::new(view), bucket, key, version_id);
+            self.step = AdmitStep::DirVersion {
+                view: Box::new(view),
+                bucket,
+                key,
+                version_id,
+            };
             return Ok(Next::Call(IoCall::child(head)));
         }
         self.next_dir(view)
@@ -527,7 +565,11 @@ impl StartRunOperation {
                 (&bucket, key.trim_end_matches('/')),
                 Permission::READ,
             );
-            self.step = AdmitStep::DirBucket(Box::new(view), bucket, key);
+            self.step = AdmitStep::DirBucket {
+                view: Box::new(view),
+                bucket,
+                key,
+            };
             return Ok(Next::Call(IoCall::child(access)));
         }
         let local = self.node.0;
@@ -555,7 +597,10 @@ impl StartRunOperation {
             delimiter: None,
             start_after: None,
         });
-        self.step = AdmitStep::DirList(Box::new((view, scan)));
+        self.step = AdmitStep::DirList {
+            view: Box::new(view),
+            scan: Box::new(scan),
+        };
         Ok(Next::Call(IoCall::child(list)))
     }
 
@@ -576,7 +621,10 @@ impl StartRunOperation {
                 PolicyRequestExtras::rest(),
             );
             scan.checking = Some((key, version_id));
-            self.step = AdmitStep::DirAuth(Box::new((view, scan)));
+            self.step = AdmitStep::DirAuth {
+                view: Box::new(view),
+                scan: Box::new(scan),
+            };
             return Ok(Next::Call(IoCall::child(check)));
         }
         if scan.next_token.is_some() {
@@ -710,7 +758,11 @@ impl StartRunOperation {
             disallow_encrypted: !protected,
         };
         let resolve = RemoteInputsOperation::new(node, inputs, caller, self.token.clone());
-        self.step = AdmitStep::Remote(Box::new(view), protected, local_only);
+        self.step = AdmitStep::Remote {
+            view: Box::new(view),
+            protected,
+            local_only,
+        };
         Ok(Next::Call(IoCall::child(resolve)))
     }
 
@@ -989,13 +1041,16 @@ impl Operation for StartRunOperation {
                     return self.next_input(*view);
                 };
                 let known = RunKeyRecord::from_bytes(&value)?;
-                self.step = AdmitStep::Existing(view, known.request_digest);
+                self.step = AdmitStep::Existing {
+                    view,
+                    digest: known.request_digest,
+                };
                 Ok(Next::Call(IoCall::Read(vec![(
                     WORKFLOW_RUN_KEYSPACE,
                     run_key(known.run_id),
                 )])))
             }
-            AdmitStep::Existing(view, digest) => match super::run_answer(result)? {
+            AdmitStep::Existing { view, digest } => match super::run_answer(result)? {
                 Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
                     record,
                     created: false,
@@ -1014,7 +1069,7 @@ impl Operation for StartRunOperation {
                 })?;
                 self.next_input(*view)
             }
-            AdmitStep::Head(view, bucket, key) => {
+            AdmitStep::Head { view, bucket, key } => {
                 match result.child::<HeadObjectResult, HeadObjectError>()? {
                     Ok(head) => {
                         if let Some(version) = head.resolved_version_id.or(head.version_id) {
@@ -1038,52 +1093,56 @@ impl Operation for StartRunOperation {
                 }
                 self.next_head(*view)
             }
-            AdmitStep::DirVersion(view, bucket, key, version_id) => {
-                match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(_) => self.next_retained(*view),
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => Err(CatalogError::Invalid(format!(
-                        "pinned directory object {bucket}/{key} version {version_id} is unavailable"
-                    ))),
-                    Err(error) => Err(CatalogError::Storage(error.to_string())),
+            AdmitStep::DirVersion {
+                view,
+                bucket,
+                key,
+                version_id,
+            } => match result.child::<HeadObjectResult, HeadObjectError>()? {
+                Ok(_) => self.next_retained(*view),
+                Err(
+                    HeadObjectError::NoSuchKey
+                    | HeadObjectError::NoSuchVersion
+                    | HeadObjectError::DeleteMarker,
+                ) => Err(CatalogError::Invalid(format!(
+                    "pinned directory object {bucket}/{key} version {version_id} is unavailable"
+                ))),
+                Err(error) => Err(CatalogError::Storage(error.to_string())),
+            },
+            AdmitStep::DirBucket { view, bucket, key } => {
+                match super::data::bucket_answer(result) {
+                    Ok(info) => {
+                        let prefix = match key.is_empty() || key.ends_with('/') {
+                            true => key,
+                            false => format!("{key}/"),
+                        };
+                        if !self.directory_roots.iter().any(|root| {
+                            root.source_node_id.is_none()
+                                && root.bucket == bucket
+                                && root.prefix == prefix
+                        }) {
+                            self.directory_roots.push(DirectoryRoot {
+                                bucket: bucket.clone(),
+                                prefix: prefix.clone(),
+                                version_id: None,
+                                source_node_id: None,
+                            });
+                        }
+                        let scan = DirScan {
+                            bucket,
+                            group_id: info.group_id,
+                            prefix,
+                            pending: VecDeque::new(),
+                            checking: None,
+                            next_token: None,
+                        };
+                        self.list_dir(*view, scan)
+                    }
+                    Err(CatalogError::NotFound | CatalogError::Forbidden) => self.next_dir(*view),
+                    Err(error) => Err(error),
                 }
             }
-            AdmitStep::DirBucket(view, bucket, key) => match super::data::bucket_answer(result) {
-                Ok(info) => {
-                    let prefix = match key.is_empty() || key.ends_with('/') {
-                        true => key,
-                        false => format!("{key}/"),
-                    };
-                    if !self.directory_roots.iter().any(|root| {
-                        root.source_node_id.is_none()
-                            && root.bucket == bucket
-                            && root.prefix == prefix
-                    }) {
-                        self.directory_roots.push(DirectoryRoot {
-                            bucket: bucket.clone(),
-                            prefix: prefix.clone(),
-                            version_id: None,
-                            source_node_id: None,
-                        });
-                    }
-                    let scan = DirScan {
-                        bucket,
-                        group_id: info.group_id,
-                        prefix,
-                        pending: VecDeque::new(),
-                        checking: None,
-                        next_token: None,
-                    };
-                    self.list_dir(*view, scan)
-                }
-                Err(CatalogError::NotFound | CatalogError::Forbidden) => self.next_dir(*view),
-                Err(error) => Err(error),
-            },
-            AdmitStep::DirList(state) => {
-                let (view, mut scan) = *state;
+            AdmitStep::DirList { view, mut scan } => {
                 let listed = result
                     .child::<ListBucketResult, ListBucketError>()?
                     .map_err(|error| CatalogError::Storage(error.to_string()))?;
@@ -1091,10 +1150,9 @@ impl Operation for StartRunOperation {
                     scan.pending.push_back((object.head.key, object.version_id));
                 }
                 scan.next_token = listed.continuation_token;
-                self.next_dir_auth(view, scan)
+                self.next_dir_auth(*view, *scan)
             }
-            AdmitStep::DirAuth(state) => {
-                let (view, mut scan) = *state;
+            AdmitStep::DirAuth { view, mut scan } => {
                 let checking = scan.checking.take();
                 match result.child::<(), AuthorizeError>()? {
                     Ok(()) => {
@@ -1148,7 +1206,7 @@ impl Operation for StartRunOperation {
                     ) => {}
                     Err(error) => return Err(CatalogError::Storage(error.to_string())),
                 }
-                self.next_dir_auth(view, scan)
+                self.next_dir_auth(*view, *scan)
             }
             AdmitStep::Output(view) => {
                 super::data::bucket_answer(result).map_err(|error| match error {
@@ -1161,12 +1219,12 @@ impl Operation for StartRunOperation {
             }
             AdmitStep::Encryption(view) => {
                 let protected = self.protection(result)?;
-                self.step = AdmitStep::Config(view, protected);
+                self.step = AdmitStep::Config { view, protected };
                 Ok(Next::Call(IoCall::child(GetConfigOperation::new(
                     self.node.1,
                 ))))
             }
-            AdmitStep::Config(view, protected) => {
+            AdmitStep::Config { view, protected } => {
                 let config = result.child::<RealmConfigDocument, GetConfigError>()?;
                 let cfg = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
                 let kind = node_kind(&cfg, self.node.0).ok_or_else(|| {
@@ -1193,7 +1251,11 @@ impl Operation for StartRunOperation {
                 self.queue_remote(&cfg, local_only)?;
                 self.next_remote(*view, protected, local_only)
             }
-            AdmitStep::Remote(view, protected, local_only) => {
+            AdmitStep::Remote {
+                view,
+                protected,
+                local_only,
+            } => {
                 type Answers = Vec<(InputSelection, CapturedInput)>;
                 let answers = result.child::<Answers, SubmitJobError>()?;
                 let asked = std::mem::take(&mut self.asked);
