@@ -685,111 +685,16 @@ impl Operation for FinalizeOperation {
     fn next(&mut self, result: IoResult) -> FinalNext {
         let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, Step::Last) {
-            Step::Intent(attempt) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(error) => return self.park(unreadable(error)),
-                };
-                let cancel_requested = record.is_some_and(|record| record.cancel_requested);
-                self.intent_read(cancel_requested, *attempt)
-            }
-            Step::Started(status) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => self.judge(self.pending_cancel, *status),
-                Err(error) => {
-                    warn!(job_id = %scope.job_id, error = %error, "Attempt start evidence write failed");
-                    Ok(Next::Done(()))
-                }
-            },
-            // A re-entry may already be cancelling, so this write may lose harmlessly.
-            Step::Cancelling(reason) => {
-                let _ = result.child::<JobRecord, JobMutationError>()?;
-                self.call(Step::Stop(reason), scope.backend(ComputeRequest::Cancel))
-            }
-            Step::Stop(reason) => {
-                let evidence = match compute_answer(result)? {
-                    ComputeAnswer::Cancelled(evidence) => evidence,
-                    _ => Err(BackendError::Unavailable("no backend".to_string())),
-                };
-                match reason {
-                    // The identity is only needed to record outputs, so the stop comes first.
-                    StopFor::Cancel => {
-                        let epoch = scope.fence.attempt_epoch;
-                        let read = read_attempt_control(scope.job_id, epoch);
-                        let step = Step::ControlFirst(Box::new(evidence));
-                        self.call(step, IoCall::child(read))
-                    }
-                    other => self.plan_stopped(other, evidence),
-                }
-            }
-            Step::ControlFirst(evidence) => {
-                self.control_read(result)?;
-                if self.control.is_none() {
-                    return self.control_failed();
-                }
-                self.plan_cancelled(*evidence)
-            }
-            Step::ExportRecord { until_stop } => {
-                match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(Some(record)) => {
-                        let capture = scope.capture(&Arc::new(record), until_stop);
-                        let Some(capture) = capture else {
-                            let error = JobError::permanent("output capture needs a net handle");
-                            return self.fail_empty(Some(0), error);
-                        };
-                        let capture = CaptureOutputsOperation::new(capture);
-                        let step = Step::Export { until_stop };
-                        self.call(step, IoCall::child(capture))
-                    }
-                    Ok(None) => Ok(Next::Done(())),
-                    Err(error) => {
-                        let message = format!("output job lookup failed: {error}");
-                        self.park(JobError::retryable(message))
-                    }
-                }
-            }
-            Step::Export { until_stop } => {
-                match result.child::<Vec<OutputObject>, JobError>()? {
-                    Ok(outputs) => {
-                        self.captured = outputs;
-                        self.next_task()
-                    }
-                    // The cancel path itself captures what finished before the cancel.
-                    Err(error) if !until_stop => {
-                        info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                        self.cancel_capture()
-                    }
-                    Err(error) => self.call(Step::ExportStops(Box::new(error)), stops_call()),
-                }
-            }
-            Step::ExportStops(error) => match result.event()? {
-                Event::Job(JobEvent::Stops(stops)) if stops.cancelled => {
-                    info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                    self.cancel_capture()
-                }
-                _ => {
-                    let read = read_job_record(scope.job_id);
-                    self.call(Step::ExportIntent(error), IoCall::child(read))
-                }
-            },
-            Step::ExportIntent(error) => {
-                let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
-                    Ok(record) => record,
-                    Err(read) => return self.park(unreadable(read)),
-                };
-                match record.is_some_and(|record| record.cancel_requested) {
-                    true => {
-                        info!(job_id = %scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
-                        self.cancel_capture()
-                    }
-                    false => self.capture_failed(*error),
-                }
-            }
-            Step::CaptureCancelling => {
-                let _ = result.child::<JobRecord, JobMutationError>()?;
-                let bucket = &scope.bucket;
-                let result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
-                self.end(RunEnding::Cancel { result })
-            }
+            Step::Intent(attempt) => self.intent_answered(result, *attempt),
+            Step::Started(status) => self.start_recorded(result, *status),
+            Step::Cancelling(reason) => self.cancelling_written(result, reason),
+            Step::Stop(reason) => self.stop_answered(result, reason),
+            Step::ControlFirst(evidence) => self.cancel_control_read(result, *evidence),
+            Step::ExportRecord { until_stop } => self.export_record_read(result, until_stop),
+            Step::Export { until_stop } => self.export_answered(result, until_stop),
+            Step::ExportStops(error) => self.export_stops_read(result, error),
+            Step::ExportIntent(error) => self.export_intent_read(result, *error),
+            Step::CaptureCancelling => self.capture_cancel_written(result),
             Step::Control => {
                 self.control_read(result)?;
                 if self.control.is_none() {
@@ -953,6 +858,134 @@ impl Operation for FinalizeOperation {
 }
 
 impl FinalizeOperation {
+    fn intent_answered(
+        &mut self,
+        result: IoResult,
+        attempt: Result<AttemptStatus, BackendError>,
+    ) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(error) => return self.park(unreadable(error)),
+        };
+        let cancel_requested = record.is_some_and(|record| record.cancel_requested);
+        self.intent_read(cancel_requested, attempt)
+    }
+
+    fn start_recorded(&mut self, result: IoResult, status: AttemptStatus) -> FinalNext {
+        match result.child::<JobRecord, JobMutationError>()? {
+            Ok(_) => self.judge(self.pending_cancel, status),
+            Err(error) => {
+                warn!(job_id = %self.scope.job_id, error = %error, "Attempt start evidence write failed");
+                Ok(Next::Done(()))
+            }
+        }
+    }
+
+    fn cancelling_written(&mut self, result: IoResult, reason: StopFor) -> FinalNext {
+        // A re-entry may already be cancelling, so this write may lose harmlessly.
+        let _ = result.child::<JobRecord, JobMutationError>()?;
+        let stop = self.scope.backend(ComputeRequest::Cancel);
+        self.call(Step::Stop(reason), stop)
+    }
+
+    fn stop_answered(&mut self, result: IoResult, reason: StopFor) -> FinalNext {
+        let evidence = match compute_answer(result)? {
+            ComputeAnswer::Cancelled(evidence) => evidence,
+            _ => Err(BackendError::Unavailable("no backend".to_string())),
+        };
+        match reason {
+            // The identity is only needed to record outputs, so the stop comes first.
+            StopFor::Cancel => {
+                let epoch = self.scope.fence.attempt_epoch;
+                let read = read_attempt_control(self.scope.job_id, epoch);
+                let step = Step::ControlFirst(Box::new(evidence));
+                self.call(step, IoCall::child(read))
+            }
+            other => self.plan_stopped(other, evidence),
+        }
+    }
+
+    fn cancel_control_read(
+        &mut self,
+        result: IoResult,
+        evidence: Result<CancelEvidence, BackendError>,
+    ) -> FinalNext {
+        self.control_read(result)?;
+        if self.control.is_none() {
+            return self.control_failed();
+        }
+        self.plan_cancelled(evidence)
+    }
+
+    fn export_record_read(&mut self, result: IoResult, until_stop: bool) -> FinalNext {
+        match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(Some(record)) => {
+                let capture = self.scope.capture(&Arc::new(record), until_stop);
+                let Some(capture) = capture else {
+                    let error = JobError::permanent("output capture needs a net handle");
+                    return self.fail_empty(Some(0), error);
+                };
+                let capture = CaptureOutputsOperation::new(capture);
+                let step = Step::Export { until_stop };
+                self.call(step, IoCall::child(capture))
+            }
+            Ok(None) => Ok(Next::Done(())),
+            Err(error) => {
+                let message = format!("output job lookup failed: {error}");
+                self.park(JobError::retryable(message))
+            }
+        }
+    }
+
+    fn export_answered(&mut self, result: IoResult, until_stop: bool) -> FinalNext {
+        match result.child::<Vec<OutputObject>, JobError>()? {
+            Ok(outputs) => {
+                self.captured = outputs;
+                self.next_task()
+            }
+            // The cancel path itself captures what finished before the cancel.
+            Err(error) if !until_stop => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            Err(error) => self.call(Step::ExportStops(Box::new(error)), stops_call()),
+        }
+    }
+
+    fn export_stops_read(&mut self, result: IoResult, error: Box<JobError>) -> FinalNext {
+        match result.event()? {
+            Event::Job(JobEvent::Stops(stops)) if stops.cancelled => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            _ => {
+                let read = read_job_record(self.scope.job_id);
+                self.call(Step::ExportIntent(error), IoCall::child(read))
+            }
+        }
+    }
+
+    fn export_intent_read(&mut self, result: IoResult, error: JobError) -> FinalNext {
+        let record = match result.child::<Option<JobRecord>, JobMutationError>()? {
+            Ok(record) => record,
+            Err(read) => return self.park(unreadable(read)),
+        };
+        match record.is_some_and(|record| record.cancel_requested) {
+            true => {
+                info!(job_id = %self.scope.job_id, error = ?error, "Output capture of a cancelled run stopped");
+                self.cancel_capture()
+            }
+            false => self.capture_failed(error),
+        }
+    }
+
+    fn capture_cancel_written(&mut self, result: IoResult) -> FinalNext {
+        let _ = result.child::<JobRecord, JobMutationError>()?;
+        let bucket = &self.scope.bucket;
+        let result = execution_result(bucket, Some(0), Vec::new(), LogTails::default());
+        self.end(RunEnding::Cancel { result })
+    }
+
     fn with_clock(mut self, now_ms: u64) -> Self {
         self.now_ms = now_ms;
         self
