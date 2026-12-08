@@ -68,11 +68,18 @@ pub enum CatalogError {
     Coordinator(WorkflowError),
     #[error("storage failed: {0}")]
     Storage(String),
+    #[error("storage failed: {0}")]
+    Io(#[from] IoError),
 }
 
-impl From<IoError> for CatalogError {
-    fn from(error: IoError) -> Self {
-        Self::Storage(error.to_string())
+impl CatalogError {
+    /// Whether this may be an ordinary client outcome; storage, runner and coordinator
+    /// failures and unavailability are not.
+    pub(crate) fn is_expected(&self) -> bool {
+        !matches!(
+            self,
+            Self::Storage(_) | Self::Io(_) | Self::Coordinator(_) | Self::Unavailable(_)
+        )
     }
 }
 

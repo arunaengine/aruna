@@ -121,6 +121,7 @@ pub(crate) fn map_catalog(error: CatalogError) -> AutomationError {
         }
         CatalogError::Coordinator(error) => AutomationError::Unavailable(error.to_string()),
         CatalogError::Storage(message) => AutomationError::Storage(message),
+        CatalogError::Io(error) => AutomationError::Io(error),
     }
 }
 
@@ -516,7 +517,7 @@ impl Operation for CommitBundleOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 

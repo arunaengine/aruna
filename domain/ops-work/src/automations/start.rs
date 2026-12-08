@@ -143,7 +143,7 @@ impl Operation for StartManualOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -331,6 +331,6 @@ impl Operation for StartEventsOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }

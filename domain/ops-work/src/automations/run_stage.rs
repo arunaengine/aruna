@@ -706,6 +706,6 @@ impl Operation for StartStageRun {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }

@@ -86,6 +86,8 @@ pub enum AutomationError {
     Unavailable(String),
     #[error("storage failed: {0}")]
     Storage(String),
+    #[error("storage failed: {0}")]
+    Io(#[from] IoError),
 }
 
 impl AutomationError {
@@ -94,6 +96,11 @@ impl AutomationError {
             reason: reason.into(),
             retry_after: retry_after.max(1),
         }
+    }
+
+    /// Whether this is an ordinary client outcome; storage and runner failures are not.
+    pub(crate) fn is_expected(&self) -> bool {
+        !matches!(self, Self::Storage(_) | Self::Io(_))
     }
 }
 
@@ -106,12 +113,6 @@ pub(crate) fn pinned_retry_after(window: Window, pinned_ms: u64, now_ms: u64) ->
         .saturating_add(1)
         .saturating_mul(span);
     expiry_ms.saturating_sub(now_ms).div_ceil(1_000).max(1)
-}
-
-impl From<IoError> for AutomationError {
-    fn from(error: IoError) -> Self {
-        Self::Storage(error.to_string())
-    }
 }
 
 impl From<ConversionError> for AutomationError {

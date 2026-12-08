@@ -149,7 +149,7 @@ impl Operation for CancelFiringOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -427,7 +427,7 @@ impl Operation for ResolveStageOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -520,7 +520,7 @@ impl Operation for ResumeFiringOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
@@ -637,7 +637,7 @@ impl Operation for DecideStageOperation {
     }
 
     fn expected_error(error: &AutomationError) -> bool {
-        !matches!(error, AutomationError::Storage(_))
+        error.is_expected()
     }
 }
 
