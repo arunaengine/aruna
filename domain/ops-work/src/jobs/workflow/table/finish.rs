@@ -45,45 +45,6 @@ use super::store::{
 /// Pointer moves that lose to another writer are built again on its metadata this often.
 const COMMIT_TRIES: usize = 5;
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Rows,
-    Account,
-    Cutoff,
-    Registration,
-    Mode,
-    Bucket,
-    AllowTable,
-    Copy,
-    Pointer,
-    PointerBytes(Ulid),
-    Metadata(PointerHead),
-    MetadataBytes(PointerHead),
-    Query,
-    Stored,
-    Commit,
-    Recorded,
-}
-
-/// The pointer a commit is built on: its version and the pointer it names.
-#[derive(Debug, PartialEq)]
-struct PointerHead {
-    head: Ulid,
-    current: TablePointer,
-}
-
-/// What the worker built on the current metadata: the next metadata file and its manifests.
-#[derive(Debug, PartialEq)]
-struct Built {
-    head: Ulid,
-    current: TablePointer,
-    before: String,
-    location: String,
-    json: String,
-    snapshot_id: i64,
-    files: VecDeque<(String, Vec<u8>)>,
-}
-
 /// Commits the finished table job of `finish`, at most once across all its attempts. Only a
 /// refusal the caller can never fix is permanent; outages and lost races stay retryable.
 #[derive(Debug, PartialEq)]
@@ -100,6 +61,41 @@ pub struct FinishTableOperation {
 }
 
 type FinishNext = Result<Next<()>, FinishError>;
+
+impl Operation for FinishTableOperation {
+    type Output = ();
+    type Error = FinishError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> FinishNext {
+        let rows = ReceiptRowsOperation::new(self.finish.job_id);
+        self.call(Step::Rows, IoCall::child(rows))
+    }
+
+    fn next(&mut self, result: IoResult) -> FinishNext {
+        match std::mem::replace(&mut self.step, Step::Commit) {
+            Step::Rows => self.receipt_rows_read(result),
+            Step::Account => self.account_checked(result),
+            Step::Cutoff => self.cutoff_checked(result),
+            Step::Registration => self.registration_read(result),
+            Step::Mode => self.mode_read(result),
+            Step::Bucket => self.bucket_read(result),
+            Step::AllowTable => self.table_allowed(result),
+            Step::Copy => self.files_copied(result),
+            Step::Pointer => self.pointer_read(result),
+            Step::PointerBytes(head) => self.pointer_collected(result, head),
+            Step::Metadata(pointer) => self.metadata_read(result, pointer),
+            Step::MetadataBytes(pointer) => self.metadata_collected(result, pointer),
+            Step::Query => self.query_answered(result),
+            Step::Stored => self.file_stored(result),
+            Step::Commit => self.commit_answered(result),
+            Step::Recorded => self.pointer_recorded(result),
+        }
+    }
+}
 
 impl FinishTableOperation {
     pub fn new(finish: TableFinish, ids: (RealmId, NodeId), routing: NodeRouting) -> Self {
@@ -499,39 +495,43 @@ impl FinishTableOperation {
     }
 }
 
-impl Operation for FinishTableOperation {
-    type Output = ();
-    type Error = FinishError;
+#[derive(Debug, PartialEq)]
+enum Step {
+    Rows,
+    Account,
+    Cutoff,
+    Registration,
+    Mode,
+    Bucket,
+    AllowTable,
+    Copy,
+    Pointer,
+    PointerBytes(Ulid),
+    Metadata(PointerHead),
+    MetadataBytes(PointerHead),
+    Query,
+    Stored,
+    Commit,
+    Recorded,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+/// The pointer a commit is built on: its version and the pointer it names.
+#[derive(Debug, PartialEq)]
+struct PointerHead {
+    head: Ulid,
+    current: TablePointer,
+}
 
-    fn first(&mut self) -> FinishNext {
-        let rows = ReceiptRowsOperation::new(self.finish.job_id);
-        self.call(Step::Rows, IoCall::child(rows))
-    }
-
-    fn next(&mut self, result: IoResult) -> FinishNext {
-        match std::mem::replace(&mut self.step, Step::Commit) {
-            Step::Rows => self.receipt_rows_read(result),
-            Step::Account => self.account_checked(result),
-            Step::Cutoff => self.cutoff_checked(result),
-            Step::Registration => self.registration_read(result),
-            Step::Mode => self.mode_read(result),
-            Step::Bucket => self.bucket_read(result),
-            Step::AllowTable => self.table_allowed(result),
-            Step::Copy => self.files_copied(result),
-            Step::Pointer => self.pointer_read(result),
-            Step::PointerBytes(head) => self.pointer_collected(result, head),
-            Step::Metadata(pointer) => self.metadata_read(result, pointer),
-            Step::MetadataBytes(pointer) => self.metadata_collected(result, pointer),
-            Step::Query => self.query_answered(result),
-            Step::Stored => self.file_stored(result),
-            Step::Commit => self.commit_answered(result),
-            Step::Recorded => self.pointer_recorded(result),
-        }
-    }
+/// What the worker built on the current metadata: the next metadata file and its manifests.
+#[derive(Debug, PartialEq)]
+struct Built {
+    head: Ulid,
+    current: TablePointer,
+    before: String,
+    location: String,
+    json: String,
+    snapshot_id: i64,
+    files: VecDeque<(String, Vec<u8>)>,
 }
 
 #[cfg(test)]
