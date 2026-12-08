@@ -116,6 +116,18 @@ jobs:
           --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp
           --lib --bins --tests --all-features --locked --archive-file nextest-crates.tar.zst
 
+      # The plugin examples run one test binary, so they download it alone. The same selection
+      # leaves Cargo nothing to rebuild.
+      - name: Build the plugin test archive
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/dev/rustc_coverage.sh
+        run: >-
+          cargo nextest archive --workspace --exclude aruna --exclude aruna-api --exclude aruna-doctor
+          --exclude aruna-api-core --exclude aruna-api-storage --exclude aruna-api-s3 --exclude aruna-api-access
+          --exclude aruna-api-metadata --exclude aruna-api-work --exclude aruna-api-mcp
+          --lib --bins --tests --all-features --locked --archive-file nextest-plugins.tar.zst
+          -E 'package(aruna-wasm-host) & binary(integration)'
+
       # nextest never runs doctests; this keeps them in the gate. The wrapper reuses the libraries.
       - name: Run doctests
         env:
@@ -133,6 +145,15 @@ jobs:
           path: nextest-crates.tar.zst
           if-no-files-found: error
           # The archive is already zstd compressed.
+          compression-level: 0
+          retention-days: 1
+
+      - name: Upload the plugin test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-plugins
+          path: nextest-plugins.tar.zst
+          if-no-files-found: error
           compression-level: 0
           retention-days: 1
 
@@ -1051,21 +1072,45 @@ jobs:
 
   # Builds every plugin example with its toolchain and runs it in the plugin runtime against fakes.
   plugin-examples:
-    name: Plugin examples
+    name: Plugin examples (${{ matrix.shard }}/2)
     needs: test-build-crates
     runs-on: ubuntu-latest
     # Hang cap for the example builds and runs, as for the eLabFTW job.
     timeout-minutes: 45
+    # Each test compiles its own component with Cranelift, so two runners halve the run.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     steps:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
-      # The Rust examples build with cargo for WASM inside the test run.
+      # The tests key each built example by its inputs; an older entry still serves the examples
+      # whose inputs did not change. Each shard keeps its own examples and the pinned build tools.
+      # The key also covers the tests, which decide each shard's examples.
+      - name: Restore the built examples
+        id: examples
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/plugin-example-cache
+            ~/.cache/uv
+            ~/.npm
+          key: >-
+            plugin-examples-${{ matrix.shard }}-${{ hashFiles('plugins/examples/**', 'plugins/sdk/**', 'plugins/wit/**',
+            'runtime/wasm-host/src/**', 'runtime/wasm-host/tests/**', 'runtime/wasm-host/Cargo.toml',
+            'domain/plugin-contract/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: plugin-examples-${{ matrix.shard }}-
+
+      # The Rust examples build with cargo for WASM inside the test run, unless all are cached.
       - name: Set up Rust
+        if: steps.examples.outputs.cache-hit != 'true'
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: plugin-examples
+          shared-key: wasm-plugins
+          save: "false"
 
       - name: Add the WASM target
         run: rustup target add wasm32-unknown-unknown
@@ -1078,14 +1123,16 @@ jobs:
       - name: Download the test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: nextest-crates
+          name: nextest-plugins
 
       - name: Run the Python library tests
+        if: matrix.shard == 1
         working-directory: plugins/sdk/python
         run: uv run --no-project --python 3.12 python -m unittest discover -s tests -t . -p 'test_*.py'
 
       # The runner's Node.js runs the JavaScript library tests and the pinned jco and esbuild.
       - name: Run the JavaScript library tests
+        if: matrix.shard == 1
         working-directory: plugins/sdk/javascript
         run: node --test tests/*.test.js
 
@@ -1094,9 +1141,19 @@ jobs:
           LLVM_PROFILE_FILE: /dev/null
           RUST_MIN_STACK: 8388608
         run: >-
-          cargo-nextest nextest run --archive-file nextest-crates.tar.zst --workspace-remap . --extract-to . --extract-overwrite
-          --profile ci --run-ignored all --no-tests fail
+          cargo-nextest nextest run --archive-file nextest-plugins.tar.zst --workspace-remap . --extract-to . --extract-overwrite
+          --profile ci --run-ignored all --no-tests fail --partition count:${{ matrix.shard }}/2
           -E "package(aruna-wasm-host) & binary(integration) & test(/^(examples|elabftw_python)::/)"
+
+      - name: Save the built examples
+        if: github.ref == 'refs/heads/main' && steps.examples.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            target/plugin-example-cache
+            ~/.cache/uv
+            ~/.npm
+          key: ${{ steps.examples.outputs.cache-primary-key }}
 
   restart-stress:
     name: Restart scale stress
@@ -1202,10 +1259,11 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      # The plugin examples read this cache for their own WASM builds.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: elabftw-example
+          shared-key: wasm-plugins
 
       - name: Add the WASM target
         run: rustup target add wasm32-unknown-unknown
