@@ -785,6 +785,277 @@ impl Operation for WriteReplicaOperation {
 }
 
 impl WriteReplicaOperation {
+    /// Checks a frame against the rows `first` read and decides its writes: an intermediate frame
+    /// stages its chunks, a final frame publishes the run, its catalog rows and its pages.
+    fn apply_frame(&mut self, mut rows: PlanRows) -> Result<Next<u32>, CatalogError> {
+        let stored = self.stored_rows(&mut rows)?;
+        let mut frame = self.open_frame(&mut rows)?;
+        if !frame.more && self.first_page > frame.head.pages {
+            return Err(CatalogError::NotFound);
+        }
+        if let Some(replicated) = self.workflow.take() {
+            self.apply_bundle(replicated, &stored, &mut frame, &mut rows)?;
+        }
+        if frame.more {
+            return self.stage_frame(&stored, frame);
+        }
+        self.commit_frame(&stored, frame, &mut rows)
+    }
+
+    /// The stored run, which must be this peer's copy, the catalog rows, and the rows earlier
+    /// frames of this transfer staged.
+    fn stored_rows(&self, rows: &mut PlanRows) -> Result<StoredRows, CatalogError> {
+        let (run_id, peer) = (self.run.run_id, self.peer);
+        let run = read_row(rows, WORKFLOW_RUN_KEYSPACE, run_key(run_id))?
+            .map(|value| WorkflowRunRecord::from_bytes(&value))
+            .transpose()?;
+        if let Some(old) = &run
+            && (old.node_id == self.local
+                || old.node_id != peer
+                || old.group_id != self.run.group_id)
+        {
+            return Err(CatalogError::Forbidden);
+        }
+        let ver_key = version_key(self.run.workflow_id, self.run.version);
+        let mut stored = StoredRows {
+            run,
+            workflow: read_row(rows, WORKFLOW_KEYSPACE, workflow_key(self.run.workflow_id))?,
+            version: read_row(rows, WORKFLOW_VERSION_KEYSPACE, ver_key.clone())?,
+            source: read_row(rows, WORKFLOW_SOURCE_KEYSPACE, ver_key)?,
+            ..StoredRows::default()
+        };
+        let transfer = self.workflow.as_ref().map_or(0, |wf| wf.transfer_id);
+        if transfer != 0 {
+            let staged = |kind| staged_key(run_id, peer, transfer, kind);
+            stored.staged_workflow = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Workflow))?;
+            stored.staged_version = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Version))?;
+            stored.staged_source = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Source))?;
+            let meta = stage_meta_key(run_id, peer, transfer);
+            stored.meta = read_row(rows, RUN_LOG_KEYSPACE, meta)?;
+        }
+        Ok(stored)
+    }
+
+    /// The frame's transfer, the stored log head its pages extend and the tools earlier frames of
+    /// the transfer staged.
+    fn open_frame(&self, rows: &mut PlanRows) -> Result<Frame, CatalogError> {
+        let run_id = self.run.run_id;
+        let head = read_row(rows, RUN_LOG_KEYSPACE, head_key(run_id))?
+            .map(|value| LogHead::from_bytes(&value))
+            .transpose()?
+            .unwrap_or_default();
+        let transfer = self.workflow.as_ref().map_or(0, |wf| wf.transfer_id);
+        let index = match transfer {
+            0 => None,
+            _ => {
+                let key = staged_tools_key(run_id, self.peer, transfer);
+                read_row(rows, RUN_LOG_KEYSPACE, key)?
+            }
+        };
+        Ok(Frame {
+            transfer,
+            more: self.workflow.as_ref().is_some_and(|wf| wf.more),
+            stub: self.workflow.as_ref().is_some_and(|wf| wf.stub_run),
+            head,
+            staged_tools: index
+                .as_deref()
+                .and_then(|bytes| postcard::from_bytes(bytes).ok())
+                .unwrap_or_default(),
+            ..Frame::default()
+        })
+    }
+
+    /// Applies the payload a frame carries: its tools, its chunks and, in a final frame only, the
+    /// inline workflow, version and source rows.
+    fn apply_bundle(
+        &self,
+        replicated: ReplicatedWorkflow,
+        stored: &StoredRows,
+        frame: &mut Frame,
+        rows: &mut PlanRows,
+    ) -> Result<(), CatalogError> {
+        if frame.more
+            && (!replicated.workflow.is_empty()
+                || !replicated.version.is_empty()
+                || replicated.source.is_some())
+        {
+            return Err(CatalogError::Forbidden);
+        }
+        for bytes in replicated.tools {
+            let tool = ToolRecord::from_bytes(&bytes).map_err(|_| CatalogError::Forbidden)?;
+            self.update_tool(frame, rows, (tool.tool_id, tool.version), &bytes)?;
+        }
+        for chunk in replicated.chunks {
+            self.apply_chunk(chunk, stored, frame, rows)?;
+        }
+        if frame.more {
+            return Ok(());
+        }
+        if !replicated.workflow.is_empty() {
+            hold_once(&mut frame.workflow, replicated.workflow)?;
+        }
+        if !replicated.version.is_empty() {
+            hold_once(&mut frame.version, replicated.version)?;
+        }
+        if let Some(source) = replicated.source {
+            hold_once(&mut frame.source, source)?;
+        }
+        Ok(())
+    }
+
+    /// Stores a partial chunk, or joins a final chunk with the parts earlier frames stored and
+    /// applies the whole payload by its kind.
+    fn apply_chunk(
+        &self,
+        chunk: ReplicatedChunk,
+        stored: &StoredRows,
+        frame: &mut Frame,
+        rows: &mut PlanRows,
+    ) -> Result<(), CatalogError> {
+        let space = RUN_LOG_KEYSPACE;
+        let target = chunk_target(&chunk.kind);
+        let (run_id, peer, transfer) = (self.run.run_id, self.peer, frame.transfer);
+        let part_key = |index| chunk_key(run_id, peer, transfer, target, index);
+        if chunk.index + 1 < chunk.total {
+            let part = ByteView::from(chunk.data);
+            frame.writes.push((space, part_key(chunk.index), part));
+            return Ok(());
+        }
+        let mut assembled = Vec::new();
+        for prior in 0..chunk.index {
+            let part = read_row(rows, space, part_key(prior))?.ok_or(CatalogError::NotFound)?;
+            assembled.extend_from_slice(&part);
+            frame.deletes.push((space, part_key(prior)));
+        }
+        assembled.extend_from_slice(&chunk.data);
+        match chunk.kind {
+            ChunkKind::Source => {
+                WorkflowFiles::from_bytes(&assembled).map_err(|_| CatalogError::Forbidden)?;
+                if frame.more {
+                    let staged = stored.staged_source.as_deref();
+                    self.stage_row(frame, ChunkKind::Source, staged, assembled)
+                } else {
+                    hold_once(&mut frame.source, assembled)
+                }
+            }
+            ChunkKind::Workflow => {
+                self.run_workflow(&assembled)?;
+                if frame.more {
+                    let staged = stored.staged_workflow.as_deref();
+                    self.stage_row(frame, ChunkKind::Workflow, staged, assembled)
+                } else {
+                    hold_once(&mut frame.workflow, assembled)
+                }
+            }
+            ChunkKind::Version => {
+                self.run_version(&assembled)?;
+                if frame.more {
+                    let staged = stored.staged_version.as_deref();
+                    self.stage_row(frame, ChunkKind::Version, staged, assembled)
+                } else {
+                    hold_once(&mut frame.version, assembled)
+                }
+            }
+            ChunkKind::Run => {
+                if frame.more || frame.run.is_some() {
+                    return Err(CatalogError::Forbidden);
+                }
+                let full = WorkflowRunRecord::from_bytes(&assembled)
+                    .map_err(|_| CatalogError::Forbidden)?;
+                if full.run_id != self.run.run_id
+                    || full.realm_id != self.run.realm_id
+                    || full.group_id != self.run.group_id
+                    || full.workflow_id != self.run.workflow_id
+                    || full.version != self.run.version
+                    || full.node_id != self.run.node_id
+                    || full.local_only
+                {
+                    return Err(CatalogError::Forbidden);
+                }
+                frame.run = Some(full);
+                Ok(())
+            }
+            ChunkKind::Tool(id, version) => {
+                self.update_tool(frame, rows, (id, version), &assembled)
+            }
+            ChunkKind::Page(number) => {
+                if frame.more {
+                    return Err(CatalogError::Forbidden);
+                }
+                let existing = read_row(rows, space, page_key(run_id, number))?;
+                if number > frame.head.pages {
+                    return Err(CatalogError::NotFound);
+                }
+                frame.put_page(run_id, number, assembled, existing)
+            }
+        }
+    }
+
+    /// Writes a tool newer than its current copy: to its staged row while more frames follow, else
+    /// to the catalog. A payload naming another tool is refused.
+    fn update_tool(
+        &self,
+        frame: &mut Frame,
+        rows: &mut PlanRows,
+        tool: (String, String),
+        bytes: &[u8],
+    ) -> Result<(), CatalogError> {
+        let (space, row) = self.tool_row(frame.more, frame.transfer, &tool.0, &tool.1);
+        let existing = read_row(rows, space, row.clone())?;
+        let expected = tool_key(&tool.0, &tool.1, self.run.group_id);
+        let Some((key, value)) = tool_update(existing.as_deref(), bytes, self.run.group_id)? else {
+            return Ok(());
+        };
+        if key != expected {
+            return Err(CatalogError::Forbidden);
+        }
+        if !frame.more {
+            frame.writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
+            return Ok(());
+        }
+        frame.writes.push((space, row, value));
+        if !frame.staged_tools.contains(&tool) {
+            frame.staged_tools.push(tool);
+            frame.tools_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// The row that holds a tool's current copy: its staged row while more frames follow, else its
+    /// catalog row.
+    fn tool_row(&self, more: bool, transfer: u64, id: &str, version: &str) -> (KeySpace, Key) {
+        if more {
+            let kind = ChunkKind::Tool(id.to_string(), version.to_string());
+            return (
+                RUN_LOG_KEYSPACE,
+                staged_key(self.run.run_id, self.peer, transfer, kind),
+            );
+        }
+        (
+            WORKFLOW_TOOL_KEYSPACE,
+            tool_key(id, version, self.run.group_id),
+        )
+    }
+
+    /// Stages a catalog row for this transfer; a copy that differs from what an earlier frame
+    /// staged is refused.
+    fn stage_row(
+        &self,
+        frame: &mut Frame,
+        kind: ChunkKind,
+        staged: Option<&[u8]>,
+        bytes: Vec<u8>,
+    ) -> Result<(), CatalogError> {
+        if staged.is_some_and(|old| old != bytes.as_slice()) {
+            return Err(CatalogError::Forbidden);
+        }
+        let key = staged_key(self.run.run_id, self.peer, frame.transfer, kind);
+        frame
+            .writes
+            .push((RUN_LOG_KEYSPACE, key, ByteView::from(bytes)));
+        Ok(())
+    }
+
     fn scan_stage(
         &mut self,
         scan: StageScan,
