@@ -202,13 +202,7 @@ fn missed_reason(missed_count: u64, first_ms: u64, last_ms: u64) -> String {
 enum AdmitStep {
     Read,
     LoadExisting,
-    Active {
-        auto: Box<Automation>,
-        counters: Vec<(Key, u64)>,
-        checks: Vec<ConditionCheck>,
-        schedule_sync: Option<ScheduleSync>,
-        active_count: u32,
-    },
+    Active(ActiveScan),
     Write {
         firing: Option<Box<Firing>>,
         outcome: WriteOutcome,
@@ -218,6 +212,16 @@ enum AdmitStep {
         firing: Option<Box<Firing>>,
         outcome: WriteOutcome,
     },
+}
+
+/// Admission plan held while the active-firing index is paged to count this automation's slots.
+#[derive(Clone, Debug, PartialEq)]
+struct ActiveScan {
+    auto: Box<Automation>,
+    counters: Vec<(Key, u64)>,
+    checks: Vec<ConditionCheck>,
+    schedule_sync: Option<ScheduleSync>,
+    active_count: u32,
 }
 
 /// Atomically verifies lifecycle, triggers, outside-input approval, dedup/replay state,
@@ -627,116 +631,12 @@ impl Operation for AdmitFiringOp {
                 let firing = Firing::from_bytes(&bytes)?;
                 Ok(Next::Done(AdmitOutcome::Existing(firing)))
             }
-            AdmitStep::Active {
-                auto,
-                counters,
-                mut checks,
-                schedule_sync,
-                mut active_count,
-            } => {
-                let (rows, next) = result.page()?;
-                for (_, value) in rows {
-                    if decode_ulid(&value) == Some(auto.automation_id) {
-                        active_count = active_count.saturating_add(1);
-                    }
-                }
-                if let Some(after) = next {
-                    self.step = AdmitStep::Active {
-                        auto,
-                        counters,
-                        checks,
-                        schedule_sync,
-                        active_count,
-                    };
-                    return Ok(Next::Call(active_page(Some(after))));
-                }
-                let active_cap = auto.spec.scope.limits.active_firings();
-                if active_count >= active_cap {
-                    if matches!(self.source, AdmitSource::Schedule) {
-                        let text = if active_cap == 1 {
-                            "Only one run at a time".into()
-                        } else {
-                            format!("At most {active_cap} runs at a time")
-                        };
-                        let why = if active_cap == 1 {
-                            "A run is still going.".into()
-                        } else {
-                            format!("{active_count} runs are still going.")
-                        };
-                        let reason = format!("{text}. {why}");
-                        checks.push(limit_check(ConditionCheckKind::ActiveLimit, text, why));
-                        return self.write_skipped(&auto, reason, checks, schedule_sync);
-                    }
-                    return Err(AutomationError::limited(
-                        "max_active_firings limit reached",
-                        ACTIVE_RETRY_SECONDS,
-                    ));
-                }
-                let firing = Firing::new(
-                    self.firing_id,
-                    auto.automation_id,
-                    auto.group_id,
-                    auto.revision,
-                    &auto.spec,
-                    self.payload.clone(),
-                    self.now_ms,
-                )
-                .with_checks(checks);
-                let mut writes = new_firing_rows(&firing)?;
-                for (key, next_val) in counters {
-                    writes.push((
-                        AUTOMATIONS_KEYSPACE,
-                        key,
-                        Value::from(next_val.to_be_bytes().to_vec()),
-                    ));
-                }
-                let mut deletes = Vec::new();
-                match &self.source {
-                    AdmitSource::Manual => {}
-                    AdmitSource::Journal { source, .. } => {
-                        writes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            seen_key(auto.automation_id, source),
-                            ByteView::from(self.now_ms.to_be_bytes().to_vec()),
-                        ));
-                    }
-                    AdmitSource::Replay { event_id } => {
-                        writes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            replay_key(auto.automation_id, *event_id),
-                            replay_value(firing.firing_id, self.now_ms),
-                        ));
-                        deletes.push((
-                            AUTOMATIONS_KEYSPACE,
-                            kept_key(auto.automation_id, *event_id),
-                        ));
-                    }
-                    AdmitSource::Schedule => {
-                        if let Some(sync) = schedule_sync {
-                            writes.extend(sync.writes);
-                            deletes.extend(sync.deletes);
-                        }
-                    }
-                }
-                self.step = AdmitStep::Write {
-                    firing: Some(Box::new(firing)),
-                    outcome: WriteOutcome::Created,
-                    deletes,
-                };
-                Ok(Next::Call(IoCall::Write(writes)))
-            }
+            AdmitStep::Active(scan) => self.active_counted(result, scan),
             AdmitStep::Write {
                 firing,
                 outcome,
                 deletes,
-            } => {
-                result.done()?;
-                if !deletes.is_empty() {
-                    self.step = AdmitStep::DropRows { firing, outcome };
-                    return Ok(Next::Call(IoCall::Delete(deletes)));
-                }
-                Self::finish_write(firing, outcome)
-            }
+            } => self.rows_written(result, firing, outcome, deletes),
             AdmitStep::DropRows { firing, outcome } => {
                 result.done()?;
                 Self::finish_write(firing, outcome)
@@ -813,13 +713,136 @@ impl AdmitFiringOp {
                 retry_after,
             ));
         }
-        self.step = AdmitStep::Active {
+        self.step = AdmitStep::Active(ActiveScan {
             auto: Box::new(auto),
             counters: vec![(hour_key, hour_next), (day_key, day_next)],
             checks: evaluation.checked,
             schedule_sync,
             active_count: 0,
-        };
+        });
         Ok(Next::Call(active_page(None)))
+    }
+
+    fn active_counted(
+        &mut self,
+        result: IoResult,
+        mut scan: ActiveScan,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let (rows, next) = result.page()?;
+        for (_, value) in rows {
+            if decode_ulid(&value) == Some(scan.auto.automation_id) {
+                scan.active_count = scan.active_count.saturating_add(1);
+            }
+        }
+        if let Some(after) = next {
+            self.step = AdmitStep::Active(scan);
+            return Ok(Next::Call(active_page(Some(after))));
+        }
+        let ActiveScan {
+            auto,
+            counters,
+            mut checks,
+            schedule_sync,
+            active_count,
+        } = scan;
+        let active_cap = auto.spec.scope.limits.active_firings();
+        if active_count >= active_cap {
+            if matches!(self.source, AdmitSource::Schedule) {
+                let text = if active_cap == 1 {
+                    "Only one run at a time".into()
+                } else {
+                    format!("At most {active_cap} runs at a time")
+                };
+                let why = if active_cap == 1 {
+                    "A run is still going.".into()
+                } else {
+                    format!("{active_count} runs are still going.")
+                };
+                let reason = format!("{text}. {why}");
+                checks.push(limit_check(ConditionCheckKind::ActiveLimit, text, why));
+                return self.write_skipped(&auto, reason, checks, schedule_sync);
+            }
+            return Err(AutomationError::limited(
+                "max_active_firings limit reached",
+                ACTIVE_RETRY_SECONDS,
+            ));
+        }
+        self.write_created(&auto, counters, checks, schedule_sync)
+    }
+
+    fn write_created(
+        &mut self,
+        auto: &Automation,
+        counters: Vec<(Key, u64)>,
+        checks: Vec<ConditionCheck>,
+        schedule_sync: Option<ScheduleSync>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let firing = Firing::new(
+            self.firing_id,
+            auto.automation_id,
+            auto.group_id,
+            auto.revision,
+            &auto.spec,
+            self.payload.clone(),
+            self.now_ms,
+        )
+        .with_checks(checks);
+        let mut writes = new_firing_rows(&firing)?;
+        for (key, next_val) in counters {
+            writes.push((
+                AUTOMATIONS_KEYSPACE,
+                key,
+                Value::from(next_val.to_be_bytes().to_vec()),
+            ));
+        }
+        let mut deletes = Vec::new();
+        match &self.source {
+            AdmitSource::Manual => {}
+            AdmitSource::Journal { source, .. } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    seen_key(auto.automation_id, source),
+                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
+                ));
+            }
+            AdmitSource::Replay { event_id } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    replay_key(auto.automation_id, *event_id),
+                    replay_value(firing.firing_id, self.now_ms),
+                ));
+                deletes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    kept_key(auto.automation_id, *event_id),
+                ));
+            }
+            AdmitSource::Schedule => {
+                if let Some(sync) = schedule_sync {
+                    writes.extend(sync.writes);
+                    deletes.extend(sync.deletes);
+                }
+            }
+        }
+        self.step = AdmitStep::Write {
+            firing: Some(Box::new(firing)),
+            outcome: WriteOutcome::Created,
+            deletes,
+        };
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn rows_written(
+        &mut self,
+        result: IoResult,
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+        deletes: Vec<(KeySpace, Key)>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        result.done()?;
+        if !deletes.is_empty() {
+            self.step = AdmitStep::DropRows { firing, outcome };
+            return Ok(Next::Call(IoCall::Delete(deletes)));
+        }
+        Self::finish_write(firing, outcome)
     }
 }
