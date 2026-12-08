@@ -478,7 +478,10 @@ impl PurgeTurnOperation {
         }
     }
 
-    fn begun(&mut self, checkpoint: Option<StoragePurgeCheckpoint>) -> TurnNext {
+    fn begun(&mut self, result: IoResult) -> TurnNext {
+        let checkpoint = result
+            .child::<Option<StoragePurgeCheckpoint>, JobMutationError>()?
+            .map_err(|error| retry(format!("purge checkpoint read failed: {error}")))?;
         let run = self.run()?;
         let purpose = match checkpoint {
             Some(checkpoint) => {
@@ -492,7 +495,8 @@ impl PurgeTurnOperation {
         self.end(PurgeTurn::Continue)
     }
 
-    fn versions_counted(&mut self, page: ListVersionsResult) -> TurnNext {
+    fn versions_counted(&mut self, result: IoResult) -> TurnNext {
+        let page = version_page(self.run()?.scope(), versions_of(result)?);
         let run = self.run()?;
         let PurgePhase::CountVersions {
             purpose,
@@ -522,7 +526,8 @@ impl PurgeTurnOperation {
         self.end(PurgeTurn::Continue)
     }
 
-    fn uploads_counted(&mut self, page: ListUploadsResult) -> TurnNext {
+    fn uploads_counted(&mut self, result: IoResult) -> TurnNext {
+        let page = upload_page(self.run()?.scope(), uploads_of(result)?);
         let run = self.run()?;
         let PurgePhase::CountUploads {
             purpose,
@@ -587,7 +592,8 @@ impl PurgeTurnOperation {
         }
     }
 
-    fn abort_listed(&mut self, uploads: Vec<MultipartUpload>) -> TurnNext {
+    fn abort_listed(&mut self, result: IoResult) -> TurnNext {
+        let uploads = upload_page(self.run()?.scope(), uploads_of(result)?).uploads;
         let run = self.run()?;
         if uploads.is_empty() {
             run.phase = PurgePhase::Guards {
@@ -615,7 +621,8 @@ impl PurgeTurnOperation {
         self.call(TurnStep::AbortAuthorized, authorize)
     }
 
-    fn abort_authorized(&mut self) -> TurnNext {
+    fn abort_authorized(&mut self, result: IoResult) -> TurnNext {
+        authorized(result)?;
         let now_ms = self.now_ms;
         let run = self.run()?;
         let PurgePhase::AbortUpload { uploads, .. } = &run.phase else {
@@ -660,7 +667,8 @@ impl PurgeTurnOperation {
 
     /// Refuses the purge while a release pins any version in its scope, also one published after
     /// it was submitted; else keeps the guards of the first check, which every delete keeps.
-    fn guard_listed(&mut self, page: ListVersionsResult) -> TurnNext {
+    fn guard_listed(&mut self, result: IoResult) -> TurnNext {
+        let page = version_page(self.run()?.scope(), versions_of(result)?);
         let run = self.run()?;
         let Some(info) = &run.bucket else {
             return Err(retry("the purge lost its bucket"));
@@ -689,11 +697,14 @@ impl PurgeTurnOperation {
 
     fn guards_read(
         &mut self,
-        (pins, read): (Vec<bool>, ReleaseGuards),
+        result: IoResult,
         truncated: bool,
         key_marker: Option<String>,
         version_marker: Option<Ulid>,
     ) -> TurnNext {
+        let (pins, read) = result
+            .child::<(Vec<bool>, ReleaseGuards), PinnedError>()?
+            .map_err(|error| retry(error.to_string()))?;
         if pins.contains(&true) {
             let refused = JobError::permanent(PinnedError::Scope.to_string());
             return Err(PurgeStop::Failed(refused));
@@ -711,7 +722,8 @@ impl PurgeTurnOperation {
         self.end(PurgeTurn::Continue)
     }
 
-    fn delete_listed(&mut self, page: ListVersionsResult) -> TurnNext {
+    fn delete_listed(&mut self, result: IoResult) -> TurnNext {
+        let page = version_page(self.run()?.scope(), versions_of(result)?);
         if page.items.is_empty() {
             self.set_phase(PurgePhase::FinalList)?;
             return self.end(PurgeTurn::Continue);
@@ -866,6 +878,133 @@ impl PurgeTurnOperation {
         let read = read_purge_checkpoint(self.run()?.job_id);
         self.call(TurnStep::Checkpoint, IoCall::child(read))
     }
+
+    fn incarnation_read(&mut self, result: IoResult, info: BucketInfo) -> TurnNext {
+        let [bucket, creation] = aruna_core::rows::values::<2>(result)?;
+        let run = self.run()?;
+        run.incarnation = bucket.map(|_| incarnation(creation.as_deref()));
+        run.bucket = Some(info);
+        self.read_checkpoint()
+    }
+
+    fn initial_written(&mut self, result: IoResult) -> TurnNext {
+        checkpoint_written(result)?;
+        self.end(PurgeTurn::Continue)
+    }
+
+    fn batch_written(&mut self, result: IoResult, prove: bool) -> TurnNext {
+        checkpoint_written(result)?;
+        match prove {
+            true => self.prove(),
+            false => self.end(PurgeTurn::Continue),
+        }
+    }
+
+    fn progress_flushed(&mut self, result: IoResult, after: AfterFlush) -> TurnNext {
+        let renew = result
+            .child::<RenewOutcome, JobMutationError>()?
+            .map_err(|error| retry(format!("purge progress write failed: {error}")))?;
+        if renew.cancel_requested {
+            return Err(PurgeStop::Cancelled);
+        }
+        match after {
+            AfterFlush::Checkpoint { prove } => self.put_checkpoint(TurnStep::PutBatch { prove }),
+            AfterFlush::Turn => self.end(PurgeTurn::Continue),
+            AfterFlush::BucketEnd => self.bucket_end(),
+            AfterFlush::Prove => self.prove(),
+        }
+    }
+
+    fn pause_read(&mut self, result: IoResult) -> TurnNext {
+        let paused = result
+            .child::<bool, PauseError>()?
+            .map_err(|error| retry(format!("purge pause read failed: {error}")))?;
+        match paused {
+            true => self.end(PurgeTurn::Paused),
+            false => self.page_after_pause(),
+        }
+    }
+
+    fn key_authorized(
+        &mut self,
+        result: IoResult,
+        keys: VecDeque<String>,
+        entries: Vec<BulkDeleteEntry>,
+    ) -> TurnNext {
+        authorized(result)?;
+        self.authorize_next(keys, entries)
+    }
+
+    fn files_listed(&mut self, result: IoResult, entries: Vec<BulkDeleteEntry>) -> TurnNext {
+        let files = result
+            .child::<Vec<StorageFile>, PurgeFilesError>()?
+            .map_err(file_plan_error)?;
+        let indexes = files.iter().filter_map(|file| file.index.clone()).collect();
+        let plan = PlanFilesOperation::new(self.run()?.job_id.as_ulid(), &files);
+        let step = TurnStep::Plan { entries, indexes };
+        self.call(step, IoCall::child(plan))
+    }
+
+    fn files_planned(
+        &mut self,
+        result: IoResult,
+        entries: Vec<BulkDeleteEntry>,
+        indexes: Vec<Key>,
+    ) -> TurnNext {
+        result
+            .child::<(), PurgeFilesError>()?
+            .map_err(file_plan_error)?;
+        self.delete_entries(entries, indexes)
+    }
+
+    fn indexes_dropped(&mut self, result: IoResult, batch: u64) -> TurnNext {
+        result
+            .done()
+            .map_err(|error| retry(format!("purge could not drop copy indexes: {error}")))?;
+        self.finish_batch(batch, false)
+    }
+
+    fn final_versions_read(&mut self, result: IoResult) -> TurnNext {
+        let page = version_page(self.run()?.scope(), versions_of(result)?);
+        if !page.items.is_empty() {
+            return Err(retry("final purge version re-list was not empty"));
+        }
+        let list = self.run()?.uploads_call(1, None, None);
+        self.call(TurnStep::FinalUploads, list)
+    }
+
+    fn final_uploads_read(&mut self, result: IoResult) -> TurnNext {
+        let page = upload_page(self.run()?.scope(), uploads_of(result)?);
+        if !page.uploads.is_empty() {
+            return Err(retry("final purge multipart re-list was not empty"));
+        }
+        self.bucket_end()
+    }
+
+    fn bucket_deleted(&mut self, result: IoResult) -> TurnNext {
+        match result.child::<(), DeleteBucketError>()? {
+            Ok(()) | Err(DeleteBucketError::NotFound) => {}
+            Err(error) => {
+                return Err(retry(format!("purge bucket delete failed: {error}")));
+            }
+        }
+        self.finish_batch(1, true)
+    }
+
+    fn absence_proved(&mut self, result: IoResult, deleted: bool) -> TurnNext {
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Err(GetBucketError::NotFound) => self.audit(deleted),
+            Ok(_) => Err(retry("bucket still exists after purge")),
+            Err(error) => Err(retry(format!("bucket emptiness proof failed: {error}"))),
+        }
+    }
+
+    fn audit_written(&mut self, result: IoResult, deleted: bool) -> TurnNext {
+        result
+            .child::<(), IoError>()?
+            .map_err(|error| retry(format!("purge audit write failed: {error}")))?;
+        self.finished(deleted)
+    }
 }
 
 impl PurgeRun {
@@ -925,151 +1064,36 @@ impl Operation for PurgeTurnOperation {
         match std::mem::replace(&mut self.step, TurnStep::Start) {
             TurnStep::Start => Err(retry("the purge turn got an answer before a call")),
             TurnStep::Bucket => self.bucket_read(result.child()?),
-            TurnStep::Incarnation(info) => {
-                let [bucket, creation] = aruna_core::rows::values::<2>(result)?;
-                let run = self.run()?;
-                run.incarnation = bucket.map(|_| incarnation(creation.as_deref()));
-                run.bucket = Some(*info);
-                self.read_checkpoint()
-            }
-            TurnStep::Checkpoint => {
-                let checkpoint = result
-                    .child::<Option<StoragePurgeCheckpoint>, JobMutationError>()?
-                    .map_err(|error| retry(format!("purge checkpoint read failed: {error}")))?;
-                self.begun(checkpoint)
-            }
-            TurnStep::Versions => {
-                let page = version_page(self.run()?.scope(), versions_of(result)?);
-                self.versions_counted(page)
-            }
-            TurnStep::Uploads => {
-                let page = upload_page(self.run()?.scope(), uploads_of(result)?);
-                self.uploads_counted(page)
-            }
-            TurnStep::PutInitial => {
-                checkpoint_written(result)?;
-                self.end(PurgeTurn::Continue)
-            }
-            TurnStep::PutBatch { prove } => {
-                checkpoint_written(result)?;
-                match prove {
-                    true => self.prove(),
-                    false => self.end(PurgeTurn::Continue),
-                }
-            }
-            TurnStep::Flush(after) => {
-                let renew = result
-                    .child::<RenewOutcome, JobMutationError>()?
-                    .map_err(|error| retry(format!("purge progress write failed: {error}")))?;
-                if renew.cancel_requested {
-                    return Err(PurgeStop::Cancelled);
-                }
-                match after {
-                    AfterFlush::Checkpoint { prove } => {
-                        self.put_checkpoint(TurnStep::PutBatch { prove })
-                    }
-                    AfterFlush::Turn => self.end(PurgeTurn::Continue),
-                    AfterFlush::BucketEnd => self.bucket_end(),
-                    AfterFlush::Prove => self.prove(),
-                }
-            }
-            TurnStep::Paused => {
-                let paused = result
-                    .child::<bool, PauseError>()?
-                    .map_err(|error| retry(format!("purge pause read failed: {error}")))?;
-                match paused {
-                    true => self.end(PurgeTurn::Paused),
-                    false => self.page_after_pause(),
-                }
-            }
-            TurnStep::AbortList => {
-                let page = upload_page(self.run()?.scope(), uploads_of(result)?);
-                self.abort_listed(page.uploads)
-            }
-            TurnStep::AbortAuthorized => {
-                authorized(result)?;
-                self.abort_authorized()
-            }
+            TurnStep::Incarnation(info) => self.incarnation_read(result, *info),
+            TurnStep::Checkpoint => self.begun(result),
+            TurnStep::Versions => self.versions_counted(result),
+            TurnStep::Uploads => self.uploads_counted(result),
+            TurnStep::PutInitial => self.initial_written(result),
+            TurnStep::PutBatch { prove } => self.batch_written(result, prove),
+            TurnStep::Flush(after) => self.progress_flushed(result, after),
+            TurnStep::Paused => self.pause_read(result),
+            TurnStep::AbortList => self.abort_listed(result),
+            TurnStep::AbortAuthorized => self.abort_authorized(result),
             TurnStep::Aborted => self.aborted(result.child()?),
-            TurnStep::GuardList => {
-                let page = version_page(self.run()?.scope(), versions_of(result)?);
-                self.guard_listed(page)
-            }
+            TurnStep::GuardList => self.guard_listed(result),
             TurnStep::GuardPins {
                 truncated,
                 key_marker,
                 version_marker,
-            } => {
-                let pins = result
-                    .child::<(Vec<bool>, ReleaseGuards), PinnedError>()?
-                    .map_err(|error| retry(error.to_string()))?;
-                self.guards_read(pins, truncated, key_marker, version_marker)
-            }
-            TurnStep::DeleteList => {
-                let page = version_page(self.run()?.scope(), versions_of(result)?);
-                self.delete_listed(page)
-            }
+            } => self.guards_read(result, truncated, key_marker, version_marker),
+            TurnStep::DeleteList => self.delete_listed(result),
             TurnStep::DeleteAuthorized { keys, entries } => {
-                authorized(result)?;
-                self.authorize_next(keys, entries)
+                self.key_authorized(result, keys, entries)
             }
-            TurnStep::Files(entries) => {
-                let files = result
-                    .child::<Vec<StorageFile>, PurgeFilesError>()?
-                    .map_err(file_plan_error)?;
-                let indexes = files.iter().filter_map(|file| file.index.clone()).collect();
-                let plan = PlanFilesOperation::new(self.run()?.job_id.as_ulid(), &files);
-                let step = TurnStep::Plan { entries, indexes };
-                self.call(step, IoCall::child(plan))
-            }
-            TurnStep::Plan { entries, indexes } => {
-                result
-                    .child::<(), PurgeFilesError>()?
-                    .map_err(file_plan_error)?;
-                self.delete_entries(entries, indexes)
-            }
+            TurnStep::Files(entries) => self.files_listed(result, entries),
+            TurnStep::Plan { entries, indexes } => self.files_planned(result, entries, indexes),
             TurnStep::Deleted { indexes, batch } => self.deleted(result.child()?, indexes, batch),
-            TurnStep::Dropped { batch } => {
-                result.done().map_err(|error| {
-                    retry(format!("purge could not drop copy indexes: {error}"))
-                })?;
-                self.finish_batch(batch, false)
-            }
-            TurnStep::FinalVersions => {
-                let page = version_page(self.run()?.scope(), versions_of(result)?);
-                if !page.items.is_empty() {
-                    return Err(retry("final purge version re-list was not empty"));
-                }
-                let list = self.run()?.uploads_call(1, None, None);
-                self.call(TurnStep::FinalUploads, list)
-            }
-            TurnStep::FinalUploads => {
-                let page = upload_page(self.run()?.scope(), uploads_of(result)?);
-                if !page.uploads.is_empty() {
-                    return Err(retry("final purge multipart re-list was not empty"));
-                }
-                self.bucket_end()
-            }
-            TurnStep::BucketDeleted => {
-                match result.child::<(), DeleteBucketError>()? {
-                    Ok(()) | Err(DeleteBucketError::NotFound) => {}
-                    Err(error) => {
-                        return Err(retry(format!("purge bucket delete failed: {error}")));
-                    }
-                }
-                self.finish_batch(1, true)
-            }
-            TurnStep::Proved { deleted } => match result.child::<BucketInfo, GetBucketError>()? {
-                Err(GetBucketError::NotFound) => self.audit(deleted),
-                Ok(_) => Err(retry("bucket still exists after purge")),
-                Err(error) => Err(retry(format!("bucket emptiness proof failed: {error}"))),
-            },
-            TurnStep::Audit { deleted } => {
-                result
-                    .child::<(), IoError>()?
-                    .map_err(|error| retry(format!("purge audit write failed: {error}")))?;
-                self.finished(deleted)
-            }
+            TurnStep::Dropped { batch } => self.indexes_dropped(result, batch),
+            TurnStep::FinalVersions => self.final_versions_read(result),
+            TurnStep::FinalUploads => self.final_uploads_read(result),
+            TurnStep::BucketDeleted => self.bucket_deleted(result),
+            TurnStep::Proved { deleted } => self.absence_proved(result, deleted),
+            TurnStep::Audit { deleted } => self.audit_written(result, deleted),
         }
     }
 }
@@ -1167,6 +1191,62 @@ impl PurgeJobOperation {
         self.step = JobStep::Reported(end.turn);
         Next::Call(job_call(JobEffect::Report(report)))
     }
+
+    fn fence_acquired(&mut self, result: IoResult) -> JobNext {
+        match result.child::<(), PurgeFenceError>()? {
+            Ok(()) => Ok(self.check_tables()),
+            Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
+        }
+    }
+
+    fn tables_checked(&mut self, result: IoResult) -> JobNext {
+        match result.child::<bool, ReadTableError>()? {
+            Ok(false) => Ok(self.ask_stops()),
+            Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
+                "the table bucket still holds a live namespace",
+            )))),
+            Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
+                error.to_string(),
+            )))),
+        }
+    }
+
+    fn stops_answered(&mut self, result: IoResult) -> JobNext {
+        match job_event(result)? {
+            JobEvent::Stops(stops) => self.stops_read(stops),
+            _ => Err(IoError::Unexpected {
+                expected: "JobEvent::Stops",
+                got: "another job event",
+            }),
+        }
+    }
+
+    fn turn_reported(&mut self, result: IoResult, turn: PurgeTurn) -> JobNext {
+        job_event(result)?;
+        match turn {
+            PurgeTurn::Continue => Ok(self.ask_stops()),
+            PurgeTurn::Paused => {
+                self.step = JobStep::Paused;
+                Ok(Next::Call(job_call(JobEffect::Pause(PAUSE_POLL))))
+            }
+            PurgeTurn::Finished(result) => {
+                let payload = JobResultPayload::StoragePurge(result);
+                Ok(self.finish(JobRunOutcome::Succeeded(payload)))
+            }
+        }
+    }
+
+    fn pause_waited(&mut self, result: IoResult) -> JobNext {
+        job_event(result)?;
+        Ok(self.ask_stops())
+    }
+
+    fn pause_lifted(&mut self, result: IoResult, outcome: JobRunOutcome) -> JobNext {
+        if let Err(error) = result.child::<(), PauseError>()? {
+            tracing::warn!(%error, "A purge's pause mark could not be removed");
+        }
+        Ok(Next::Done(outcome))
+    }
 }
 
 /// The job event that answers a call to the job's host.
@@ -1192,51 +1272,13 @@ impl Operation for PurgeJobOperation {
 
     fn next(&mut self, result: IoResult) -> JobNext {
         match std::mem::replace(&mut self.step, JobStep::Stops) {
-            JobStep::Fence => match result.child::<(), PurgeFenceError>()? {
-                Ok(()) => Ok(self.check_tables()),
-                Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
-            },
-            JobStep::Tables => match result.child::<bool, ReadTableError>()? {
-                Ok(false) => Ok(self.ask_stops()),
-                Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
-                    "the table bucket still holds a live namespace",
-                )))),
-                Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
-                    error.to_string(),
-                )))),
-            },
-            JobStep::Stops => match job_event(result)? {
-                JobEvent::Stops(stops) => self.stops_read(stops),
-                _ => Err(IoError::Unexpected {
-                    expected: "JobEvent::Stops",
-                    got: "another job event",
-                }),
-            },
+            JobStep::Fence => self.fence_acquired(result),
+            JobStep::Tables => self.tables_checked(result),
+            JobStep::Stops => self.stops_answered(result),
             JobStep::Turn => Ok(self.turn_ended(result.child()?)),
-            JobStep::Reported(turn) => {
-                job_event(result)?;
-                match turn {
-                    PurgeTurn::Continue => Ok(self.ask_stops()),
-                    PurgeTurn::Paused => {
-                        self.step = JobStep::Paused;
-                        Ok(Next::Call(job_call(JobEffect::Pause(PAUSE_POLL))))
-                    }
-                    PurgeTurn::Finished(result) => {
-                        let payload = JobResultPayload::StoragePurge(result);
-                        Ok(self.finish(JobRunOutcome::Succeeded(payload)))
-                    }
-                }
-            }
-            JobStep::Paused => {
-                job_event(result)?;
-                Ok(self.ask_stops())
-            }
-            JobStep::Resume(outcome) => {
-                if let Err(error) = result.child::<(), PauseError>()? {
-                    tracing::warn!(%error, "A purge's pause mark could not be removed");
-                }
-                Ok(Next::Done(*outcome))
-            }
+            JobStep::Reported(turn) => self.turn_reported(result, turn),
+            JobStep::Paused => self.pause_waited(result),
+            JobStep::Resume(outcome) => self.pause_lifted(result, *outcome),
         }
     }
 }
