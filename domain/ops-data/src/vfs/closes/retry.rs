@@ -171,7 +171,151 @@ impl RetryCloseOperation {
             lost_lease: false,
         }
     }
+}
 
+impl RetryCloseOperation {
+    /// Keeps the claimed close record and reads the boot generation.
+    fn read_boot(&mut self, result: IoResult) -> RetryCloseTurn {
+        let Some(claimed) = result.child::<Option<PendingCloseRecord>, VfsError>()?? else {
+            return Ok(Next::Done(RetryCloseOutcome::Skipped));
+        };
+        self.record = claimed;
+        self.call(RetryCloseStep::ReadBoot, state_read(&[VfsKey::Boot])?)
+    }
+
+    /// Notes a restart and settles any prior publish attempt before new work.
+    fn settle_prior(&mut self, result: IoResult) -> RetryCloseTurn {
+        let [boot] = aruna_core::rows::values::<1>(result)?;
+        let current_boot =
+            record_of::<VfsBootState>(boot.as_ref())?.map_or(0, |state| state.boot_generation);
+        self.restarted = current_boot != self.record.boot_generation;
+        if let Some(prior) = self.record.prior_publish.clone() {
+            let settle = match self.restarted {
+                true => SettlePublishOperation::detached(self.serving, self.record.clone(), prior),
+                false => SettlePublishOperation::new(self.serving, self.record.clone(), prior),
+            };
+            return self.call(RetryCloseStep::SettlePrior, IoCall::child(settle));
+        }
+        self.start_work()
+    }
+
+    /// Clears a settled prior attempt, or ends a restarted close it already published.
+    fn clear_prior(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<Option<Ulid>, VfsError>()? {
+            Ok(applied) => {
+                self.record.prior_publish = None;
+                if self.restarted && applied.is_some() {
+                    return self.finish_sealed(CloseOutcome::Closed);
+                }
+                let save = SaveCloseOperation::new(self.record.clone(), self.record.generation);
+                self.call(RetryCloseStep::ClearPrior, IoCall::child(save))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the generation saved by clearing the prior attempt and starts work.
+    fn confirm_clear(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<u64, VfsError>()? {
+            Ok(generation) => {
+                self.record.generation = generation;
+                self.start_work()
+            }
+            Err(VfsError::Conflict) => {
+                self.lost_lease = true;
+                self.end_or_cleanup(Err(VfsError::Conflict))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Matches the live instance and records its delete and ownership state.
+    fn check_instance(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<Option<InstanceSummary>, VfsError>()? {
+            Ok(found) => {
+                let found = found.filter(|summary| {
+                    summary.instance_id == self.record.instance_id
+                        && summary.identity == self.record.identity
+                });
+                if let Some(summary) = found {
+                    self.record.delete_pending = summary.delete_pending;
+                    self.record.disposition_owner = summary
+                        .delete_pending
+                        .then(|| summary.disposition_owner.clone())
+                        .flatten();
+                    self.owner = (self.record.write && summary.detached.is_none())
+                        || self.record.delete_on_close
+                        || (self.record.delete_pending && summary.delete_pending);
+                    // Keep a dirty writer queued while surviving opens hold cancellable
+                    // delete disposition so a later clear still has this obligation.
+                    let waiting_disposition = self.record.write
+                        && !self.record.delete_on_close
+                        && summary.dirty
+                        && summary.delete_pending
+                        && summary.detached.is_none()
+                        && summary.writer_count == 0
+                        && summary.open_count > 0;
+                    if waiting_disposition {
+                        return self.end_or_cleanup(Ok(CloseOutcome::Pending));
+                    }
+                    let handle_stage = summary.handle_id.zip(summary.stage_id);
+                    self.summary = Some(summary);
+                    if let Some((handle_id, _)) = handle_stage {
+                        let read = LiveStageOperation::new(self.record.scope.clone(), handle_id);
+                        return self.call(RetryCloseStep::ReadLiveStage, IoCall::child(read));
+                    }
+                    return self.prepare_marker();
+                }
+                if self.record.sealed_checkpoint.is_some() {
+                    return self.recover_after_restart();
+                }
+                self.prepare_marker()
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the live stage and prepares the parent marker.
+    fn keep_stage(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<Option<NfsStageRecord>, VfsError>()? {
+            Ok(stage) => {
+                self.live_stage = stage;
+                self.prepare_marker()
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the prepared parent marker and prepares the publish this close owns.
+    fn keep_marker(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => {
+                self.marker = Some(prepared.into_config(Some(BackendStream::empty())));
+                self.maybe_prepare_publish()
+            }
+            Err(PreparePutError::BucketNotFound) => self.end_or_cleanup(Err(VfsError::NotFound)),
+            Err(PreparePutError::Unavailable(reason)) => {
+                self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
+            }
+        }
+    }
+
+    /// Keeps the prepared publish and obtains the stream to publish.
+    fn keep_prepared(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => {
+                self.prepared_publish = Some(prepared);
+                self.obtain_stream()
+            }
+            Err(PreparePutError::BucketNotFound) => self.end_or_cleanup(Err(VfsError::NotFound)),
+            Err(PreparePutError::Unavailable(reason)) => {
+                self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
+            }
+        }
+    }
+}
+
+impl RetryCloseOperation {
     fn call(&mut self, step: RetryCloseStep, call: IoCall) -> RetryCloseTurn {
         self.step = step;
         Ok(Next::Call(call))
@@ -636,138 +780,14 @@ impl Operation for RetryCloseOperation {
 
     fn next(&mut self, result: IoResult) -> RetryCloseTurn {
         match self.step {
-            RetryCloseStep::Claim => {
-                let Some(claimed) = result.child::<Option<PendingCloseRecord>, VfsError>()?? else {
-                    return Ok(Next::Done(RetryCloseOutcome::Skipped));
-                };
-                self.record = claimed;
-                self.call(RetryCloseStep::ReadBoot, state_read(&[VfsKey::Boot])?)
-            }
-            RetryCloseStep::ReadBoot => {
-                let [boot] = aruna_core::rows::values::<1>(result)?;
-                let current_boot = record_of::<VfsBootState>(boot.as_ref())?
-                    .map_or(0, |state| state.boot_generation);
-                self.restarted = current_boot != self.record.boot_generation;
-                if let Some(prior) = self.record.prior_publish.clone() {
-                    let settle = match self.restarted {
-                        true => SettlePublishOperation::detached(
-                            self.serving,
-                            self.record.clone(),
-                            prior,
-                        ),
-                        false => {
-                            SettlePublishOperation::new(self.serving, self.record.clone(), prior)
-                        }
-                    };
-                    return self.call(RetryCloseStep::SettlePrior, IoCall::child(settle));
-                }
-                self.start_work()
-            }
-            RetryCloseStep::SettlePrior => match result.child::<Option<Ulid>, VfsError>()? {
-                Ok(applied) => {
-                    self.record.prior_publish = None;
-                    if self.restarted && applied.is_some() {
-                        return self.finish_sealed(CloseOutcome::Closed);
-                    }
-                    let save = SaveCloseOperation::new(self.record.clone(), self.record.generation);
-                    self.call(RetryCloseStep::ClearPrior, IoCall::child(save))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::ClearPrior => match result.child::<u64, VfsError>()? {
-                Ok(generation) => {
-                    self.record.generation = generation;
-                    self.start_work()
-                }
-                Err(VfsError::Conflict) => {
-                    self.lost_lease = true;
-                    self.end_or_cleanup(Err(VfsError::Conflict))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::LookupInstance => {
-                match result.child::<Option<InstanceSummary>, VfsError>()? {
-                    Ok(found) => {
-                        let found = found.filter(|summary| {
-                            summary.instance_id == self.record.instance_id
-                                && summary.identity == self.record.identity
-                        });
-                        if let Some(summary) = found {
-                            self.record.delete_pending = summary.delete_pending;
-                            self.record.disposition_owner = summary
-                                .delete_pending
-                                .then(|| summary.disposition_owner.clone())
-                                .flatten();
-                            self.owner = (self.record.write && summary.detached.is_none())
-                                || self.record.delete_on_close
-                                || (self.record.delete_pending && summary.delete_pending);
-                            // Keep a dirty writer queued while surviving opens hold cancellable
-                            // delete disposition so a later clear still has this obligation.
-                            let waiting_disposition = self.record.write
-                                && !self.record.delete_on_close
-                                && summary.dirty
-                                && summary.delete_pending
-                                && summary.detached.is_none()
-                                && summary.writer_count == 0
-                                && summary.open_count > 0;
-                            if waiting_disposition {
-                                return self.end_or_cleanup(Ok(CloseOutcome::Pending));
-                            }
-                            let handle_stage = summary.handle_id.zip(summary.stage_id);
-                            self.summary = Some(summary);
-                            if let Some((handle_id, _)) = handle_stage {
-                                let read =
-                                    LiveStageOperation::new(self.record.scope.clone(), handle_id);
-                                return self
-                                    .call(RetryCloseStep::ReadLiveStage, IoCall::child(read));
-                            }
-                            return self.prepare_marker();
-                        }
-                        if self.record.sealed_checkpoint.is_some() {
-                            return self.recover_after_restart();
-                        }
-                        self.prepare_marker()
-                    }
-                    Err(error) => self.end_or_cleanup(Err(error)),
-                }
-            }
-            RetryCloseStep::ReadLiveStage => {
-                match result.child::<Option<NfsStageRecord>, VfsError>()? {
-                    Ok(stage) => {
-                        self.live_stage = stage;
-                        self.prepare_marker()
-                    }
-                    Err(error) => self.end_or_cleanup(Err(error)),
-                }
-            }
-            RetryCloseStep::PrepareMarker => {
-                match result.child::<PreparedPut, PreparePutError>()? {
-                    Ok(prepared) => {
-                        self.marker = Some(prepared.into_config(Some(BackendStream::empty())));
-                        self.maybe_prepare_publish()
-                    }
-                    Err(PreparePutError::BucketNotFound) => {
-                        self.end_or_cleanup(Err(VfsError::NotFound))
-                    }
-                    Err(PreparePutError::Unavailable(reason)) => {
-                        self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
-                    }
-                }
-            }
-            RetryCloseStep::PreparePublish => {
-                match result.child::<PreparedPut, PreparePutError>()? {
-                    Ok(prepared) => {
-                        self.prepared_publish = Some(prepared);
-                        self.obtain_stream()
-                    }
-                    Err(PreparePutError::BucketNotFound) => {
-                        self.end_or_cleanup(Err(VfsError::NotFound))
-                    }
-                    Err(PreparePutError::Unavailable(reason)) => {
-                        self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
-                    }
-                }
-            }
+            RetryCloseStep::Claim => self.read_boot(result),
+            RetryCloseStep::ReadBoot => self.settle_prior(result),
+            RetryCloseStep::SettlePrior => self.clear_prior(result),
+            RetryCloseStep::ClearPrior => self.confirm_clear(result),
+            RetryCloseStep::LookupInstance => self.check_instance(result),
+            RetryCloseStep::ReadLiveStage => self.keep_stage(result),
+            RetryCloseStep::PrepareMarker => self.keep_marker(result),
+            RetryCloseStep::PreparePublish => self.keep_prepared(result),
             RetryCloseStep::BeginDraft => match vfs_event(result) {
                 Ok(VfsEvent::CheckpointPlan { missing_base, .. }) => {
                     self.pending_base = chunked(&missing_base);
