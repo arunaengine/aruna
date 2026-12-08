@@ -313,6 +313,166 @@ impl RetryCloseOperation {
             }
         }
     }
+
+    /// Plans the base ranges a temporary draft is missing and authorizes reading them.
+    fn plan_draft(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointPlan { missing_base, .. }) => {
+                self.pending_base = chunked(&missing_base);
+                if self.pending_base.is_empty() {
+                    return self.step_draft_checkpoint();
+                }
+                let Some(StageBase::Committed { version_id, .. }) = self.publish_base else {
+                    return self.end_or_cleanup(Err(VfsError::CorruptStage));
+                };
+                let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
+                let context = smb_context(self.serving, &self.record, self.now_ms);
+                let mut request = VfsRequest::new(
+                    VfsAccess::Get,
+                    &self.record.scope.bucket,
+                    Some(&summary.key),
+                );
+                request.version_id = Some(version_id);
+                self.call(
+                    RetryCloseStep::AuthorizeBase,
+                    authorize_call(&context, request),
+                )
+            }
+            Ok(other) => {
+                self.temp_draft = None;
+                self.end_or_cleanup(Err(unexpected(&other)))
+            }
+            Err(VfsError::Conflict | VfsError::NoSpace) => {
+                self.temp_draft = None;
+                self.end_or_cleanup(Err(VfsError::Unavailable(
+                    "temporary close draft busy".into(),
+                )))
+            }
+            Err(error) => {
+                self.temp_draft = None;
+                self.end_or_cleanup(Err(error))
+            }
+        }
+    }
+
+    /// Keeps the grant to read the committed base and continues the draft.
+    fn grant_base(&mut self, result: IoResult) -> RetryCloseTurn {
+        match grant_of(result) {
+            Ok(grant) => {
+                self.base_grant = Some(grant);
+                self.step_draft_checkpoint()
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Collects one base range read for the draft.
+    fn collect_base(&mut self, result: IoResult) -> RetryCloseTurn {
+        let range = self
+            .pending_base
+            .first()
+            .copied()
+            .ok_or(VfsError::Conflict)?;
+        match collect_call(result, range.length) {
+            Ok(Some(call)) => self.call(RetryCloseStep::CollectBase, call),
+            Ok(None) => self.end_or_cleanup(Err(VfsError::StaleHandle)),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Fills the draft with one collected base range.
+    fn fill_draft(&mut self, result: IoResult) -> RetryCloseTurn {
+        match collected(result) {
+            Ok(data) => {
+                let range = self.pending_base.remove(0);
+                if data.len() as u64 != range.length {
+                    return self.end_or_cleanup(Err(VfsError::StaleHandle));
+                }
+                let Some((_, _, stage_id, generation)) = self.temp_draft else {
+                    return self.end_or_cleanup(Err(VfsError::Conflict));
+                };
+                let fill = VfsEffect::FillCheckpoint {
+                    stage_id,
+                    generation,
+                    offset: range.offset,
+                    data,
+                };
+                self.call(RetryCloseStep::FillDraft, vfs_call(fill))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Continues the draft once a base range is filled.
+    fn continue_draft(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::Done) => self.step_draft_checkpoint(),
+            Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Opens the sealed draft as the publish stream.
+    fn open_draft(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointWritten { size, .. }) => {
+                let Some((_, _, stage_id, generation)) = self.temp_draft else {
+                    return self.end_or_cleanup(Err(VfsError::Conflict));
+                };
+                let open = VfsEffect::OpenCheckpoint {
+                    stage_id,
+                    generation,
+                    expected_size: size,
+                };
+                self.call(RetryCloseStep::OpenCheckpoint, vfs_call(open))
+            }
+            Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
+            Err(VfsError::NoSpace) => self.end_or_cleanup(Err(VfsError::Unavailable(
+                "temporary close draft out of space".into(),
+            ))),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the checkpoint stream and saves the publish attempt before closing.
+    fn keep_stream(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointStream(stream)) => {
+                self.publish_stream = Some(stream);
+                self.save_and_close()
+            }
+            Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Runs the close with its publish once the attempt is saved.
+    fn run_publish(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<u64, VfsError>()? {
+            Ok(generation) => {
+                self.record.generation = generation;
+                let input = self.pending_publish.take().ok_or(VfsError::Conflict)?;
+                let prepared = self.prepared_publish.take().ok_or(VfsError::Conflict)?;
+                let stream = self.publish_stream.take().ok_or(VfsError::Conflict)?;
+                let put = prepared.into_config(Some(stream));
+                self.run_close(Some((input, put)))
+            }
+            Err(VfsError::Conflict) => {
+                self.lost_lease = true;
+                self.end_or_cleanup(Err(VfsError::Conflict))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Ends the close and clears the prior attempt when it succeeded.
+    fn end_close(&mut self, result: IoResult) -> RetryCloseTurn {
+        let close_result = result.child::<CloseOutcome, VfsError>()?;
+        if close_result.is_ok() {
+            self.record.prior_publish = None;
+        }
+        self.end_or_cleanup(close_result)
+    }
 }
 
 impl RetryCloseOperation {
@@ -788,134 +948,15 @@ impl Operation for RetryCloseOperation {
             RetryCloseStep::ReadLiveStage => self.keep_stage(result),
             RetryCloseStep::PrepareMarker => self.keep_marker(result),
             RetryCloseStep::PreparePublish => self.keep_prepared(result),
-            RetryCloseStep::BeginDraft => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointPlan { missing_base, .. }) => {
-                    self.pending_base = chunked(&missing_base);
-                    if self.pending_base.is_empty() {
-                        return self.step_draft_checkpoint();
-                    }
-                    let Some(StageBase::Committed { version_id, .. }) = self.publish_base else {
-                        return self.end_or_cleanup(Err(VfsError::CorruptStage));
-                    };
-                    let summary = self.summary.as_ref().ok_or(VfsError::Conflict)?;
-                    let context = smb_context(self.serving, &self.record, self.now_ms);
-                    let mut request = VfsRequest::new(
-                        VfsAccess::Get,
-                        &self.record.scope.bucket,
-                        Some(&summary.key),
-                    );
-                    request.version_id = Some(version_id);
-                    self.call(
-                        RetryCloseStep::AuthorizeBase,
-                        authorize_call(&context, request),
-                    )
-                }
-                Ok(other) => {
-                    self.temp_draft = None;
-                    self.end_or_cleanup(Err(unexpected(&other)))
-                }
-                Err(VfsError::Conflict | VfsError::NoSpace) => {
-                    self.temp_draft = None;
-                    self.end_or_cleanup(Err(VfsError::Unavailable(
-                        "temporary close draft busy".into(),
-                    )))
-                }
-                Err(error) => {
-                    self.temp_draft = None;
-                    self.end_or_cleanup(Err(error))
-                }
-            },
-            RetryCloseStep::AuthorizeBase => match grant_of(result) {
-                Ok(grant) => {
-                    self.base_grant = Some(grant);
-                    self.step_draft_checkpoint()
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::ReadBase => {
-                let range = self
-                    .pending_base
-                    .first()
-                    .copied()
-                    .ok_or(VfsError::Conflict)?;
-                match collect_call(result, range.length) {
-                    Ok(Some(call)) => self.call(RetryCloseStep::CollectBase, call),
-                    Ok(None) => self.end_or_cleanup(Err(VfsError::StaleHandle)),
-                    Err(error) => self.end_or_cleanup(Err(error)),
-                }
-            }
-            RetryCloseStep::CollectBase => match collected(result) {
-                Ok(data) => {
-                    let range = self.pending_base.remove(0);
-                    if data.len() as u64 != range.length {
-                        return self.end_or_cleanup(Err(VfsError::StaleHandle));
-                    }
-                    let Some((_, _, stage_id, generation)) = self.temp_draft else {
-                        return self.end_or_cleanup(Err(VfsError::Conflict));
-                    };
-                    let fill = VfsEffect::FillCheckpoint {
-                        stage_id,
-                        generation,
-                        offset: range.offset,
-                        data,
-                    };
-                    self.call(RetryCloseStep::FillDraft, vfs_call(fill))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::FillDraft => match vfs_event(result) {
-                Ok(VfsEvent::Done) => self.step_draft_checkpoint(),
-                Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::SealDraft => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointWritten { size, .. }) => {
-                    let Some((_, _, stage_id, generation)) = self.temp_draft else {
-                        return self.end_or_cleanup(Err(VfsError::Conflict));
-                    };
-                    let open = VfsEffect::OpenCheckpoint {
-                        stage_id,
-                        generation,
-                        expected_size: size,
-                    };
-                    self.call(RetryCloseStep::OpenCheckpoint, vfs_call(open))
-                }
-                Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
-                Err(VfsError::NoSpace) => self.end_or_cleanup(Err(VfsError::Unavailable(
-                    "temporary close draft out of space".into(),
-                ))),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::OpenCheckpoint => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointStream(stream)) => {
-                    self.publish_stream = Some(stream);
-                    self.save_and_close()
-                }
-                Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::SavePrior => match result.child::<u64, VfsError>()? {
-                Ok(generation) => {
-                    self.record.generation = generation;
-                    let input = self.pending_publish.take().ok_or(VfsError::Conflict)?;
-                    let prepared = self.prepared_publish.take().ok_or(VfsError::Conflict)?;
-                    let stream = self.publish_stream.take().ok_or(VfsError::Conflict)?;
-                    let put = prepared.into_config(Some(stream));
-                    self.run_close(Some((input, put)))
-                }
-                Err(VfsError::Conflict) => {
-                    self.lost_lease = true;
-                    self.end_or_cleanup(Err(VfsError::Conflict))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::Close => {
-                let close_result = result.child::<CloseOutcome, VfsError>()?;
-                if close_result.is_ok() {
-                    self.record.prior_publish = None;
-                }
-                self.end_or_cleanup(close_result)
-            }
+            RetryCloseStep::BeginDraft => self.plan_draft(result),
+            RetryCloseStep::AuthorizeBase => self.grant_base(result),
+            RetryCloseStep::ReadBase => self.collect_base(result),
+            RetryCloseStep::CollectBase => self.fill_draft(result),
+            RetryCloseStep::FillDraft => self.continue_draft(result),
+            RetryCloseStep::SealDraft => self.open_draft(result),
+            RetryCloseStep::OpenCheckpoint => self.keep_stream(result),
+            RetryCloseStep::SavePrior => self.run_publish(result),
+            RetryCloseStep::Close => self.end_close(result),
             RetryCloseStep::CheckStage => match vfs_event(result) {
                 Ok(VfsEvent::StageChecked { valid: true, .. }) => {
                     let reads = name_reads(&self.record.scope.bucket, &self.record.key)?;
