@@ -288,98 +288,10 @@ impl Operation for RetryStageOperation {
 
     fn next(&mut self, result: IoResult) -> RetryTurn {
         match self.step {
-            RetryStep::ReadStage => {
-                let stage = match result.child::<Option<NfsStageRecord>, VfsError>()? {
-                    Ok(Some(stage))
-                        if stage.disposition == StageDisposition::Live
-                            && stage.quota_retry.is_some() =>
-                    {
-                        stage
-                    }
-                    Ok(_) => return Ok(Next::Done(RetryStageOutcome::Deferred)),
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            handle_id = self.handle_id,
-                            error = %error,
-                            "Quota-blocked checkpoint read failed"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                let handle_id = stage.handle_id;
-                self.stage = Some(stage);
-                let lookup = LookupInstanceOperation::new(
-                    self.scope.clone(),
-                    InstanceTarget::Handle(handle_id),
-                );
-                self.call(RetryStep::LookupInstance, IoCall::child(lookup))
-            }
-            RetryStep::LookupInstance => {
-                let found = match result.child::<Option<InstanceSummary>, VfsError>()? {
-                    Ok(found) => found,
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            handle_id = self.handle_id,
-                            error = %error,
-                            "Quota-blocked checkpoint instance lookup failed"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                self.instance = found;
-                let mount_id = self
-                    .stage
-                    .as_ref()
-                    .ok_or(VfsError::Conflict)?
-                    .owner
-                    .mount_id;
-                if mount_id.is_nil() {
-                    return self.after_admission();
-                }
-                let lookup = LookupMountOperation::new(mount_id);
-                self.call(RetryStep::LookupMount, IoCall::child(lookup))
-            }
-            RetryStep::LookupMount => {
-                let binding = match result.child::<Option<NfsMountBinding>, VfsError>()? {
-                    Ok(Some(binding)) => binding,
-                    Ok(None) => return self.after_admission(),
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            error = %error,
-                            "Quota-blocked checkpoint mount lookup failed"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                let host_id = binding.host_id;
-                self.binding = Some(binding);
-                let lookup = LookupHostOperation::new(host_id);
-                self.call(RetryStep::LookupHost, IoCall::child(lookup))
-            }
-            RetryStep::LookupHost => {
-                let host = match result.child::<Option<EnrolledHostRecord>, VfsError>()? {
-                    Ok(host) => host,
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            error = %error,
-                            "Quota-blocked checkpoint host lookup failed"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                let admitted = match (host.as_ref(), self.binding.as_ref()) {
-                    (Some(host), Some(binding)) => host.admits(binding),
-                    _ => false,
-                };
-                if !admitted {
-                    self.binding = None;
-                }
-                self.after_admission()
-            }
+            RetryStep::ReadStage => self.find_instance(result),
+            RetryStep::LookupInstance => self.find_mount(result),
+            RetryStep::LookupMount => self.find_host(result),
+            RetryStep::LookupHost => self.check_host(result),
             RetryStep::Seal => match result.child::<[u8; 8], VfsError>()? {
                 Ok(_) => {
                     debug!(
@@ -551,6 +463,105 @@ impl Operation for RetryStageOperation {
 
     fn seed(&mut self, entropy: u128) {
         self.ids = IdMint::new(entropy);
+    }
+}
+
+impl RetryStageOperation {
+    /// Keeps the live quota-blocked stage and looks up the instance that carries its handle.
+    fn find_instance(&mut self, result: IoResult) -> RetryTurn {
+        let stage = match result.child::<Option<NfsStageRecord>, VfsError>()? {
+            Ok(Some(stage))
+                if stage.disposition == StageDisposition::Live && stage.quota_retry.is_some() =>
+            {
+                stage
+            }
+            Ok(_) => return Ok(Next::Done(RetryStageOutcome::Deferred)),
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    handle_id = self.handle_id,
+                    error = %error,
+                    "Quota-blocked checkpoint read failed"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        let handle_id = stage.handle_id;
+        self.stage = Some(stage);
+        let lookup =
+            LookupInstanceOperation::new(self.scope.clone(), InstanceTarget::Handle(handle_id));
+        self.call(RetryStep::LookupInstance, IoCall::child(lookup))
+    }
+
+    /// Keeps the carrying instance and looks up the mount the owner wrote under, if any.
+    fn find_mount(&mut self, result: IoResult) -> RetryTurn {
+        let found = match result.child::<Option<InstanceSummary>, VfsError>()? {
+            Ok(found) => found,
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    handle_id = self.handle_id,
+                    error = %error,
+                    "Quota-blocked checkpoint instance lookup failed"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        self.instance = found;
+        let mount_id = self
+            .stage
+            .as_ref()
+            .ok_or(VfsError::Conflict)?
+            .owner
+            .mount_id;
+        if mount_id.is_nil() {
+            return self.after_admission();
+        }
+        let lookup = LookupMountOperation::new(mount_id);
+        self.call(RetryStep::LookupMount, IoCall::child(lookup))
+    }
+
+    /// Keeps the mount binding and looks up the host it names.
+    fn find_host(&mut self, result: IoResult) -> RetryTurn {
+        let binding = match result.child::<Option<NfsMountBinding>, VfsError>()? {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return self.after_admission(),
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    error = %error,
+                    "Quota-blocked checkpoint mount lookup failed"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        let host_id = binding.host_id;
+        self.binding = Some(binding);
+        let lookup = LookupHostOperation::new(host_id);
+        self.call(RetryStep::LookupHost, IoCall::child(lookup))
+    }
+
+    /// Drops the binding when its host no longer admits it, then re-admits the owner.
+    fn check_host(&mut self, result: IoResult) -> RetryTurn {
+        let host = match result.child::<Option<EnrolledHostRecord>, VfsError>()? {
+            Ok(host) => host,
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    error = %error,
+                    "Quota-blocked checkpoint host lookup failed"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        let admitted = match (host.as_ref(), self.binding.as_ref()) {
+            (Some(host), Some(binding)) => host.admits(binding),
+            _ => false,
+        };
+        if !admitted {
+            self.binding = None;
+        }
+        self.after_admission()
     }
 }
 
