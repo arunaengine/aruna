@@ -150,6 +150,88 @@ impl ResolveBackendOperation {
             config_generation: self.config.0,
         }))
     }
+
+    fn backend_selected(&mut self, result: IoResult) -> ResolveNext {
+        // A node without compute is a local gap, never a verdict on the job.
+        match compute_answer(result)? {
+            ComputeAnswer::Selected(Some(facts)) => {
+                self.step = ResolveStep::Held(Box::new(facts));
+                let held = HeldReservations::of_job(self.job_id);
+                Ok(Next::Call(IoCall::child(held)))
+            }
+            // Admission accepted this exact backend; losing it is a local change.
+            ComputeAnswer::Selected(None) => match &self.backend {
+                Some(name) => Err(JobError::retryable(format!(
+                    "compute backend {name} is not available here"
+                ))),
+                None => Err(JobError::permanent("no eligible executor for job")),
+            },
+            _ => Err(JobError::retryable("no compute backend configured")),
+        }
+    }
+
+    fn reservations_read(&mut self, result: IoResult, facts: Box<BackendFacts>) -> ResolveNext {
+        let held = result
+            .child::<Vec<JobReservationRecord>, LifecycleError>()?
+            .map_err(|error| JobError::retryable(error.to_string()))?;
+        let Some(reservation) = held.into_iter().next() else {
+            return self.resolved(*facts);
+        };
+        self.receipted = Some(reservation.execution_id);
+        self.config = (reservation.config_generation, reservation.config_digest);
+        if reservation.subject_generation == 0 {
+            return self.resolved(*facts);
+        }
+        self.stored = (reservation.subject_generation, reservation.subject_digest);
+        self.step = ResolveStep::Subject(facts);
+        Ok(Next::Call(IoCall::child(LocalSubjectOperation::new())))
+    }
+
+    fn subject_read(&mut self, result: IoResult, facts: BackendFacts) -> ResolveNext {
+        let subject = result.child::<Option<NodeSubjectRecord>, SubjectScanError>()?;
+        let Some(subject) = subject.ok().flatten().map(|record| record.subject) else {
+            return Err(JobError::retryable(
+                "receipted execution cannot start without a local placement subject",
+            ));
+        };
+        self.current_generation = subject.generation;
+        let (generation, digest) = self.stored;
+        Ok(Next::Call(compute_call(ComputeEffect::Fenced {
+            backend: facts.name,
+            subject: Box::new(subject),
+            generation,
+            digest,
+        })))
+    }
+
+    fn fence_checked(&mut self, result: IoResult) -> ResolveNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Fenced(Ok(facts)) if facts.config_digest != self.config.1 => {
+                let (name, stored) = (&facts.name, self.config.0);
+                warn!(job_id = %self.job_id, backend = %name, stored_generation = stored, "Receipted execution refused: the backend config changed since its receipt");
+                Err(JobError::retryable(format!(
+                    "compute backend {name} changed its config since the receipt (stored generation {stored})"
+                )))
+            }
+            ComputeAnswer::Fenced(Ok(facts)) => self.resolved(facts),
+            ComputeAnswer::Fenced(Err(BackendError::Fenced)) => {
+                let (stored, current) = (self.stored.0, self.current_generation);
+                warn!(
+                    job_id = %self.job_id,
+                    stored_generation = stored,
+                    current_generation = current,
+                    "Receipted execution refused: the execution site drifted from its receipt"
+                );
+                Err(JobError::retryable(format!(
+                    "execution site drifted from its receipt: stored subject generation {stored}, current {current}"
+                )))
+            }
+            ComputeAnswer::Fenced(Err(error)) => Err(JobError::permanent(format!(
+                "no eligible executor for job: {error}"
+            ))),
+            _ => Err(JobError::retryable("no compute backend configured")),
+        }
+    }
 }
 
 impl Operation for ResolveBackendOperation {
@@ -166,80 +248,10 @@ impl Operation for ResolveBackendOperation {
 
     fn next(&mut self, result: IoResult) -> ResolveNext {
         match std::mem::replace(&mut self.step, ResolveStep::Fenced) {
-            // A node without compute is a local gap, never a verdict on the job.
-            ResolveStep::Select => match compute_answer(result)? {
-                ComputeAnswer::Selected(Some(facts)) => {
-                    self.step = ResolveStep::Held(Box::new(facts));
-                    let held = HeldReservations::of_job(self.job_id);
-                    Ok(Next::Call(IoCall::child(held)))
-                }
-                // Admission accepted this exact backend; losing it is a local change.
-                ComputeAnswer::Selected(None) => match &self.backend {
-                    Some(name) => Err(JobError::retryable(format!(
-                        "compute backend {name} is not available here"
-                    ))),
-                    None => Err(JobError::permanent("no eligible executor for job")),
-                },
-                _ => Err(JobError::retryable("no compute backend configured")),
-            },
-            ResolveStep::Held(facts) => {
-                let held = result
-                    .child::<Vec<JobReservationRecord>, LifecycleError>()?
-                    .map_err(|error| JobError::retryable(error.to_string()))?;
-                let Some(reservation) = held.into_iter().next() else {
-                    return self.resolved(*facts);
-                };
-                self.receipted = Some(reservation.execution_id);
-                self.config = (reservation.config_generation, reservation.config_digest);
-                if reservation.subject_generation == 0 {
-                    return self.resolved(*facts);
-                }
-                self.stored = (reservation.subject_generation, reservation.subject_digest);
-                self.step = ResolveStep::Subject(facts);
-                Ok(Next::Call(IoCall::child(LocalSubjectOperation::new())))
-            }
-            ResolveStep::Subject(facts) => {
-                let subject = result.child::<Option<NodeSubjectRecord>, SubjectScanError>()?;
-                let Some(subject) = subject.ok().flatten().map(|record| record.subject) else {
-                    return Err(JobError::retryable(
-                        "receipted execution cannot start without a local placement subject",
-                    ));
-                };
-                self.current_generation = subject.generation;
-                let (generation, digest) = self.stored;
-                Ok(Next::Call(compute_call(ComputeEffect::Fenced {
-                    backend: facts.name,
-                    subject: Box::new(subject),
-                    generation,
-                    digest,
-                })))
-            }
-            ResolveStep::Fenced => match compute_answer(result)? {
-                ComputeAnswer::Fenced(Ok(facts)) if facts.config_digest != self.config.1 => {
-                    let (name, stored) = (&facts.name, self.config.0);
-                    warn!(job_id = %self.job_id, backend = %name, stored_generation = stored, "Receipted execution refused: the backend config changed since its receipt");
-                    Err(JobError::retryable(format!(
-                        "compute backend {name} changed its config since the receipt (stored generation {stored})"
-                    )))
-                }
-                ComputeAnswer::Fenced(Ok(facts)) => self.resolved(facts),
-                ComputeAnswer::Fenced(Err(BackendError::Fenced)) => {
-                    let (stored, current) = (self.stored.0, self.current_generation);
-                    warn!(
-                        job_id = %self.job_id,
-                        stored_generation = stored,
-                        current_generation = current,
-                        "Receipted execution refused: the execution site drifted from its receipt"
-                    );
-                    Err(JobError::retryable(format!(
-                        "execution site drifted from its receipt: stored subject generation {stored}, current {current}"
-                    )))
-                }
-                ComputeAnswer::Fenced(Err(error)) => Err(JobError::permanent(format!(
-                    "no eligible executor for job: {error}"
-                ))),
-                _ => Err(JobError::retryable("no compute backend configured")),
-            },
+            ResolveStep::Select => self.backend_selected(result),
+            ResolveStep::Held(facts) => self.reservations_read(result, facts),
+            ResolveStep::Subject(facts) => self.subject_read(result, *facts),
+            ResolveStep::Fenced => self.fence_checked(result),
         }
     }
 }
