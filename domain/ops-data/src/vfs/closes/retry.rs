@@ -473,6 +473,202 @@ impl RetryCloseOperation {
         }
         self.end_or_cleanup(close_result)
     }
+
+    /// Reads the name head once the sealed checkpoint is intact on disk.
+    fn read_head(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::StageChecked { valid: true, .. }) => {
+                let reads = name_reads(&self.record.scope.bucket, &self.record.key)?;
+                self.call(RetryCloseStep::ReadHead, IoCall::Read(reads))
+            }
+            Ok(VfsEvent::StageChecked { valid: false, size }) => {
+                error!(
+                    bucket = %self.record.scope.bucket,
+                    key = %self.record.key,
+                    open_id = %self.record.open_id,
+                    size,
+                    "Pending SMB close checkpoint missing or truncated; retaining obligation"
+                );
+                self.end_or_cleanup(Err(VfsError::Unavailable(
+                    "pending SMB close checkpoint missing on disk; retaining obligation".into(),
+                )))
+            }
+            Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Authorizes publishing the sealed checkpoint while its base holds, or retains it.
+    fn authorize_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        let [head, watch] = aruna_core::rows::values::<2>(result)?;
+        let (head, watch) = (head_of(head.as_ref())?, token_of(watch.as_ref())?);
+        let sealed = self
+            .record
+            .sealed_checkpoint
+            .as_ref()
+            .ok_or(VfsError::Conflict)?;
+        let holds = match sealed.base {
+            StageBase::Committed {
+                life_id,
+                version_id,
+            } => {
+                live_life(head.as_ref()) == Some(life_id)
+                    && head.as_ref().map(|item| item.version_id) == Some(version_id)
+            }
+            StageBase::Unpublished { token, .. } => {
+                live_life(head.as_ref()).is_none() && watch == Some(token)
+            }
+        };
+        if !holds {
+            return self.retain_sealed();
+        }
+        let context = smb_context(self.serving, &self.record, self.now_ms);
+        let mut request = VfsRequest::new(
+            VfsAccess::Put,
+            &self.record.scope.bucket,
+            Some(&self.record.key),
+        );
+        request.length = Some(sealed.logical_size);
+        self.call(
+            RetryCloseStep::AuthorizeSealed,
+            authorize_call(&context, request),
+        )
+    }
+
+    /// Keeps the publish grant and prepares the sealed write.
+    fn prepare_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match grant_of(result) {
+            Ok(grant) => {
+                let sealed = self
+                    .record
+                    .sealed_checkpoint
+                    .as_ref()
+                    .ok_or(VfsError::Conflict)?;
+                let exists = matches!(sealed.base, StageBase::Committed { .. });
+                let (node_id, realm_id) = self.serving;
+                let prepare = PreparePutOperation::new(PreparePutInput {
+                    realm_id,
+                    node_id,
+                    user_id: self.record.owner_user,
+                    bucket: self.record.scope.bucket.clone(),
+                    key: self.record.key.clone(),
+                    content_length: sealed.logical_size,
+                    exists,
+                    preassigned_version_id: None,
+                    routing: self.routing.clone(),
+                });
+                self.sealed_grant = Some(grant);
+                self.call(RetryCloseStep::PrepareSealed, IoCall::child(prepare))
+            }
+            Err(VfsError::Denied | VfsError::ReadOnly) => self.retain_sealed(),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the prepared sealed write and opens the sealed checkpoint.
+    fn open_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => {
+                self.prepared_publish = Some(prepared);
+                let sealed = self
+                    .record
+                    .sealed_checkpoint
+                    .as_ref()
+                    .ok_or(VfsError::Conflict)?;
+                let open = VfsEffect::OpenCheckpoint {
+                    stage_id: sealed.stage_id,
+                    generation: sealed.generation,
+                    expected_size: sealed.logical_size,
+                };
+                self.call(RetryCloseStep::OpenSealed, vfs_call(open))
+            }
+            Err(PreparePutError::BucketNotFound) => self.retain_sealed(),
+            Err(PreparePutError::Unavailable(reason)) => {
+                self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
+            }
+        }
+    }
+
+    /// Keeps the sealed stream and saves the publish attempt before writing.
+    fn save_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointStream(stream)) => {
+                let sealed = self
+                    .record
+                    .sealed_checkpoint
+                    .as_ref()
+                    .ok_or(VfsError::Conflict)?;
+                self.publish_stream = Some(stream);
+                let attempt_id = self.ids.mint(self.now_ms);
+                self.record.prior_publish = Some(PublishAttempt {
+                    attempt_id,
+                    key: self.record.key.clone(),
+                    logical_size: sealed.logical_size,
+                    expected_edit: None,
+                });
+                let save = SaveCloseOperation::new(self.record.clone(), self.record.generation);
+                self.call(RetryCloseStep::SaveSealedPrior, IoCall::child(save))
+            }
+            Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Keeps the saved generation and writes the sealed checkpoint.
+    fn put_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<u64, VfsError>()? {
+            Ok(generation) => {
+                self.record.generation = generation;
+                self.dispatch_sealed_put()
+            }
+            Err(VfsError::Conflict) => {
+                self.lost_lease = true;
+                self.end_or_cleanup(Err(VfsError::Conflict))
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
+
+    /// Syncs the written sealed checkpoint; some refusals retain it instead.
+    fn sync_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<PutObjectResult, PutObjectError>()? {
+            Ok(_) => self.call(RetryCloseStep::SyncSealed, IoCall::Sync),
+            Err(error) => match refusal(&error) {
+                Some(
+                    VfsError::Conflict
+                    | VfsError::Exists
+                    | VfsError::StaleHandle
+                    | VfsError::Denied
+                    | VfsError::ReadOnly,
+                ) => self.retain_sealed(),
+                Some(refused) => self.end_or_cleanup(Err(refused)),
+                None => self.end_or_cleanup(Err(VfsError::Unavailable(error.to_string()))),
+            },
+        }
+    }
+
+    /// Settles the synced sealed publish attempt.
+    fn settle_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        result.done()?;
+        let prior = self
+            .record
+            .prior_publish
+            .clone()
+            .ok_or(VfsError::Conflict)?;
+        let settle = SettlePublishOperation::detached(self.serving, self.record.clone(), prior);
+        self.call(RetryCloseStep::SettleSealed, IoCall::child(settle))
+    }
+
+    /// Ends the restarted close once its sealed publish is settled.
+    fn close_sealed(&mut self, result: IoResult) -> RetryCloseTurn {
+        match result.child::<Option<Ulid>, VfsError>()? {
+            Ok(_) => {
+                self.record.prior_publish = None;
+                self.finish_sealed(CloseOutcome::Closed)
+            }
+            Err(error) => self.end_or_cleanup(Err(error)),
+        }
+    }
 }
 
 impl RetryCloseOperation {
@@ -957,175 +1153,15 @@ impl Operation for RetryCloseOperation {
             RetryCloseStep::OpenCheckpoint => self.keep_stream(result),
             RetryCloseStep::SavePrior => self.run_publish(result),
             RetryCloseStep::Close => self.end_close(result),
-            RetryCloseStep::CheckStage => match vfs_event(result) {
-                Ok(VfsEvent::StageChecked { valid: true, .. }) => {
-                    let reads = name_reads(&self.record.scope.bucket, &self.record.key)?;
-                    self.call(RetryCloseStep::ReadHead, IoCall::Read(reads))
-                }
-                Ok(VfsEvent::StageChecked { valid: false, size }) => {
-                    error!(
-                        bucket = %self.record.scope.bucket,
-                        key = %self.record.key,
-                        open_id = %self.record.open_id,
-                        size,
-                        "Pending SMB close checkpoint missing or truncated; retaining obligation"
-                    );
-                    self.end_or_cleanup(Err(VfsError::Unavailable(
-                        "pending SMB close checkpoint missing on disk; retaining obligation".into(),
-                    )))
-                }
-                Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::ReadHead => {
-                let [head, watch] = aruna_core::rows::values::<2>(result)?;
-                let (head, watch) = (head_of(head.as_ref())?, token_of(watch.as_ref())?);
-                let sealed = self
-                    .record
-                    .sealed_checkpoint
-                    .as_ref()
-                    .ok_or(VfsError::Conflict)?;
-                let holds = match sealed.base {
-                    StageBase::Committed {
-                        life_id,
-                        version_id,
-                    } => {
-                        live_life(head.as_ref()) == Some(life_id)
-                            && head.as_ref().map(|item| item.version_id) == Some(version_id)
-                    }
-                    StageBase::Unpublished { token, .. } => {
-                        live_life(head.as_ref()).is_none() && watch == Some(token)
-                    }
-                };
-                if !holds {
-                    return self.retain_sealed();
-                }
-                let context = smb_context(self.serving, &self.record, self.now_ms);
-                let mut request = VfsRequest::new(
-                    VfsAccess::Put,
-                    &self.record.scope.bucket,
-                    Some(&self.record.key),
-                );
-                request.length = Some(sealed.logical_size);
-                self.call(
-                    RetryCloseStep::AuthorizeSealed,
-                    authorize_call(&context, request),
-                )
-            }
-            RetryCloseStep::AuthorizeSealed => match grant_of(result) {
-                Ok(grant) => {
-                    let sealed = self
-                        .record
-                        .sealed_checkpoint
-                        .as_ref()
-                        .ok_or(VfsError::Conflict)?;
-                    let exists = matches!(sealed.base, StageBase::Committed { .. });
-                    let (node_id, realm_id) = self.serving;
-                    let prepare = PreparePutOperation::new(PreparePutInput {
-                        realm_id,
-                        node_id,
-                        user_id: self.record.owner_user,
-                        bucket: self.record.scope.bucket.clone(),
-                        key: self.record.key.clone(),
-                        content_length: sealed.logical_size,
-                        exists,
-                        preassigned_version_id: None,
-                        routing: self.routing.clone(),
-                    });
-                    self.sealed_grant = Some(grant);
-                    self.call(RetryCloseStep::PrepareSealed, IoCall::child(prepare))
-                }
-                Err(VfsError::Denied | VfsError::ReadOnly) => self.retain_sealed(),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::PrepareSealed => {
-                match result.child::<PreparedPut, PreparePutError>()? {
-                    Ok(prepared) => {
-                        self.prepared_publish = Some(prepared);
-                        let sealed = self
-                            .record
-                            .sealed_checkpoint
-                            .as_ref()
-                            .ok_or(VfsError::Conflict)?;
-                        let open = VfsEffect::OpenCheckpoint {
-                            stage_id: sealed.stage_id,
-                            generation: sealed.generation,
-                            expected_size: sealed.logical_size,
-                        };
-                        self.call(RetryCloseStep::OpenSealed, vfs_call(open))
-                    }
-                    Err(PreparePutError::BucketNotFound) => self.retain_sealed(),
-                    Err(PreparePutError::Unavailable(reason)) => {
-                        self.end_or_cleanup(Err(VfsError::Unavailable(reason)))
-                    }
-                }
-            }
-            RetryCloseStep::OpenSealed => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointStream(stream)) => {
-                    let sealed = self
-                        .record
-                        .sealed_checkpoint
-                        .as_ref()
-                        .ok_or(VfsError::Conflict)?;
-                    self.publish_stream = Some(stream);
-                    let attempt_id = self.ids.mint(self.now_ms);
-                    self.record.prior_publish = Some(PublishAttempt {
-                        attempt_id,
-                        key: self.record.key.clone(),
-                        logical_size: sealed.logical_size,
-                        expected_edit: None,
-                    });
-                    let save = SaveCloseOperation::new(self.record.clone(), self.record.generation);
-                    self.call(RetryCloseStep::SaveSealedPrior, IoCall::child(save))
-                }
-                Ok(other) => self.end_or_cleanup(Err(unexpected(&other))),
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::SaveSealedPrior => match result.child::<u64, VfsError>()? {
-                Ok(generation) => {
-                    self.record.generation = generation;
-                    self.dispatch_sealed_put()
-                }
-                Err(VfsError::Conflict) => {
-                    self.lost_lease = true;
-                    self.end_or_cleanup(Err(VfsError::Conflict))
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
-            RetryCloseStep::PutSealed => {
-                match result.child::<PutObjectResult, PutObjectError>()? {
-                    Ok(_) => self.call(RetryCloseStep::SyncSealed, IoCall::Sync),
-                    Err(error) => match refusal(&error) {
-                        Some(
-                            VfsError::Conflict
-                            | VfsError::Exists
-                            | VfsError::StaleHandle
-                            | VfsError::Denied
-                            | VfsError::ReadOnly,
-                        ) => self.retain_sealed(),
-                        Some(refused) => self.end_or_cleanup(Err(refused)),
-                        None => self.end_or_cleanup(Err(VfsError::Unavailable(error.to_string()))),
-                    },
-                }
-            }
-            RetryCloseStep::SyncSealed => {
-                result.done()?;
-                let prior = self
-                    .record
-                    .prior_publish
-                    .clone()
-                    .ok_or(VfsError::Conflict)?;
-                let settle =
-                    SettlePublishOperation::detached(self.serving, self.record.clone(), prior);
-                self.call(RetryCloseStep::SettleSealed, IoCall::child(settle))
-            }
-            RetryCloseStep::SettleSealed => match result.child::<Option<Ulid>, VfsError>()? {
-                Ok(_) => {
-                    self.record.prior_publish = None;
-                    self.finish_sealed(CloseOutcome::Closed)
-                }
-                Err(error) => self.end_or_cleanup(Err(error)),
-            },
+            RetryCloseStep::CheckStage => self.read_head(result),
+            RetryCloseStep::ReadHead => self.authorize_sealed(result),
+            RetryCloseStep::AuthorizeSealed => self.prepare_sealed(result),
+            RetryCloseStep::PrepareSealed => self.open_sealed(result),
+            RetryCloseStep::OpenSealed => self.save_sealed(result),
+            RetryCloseStep::SaveSealedPrior => self.put_sealed(result),
+            RetryCloseStep::PutSealed => self.sync_sealed(result),
+            RetryCloseStep::SyncSealed => self.settle_sealed(result),
+            RetryCloseStep::SettleSealed => self.close_sealed(result),
             RetryCloseStep::RetainStage => {
                 result.done()?;
                 self.call(RetryCloseStep::SyncRetained, IoCall::Sync)
