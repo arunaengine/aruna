@@ -462,6 +462,35 @@ impl StartRunOperation {
         run_key_row(self.request.group_id, self.auth.user_id, key)
     }
 
+    /// Needs WRITE on the group: READ alone is forbidden and no access hides the group. Then
+    /// checks that the group may use workflows.
+    fn check_group(&mut self, result: IoResult) -> AdmitNext {
+        let access = access_answer(result)?;
+        let access = access
+            .get(&self.request.group_id)
+            .copied()
+            .unwrap_or_default();
+        match (access.read, access.write) {
+            (_, true) => {}
+            (true, false) => return Err(CatalogError::Forbidden),
+            (false, false) => return Err(CatalogError::NotFound),
+        }
+        self.step = AdmitStep::Feature;
+        Ok(Next::Call(feature_call(
+            self.node.1,
+            self.request.group_id,
+            &self.disabled_features,
+        )))
+    }
+
+    /// Reads the requested workflow version as the caller may see it.
+    fn read_version(&mut self) -> AdmitNext {
+        self.step = AdmitStep::Version;
+        let read =
+            GetVersionOperation::new(&self.auth, self.request.workflow_id, self.request.version);
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
     fn after_version(&mut self, view: VersionView) -> AdmitNext {
         let Some(key) = self.request.idempotency_key.clone() else {
             return self.next_input(view);
@@ -472,6 +501,42 @@ impl StartRunOperation {
             RUN_IDEMPOTENCY_KEYSPACE,
             row,
         )])))
+    }
+
+    /// Reads the run a stored idempotency key started; an unknown key admits a new run.
+    fn find_key(&mut self, view: Box<VersionView>, result: IoResult) -> AdmitNext {
+        let Some(value) = result.value()? else {
+            return self.next_input(*view);
+        };
+        let known = RunKeyRecord::from_bytes(&value)?;
+        self.step = AdmitStep::Existing {
+            view,
+            digest: known.request_digest,
+        };
+        Ok(Next::Call(IoCall::Read(vec![(
+            WORKFLOW_RUN_KEYSPACE,
+            run_key(known.run_id),
+        )])))
+    }
+
+    /// Answers a repeated key with its run when the request matches; a key whose run is gone
+    /// admits a new run.
+    fn repeat_key(
+        &mut self,
+        view: Box<VersionView>,
+        digest: [u8; 32],
+        result: IoResult,
+    ) -> AdmitNext {
+        match super::run_answer(result)? {
+            Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
+                record,
+                created: false,
+            })),
+            Some(_) => Err(CatalogError::Conflict(
+                "the idempotency key started another run with other values".into(),
+            )),
+            None => self.next_input(*view),
+        }
     }
 
     /// Checks READ on the next pinned input this node holds; inputs of other nodes are read
@@ -521,6 +586,38 @@ impl StartRunOperation {
         self.next_retained(view)
     }
 
+    /// Records the head version of a file parameter; a missing object may name a directory.
+    fn pin_head(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        result: IoResult,
+    ) -> AdmitNext {
+        match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(head) => {
+                if let Some(version) = head.resolved_version_id.or(head.version_id) {
+                    self.value_versions.insert((bucket, key), version);
+                }
+            }
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => {
+                if !self
+                    .value_dirs
+                    .iter()
+                    .any(|(b, k)| b == &bucket && k == &key)
+                {
+                    self.value_dirs.push((bucket, key));
+                }
+            }
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        }
+        self.next_head(*view)
+    }
+
     /// Verifies each retained local directory pin still exists at its exact version.
     fn next_retained(&mut self, view: VersionView) -> AdmitNext {
         if let Some((bucket, key, version_id)) = self.retained_pins.pop() {
@@ -538,6 +635,28 @@ impl StartRunOperation {
             return Ok(Next::Call(IoCall::child(head)));
         }
         self.next_dir(view)
+    }
+
+    /// Refuses the run when a retained directory pin no longer exists at its version.
+    fn check_retained(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+        result: IoResult,
+    ) -> AdmitNext {
+        match result.child::<HeadObjectResult, HeadObjectError>()? {
+            Ok(_) => self.next_retained(*view),
+            Err(
+                HeadObjectError::NoSuchKey
+                | HeadObjectError::NoSuchVersion
+                | HeadObjectError::DeleteMarker,
+            ) => Err(CatalogError::Invalid(format!(
+                "pinned directory object {bucket}/{key} version {version_id} is unavailable"
+            ))),
+            Err(error) => Err(CatalogError::Storage(error.to_string())),
+        }
     }
 
     /// Captures authorized versioned file entries below each local directory-valued parameter.
@@ -586,6 +705,45 @@ impl StartRunOperation {
         Ok(Next::Call(IoCall::child(access)))
     }
 
+    /// Records a directory parameter the caller may read as a root and lists its entries; a
+    /// bucket that is missing or that the caller may not read is skipped.
+    fn open_dir(
+        &mut self,
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        result: IoResult,
+    ) -> AdmitNext {
+        let info = match super::data::bucket_answer(result) {
+            Ok(info) => info,
+            Err(CatalogError::NotFound | CatalogError::Forbidden) => return self.next_dir(*view),
+            Err(error) => return Err(error),
+        };
+        let prefix = match key.is_empty() || key.ends_with('/') {
+            true => key,
+            false => format!("{key}/"),
+        };
+        if !self.directory_roots.iter().any(|root| {
+            root.source_node_id.is_none() && root.bucket == bucket && root.prefix == prefix
+        }) {
+            self.directory_roots.push(DirectoryRoot {
+                bucket: bucket.clone(),
+                prefix: prefix.clone(),
+                version_id: None,
+                source_node_id: None,
+            });
+        }
+        let scan = DirScan {
+            bucket,
+            group_id: info.group_id,
+            prefix,
+            pending: VecDeque::new(),
+            checking: None,
+            next_token: None,
+        };
+        self.list_dir(*view, scan)
+    }
+
     fn list_dir(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
         let token = scan.next_token.take();
         let list = ListBucketOperation::new(ListBucketInput {
@@ -602,6 +760,23 @@ impl StartRunOperation {
             scan: Box::new(scan),
         };
         Ok(Next::Call(IoCall::child(list)))
+    }
+
+    /// Queues a listed page of directory entries for access checks.
+    fn queue_listed(
+        &mut self,
+        view: Box<VersionView>,
+        mut scan: DirScan,
+        result: IoResult,
+    ) -> AdmitNext {
+        let listed = result
+            .child::<ListBucketResult, ListBucketError>()?
+            .map_err(|error| CatalogError::Storage(error.to_string()))?;
+        for object in listed.objects {
+            scan.pending.push_back((object.head.key, object.version_id));
+        }
+        scan.next_token = listed.continuation_token;
+        self.next_dir_auth(*view, scan)
     }
 
     fn next_dir_auth(&mut self, view: VersionView, mut scan: DirScan) -> AdmitNext {
@@ -631,6 +806,81 @@ impl StartRunOperation {
             return self.list_dir(view, scan);
         }
         self.next_dir(view)
+    }
+
+    /// Captures the checked directory entry when the caller may read it; a denied entry is
+    /// skipped.
+    fn check_entry(
+        &mut self,
+        view: Box<VersionView>,
+        mut scan: DirScan,
+        result: IoResult,
+    ) -> AdmitNext {
+        let checking = scan.checking.take();
+        match result.child::<(), AuthorizeError>()? {
+            Ok(()) => {
+                if let Some((key, version_id)) = checking {
+                    self.capture_entry(&scan.bucket, key, version_id)?;
+                }
+            }
+            Err(
+                AuthorizeError::PermissionDenied
+                | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
+            ) => {}
+            Err(error) => return Err(CatalogError::Storage(error.to_string())),
+        }
+        self.next_dir_auth(*view, scan)
+    }
+
+    /// Captures a readable entry: a nested directory as a versioned root, a file as a pin, each
+    /// within the capture limit.
+    fn capture_entry(
+        &mut self,
+        bucket: &str,
+        key: String,
+        version_id: Ulid,
+    ) -> Result<(), CatalogError> {
+        if key.ends_with('/') {
+            if let Some(existing) = self.directory_roots.iter_mut().find(|root| {
+                root.source_node_id.is_none() && root.bucket == bucket && root.prefix == key
+            }) {
+                existing.version_id = Some(version_id);
+                return Ok(());
+            }
+            if self.directory_roots.len() >= self.dir_limit {
+                return Err(CatalogError::Invalid(format!(
+                    "directory inputs exceed the maximum of {} captured directories",
+                    self.dir_limit
+                )));
+            }
+            self.directory_roots.push(DirectoryRoot {
+                bucket: bucket.to_owned(),
+                prefix: key,
+                version_id: Some(version_id),
+                source_node_id: None,
+            });
+            return Ok(());
+        }
+        let known = self
+            .directory_pins
+            .iter()
+            .any(|pin| pin.source_node_id.is_none() && pin.bucket == bucket && pin.key == key);
+        if known {
+            return Ok(());
+        }
+        if self.directory_pins.len() >= self.dir_limit {
+            return Err(CatalogError::Invalid(format!(
+                "directory inputs exceed the maximum of {} captured files",
+                self.dir_limit
+            )));
+        }
+        self.directory_pins.push(DirectoryPin {
+            bucket: bucket.to_owned(),
+            key,
+            version_id,
+            source_node_id: None,
+        });
+        Ok(())
     }
 
     /// Reads whether local input buckets (from pins and `values`) and the output bucket encrypt.
@@ -925,6 +1175,15 @@ fn run_job_spec(record: &WorkflowRunRecord, owner: NodeId, now_ms: u64) -> Submi
     }
 }
 
+/// A bucket answer; a missing bucket makes the request invalid with `missing` as the reason.
+fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
+    super::data::bucket_answer(result).map_err(|error| match error {
+        CatalogError::NotFound => CatalogError::Invalid(missing.into()),
+        other => other,
+    })?;
+    Ok(())
+}
+
 impl Operation for StartRunOperation {
     type Output = AdmittedRun;
     type Error = CatalogError;
@@ -1004,210 +1263,31 @@ impl Operation for StartRunOperation {
 
     fn next(&mut self, result: IoResult) -> AdmitNext {
         match std::mem::replace(&mut self.step, AdmitStep::Record) {
-            AdmitStep::Group => {
-                let access = access_answer(result)?;
-                let access = access
-                    .get(&self.request.group_id)
-                    .copied()
-                    .unwrap_or_default();
-                match (access.read, access.write) {
-                    (_, true) => {}
-                    (true, false) => return Err(CatalogError::Forbidden),
-                    (false, false) => return Err(CatalogError::NotFound),
-                }
-                self.step = AdmitStep::Feature;
-                Ok(Next::Call(feature_call(
-                    self.node.1,
-                    self.request.group_id,
-                    &self.disabled_features,
-                )))
-            }
+            AdmitStep::Group => self.check_group(result),
             AdmitStep::Feature => {
                 feature_answer(result)?;
-                self.step = AdmitStep::Version;
-                let read = GetVersionOperation::new(
-                    &self.auth,
-                    self.request.workflow_id,
-                    self.request.version,
-                );
-                Ok(Next::Call(IoCall::child(read)))
+                self.read_version()
             }
             AdmitStep::Version => {
                 let view = result.child::<VersionView, CatalogError>()??;
                 self.after_version(view)
             }
-            AdmitStep::Key(view) => {
-                let Some(value) = result.value()? else {
-                    return self.next_input(*view);
-                };
-                let known = RunKeyRecord::from_bytes(&value)?;
-                self.step = AdmitStep::Existing {
-                    view,
-                    digest: known.request_digest,
-                };
-                Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_RUN_KEYSPACE,
-                    run_key(known.run_id),
-                )])))
-            }
-            AdmitStep::Existing { view, digest } => match super::run_answer(result)? {
-                Some(record) if digest == self.request.digest() => Ok(Next::Done(AdmittedRun {
-                    record,
-                    created: false,
-                })),
-                Some(_) => Err(CatalogError::Conflict(
-                    "the idempotency key started another run with other values".into(),
-                )),
-                None => self.next_input(*view),
-            },
+            AdmitStep::Key(view) => self.find_key(view, result),
+            AdmitStep::Existing { view, digest } => self.repeat_key(view, digest, result),
             AdmitStep::Inputs(view) => {
-                super::data::bucket_answer(result).map_err(|error| match error {
-                    CatalogError::NotFound => {
-                        CatalogError::Invalid("a pinned input's bucket does not exist".into())
-                    }
-                    other => other,
-                })?;
+                require_bucket(result, "a pinned input's bucket does not exist")?;
                 self.next_input(*view)
             }
-            AdmitStep::Head { view, bucket, key } => {
-                match result.child::<HeadObjectResult, HeadObjectError>()? {
-                    Ok(head) => {
-                        if let Some(version) = head.resolved_version_id.or(head.version_id) {
-                            self.value_versions.insert((bucket, key), version);
-                        }
-                    }
-                    Err(
-                        HeadObjectError::NoSuchKey
-                        | HeadObjectError::NoSuchVersion
-                        | HeadObjectError::DeleteMarker,
-                    ) => {
-                        if !self
-                            .value_dirs
-                            .iter()
-                            .any(|(b, k)| b == &bucket && k == &key)
-                        {
-                            self.value_dirs.push((bucket, key));
-                        }
-                    }
-                    Err(error) => return Err(CatalogError::Storage(error.to_string())),
-                }
-                self.next_head(*view)
-            }
+            AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
             AdmitStep::DirVersion {
                 view,
                 bucket,
                 key,
                 version_id,
-            } => match result.child::<HeadObjectResult, HeadObjectError>()? {
-                Ok(_) => self.next_retained(*view),
-                Err(
-                    HeadObjectError::NoSuchKey
-                    | HeadObjectError::NoSuchVersion
-                    | HeadObjectError::DeleteMarker,
-                ) => Err(CatalogError::Invalid(format!(
-                    "pinned directory object {bucket}/{key} version {version_id} is unavailable"
-                ))),
-                Err(error) => Err(CatalogError::Storage(error.to_string())),
-            },
-            AdmitStep::DirBucket { view, bucket, key } => {
-                match super::data::bucket_answer(result) {
-                    Ok(info) => {
-                        let prefix = match key.is_empty() || key.ends_with('/') {
-                            true => key,
-                            false => format!("{key}/"),
-                        };
-                        if !self.directory_roots.iter().any(|root| {
-                            root.source_node_id.is_none()
-                                && root.bucket == bucket
-                                && root.prefix == prefix
-                        }) {
-                            self.directory_roots.push(DirectoryRoot {
-                                bucket: bucket.clone(),
-                                prefix: prefix.clone(),
-                                version_id: None,
-                                source_node_id: None,
-                            });
-                        }
-                        let scan = DirScan {
-                            bucket,
-                            group_id: info.group_id,
-                            prefix,
-                            pending: VecDeque::new(),
-                            checking: None,
-                            next_token: None,
-                        };
-                        self.list_dir(*view, scan)
-                    }
-                    Err(CatalogError::NotFound | CatalogError::Forbidden) => self.next_dir(*view),
-                    Err(error) => Err(error),
-                }
-            }
-            AdmitStep::DirList { view, mut scan } => {
-                let listed = result
-                    .child::<ListBucketResult, ListBucketError>()?
-                    .map_err(|error| CatalogError::Storage(error.to_string()))?;
-                for object in listed.objects {
-                    scan.pending.push_back((object.head.key, object.version_id));
-                }
-                scan.next_token = listed.continuation_token;
-                self.next_dir_auth(*view, *scan)
-            }
-            AdmitStep::DirAuth { view, mut scan } => {
-                let checking = scan.checking.take();
-                match result.child::<(), AuthorizeError>()? {
-                    Ok(()) => {
-                        if let Some((key, version_id)) = checking {
-                            if key.ends_with('/') {
-                                if let Some(existing) =
-                                    self.directory_roots.iter_mut().find(|root| {
-                                        root.source_node_id.is_none()
-                                            && root.bucket == scan.bucket
-                                            && root.prefix == key
-                                    })
-                                {
-                                    existing.version_id = Some(version_id);
-                                } else {
-                                    if self.directory_roots.len() >= self.dir_limit {
-                                        return Err(CatalogError::Invalid(format!(
-                                            "directory inputs exceed the maximum of {} captured directories",
-                                            self.dir_limit
-                                        )));
-                                    }
-                                    self.directory_roots.push(DirectoryRoot {
-                                        bucket: scan.bucket.clone(),
-                                        prefix: key,
-                                        version_id: Some(version_id),
-                                        source_node_id: None,
-                                    });
-                                }
-                            } else if !self.directory_pins.iter().any(|pin| {
-                                pin.source_node_id.is_none()
-                                    && pin.bucket == scan.bucket
-                                    && pin.key == key
-                            }) {
-                                if self.directory_pins.len() >= self.dir_limit {
-                                    return Err(CatalogError::Invalid(format!(
-                                        "directory inputs exceed the maximum of {} captured files",
-                                        self.dir_limit
-                                    )));
-                                }
-                                self.directory_pins.push(DirectoryPin {
-                                    bucket: scan.bucket.clone(),
-                                    key,
-                                    version_id,
-                                    source_node_id: None,
-                                });
-                            }
-                        }
-                    }
-                    Err(
-                        AuthorizeError::PermissionDenied
-                        | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }),
-                    ) => {}
-                    Err(error) => return Err(CatalogError::Storage(error.to_string())),
-                }
-                self.next_dir_auth(*view, *scan)
-            }
+            } => self.check_retained(view, bucket, key, version_id, result),
+            AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
+            AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
+            AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Output(view) => {
                 super::data::bucket_answer(result).map_err(|error| match error {
                     CatalogError::NotFound => {
