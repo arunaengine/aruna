@@ -60,50 +60,6 @@ pub enum RetryCloseOutcome {
     Skipped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RetryCloseStep {
-    Claim,
-    ReadBoot,
-    SettlePrior,
-    ClearPrior,
-    LookupInstance,
-    ReadLiveStage,
-    PrepareMarker,
-    PreparePublish,
-    BeginDraft,
-    AuthorizeBase,
-    ReadBase,
-    CollectBase,
-    FillDraft,
-    SealDraft,
-    OpenCheckpoint,
-    SavePrior,
-    Close,
-    CheckStage,
-    ReadHead,
-    AuthorizeSealed,
-    PrepareSealed,
-    OpenSealed,
-    SaveSealedPrior,
-    PutSealed,
-    SyncSealed,
-    SettleSealed,
-    RetainStage,
-    SyncRetained,
-    OwnerMount,
-    OwnerHost,
-    PrepareDeleteMarker,
-    RemoveRestored,
-    SyncDeleted,
-    RemoveSealed,
-    CleanupAbort,
-    CleanupRemove,
-    PersistRetry,
-    DeleteRow,
-}
-
-type RetryCloseTurn = Result<Next<RetryCloseOutcome>, VfsError>;
-
 /// Retries one durable [`PendingCloseRecord`] without buffering files: settles any prior receipt,
 /// verifies boot generation and stable identity, streams sealed or temporary checkpoints on the
 /// live boot, or recovers sealed checkpoints and pending deletes after restart.
@@ -170,6 +126,90 @@ impl RetryCloseOperation {
             next_at_ms: now_ms,
             lost_lease: false,
         }
+    }
+}
+
+impl Operation for RetryCloseOperation {
+    type Output = RetryCloseOutcome;
+    type Error = VfsError;
+
+    fn first(&mut self) -> RetryCloseTurn {
+        let claim = ClaimCloseOperation::new(
+            self.record.scope.clone(),
+            self.record.open_id,
+            self.record.generation,
+            self.now_ms,
+        );
+        self.call(RetryCloseStep::Claim, IoCall::child(claim))
+    }
+
+    fn next(&mut self, result: IoResult) -> RetryCloseTurn {
+        match self.step {
+            RetryCloseStep::Claim => self.read_boot(result),
+            RetryCloseStep::ReadBoot => self.settle_prior(result),
+            RetryCloseStep::SettlePrior => self.clear_prior(result),
+            RetryCloseStep::ClearPrior => self.confirm_clear(result),
+            RetryCloseStep::LookupInstance => self.check_instance(result),
+            RetryCloseStep::ReadLiveStage => self.keep_stage(result),
+            RetryCloseStep::PrepareMarker => self.keep_marker(result),
+            RetryCloseStep::PreparePublish => self.keep_prepared(result),
+            RetryCloseStep::BeginDraft => self.plan_draft(result),
+            RetryCloseStep::AuthorizeBase => self.grant_base(result),
+            RetryCloseStep::ReadBase => self.collect_base(result),
+            RetryCloseStep::CollectBase => self.fill_draft(result),
+            RetryCloseStep::FillDraft => self.continue_draft(result),
+            RetryCloseStep::SealDraft => self.open_draft(result),
+            RetryCloseStep::OpenCheckpoint => self.keep_stream(result),
+            RetryCloseStep::SavePrior => self.run_publish(result),
+            RetryCloseStep::Close => self.end_close(result),
+            RetryCloseStep::CheckStage => self.read_head(result),
+            RetryCloseStep::ReadHead => self.authorize_sealed(result),
+            RetryCloseStep::AuthorizeSealed => self.prepare_sealed(result),
+            RetryCloseStep::PrepareSealed => self.open_sealed(result),
+            RetryCloseStep::OpenSealed => self.save_sealed(result),
+            RetryCloseStep::SaveSealedPrior => self.put_sealed(result),
+            RetryCloseStep::PutSealed => self.sync_sealed(result),
+            RetryCloseStep::SyncSealed => self.settle_sealed(result),
+            RetryCloseStep::SettleSealed => self.close_sealed(result),
+            RetryCloseStep::RetainStage => {
+                result.done()?;
+                self.call(RetryCloseStep::SyncRetained, IoCall::Sync)
+            }
+            RetryCloseStep::SyncRetained => {
+                result.done()?;
+                // Keep the checkpoint file intact on disk for the durable retained stage row.
+                self.record.sealed_checkpoint = None;
+                self.end_or_cleanup(Ok(CloseOutcome::Closed))
+            }
+            RetryCloseStep::OwnerMount => self.check_mount(result),
+            RetryCloseStep::OwnerHost => self.check_host(result),
+            RetryCloseStep::PrepareDeleteMarker => self.remove_restored(result),
+            RetryCloseStep::RemoveRestored => self.end_remove(result),
+            RetryCloseStep::SyncDeleted => self.remove_sealed(result),
+            RetryCloseStep::RemoveSealed => {
+                log_cleanup(result, true, "retry_remove_sealed")?;
+                Ok(Next::Done(RetryCloseOutcome::Ended))
+            }
+            RetryCloseStep::CleanupAbort => self.remove_draft(result),
+            RetryCloseStep::CleanupRemove => {
+                log_cleanup(result, false, "retry_cleanup_remove")?;
+                self.finish_attempt()
+            }
+            RetryCloseStep::PersistRetry => self.end_retry(result),
+            RetryCloseStep::DeleteRow => self.sync_deleted(result),
+        }
+    }
+
+    fn abort(&mut self) -> Vec<IoCall> {
+        super::abort_draft(&mut self.temp_draft)
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
     }
 }
 
@@ -789,9 +829,7 @@ impl RetryCloseOperation {
             Err(error) => Err(error),
         }
     }
-}
 
-impl RetryCloseOperation {
     fn call(&mut self, step: RetryCloseStep, call: IoCall) -> RetryCloseTurn {
         self.step = step;
         Ok(Next::Call(call))
@@ -1240,86 +1278,46 @@ impl RetryCloseOperation {
     }
 }
 
-impl Operation for RetryCloseOperation {
-    type Output = RetryCloseOutcome;
-    type Error = VfsError;
-
-    fn first(&mut self) -> RetryCloseTurn {
-        let claim = ClaimCloseOperation::new(
-            self.record.scope.clone(),
-            self.record.open_id,
-            self.record.generation,
-            self.now_ms,
-        );
-        self.call(RetryCloseStep::Claim, IoCall::child(claim))
-    }
-
-    fn next(&mut self, result: IoResult) -> RetryCloseTurn {
-        match self.step {
-            RetryCloseStep::Claim => self.read_boot(result),
-            RetryCloseStep::ReadBoot => self.settle_prior(result),
-            RetryCloseStep::SettlePrior => self.clear_prior(result),
-            RetryCloseStep::ClearPrior => self.confirm_clear(result),
-            RetryCloseStep::LookupInstance => self.check_instance(result),
-            RetryCloseStep::ReadLiveStage => self.keep_stage(result),
-            RetryCloseStep::PrepareMarker => self.keep_marker(result),
-            RetryCloseStep::PreparePublish => self.keep_prepared(result),
-            RetryCloseStep::BeginDraft => self.plan_draft(result),
-            RetryCloseStep::AuthorizeBase => self.grant_base(result),
-            RetryCloseStep::ReadBase => self.collect_base(result),
-            RetryCloseStep::CollectBase => self.fill_draft(result),
-            RetryCloseStep::FillDraft => self.continue_draft(result),
-            RetryCloseStep::SealDraft => self.open_draft(result),
-            RetryCloseStep::OpenCheckpoint => self.keep_stream(result),
-            RetryCloseStep::SavePrior => self.run_publish(result),
-            RetryCloseStep::Close => self.end_close(result),
-            RetryCloseStep::CheckStage => self.read_head(result),
-            RetryCloseStep::ReadHead => self.authorize_sealed(result),
-            RetryCloseStep::AuthorizeSealed => self.prepare_sealed(result),
-            RetryCloseStep::PrepareSealed => self.open_sealed(result),
-            RetryCloseStep::OpenSealed => self.save_sealed(result),
-            RetryCloseStep::SaveSealedPrior => self.put_sealed(result),
-            RetryCloseStep::PutSealed => self.sync_sealed(result),
-            RetryCloseStep::SyncSealed => self.settle_sealed(result),
-            RetryCloseStep::SettleSealed => self.close_sealed(result),
-            RetryCloseStep::RetainStage => {
-                result.done()?;
-                self.call(RetryCloseStep::SyncRetained, IoCall::Sync)
-            }
-            RetryCloseStep::SyncRetained => {
-                result.done()?;
-                // Keep the checkpoint file intact on disk for the durable retained stage row.
-                self.record.sealed_checkpoint = None;
-                self.end_or_cleanup(Ok(CloseOutcome::Closed))
-            }
-            RetryCloseStep::OwnerMount => self.check_mount(result),
-            RetryCloseStep::OwnerHost => self.check_host(result),
-            RetryCloseStep::PrepareDeleteMarker => self.remove_restored(result),
-            RetryCloseStep::RemoveRestored => self.end_remove(result),
-            RetryCloseStep::SyncDeleted => self.remove_sealed(result),
-            RetryCloseStep::RemoveSealed => {
-                log_cleanup(result, true, "retry_remove_sealed")?;
-                Ok(Next::Done(RetryCloseOutcome::Ended))
-            }
-            RetryCloseStep::CleanupAbort => self.remove_draft(result),
-            RetryCloseStep::CleanupRemove => {
-                log_cleanup(result, false, "retry_cleanup_remove")?;
-                self.finish_attempt()
-            }
-            RetryCloseStep::PersistRetry => self.end_retry(result),
-            RetryCloseStep::DeleteRow => self.sync_deleted(result),
-        }
-    }
-
-    fn abort(&mut self) -> Vec<IoCall> {
-        super::abort_draft(&mut self.temp_draft)
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryCloseStep {
+    Claim,
+    ReadBoot,
+    SettlePrior,
+    ClearPrior,
+    LookupInstance,
+    ReadLiveStage,
+    PrepareMarker,
+    PreparePublish,
+    BeginDraft,
+    AuthorizeBase,
+    ReadBase,
+    CollectBase,
+    FillDraft,
+    SealDraft,
+    OpenCheckpoint,
+    SavePrior,
+    Close,
+    CheckStage,
+    ReadHead,
+    AuthorizeSealed,
+    PrepareSealed,
+    OpenSealed,
+    SaveSealedPrior,
+    PutSealed,
+    SyncSealed,
+    SettleSealed,
+    RetainStage,
+    SyncRetained,
+    OwnerMount,
+    OwnerHost,
+    PrepareDeleteMarker,
+    RemoveRestored,
+    SyncDeleted,
+    RemoveSealed,
+    CleanupAbort,
+    CleanupRemove,
+    PersistRetry,
+    DeleteRow,
 }
+
+type RetryCloseTurn = Result<Next<RetryCloseOutcome>, VfsError>;
