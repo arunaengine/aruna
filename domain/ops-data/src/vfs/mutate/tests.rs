@@ -7,16 +7,19 @@ use super::super::handles_tests::{
     asked, child, context, denied, granted, head, id, instance, no_open, scope, user, vfs,
 };
 use super::super::recovery::ReceiptOutcome;
-use super::super::{VfsError, head_key, state_key};
+use super::super::{VfsError, head_key, state_key, vfs_call};
 use super::*;
-use crate::s3::object::put::PutObjectInput;
-use aruna_core::calls::ChildOutcome;
+use crate::s3::object::put::{PutObjectConfig, PutObjectInput, PutObjectResult};
+use aruna_core::calls::{ChildOutcome, Next};
+use aruna_core::operation::Operation;
 use aruna_core::structs::storage::blob::{BackendLocation, BackendRef};
 use aruna_core::structs::storage::format::StoredFormat;
 use aruna_core::structs::storage::routing::RoutingSnapshot;
 use aruna_core::structs::storage::vfs::{
-    StageDisposition, StageOwner, StageScope, VfsRecord, encode_handle_id, encode_token,
+    NfsStageRecord, StageDisposition, StageOwner, StageScope, VfsRecord, encode_handle_id,
+    encode_token,
 };
+use aruna_core::vfs_effects::VfsEffect;
 use std::collections::HashMap;
 
 /// A prepared write of `key` in the test bucket.
