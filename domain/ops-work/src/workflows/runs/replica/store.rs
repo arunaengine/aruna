@@ -95,7 +95,7 @@ impl Operation for StoreReplicaOperation {
                     pages: std::mem::take(&mut self.pages),
                     workflow: self.workflow.take(),
                     now_ms: self.now_ms,
-                    step: WriteStep::Read,
+                    step: WriteStep::Read(Vec::new()),
                     kept: 0,
                 };
                 Ok(Next::Call(IoCall::retry(

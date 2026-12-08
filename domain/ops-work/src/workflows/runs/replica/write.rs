@@ -114,22 +114,7 @@ impl Operation for WriteReplicaOperation {
                 if tool.group_id != self.run.group_id {
                     return Err(CatalogError::Forbidden);
                 }
-                if replicated.more {
-                    reads.push((
-                        RUN_LOG_KEYSPACE,
-                        staged_key(
-                            run_id,
-                            self.peer,
-                            transfer,
-                            ChunkKind::Tool(tool.tool_id, tool.version),
-                        ),
-                    ));
-                } else {
-                    reads.push((
-                        WORKFLOW_TOOL_KEYSPACE,
-                        tool_key(&tool.tool_id, &tool.version, tool.group_id),
-                    ));
-                }
+                reads.push(self.tool_row(replicated.more, transfer, &tool.tool_id, &tool.version));
             }
             let mut seen_chunks = BTreeSet::new();
             let mut seen_done = BTreeSet::new();
@@ -153,22 +138,7 @@ impl Operation for WriteReplicaOperation {
                     }
                     match &chunk.kind {
                         ChunkKind::Tool(id, version) => {
-                            if replicated.more {
-                                reads.push((
-                                    RUN_LOG_KEYSPACE,
-                                    staged_key(
-                                        run_id,
-                                        self.peer,
-                                        transfer,
-                                        ChunkKind::Tool(id.clone(), version.clone()),
-                                    ),
-                                ));
-                            } else {
-                                reads.push((
-                                    WORKFLOW_TOOL_KEYSPACE,
-                                    tool_key(id, version, self.run.group_id),
-                                ));
-                            }
+                            reads.push(self.tool_row(replicated.more, transfer, id, version));
                         }
                         ChunkKind::Page(number) => {
                             reads.push((RUN_LOG_KEYSPACE, page_key(run_id, *number)));
@@ -181,6 +151,7 @@ impl Operation for WriteReplicaOperation {
                 }
             }
         }
+        self.step = WriteStep::Read(reads.clone());
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -1458,7 +1429,8 @@ impl Frame {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum WriteStep {
-    Read,
+    /// Waits for the rows `first` asked for, in this order.
+    Read(Vec<(KeySpace, Key)>),
     ReadTools(Box<CommitState>),
     ScanStage(Box<StageScan>),
     Write(Vec<(&'static str, Key)>),
