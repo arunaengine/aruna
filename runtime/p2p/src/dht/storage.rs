@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use aruna_clock::SystemEnvironment;
+use aruna_core::dht_protocol::verify_record;
 use aruna_core::id::DhtKeyId;
 use aruna_core::structured_id::clock_health::IdEnvironment;
 use parking_lot::Mutex;
@@ -16,7 +17,6 @@ use super::constants::{
     DHT_ACTIVE_PREFIX, DHT_FLOOR_PREFIX, ENTRIES_PER_KEY, MAX_CLOCK_SKEW, MAX_STORED_SIZE,
     MAX_TTL_SECS, MAX_VALUE_SIZE,
 };
-use super::rpc::verify_record;
 pub use aruna_core::dht_protocol::StoredEntry;
 
 pub(super) const CLEANUP_PAGE_SIZE: usize = 256;
