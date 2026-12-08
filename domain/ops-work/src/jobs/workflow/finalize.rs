@@ -59,96 +59,6 @@ pub enum FinalizeGoal {
     Committed,
 }
 
-/// One piece of work left before the terminal write.
-#[derive(Debug, PartialEq)]
-enum Task {
-    /// Exports the file outputs; with `until_stop` a job stop ends the export.
-    Export {
-        until_stop: bool,
-    },
-    /// Keeps a plugin task's report before any export can see the container's files.
-    PluginReport,
-    Control,
-    Collect,
-    Merge,
-    Logs,
-    Check,
-    Report(EndReason),
-    Store,
-    /// Commits a table job, unless its receipt shows the commit already happened.
-    Table,
-    /// Reads the receipt of a table job whose run is being cancelled or settled.
-    Receipt(ReceiptFor),
-    Finish(Finish),
-}
-
-/// What a table job's receipt is read for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ReceiptFor {
-    Commit,
-    /// A cancel that has not stopped the attempt yet: without a receipt the stop goes on.
-    CancelFirst,
-    /// A stopped cancelled attempt: a receipt still makes it a success.
-    Cancelled,
-    /// A recovery that found the receipt first.
-    Settle,
-}
-
-/// The terminal write that ends the plan.
-#[derive(Debug, PartialEq)]
-enum Finish {
-    /// Success, unless a cancel committed first.
-    Execution,
-    /// Success of a run whose cancel came too late to stop it.
-    AfterCancel,
-    Fail(JobError),
-    Cancel,
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    /// Reads the job's cancel intent before an attempt result is judged.
-    Intent(Box<Result<AttemptStatus, BackendError>>),
-    Started(Box<AttemptStatus>),
-    Cancelling(StopFor),
-    Stop(StopFor),
-    ControlFirst(Box<Result<CancelEvidence, BackendError>>),
-    ExportRecord {
-        until_stop: bool,
-    },
-    Export {
-        until_stop: bool,
-    },
-    ExportStops(Box<JobError>),
-    ExportIntent(Box<JobError>),
-    CaptureCancelling,
-    Control,
-    Collect,
-    Logs,
-    Report,
-    StoreRecord,
-    Store(Arc<JobRecord>),
-    FailRecord(Box<JobError>),
-    Progress(Box<JobResultPayload>),
-    /// The success write of this result.
-    Completed(Box<JobResultPayload>),
-    Receipt(ReceiptFor),
-    /// The attempt control of a job whose receipt settles it, for its output record.
-    ReceiptControl,
-    TableRecord,
-    Table,
-    /// A child that ends the operation.
-    Last,
-}
-
-/// Why the backend is told to stop the attempt.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum StopFor {
-    Cancel,
-    Session(EndReason),
-    Walltime,
-}
-
 type FinalNext = Result<Next<()>, IoError>;
 
 /// Settles an attempt from the evidence of its end: exports and records its outputs when it
@@ -173,9 +83,56 @@ pub struct FinalizeOperation {
     step: Step,
 }
 
-/// A job row that could not be read is a fault for a later pass, never an absent row.
-fn unreadable(error: JobMutationError) -> JobError {
-    JobError::retryable(format!("the job record is not readable: {error}"))
+impl Operation for FinalizeOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> FinalNext {
+        let scope = self.scope.clone();
+        match self.goal.take() {
+            Some(FinalizeGoal::Attempt(result)) => {
+                let read = read_job_record(scope.job_id);
+                self.call(Step::Intent(Box::new(result)), IoCall::child(read))
+            }
+            Some(FinalizeGoal::Cancel) | None => self.cancel(),
+            Some(FinalizeGoal::Committed) => self.read_receipt(ReceiptFor::Settle),
+            Some(FinalizeGoal::Session(reason)) => self.stop_attempt(StopFor::Session(reason)),
+            Some(FinalizeGoal::Walltime) => self.stop_attempt(StopFor::Walltime),
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> FinalNext {
+        match std::mem::replace(&mut self.step, Step::Last) {
+            Step::Intent(attempt) => self.intent_answered(result, *attempt),
+            Step::Started(status) => self.start_recorded(result, *status),
+            Step::Cancelling(reason) => self.cancelling_written(result, reason),
+            Step::Stop(reason) => self.stop_answered(result, reason),
+            Step::ControlFirst(evidence) => self.cancel_control_read(result, *evidence),
+            Step::ExportRecord { until_stop } => self.export_record_read(result, until_stop),
+            Step::Export { until_stop } => self.export_answered(result, until_stop),
+            Step::ExportStops(error) => self.export_stops_read(result, error),
+            Step::ExportIntent(error) => self.export_intent_read(result, *error),
+            Step::CaptureCancelling => self.capture_cancel_written(result),
+            Step::Control => self.control_answered(result),
+            Step::Collect => self.outputs_collected(result),
+            Step::Logs => self.logs_fetched(result),
+            Step::Report => self.report_answered(result),
+            Step::StoreRecord => self.store_record_read(result),
+            Step::Store(record) => self.outputs_stored(result, &record),
+            Step::FailRecord(error) => self.fail_record_read(result, *error),
+            Step::Progress(payload) => self.progress_read(result, payload),
+            Step::Completed(payload) => self.completion_written(result, *payload),
+            Step::Receipt(purpose) => self.receipt_read(purpose, receipt_found(result)?),
+            Step::ReceiptControl => self.receipt_control_read(result),
+            Step::TableRecord => self.table_record_read(result),
+            Step::Table => self.table_committed(result.child::<(), FinishError>()?),
+            Step::Last => self.settlement_ended(result),
+        }
+    }
 }
 
 impl FinalizeOperation {
@@ -658,61 +615,7 @@ impl FinalizeOperation {
             false => self.plan_status(status),
         }
     }
-}
 
-impl Operation for FinalizeOperation {
-    type Output = ();
-    type Error = IoError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> FinalNext {
-        let scope = self.scope.clone();
-        match self.goal.take() {
-            Some(FinalizeGoal::Attempt(result)) => {
-                let read = read_job_record(scope.job_id);
-                self.call(Step::Intent(Box::new(result)), IoCall::child(read))
-            }
-            Some(FinalizeGoal::Cancel) | None => self.cancel(),
-            Some(FinalizeGoal::Committed) => self.read_receipt(ReceiptFor::Settle),
-            Some(FinalizeGoal::Session(reason)) => self.stop_attempt(StopFor::Session(reason)),
-            Some(FinalizeGoal::Walltime) => self.stop_attempt(StopFor::Walltime),
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> FinalNext {
-        match std::mem::replace(&mut self.step, Step::Last) {
-            Step::Intent(attempt) => self.intent_answered(result, *attempt),
-            Step::Started(status) => self.start_recorded(result, *status),
-            Step::Cancelling(reason) => self.cancelling_written(result, reason),
-            Step::Stop(reason) => self.stop_answered(result, reason),
-            Step::ControlFirst(evidence) => self.cancel_control_read(result, *evidence),
-            Step::ExportRecord { until_stop } => self.export_record_read(result, until_stop),
-            Step::Export { until_stop } => self.export_answered(result, until_stop),
-            Step::ExportStops(error) => self.export_stops_read(result, error),
-            Step::ExportIntent(error) => self.export_intent_read(result, *error),
-            Step::CaptureCancelling => self.capture_cancel_written(result),
-            Step::Control => self.control_answered(result),
-            Step::Collect => self.outputs_collected(result),
-            Step::Logs => self.logs_fetched(result),
-            Step::Report => self.report_answered(result),
-            Step::StoreRecord => self.store_record_read(result),
-            Step::Store(record) => self.outputs_stored(result, &record),
-            Step::FailRecord(error) => self.fail_record_read(result, *error),
-            Step::Progress(payload) => self.progress_read(result, payload),
-            Step::Completed(payload) => self.completion_written(result, *payload),
-            Step::Receipt(purpose) => self.receipt_read(purpose, receipt_found(result)?),
-            Step::ReceiptControl => self.receipt_control_read(result),
-            Step::TableRecord => self.table_record_read(result),
-            Step::Table => self.table_committed(result.child::<(), FinishError>()?),
-            Step::Last => self.settlement_ended(result),
-        }
-    }
-}
-
-impl FinalizeOperation {
     fn intent_answered(
         &mut self,
         result: IoResult,
@@ -1045,6 +948,101 @@ impl FinalizeOperation {
             .unwrap_or_else(|| JobError::retryable("attempt control lookup failed"));
         self.park(error)
     }
+}
+
+/// One piece of work left before the terminal write.
+#[derive(Debug, PartialEq)]
+enum Task {
+    /// Exports the file outputs; with `until_stop` a job stop ends the export.
+    Export {
+        until_stop: bool,
+    },
+    /// Keeps a plugin task's report before any export can see the container's files.
+    PluginReport,
+    Control,
+    Collect,
+    Merge,
+    Logs,
+    Check,
+    Report(EndReason),
+    Store,
+    /// Commits a table job, unless its receipt shows the commit already happened.
+    Table,
+    /// Reads the receipt of a table job whose run is being cancelled or settled.
+    Receipt(ReceiptFor),
+    Finish(Finish),
+}
+
+/// What a table job's receipt is read for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReceiptFor {
+    Commit,
+    /// A cancel that has not stopped the attempt yet: without a receipt the stop goes on.
+    CancelFirst,
+    /// A stopped cancelled attempt: a receipt still makes it a success.
+    Cancelled,
+    /// A recovery that found the receipt first.
+    Settle,
+}
+
+/// The terminal write that ends the plan.
+#[derive(Debug, PartialEq)]
+enum Finish {
+    /// Success, unless a cancel committed first.
+    Execution,
+    /// Success of a run whose cancel came too late to stop it.
+    AfterCancel,
+    Fail(JobError),
+    Cancel,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Reads the job's cancel intent before an attempt result is judged.
+    Intent(Box<Result<AttemptStatus, BackendError>>),
+    Started(Box<AttemptStatus>),
+    Cancelling(StopFor),
+    Stop(StopFor),
+    ControlFirst(Box<Result<CancelEvidence, BackendError>>),
+    ExportRecord {
+        until_stop: bool,
+    },
+    Export {
+        until_stop: bool,
+    },
+    ExportStops(Box<JobError>),
+    ExportIntent(Box<JobError>),
+    CaptureCancelling,
+    Control,
+    Collect,
+    Logs,
+    Report,
+    StoreRecord,
+    Store(Arc<JobRecord>),
+    FailRecord(Box<JobError>),
+    Progress(Box<JobResultPayload>),
+    /// The success write of this result.
+    Completed(Box<JobResultPayload>),
+    Receipt(ReceiptFor),
+    /// The attempt control of a job whose receipt settles it, for its output record.
+    ReceiptControl,
+    TableRecord,
+    Table,
+    /// A child that ends the operation.
+    Last,
+}
+
+/// Why the backend is told to stop the attempt.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StopFor {
+    Cancel,
+    Session(EndReason),
+    Walltime,
+}
+
+/// A job row that could not be read is a fault for a later pass, never an absent row.
+fn unreadable(error: JobMutationError) -> JobError {
+    JobError::retryable(format!("the job record is not readable: {error}"))
 }
 
 /// Name the durable output record on a terminal success result.
