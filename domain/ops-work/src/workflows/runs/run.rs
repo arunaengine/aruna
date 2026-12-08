@@ -149,46 +149,6 @@ pub enum Prepared {
     Missing,
 }
 
-/// What a coordinator needs to run a version, as the run prepares it.
-#[derive(Clone, Debug, PartialEq)]
-struct Start {
-    source: WorkflowSource,
-    entrypoint: String,
-    language: Option<WorkflowLanguage>,
-    step_settings: BTreeMap<String, ArunaStepSettings>,
-    images: BTreeMap<String, String>,
-}
-
-/// Largest encoded replay-page batch sent in one `RunReplayPages` frame, well inside 8 MiB.
-const REPLAY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Debug, PartialEq)]
-enum PrepareStep {
-    Run,
-    Begin,
-    Version,
-    Tools(Box<VersionView>),
-    Lower(Box<VersionView>),
-    Lineage(Box<Start>),
-    Log {
-        start: Box<Start>,
-        lineage: Vec<RunLogPage>,
-    },
-    Open {
-        start: Box<Start>,
-        pages: Vec<RunLogPage>,
-        resume: Option<String>,
-    },
-    Replay {
-        start: Box<Start>,
-        queue: VecDeque<Vec<RunLogPage>>,
-        resume: Option<String>,
-    },
-    Send,
-    Running,
-    Failed(String),
-}
-
 /// Prepares one attempt: marks the run planning, loads its version, lowers a composed text
 /// with the group's tools again, loads the stored run log, opens the session and starts the run.
 #[derive(Debug, PartialEq)]
@@ -214,7 +174,80 @@ impl PrepareRunOperation {
             step: PrepareStep::Run,
         }
     }
+}
 
+impl Operation for PrepareRunOperation {
+    type Output = Prepared;
+    type Error = CatalogError;
+
+    fn first(&mut self) -> PrepareNext {
+        Ok(Next::Call(super::read_run(self.spec.run_id)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PrepareNext {
+        match std::mem::replace(&mut self.step, PrepareStep::Running) {
+            PrepareStep::Run => self.begin_attempt(result),
+            PrepareStep::Begin => self.read_version(result),
+            PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
+                Ok(view) => self.versioned(view),
+                Err(CatalogError::NotFound | CatalogError::Forbidden) => {
+                    self.fail("the run's creator can no longer read its workflow version".into())
+                }
+                Err(error) => Err(error),
+            },
+            PrepareStep::Tools(view) => self.lower_composed(view, result),
+            PrepareStep::Lower(view) => match preflight_answer(result)? {
+                Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
+                Ok(_) => Err(crate::workflows::unexpected(
+                    "PreflightResult::LowerComposed",
+                )),
+                Err(WorkflowError::Refused(refusal)) => self.fail(refusal.to_string()),
+                Err(error) => Err(refused(error)),
+            },
+            PrepareStep::Lineage(start) => {
+                let lineage = pages_answer(result)?;
+                self.own_log(*start, lineage)
+            }
+            PrepareStep::Log { start, lineage } => self.open_session(start, lineage, result),
+            PrepareStep::Open {
+                start,
+                pages,
+                resume,
+            } => {
+                session_opened(result)?;
+                self.replay_log(start, replay_chunks(&pages).into(), resume)
+            }
+            PrepareStep::Replay {
+                start,
+                queue,
+                resume,
+            } => {
+                message_sent(result)?;
+                self.replay_log(start, queue, resume)
+            }
+            PrepareStep::Send => {
+                message_sent(result)?;
+                self.mark_running()
+            }
+            PrepareStep::Running => {
+                let record = changed(result)?;
+                Ok(Next::Then {
+                    output: Prepared::Ready(Box::new(record)),
+                    calls: vec![wake_call(self.spec.run_id)],
+                })
+            }
+            PrepareStep::Failed(_) => {
+                let record = changed(result)?;
+                Ok(Next::Then {
+                    output: Prepared::Ended(record.state),
+                    calls: vec![wake_call(self.spec.run_id)],
+                })
+            }
+        }
+    }
+}
+
+impl PrepareRunOperation {
     fn record(&self) -> Result<&WorkflowRunRecord, CatalogError> {
         self.record
             .as_ref()
@@ -491,6 +524,46 @@ impl PrepareRunOperation {
     }
 }
 
+/// What a coordinator needs to run a version, as the run prepares it.
+#[derive(Clone, Debug, PartialEq)]
+struct Start {
+    source: WorkflowSource,
+    entrypoint: String,
+    language: Option<WorkflowLanguage>,
+    step_settings: BTreeMap<String, ArunaStepSettings>,
+    images: BTreeMap<String, String>,
+}
+
+/// Largest encoded replay-page batch sent in one `RunReplayPages` frame, well inside 8 MiB.
+const REPLAY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum PrepareStep {
+    Run,
+    Begin,
+    Version,
+    Tools(Box<VersionView>),
+    Lower(Box<VersionView>),
+    Lineage(Box<Start>),
+    Log {
+        start: Box<Start>,
+        lineage: Vec<RunLogPage>,
+    },
+    Open {
+        start: Box<Start>,
+        pages: Vec<RunLogPage>,
+        resume: Option<String>,
+    },
+    Replay {
+        start: Box<Start>,
+        queue: VecDeque<Vec<RunLogPage>>,
+        resume: Option<String>,
+    },
+    Send,
+    Running,
+    Failed(String),
+}
+
 /// Restricts catalog tools to the versions resolved by the source run when resuming a composed
 /// workflow so newly imported tool versions cannot invalidate cached step digests.
 pub(super) fn filter_tools(
@@ -633,77 +706,6 @@ fn message_sent(result: IoResult) -> Result<(), CatalogError> {
         WorkflowAnswer::Sent(Ok(())) => Ok(()),
         WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
         _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
-    }
-}
-
-impl Operation for PrepareRunOperation {
-    type Output = Prepared;
-    type Error = CatalogError;
-
-    fn first(&mut self) -> PrepareNext {
-        Ok(Next::Call(super::read_run(self.spec.run_id)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PrepareNext {
-        match std::mem::replace(&mut self.step, PrepareStep::Running) {
-            PrepareStep::Run => self.begin_attempt(result),
-            PrepareStep::Begin => self.read_version(result),
-            PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
-                Ok(view) => self.versioned(view),
-                Err(CatalogError::NotFound | CatalogError::Forbidden) => {
-                    self.fail("the run's creator can no longer read its workflow version".into())
-                }
-                Err(error) => Err(error),
-            },
-            PrepareStep::Tools(view) => self.lower_composed(view, result),
-            PrepareStep::Lower(view) => match preflight_answer(result)? {
-                Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
-                Ok(_) => Err(crate::workflows::unexpected(
-                    "PreflightResult::LowerComposed",
-                )),
-                Err(WorkflowError::Refused(refusal)) => self.fail(refusal.to_string()),
-                Err(error) => Err(refused(error)),
-            },
-            PrepareStep::Lineage(start) => {
-                let lineage = pages_answer(result)?;
-                self.own_log(*start, lineage)
-            }
-            PrepareStep::Log { start, lineage } => self.open_session(start, lineage, result),
-            PrepareStep::Open {
-                start,
-                pages,
-                resume,
-            } => {
-                session_opened(result)?;
-                self.replay_log(start, replay_chunks(&pages).into(), resume)
-            }
-            PrepareStep::Replay {
-                start,
-                queue,
-                resume,
-            } => {
-                message_sent(result)?;
-                self.replay_log(start, queue, resume)
-            }
-            PrepareStep::Send => {
-                message_sent(result)?;
-                self.mark_running()
-            }
-            PrepareStep::Running => {
-                let record = changed(result)?;
-                Ok(Next::Then {
-                    output: Prepared::Ready(Box::new(record)),
-                    calls: vec![wake_call(self.spec.run_id)],
-                })
-            }
-            PrepareStep::Failed(_) => {
-                let record = changed(result)?;
-                Ok(Next::Then {
-                    output: Prepared::Ended(record.state),
-                    calls: vec![wake_call(self.spec.run_id)],
-                })
-            }
-        }
     }
 }
 
