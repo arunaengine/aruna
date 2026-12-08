@@ -37,50 +37,6 @@ use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation
 use aruna_ops_identity::groups::routing::{BucketRules, RoutingInputsError, SnapshotOperation};
 use aruna_ops_identity::placement::policy::gate::{GateContext, GateContextError, GateOperation};
 
-/// The connector kind of a repository import in reference mode, read through its connector.
-pub(super) fn reference_kind_call(run: &ImportRun) -> Option<IoCall> {
-    let (group_id, connector_id) = reference_source(&run.spec)?;
-    let view = ConnectorViewOperation::new(group_id, connector_id);
-    Some(IoCall::child(view))
-}
-
-/// The answer to [`reference_kind_call`].
-pub(super) fn reference_kind_of(
-    result: IoResult,
-) -> Result<RepositoryConnectorKind, ImportFailure> {
-    let view = (result.child::<ConnectorView, TransferError>()?).map_err(transfer_failure)?;
-    Ok(view.connector.kind)
-}
-
-#[derive(Debug, PartialEq)]
-enum Step {
-    Federated,
-    Bucket,
-    Allowed,
-    Report,
-    Version,
-    Open,
-    Guard,
-    Kind,
-    Descriptor(RepositoryConnectorKind),
-    Reference,
-    ReferenceReport,
-    ReferenceQueue,
-    Quota,
-    Routing {
-        quota: Option<u64>,
-    },
-    Gate {
-        quota: Option<u64>,
-        routing: Box<RoutingSnapshot>,
-    },
-    Put,
-    PutStopped(PutObjectError),
-    Divergent,
-    FinalReport,
-    FinalQueue,
-}
-
 /// Imports the entry at the checkpoint's position; past the last entry the phase moves on.
 #[derive(Debug, PartialEq)]
 pub(super) struct WriteEntryOperation {
@@ -96,6 +52,45 @@ pub(super) struct WriteEntryOperation {
 }
 
 type Turn = Result<Next<ImportCheckpoint>, ImportFailure>;
+
+impl Operation for WriteEntryOperation {
+    type Output = ImportCheckpoint;
+    type Error = ImportFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        Ok(Next::Call(federated_call(&self.run, self.now_ms)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::FinalQueue) {
+            Step::Federated => self.federation_checked(result),
+            Step::Bucket => self.bucket_read(result),
+            Step::Allowed => self.write_allowed(result),
+            Step::Report => self.report_row_read(result),
+            Step::Version => self.version_recorded(result),
+            Step::Open => self.entry_opened(result),
+            Step::Guard => self.stream_guarded(result),
+            Step::Kind => self.kind_read(result),
+            Step::Descriptor(kind) => self.descriptor_collected(result, kind),
+            Step::Reference => self.reference_written(result),
+            Step::ReferenceReport => self.reference_reported(result),
+            Step::ReferenceQueue => self.reference_queued(result),
+            Step::Quota => self.quota_read(result),
+            Step::Routing { quota } => self.routing_read(result, quota),
+            Step::Gate { quota, routing } => self.gate_read(result, quota, *routing),
+            Step::Put => self.put_answered(result),
+            Step::PutStopped(error) => self.put_stopped(result, error),
+            Step::Divergent => self.divergence_reported(result),
+            Step::FinalReport => self.final_reported(result),
+            // A failed queue write leaves the obligation for repair; the import goes on.
+            Step::FinalQueue => Ok(self.advanced()),
+        }
+    }
+}
 
 impl WriteEntryOperation {
     pub(super) fn new(run: ImportRun, checkpoint: ImportCheckpoint, plan: &ImportPlan) -> Self {
@@ -474,47 +469,52 @@ impl WriteEntryOperation {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Step {
+    Federated,
+    Bucket,
+    Allowed,
+    Report,
+    Version,
+    Open,
+    Guard,
+    Kind,
+    Descriptor(RepositoryConnectorKind),
+    Reference,
+    ReferenceReport,
+    ReferenceQueue,
+    Quota,
+    Routing {
+        quota: Option<u64>,
+    },
+    Gate {
+        quota: Option<u64>,
+        routing: Box<RoutingSnapshot>,
+    },
+    Put,
+    PutStopped(PutObjectError),
+    Divergent,
+    FinalReport,
+    FinalQueue,
+}
+
 fn lost() -> ImportFailure {
     ImportFailure::Retryable("the import entry lost its state".to_string())
 }
 
-impl Operation for WriteEntryOperation {
-    type Output = ImportCheckpoint;
-    type Error = ImportFailure;
+/// The connector kind of a repository import in reference mode, read through its connector.
+pub(super) fn reference_kind_call(run: &ImportRun) -> Option<IoCall> {
+    let (group_id, connector_id) = reference_source(&run.spec)?;
+    let view = ConnectorViewOperation::new(group_id, connector_id);
+    Some(IoCall::child(view))
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        Ok(Next::Call(federated_call(&self.run, self.now_ms)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::FinalQueue) {
-            Step::Federated => self.federation_checked(result),
-            Step::Bucket => self.bucket_read(result),
-            Step::Allowed => self.write_allowed(result),
-            Step::Report => self.report_row_read(result),
-            Step::Version => self.version_recorded(result),
-            Step::Open => self.entry_opened(result),
-            Step::Guard => self.stream_guarded(result),
-            Step::Kind => self.kind_read(result),
-            Step::Descriptor(kind) => self.descriptor_collected(result, kind),
-            Step::Reference => self.reference_written(result),
-            Step::ReferenceReport => self.reference_reported(result),
-            Step::ReferenceQueue => self.reference_queued(result),
-            Step::Quota => self.quota_read(result),
-            Step::Routing { quota } => self.routing_read(result, quota),
-            Step::Gate { quota, routing } => self.gate_read(result, quota, *routing),
-            Step::Put => self.put_answered(result),
-            Step::PutStopped(error) => self.put_stopped(result, error),
-            Step::Divergent => self.divergence_reported(result),
-            Step::FinalReport => self.final_reported(result),
-            // A failed queue write leaves the obligation for repair; the import goes on.
-            Step::FinalQueue => Ok(self.advanced()),
-        }
-    }
+/// The answer to [`reference_kind_call`].
+pub(super) fn reference_kind_of(
+    result: IoResult,
+) -> Result<RepositoryConnectorKind, ImportFailure> {
+    let view = (result.child::<ConnectorView, TransferError>()?).map_err(transfer_failure)?;
+    Ok(view.connector.kind)
 }
 
 #[cfg(test)]
