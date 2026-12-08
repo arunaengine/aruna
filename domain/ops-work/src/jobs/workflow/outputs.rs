@@ -159,6 +159,241 @@ impl Operation for CaptureOutputsOperation {
     }
 }
 
+impl CaptureOutputsOperation {
+    pub fn new(scope: CaptureScope) -> Self {
+        let mut bound = ExecutionSpec::clone(&scope.spec);
+        let area = bound.bind_run_areas(scope.run.node_id);
+        let declared = bound.file_outputs.into_iter().collect();
+        Self {
+            scope: Arc::new(scope),
+            area,
+            declared,
+            selections: Vec::new(),
+            destinations: Vec::new(),
+            buckets: VecDeque::new(),
+            hints: BTreeMap::new(),
+            control: None,
+            inherited: Vec::new(),
+            queue: VecDeque::new(),
+            outputs: Vec::new(),
+            now_ms: 0,
+            step: CaptureStep::Reserve,
+        }
+    }
+
+    fn call(&mut self, step: CaptureStep, call: IoCall) -> CaptureNext {
+        self.step = step;
+        Ok(Next::Call(call))
+    }
+
+    /// Expands the next declared output. A wildcard path is expanded against the terminal
+    /// attempt; a literal path is uploaded as declared and fails the job when it is missing.
+    fn resolve_next(&mut self) -> CaptureNext {
+        while let Some(output) = self.declared.pop_front() {
+            if !has_wildcard(&output.container_path) {
+                self.selections.push(output);
+                continue;
+            }
+            let scope = self.scope.clone();
+            let request = ComputeRequest::ListOutputs {
+                pattern: output.container_path.clone(),
+                until_stop: scope.until_stop,
+            };
+            let call = attempt_call(&scope.backend, &scope.fence, request);
+            return self.call(CaptureStep::Resolve(output), call);
+        }
+        self.plan()
+    }
+
+    fn plan(&mut self) -> CaptureNext {
+        let selections = distinct_selections(std::mem::take(&mut self.selections))?;
+        if selections.len() > MAX_EXECUTION_OUTPUTS {
+            return Err(JobError::permanent(format!(
+                "output manifest exceeds {MAX_EXECUTION_OUTPUTS} objects"
+            )));
+        }
+        self.destinations = selections
+            .iter()
+            .map(destination_of)
+            .collect::<Result<_, _>>()?;
+        self.selections = selections;
+        let node_id = self.scope.run.node_id;
+        let local: BTreeSet<String> = (self.destinations.iter())
+            .filter(|(node, ..)| *node == node_id)
+            .map(|(_, bucket, _)| bucket.clone())
+            .collect();
+        self.buckets = local.into_iter().collect();
+        self.next_hint()
+    }
+
+    /// Reads the set hint of the next local destination bucket. A remote destination has no
+    /// hint here, so a write of its reserved id into a distributed bucket is refused.
+    fn next_hint(&mut self) -> CaptureNext {
+        let Some(bucket) = self.buckets.pop_front() else {
+            let reserve = reserve_output_commits(
+                self.scope.run.job_id,
+                self.destinations.clone(),
+                std::mem::take(&mut self.hints),
+                self.now_ms,
+            );
+            return self.call(CaptureStep::Reserve, IoCall::child(reserve));
+        };
+        let read = GetBucketOperation::new(bucket.clone());
+        self.call(CaptureStep::Hint(bucket), IoCall::child(read))
+    }
+
+    fn reserved(&mut self, control: AttemptControl) -> CaptureNext {
+        if control.attempt_epoch != self.scope.fence.attempt_epoch {
+            return Err(JobError::retryable(
+                "attempt fence moved during output capture",
+            ));
+        }
+        let selections = std::mem::take(&mut self.selections);
+        let destinations = std::mem::take(&mut self.destinations);
+        self.queue = selections.into_iter().zip(destinations).collect();
+        self.control = Some(control);
+        self.policies()
+    }
+
+    /// A device captures no inputs and may never read governed content, so its inputs carry no
+    /// refs; a realm node must not guess them.
+    fn policies(&mut self) -> CaptureNext {
+        let scope = self.scope.clone();
+        if uncaptured_input(&scope.spec, &scope.record).is_some() {
+            let role = LocalUserOperation::new(scope.run.realm_id);
+            return self.call(CaptureStep::Role, IoCall::child(role));
+        }
+        self.inherit()
+    }
+
+    fn inherit(&mut self) -> CaptureNext {
+        self.inherited = input_refs(&self.scope.spec, &self.scope.record)?;
+        self.next_output()
+    }
+
+    fn next_output(&mut self) -> CaptureNext {
+        if self.queue.is_empty() {
+            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
+        }
+        if self.scope.until_stop {
+            let stops = IoCall::Effect(Box::new(Effect::Job(JobEffect::Stops)));
+            return self.call(CaptureStep::Stops, stops);
+        }
+        self.put_next()
+    }
+
+    fn put_next(&mut self) -> CaptureNext {
+        let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
+        let execution_id = control.execution_id;
+        let Some((output, (node, bucket, key))) = self.queue.pop_front() else {
+            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
+        };
+        let version_id = (control.output_commits.iter())
+            .find(|commit| commit.node_id == node && commit.bucket == bucket && commit.key == key)
+            .map(|commit| commit.version_id)
+            .ok_or_else(|| JobError::retryable("output commit reservation lost"))?;
+        let put = PutOutputOperation::new(
+            self.scope.clone(),
+            output,
+            (node, bucket, key),
+            (version_id, execution_id),
+            self.inherited.clone(),
+        );
+        self.call(CaptureStep::Put, IoCall::child(put))
+    }
+
+    fn area_created(&mut self, result: IoResult) -> CaptureNext {
+        match result.child::<BucketInfo, CreateBucketError>()? {
+            Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.resolve_next(),
+            Err(error) => Err(JobError::retryable(format!(
+                "the run area bucket was not created: {error}"
+            ))),
+        }
+    }
+
+    fn wildcard_listed(&mut self, result: IoResult, output: OutputSelection) -> CaptureNext {
+        let mut matched = match compute_answer(result)? {
+            ComputeAnswer::Outputs(matched) => {
+                matched.map_err(|error| output_read_error(&error))?
+            }
+            ComputeAnswer::Stopped => return Err(capture_cancelled()),
+            _ => return Err(no_backend()),
+        };
+        matched.sort();
+        matched.dedup();
+        debug!(
+            pattern = %output.container_path,
+            matched = matched.len(),
+            "Expanded wildcard output"
+        );
+        let inputs = &self.scope.spec.inputs;
+        let expanded = expand_selection(&output, matched, inputs)?;
+        self.selections.extend(expanded);
+        self.resolve_next()
+    }
+
+    fn hint_read(&mut self, result: IoResult, bucket: String) -> CaptureNext {
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => {
+                if let Some(binding) = info.distribution {
+                    let key = (self.scope.run.node_id, bucket);
+                    self.hints.insert(key, binding.hint());
+                }
+                self.next_hint()
+            }
+            Err(GetBucketError::NotFound) => self.next_hint(),
+            Err(error) => Err(JobError::retryable(format!(
+                "output bucket {bucket} could not be read: {error}"
+            ))),
+        }
+    }
+
+    fn commits_reserved(&mut self, result: IoResult) -> CaptureNext {
+        let control = result
+            .child::<AttemptControl, JobMutationError>()?
+            .map_err(|error| {
+                JobError::retryable(format!("output commit reservation failed: {error}"))
+            })?;
+        self.reserved(control)
+    }
+
+    fn role_read(&mut self, result: IoResult) -> CaptureNext {
+        if !result.child::<bool, IoError>()?.unwrap_or(false) {
+            let missing = uncaptured_input(&self.scope.spec, &self.scope.record);
+            let key = missing.unwrap_or_default();
+            return Err(JobError::permanent(format!(
+                "input `{key}` has no captured inputs to inherit refs from"
+            )));
+        }
+        self.inherit()
+    }
+
+    fn stops_read(&mut self, result: IoResult) -> CaptureNext {
+        match result.event()? {
+            Event::Job(JobEvent::Stops(stops)) if stops.cancelled => Err(capture_cancelled()),
+            _ => self.put_next(),
+        }
+    }
+
+    fn output_put(&mut self, result: IoResult) -> CaptureNext {
+        let output = result.child::<OutputObject, JobError>()??;
+        self.outputs.push(output);
+        self.next_output()
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum CaptureStep {
+    /// The group's run area bucket on this node is created when it is missing.
+    Area,
+    Resolve(OutputSelection),
+    Hint(String),
+    Reserve,
+    Role,
+    Stops,
+    Put,
+}
+
 type PutNext = Result<Next<OutputObject>, JobError>;
 
 /// Streams one declared output into its destination under its reserved version. The write
@@ -596,241 +831,6 @@ enum PutStep {
     DeleteCopy,
     DeleteStage,
     Announce,
-}
-
-impl CaptureOutputsOperation {
-    pub fn new(scope: CaptureScope) -> Self {
-        let mut bound = ExecutionSpec::clone(&scope.spec);
-        let area = bound.bind_run_areas(scope.run.node_id);
-        let declared = bound.file_outputs.into_iter().collect();
-        Self {
-            scope: Arc::new(scope),
-            area,
-            declared,
-            selections: Vec::new(),
-            destinations: Vec::new(),
-            buckets: VecDeque::new(),
-            hints: BTreeMap::new(),
-            control: None,
-            inherited: Vec::new(),
-            queue: VecDeque::new(),
-            outputs: Vec::new(),
-            now_ms: 0,
-            step: CaptureStep::Reserve,
-        }
-    }
-
-    fn call(&mut self, step: CaptureStep, call: IoCall) -> CaptureNext {
-        self.step = step;
-        Ok(Next::Call(call))
-    }
-
-    /// Expands the next declared output. A wildcard path is expanded against the terminal
-    /// attempt; a literal path is uploaded as declared and fails the job when it is missing.
-    fn resolve_next(&mut self) -> CaptureNext {
-        while let Some(output) = self.declared.pop_front() {
-            if !has_wildcard(&output.container_path) {
-                self.selections.push(output);
-                continue;
-            }
-            let scope = self.scope.clone();
-            let request = ComputeRequest::ListOutputs {
-                pattern: output.container_path.clone(),
-                until_stop: scope.until_stop,
-            };
-            let call = attempt_call(&scope.backend, &scope.fence, request);
-            return self.call(CaptureStep::Resolve(output), call);
-        }
-        self.plan()
-    }
-
-    fn plan(&mut self) -> CaptureNext {
-        let selections = distinct_selections(std::mem::take(&mut self.selections))?;
-        if selections.len() > MAX_EXECUTION_OUTPUTS {
-            return Err(JobError::permanent(format!(
-                "output manifest exceeds {MAX_EXECUTION_OUTPUTS} objects"
-            )));
-        }
-        self.destinations = selections
-            .iter()
-            .map(destination_of)
-            .collect::<Result<_, _>>()?;
-        self.selections = selections;
-        let node_id = self.scope.run.node_id;
-        let local: BTreeSet<String> = (self.destinations.iter())
-            .filter(|(node, ..)| *node == node_id)
-            .map(|(_, bucket, _)| bucket.clone())
-            .collect();
-        self.buckets = local.into_iter().collect();
-        self.next_hint()
-    }
-
-    /// Reads the set hint of the next local destination bucket. A remote destination has no
-    /// hint here, so a write of its reserved id into a distributed bucket is refused.
-    fn next_hint(&mut self) -> CaptureNext {
-        let Some(bucket) = self.buckets.pop_front() else {
-            let reserve = reserve_output_commits(
-                self.scope.run.job_id,
-                self.destinations.clone(),
-                std::mem::take(&mut self.hints),
-                self.now_ms,
-            );
-            return self.call(CaptureStep::Reserve, IoCall::child(reserve));
-        };
-        let read = GetBucketOperation::new(bucket.clone());
-        self.call(CaptureStep::Hint(bucket), IoCall::child(read))
-    }
-
-    fn reserved(&mut self, control: AttemptControl) -> CaptureNext {
-        if control.attempt_epoch != self.scope.fence.attempt_epoch {
-            return Err(JobError::retryable(
-                "attempt fence moved during output capture",
-            ));
-        }
-        let selections = std::mem::take(&mut self.selections);
-        let destinations = std::mem::take(&mut self.destinations);
-        self.queue = selections.into_iter().zip(destinations).collect();
-        self.control = Some(control);
-        self.policies()
-    }
-
-    /// A device captures no inputs and may never read governed content, so its inputs carry no
-    /// refs; a realm node must not guess them.
-    fn policies(&mut self) -> CaptureNext {
-        let scope = self.scope.clone();
-        if uncaptured_input(&scope.spec, &scope.record).is_some() {
-            let role = LocalUserOperation::new(scope.run.realm_id);
-            return self.call(CaptureStep::Role, IoCall::child(role));
-        }
-        self.inherit()
-    }
-
-    fn inherit(&mut self) -> CaptureNext {
-        self.inherited = input_refs(&self.scope.spec, &self.scope.record)?;
-        self.next_output()
-    }
-
-    fn next_output(&mut self) -> CaptureNext {
-        if self.queue.is_empty() {
-            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
-        }
-        if self.scope.until_stop {
-            let stops = IoCall::Effect(Box::new(Effect::Job(JobEffect::Stops)));
-            return self.call(CaptureStep::Stops, stops);
-        }
-        self.put_next()
-    }
-
-    fn put_next(&mut self) -> CaptureNext {
-        let control = self.control.as_ref().ok_or(IoError::Unfinished)?;
-        let execution_id = control.execution_id;
-        let Some((output, (node, bucket, key))) = self.queue.pop_front() else {
-            return Ok(Next::Done(std::mem::take(&mut self.outputs)));
-        };
-        let version_id = (control.output_commits.iter())
-            .find(|commit| commit.node_id == node && commit.bucket == bucket && commit.key == key)
-            .map(|commit| commit.version_id)
-            .ok_or_else(|| JobError::retryable("output commit reservation lost"))?;
-        let put = PutOutputOperation::new(
-            self.scope.clone(),
-            output,
-            (node, bucket, key),
-            (version_id, execution_id),
-            self.inherited.clone(),
-        );
-        self.call(CaptureStep::Put, IoCall::child(put))
-    }
-
-    fn area_created(&mut self, result: IoResult) -> CaptureNext {
-        match result.child::<BucketInfo, CreateBucketError>()? {
-            Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.resolve_next(),
-            Err(error) => Err(JobError::retryable(format!(
-                "the run area bucket was not created: {error}"
-            ))),
-        }
-    }
-
-    fn wildcard_listed(&mut self, result: IoResult, output: OutputSelection) -> CaptureNext {
-        let mut matched = match compute_answer(result)? {
-            ComputeAnswer::Outputs(matched) => {
-                matched.map_err(|error| output_read_error(&error))?
-            }
-            ComputeAnswer::Stopped => return Err(capture_cancelled()),
-            _ => return Err(no_backend()),
-        };
-        matched.sort();
-        matched.dedup();
-        debug!(
-            pattern = %output.container_path,
-            matched = matched.len(),
-            "Expanded wildcard output"
-        );
-        let inputs = &self.scope.spec.inputs;
-        let expanded = expand_selection(&output, matched, inputs)?;
-        self.selections.extend(expanded);
-        self.resolve_next()
-    }
-
-    fn hint_read(&mut self, result: IoResult, bucket: String) -> CaptureNext {
-        match result.child::<BucketInfo, GetBucketError>()? {
-            Ok(info) => {
-                if let Some(binding) = info.distribution {
-                    let key = (self.scope.run.node_id, bucket);
-                    self.hints.insert(key, binding.hint());
-                }
-                self.next_hint()
-            }
-            Err(GetBucketError::NotFound) => self.next_hint(),
-            Err(error) => Err(JobError::retryable(format!(
-                "output bucket {bucket} could not be read: {error}"
-            ))),
-        }
-    }
-
-    fn commits_reserved(&mut self, result: IoResult) -> CaptureNext {
-        let control = result
-            .child::<AttemptControl, JobMutationError>()?
-            .map_err(|error| {
-                JobError::retryable(format!("output commit reservation failed: {error}"))
-            })?;
-        self.reserved(control)
-    }
-
-    fn role_read(&mut self, result: IoResult) -> CaptureNext {
-        if !result.child::<bool, IoError>()?.unwrap_or(false) {
-            let missing = uncaptured_input(&self.scope.spec, &self.scope.record);
-            let key = missing.unwrap_or_default();
-            return Err(JobError::permanent(format!(
-                "input `{key}` has no captured inputs to inherit refs from"
-            )));
-        }
-        self.inherit()
-    }
-
-    fn stops_read(&mut self, result: IoResult) -> CaptureNext {
-        match result.event()? {
-            Event::Job(JobEvent::Stops(stops)) if stops.cancelled => Err(capture_cancelled()),
-            _ => self.put_next(),
-        }
-    }
-
-    fn output_put(&mut self, result: IoResult) -> CaptureNext {
-        let output = result.child::<OutputObject, JobError>()??;
-        self.outputs.push(output);
-        self.next_output()
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum CaptureStep {
-    /// The group's run area bucket on this node is created when it is missing.
-    Area,
-    Resolve(OutputSelection),
-    Hint(String),
-    Reserve,
-    Role,
-    Stops,
-    Put,
 }
 
 fn no_backend() -> JobError {
