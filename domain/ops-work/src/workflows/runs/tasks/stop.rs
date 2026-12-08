@@ -1,0 +1,166 @@
+//! Cancels the child jobs of a run that have not ended: one named attempt or all of them.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::super::{RunTasksOperation, creator_auth, tasks_answer};
+use crate::jobs::job::cancel::{CancelJobOutcome, CancelOwnedOperation, CancelReport};
+use crate::jobs::job::reads::JobReadError;
+use crate::jobs::lifecycle::cancel::CancelFamilyOperation;
+use crate::jobs::route::JobRouteError;
+use crate::workflows::CatalogError;
+use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::id::NodeId;
+use aruna_core::operation::Operation;
+use aruna_core::structs::execution::job::identity::JobId;
+use aruna_core::structs::execution::workflow_run::{WorkflowRunRecord, WorkflowTaskRecord};
+use aruna_workflow_contract::{ContractError, HostRpcResult};
+use tracing::warn;
+
+#[derive(Debug, PartialEq)]
+enum StopStep {
+    Tasks,
+    Cancel(String, Vec<WorkflowTaskRecord>),
+    LocalCancel(String, Vec<WorkflowTaskRecord>),
+}
+
+/// Cancels child jobs of a run that have not ended: one named attempt for `CancelTask`, or all
+/// of them for `StopOrphans`. Local device runs cancel owned jobs; realm runs cancel families.
+#[derive(Debug, PartialEq)]
+pub struct StopTasksOperation {
+    run: WorkflowRunRecord,
+    serving: (NodeId, aruna_core::structs::identity::realm::RealmId),
+    name: Option<String>,
+    stopped: Vec<String>,
+    running: Vec<JobId>,
+    failed: bool,
+    now_ms: u64,
+    step: StopStep,
+}
+
+type StopNext = Result<Next<HostRpcResult>, CatalogError>;
+
+impl StopTasksOperation {
+    /// Stops the attempt `name`, or every running child when `name` is `None`.
+    pub fn new(
+        run: WorkflowRunRecord,
+        serving: (NodeId, aruna_core::structs::identity::realm::RealmId),
+        name: Option<String>,
+    ) -> Self {
+        Self {
+            run,
+            serving,
+            name,
+            stopped: Vec::new(),
+            running: Vec::new(),
+            failed: false,
+            now_ms: 0,
+            step: StopStep::Tasks,
+        }
+    }
+
+    fn cancel_next(&mut self, mut tasks: Vec<WorkflowTaskRecord>) -> StopNext {
+        let Some(task) = tasks.pop() else {
+            let stopped = std::mem::take(&mut self.stopped);
+            let calls: Vec<IoCall> = self
+                .running
+                .drain(..)
+                .map(super::super::run::cancel_job_call)
+                .collect();
+            let result = match self.name.take() {
+                Some(_) if self.failed => HostRpcResult::Failed(ContractError::internal(
+                    "the child task could not be cancelled",
+                )),
+                Some(name) => HostRpcResult::TaskCancelled { name },
+                None => HostRpcResult::StopOrphans { stopped },
+            };
+            if calls.is_empty() {
+                return Ok(Next::Done(result));
+            }
+            return Ok(Next::Then {
+                output: result,
+                calls,
+            });
+        };
+        let Some(job_id) = task.child_job_id else {
+            return self.cancel_next(tasks);
+        };
+        if self.run.local_only {
+            let cancel = CancelOwnedOperation::new(self.run.created_by, job_id, self.now_ms);
+            self.step = StopStep::LocalCancel(task.name, tasks);
+            return Ok(Next::Call(IoCall::child(cancel)));
+        }
+        let cancel = CancelFamilyOperation::new(
+            &creator_auth(&self.run),
+            job_id,
+            None,
+            Some(self.serving),
+            self.now_ms,
+        );
+        self.step = StopStep::Cancel(task.name, tasks);
+        Ok(Next::Call(IoCall::child(cancel)))
+    }
+}
+
+impl Operation for StopTasksOperation {
+    type Output = HostRpcResult;
+    type Error = CatalogError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> StopNext {
+        Ok(Next::Call(IoCall::child(RunTasksOperation::new(
+            self.run.run_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> StopNext {
+        match std::mem::replace(&mut self.step, StopStep::Tasks) {
+            StopStep::Tasks => {
+                let name = self.name.clone();
+                let tasks = (tasks_answer(result)?.into_iter())
+                    .filter(|task| !task.state.is_terminal())
+                    .filter(|task| name.as_ref().is_none_or(|name| *name == task.name))
+                    .collect();
+                self.cancel_next(tasks)
+            }
+            StopStep::Cancel(name, tasks) => {
+                match result.child::<Option<()>, JobRouteError>()? {
+                    Ok(Some(())) => self.stopped.push(name),
+                    Ok(None) => {
+                        self.failed = true;
+                        warn!(run = %self.run.run_id, task = %name, "child job family not found");
+                    }
+                    Err(error) => {
+                        self.failed = true;
+                        warn!(%error, run = %self.run.run_id, task = %name, "a child job was not cancelled");
+                    }
+                }
+                self.cancel_next(tasks)
+            }
+            StopStep::LocalCancel(name, tasks) => {
+                match result.child::<CancelReport<CancelJobOutcome>, JobReadError>()? {
+                    Ok(report) => {
+                        self.running.extend(report.running);
+                        match report.outcome {
+                            CancelJobOutcome::Requested(_)
+                            | CancelJobOutcome::AlreadyTerminal(_) => {
+                                self.stopped.push(name);
+                            }
+                            CancelJobOutcome::NotFound => {
+                                self.failed = true;
+                                warn!(run = %self.run.run_id, task = %name, "local child job not found");
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.failed = true;
+                        warn!(%error, run = %self.run.run_id, task = %name, "local child job was not cancelled");
+                    }
+                }
+                self.cancel_next(tasks)
+            }
+        }
+    }
+}
