@@ -68,6 +68,176 @@ const PURGE_BATCH_SIZE: usize = 1_000;
 /// How often a paused purge looks whether it was resumed.
 const PAUSE_POLL: Duration = Duration::from_secs(2);
 
+/// Runs a whole storage purge for its job: it takes the write fence, then runs turn after turn
+/// and asks the job's host between them whether to stop. With `files` it also plans the release
+/// of the linked-storage files of the versions.
+#[derive(Debug, PartialEq)]
+pub struct PurgeJobOperation {
+    job_id: JobId,
+    scope: StoragePurgeScope,
+    run: Option<PurgeRun>,
+    step: JobStep,
+}
+
+type JobNext = Result<Next<JobRunOutcome>, IoError>;
+
+impl Operation for PurgeJobOperation {
+    type Output = JobRunOutcome;
+    type Error = IoError;
+
+    fn first(&mut self) -> JobNext {
+        let (job_id, scope) = (self.job_id, self.scope.clone());
+        let build = move || AcquireFenceOperation::new(job_id, scope.clone());
+        Ok(Next::Call(IoCall::retry_with(build, &job_id.to_bytes())))
+    }
+
+    fn next(&mut self, result: IoResult) -> JobNext {
+        match std::mem::replace(&mut self.step, JobStep::Stops) {
+            JobStep::Fence => self.fence_acquired(result),
+            JobStep::Tables => self.tables_checked(result),
+            JobStep::Stops => self.stops_answered(result),
+            JobStep::Turn => Ok(self.turn_ended(result.child()?)),
+            JobStep::Reported(turn) => self.turn_reported(result, turn),
+            JobStep::Paused => self.pause_waited(result),
+            JobStep::Resume(outcome) => self.pause_lifted(result, *outcome),
+        }
+    }
+}
+
+impl PurgeJobOperation {
+    pub fn new(run: PurgeRun) -> Self {
+        Self {
+            job_id: run.job_id,
+            scope: run.spec.scope.clone(),
+            run: Some(run),
+            step: JobStep::Fence,
+        }
+    }
+
+    fn check_tables(&mut self) -> Next<JobRunOutcome> {
+        let (StoragePurgeScope::Bucket { bucket }, Some(run)) = (&self.scope, &self.run) else {
+            return self.ask_stops();
+        };
+        self.step = JobStep::Tables;
+        let live = LiveTablesOperation::new(bucket.clone(), run.spec.group_id);
+        Next::Call(IoCall::child(live))
+    }
+
+    fn ask_stops(&mut self) -> Next<JobRunOutcome> {
+        self.step = JobStep::Stops;
+        Next::Call(job_call(JobEffect::Stops))
+    }
+
+    /// The planned files wait in the cleanup queue until the job has ended, so every end but a
+    /// shutdown lifts the pause mark.
+    fn finish(&mut self, outcome: JobRunOutcome) -> Next<JobRunOutcome> {
+        if outcome == JobRunOutcome::Interrupted {
+            return Next::Done(outcome);
+        }
+        self.step = JobStep::Resume(Box::new(outcome));
+        let resume = PausePurgeOperation::new(self.job_id.as_ulid(), false);
+        Next::Call(IoCall::child(resume))
+    }
+
+    fn stops_read(&mut self, stops: JobStops) -> JobNext {
+        if stops.cancelled {
+            return Ok(self.finish(JobRunOutcome::Cancelled));
+        }
+        if stops.shutdown {
+            return Ok(self.finish(JobRunOutcome::Interrupted));
+        }
+        let Some(run) = self.run.take() else {
+            return Err(IoError::Unfinished);
+        };
+        self.step = JobStep::Turn;
+        Ok(Next::Call(IoCall::child(PurgeTurnOperation::new(run, 0))))
+    }
+
+    fn turn_ended(&mut self, end: Result<TurnEnd, PurgeStop>) -> Next<JobRunOutcome> {
+        let end = match end {
+            Ok(end) => end,
+            Err(PurgeStop::Cancelled) => return self.finish(JobRunOutcome::Cancelled),
+            Err(PurgeStop::Failed(error)) => return self.finish(JobRunOutcome::Failed(error)),
+        };
+        let report = JobReport {
+            current: Some(end.run.progress.current),
+            total: end.run.progress.total,
+            ..JobReport::default()
+        };
+        self.run = Some(*end.run);
+        self.step = JobStep::Reported(end.turn);
+        Next::Call(job_call(JobEffect::Report(report)))
+    }
+
+    fn fence_acquired(&mut self, result: IoResult) -> JobNext {
+        match result.child::<(), PurgeFenceError>()? {
+            Ok(()) => Ok(self.check_tables()),
+            Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
+        }
+    }
+
+    fn tables_checked(&mut self, result: IoResult) -> JobNext {
+        match result.child::<bool, ReadTableError>()? {
+            Ok(false) => Ok(self.ask_stops()),
+            Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
+                "the table bucket still holds a live namespace",
+            )))),
+            Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
+                error.to_string(),
+            )))),
+        }
+    }
+
+    fn stops_answered(&mut self, result: IoResult) -> JobNext {
+        match job_event(result)? {
+            JobEvent::Stops(stops) => self.stops_read(stops),
+            _ => Err(IoError::Unexpected {
+                expected: "JobEvent::Stops",
+                got: "another job event",
+            }),
+        }
+    }
+
+    fn turn_reported(&mut self, result: IoResult, turn: PurgeTurn) -> JobNext {
+        job_event(result)?;
+        match turn {
+            PurgeTurn::Continue => Ok(self.ask_stops()),
+            PurgeTurn::Paused => {
+                self.step = JobStep::Paused;
+                Ok(Next::Call(job_call(JobEffect::Pause(PAUSE_POLL))))
+            }
+            PurgeTurn::Finished(result) => {
+                let payload = JobResultPayload::StoragePurge(result);
+                Ok(self.finish(JobRunOutcome::Succeeded(payload)))
+            }
+        }
+    }
+
+    fn pause_waited(&mut self, result: IoResult) -> JobNext {
+        job_event(result)?;
+        Ok(self.ask_stops())
+    }
+
+    fn pause_lifted(&mut self, result: IoResult, outcome: JobRunOutcome) -> JobNext {
+        if let Err(error) = result.child::<(), PauseError>()? {
+            tracing::warn!(%error, "A purge's pause mark could not be removed");
+        }
+        Ok(Next::Done(outcome))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum JobStep {
+    Fence,
+    /// A whole table bucket is purged only while no namespace is live, checked under the fence.
+    Tables,
+    Stops,
+    Turn,
+    Reported(PurgeTurn),
+    Paused,
+    Resume(Box<JobRunOutcome>),
+}
+
 /// Why a purge turn ended the run.
 #[derive(Debug, PartialEq)]
 pub enum PurgeStop {
@@ -250,6 +420,10 @@ impl PurgeRun {
             &Permission::WRITE,
             PolicyRequestExtras::rest(),
         ))
+    }
+
+    fn bucket_exists(&self) -> bool {
+        self.bucket.is_some()
     }
 }
 
@@ -1007,12 +1181,6 @@ impl PurgeTurnOperation {
     }
 }
 
-impl PurgeRun {
-    fn bucket_exists(&self) -> bool {
-        self.bucket.is_some()
-    }
-}
-
 impl Operation for PurgeTurnOperation {
     type Output = TurnEnd;
     type Error = PurgeStop;
@@ -1098,155 +1266,8 @@ impl Operation for PurgeTurnOperation {
     }
 }
 
-#[derive(Debug, PartialEq)]
-enum JobStep {
-    Fence,
-    /// A whole table bucket is purged only while no namespace is live, checked under the fence.
-    Tables,
-    Stops,
-    Turn,
-    Reported(PurgeTurn),
-    Paused,
-    Resume(Box<JobRunOutcome>),
-}
-
-/// Runs a whole storage purge for its job: it takes the write fence, then runs turn after turn
-/// and asks the job's host between them whether to stop. With `files` it also plans the release
-/// of the linked-storage files of the versions.
-#[derive(Debug, PartialEq)]
-pub struct PurgeJobOperation {
-    job_id: JobId,
-    scope: StoragePurgeScope,
-    run: Option<PurgeRun>,
-    step: JobStep,
-}
-
-type JobNext = Result<Next<JobRunOutcome>, IoError>;
-
 fn job_call(effect: JobEffect) -> IoCall {
     IoCall::Effect(Box::new(Effect::Job(effect)))
-}
-
-impl PurgeJobOperation {
-    pub fn new(run: PurgeRun) -> Self {
-        Self {
-            job_id: run.job_id,
-            scope: run.spec.scope.clone(),
-            run: Some(run),
-            step: JobStep::Fence,
-        }
-    }
-
-    fn check_tables(&mut self) -> Next<JobRunOutcome> {
-        let (StoragePurgeScope::Bucket { bucket }, Some(run)) = (&self.scope, &self.run) else {
-            return self.ask_stops();
-        };
-        self.step = JobStep::Tables;
-        let live = LiveTablesOperation::new(bucket.clone(), run.spec.group_id);
-        Next::Call(IoCall::child(live))
-    }
-
-    fn ask_stops(&mut self) -> Next<JobRunOutcome> {
-        self.step = JobStep::Stops;
-        Next::Call(job_call(JobEffect::Stops))
-    }
-
-    /// The planned files wait in the cleanup queue until the job has ended, so every end but a
-    /// shutdown lifts the pause mark.
-    fn finish(&mut self, outcome: JobRunOutcome) -> Next<JobRunOutcome> {
-        if outcome == JobRunOutcome::Interrupted {
-            return Next::Done(outcome);
-        }
-        self.step = JobStep::Resume(Box::new(outcome));
-        let resume = PausePurgeOperation::new(self.job_id.as_ulid(), false);
-        Next::Call(IoCall::child(resume))
-    }
-
-    fn stops_read(&mut self, stops: JobStops) -> JobNext {
-        if stops.cancelled {
-            return Ok(self.finish(JobRunOutcome::Cancelled));
-        }
-        if stops.shutdown {
-            return Ok(self.finish(JobRunOutcome::Interrupted));
-        }
-        let Some(run) = self.run.take() else {
-            return Err(IoError::Unfinished);
-        };
-        self.step = JobStep::Turn;
-        Ok(Next::Call(IoCall::child(PurgeTurnOperation::new(run, 0))))
-    }
-
-    fn turn_ended(&mut self, end: Result<TurnEnd, PurgeStop>) -> Next<JobRunOutcome> {
-        let end = match end {
-            Ok(end) => end,
-            Err(PurgeStop::Cancelled) => return self.finish(JobRunOutcome::Cancelled),
-            Err(PurgeStop::Failed(error)) => return self.finish(JobRunOutcome::Failed(error)),
-        };
-        let report = JobReport {
-            current: Some(end.run.progress.current),
-            total: end.run.progress.total,
-            ..JobReport::default()
-        };
-        self.run = Some(*end.run);
-        self.step = JobStep::Reported(end.turn);
-        Next::Call(job_call(JobEffect::Report(report)))
-    }
-
-    fn fence_acquired(&mut self, result: IoResult) -> JobNext {
-        match result.child::<(), PurgeFenceError>()? {
-            Ok(()) => Ok(self.check_tables()),
-            Err(error) => Ok(Next::Done(JobRunOutcome::Failed(fence_error(error)))),
-        }
-    }
-
-    fn tables_checked(&mut self, result: IoResult) -> JobNext {
-        match result.child::<bool, ReadTableError>()? {
-            Ok(false) => Ok(self.ask_stops()),
-            Ok(true) => Ok(self.finish(JobRunOutcome::Failed(JobError::permanent(
-                "the table bucket still holds a live namespace",
-            )))),
-            Err(error) => Ok(self.finish(JobRunOutcome::Failed(JobError::retryable(
-                error.to_string(),
-            )))),
-        }
-    }
-
-    fn stops_answered(&mut self, result: IoResult) -> JobNext {
-        match job_event(result)? {
-            JobEvent::Stops(stops) => self.stops_read(stops),
-            _ => Err(IoError::Unexpected {
-                expected: "JobEvent::Stops",
-                got: "another job event",
-            }),
-        }
-    }
-
-    fn turn_reported(&mut self, result: IoResult, turn: PurgeTurn) -> JobNext {
-        job_event(result)?;
-        match turn {
-            PurgeTurn::Continue => Ok(self.ask_stops()),
-            PurgeTurn::Paused => {
-                self.step = JobStep::Paused;
-                Ok(Next::Call(job_call(JobEffect::Pause(PAUSE_POLL))))
-            }
-            PurgeTurn::Finished(result) => {
-                let payload = JobResultPayload::StoragePurge(result);
-                Ok(self.finish(JobRunOutcome::Succeeded(payload)))
-            }
-        }
-    }
-
-    fn pause_waited(&mut self, result: IoResult) -> JobNext {
-        job_event(result)?;
-        Ok(self.ask_stops())
-    }
-
-    fn pause_lifted(&mut self, result: IoResult, outcome: JobRunOutcome) -> JobNext {
-        if let Err(error) = result.child::<(), PauseError>()? {
-            tracing::warn!(%error, "A purge's pause mark could not be removed");
-        }
-        Ok(Next::Done(outcome))
-    }
 }
 
 /// The job event that answers a call to the job's host.
@@ -1257,29 +1278,6 @@ fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
             expected: "Event::Job",
             got: other.label(),
         }),
-    }
-}
-
-impl Operation for PurgeJobOperation {
-    type Output = JobRunOutcome;
-    type Error = IoError;
-
-    fn first(&mut self) -> JobNext {
-        let (job_id, scope) = (self.job_id, self.scope.clone());
-        let build = move || AcquireFenceOperation::new(job_id, scope.clone());
-        Ok(Next::Call(IoCall::retry_with(build, &job_id.to_bytes())))
-    }
-
-    fn next(&mut self, result: IoResult) -> JobNext {
-        match std::mem::replace(&mut self.step, JobStep::Stops) {
-            JobStep::Fence => self.fence_acquired(result),
-            JobStep::Tables => self.tables_checked(result),
-            JobStep::Stops => self.stops_answered(result),
-            JobStep::Turn => Ok(self.turn_ended(result.child()?)),
-            JobStep::Reported(turn) => self.turn_reported(result, turn),
-            JobStep::Paused => self.pause_waited(result),
-            JobStep::Resume(outcome) => self.pause_lifted(result, *outcome),
-        }
     }
 }
 
