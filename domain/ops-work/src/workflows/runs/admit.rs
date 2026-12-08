@@ -935,6 +935,49 @@ impl StartRunOperation {
         Ok(self.lineage.protected || output || encrypted.contains(&true))
     }
 
+    /// Reads the realm configuration, which says what kind of node this is.
+    fn read_config(&mut self, view: Box<VersionView>, protected: bool) -> AdmitNext {
+        self.step = AdmitStep::Config { view, protected };
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.node.1,
+        ))))
+    }
+
+    /// Admits the run on this node: a node a user owns runs only that user's runs, locally and
+    /// with node secrets only. Then captures the inputs other nodes hold.
+    fn check_node(
+        &mut self,
+        view: Box<VersionView>,
+        protected: bool,
+        result: IoResult,
+    ) -> AdmitNext {
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let cfg = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
+        let kind = node_kind(&cfg, self.node.0).ok_or_else(|| {
+            CatalogError::Storage("this node is not in the realm configuration".into())
+        })?;
+        let local_only = match kind.owner() {
+            Some(owner) if owner != self.auth.user_id => {
+                return Err(CatalogError::Forbidden);
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if local_only
+            && self
+                .request
+                .secrets
+                .values()
+                .any(|binding| binding.scope != WorkflowSecretScope::Node)
+        {
+            return Err(CatalogError::Unsupported(
+                "user, group, and realm vault secrets require a realm server".into(),
+            ));
+        }
+        self.queue_remote(&cfg, local_only)?;
+        self.next_remote(*view, protected, local_only)
+    }
+
     fn record(&mut self, view: VersionView, protected: bool, local_only: bool) -> AdmitNext {
         let run_id = self.ids.mint(self.now_ms);
         let request = &self.request;
@@ -1014,6 +1057,52 @@ impl StartRunOperation {
             local_only,
         };
         Ok(Next::Call(IoCall::child(resolve)))
+    }
+
+    /// Keeps the captures a remote node granted for the asked inputs. A denial refuses the run;
+    /// another failure does so unless the run resumes an earlier one.
+    fn capture_remote(
+        &mut self,
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+        result: IoResult,
+    ) -> AdmitNext {
+        type Answers = Vec<(InputSelection, CapturedInput)>;
+        let answers = result.child::<Answers, SubmitJobError>()?;
+        let asked = std::mem::take(&mut self.asked);
+        match answers {
+            Ok(answers) => {
+                for (pin, (resolved, captured)) in asked.into_iter().zip(answers) {
+                    let Some(node) = pin.source_node_id else {
+                        continue;
+                    };
+                    self.captured.retain(|entry| {
+                        !(entry.pin_node_id == node
+                            && entry.pin_bucket == pin.bucket
+                            && entry.pin_key == pin.key
+                            && entry.pin_version_id == pin.version_id)
+                    });
+                    self.captured.push(PrecapturedInput {
+                        pin_node_id: node,
+                        pin_bucket: pin.bucket,
+                        pin_key: pin.key,
+                        pin_version_id: pin.version_id,
+                        resolved,
+                        captured,
+                    });
+                }
+            }
+            Err(SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_)) => {
+                return Err(CatalogError::Forbidden);
+            }
+            Err(SubmitJobError::InvalidWorkspace(reason)) => {
+                return Err(CatalogError::Invalid(reason));
+            }
+            Err(_) if self.lineage.resumes.is_some() => {}
+            Err(other) => return Err(CatalogError::Storage(other.to_string())),
+        }
+        self.next_remote(*view, protected, local_only)
     }
 
     pub(super) fn queue_remote(
@@ -1147,6 +1236,42 @@ impl StartRunOperation {
         let submit = SubmitLocalOperation::new(spec, self.node.1, serving);
         self.step = AdmitStep::Submit(Box::new(record));
         Ok(Next::Call(IoCall::child(submit)))
+    }
+
+    /// Attaches the queued job to the run. A full active job limit deletes the new run again;
+    /// any other failure marks it failed.
+    fn attach_job(&mut self, record: Box<WorkflowRunRecord>, result: IoResult) -> AdmitNext {
+        match result.child::<SubmitJobResult, SubmitJobError>()? {
+            Ok(submitted) => {
+                let run_id = record.run_id;
+                self.step = AdmitStep::Job(record);
+                let change = RunChange::Job(submitted.job_id);
+                Ok(Next::Call(change_call(run_id, vec![change])))
+            }
+            Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
+                let mut drops = vec![
+                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
+                ];
+                if let Some(index_key) = record.visitor_index_key() {
+                    drops.push((APPLETS_KEYSPACE, index_key));
+                }
+                if let Some(key) = self.request.idempotency_key.as_deref() {
+                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
+                }
+                self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
+                Ok(Next::Call(IoCall::Delete(drops)))
+            }
+            Err(error) => {
+                let message = format!("the run could not be queued: {error}");
+                let change = RunChange::State {
+                    state: RunState::Failed,
+                    error: Some(message.clone()),
+                };
+                self.step = AdmitStep::Failed(CatalogError::Storage(message));
+                Ok(Next::Call(change_call(record.run_id, vec![change])))
+            }
+        }
     }
 }
 
@@ -1289,89 +1414,19 @@ impl Operation for StartRunOperation {
             AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
             AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
             AdmitStep::Output(view) => {
-                super::data::bucket_answer(result).map_err(|error| match error {
-                    CatalogError::NotFound => {
-                        CatalogError::Invalid("the output bucket does not exist".into())
-                    }
-                    other => other,
-                })?;
+                require_bucket(result, "the output bucket does not exist")?;
                 self.encryption(*view)
             }
             AdmitStep::Encryption(view) => {
                 let protected = self.protection(result)?;
-                self.step = AdmitStep::Config { view, protected };
-                Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-                    self.node.1,
-                ))))
+                self.read_config(view, protected)
             }
-            AdmitStep::Config { view, protected } => {
-                let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-                let cfg = config.map_err(|error| CatalogError::Storage(error.to_string()))?;
-                let kind = node_kind(&cfg, self.node.0).ok_or_else(|| {
-                    CatalogError::Storage("this node is not in the realm configuration".into())
-                })?;
-                let local_only = match kind.owner() {
-                    Some(owner) if owner != self.auth.user_id => {
-                        return Err(CatalogError::Forbidden);
-                    }
-                    Some(_) => true,
-                    None => false,
-                };
-                if local_only
-                    && self
-                        .request
-                        .secrets
-                        .values()
-                        .any(|binding| binding.scope != WorkflowSecretScope::Node)
-                {
-                    return Err(CatalogError::Unsupported(
-                        "user, group, and realm vault secrets require a realm server".into(),
-                    ));
-                }
-                self.queue_remote(&cfg, local_only)?;
-                self.next_remote(*view, protected, local_only)
-            }
+            AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
             AdmitStep::Remote {
                 view,
                 protected,
                 local_only,
-            } => {
-                type Answers = Vec<(InputSelection, CapturedInput)>;
-                let answers = result.child::<Answers, SubmitJobError>()?;
-                let asked = std::mem::take(&mut self.asked);
-                match answers {
-                    Ok(answers) => {
-                        for (pin, (resolved, captured)) in asked.into_iter().zip(answers) {
-                            let Some(node) = pin.source_node_id else {
-                                continue;
-                            };
-                            self.captured.retain(|entry| {
-                                !(entry.pin_node_id == node
-                                    && entry.pin_bucket == pin.bucket
-                                    && entry.pin_key == pin.key
-                                    && entry.pin_version_id == pin.version_id)
-                            });
-                            self.captured.push(PrecapturedInput {
-                                pin_node_id: node,
-                                pin_bucket: pin.bucket,
-                                pin_key: pin.key,
-                                pin_version_id: pin.version_id,
-                                resolved,
-                                captured,
-                            });
-                        }
-                    }
-                    Err(SubmitJobError::AuthorityDenied | SubmitJobError::InputDenied(_)) => {
-                        return Err(CatalogError::Forbidden);
-                    }
-                    Err(SubmitJobError::InvalidWorkspace(reason)) => {
-                        return Err(CatalogError::Invalid(reason));
-                    }
-                    Err(_) if self.lineage.resumes.is_some() => {}
-                    Err(other) => return Err(CatalogError::Storage(other.to_string())),
-                }
-                self.next_remote(*view, protected, local_only)
-            }
+            } => self.capture_remote(view, protected, local_only, result),
             AdmitStep::Record => {
                 let admitted = result.child::<AdmittedRun, CatalogError>()??;
                 match admitted.created {
@@ -1379,37 +1434,7 @@ impl Operation for StartRunOperation {
                     false => Ok(Next::Done(admitted)),
                 }
             }
-            AdmitStep::Submit(record) => match result.child::<SubmitJobResult, SubmitJobError>()? {
-                Ok(submitted) => {
-                    let run_id = record.run_id;
-                    self.step = AdmitStep::Job(record);
-                    let change = RunChange::Job(submitted.job_id);
-                    Ok(Next::Call(change_call(run_id, vec![change])))
-                }
-                Err(error @ SubmitJobError::ActiveJobLimit { .. }) => {
-                    let mut drops = vec![
-                        (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                        (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                    ];
-                    if let Some(index_key) = record.visitor_index_key() {
-                        drops.push((APPLETS_KEYSPACE, index_key));
-                    }
-                    if let Some(key) = self.request.idempotency_key.as_deref() {
-                        drops.push((RUN_IDEMPOTENCY_KEYSPACE, self.key_row(key)));
-                    }
-                    self.step = AdmitStep::Rollback(CatalogError::Capacity(error.to_string()));
-                    Ok(Next::Call(IoCall::Delete(drops)))
-                }
-                Err(error) => {
-                    let message = format!("the run could not be queued: {error}");
-                    let change = RunChange::State {
-                        state: RunState::Failed,
-                        error: Some(message.clone()),
-                    };
-                    self.step = AdmitStep::Failed(CatalogError::Storage(message));
-                    Ok(Next::Call(change_call(record.run_id, vec![change])))
-                }
-            },
+            AdmitStep::Submit(record) => self.attach_job(record, result),
             AdmitStep::Job(_) => {
                 let record = changed(result)?;
                 Ok(Next::Done(AdmittedRun {
