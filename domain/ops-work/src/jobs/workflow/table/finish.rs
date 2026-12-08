@@ -57,12 +57,19 @@ enum Step {
     Copy,
     Pointer,
     PointerBytes(Ulid),
-    Metadata(Ulid, TablePointer),
-    MetadataBytes(Ulid, TablePointer),
+    Metadata(PointerHead),
+    MetadataBytes(PointerHead),
     Query,
     Stored,
     Commit,
     Recorded,
+}
+
+/// The pointer a commit is built on: its version and the pointer it names.
+#[derive(Debug, PartialEq)]
+struct PointerHead {
+    head: Ulid,
+    current: TablePointer,
 }
 
 /// What the worker built on the current metadata: the next metadata file and its manifests.
@@ -301,6 +308,195 @@ impl FinishTableOperation {
     fn copied_count(&self) -> usize {
         self.copied.as_ref().map_or(0, |copied| copied.files.len())
     }
+
+    fn receipt_rows_read(&mut self, result: IoResult) -> FinishNext {
+        let rows = result.child::<ReceiptRows, FinishError>()??;
+        if rows.committed()? {
+            return Ok(Next::Done(()));
+        }
+        rows.fenced(self.finish.token)?;
+        // The finish acts as the caller was admitted: its restrictions and session hold.
+        let (job, (realm_id, _)) = (&self.finish.job, self.ids);
+        if job.auth.user_id != self.finish.created_by || job.auth.realm_id != realm_id {
+            return Err(refused("the job's admitted caller is not its creator"));
+        }
+        let check = AccountDeactivatedOperation::new(&job.auth.user_id);
+        self.call(Step::Account, IoCall::child(check))
+    }
+
+    fn account_checked(&mut self, result: IoResult) -> FinishNext {
+        match result.child::<bool, ArunaBearerError>()? {
+            Ok(false) => {
+                let (realm_id, _) = self.ids;
+                let cutoff = UserCutoffOperation::new(realm_id, &self.finish.job.auth.user_id);
+                self.call(Step::Cutoff, IoCall::child(cutoff))
+            }
+            Ok(true) => Err(refused("the job's owner is deactivated")),
+            Err(error) => Err(retry(error)),
+        }
+    }
+
+    /// A cutoff after the admitting token revokes the job; its lifetime alone does not.
+    fn cutoff_checked(&mut self, result: IoResult) -> FinishNext {
+        let job = &self.finish.job;
+        match result.child::<Option<u64>, ArunaBearerError>()? {
+            Ok(Some(cutoff)) if job.grant.issued_at_secs < cutoff => {
+                Err(refused("the token that admitted the job was revoked"))
+            }
+            Ok(_) => {
+                let read = ReadTableOperation::new(job.bucket.clone());
+                self.call(Step::Registration, IoCall::child(read))
+            }
+            Err(error) => Err(retry(error)),
+        }
+    }
+
+    fn registration_read(&mut self, result: IoResult) -> FinishNext {
+        let row = result.child::<Option<TableBucket>, ReadTableError>()?;
+        let job = &self.finish.job;
+        match row.map_err(retry)? {
+            Some(row) if row.incarnation == job.incarnation => {
+                let read = ReadModeOperation::new(&job.bucket);
+                self.call(Step::Mode, IoCall::child(read))
+            }
+            Some(_) => Err(refused("the table bucket was recreated after admission")),
+            None => Err(refused("the bucket is no table bucket")),
+        }
+    }
+
+    fn mode_read(&mut self, result: IoResult) -> FinishNext {
+        match result.child::<EncryptionMode, ModeReadError>()? {
+            Ok(EncryptionMode::VaultLocked) => Err(refused("the table bucket is vault locked")),
+            Ok(_) => {
+                let read = GetBucketOperation::new(self.finish.job.bucket.clone());
+                self.call(Step::Bucket, IoCall::child(read))
+            }
+            Err(error) => Err(retry(error)),
+        }
+    }
+
+    fn bucket_read(&mut self, result: IoResult) -> FinishNext {
+        let table = match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => info,
+            Err(GetBucketError::NotFound) => return Err(refused("the bucket is gone")),
+            Err(error) => return Err(retry(error)),
+        };
+        let job = &self.finish.job;
+        let scope = FinishScope {
+            ids: self.ids,
+            auth: job.auth.clone(),
+            bucket: job.bucket.clone(),
+            incarnation: job.incarnation,
+            table,
+        };
+        let path = format!("{TABLES_PREFIX}{}/{}", job.namespace, job.table);
+        let call = scope.authorize((scope.table.group_id, &job.bucket, &path), true);
+        self.scope = Some(scope);
+        self.call(Step::AllowTable, call)
+    }
+
+    fn table_allowed(&mut self, result: IoResult) -> FinishNext {
+        result
+            .child::<(), AuthorizeError>()?
+            .map_err(authorize_error)?;
+        let copy =
+            CopyFilesOperation::new(self.scope()?.clone(), &self.finish, self.routing.clone());
+        self.call(Step::Copy, IoCall::child(copy))
+    }
+
+    fn files_copied(&mut self, result: IoResult) -> FinishNext {
+        self.copied = Some(result.child::<CopiedFiles, FinishError>()??);
+        self.read_pointer()
+    }
+
+    fn pointer_read(&mut self, result: IoResult) -> FinishNext {
+        match result.child::<GetObjectResult, GetObjectError>()? {
+            Ok(read) => {
+                let head = read.resolved_version_id.or(read.version_id);
+                let head = head.ok_or_else(|| retry("the pointer read named no version"))?;
+                self.call(Step::PointerBytes(head), collect(read))
+            }
+            Err(
+                GetObjectError::NoSuchKey
+                | GetObjectError::NoSuchVersion
+                | GetObjectError::DeleteMarker,
+            ) => Err(refused("the table was dropped")),
+            Err(error) => Err(read_failure(
+                error,
+                (&self.finish.job.bucket, "the pointer"),
+            )),
+        }
+    }
+
+    fn pointer_collected(&mut self, result: IoResult, head: Ulid) -> FinishNext {
+        let current = TablePointer::from_json(&collected(result)?).map_err(retry)?;
+        let job = &self.finish.job;
+        if current.table_uuid != job.table_uuid {
+            return Err(refused("the table was replaced after admission"));
+        }
+        let prefix = format!("s3://{}/", job.bucket);
+        let key = current
+            .metadata_location
+            .strip_prefix(&prefix)
+            .map(str::to_string);
+        let key = key.ok_or_else(|| refused("the pointer names another bucket"))?;
+        let scope = self.scope()?;
+        let read = scope.read((scope.table.group_id, &job.bucket, &key), None);
+        self.call(Step::Metadata(PointerHead { head, current }), read)
+    }
+
+    fn metadata_read(&mut self, result: IoResult, pointer: PointerHead) -> FinishNext {
+        let read = result.child::<GetObjectResult, GetObjectError>()?;
+        let bucket = &self.finish.job.bucket;
+        let read = read.map_err(|error| read_failure(error, (bucket, "the metadata")))?;
+        self.call(Step::MetadataBytes(pointer), collect(read))
+    }
+
+    fn metadata_collected(&mut self, result: IoResult, pointer: PointerHead) -> FinishNext {
+        let before = String::from_utf8(collected(result)?).map_err(retry)?;
+        self.build(pointer.head, pointer.current, before)
+    }
+
+    fn query_answered(&mut self, result: IoResult) -> FinishNext {
+        match result.event()? {
+            Event::Query(answer) => self.built(*answer),
+            _ => Err(retry("the worker sent another event")),
+        }
+    }
+
+    fn file_stored(&mut self, result: IoResult) -> FinishNext {
+        result.child::<PutObjectResult, FinishError>()??;
+        self.store_next()
+    }
+
+    fn commit_answered(&mut self, result: IoResult) -> FinishNext {
+        match result.child::<PutObjectResult, CommitTableError>()? {
+            Ok(stored) => {
+                let job = &self.finish.job;
+                let pointer = pointer_key(&job.namespace, &job.table);
+                let complete = complete_call(self.scope()?, &pointer, &stored);
+                self.call(Step::Recorded, complete)
+            }
+            // A heartbeat or another writer came first: the receipt or a fresh build decides.
+            Err(CommitTableError::Conflict) if self.tries + 1 < COMMIT_TRIES => {
+                self.tries += 1;
+                self.read_pointer()
+            }
+            Err(CommitTableError::Conflict) => Err(retry("the table kept changing")),
+            Err(CommitTableError::Invalid(reason)) => Err(refused(reason)),
+            Err(CommitTableError::Retry(reason)) => Err(retry(reason)),
+            Err(CommitTableError::Put(error)) => Err(retry(error)),
+            Err(CommitTableError::Released(error)) => Err(error),
+        }
+    }
+
+    /// The pointer moved with the receipt; an unrecorded write only delays its events.
+    fn pointer_recorded(&mut self, result: IoResult) -> FinishNext {
+        if let Err(error) = result.child::<(), aruna_core::calls::IoError>()? {
+            tracing::warn!(job_id = %self.finish.job_id, %error, "A moved table pointer was not recorded");
+        }
+        Ok(Next::Done(()))
+    }
 }
 
 impl Operation for FinishTableOperation {
@@ -317,164 +513,23 @@ impl Operation for FinishTableOperation {
     }
 
     fn next(&mut self, result: IoResult) -> FinishNext {
-        let job = self.finish.job.clone();
-        let (realm_id, node_id) = self.ids;
         match std::mem::replace(&mut self.step, Step::Commit) {
-            Step::Rows => {
-                let rows = result.child::<ReceiptRows, FinishError>()??;
-                if rows.committed()? {
-                    return Ok(Next::Done(()));
-                }
-                rows.fenced(self.finish.token)?;
-                // The finish acts as the caller was admitted: its restrictions and session hold.
-                if job.auth.user_id != self.finish.created_by || job.auth.realm_id != realm_id {
-                    return Err(refused("the job's admitted caller is not its creator"));
-                }
-                let check = AccountDeactivatedOperation::new(&job.auth.user_id);
-                self.call(Step::Account, IoCall::child(check))
-            }
-            Step::Account => match result.child::<bool, ArunaBearerError>()? {
-                Ok(false) => {
-                    let cutoff = UserCutoffOperation::new(realm_id, &job.auth.user_id);
-                    self.call(Step::Cutoff, IoCall::child(cutoff))
-                }
-                Ok(true) => Err(refused("the job's owner is deactivated")),
-                Err(error) => Err(retry(error)),
-            },
-            // A cutoff after the admitting token revokes the job; its lifetime alone does not.
-            Step::Cutoff => match result.child::<Option<u64>, ArunaBearerError>()? {
-                Ok(Some(cutoff)) if job.grant.issued_at_secs < cutoff => {
-                    Err(refused("the token that admitted the job was revoked"))
-                }
-                Ok(_) => {
-                    let read = ReadTableOperation::new(job.bucket.clone());
-                    self.call(Step::Registration, IoCall::child(read))
-                }
-                Err(error) => Err(retry(error)),
-            },
-            Step::Registration => {
-                let row = result.child::<Option<TableBucket>, ReadTableError>()?;
-                match row.map_err(retry)? {
-                    Some(row) if row.incarnation == job.incarnation => {
-                        let read = ReadModeOperation::new(&job.bucket);
-                        self.call(Step::Mode, IoCall::child(read))
-                    }
-                    Some(_) => Err(refused("the table bucket was recreated after admission")),
-                    None => Err(refused("the bucket is no table bucket")),
-                }
-            }
-            Step::Mode => match result.child::<EncryptionMode, ModeReadError>()? {
-                Ok(EncryptionMode::VaultLocked) => Err(refused("the table bucket is vault locked")),
-                Ok(_) => {
-                    let read = GetBucketOperation::new(job.bucket.clone());
-                    self.call(Step::Bucket, IoCall::child(read))
-                }
-                Err(error) => Err(retry(error)),
-            },
-            Step::Bucket => {
-                let table = match result.child::<BucketInfo, GetBucketError>()? {
-                    Ok(info) => info,
-                    Err(GetBucketError::NotFound) => return Err(refused("the bucket is gone")),
-                    Err(error) => return Err(retry(error)),
-                };
-                let scope = FinishScope {
-                    ids: (realm_id, node_id),
-                    auth: job.auth.clone(),
-                    bucket: job.bucket.clone(),
-                    incarnation: job.incarnation,
-                    table,
-                };
-                let path = format!("{TABLES_PREFIX}{}/{}", job.namespace, job.table);
-                let call = scope.authorize((scope.table.group_id, &job.bucket, &path), true);
-                self.scope = Some(scope);
-                self.call(Step::AllowTable, call)
-            }
-            Step::AllowTable => {
-                result
-                    .child::<(), AuthorizeError>()?
-                    .map_err(authorize_error)?;
-                let copy = CopyFilesOperation::new(
-                    self.scope()?.clone(),
-                    &self.finish,
-                    self.routing.clone(),
-                );
-                self.call(Step::Copy, IoCall::child(copy))
-            }
-            Step::Copy => {
-                self.copied = Some(result.child::<CopiedFiles, FinishError>()??);
-                self.read_pointer()
-            }
-            Step::Pointer => match result.child::<GetObjectResult, GetObjectError>()? {
-                Ok(read) => {
-                    let head = read.resolved_version_id.or(read.version_id);
-                    let head = head.ok_or_else(|| retry("the pointer read named no version"))?;
-                    self.call(Step::PointerBytes(head), collect(read))
-                }
-                Err(
-                    GetObjectError::NoSuchKey
-                    | GetObjectError::NoSuchVersion
-                    | GetObjectError::DeleteMarker,
-                ) => Err(refused("the table was dropped")),
-                Err(error) => Err(read_failure(error, (&job.bucket, "the pointer"))),
-            },
-            Step::PointerBytes(head) => {
-                let current = TablePointer::from_json(&collected(result)?).map_err(retry)?;
-                if current.table_uuid != job.table_uuid {
-                    return Err(refused("the table was replaced after admission"));
-                }
-                let prefix = format!("s3://{}/", job.bucket);
-                let key = current
-                    .metadata_location
-                    .strip_prefix(&prefix)
-                    .map(str::to_string);
-                let key = key.ok_or_else(|| refused("the pointer names another bucket"))?;
-                let scope = self.scope()?;
-                let read = scope.read((scope.table.group_id, &job.bucket, &key), None);
-                self.call(Step::Metadata(head, current), read)
-            }
-            Step::Metadata(head, current) => {
-                let read = result.child::<GetObjectResult, GetObjectError>()?;
-                let read =
-                    read.map_err(|error| read_failure(error, (&job.bucket, "the metadata")))?;
-                self.call(Step::MetadataBytes(head, current), collect(read))
-            }
-            Step::MetadataBytes(head, current) => {
-                let before = String::from_utf8(collected(result)?).map_err(retry)?;
-                self.build(head, current, before)
-            }
-            Step::Query => match result.event()? {
-                Event::Query(answer) => self.built(*answer),
-                _ => Err(retry("the worker sent another event")),
-            },
-            Step::Stored => {
-                result.child::<PutObjectResult, FinishError>()??;
-                self.store_next()
-            }
-            Step::Commit => match result.child::<PutObjectResult, CommitTableError>()? {
-                Ok(stored) => {
-                    let job = &self.finish.job;
-                    let pointer = pointer_key(&job.namespace, &job.table);
-                    let complete = complete_call(self.scope()?, &pointer, &stored);
-                    self.call(Step::Recorded, complete)
-                }
-                // A heartbeat or another writer came first: the receipt or a fresh build decides.
-                Err(CommitTableError::Conflict) if self.tries + 1 < COMMIT_TRIES => {
-                    self.tries += 1;
-                    self.read_pointer()
-                }
-                Err(CommitTableError::Conflict) => Err(retry("the table kept changing")),
-                Err(CommitTableError::Invalid(reason)) => Err(refused(reason)),
-                Err(CommitTableError::Retry(reason)) => Err(retry(reason)),
-                Err(CommitTableError::Put(error)) => Err(retry(error)),
-                Err(CommitTableError::Released(error)) => Err(error),
-            },
-            // The pointer moved with the receipt; an unrecorded write only delays its events.
-            Step::Recorded => {
-                if let Err(error) = result.child::<(), aruna_core::calls::IoError>()? {
-                    tracing::warn!(job_id = %self.finish.job_id, %error, "A moved table pointer was not recorded");
-                }
-                Ok(Next::Done(()))
-            }
+            Step::Rows => self.receipt_rows_read(result),
+            Step::Account => self.account_checked(result),
+            Step::Cutoff => self.cutoff_checked(result),
+            Step::Registration => self.registration_read(result),
+            Step::Mode => self.mode_read(result),
+            Step::Bucket => self.bucket_read(result),
+            Step::AllowTable => self.table_allowed(result),
+            Step::Copy => self.files_copied(result),
+            Step::Pointer => self.pointer_read(result),
+            Step::PointerBytes(head) => self.pointer_collected(result, head),
+            Step::Metadata(pointer) => self.metadata_read(result, pointer),
+            Step::MetadataBytes(pointer) => self.metadata_collected(result, pointer),
+            Step::Query => self.query_answered(result),
+            Step::Stored => self.file_stored(result),
+            Step::Commit => self.commit_answered(result),
+            Step::Recorded => self.pointer_recorded(result),
         }
     }
 }
