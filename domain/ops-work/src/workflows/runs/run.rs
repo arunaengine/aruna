@@ -3,7 +3,7 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use aruna_core::calls::{IoCall, IoError, IoResult, Next};
@@ -170,15 +170,20 @@ enum PrepareStep {
     Tools(Box<VersionView>),
     Lower(Box<VersionView>),
     Lineage(Box<Start>),
-    Log(Box<(Start, Vec<RunLogPage>)>),
-    Open(Box<(Start, Vec<RunLogPage>, Option<String>)>),
-    Replay(
-        Box<(
-            Start,
-            std::collections::VecDeque<Vec<RunLogPage>>,
-            Option<String>,
-        )>,
-    ),
+    Log {
+        start: Box<Start>,
+        lineage: Vec<RunLogPage>,
+    },
+    Open {
+        start: Box<Start>,
+        pages: Vec<RunLogPage>,
+        resume: Option<String>,
+    },
+    Replay {
+        start: Box<Start>,
+        queue: VecDeque<Vec<RunLogPage>>,
+        resume: Option<String>,
+    },
     Send,
     Running,
     Failed(String),
@@ -226,6 +231,48 @@ impl PrepareRunOperation {
         Ok(Next::Call(change_call(self.spec.run_id, vec![change])))
     }
 
+    /// A missing run has no verdict here and an ended run answers its state; a cancelling run
+    /// ends cancelled. Otherwise records this attempt and marks the run planning.
+    fn begin_attempt(&mut self, result: IoResult) -> PrepareNext {
+        let Some(record) = super::run_answer(result)? else {
+            return Ok(Next::Done(Prepared::Missing));
+        };
+        if record.state.is_terminal() {
+            return Ok(Next::Done(Prepared::Ended(record.state)));
+        }
+        if record.state == RunState::Cancelling {
+            let change = RunChange::State {
+                state: RunState::Cancelled,
+                error: None,
+            };
+            self.step = PrepareStep::Failed(String::new());
+            return Ok(Next::Call(change_call(self.spec.run_id, vec![change])));
+        }
+        let changes = vec![
+            RunChange::Attempt {
+                node_id: self.node_id,
+                claim: self.claim.clone(),
+            },
+            RunChange::State {
+                state: RunState::Planning,
+                error: None,
+            },
+        ];
+        self.step = PrepareStep::Begin;
+        Ok(Next::Call(change_call(self.spec.run_id, changes)))
+    }
+
+    /// Reads the run's workflow version with its files, as the run's creator.
+    fn read_version(&mut self, result: IoResult) -> PrepareNext {
+        let record = changed(result)?;
+        let read =
+            GetVersionOperation::new(&creator_auth(&record), record.workflow_id, record.version)
+                .with_files();
+        self.record = Some(record);
+        self.step = PrepareStep::Version;
+        Ok(Next::Call(IoCall::child(read)))
+    }
+
     fn versioned(&mut self, view: VersionView) -> PrepareNext {
         let version = &view.version;
         if version.language == StoredWorkflowLanguage::Uwe {
@@ -243,6 +290,31 @@ impl PrepareRunOperation {
             images: version.images.clone(),
         };
         self.load_log(start)
+    }
+
+    /// Lowers the composed text with the group's tools, kept to the versions a resumed run used;
+    /// a version without the text fails the run.
+    fn lower_composed(&mut self, view: Box<VersionView>, result: IoResult) -> PrepareNext {
+        let tools: Vec<ToolRecord> = scan_answer(result)?
+            .into_iter()
+            .map(|(_, tool)| tool)
+            .collect();
+        let tools = filter_tools(self.record()?, tools);
+        let (catalog_tools, tool_files) = catalog_tools(&tools)?;
+        let text = view.version.uwe_yaml.clone().or_else(|| {
+            (view.files.as_ref())
+                .and_then(|files| files.files.iter().find(|file| file.path == COMPOSED_ENTRY))
+                .map(|file| String::from_utf8_lossy(&file.content).into_owned())
+        });
+        let Some(uwe_yaml) = text else {
+            return self.fail("the composed workflow has no .uwe.yaml text".into());
+        };
+        self.step = PrepareStep::Lower(view);
+        Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
+            uwe_yaml,
+            catalog_tools,
+            tool_files,
+        })?))
     }
 
     fn lowered(&mut self, view: VersionView, lowering: ComposedLowering) -> PrepareNext {
@@ -294,10 +366,37 @@ impl PrepareRunOperation {
     }
 
     fn own_log(&mut self, start: Start, lineage: Vec<RunLogPage>) -> PrepareNext {
-        self.step = PrepareStep::Log(Box::new((start, lineage)));
+        self.step = PrepareStep::Log {
+            start: Box::new(start),
+            lineage,
+        };
         Ok(Next::Call(IoCall::child(LoadLogOperation::new(
             self.spec.run_id,
         ))))
+    }
+
+    /// Joins the lineage log with the run's own log and opens the coordinator session.
+    fn open_session(
+        &mut self,
+        start: Box<Start>,
+        mut pages: Vec<RunLogPage>,
+        result: IoResult,
+    ) -> PrepareNext {
+        let own = pages_answer(result)?;
+        let resume = self.resume_of(&pages, &own);
+        pages.extend(own);
+        let session = session_name(self.spec.run_id);
+        self.step = PrepareStep::Open {
+            start,
+            pages,
+            resume,
+        };
+        Ok(Next::Call(workflow_call(WorkflowEffect::Open {
+            session,
+            mode: CoordinatorMode::Run,
+            run_id: self.spec.run_id.to_string(),
+            claim_token_digest: self.claim.clone(),
+        })))
     }
 
     /// The run a coordinator resumes: this run after an earlier attempt, or else the run it
@@ -309,6 +408,34 @@ impl PrepareRunOperation {
             (true, Some(source)) if !lineage.is_empty() => Some(source.to_string()),
             _ => None,
         }
+    }
+
+    /// Sends the next batch of the stored log to the coordinator, then the run's start.
+    fn replay_log(
+        &mut self,
+        start: Box<Start>,
+        mut queue: VecDeque<Vec<RunLogPage>>,
+        resume: Option<String>,
+    ) -> PrepareNext {
+        let session = session_name(self.spec.run_id);
+        if let Some(pages) = queue.pop_front() {
+            self.step = PrepareStep::Replay {
+                start,
+                queue,
+                resume,
+            };
+            let message = HostToCoordinator::RunReplayPages { pages };
+            return Ok(Next::Call(workflow_call(WorkflowEffect::Send {
+                session,
+                message,
+            })));
+        }
+        let payload = self.payload(*start, Vec::new(), resume)?;
+        self.step = PrepareStep::Send;
+        Ok(Next::Call(workflow_call(WorkflowEffect::Send {
+            session,
+            message: HostToCoordinator::RunStart(payload),
+        })))
     }
 
     fn payload(
@@ -347,6 +474,20 @@ impl PrepareRunOperation {
             step_settings: start.step_settings,
             output_prefix,
         })
+    }
+
+    /// Records the tools a composed run uses and marks the run running.
+    fn mark_running(&mut self) -> PrepareNext {
+        let mut changes = Vec::new();
+        if !self.used_tools.is_empty() {
+            changes.push(RunChange::Tools(std::mem::take(&mut self.used_tools)));
+        }
+        changes.push(RunChange::State {
+            state: RunState::Running,
+            error: None,
+        });
+        self.step = PrepareStep::Running;
+        Ok(Next::Call(change_call(self.spec.run_id, changes)))
     }
 }
 
@@ -477,6 +618,24 @@ fn normalize_remote_values(value: &mut Value, local: NodeId) {
     }
 }
 
+/// Checks that the coordinator session opened.
+fn session_opened(result: IoResult) -> Result<(), CatalogError> {
+    match workflow_answer(result)? {
+        WorkflowAnswer::Opened(Ok(())) => Ok(()),
+        WorkflowAnswer::Opened(Err(error)) => Err(CatalogError::Coordinator(error)),
+        _ => Err(crate::workflows::unexpected("WorkflowAnswer::Opened")),
+    }
+}
+
+/// Checks that the coordinator took a message.
+fn message_sent(result: IoResult) -> Result<(), CatalogError> {
+    match workflow_answer(result)? {
+        WorkflowAnswer::Sent(Ok(())) => Ok(()),
+        WorkflowAnswer::Sent(Err(error)) => Err(CatalogError::Coordinator(error)),
+        _ => Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
+    }
+}
+
 impl Operation for PrepareRunOperation {
     type Output = Prepared;
     type Error = CatalogError;
@@ -487,46 +646,8 @@ impl Operation for PrepareRunOperation {
 
     fn next(&mut self, result: IoResult) -> PrepareNext {
         match std::mem::replace(&mut self.step, PrepareStep::Running) {
-            PrepareStep::Run => {
-                let Some(record) = super::run_answer(result)? else {
-                    return Ok(Next::Done(Prepared::Missing));
-                };
-                if record.state.is_terminal() {
-                    return Ok(Next::Done(Prepared::Ended(record.state)));
-                }
-                if record.state == RunState::Cancelling {
-                    let change = RunChange::State {
-                        state: RunState::Cancelled,
-                        error: None,
-                    };
-                    self.step = PrepareStep::Failed(String::new());
-                    return Ok(Next::Call(change_call(self.spec.run_id, vec![change])));
-                }
-                let changes = vec![
-                    RunChange::Attempt {
-                        node_id: self.node_id,
-                        claim: self.claim.clone(),
-                    },
-                    RunChange::State {
-                        state: RunState::Planning,
-                        error: None,
-                    },
-                ];
-                self.step = PrepareStep::Begin;
-                Ok(Next::Call(change_call(self.spec.run_id, changes)))
-            }
-            PrepareStep::Begin => {
-                let record = changed(result)?;
-                let read = GetVersionOperation::new(
-                    &creator_auth(&record),
-                    record.workflow_id,
-                    record.version,
-                )
-                .with_files();
-                self.record = Some(record);
-                self.step = PrepareStep::Version;
-                Ok(Next::Call(IoCall::child(read)))
-            }
+            PrepareStep::Run => self.begin_attempt(result),
+            PrepareStep::Begin => self.read_version(result),
             PrepareStep::Version => match result.child::<VersionView, CatalogError>()? {
                 Ok(view) => self.versioned(view),
                 Err(CatalogError::NotFound | CatalogError::Forbidden) => {
@@ -534,30 +655,7 @@ impl Operation for PrepareRunOperation {
                 }
                 Err(error) => Err(error),
             },
-            PrepareStep::Tools(view) => {
-                let tools: Vec<ToolRecord> = scan_answer(result)?
-                    .into_iter()
-                    .map(|(_, tool)| tool)
-                    .collect();
-                let tools = filter_tools(self.record()?, tools);
-                let (catalog_tools, tool_files) = catalog_tools(&tools)?;
-                let text = view.version.uwe_yaml.clone().or_else(|| {
-                    (view.files.as_ref())
-                        .and_then(|files| {
-                            files.files.iter().find(|file| file.path == COMPOSED_ENTRY)
-                        })
-                        .map(|file| String::from_utf8_lossy(&file.content).into_owned())
-                });
-                let Some(uwe_yaml) = text else {
-                    return self.fail("the composed workflow has no .uwe.yaml text".into());
-                };
-                self.step = PrepareStep::Lower(view);
-                Ok(Next::Call(preflight_call(PreflightKind::LowerComposed {
-                    uwe_yaml,
-                    catalog_tools,
-                    tool_files,
-                })?))
-            }
+            PrepareStep::Tools(view) => self.lower_composed(view, result),
             PrepareStep::Lower(view) => match preflight_answer(result)? {
                 Ok(PreflightResult::LowerComposed(lowering)) => self.lowered(*view, lowering),
                 Ok(_) => Err(crate::workflows::unexpected(
@@ -570,87 +668,26 @@ impl Operation for PrepareRunOperation {
                 let lineage = pages_answer(result)?;
                 self.own_log(*start, lineage)
             }
-            PrepareStep::Log(parts) => {
-                let (start, mut pages) = *parts;
-                let own = pages_answer(result)?;
-                let resume = self.resume_of(&pages, &own);
-                pages.extend(own);
-                let session = session_name(self.spec.run_id);
-                self.step = PrepareStep::Open(Box::new((start, pages, resume)));
-                Ok(Next::Call(workflow_call(WorkflowEffect::Open {
-                    session,
-                    mode: CoordinatorMode::Run,
-                    run_id: self.spec.run_id.to_string(),
-                    claim_token_digest: self.claim.clone(),
-                })))
+            PrepareStep::Log { start, lineage } => self.open_session(start, lineage, result),
+            PrepareStep::Open {
+                start,
+                pages,
+                resume,
+            } => {
+                session_opened(result)?;
+                self.replay_log(start, replay_chunks(&pages).into(), resume)
             }
-            PrepareStep::Open(parts) => {
-                match workflow_answer(result)? {
-                    WorkflowAnswer::Opened(Ok(())) => {}
-                    WorkflowAnswer::Opened(Err(error)) => {
-                        return Err(CatalogError::Coordinator(error));
-                    }
-                    _ => return Err(crate::workflows::unexpected("WorkflowAnswer::Opened")),
-                }
-                let (start, pages, resume) = *parts;
-                let chunks = replay_chunks(&pages);
-                if !chunks.is_empty() {
-                    let mut queue: std::collections::VecDeque<_> = chunks.into();
-                    let first = queue.pop_front().unwrap_or_default();
-                    self.step = PrepareStep::Replay(Box::new((start, queue, resume)));
-                    return Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-                        session: session_name(self.spec.run_id),
-                        message: HostToCoordinator::RunReplayPages { pages: first },
-                    })));
-                }
-                let payload = self.payload(start, Vec::new(), resume)?;
-                self.step = PrepareStep::Send;
-                Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-                    session: session_name(self.spec.run_id),
-                    message: HostToCoordinator::RunStart(payload),
-                })))
-            }
-            PrepareStep::Replay(parts) => {
-                match workflow_answer(result)? {
-                    WorkflowAnswer::Sent(Ok(())) => {}
-                    WorkflowAnswer::Sent(Err(error)) => {
-                        return Err(CatalogError::Coordinator(error));
-                    }
-                    _ => return Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
-                }
-                let (start, mut queue, resume) = *parts;
-                if let Some(next_chunk) = queue.pop_front() {
-                    self.step = PrepareStep::Replay(Box::new((start, queue, resume)));
-                    return Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-                        session: session_name(self.spec.run_id),
-                        message: HostToCoordinator::RunReplayPages { pages: next_chunk },
-                    })));
-                }
-                let payload = self.payload(start, Vec::new(), resume)?;
-                self.step = PrepareStep::Send;
-                Ok(Next::Call(workflow_call(WorkflowEffect::Send {
-                    session: session_name(self.spec.run_id),
-                    message: HostToCoordinator::RunStart(payload),
-                })))
+            PrepareStep::Replay {
+                start,
+                queue,
+                resume,
+            } => {
+                message_sent(result)?;
+                self.replay_log(start, queue, resume)
             }
             PrepareStep::Send => {
-                match workflow_answer(result)? {
-                    WorkflowAnswer::Sent(Ok(())) => {}
-                    WorkflowAnswer::Sent(Err(error)) => {
-                        return Err(CatalogError::Coordinator(error));
-                    }
-                    _ => return Err(crate::workflows::unexpected("WorkflowAnswer::Sent")),
-                }
-                let mut changes = Vec::new();
-                if !self.used_tools.is_empty() {
-                    changes.push(RunChange::Tools(std::mem::take(&mut self.used_tools)));
-                }
-                changes.push(RunChange::State {
-                    state: RunState::Running,
-                    error: None,
-                });
-                self.step = PrepareStep::Running;
-                Ok(Next::Call(change_call(self.spec.run_id, changes)))
+                message_sent(result)?;
+                self.mark_running()
             }
             PrepareStep::Running => {
                 let record = changed(result)?;
