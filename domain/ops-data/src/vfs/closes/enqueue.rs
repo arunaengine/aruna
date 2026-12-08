@@ -84,7 +84,151 @@ impl EnqueueCloseOperation {
             failure: None,
         }
     }
+}
 
+impl EnqueueCloseOperation {
+    /// Syncs an existing row, or stamps the boot generation and takes a permit.
+    fn check_existing(&mut self, result: IoResult) -> EnqueueTurn {
+        let [existing, boot] = aruna_core::rows::values::<2>(result)?;
+        if existing.is_some() {
+            // Always sync before acknowledging an existing row whose prior sync may have
+            // failed, so handoff never releases handle ownership prematurely.
+            self.inserted = false;
+            return self.call(EnqueueStep::Sync, IoCall::Sync);
+        }
+        let boot = record_of::<VfsBootState>(boot.as_ref())?.unwrap_or_default();
+        self.record.boot_generation = boot.boot_generation;
+        if self.record.sealed_checkpoint.is_none() {
+            let scope = self.record.scope.clone();
+            return self.call(
+                EnqueueStep::Permit,
+                vfs_call(VfsEffect::AcquirePermit { scope }),
+            );
+        }
+        self.insert_record()
+    }
+
+    /// Looks up the live instance once the permit is held.
+    fn lookup_instance(&mut self, result: IoResult) -> EnqueueTurn {
+        match self.held.permit_taken(result) {
+            Ok(()) => {
+                let lookup = LookupInstanceOperation::new(
+                    self.record.scope.clone(),
+                    InstanceTarget::Instance(self.record.instance_id),
+                );
+                self.call(EnqueueStep::LookupInstance, IoCall::child(lookup))
+            }
+            Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refreshes the record from the live instance and seals a dirty overlay first.
+    fn refresh_record(&mut self, result: IoResult) -> EnqueueTurn {
+        match result.child::<Option<InstanceSummary>, VfsError>()? {
+            Ok(Some(summary)) => {
+                if summary.instance_id != self.record.instance_id {
+                    return Err(VfsError::Conflict);
+                }
+                self.record.key = summary.key.clone();
+                self.record.identity = summary.identity.clone();
+                self.record.delete_pending = summary.delete_pending;
+                self.record.disposition_owner = summary
+                    .delete_pending
+                    .then(|| summary.disposition_owner.clone())
+                    .flatten();
+                if !should_seal(self.record.write, self.record.delete_on_close, &summary) {
+                    return self.insert_record();
+                }
+                let base = stage_base_of(&summary, self.record.version_id)?;
+                if let Some(stage_id) = summary.stage_id
+                    && summary.sealed_edit == Some(summary.edit_generation)
+                {
+                    self.record.sealed_checkpoint = Some(SealedClose {
+                        stage_id,
+                        generation: summary.generation,
+                        logical_size: summary.logical_size,
+                        base,
+                        handle_id: summary.handle_id,
+                    });
+                    return self.insert_record();
+                }
+                let (stage_id, generation) = match summary.stage_id {
+                    Some(existing) => (existing, summary.generation.saturating_add(1)),
+                    None => (self.ids.mint(self.now_ms), 1),
+                };
+                self.publish_base = Some(base);
+                self.summary = Some(summary);
+                self.draft = Some((
+                    self.record.scope.clone(),
+                    self.record.instance_id,
+                    stage_id,
+                    generation,
+                ));
+                let begin = VfsEffect::BeginCheckpoint {
+                    scope: self.record.scope.clone(),
+                    instance_id: self.record.instance_id,
+                    stage_id,
+                    generation,
+                    group_id: self.record.group_id,
+                };
+                self.call(EnqueueStep::BeginDraft, vfs_call(begin))
+            }
+            Ok(None) | Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Plans the base ranges the draft is missing and authorizes reading them.
+    fn plan_draft(&mut self, result: IoResult) -> EnqueueTurn {
+        match vfs_event(result) {
+            Ok(VfsEvent::CheckpointPlan { missing_base, .. }) => {
+                self.pending_base = chunked(&missing_base);
+                if self.pending_base.is_empty() {
+                    return self.step_draft();
+                }
+                let Some(StageBase::Committed { version_id, .. }) = self.publish_base else {
+                    return self.fail_or_cleanup(VfsError::CorruptStage);
+                };
+                let Some(summary) = self.summary.as_ref() else {
+                    return self.fail_or_cleanup(VfsError::Conflict);
+                };
+                let context = smb_context(self.serving, &self.record, self.now_ms);
+                let mut request = VfsRequest::new(
+                    VfsAccess::Get,
+                    &self.record.scope.bucket,
+                    Some(&summary.key),
+                );
+                request.version_id = Some(version_id);
+                self.call(
+                    EnqueueStep::AuthorizeBase,
+                    authorize_call(&context, request),
+                )
+            }
+            Ok(other) => {
+                self.draft = None;
+                Err(unexpected(&other))
+            }
+            Err(error) => {
+                self.draft = None;
+                Err(error)
+            }
+        }
+    }
+
+    /// Keeps the grant to read the committed base and continues the draft.
+    fn grant_base(&mut self, result: IoResult) -> EnqueueTurn {
+        match grant_of(result) {
+            Ok(grant) => {
+                self.base_grant = Some(grant);
+                self.step_draft()
+            }
+            Err(error) => self.fail_or_cleanup(error),
+        }
+    }
+}
+
+impl EnqueueCloseOperation {
     fn call(&mut self, step: EnqueueStep, call: IoCall) -> EnqueueTurn {
         self.step = step;
         Ok(Next::Call(call))
@@ -153,130 +297,11 @@ impl Operation for EnqueueCloseOperation {
 
     fn next(&mut self, result: IoResult) -> EnqueueTurn {
         match self.step {
-            EnqueueStep::ReadBoot => {
-                let [existing, boot] = aruna_core::rows::values::<2>(result)?;
-                if existing.is_some() {
-                    // Always sync before acknowledging an existing row whose prior sync may have
-                    // failed, so handoff never releases handle ownership prematurely.
-                    self.inserted = false;
-                    return self.call(EnqueueStep::Sync, IoCall::Sync);
-                }
-                let boot = record_of::<VfsBootState>(boot.as_ref())?.unwrap_or_default();
-                self.record.boot_generation = boot.boot_generation;
-                if self.record.sealed_checkpoint.is_none() {
-                    let scope = self.record.scope.clone();
-                    return self.call(
-                        EnqueueStep::Permit,
-                        vfs_call(VfsEffect::AcquirePermit { scope }),
-                    );
-                }
-                self.insert_record()
-            }
-            EnqueueStep::Permit => match self.held.permit_taken(result) {
-                Ok(()) => {
-                    let lookup = LookupInstanceOperation::new(
-                        self.record.scope.clone(),
-                        InstanceTarget::Instance(self.record.instance_id),
-                    );
-                    self.call(EnqueueStep::LookupInstance, IoCall::child(lookup))
-                }
-                Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
-                Err(error) => Err(error),
-            },
-            EnqueueStep::LookupInstance => {
-                match result.child::<Option<InstanceSummary>, VfsError>()? {
-                    Ok(Some(summary)) => {
-                        if summary.instance_id != self.record.instance_id {
-                            return Err(VfsError::Conflict);
-                        }
-                        self.record.key = summary.key.clone();
-                        self.record.identity = summary.identity.clone();
-                        self.record.delete_pending = summary.delete_pending;
-                        self.record.disposition_owner = summary
-                            .delete_pending
-                            .then(|| summary.disposition_owner.clone())
-                            .flatten();
-                        if !should_seal(self.record.write, self.record.delete_on_close, &summary) {
-                            return self.insert_record();
-                        }
-                        let base = stage_base_of(&summary, self.record.version_id)?;
-                        if let Some(stage_id) = summary.stage_id
-                            && summary.sealed_edit == Some(summary.edit_generation)
-                        {
-                            self.record.sealed_checkpoint = Some(SealedClose {
-                                stage_id,
-                                generation: summary.generation,
-                                logical_size: summary.logical_size,
-                                base,
-                                handle_id: summary.handle_id,
-                            });
-                            return self.insert_record();
-                        }
-                        let (stage_id, generation) = match summary.stage_id {
-                            Some(existing) => (existing, summary.generation.saturating_add(1)),
-                            None => (self.ids.mint(self.now_ms), 1),
-                        };
-                        self.publish_base = Some(base);
-                        self.summary = Some(summary);
-                        self.draft = Some((
-                            self.record.scope.clone(),
-                            self.record.instance_id,
-                            stage_id,
-                            generation,
-                        ));
-                        let begin = VfsEffect::BeginCheckpoint {
-                            scope: self.record.scope.clone(),
-                            instance_id: self.record.instance_id,
-                            stage_id,
-                            generation,
-                            group_id: self.record.group_id,
-                        };
-                        self.call(EnqueueStep::BeginDraft, vfs_call(begin))
-                    }
-                    Ok(None) | Err(VfsError::Vfs(VfsFailure::Unconfigured)) => self.insert_record(),
-                    Err(error) => Err(error),
-                }
-            }
-            EnqueueStep::BeginDraft => match vfs_event(result) {
-                Ok(VfsEvent::CheckpointPlan { missing_base, .. }) => {
-                    self.pending_base = chunked(&missing_base);
-                    if self.pending_base.is_empty() {
-                        return self.step_draft();
-                    }
-                    let Some(StageBase::Committed { version_id, .. }) = self.publish_base else {
-                        return self.fail_or_cleanup(VfsError::CorruptStage);
-                    };
-                    let Some(summary) = self.summary.as_ref() else {
-                        return self.fail_or_cleanup(VfsError::Conflict);
-                    };
-                    let context = smb_context(self.serving, &self.record, self.now_ms);
-                    let mut request = VfsRequest::new(
-                        VfsAccess::Get,
-                        &self.record.scope.bucket,
-                        Some(&summary.key),
-                    );
-                    request.version_id = Some(version_id);
-                    self.call(
-                        EnqueueStep::AuthorizeBase,
-                        authorize_call(&context, request),
-                    )
-                }
-                Ok(other) => {
-                    self.draft = None;
-                    Err(unexpected(&other))
-                }
-                Err(error) => {
-                    self.draft = None;
-                    Err(error)
-                }
-            },
-            EnqueueStep::AuthorizeBase => match grant_of(result) {
-                Ok(grant) => {
-                    self.base_grant = Some(grant);
-                    self.step_draft()
-                }
-                Err(error) => self.fail_or_cleanup(error),
-            },
+            EnqueueStep::ReadBoot => self.check_existing(result),
+            EnqueueStep::Permit => self.lookup_instance(result),
+            EnqueueStep::LookupInstance => self.refresh_record(result),
+            EnqueueStep::BeginDraft => self.plan_draft(result),
+            EnqueueStep::AuthorizeBase => self.grant_base(result),
             EnqueueStep::ReadBase => {
                 let Some(range) = self.pending_base.first().copied() else {
                     return self.fail_or_cleanup(VfsError::Conflict);
