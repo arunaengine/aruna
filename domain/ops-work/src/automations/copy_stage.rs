@@ -38,36 +38,6 @@ use super::{AutomationError, allowed, authorize_path, automation_auth_for};
 use crate::plugins::intents::{Begun, begin_in, row_key_in, settled_row_in, unknown_row_in};
 use crate::plugins::rows::{StoreError, delete_call};
 
-pub(crate) fn stage_intent_id(firing_id: Ulid, stage: &str) -> Ulid {
-    let mut h = blake3::Hasher::new();
-    h.update(&firing_id.to_bytes());
-    h.update(stage.as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&h.finalize().as_bytes()[..16]);
-    Ulid::from_bytes(bytes)
-}
-
-pub(crate) fn call_intent(ordinal: u32, parts: &[&[u8]]) -> CallIntent {
-    let mut h = blake3::Hasher::new();
-    h.update(&ordinal.to_be_bytes());
-    for part in parts {
-        h.update(&(part.len() as u64).to_be_bytes());
-        h.update(part);
-    }
-    CallIntent {
-        ordinal,
-        digest: *h.finalize().as_bytes(),
-    }
-}
-
-/// Source length matching `CopyJobOperation`: local blob size or reference observation size.
-pub(super) fn source_length(head: &HeadObjectResult) -> Option<u64> {
-    head.location
-        .as_ref()
-        .map(|l| l.blob_size)
-        .or_else(|| head.source_metadata.as_ref().map(|m| m.content_length))
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StageOutcome {
     Progress(CopiedFile),
@@ -76,95 +46,6 @@ pub enum StageOutcome {
     Notified(u32),
     Failed(String),
     NeedsAttention(String, Option<CopiedFile>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CopyItem {
-    ordinal: u32,
-    src_bucket: String,
-    src_key: String,
-    src_ver: Ulid,
-    digest: Option<String>,
-}
-
-fn collect_sources(firing: &Firing, from: &str, filter: Option<&str>) -> Vec<CopyItem> {
-    let Some(stage) = firing.stages.iter().find(|s| s.name == from) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
-    if !stage.receipt.copied.is_empty() {
-        for (i, file) in stage.receipt.copied.iter().enumerate() {
-            let name = file.dest_key.rsplit('/').next().unwrap_or(&file.dest_key);
-            if filter.is_none_or(|p| glob_match(p, name)) {
-                items.push(CopyItem {
-                    ordinal: i as u32,
-                    src_bucket: file.dest_bucket.clone(),
-                    src_key: file.dest_key.clone(),
-                    src_ver: file.dest_version,
-                    digest: None,
-                });
-            }
-        }
-        return items;
-    }
-    for (i, file) in stage.receipt.outputs.iter().enumerate() {
-        let (Some(bucket), Some(key), Some(ver)) = (
-            file.bucket.as_ref(),
-            file.key.as_ref(),
-            file.version_id
-                .as_deref()
-                .and_then(|v| Ulid::from_string(v).ok()),
-        ) else {
-            continue;
-        };
-        let name = key.rsplit('/').next().unwrap_or(key);
-        if filter.is_none_or(|p| glob_match(p, &file.name) || glob_match(p, name)) {
-            items.push(CopyItem {
-                ordinal: i as u32,
-                src_bucket: bucket.clone(),
-                src_key: key.clone(),
-                src_ver: ver,
-                digest: file.digest.clone(),
-            });
-        }
-    }
-    items
-}
-
-pub(super) fn source_count(firing: &Firing, from: &str, filter: Option<&str>) -> usize {
-    collect_sources(firing, from, filter).len()
-}
-
-#[derive(Debug, PartialEq)]
-enum CopyStep {
-    Begin,
-    ReadPlan(String),
-    SourceBucket,
-    DestBucket,
-    Head,
-    AuthSource {
-        target: CopyTarget,
-        dest_path: String,
-    },
-    AuthDest(CopyTarget),
-    Config(CopyTarget),
-    Count(CopyTarget),
-    WritePlan(Box<CopiedFile>),
-    Copy(Box<CopiedFile>),
-    Settle(Box<CopiedFile>),
-    CleanPlan(Box<CopiedFile>),
-    Drop(String),
-    MarkUnknown {
-        reason: String,
-        planned: Box<CopiedFile>,
-    },
-}
-
-/// Destination key expanded from the template and the source length in bytes.
-#[derive(Debug, PartialEq)]
-struct CopyTarget {
-    dest_key: String,
-    bytes: u64,
 }
 
 /// Copies the next uncommitted file of a `copy` stage with intent-first durability, bucket owner
@@ -188,6 +69,77 @@ pub struct CopyStageOp {
     ids: IdMint,
     now_ms: u64,
     step: CopyStep,
+}
+
+impl Operation for CopyStageOp {
+    type Output = StageOutcome;
+    type Error = AutomationError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, seed: u128) {
+        self.ids = IdMint::new(seed);
+    }
+
+    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
+        let Some(item) = &self.item else {
+            return Ok(Next::Done(StageOutcome::CopiedAll));
+        };
+        let auth = automation_auth_for(&self.auto, &self.spec, self.local.1)
+            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
+        self.auth = Some(auth);
+        let intent = call_intent(
+            item.ordinal,
+            &[
+                item.src_bucket.as_bytes(),
+                item.src_key.as_bytes(),
+                &item.src_ver.to_bytes(),
+                self.dest_bucket.as_bytes(),
+                self.dest_template.as_bytes(),
+            ],
+        );
+        self.intent = Some(intent.clone());
+        let begin = begin_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent);
+        Ok(Next::Call(IoCall::child(begin)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
+        let item = self.item.clone().ok_or(IoError::Unfinished)?;
+        let intent = self.intent.clone().ok_or(IoError::Unfinished)?;
+        match std::mem::replace(&mut self.step, CopyStep::Begin) {
+            CopyStep::Begin => self.intent_begun(result, item),
+            CopyStep::ReadPlan(reason) => Self::plan_read(result, reason),
+            CopyStep::SourceBucket => self.source_bucket_read(result, &intent),
+            CopyStep::DestBucket => self.dest_bucket_read(result, item, &intent),
+            CopyStep::Head => self.source_checked(result, &item, &intent),
+            CopyStep::AuthSource { target, dest_path } => {
+                self.read_authorized(result, target, &dest_path, &intent)
+            }
+            CopyStep::AuthDest(target) => self.write_authorized(result, target, &intent),
+            CopyStep::Config(target) => self.config_read(result, target, &intent),
+            CopyStep::Count(target) => self.usage_counted(result, item, target, &intent),
+            CopyStep::WritePlan(planned) => self.plan_written(result, item, planned),
+            CopyStep::Copy(planned) => self.copy_finished(result, planned, &intent),
+            CopyStep::Settle(copied) => self.intent_settled(result, item.ordinal, copied),
+            CopyStep::CleanPlan(copied) => {
+                result.done()?;
+                Ok(Next::Done(StageOutcome::Progress(*copied)))
+            }
+            CopyStep::Drop(msg) => {
+                result.done()?;
+                Ok(Next::Done(StageOutcome::Failed(msg)))
+            }
+            CopyStep::MarkUnknown { reason, planned } => {
+                result.done()?;
+                Ok(Next::Done(StageOutcome::NeedsAttention(
+                    reason,
+                    Some(*planned),
+                )))
+            }
+        }
+    }
 }
 
 impl CopyStageOp {
@@ -594,73 +546,121 @@ impl CopyStageOp {
     }
 }
 
-impl Operation for CopyStageOp {
-    type Output = StageOutcome;
-    type Error = AutomationError;
+#[derive(Debug, PartialEq)]
+enum CopyStep {
+    Begin,
+    ReadPlan(String),
+    SourceBucket,
+    DestBucket,
+    Head,
+    AuthSource {
+        target: CopyTarget,
+        dest_path: String,
+    },
+    AuthDest(CopyTarget),
+    Config(CopyTarget),
+    Count(CopyTarget),
+    WritePlan(Box<CopiedFile>),
+    Copy(Box<CopiedFile>),
+    Settle(Box<CopiedFile>),
+    CleanPlan(Box<CopiedFile>),
+    Drop(String),
+    MarkUnknown {
+        reason: String,
+        planned: Box<CopiedFile>,
+    },
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
+/// Destination key expanded from the template and the source length in bytes.
+#[derive(Debug, PartialEq)]
+struct CopyTarget {
+    dest_key: String,
+    bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CopyItem {
+    ordinal: u32,
+    src_bucket: String,
+    src_key: String,
+    src_ver: Ulid,
+    digest: Option<String>,
+}
+
+pub(crate) fn stage_intent_id(firing_id: Ulid, stage: &str) -> Ulid {
+    let mut h = blake3::Hasher::new();
+    h.update(&firing_id.to_bytes());
+    h.update(stage.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    Ulid::from_bytes(bytes)
+}
+
+pub(crate) fn call_intent(ordinal: u32, parts: &[&[u8]]) -> CallIntent {
+    let mut h = blake3::Hasher::new();
+    h.update(&ordinal.to_be_bytes());
+    for part in parts {
+        h.update(&(part.len() as u64).to_be_bytes());
+        h.update(part);
     }
-
-    fn seed(&mut self, seed: u128) {
-        self.ids = IdMint::new(seed);
+    CallIntent {
+        ordinal,
+        digest: *h.finalize().as_bytes(),
     }
+}
 
-    fn first(&mut self) -> Result<Next<StageOutcome>, AutomationError> {
-        let Some(item) = &self.item else {
-            return Ok(Next::Done(StageOutcome::CopiedAll));
-        };
-        let auth = automation_auth_for(&self.auto, &self.spec, self.local.1)
-            .ok_or_else(|| AutomationError::Conflict("automation has no active account".into()))?;
-        self.auth = Some(auth);
-        let intent = call_intent(
-            item.ordinal,
-            &[
-                item.src_bucket.as_bytes(),
-                item.src_key.as_bytes(),
-                &item.src_ver.to_bytes(),
-                self.dest_bucket.as_bytes(),
-                self.dest_template.as_bytes(),
-            ],
-        );
-        self.intent = Some(intent.clone());
-        let begin = begin_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent);
-        Ok(Next::Call(IoCall::child(begin)))
-    }
+/// Source length matching `CopyJobOperation`: local blob size or reference observation size.
+pub(super) fn source_length(head: &HeadObjectResult) -> Option<u64> {
+    head.location
+        .as_ref()
+        .map(|l| l.blob_size)
+        .or_else(|| head.source_metadata.as_ref().map(|m| m.content_length))
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<StageOutcome>, AutomationError> {
-        let item = self.item.clone().ok_or(IoError::Unfinished)?;
-        let intent = self.intent.clone().ok_or(IoError::Unfinished)?;
-        match std::mem::replace(&mut self.step, CopyStep::Begin) {
-            CopyStep::Begin => self.intent_begun(result, item),
-            CopyStep::ReadPlan(reason) => Self::plan_read(result, reason),
-            CopyStep::SourceBucket => self.source_bucket_read(result, &intent),
-            CopyStep::DestBucket => self.dest_bucket_read(result, item, &intent),
-            CopyStep::Head => self.source_checked(result, &item, &intent),
-            CopyStep::AuthSource { target, dest_path } => {
-                self.read_authorized(result, target, &dest_path, &intent)
-            }
-            CopyStep::AuthDest(target) => self.write_authorized(result, target, &intent),
-            CopyStep::Config(target) => self.config_read(result, target, &intent),
-            CopyStep::Count(target) => self.usage_counted(result, item, target, &intent),
-            CopyStep::WritePlan(planned) => self.plan_written(result, item, planned),
-            CopyStep::Copy(planned) => self.copy_finished(result, planned, &intent),
-            CopyStep::Settle(copied) => self.intent_settled(result, item.ordinal, copied),
-            CopyStep::CleanPlan(copied) => {
-                result.done()?;
-                Ok(Next::Done(StageOutcome::Progress(*copied)))
-            }
-            CopyStep::Drop(msg) => {
-                result.done()?;
-                Ok(Next::Done(StageOutcome::Failed(msg)))
-            }
-            CopyStep::MarkUnknown { reason, planned } => {
-                result.done()?;
-                Ok(Next::Done(StageOutcome::NeedsAttention(
-                    reason,
-                    Some(*planned),
-                )))
+pub(super) fn source_count(firing: &Firing, from: &str, filter: Option<&str>) -> usize {
+    collect_sources(firing, from, filter).len()
+}
+
+fn collect_sources(firing: &Firing, from: &str, filter: Option<&str>) -> Vec<CopyItem> {
+    let Some(stage) = firing.stages.iter().find(|s| s.name == from) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    if !stage.receipt.copied.is_empty() {
+        for (i, file) in stage.receipt.copied.iter().enumerate() {
+            let name = file.dest_key.rsplit('/').next().unwrap_or(&file.dest_key);
+            if filter.is_none_or(|p| glob_match(p, name)) {
+                items.push(CopyItem {
+                    ordinal: i as u32,
+                    src_bucket: file.dest_bucket.clone(),
+                    src_key: file.dest_key.clone(),
+                    src_ver: file.dest_version,
+                    digest: None,
+                });
             }
         }
+        return items;
     }
+    for (i, file) in stage.receipt.outputs.iter().enumerate() {
+        let (Some(bucket), Some(key), Some(ver)) = (
+            file.bucket.as_ref(),
+            file.key.as_ref(),
+            file.version_id
+                .as_deref()
+                .and_then(|v| Ulid::from_string(v).ok()),
+        ) else {
+            continue;
+        };
+        let name = key.rsplit('/').next().unwrap_or(key);
+        if filter.is_none_or(|p| glob_match(p, &file.name) || glob_match(p, name)) {
+            items.push(CopyItem {
+                ordinal: i as u32,
+                src_bucket: bucket.clone(),
+                src_key: key.clone(),
+                src_ver: ver,
+                digest: file.digest.clone(),
+            });
+        }
+    }
+    items
 }
