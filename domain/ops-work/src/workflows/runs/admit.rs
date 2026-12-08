@@ -1574,15 +1574,6 @@ pub(crate) enum ReconciledRun {
     Deferred,
 }
 
-#[derive(Debug, PartialEq)]
-enum ReconcileStep {
-    ReadRun,
-    LookupDedup(Box<WorkflowRunRecord>),
-    SubmitJob(Box<WorkflowRunRecord>),
-    Attach,
-    Rollback,
-}
-
 /// Loads a recovered run and reconciles a missing `parent_job_id` through its `workflow-run/{id}`
 /// job deduplication key before a caller adopts or cancels it.
 #[derive(Debug, PartialEq)]
@@ -1628,119 +1619,9 @@ impl Operation for ReconcileRunOperation {
 
     fn next(&mut self, result: IoResult) -> Result<Next<ReconciledRun>, CatalogError> {
         match std::mem::replace(&mut self.step, ReconcileStep::ReadRun) {
-            ReconcileStep::ReadRun => {
-                let Some(record) = super::run_answer(result)? else {
-                    return Ok(Next::Done(ReconciledRun::Missing(self.run_id)));
-                };
-                if record.state.is_terminal() {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: true,
-                    }));
-                }
-                if record.parent_job_id.is_some() || record.node_id != self.local.0 {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: false,
-                    }));
-                }
-                let dedup = run_job_dedup(&record);
-                let find = DedupJobOperation::new(record.created_by, &dedup);
-                self.step = ReconcileStep::LookupDedup(Box::new(record));
-                Ok(Next::Call(IoCall::child(find)))
-            }
-            ReconcileStep::LookupDedup(record) => {
-                let found = match result.child::<Option<(
-                    aruna_core::structs::execution::job::identity::JobId,
-                    [u8; 32],
-                )>, SubmitJobError>()?
-                {
-                    Ok(found) => found,
-                    Err(
-                        SubmitJobError::Storage(_)
-                        | SubmitJobError::PlacementUnavailable(_)
-                        | SubmitJobError::ClockHealth(_)
-                        | SubmitJobError::RangeMoving(_),
-                    ) => return Ok(Next::Done(ReconciledRun::Deferred)),
-                    Err(err) => return Err(CatalogError::Storage(err.to_string())),
-                };
-                if let Some((job_id, _)) = found {
-                    self.step = ReconcileStep::Attach;
-                    return Ok(Next::Call(change_call(
-                        record.run_id,
-                        vec![RunChange::Job(job_id)],
-                    )));
-                }
-                let never_started = record.attempts == 0
-                    && record.started_at_ms.is_none()
-                    && record.steps.is_empty();
-                if record.state == RunState::Cancelling && never_started {
-                    self.step = ReconcileStep::Attach;
-                    let change = RunChange::State {
-                        state: RunState::Cancelled,
-                        error: Some("cancelled before it started".into()),
-                    };
-                    return Ok(Next::Call(change_call(record.run_id, vec![change])));
-                }
-                if record.state != RunState::Queued {
-                    return Ok(Next::Done(ReconciledRun::Ready {
-                        run_id: record.run_id,
-                        terminal: false,
-                    }));
-                }
-                if self.cancelling {
-                    self.step = ReconcileStep::Attach;
-                    let change = RunChange::State {
-                        state: RunState::Cancelled,
-                        error: Some("cancelled before it started".into()),
-                    };
-                    return Ok(Next::Call(change_call(record.run_id, vec![change])));
-                }
-                let spec = run_job_spec(&record, self.local.0, self.now_ms);
-                let serving = (!record.local_only).then_some(self.local);
-                let submit = SubmitLocalOperation::new(spec, self.local.1, serving);
-                self.step = ReconcileStep::SubmitJob(record);
-                Ok(Next::Call(IoCall::child(submit)))
-            }
-            ReconcileStep::SubmitJob(record) => {
-                match result.child::<SubmitJobResult, SubmitJobError>()? {
-                    Ok(submitted) => {
-                        self.step = ReconcileStep::Attach;
-                        Ok(Next::Call(change_call(
-                            record.run_id,
-                            vec![RunChange::Job(submitted.job_id)],
-                        )))
-                    }
-                    Err(SubmitJobError::ActiveJobLimit { .. }) => {
-                        let mut drops = vec![
-                            (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
-                            (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
-                        ];
-                        if let Some(index_key) = record.visitor_index_key() {
-                            drops.push((APPLETS_KEYSPACE, index_key));
-                        }
-                        if let Some(key) = self.idempotency_row.take() {
-                            drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
-                        }
-                        self.step = ReconcileStep::Rollback;
-                        Ok(Next::Call(IoCall::Delete(drops)))
-                    }
-                    Err(
-                        SubmitJobError::Storage(_)
-                        | SubmitJobError::PlacementUnavailable(_)
-                        | SubmitJobError::ClockHealth(_)
-                        | SubmitJobError::RangeMoving(_),
-                    ) => Ok(Next::Done(ReconciledRun::Deferred)),
-                    Err(err) => {
-                        let change = RunChange::State {
-                            state: RunState::Failed,
-                            error: Some(format!("the run could not be queued: {err}")),
-                        };
-                        self.step = ReconcileStep::Attach;
-                        Ok(Next::Call(change_call(record.run_id, vec![change])))
-                    }
-                }
-            }
+            ReconcileStep::ReadRun => self.check_run(result),
+            ReconcileStep::LookupDedup(record) => self.find_job(record, result),
+            ReconcileStep::SubmitJob(record) => self.attach_job(record, result),
             ReconcileStep::Attach => {
                 let record = changed(result)?;
                 Ok(Next::Done(ReconciledRun::Ready {
@@ -1754,4 +1635,144 @@ impl Operation for ReconcileRunOperation {
             }
         }
     }
+}
+
+impl ReconcileRunOperation {
+    /// Answers at once for a missing or ended run, one with its job and one another node
+    /// coordinates; else looks up its job by the deduplication key.
+    fn check_run(&mut self, result: IoResult) -> Result<Next<ReconciledRun>, CatalogError> {
+        let Some(record) = super::run_answer(result)? else {
+            return Ok(Next::Done(ReconciledRun::Missing(self.run_id)));
+        };
+        if record.state.is_terminal() {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: true,
+            }));
+        }
+        if record.parent_job_id.is_some() || record.node_id != self.local.0 {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: false,
+            }));
+        }
+        let dedup = run_job_dedup(&record);
+        let find = DedupJobOperation::new(record.created_by, &dedup);
+        self.step = ReconcileStep::LookupDedup(Box::new(record));
+        Ok(Next::Call(IoCall::child(find)))
+    }
+
+    /// Attaches the job its key found. Without one, a cancelling run that never started ends
+    /// cancelled; a queued run is cancelled for a cancelling caller or submitted again.
+    fn find_job(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        result: IoResult,
+    ) -> Result<Next<ReconciledRun>, CatalogError> {
+        let found = match result.child::<Option<(
+            aruna_core::structs::execution::job::identity::JobId,
+            [u8; 32],
+        )>, SubmitJobError>()?
+        {
+            Ok(found) => found,
+            Err(
+                SubmitJobError::Storage(_)
+                | SubmitJobError::PlacementUnavailable(_)
+                | SubmitJobError::ClockHealth(_)
+                | SubmitJobError::RangeMoving(_),
+            ) => return Ok(Next::Done(ReconciledRun::Deferred)),
+            Err(err) => return Err(CatalogError::Storage(err.to_string())),
+        };
+        if let Some((job_id, _)) = found {
+            self.step = ReconcileStep::Attach;
+            return Ok(Next::Call(change_call(
+                record.run_id,
+                vec![RunChange::Job(job_id)],
+            )));
+        }
+        let never_started =
+            record.attempts == 0 && record.started_at_ms.is_none() && record.steps.is_empty();
+        if record.state == RunState::Cancelling && never_started {
+            self.step = ReconcileStep::Attach;
+            let change = RunChange::State {
+                state: RunState::Cancelled,
+                error: Some("cancelled before it started".into()),
+            };
+            return Ok(Next::Call(change_call(record.run_id, vec![change])));
+        }
+        if record.state != RunState::Queued {
+            return Ok(Next::Done(ReconciledRun::Ready {
+                run_id: record.run_id,
+                terminal: false,
+            }));
+        }
+        if self.cancelling {
+            self.step = ReconcileStep::Attach;
+            let change = RunChange::State {
+                state: RunState::Cancelled,
+                error: Some("cancelled before it started".into()),
+            };
+            return Ok(Next::Call(change_call(record.run_id, vec![change])));
+        }
+        let spec = run_job_spec(&record, self.local.0, self.now_ms);
+        let serving = (!record.local_only).then_some(self.local);
+        let submit = SubmitLocalOperation::new(spec, self.local.1, serving);
+        self.step = ReconcileStep::SubmitJob(record);
+        Ok(Next::Call(IoCall::child(submit)))
+    }
+
+    /// Attaches the submitted job. A full active job limit deletes the run, a storage, placement,
+    /// clock or range move failure defers, and any other failure marks the run failed.
+    fn attach_job(
+        &mut self,
+        record: Box<WorkflowRunRecord>,
+        result: IoResult,
+    ) -> Result<Next<ReconciledRun>, CatalogError> {
+        match result.child::<SubmitJobResult, SubmitJobError>()? {
+            Ok(submitted) => {
+                self.step = ReconcileStep::Attach;
+                Ok(Next::Call(change_call(
+                    record.run_id,
+                    vec![RunChange::Job(submitted.job_id)],
+                )))
+            }
+            Err(SubmitJobError::ActiveJobLimit { .. }) => {
+                let mut drops = vec![
+                    (WORKFLOW_RUN_KEYSPACE, run_key(record.run_id)),
+                    (RUN_EVENT_KEYSPACE, event_key(record.run_id, 1)),
+                ];
+                if let Some(index_key) = record.visitor_index_key() {
+                    drops.push((APPLETS_KEYSPACE, index_key));
+                }
+                if let Some(key) = self.idempotency_row.take() {
+                    drops.push((RUN_IDEMPOTENCY_KEYSPACE, key));
+                }
+                self.step = ReconcileStep::Rollback;
+                Ok(Next::Call(IoCall::Delete(drops)))
+            }
+            Err(
+                SubmitJobError::Storage(_)
+                | SubmitJobError::PlacementUnavailable(_)
+                | SubmitJobError::ClockHealth(_)
+                | SubmitJobError::RangeMoving(_),
+            ) => Ok(Next::Done(ReconciledRun::Deferred)),
+            Err(err) => {
+                let change = RunChange::State {
+                    state: RunState::Failed,
+                    error: Some(format!("the run could not be queued: {err}")),
+                };
+                self.step = ReconcileStep::Attach;
+                Ok(Next::Call(change_call(record.run_id, vec![change])))
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum ReconcileStep {
+    ReadRun,
+    LookupDedup(Box<WorkflowRunRecord>),
+    SubmitJob(Box<WorkflowRunRecord>),
+    Attach,
+    Rollback,
 }
