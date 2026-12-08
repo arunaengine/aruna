@@ -2,6 +2,9 @@
 # Copyright (c) 2026 The Aruna Contributors
 # SPDX-License-Identifier: MIT or Apache-2.0
 
+# CI sets NODE_BINARIES=prebuilt to take both binaries from .prebuilt/ without the source tree.
+ARG NODE_BINARIES=compiled
+
 # iroh-doctor does not depend on this repository, so source changes keep this stage cached.
 FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS iroh
 # CI passes a cached build in .prebuilt/; the wildcards let the copy match nothing.
@@ -11,7 +14,7 @@ RUN [ -x /iroh/bin/iroh-doctor ] \
 
 # glibc, not musl: musl's `cmsghdr` is 4-byte aligned, so noq-udp's receive
 # timestamp decode trips its alignment assertion and aborts the process.
-FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS tools
 WORKDIR /build
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 # mold and clang back `.cargo/config.toml`, which only applies to the gnu target.
@@ -37,6 +40,8 @@ RUN mkdir -p /git-runtime/usr/bin /git-runtime/usr/lib/git-core \
            dir="$(realpath "$(dirname "$lib")")" \
            && mkdir -p "/git-runtime$dir" && cp -L "$lib" "/git-runtime$dir/"; \
          done
+
+FROM tools AS compiled
 # Stage the website build in .portal-embed, as the image helper does.
 # An absent staging directory produces a headless image; PORTAL_EMBED_DIR can override it.
 ARG PORTAL_EMBED_DIR=.portal-embed
@@ -51,10 +56,19 @@ RUN if [ -x .prebuilt/aruna ] && [ -x .prebuilt/aruna-doctor ]; then \
 # The runtime image has no shell, so copy the staged portal in the builder.
 RUN mkdir -p /portal ${PORTAL_EMBED_DIR} && cp -r ${PORTAL_EMBED_DIR}/. /portal/
 
+# WORKDIR creates /portal; the wildcard fills it only when .portal-embed exists.
+# Unlike the compiled stage, this one ignores PORTAL_EMBED_DIR.
+FROM scratch AS prebuilt
+WORKDIR /portal
+COPY .portal-embe[d] /portal/
+COPY .prebuilt/aruna .prebuilt/aruna-doctor /build/target/release/
+
+FROM ${NODE_BINARIES} AS builder
+
 FROM gcr.io/distroless/cc-debian13@sha256:ed7c407fd64eb0af9dddb9456b94cee188a40a7f53cf38c9836e1e9ae14fca02
 WORKDIR /run
-COPY --from=builder /git-runtime/ /
-COPY --from=builder /opt/arctrl/ /opt/arctrl/
+COPY --from=tools /git-runtime/ /
+COPY --from=tools /opt/arctrl/ /opt/arctrl/
 ENV PATH=/opt/arctrl/bin:/usr/bin:/bin
 COPY --from=builder /build/target/release/aruna .
 COPY --from=builder /build/target/release/aruna-doctor .
