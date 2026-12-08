@@ -1,0 +1,530 @@
+//! Tests that MCP metadata tools enforce authentication, scopes and document access.
+// Copyright (c) 2026 The Aruna Contributors
+// SPDX-License-Identifier: MIT or Apache-2.0
+
+use super::*;
+use crate::server::state::ServerState;
+use crate::tests::routes::{seed_group_docs, seed_realm_auth, test_state, test_storage, write_doc};
+use aruna_core::keyspaces::REALM_CONFIG_KEYSPACE;
+use aruna_core::metadata::api::CreateDocumentPayload;
+use aruna_core::structs::identity::auth::{Actor, NodeCapabilities, PathRestriction, Permission};
+use aruna_core::structs::identity::realm::{RealmConfigDocument, RealmId, RealmNodeKind};
+use aruna_ops_identity::realm::announce_presence::{
+    AnnouncePresenceConfig, AnnouncePresenceOperation,
+};
+use aruna_p2p::NetHandle;
+use aruna_p2p::config::{DiscoveryMethod, NetConfig, RelayMethod};
+use aruna_runner::driver::drive;
+use aruna_runner::testing::test_context;
+use aruna_scheduler::TaskHandle;
+use ed25519_dalek::SigningKey;
+use rmcp::handler::server::tool::Extension;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct Fixture {
+    _storage_dir: TempDir,
+    _metadata_dir: TempDir,
+    server: McpServer,
+    auth: AuthContext,
+    group_id: Ulid,
+}
+
+fn parts_with(auth: Option<AuthContext>) -> http::request::Parts {
+    let (mut parts, _) = http::Request::builder().body(()).unwrap().into_parts();
+    parts.extensions.insert(auth);
+    parts
+}
+
+fn error_body(result: CallToolResult) -> Value {
+    assert_eq!(result.is_error, Some(true));
+    result
+        .structured_content
+        .expect("a tool error carries the structured body")
+}
+
+fn denied_body(result: Result<rmcp::Json<JsonPayload>, CallToolResult>, message: &str) -> Value {
+    match result {
+        Err(error) => error_body(error),
+        Ok(_) => panic!("{message}"),
+    }
+}
+
+async fn fixture() -> Fixture {
+    let (storage_dir, storage_handle) = test_storage();
+    let metadata_dir = tempfile::tempdir().unwrap();
+    let realm_id = RealmId::from_bytes(
+        SigningKey::from_bytes(&[3u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let net = NetHandle::new(
+        NetConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            secret_key: Some(iroh::SecretKey::from_bytes(&[11u8; 32])),
+            realm_id,
+            discovery_method: DiscoveryMethod::None,
+            relay_method: RelayMethod::None,
+            ..NetConfig::default()
+        },
+        storage_handle.clone(),
+    )
+    .await
+    .unwrap();
+    let node_id = net.node_id();
+    let user_id = aruna_core::user::id::UserId::local(Ulid::from_parts(3, 3), realm_id);
+    let actor = Actor {
+        node_id,
+        user_id,
+        realm_id,
+    };
+    let graph_handle = aruna_rdf_graph::GraphHandle::open(
+        metadata_dir.path(),
+        node_id,
+        None,
+        None,
+        aruna_rdf_graph::GraphOptions::default(),
+    )
+    .unwrap();
+    storage_handle.install_metadata_indexes(metadata_dir.path());
+    let mut context = test_context(storage_handle);
+    context.net_handle = Some(net);
+    context.graph_handle = Some(graph_handle);
+    context.task_handle = Some(TaskHandle::new());
+    let driver_ctx = Arc::new(context);
+    let mut config = RealmConfigDocument::default_for_realm(realm_id, Vec::new());
+    config.seed_default_placement();
+    config.ensure_node(node_id, RealmNodeKind::Server);
+    config.seed_job_control(node_id, 0);
+    write_doc(
+        &driver_ctx,
+        REALM_CONFIG_KEYSPACE,
+        (*realm_id.as_bytes()).into(),
+        config.to_bytes(&actor).unwrap().into(),
+    )
+    .await;
+    drive(
+        AnnouncePresenceOperation::new(AnnouncePresenceConfig {
+            realm_id,
+            node_id,
+            schedule_refresh: false,
+        }),
+        driver_ctx.as_ref(),
+    )
+    .await
+    .unwrap();
+    let group_id = Ulid::from_parts(4, 4);
+    seed_group_docs(
+        &driver_ctx,
+        realm_id,
+        &actor,
+        group_id,
+        "mcp-group",
+        user_id,
+    )
+    .await;
+    seed_realm_auth(&driver_ctx, realm_id, &actor).await;
+
+    let state = test_state(
+        driver_ctx,
+        realm_id,
+        node_id,
+        NodeCapabilities::user_node(realm_id).unwrap(),
+    )
+    .await;
+    Fixture {
+        _storage_dir: storage_dir,
+        _metadata_dir: metadata_dir,
+        server: McpServer::new(Arc::new(state)),
+        auth: AuthContext {
+            user_id,
+            realm_id,
+            path_restrictions: None,
+            session: None,
+        },
+        group_id,
+    }
+}
+
+fn stranger(fixture: &Fixture) -> AuthContext {
+    AuthContext {
+        user_id: aruna_core::user::id::UserId::local(Ulid::from_parts(5, 5), fixture.auth.realm_id),
+        realm_id: fixture.auth.realm_id,
+        path_restrictions: None,
+        session: None,
+    }
+}
+
+async fn drain_metadata_background(state: &ServerState) {
+    let ctx = state.get_ctx();
+    let drained = aruna_test_harness::projection::drain_projection_queue(ctx.as_ref())
+        .await
+        .unwrap();
+    if drained.markers_examined == 0 {
+        aruna_test_harness::projection::replay_event_log(ctx.as_ref())
+            .await
+            .unwrap();
+    }
+    aruna_test_harness::metadata::process_materialization_batch(ctx.as_ref())
+        .await
+        .unwrap();
+    // A text search sees only committed index updates.
+    let graph = ctx.graph_handle.as_ref().unwrap();
+    graph.flush_search_updates().await.unwrap();
+}
+
+fn draft_crate(name: &str) -> Value {
+    json!({
+        "@context": "https://w3id.org/ro/crate/1.2/context",
+        "@graph": [
+            {
+                "@id": "ro-crate-metadata.json",
+                "@type": "CreativeWork",
+                "conformsTo": { "@id": "https://w3id.org/ro/crate/1.2" },
+                "about": { "@id": "./" }
+            },
+            {
+                "@id": "./",
+                "@type": "Dataset",
+                "name": name,
+                "description": "seeded through the shared metadata adapter",
+                "datePublished": "2026-01-01"
+            }
+        ]
+    })
+}
+
+async fn seed_document(fixture: &Fixture, path: &str) -> Ulid {
+    seed_visible(fixture, path, false).await
+}
+
+async fn seed_visible(fixture: &Fixture, path: &str, public: bool) -> Ulid {
+    let record = crate::metadata::run_create_metadata(
+        &fixture.server.state,
+        &fixture.auth,
+        crate::mcp::empty_extras("seed"),
+        None,
+        DocumentCreate {
+            group_id: fixture.group_id,
+            path: path.to_string(),
+            public,
+            payload: CreateDocumentPayload::RoCrate {
+                jsonld: serde_json::to_string(&draft_crate("MCP authorization fixture")).unwrap(),
+            },
+            commit_message: None,
+        },
+    )
+    .await
+    .expect("owner can seed a private document");
+    drain_metadata_background(&fixture.server.state).await;
+    record.document_id
+}
+
+#[tokio::test]
+async fn get_requires_authentication() {
+    let fixture = fixture().await;
+    let result = fixture
+        .server
+        .get_dataset(
+            Extension(parts_with(None)),
+            Parameters(IdInput {
+                id: Ulid::from_parts(6, 6).to_string(),
+            }),
+        )
+        .await;
+    let body = denied_body(result, "unauthenticated tool call must fail");
+    assert_eq!(body["code"], "Not authorized");
+}
+
+#[tokio::test]
+async fn get_denies_stranger() {
+    let fixture = fixture().await;
+    let document_id = seed_document(&fixture, "datasets/mcp-private").await;
+
+    let denied = fixture
+        .server
+        .get_dataset(
+            Extension(parts_with(Some(stranger(&fixture)))),
+            Parameters(IdInput {
+                id: document_id.to_string(),
+            }),
+        )
+        .await;
+    let body = denied_body(denied, "a stranger must not read the document");
+    assert_eq!(body["code"], "Forbidden");
+
+    let allowed = fixture
+        .server
+        .get_dataset(
+            Extension(parts_with(Some(fixture.auth.clone()))),
+            Parameters(IdInput {
+                id: document_id.to_string(),
+            }),
+        )
+        .await
+        .expect("the owner may read the document");
+    assert!(allowed.0.0["raw"].is_object());
+}
+
+// A public document reads for every realm user, as through REST, and a public Profile
+// lists for them, while a private document stays refused.
+#[tokio::test]
+async fn public_document_reads() {
+    let fixture = fixture().await;
+    let private = seed_document(&fixture, "datasets/mcp-private").await;
+    let open = seed_visible(&fixture, "profiles/mcp-open", true).await;
+    let server = &fixture.server;
+    let caller = || Extension(parts_with(Some(stranger(&fixture))));
+    let id = |document_id: Ulid| {
+        Parameters(IdInput {
+            id: document_id.to_string(),
+        })
+    };
+    let read = server.get_dataset(caller(), id(open)).await;
+    assert!(read.expect("a public document reads").0.0["raw"].is_object());
+    let open_id = ProfileInput {
+        id: open.to_string(),
+        group_id: None,
+    };
+    let profile = server.get_profile(caller(), Parameters(open_id)).await;
+    assert!(profile.expect("a public Profile reads").0.0["profile"].is_object());
+    let listed = server.list_profiles(caller()).await;
+    let listed = listed.expect("a public Profile lists").0.0.to_string();
+    assert!(listed.contains(&open.to_string()), "{listed}");
+    let query = SparqlInput {
+        query: "ASK { ?s ?p ?o }".to_string(),
+        document_id: Some(open.to_string()),
+    };
+    let asked = server.sparql_query(caller(), Parameters(query)).await;
+    asked.expect("a public document answers a query");
+    let search = DatasetSearchInput {
+        q: "authorization".to_string(),
+        conforms_to: None,
+        group_id: Some(fixture.group_id.to_string()),
+        limit: None,
+    };
+    let found = server.search_datasets(caller(), Parameters(search)).await;
+    let found = found
+        .expect("a group filter narrows the hits")
+        .0
+        .0
+        .to_string();
+    assert!(found.contains(&open.to_string()), "{found}");
+    assert!(!found.contains(&private.to_string()), "{found}");
+    let denied = server.get_dataset(caller(), id(private)).await;
+    let body = denied_body(denied, "a stranger must not read a private document");
+    assert_eq!(body["code"], "Forbidden");
+}
+
+#[tokio::test]
+async fn scope_mismatch_denied() {
+    let fixture = fixture().await;
+    let document_id = seed_document(&fixture, "datasets/mcp-scoped").await;
+    let restricted = AuthContext {
+        path_restrictions: Some(vec![PathRestriction {
+            pattern: format!(
+                "/{}/g/{}/meta/other/**",
+                fixture.auth.realm_id, fixture.group_id
+            ),
+            permission: Permission::READ,
+        }]),
+        ..fixture.auth.clone()
+    };
+
+    let denied = fixture
+        .server
+        .get_dataset(
+            Extension(parts_with(Some(restricted))),
+            Parameters(IdInput {
+                id: document_id.to_string(),
+            }),
+        )
+        .await;
+    let body = denied_body(denied, "a path-restricted token must be refused");
+    assert_eq!(body["code"], "Forbidden");
+}
+
+#[tokio::test]
+async fn replace_denies_stranger() {
+    let fixture = fixture().await;
+    let document_id = seed_document(&fixture, "datasets/mcp-guarded").await;
+
+    let denied = fixture
+        .server
+        .replace_dataset(
+            Extension(parts_with(Some(stranger(&fixture)))),
+            Parameters(ReplaceDatasetInput {
+                id: document_id.to_string(),
+                rocrate: crate::mcp::JsonPayload(json!({
+                    "@context": "https://w3id.org/ro/crate/1.2/context",
+                    "@graph": [
+                        {
+                            "@id": "ro-crate-metadata.json",
+                            "@type": "CreativeWork",
+                            "conformsTo": { "@id": "https://w3id.org/ro/crate/1.2" },
+                            "about": { "@id": "./" }
+                        },
+                        {
+                            "@id": "./",
+                            "@type": "Dataset",
+                            "name": "Tampered",
+                            "description": "must not be stored",
+                            "datePublished": "2026-01-01"
+                        }
+                    ]
+                })),
+                public: None,
+            }),
+        )
+        .await;
+    let body = denied_body(denied, "a stranger must not replace the document");
+    assert_eq!(body["code"], "Forbidden");
+
+    let owner_view = fixture
+        .server
+        .get_dataset(
+            Extension(parts_with(Some(fixture.auth.clone()))),
+            Parameters(IdInput {
+                id: document_id.to_string(),
+            }),
+        )
+        .await
+        .expect("the owner still reads the untouched document");
+    assert!(
+        !owner_view.0.0.to_string().contains("Tampered"),
+        "the refused replace left the stored crate unchanged"
+    );
+}
+
+#[tokio::test]
+async fn list_profiles_allowed() {
+    let fixture = fixture().await;
+    let allowed = fixture
+        .server
+        .list_profiles(Extension(parts_with(Some(fixture.auth.clone()))))
+        .await
+        .expect("a realm member may probe visible profiles");
+    assert!(allowed.0.0.is_object());
+}
+
+#[tokio::test]
+async fn create_dataset_allowed() {
+    let fixture = fixture().await;
+    let created = fixture
+        .server
+        .create_dataset(
+            Extension(parts_with(Some(fixture.auth.clone()))),
+            Parameters(CreateDatasetInput {
+                group_id: fixture.group_id.to_string(),
+                path: "datasets/mcp-created".to_string(),
+                rocrate: crate::mcp::JsonPayload(json!({
+                    "@context": "https://w3id.org/ro/crate/1.2/context",
+                    "@graph": [
+                        {
+                            "@id": "ro-crate-metadata.json",
+                            "@type": "CreativeWork",
+                            "conformsTo": { "@id": "https://w3id.org/ro/crate/1.2" },
+                            "about": { "@id": "./" }
+                        },
+                        {
+                            "@id": "./",
+                            "@type": "Dataset",
+                            "name": "MCP created",
+                            "description": "created through the MCP tool",
+                            "datePublished": "2026-01-01"
+                        }
+                    ]
+                })),
+                public: None,
+            }),
+        )
+        .await
+        .expect("a group member may create a dataset");
+    assert_eq!(created.0.0["group_id"], fixture.group_id.to_string());
+}
+
+fn profile_crate() -> Value {
+    let mut value = draft_crate("MCP Profile");
+    let graph = value["@graph"].as_array_mut().unwrap();
+    graph.push(json!({
+        "@id": "#mode", "@type": "CreativeWork", "name": "mode.json",
+        "encodingFormat": "application/json", "text": "{\"mode\":\"strict\"}"
+    }));
+    graph.push(json!({
+        "@id": "#schema", "@type": "CreativeWork", "name": "schema.json",
+        "encodingFormat": "application/schema+json", "text": "{\"type\":\"object\"}"
+    }));
+    value
+}
+
+// A Profile made by create_profile reads by its slug and path with its JSON artifacts,
+// update_profile refuses a plain dataset, and delete_dataset refuses a stranger.
+#[tokio::test]
+async fn profile_tools_apply() {
+    let fixture = fixture().await;
+    let server = &fixture.server;
+    let owner = || Extension(parts_with(Some(fixture.auth.clone())));
+    let create = CreateProfileInput {
+        group_id: fixture.group_id.to_string(),
+        slug: "mcp-modes".to_string(),
+        rocrate: JsonPayload(profile_crate()),
+        public: None,
+    };
+    let created = server.create_profile(owner(), Parameters(create)).await;
+    let created = created.expect("a group member may create a Profile").0.0;
+    assert_eq!(created["document_path"], "profiles/mcp-modes");
+    drain_metadata_background(&server.state).await;
+    for id in [
+        "mcp-modes",
+        "profiles/mcp-modes",
+        created["document_id"].as_str().unwrap(),
+    ] {
+        let input = ProfileInput {
+            id: id.to_string(),
+            group_id: None,
+        };
+        let profile = server.get_profile(owner(), Parameters(input)).await;
+        let profile = profile.expect("the Profile reads by id, path and slug").0.0;
+        assert_eq!(profile["mode_json"], json!([{"mode": "strict"}]), "{id}");
+        assert_eq!(profile["schema_json"], json!([{"type": "object"}]), "{id}");
+    }
+    let missing = ProfileInput {
+        id: "no-such-profile".to_string(),
+        group_id: None,
+    };
+    let missing = server.get_profile(owner(), Parameters(missing)).await;
+    assert_eq!(
+        denied_body(missing, "no Profile at that path")["code"],
+        "Not found"
+    );
+
+    let plain = seed_document(&fixture, "datasets/mcp-plain").await;
+    let update = UpdateProfileInput {
+        id: plain.to_string(),
+        group_id: None,
+        rocrate: JsonPayload(profile_crate()),
+        public: None,
+    };
+    let refused = server.update_profile(owner(), Parameters(update)).await;
+    assert_eq!(
+        denied_body(refused, "a dataset is no Profile")["code"],
+        "Bad request"
+    );
+
+    let id = || {
+        Parameters(IdInput {
+            id: plain.to_string(),
+        })
+    };
+    let stranger = Extension(parts_with(Some(stranger(&fixture))));
+    let denied = server.delete_dataset(stranger, id()).await;
+    assert_eq!(
+        denied_body(denied, "a stranger may not delete")["code"],
+        "Forbidden"
+    );
+    let deleted = server.delete_dataset(owner(), id()).await;
+    assert_eq!(deleted.expect("the owner may delete").0.0["deleted"], true);
+}
