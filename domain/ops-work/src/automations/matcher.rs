@@ -386,6 +386,182 @@ impl MatchEventsOperation {
         self.decide(automation_index, event, payload)
     }
 
+    fn submission_read(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        let values = result.values()?;
+        let Some(bytes) = values.first().and_then(Option::as_ref) else {
+            return self.next_match();
+        };
+        let receipt = SubmissionReceipt::from_bytes(bytes)?;
+        let auto = &self.autos[automation_index];
+        let explicit = auto.spec.triggers.iter().any(|trigger| {
+            matches!(
+                trigger,
+                Trigger::AppletSubmission { applet_id: Some(target_id) }
+                    if *target_id == receipt.applet_id
+            )
+        });
+        if !explicit {
+            let linked = values
+                .get(1)
+                .and_then(Option::as_deref)
+                .and_then(|raw| Applet::from_bytes(raw).ok())
+                .is_some_and(|applet| {
+                    applet.lifecycle != AppletLifecycle::TakenDown
+                        && applet.group_id == auto.group_id
+                        && applet.automations.contains(&auto.automation_id)
+                });
+            if !linked {
+                return self.next_match();
+            }
+        }
+        let payload = TriggerPayload::AppletSubmission {
+            applet_id: receipt.applet_id,
+            version_id: receipt.version_id,
+            pseudonym: receipt.pseudonym,
+            guest: receipt.guest,
+            outside_input: receipt.outside_input || receipt.guest,
+            bucket: receipt.bucket,
+            key: receipt.key,
+            files: receipt.files,
+        };
+        self.decide(automation_index, event, payload)
+    }
+
+    fn run_read(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        let Some(bytes) = result.value()? else {
+            return self.next_match();
+        };
+        let run = WorkflowRunRecord::from_bytes(&bytes)?;
+        let auto = &self.autos[automation_index];
+        if run
+            .automation
+            .as_ref()
+            .is_some_and(|origin| origin.automation_id == auto.automation_id)
+        {
+            return self.next_match();
+        }
+        let status = match run.state {
+            RunState::Succeeded => RunStatus::Succeeded,
+            RunState::Failed => RunStatus::Failed,
+            _ => return self.next_match(),
+        };
+        let run_applet = run
+            .automation
+            .as_ref()
+            .and_then(|origin| origin.applet_id)
+            .or_else(|| run.applet.as_ref().map(|origin| origin.applet_id));
+        let matched = auto.spec.triggers.iter().any(|trigger| match trigger {
+            Trigger::RunFinished {
+                workflow_id,
+                status: want_status,
+                applet_id: want_applet,
+            } => {
+                *workflow_id == run.workflow_id
+                    && want_status.is_none_or(|wanted| wanted == status)
+                    && want_applet.is_none_or(|wanted| Some(wanted) == run_applet)
+            }
+            _ => false,
+        });
+        if !matched {
+            return self.next_match();
+        }
+        let depth = run
+            .automation
+            .as_ref()
+            .map_or(0, |origin| origin.depth)
+            .saturating_add(1);
+        let outside_input = run
+            .automation
+            .as_ref()
+            .is_some_and(|origin| origin.outside_input)
+            || run
+                .applet
+                .as_ref()
+                .is_some_and(|origin| origin.outside_input);
+        let run_visitor = run
+            .automation
+            .as_ref()
+            .and_then(|origin| origin.visitor.clone())
+            .or_else(|| {
+                run.applet
+                    .as_ref()
+                    .and_then(|origin| origin.visitor.clone())
+            });
+        let payload = TriggerPayload::RunFinished {
+            workflow_id: run.workflow_id,
+            run_id: run.run_id,
+            status,
+            outputs: run.outputs,
+            applet_id: run_applet,
+            visitor: run_visitor,
+            outside_input,
+            depth,
+        };
+        self.decide(automation_index, event, payload)
+    }
+
+    fn chain_paused(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+        payload: TriggerPayload,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        if let Ok(updated) = result.child::<Automation, AutomationError>()? {
+            self.autos[automation_index] = updated;
+            self.report.paused += 1;
+        }
+        self.write_kept(automation_index, event, payload, "chain_depth")
+    }
+
+    fn admit_answered(
+        &mut self,
+        result: IoResult,
+        automation_index: usize,
+        event: SourceEvent,
+        payload: TriggerPayload,
+    ) -> Result<Next<MatchReport>, AutomationError> {
+        match result.child::<AdmitOutcome, AutomationError>()? {
+            Ok(AdmitOutcome::Created(_)) => {
+                self.report.fired += 1;
+                self.next_match()
+            }
+            Ok(AdmitOutcome::Skipped(_)) => {
+                self.report.skipped += 1;
+                self.next_match()
+            }
+            Ok(AdmitOutcome::ChainDepth) => {
+                self.pause_chain_depth(automation_index, event, payload)
+            }
+            Ok(AdmitOutcome::AlreadySeen | AdmitOutcome::Existing(_) | AdmitOutcome::Unmatched) => {
+                self.next_match()
+            }
+            Err(AutomationError::Limited { reason, .. }) => {
+                let kept_reason = if reason.contains("active") {
+                    "max_active_firings"
+                } else {
+                    "rate_limited"
+                };
+                self.write_kept(automation_index, event, payload, kept_reason)
+            }
+            Err(AutomationError::Conflict(_)) => {
+                self.write_kept(automation_index, event, payload, "paused")
+            }
+            Err(AutomationError::NotFound) => self.next_match(),
+            Err(error) => Err(error),
+        }
+    }
+
     fn next_match(&mut self) -> Result<Next<MatchReport>, AutomationError> {
         if let Some(pending) = self.matches.pop() {
             let key = seen_key(
@@ -585,163 +761,21 @@ impl Operation for MatchEventsOperation {
                 event,
             } => match event.kind {
                 SourceKind::AppletSubmission => {
-                    let values = result.values()?;
-                    let Some(bytes) = values.first().and_then(Option::as_ref) else {
-                        return self.next_match();
-                    };
-                    let receipt = SubmissionReceipt::from_bytes(bytes)?;
-                    let auto = &self.autos[automation_index];
-                    let explicit = auto.spec.triggers.iter().any(|trigger| {
-                        matches!(
-                            trigger,
-                            Trigger::AppletSubmission { applet_id: Some(target_id) }
-                                if *target_id == receipt.applet_id
-                        )
-                    });
-                    if !explicit {
-                        let linked = values
-                            .get(1)
-                            .and_then(Option::as_deref)
-                            .and_then(|raw| Applet::from_bytes(raw).ok())
-                            .is_some_and(|applet| {
-                                applet.lifecycle != AppletLifecycle::TakenDown
-                                    && applet.group_id == auto.group_id
-                                    && applet.automations.contains(&auto.automation_id)
-                            });
-                        if !linked {
-                            return self.next_match();
-                        }
-                    }
-                    let payload = TriggerPayload::AppletSubmission {
-                        applet_id: receipt.applet_id,
-                        version_id: receipt.version_id,
-                        pseudonym: receipt.pseudonym,
-                        guest: receipt.guest,
-                        outside_input: receipt.outside_input || receipt.guest,
-                        bucket: receipt.bucket,
-                        key: receipt.key,
-                        files: receipt.files,
-                    };
-                    self.decide(automation_index, *event, payload)
+                    self.submission_read(result, automation_index, *event)
                 }
-                SourceKind::RunFinished => {
-                    let Some(bytes) = result.value()? else {
-                        return self.next_match();
-                    };
-                    let run = WorkflowRunRecord::from_bytes(&bytes)?;
-                    let auto = &self.autos[automation_index];
-                    if run
-                        .automation
-                        .as_ref()
-                        .is_some_and(|origin| origin.automation_id == auto.automation_id)
-                    {
-                        return self.next_match();
-                    }
-                    let status = match run.state {
-                        RunState::Succeeded => RunStatus::Succeeded,
-                        RunState::Failed => RunStatus::Failed,
-                        _ => return self.next_match(),
-                    };
-                    let run_applet = run
-                        .automation
-                        .as_ref()
-                        .and_then(|origin| origin.applet_id)
-                        .or_else(|| run.applet.as_ref().map(|origin| origin.applet_id));
-                    let matched = auto.spec.triggers.iter().any(|trigger| match trigger {
-                        Trigger::RunFinished {
-                            workflow_id,
-                            status: want_status,
-                            applet_id: want_applet,
-                        } => {
-                            *workflow_id == run.workflow_id
-                                && want_status.is_none_or(|wanted| wanted == status)
-                                && want_applet.is_none_or(|wanted| Some(wanted) == run_applet)
-                        }
-                        _ => false,
-                    });
-                    if !matched {
-                        return self.next_match();
-                    }
-                    let depth = run
-                        .automation
-                        .as_ref()
-                        .map_or(0, |origin| origin.depth)
-                        .saturating_add(1);
-                    let outside_input = run
-                        .automation
-                        .as_ref()
-                        .is_some_and(|origin| origin.outside_input)
-                        || run
-                            .applet
-                            .as_ref()
-                            .is_some_and(|origin| origin.outside_input);
-                    let run_visitor = run
-                        .automation
-                        .as_ref()
-                        .and_then(|origin| origin.visitor.clone())
-                        .or_else(|| {
-                            run.applet
-                                .as_ref()
-                                .and_then(|origin| origin.visitor.clone())
-                        });
-                    let payload = TriggerPayload::RunFinished {
-                        workflow_id: run.workflow_id,
-                        run_id: run.run_id,
-                        status,
-                        outputs: run.outputs,
-                        applet_id: run_applet,
-                        visitor: run_visitor,
-                        outside_input,
-                        depth,
-                    };
-                    self.decide(automation_index, *event, payload)
-                }
+                SourceKind::RunFinished => self.run_read(result, automation_index, *event),
                 _ => self.next_match(),
             },
             MatchStep::PauseChain {
                 automation_index,
                 event,
                 payload,
-            } => {
-                if let Ok(updated) = result.child::<Automation, AutomationError>()? {
-                    self.autos[automation_index] = updated;
-                    self.report.paused += 1;
-                }
-                self.write_kept(automation_index, *event, *payload, "chain_depth")
-            }
+            } => self.chain_paused(result, automation_index, *event, *payload),
             MatchStep::Admit {
                 automation_index,
                 event,
                 payload,
-            } => match result.child::<AdmitOutcome, AutomationError>()? {
-                Ok(AdmitOutcome::Created(_)) => {
-                    self.report.fired += 1;
-                    self.next_match()
-                }
-                Ok(AdmitOutcome::Skipped(_)) => {
-                    self.report.skipped += 1;
-                    self.next_match()
-                }
-                Ok(AdmitOutcome::ChainDepth) => {
-                    self.pause_chain_depth(automation_index, *event, *payload)
-                }
-                Ok(
-                    AdmitOutcome::AlreadySeen | AdmitOutcome::Existing(_) | AdmitOutcome::Unmatched,
-                ) => self.next_match(),
-                Err(AutomationError::Limited { reason, .. }) => {
-                    let kept_reason = if reason.contains("active") {
-                        "max_active_firings"
-                    } else {
-                        "rate_limited"
-                    };
-                    self.write_kept(automation_index, *event, *payload, kept_reason)
-                }
-                Err(AutomationError::Conflict(_)) => {
-                    self.write_kept(automation_index, *event, *payload, "paused")
-                }
-                Err(AutomationError::NotFound) => self.next_match(),
-                Err(error) => Err(error),
-            },
+            } => self.admit_answered(result, automation_index, *event, *payload),
             MatchStep::Write => {
                 result.done()?;
                 self.next_match()
