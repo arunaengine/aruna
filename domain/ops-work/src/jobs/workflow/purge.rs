@@ -507,8 +507,6 @@ enum TurnStep {
     },
 }
 
-type TurnNext = Result<Next<TurnEnd>, PurgeStop>;
-
 /// Runs one turn of a purge.
 #[derive(Debug, PartialEq)]
 pub struct PurgeTurnOperation {
@@ -517,76 +515,91 @@ pub struct PurgeTurnOperation {
     step: TurnStep,
 }
 
-/// One listed page of versions, narrowed to the file a file purge names.
-fn version_page(scope: &StoragePurgeScope, mut page: ListVersionsResult) -> ListVersionsResult {
-    if let StoragePurgeScope::File { key, .. } = scope {
-        page.items.retain(|item| item_key(item) == key.as_str());
-        if page.next_key_marker.as_deref() != Some(key.as_str()) {
-            page.is_truncated = false;
-            page.next_key_marker = None;
-            page.next_version_marker = None;
+type TurnNext = Result<Next<TurnEnd>, PurgeStop>;
+
+impl Operation for PurgeTurnOperation {
+    type Output = TurnEnd;
+    type Error = PurgeStop;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> TurnNext {
+        let run = self.run()?;
+        match &run.phase {
+            PurgePhase::Begin => {
+                let read = GetBucketOperation::new(run.scope().bucket().to_string());
+                self.call(TurnStep::Bucket, IoCall::child(read))
+            }
+            PurgePhase::CountVersions {
+                key_marker,
+                version_marker,
+                ..
+            } => {
+                let list = run.versions_call(PURGE_BATCH_SIZE, key_marker.clone(), *version_marker);
+                self.call(TurnStep::Versions, list)
+            }
+            PurgePhase::CountUploads {
+                key_marker,
+                upload_marker,
+                ..
+            } => {
+                let list = run.uploads_call(PURGE_BATCH_SIZE, key_marker.clone(), *upload_marker);
+                self.call(TurnStep::Uploads, list)
+            }
+            PurgePhase::AbortPage | PurgePhase::DeletePage => self.pause_check(),
+            PurgePhase::AbortUpload { .. } => self.abort_next(),
+            PurgePhase::Guards {
+                key_marker,
+                version_marker,
+            } => {
+                let list = run.versions_call(PURGE_BATCH_SIZE, key_marker.clone(), *version_marker);
+                self.call(TurnStep::GuardList, list)
+            }
+            PurgePhase::FinalList => {
+                let list = run.versions_call(1, None, None);
+                self.call(TurnStep::FinalVersions, list)
+            }
         }
     }
-    page
-}
 
-fn upload_page(scope: &StoragePurgeScope, mut page: ListUploadsResult) -> ListUploadsResult {
-    if let StoragePurgeScope::File { key, .. } = scope {
-        page.uploads.retain(|upload| upload.key == *key);
-        if page.next_key_marker.as_deref() != Some(key.as_str()) {
-            page.is_truncated = false;
-            page.next_key_marker = None;
-            page.next_upload_marker = None;
+    fn next(&mut self, result: IoResult) -> TurnNext {
+        match std::mem::replace(&mut self.step, TurnStep::Start) {
+            TurnStep::Start => Err(retry("the purge turn got an answer before a call")),
+            TurnStep::Bucket => self.bucket_read(result.child()?),
+            TurnStep::Incarnation(info) => self.incarnation_read(result, *info),
+            TurnStep::Checkpoint => self.begun(result),
+            TurnStep::Versions => self.versions_counted(result),
+            TurnStep::Uploads => self.uploads_counted(result),
+            TurnStep::PutInitial => self.initial_written(result),
+            TurnStep::PutBatch { prove } => self.batch_written(result, prove),
+            TurnStep::Flush(after) => self.progress_flushed(result, after),
+            TurnStep::Paused => self.pause_read(result),
+            TurnStep::AbortList => self.abort_listed(result),
+            TurnStep::AbortAuthorized => self.abort_authorized(result),
+            TurnStep::Aborted => self.aborted(result.child()?),
+            TurnStep::GuardList => self.guard_listed(result),
+            TurnStep::GuardPins {
+                truncated,
+                key_marker,
+                version_marker,
+            } => self.guards_read(result, truncated, key_marker, version_marker),
+            TurnStep::DeleteList => self.delete_listed(result),
+            TurnStep::DeleteAuthorized { keys, entries } => {
+                self.key_authorized(result, keys, entries)
+            }
+            TurnStep::Files(entries) => self.files_listed(result, entries),
+            TurnStep::Plan { entries, indexes } => self.files_planned(result, entries, indexes),
+            TurnStep::Deleted { indexes, batch } => self.deleted(result.child()?, indexes, batch),
+            TurnStep::Dropped { batch } => self.indexes_dropped(result, batch),
+            TurnStep::FinalVersions => self.final_versions_read(result),
+            TurnStep::FinalUploads => self.final_uploads_read(result),
+            TurnStep::BucketDeleted => self.bucket_deleted(result),
+            TurnStep::Proved { deleted } => self.absence_proved(result, deleted),
+            TurnStep::Audit { deleted } => self.audit_written(result, deleted),
         }
     }
-    page
-}
-
-fn item_key(item: &ListVersionsItem) -> &str {
-    match item {
-        ListVersionsItem::Version { key, .. } | ListVersionsItem::DeleteMarker { key, .. } => key,
-    }
-}
-
-fn item_version(item: &ListVersionsItem) -> Ulid {
-    match item {
-        ListVersionsItem::Version { version_id, .. }
-        | ListVersionsItem::DeleteMarker { version_id, .. } => *version_id,
-    }
-}
-
-fn versions_of(result: IoResult) -> Result<ListVersionsResult, PurgeStop> {
-    result
-        .child::<ListVersionsResult, ListVersionsError>()?
-        .map_err(|error| retry(format!("purge version list failed: {error}")))
-}
-
-fn uploads_of(result: IoResult) -> Result<ListUploadsResult, PurgeStop> {
-    result
-        .child::<ListUploadsResult, ListUploadsError>()?
-        .map_err(|error| retry(format!("purge multipart list failed: {error}")))
-}
-
-fn authorized(result: IoResult) -> Result<(), PurgeStop> {
-    result
-        .child::<(), AuthorizeError>()?
-        .map_err(|error| match error {
-            AuthorizeError::PermissionDenied
-            | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => PurgeStop::Failed(
-                JobError::permanent(format!("purge object authorization failed: {error}")),
-            ),
-            other => retry(format!("purge object authorization failed: {other}")),
-        })
-}
-
-fn checkpoint_written(result: IoResult) -> Result<(), PurgeStop> {
-    result
-        .child::<(), JobMutationError>()?
-        .map_err(|error| retry(format!("purge checkpoint write failed: {error}")))
-}
-
-fn file_plan_error(error: PurgeFilesError) -> PurgeStop {
-    retry(format!("purge file plan failed: {error}"))
 }
 
 impl PurgeTurnOperation {
@@ -1181,89 +1194,76 @@ impl PurgeTurnOperation {
     }
 }
 
-impl Operation for PurgeTurnOperation {
-    type Output = TurnEnd;
-    type Error = PurgeStop;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> TurnNext {
-        let run = self.run()?;
-        match &run.phase {
-            PurgePhase::Begin => {
-                let read = GetBucketOperation::new(run.scope().bucket().to_string());
-                self.call(TurnStep::Bucket, IoCall::child(read))
-            }
-            PurgePhase::CountVersions {
-                key_marker,
-                version_marker,
-                ..
-            } => {
-                let list = run.versions_call(PURGE_BATCH_SIZE, key_marker.clone(), *version_marker);
-                self.call(TurnStep::Versions, list)
-            }
-            PurgePhase::CountUploads {
-                key_marker,
-                upload_marker,
-                ..
-            } => {
-                let list = run.uploads_call(PURGE_BATCH_SIZE, key_marker.clone(), *upload_marker);
-                self.call(TurnStep::Uploads, list)
-            }
-            PurgePhase::AbortPage | PurgePhase::DeletePage => self.pause_check(),
-            PurgePhase::AbortUpload { .. } => self.abort_next(),
-            PurgePhase::Guards {
-                key_marker,
-                version_marker,
-            } => {
-                let list = run.versions_call(PURGE_BATCH_SIZE, key_marker.clone(), *version_marker);
-                self.call(TurnStep::GuardList, list)
-            }
-            PurgePhase::FinalList => {
-                let list = run.versions_call(1, None, None);
-                self.call(TurnStep::FinalVersions, list)
-            }
+/// One listed page of versions, narrowed to the file a file purge names.
+fn version_page(scope: &StoragePurgeScope, mut page: ListVersionsResult) -> ListVersionsResult {
+    if let StoragePurgeScope::File { key, .. } = scope {
+        page.items.retain(|item| item_key(item) == key.as_str());
+        if page.next_key_marker.as_deref() != Some(key.as_str()) {
+            page.is_truncated = false;
+            page.next_key_marker = None;
+            page.next_version_marker = None;
         }
     }
+    page
+}
 
-    fn next(&mut self, result: IoResult) -> TurnNext {
-        match std::mem::replace(&mut self.step, TurnStep::Start) {
-            TurnStep::Start => Err(retry("the purge turn got an answer before a call")),
-            TurnStep::Bucket => self.bucket_read(result.child()?),
-            TurnStep::Incarnation(info) => self.incarnation_read(result, *info),
-            TurnStep::Checkpoint => self.begun(result),
-            TurnStep::Versions => self.versions_counted(result),
-            TurnStep::Uploads => self.uploads_counted(result),
-            TurnStep::PutInitial => self.initial_written(result),
-            TurnStep::PutBatch { prove } => self.batch_written(result, prove),
-            TurnStep::Flush(after) => self.progress_flushed(result, after),
-            TurnStep::Paused => self.pause_read(result),
-            TurnStep::AbortList => self.abort_listed(result),
-            TurnStep::AbortAuthorized => self.abort_authorized(result),
-            TurnStep::Aborted => self.aborted(result.child()?),
-            TurnStep::GuardList => self.guard_listed(result),
-            TurnStep::GuardPins {
-                truncated,
-                key_marker,
-                version_marker,
-            } => self.guards_read(result, truncated, key_marker, version_marker),
-            TurnStep::DeleteList => self.delete_listed(result),
-            TurnStep::DeleteAuthorized { keys, entries } => {
-                self.key_authorized(result, keys, entries)
-            }
-            TurnStep::Files(entries) => self.files_listed(result, entries),
-            TurnStep::Plan { entries, indexes } => self.files_planned(result, entries, indexes),
-            TurnStep::Deleted { indexes, batch } => self.deleted(result.child()?, indexes, batch),
-            TurnStep::Dropped { batch } => self.indexes_dropped(result, batch),
-            TurnStep::FinalVersions => self.final_versions_read(result),
-            TurnStep::FinalUploads => self.final_uploads_read(result),
-            TurnStep::BucketDeleted => self.bucket_deleted(result),
-            TurnStep::Proved { deleted } => self.absence_proved(result, deleted),
-            TurnStep::Audit { deleted } => self.audit_written(result, deleted),
+fn upload_page(scope: &StoragePurgeScope, mut page: ListUploadsResult) -> ListUploadsResult {
+    if let StoragePurgeScope::File { key, .. } = scope {
+        page.uploads.retain(|upload| upload.key == *key);
+        if page.next_key_marker.as_deref() != Some(key.as_str()) {
+            page.is_truncated = false;
+            page.next_key_marker = None;
+            page.next_upload_marker = None;
         }
     }
+    page
+}
+
+fn item_key(item: &ListVersionsItem) -> &str {
+    match item {
+        ListVersionsItem::Version { key, .. } | ListVersionsItem::DeleteMarker { key, .. } => key,
+    }
+}
+
+fn item_version(item: &ListVersionsItem) -> Ulid {
+    match item {
+        ListVersionsItem::Version { version_id, .. }
+        | ListVersionsItem::DeleteMarker { version_id, .. } => *version_id,
+    }
+}
+
+fn versions_of(result: IoResult) -> Result<ListVersionsResult, PurgeStop> {
+    result
+        .child::<ListVersionsResult, ListVersionsError>()?
+        .map_err(|error| retry(format!("purge version list failed: {error}")))
+}
+
+fn uploads_of(result: IoResult) -> Result<ListUploadsResult, PurgeStop> {
+    result
+        .child::<ListUploadsResult, ListUploadsError>()?
+        .map_err(|error| retry(format!("purge multipart list failed: {error}")))
+}
+
+fn authorized(result: IoResult) -> Result<(), PurgeStop> {
+    result
+        .child::<(), AuthorizeError>()?
+        .map_err(|error| match error {
+            AuthorizeError::PermissionDenied
+            | AuthorizeError::Policy(PolicyEnforcementError::Denied { .. }) => PurgeStop::Failed(
+                JobError::permanent(format!("purge object authorization failed: {error}")),
+            ),
+            other => retry(format!("purge object authorization failed: {other}")),
+        })
+}
+
+fn checkpoint_written(result: IoResult) -> Result<(), PurgeStop> {
+    result
+        .child::<(), JobMutationError>()?
+        .map_err(|error| retry(format!("purge checkpoint write failed: {error}")))
+}
+
+fn file_plan_error(error: PurgeFilesError) -> PurgeStop {
+    retry(format!("purge file plan failed: {error}"))
 }
 
 fn job_call(effect: JobEffect) -> IoCall {
