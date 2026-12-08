@@ -238,81 +238,6 @@ enum JobStep {
     Resume(Box<JobRunOutcome>),
 }
 
-/// Why a purge turn ended the run.
-#[derive(Debug, PartialEq)]
-pub enum PurgeStop {
-    /// The job record asks for a cancel.
-    Cancelled,
-    Failed(JobError),
-}
-
-impl From<JobError> for PurgeStop {
-    fn from(error: JobError) -> Self {
-        Self::Failed(error)
-    }
-}
-
-impl From<IoError> for PurgeStop {
-    fn from(error: IoError) -> Self {
-        Self::Failed(error.into())
-    }
-}
-
-fn retry(message: impl Into<String>) -> PurgeStop {
-    PurgeStop::Failed(JobError::retryable(message))
-}
-
-/// A fence that cannot be acquired fails the job only when no retry can change that.
-fn fence_error(error: PurgeFenceError) -> JobError {
-    match error {
-        PurgeFenceError::Invalid
-        | PurgeFenceError::TableBucket
-        | PurgeFenceError::Registration(_) => JobError::permanent(error.to_string()),
-        PurgeFenceError::Suspended
-        | PurgeFenceError::Busy
-        | PurgeFenceError::Storage(_)
-        | PurgeFenceError::Unexpected(_)
-        | PurgeFenceError::Distribution(_) => JobError::retryable(error.to_string()),
-    }
-}
-
-/// Which count a page belongs to: the first one fixes the job's total.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum CountFor {
-    Initial,
-    Remaining,
-}
-
-/// Where the purge stands between two turns.
-#[derive(Debug, PartialEq)]
-enum PurgePhase {
-    Begin,
-    CountVersions {
-        purpose: CountFor,
-        key_marker: Option<String>,
-        version_marker: Option<Ulid>,
-        counted: u64,
-    },
-    CountUploads {
-        purpose: CountFor,
-        versions: u64,
-        key_marker: Option<String>,
-        upload_marker: Option<Ulid>,
-        counted: u64,
-    },
-    AbortPage,
-    AbortUpload {
-        uploads: VecDeque<MultipartUpload>,
-        removed: u64,
-    },
-    Guards {
-        key_marker: Option<String>,
-        version_marker: Option<Ulid>,
-    },
-    DeletePage,
-    FinalList,
-}
-
 /// The state of one purge across its turns.
 #[derive(Debug, PartialEq)]
 pub struct PurgeRun {
@@ -425,86 +350,6 @@ impl PurgeRun {
     fn bucket_exists(&self) -> bool {
         self.bucket.is_some()
     }
-}
-
-/// How one turn ended.
-#[derive(Debug, PartialEq)]
-pub enum PurgeTurn {
-    Continue,
-    /// The caller paused the purge; the same turn runs again after a wait.
-    Paused,
-    Finished(StoragePurgeResult),
-}
-
-/// The run after a turn, and how the turn ended.
-#[derive(Debug, PartialEq)]
-pub struct TurnEnd {
-    pub run: Box<PurgeRun>,
-    pub turn: PurgeTurn,
-}
-
-/// What a turn does once a batch is on record.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AfterFlush {
-    /// Writes the checkpoint, then ends the turn or, after the bucket went, proves it gone.
-    Checkpoint { prove: bool },
-    /// Ends the turn.
-    Turn,
-    /// Goes on to the bucket itself, with no stop in between.
-    BucketEnd,
-    /// Proves the bucket is gone.
-    Prove,
-}
-
-#[derive(Debug, PartialEq)]
-enum TurnStep {
-    Start,
-    Bucket,
-    Incarnation(Box<BucketInfo>),
-    Checkpoint,
-    Versions,
-    Uploads,
-    PutInitial,
-    Flush(AfterFlush),
-    PutBatch {
-        prove: bool,
-    },
-    Paused,
-    AbortList,
-    AbortAuthorized,
-    Aborted,
-    GuardList,
-    GuardPins {
-        truncated: bool,
-        key_marker: Option<String>,
-        version_marker: Option<Ulid>,
-    },
-    DeleteList,
-    DeleteAuthorized {
-        keys: VecDeque<String>,
-        entries: Vec<BulkDeleteEntry>,
-    },
-    Files(Vec<BulkDeleteEntry>),
-    Plan {
-        entries: Vec<BulkDeleteEntry>,
-        indexes: Vec<Key>,
-    },
-    Deleted {
-        indexes: Vec<Key>,
-        batch: u64,
-    },
-    Dropped {
-        batch: u64,
-    },
-    FinalVersions,
-    FinalUploads,
-    BucketDeleted,
-    Proved {
-        deleted: bool,
-    },
-    Audit {
-        deleted: bool,
-    },
 }
 
 /// Runs one turn of a purge.
@@ -1194,6 +1039,176 @@ impl PurgeTurnOperation {
     }
 }
 
+/// How one turn ended.
+#[derive(Debug, PartialEq)]
+pub enum PurgeTurn {
+    Continue,
+    /// The caller paused the purge; the same turn runs again after a wait.
+    Paused,
+    Finished(StoragePurgeResult),
+}
+
+/// The run after a turn, and how the turn ended.
+#[derive(Debug, PartialEq)]
+pub struct TurnEnd {
+    pub run: Box<PurgeRun>,
+    pub turn: PurgeTurn,
+}
+
+/// What a turn does once a batch is on record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterFlush {
+    /// Writes the checkpoint, then ends the turn or, after the bucket went, proves it gone.
+    Checkpoint { prove: bool },
+    /// Ends the turn.
+    Turn,
+    /// Goes on to the bucket itself, with no stop in between.
+    BucketEnd,
+    /// Proves the bucket is gone.
+    Prove,
+}
+
+#[derive(Debug, PartialEq)]
+enum TurnStep {
+    Start,
+    Bucket,
+    Incarnation(Box<BucketInfo>),
+    Checkpoint,
+    Versions,
+    Uploads,
+    PutInitial,
+    Flush(AfterFlush),
+    PutBatch {
+        prove: bool,
+    },
+    Paused,
+    AbortList,
+    AbortAuthorized,
+    Aborted,
+    GuardList,
+    GuardPins {
+        truncated: bool,
+        key_marker: Option<String>,
+        version_marker: Option<Ulid>,
+    },
+    DeleteList,
+    DeleteAuthorized {
+        keys: VecDeque<String>,
+        entries: Vec<BulkDeleteEntry>,
+    },
+    Files(Vec<BulkDeleteEntry>),
+    Plan {
+        entries: Vec<BulkDeleteEntry>,
+        indexes: Vec<Key>,
+    },
+    Deleted {
+        indexes: Vec<Key>,
+        batch: u64,
+    },
+    Dropped {
+        batch: u64,
+    },
+    FinalVersions,
+    FinalUploads,
+    BucketDeleted,
+    Proved {
+        deleted: bool,
+    },
+    Audit {
+        deleted: bool,
+    },
+}
+
+/// Why a purge turn ended the run.
+#[derive(Debug, PartialEq)]
+pub enum PurgeStop {
+    /// The job record asks for a cancel.
+    Cancelled,
+    Failed(JobError),
+}
+
+impl From<JobError> for PurgeStop {
+    fn from(error: JobError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<IoError> for PurgeStop {
+    fn from(error: IoError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+/// Where the purge stands between two turns.
+#[derive(Debug, PartialEq)]
+enum PurgePhase {
+    Begin,
+    CountVersions {
+        purpose: CountFor,
+        key_marker: Option<String>,
+        version_marker: Option<Ulid>,
+        counted: u64,
+    },
+    CountUploads {
+        purpose: CountFor,
+        versions: u64,
+        key_marker: Option<String>,
+        upload_marker: Option<Ulid>,
+        counted: u64,
+    },
+    AbortPage,
+    AbortUpload {
+        uploads: VecDeque<MultipartUpload>,
+        removed: u64,
+    },
+    Guards {
+        key_marker: Option<String>,
+        version_marker: Option<Ulid>,
+    },
+    DeletePage,
+    FinalList,
+}
+
+/// Which count a page belongs to: the first one fixes the job's total.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CountFor {
+    Initial,
+    Remaining,
+}
+
+fn retry(message: impl Into<String>) -> PurgeStop {
+    PurgeStop::Failed(JobError::retryable(message))
+}
+
+/// A fence that cannot be acquired fails the job only when no retry can change that.
+fn fence_error(error: PurgeFenceError) -> JobError {
+    match error {
+        PurgeFenceError::Invalid
+        | PurgeFenceError::TableBucket
+        | PurgeFenceError::Registration(_) => JobError::permanent(error.to_string()),
+        PurgeFenceError::Suspended
+        | PurgeFenceError::Busy
+        | PurgeFenceError::Storage(_)
+        | PurgeFenceError::Unexpected(_)
+        | PurgeFenceError::Distribution(_) => JobError::retryable(error.to_string()),
+    }
+}
+
+fn job_call(effect: JobEffect) -> IoCall {
+    IoCall::Effect(Box::new(Effect::Job(effect)))
+}
+
+/// The job event that answers a call to the job's host.
+fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
+    match result.event()? {
+        Event::Job(event) => Ok(event),
+        other => Err(IoError::Unexpected {
+            expected: "Event::Job",
+            got: other.label(),
+        }),
+    }
+}
+
 /// One listed page of versions, narrowed to the file a file purge names.
 fn version_page(scope: &StoragePurgeScope, mut page: ListVersionsResult) -> ListVersionsResult {
     if let StoragePurgeScope::File { key, .. } = scope {
@@ -1264,21 +1279,6 @@ fn checkpoint_written(result: IoResult) -> Result<(), PurgeStop> {
 
 fn file_plan_error(error: PurgeFilesError) -> PurgeStop {
     retry(format!("purge file plan failed: {error}"))
-}
-
-fn job_call(effect: JobEffect) -> IoCall {
-    IoCall::Effect(Box::new(Effect::Job(effect)))
-}
-
-/// The job event that answers a call to the job's host.
-fn job_event(result: IoResult) -> Result<JobEvent, IoError> {
-    match result.event()? {
-        Event::Job(event) => Ok(event),
-        other => Err(IoError::Unexpected {
-            expected: "Event::Job",
-            got: other.label(),
-        }),
-    }
 }
 
 #[cfg(test)]
