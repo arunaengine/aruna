@@ -34,92 +34,6 @@ use super::creator_auth;
 use super::data::{DataCall, ObjectAccessOperation, Target, bucket_answer};
 use crate::workflows::CatalogError;
 
-/// Builds a holder read for the exact `(bucket, key, version)` without resolving precaptured links.
-fn exact_read(
-    run: &WorkflowRunRecord,
-    holder: NodeId,
-    target: Target,
-    (metadata_only, range): (bool, Option<Range<u64>>),
-) -> Option<IoCall> {
-    let request = BaoReadRequest {
-        auth_context: creator_auth(run),
-        realm_id: run.realm_id,
-        target: BaoReadTarget::ExactVersion(VersionedObjectArn {
-            realm_id: run.realm_id,
-            node_id: holder,
-            bucket: target.bucket,
-            key: target.key,
-            version: target.version?,
-        }),
-        expected_blake3: None,
-        metadata_only,
-        destination: None,
-        known_refs: Vec::new(),
-        range,
-        disallow_encrypted: !run.protected,
-    };
-    Some(IoCall::child(ManagedReadOperation::new(holder, request)))
-}
-
-/// Checks READ on an exact link version at `holder` via `BaoReadTarget::LinkAccess`.
-pub(super) fn link_check(run: &WorkflowRunRecord, holder: NodeId, pin: &Target) -> Option<IoCall> {
-    let request = BaoReadRequest {
-        auth_context: creator_auth(run),
-        realm_id: run.realm_id,
-        target: BaoReadTarget::LinkAccess(VersionedObjectArn {
-            realm_id: run.realm_id,
-            node_id: holder,
-            bucket: pin.bucket.clone(),
-            key: pin.key.clone(),
-            version: pin.version?,
-        }),
-        expected_blake3: None,
-        metadata_only: true,
-        destination: None,
-        known_refs: Vec::new(),
-        range: None,
-        disallow_encrypted: !run.protected,
-    };
-    Some(IoCall::child(ManagedReadOperation::new(holder, request)))
-}
-
-/// The read of an exact version `node` holds, as the run's creator; `None` without a version.
-pub fn read_call(
-    run: &WorkflowRunRecord,
-    target: &Target,
-    node: NodeId,
-    (metadata_only, range): (bool, Option<Range<u64>>),
-) -> Option<IoCall> {
-    let target = resolve_precaptured(run, target.clone(), node);
-    let holder = target.node.unwrap_or(node);
-    exact_read(run, holder, target, (metadata_only, range))
-}
-
-/// Maps a holder refusal onto the coordinator error class without hiding backend faults.
-pub(super) fn refusal_error(refusal: BaoReadRefusal) -> ContractError {
-    let message = format!("the holder refused the read: {refusal:?}");
-    match refusal {
-        BaoReadRefusal::ReadDenied | BaoReadRefusal::BucketLocked(_) => {
-            ContractError::Denied { message }
-        }
-        BaoReadRefusal::NotFound => ContractError::NotFound { message },
-        BaoReadRefusal::InvalidTarget => ContractError::Invalid { message },
-        BaoReadRefusal::BackendFailure
-        | BaoReadRefusal::HashMismatch
-        | BaoReadRefusal::RealmPeerDenied
-        | BaoReadRefusal::HeldBy { .. } => ContractError::Internal { message },
-    }
-}
-
-/// The answer of a [`read_call`], or the refusal the coordinator reads.
-pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
-    Ok(match result.child::<BaoReadOutput, BaoReadError>()? {
-        Ok(output) => Ok(output),
-        Err(BaoReadError::Refused(refusal)) => Err(refusal_error(refusal)),
-        Err(error) => Err(ContractError::internal(error.to_string())),
-    })
-}
-
 /// Answers a stat or a chunk read of an object another node holds; a listing there is refused.
 #[derive(Debug, PartialEq)]
 pub struct RemoteReadOperation {
@@ -943,6 +857,92 @@ fn remote_dir_checks(
         }
     }
     out
+}
+
+/// Builds a holder read for the exact `(bucket, key, version)` without resolving precaptured links.
+fn exact_read(
+    run: &WorkflowRunRecord,
+    holder: NodeId,
+    target: Target,
+    (metadata_only, range): (bool, Option<Range<u64>>),
+) -> Option<IoCall> {
+    let request = BaoReadRequest {
+        auth_context: creator_auth(run),
+        realm_id: run.realm_id,
+        target: BaoReadTarget::ExactVersion(VersionedObjectArn {
+            realm_id: run.realm_id,
+            node_id: holder,
+            bucket: target.bucket,
+            key: target.key,
+            version: target.version?,
+        }),
+        expected_blake3: None,
+        metadata_only,
+        destination: None,
+        known_refs: Vec::new(),
+        range,
+        disallow_encrypted: !run.protected,
+    };
+    Some(IoCall::child(ManagedReadOperation::new(holder, request)))
+}
+
+/// Checks READ on an exact link version at `holder` via `BaoReadTarget::LinkAccess`.
+pub(super) fn link_check(run: &WorkflowRunRecord, holder: NodeId, pin: &Target) -> Option<IoCall> {
+    let request = BaoReadRequest {
+        auth_context: creator_auth(run),
+        realm_id: run.realm_id,
+        target: BaoReadTarget::LinkAccess(VersionedObjectArn {
+            realm_id: run.realm_id,
+            node_id: holder,
+            bucket: pin.bucket.clone(),
+            key: pin.key.clone(),
+            version: pin.version?,
+        }),
+        expected_blake3: None,
+        metadata_only: true,
+        destination: None,
+        known_refs: Vec::new(),
+        range: None,
+        disallow_encrypted: !run.protected,
+    };
+    Some(IoCall::child(ManagedReadOperation::new(holder, request)))
+}
+
+/// The read of an exact version `node` holds, as the run's creator; `None` without a version.
+pub fn read_call(
+    run: &WorkflowRunRecord,
+    target: &Target,
+    node: NodeId,
+    (metadata_only, range): (bool, Option<Range<u64>>),
+) -> Option<IoCall> {
+    let target = resolve_precaptured(run, target.clone(), node);
+    let holder = target.node.unwrap_or(node);
+    exact_read(run, holder, target, (metadata_only, range))
+}
+
+/// Maps a holder refusal onto the coordinator error class without hiding backend faults.
+pub(super) fn refusal_error(refusal: BaoReadRefusal) -> ContractError {
+    let message = format!("the holder refused the read: {refusal:?}");
+    match refusal {
+        BaoReadRefusal::ReadDenied | BaoReadRefusal::BucketLocked(_) => {
+            ContractError::Denied { message }
+        }
+        BaoReadRefusal::NotFound => ContractError::NotFound { message },
+        BaoReadRefusal::InvalidTarget => ContractError::Invalid { message },
+        BaoReadRefusal::BackendFailure
+        | BaoReadRefusal::HashMismatch
+        | BaoReadRefusal::RealmPeerDenied
+        | BaoReadRefusal::HeldBy { .. } => ContractError::Internal { message },
+    }
+}
+
+/// The answer of a [`read_call`], or the refusal the coordinator reads.
+pub fn read_answer(result: IoResult) -> Result<Result<BaoReadOutput, ContractError>, CatalogError> {
+    Ok(match result.child::<BaoReadOutput, BaoReadError>()? {
+        Ok(output) => Ok(output),
+        Err(BaoReadError::Refused(refusal)) => Err(refusal_error(refusal)),
+        Err(error) => Err(ContractError::internal(error.to_string())),
+    })
 }
 
 #[cfg(test)]
