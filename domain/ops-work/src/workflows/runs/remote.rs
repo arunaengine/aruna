@@ -34,240 +34,6 @@ use super::creator_auth;
 use super::data::{DataCall, ObjectAccessOperation, Target, bucket_answer};
 use crate::workflows::CatalogError;
 
-/// Attaches the admitted version for an unversioned directory child while keeping the original
-/// pin identity so child grant lookup still matches precaptured links.
-pub fn pin_directory_child(run: &WorkflowRunRecord, mut target: Target, local: NodeId) -> Target {
-    if target.version.is_none() {
-        let holder = target.node.unwrap_or(local);
-        if let Some(pin) = run.directory_pins.iter().find(|pin| {
-            pin.source_node_id.unwrap_or(local) == holder
-                && pin.bucket == target.bucket
-                && pin.key == target.key
-        }) {
-            target.version = Some(pin.version_id);
-        }
-    }
-    target
-}
-
-/// Resolves a precaptured link or directory child, returning `(admitted_pin, resolved_target)`.
-/// `admitted_pin` keeps the original `(node, bucket, key)` with its admitted `pin_version_id`.
-pub fn resolve_pin(run: &WorkflowRunRecord, target: Target, local: NodeId) -> (Target, Target) {
-    let mut pin = pin_directory_child(run, target, local);
-    let holder = pin.node.unwrap_or(local);
-    if pin.version.is_none()
-        && let Some(entry) = run.captured_remote.iter().find(|entry| {
-            entry.pin_node_id == holder
-                && entry.pin_bucket == pin.bucket
-                && entry.pin_key == pin.key
-        })
-    {
-        pin.version = Some(entry.pin_version_id);
-    }
-    let Some(version) = pin.version else {
-        return (pin.clone(), pin);
-    };
-    let Some(entry) = run.captured_remote.iter().find(|entry| {
-        entry.pin_node_id == holder
-            && entry.pin_bucket == pin.bucket
-            && entry.pin_key == pin.key
-            && entry.pin_version_id == version
-    }) else {
-        return (pin.clone(), pin);
-    };
-    let mut resolved = pin.clone();
-    if let InputSource::S3 {
-        bucket,
-        key,
-        version_id,
-    } = &entry.resolved.source
-        && let Some(resolved_ver) = version_id
-            .as_deref()
-            .and_then(|v| Ulid::from_string(v).ok())
-    {
-        resolved.bucket = bucket.clone();
-        resolved.key = key.clone();
-        resolved.version = Some(resolved_ver);
-        resolved.node = entry.resolved.source_node_id.or(Some(holder));
-        resolved.owned = false;
-    }
-    (pin, resolved)
-}
-
-/// Rewrites a precaptured link or captured directory child to its resolved versioned object so
-/// coordinator reads work both locally and after cross-node resume.
-pub fn resolve_precaptured(run: &WorkflowRunRecord, target: Target, local: NodeId) -> Target {
-    resolve_pin(run, target, local).1
-}
-
-/// Whether `resolved` points to a different `(holder, bucket, key, version)` than `pin`.
-pub(super) fn is_link_alias(pin: &Target, resolved: &Target, local: NodeId) -> bool {
-    let pin_node = pin.node.unwrap_or(local);
-    let resolved_node = resolved.node.unwrap_or(local);
-    resolved_node != pin_node
-        || resolved.bucket != pin.bucket
-        || resolved.key != pin.key
-        || resolved.version != pin.version
-}
-
-/// Whether `(holder, bucket, key)` lies under an admitted directory root or has captured pins.
-pub(super) fn has_captured_dir(
-    run: &WorkflowRunRecord,
-    local: NodeId,
-    holder: NodeId,
-    bucket: &str,
-    key: &str,
-) -> bool {
-    let prefix = match key.is_empty() || key.ends_with('/') {
-        true => key.to_owned(),
-        false => format!("{key}/"),
-    };
-    let under_root = run.directory_roots.iter().any(|root| {
-        root.source_node_id.unwrap_or(local) == holder
-            && root.bucket == bucket
-            && (root.prefix == prefix || root.prefix.starts_with(&prefix))
-    });
-    if under_root {
-        return true;
-    }
-    run.directory_pins.iter().any(|pin| {
-        pin.source_node_id.unwrap_or(local) == holder
-            && pin.bucket == bucket
-            && pin.key.strip_prefix(&prefix).is_some_and(|r| !r.is_empty())
-    })
-}
-
-/// Captures `(object_key, immediate_entry)` pairs for per-entry READ authorization of local
-/// captured listings, including nested empty directory roots.
-pub(super) fn captured_pins(
-    run: &WorkflowRunRecord,
-    local: NodeId,
-    holder: NodeId,
-    bucket: &str,
-    key: &str,
-) -> Vec<(String, ListEntry)> {
-    let prefix = match key.is_empty() || key.ends_with('/') {
-        true => key.to_owned(),
-        false => format!("{key}/"),
-    };
-    let mut out = Vec::new();
-    for pin in &run.directory_pins {
-        if pin.source_node_id.unwrap_or(local) != holder || pin.bucket != bucket {
-            continue;
-        }
-        let Some(rest) = pin.key.strip_prefix(&prefix) else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let entry = match rest.split_once('/') {
-            Some((dir, _)) if !dir.is_empty() => ListEntry {
-                name: dir.to_owned(),
-                directory: true,
-            },
-            None => ListEntry {
-                name: rest.to_owned(),
-                directory: false,
-            },
-            _ => continue,
-        };
-        out.push((pin.key.clone(), entry));
-    }
-    for root in &run.directory_roots {
-        if root.source_node_id.unwrap_or(local) != holder || root.bucket != bucket {
-            continue;
-        }
-        let Some(rest) = root.prefix.strip_prefix(&prefix) else {
-            continue;
-        };
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
-            continue;
-        }
-        let dir = rest.split('/').next().unwrap_or_default();
-        if !dir.is_empty() {
-            out.push((
-                root.prefix.clone(),
-                ListEntry {
-                    name: dir.to_owned(),
-                    directory: true,
-                },
-            ));
-        }
-    }
-    out
-}
-
-/// Remote `(object_key, version_id, Option<ListEntry>)` entries that must pass live READ
-/// authorization on `holder` before `RemoteReadOperation` exposes `List` or folder `Stat`.
-fn remote_dir_checks(
-    run: &WorkflowRunRecord,
-    holder: NodeId,
-    bucket: &str,
-    key: &str,
-) -> Vec<(String, Ulid, Option<ListEntry>)> {
-    let prefix = match key.is_empty() || key.ends_with('/') {
-        true => key.to_owned(),
-        false => format!("{key}/"),
-    };
-    let mut out = Vec::new();
-    for pin in &run.directory_pins {
-        if pin.source_node_id != Some(holder) || pin.bucket != bucket {
-            continue;
-        }
-        let Some(rest) = pin.key.strip_prefix(&prefix) else {
-            continue;
-        };
-        if rest.is_empty() {
-            continue;
-        }
-        let entry = match rest.split_once('/') {
-            Some((dir, _)) if !dir.is_empty() => ListEntry {
-                name: dir.to_owned(),
-                directory: true,
-            },
-            None => ListEntry {
-                name: rest.to_owned(),
-                directory: false,
-            },
-            _ => continue,
-        };
-        out.push((pin.key.clone(), pin.version_id, Some(entry)));
-    }
-    for root in &run.directory_roots {
-        if root.source_node_id != Some(holder) || root.bucket != bucket {
-            continue;
-        }
-        let Some(version_id) = root.version_id else {
-            continue;
-        };
-        if root.prefix == prefix {
-            out.push((root.prefix.clone(), version_id, None));
-            continue;
-        }
-        let Some(rest) = root.prefix.strip_prefix(&prefix) else {
-            continue;
-        };
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
-            continue;
-        }
-        let dir = rest.split('/').next().unwrap_or_default();
-        if !dir.is_empty() {
-            out.push((
-                root.prefix.clone(),
-                version_id,
-                Some(ListEntry {
-                    name: dir.to_owned(),
-                    directory: true,
-                }),
-            ));
-        }
-    }
-    out
-}
-
 /// Builds a holder read for the exact `(bucket, key, version)` without resolving precaptured links.
 fn exact_read(
     run: &WorkflowRunRecord,
@@ -943,6 +709,240 @@ enum RemoteStep {
     Read,
     Collect,
     AuthList(Box<AuthDir>),
+}
+
+/// Attaches the admitted version for an unversioned directory child while keeping the original
+/// pin identity so child grant lookup still matches precaptured links.
+pub fn pin_directory_child(run: &WorkflowRunRecord, mut target: Target, local: NodeId) -> Target {
+    if target.version.is_none() {
+        let holder = target.node.unwrap_or(local);
+        if let Some(pin) = run.directory_pins.iter().find(|pin| {
+            pin.source_node_id.unwrap_or(local) == holder
+                && pin.bucket == target.bucket
+                && pin.key == target.key
+        }) {
+            target.version = Some(pin.version_id);
+        }
+    }
+    target
+}
+
+/// Resolves a precaptured link or directory child, returning `(admitted_pin, resolved_target)`.
+/// `admitted_pin` keeps the original `(node, bucket, key)` with its admitted `pin_version_id`.
+pub fn resolve_pin(run: &WorkflowRunRecord, target: Target, local: NodeId) -> (Target, Target) {
+    let mut pin = pin_directory_child(run, target, local);
+    let holder = pin.node.unwrap_or(local);
+    if pin.version.is_none()
+        && let Some(entry) = run.captured_remote.iter().find(|entry| {
+            entry.pin_node_id == holder
+                && entry.pin_bucket == pin.bucket
+                && entry.pin_key == pin.key
+        })
+    {
+        pin.version = Some(entry.pin_version_id);
+    }
+    let Some(version) = pin.version else {
+        return (pin.clone(), pin);
+    };
+    let Some(entry) = run.captured_remote.iter().find(|entry| {
+        entry.pin_node_id == holder
+            && entry.pin_bucket == pin.bucket
+            && entry.pin_key == pin.key
+            && entry.pin_version_id == version
+    }) else {
+        return (pin.clone(), pin);
+    };
+    let mut resolved = pin.clone();
+    if let InputSource::S3 {
+        bucket,
+        key,
+        version_id,
+    } = &entry.resolved.source
+        && let Some(resolved_ver) = version_id
+            .as_deref()
+            .and_then(|v| Ulid::from_string(v).ok())
+    {
+        resolved.bucket = bucket.clone();
+        resolved.key = key.clone();
+        resolved.version = Some(resolved_ver);
+        resolved.node = entry.resolved.source_node_id.or(Some(holder));
+        resolved.owned = false;
+    }
+    (pin, resolved)
+}
+
+/// Rewrites a precaptured link or captured directory child to its resolved versioned object so
+/// coordinator reads work both locally and after cross-node resume.
+pub fn resolve_precaptured(run: &WorkflowRunRecord, target: Target, local: NodeId) -> Target {
+    resolve_pin(run, target, local).1
+}
+
+/// Whether `resolved` points to a different `(holder, bucket, key, version)` than `pin`.
+pub(super) fn is_link_alias(pin: &Target, resolved: &Target, local: NodeId) -> bool {
+    let pin_node = pin.node.unwrap_or(local);
+    let resolved_node = resolved.node.unwrap_or(local);
+    resolved_node != pin_node
+        || resolved.bucket != pin.bucket
+        || resolved.key != pin.key
+        || resolved.version != pin.version
+}
+
+/// Whether `(holder, bucket, key)` lies under an admitted directory root or has captured pins.
+pub(super) fn has_captured_dir(
+    run: &WorkflowRunRecord,
+    local: NodeId,
+    holder: NodeId,
+    bucket: &str,
+    key: &str,
+) -> bool {
+    let prefix = match key.is_empty() || key.ends_with('/') {
+        true => key.to_owned(),
+        false => format!("{key}/"),
+    };
+    let under_root = run.directory_roots.iter().any(|root| {
+        root.source_node_id.unwrap_or(local) == holder
+            && root.bucket == bucket
+            && (root.prefix == prefix || root.prefix.starts_with(&prefix))
+    });
+    if under_root {
+        return true;
+    }
+    run.directory_pins.iter().any(|pin| {
+        pin.source_node_id.unwrap_or(local) == holder
+            && pin.bucket == bucket
+            && pin.key.strip_prefix(&prefix).is_some_and(|r| !r.is_empty())
+    })
+}
+
+/// Captures `(object_key, immediate_entry)` pairs for per-entry READ authorization of local
+/// captured listings, including nested empty directory roots.
+pub(super) fn captured_pins(
+    run: &WorkflowRunRecord,
+    local: NodeId,
+    holder: NodeId,
+    bucket: &str,
+    key: &str,
+) -> Vec<(String, ListEntry)> {
+    let prefix = match key.is_empty() || key.ends_with('/') {
+        true => key.to_owned(),
+        false => format!("{key}/"),
+    };
+    let mut out = Vec::new();
+    for pin in &run.directory_pins {
+        if pin.source_node_id.unwrap_or(local) != holder || pin.bucket != bucket {
+            continue;
+        }
+        let Some(rest) = pin.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let entry = match rest.split_once('/') {
+            Some((dir, _)) if !dir.is_empty() => ListEntry {
+                name: dir.to_owned(),
+                directory: true,
+            },
+            None => ListEntry {
+                name: rest.to_owned(),
+                directory: false,
+            },
+            _ => continue,
+        };
+        out.push((pin.key.clone(), entry));
+    }
+    for root in &run.directory_roots {
+        if root.source_node_id.unwrap_or(local) != holder || root.bucket != bucket {
+            continue;
+        }
+        let Some(rest) = root.prefix.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            continue;
+        }
+        let dir = rest.split('/').next().unwrap_or_default();
+        if !dir.is_empty() {
+            out.push((
+                root.prefix.clone(),
+                ListEntry {
+                    name: dir.to_owned(),
+                    directory: true,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Remote `(object_key, version_id, Option<ListEntry>)` entries that must pass live READ
+/// authorization on `holder` before `RemoteReadOperation` exposes `List` or folder `Stat`.
+fn remote_dir_checks(
+    run: &WorkflowRunRecord,
+    holder: NodeId,
+    bucket: &str,
+    key: &str,
+) -> Vec<(String, Ulid, Option<ListEntry>)> {
+    let prefix = match key.is_empty() || key.ends_with('/') {
+        true => key.to_owned(),
+        false => format!("{key}/"),
+    };
+    let mut out = Vec::new();
+    for pin in &run.directory_pins {
+        if pin.source_node_id != Some(holder) || pin.bucket != bucket {
+            continue;
+        }
+        let Some(rest) = pin.key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let entry = match rest.split_once('/') {
+            Some((dir, _)) if !dir.is_empty() => ListEntry {
+                name: dir.to_owned(),
+                directory: true,
+            },
+            None => ListEntry {
+                name: rest.to_owned(),
+                directory: false,
+            },
+            _ => continue,
+        };
+        out.push((pin.key.clone(), pin.version_id, Some(entry)));
+    }
+    for root in &run.directory_roots {
+        if root.source_node_id != Some(holder) || root.bucket != bucket {
+            continue;
+        }
+        let Some(version_id) = root.version_id else {
+            continue;
+        };
+        if root.prefix == prefix {
+            out.push((root.prefix.clone(), version_id, None));
+            continue;
+        }
+        let Some(rest) = root.prefix.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.trim_end_matches('/');
+        if rest.is_empty() {
+            continue;
+        }
+        let dir = rest.split('/').next().unwrap_or_default();
+        if !dir.is_empty() {
+            out.push((
+                root.prefix.clone(),
+                version_id,
+                Some(ListEntry {
+                    name: dir.to_owned(),
+                    directory: true,
+                }),
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
