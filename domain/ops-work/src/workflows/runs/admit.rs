@@ -140,65 +140,6 @@ impl RunRequest {
     }
 }
 
-/// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
-/// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
-fn value_refs(
-    value: &Value,
-    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
-) -> Result<(), String> {
-    match value {
-        Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
-            let parsed = super::data::parse_address(text).map_err(|error| error.to_string())?;
-            out.push(parsed);
-        }
-        Value::Array(items) => {
-            for item in items {
-                value_refs(item, out)?;
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values() {
-                value_refs(item, out)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Rewrites local unversioned file addresses in `value` with their resolved head versions.
-fn pin_versions(value: &mut Value, local: NodeId, versions: &BTreeMap<(String, String), Ulid>) {
-    match value {
-        Value::String(text) => {
-            let scheme = if text.starts_with("aruna://") {
-                Some("aruna://")
-            } else if text.starts_with("s3://") {
-                Some("s3://")
-            } else {
-                None
-            };
-            if let Some(scheme) = scheme
-                && let Ok((bucket, key, None, node)) = super::data::parse_address(text)
-                && node.is_none_or(|n| n == local)
-                && let Some(&version) = versions.get(&(bucket.clone(), key.clone()))
-            {
-                *text = super::data::format_address(scheme, &bucket, &key, Some(version), node);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                pin_versions(item, local, versions);
-            }
-        }
-        Value::Object(map) => {
-            for item in map.values_mut() {
-                pin_versions(item, local, versions);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Where a new run stands in a lineage: the run it resumes or repeats, and its cache scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lineage {
@@ -218,74 +159,6 @@ pub struct Lineage {
 pub struct AdmittedRun {
     pub record: WorkflowRunRecord,
     pub created: bool,
-}
-
-/// Upper bound on directory-entry pins captured from directory-valued parameters per run.
-const MAX_DIR_PINS: usize = 4096;
-/// Objects requested per listing page while capturing local directory parameters.
-const DIR_LIST_PAGE: usize = 256;
-
-#[derive(Debug, PartialEq)]
-struct DirScan {
-    bucket: String,
-    group_id: GroupId,
-    prefix: String,
-    pending: VecDeque<(String, Ulid)>,
-    checking: Option<(String, Ulid)>,
-    next_token: Option<ListContinuationToken>,
-}
-
-#[derive(Debug, PartialEq)]
-enum AdmitStep {
-    Group,
-    Feature,
-    Version,
-    Key(Box<VersionView>),
-    Existing {
-        view: Box<VersionView>,
-        digest: [u8; 32],
-    },
-    Inputs(Box<VersionView>),
-    Head {
-        view: Box<VersionView>,
-        bucket: String,
-        key: String,
-    },
-    DirVersion {
-        view: Box<VersionView>,
-        bucket: String,
-        key: String,
-        version_id: Ulid,
-    },
-    DirBucket {
-        view: Box<VersionView>,
-        bucket: String,
-        key: String,
-    },
-    DirList {
-        view: Box<VersionView>,
-        scan: Box<DirScan>,
-    },
-    DirAuth {
-        view: Box<VersionView>,
-        scan: Box<DirScan>,
-    },
-    Output(Box<VersionView>),
-    Encryption(Box<VersionView>),
-    Config {
-        view: Box<VersionView>,
-        protected: bool,
-    },
-    Remote {
-        view: Box<VersionView>,
-        protected: bool,
-        local_only: bool,
-    },
-    Record,
-    Submit(Box<WorkflowRunRecord>),
-    Job(Box<WorkflowRunRecord>),
-    Failed(CatalogError),
-    Rollback(CatalogError),
 }
 
 /// Admits one run on this node; see the module comment for the checks, in that order.
@@ -1272,6 +1145,133 @@ impl StartRunOperation {
                 Ok(Next::Call(change_call(record.run_id, vec![change])))
             }
         }
+    }
+}
+
+/// Upper bound on directory-entry pins captured from directory-valued parameters per run.
+const MAX_DIR_PINS: usize = 4096;
+/// Objects requested per listing page while capturing local directory parameters.
+const DIR_LIST_PAGE: usize = 256;
+
+#[derive(Debug, PartialEq)]
+struct DirScan {
+    bucket: String,
+    group_id: GroupId,
+    prefix: String,
+    pending: VecDeque<(String, Ulid)>,
+    checking: Option<(String, Ulid)>,
+    next_token: Option<ListContinuationToken>,
+}
+
+#[derive(Debug, PartialEq)]
+enum AdmitStep {
+    Group,
+    Feature,
+    Version,
+    Key(Box<VersionView>),
+    Existing {
+        view: Box<VersionView>,
+        digest: [u8; 32],
+    },
+    Inputs(Box<VersionView>),
+    Head {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirVersion {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+    },
+    DirBucket {
+        view: Box<VersionView>,
+        bucket: String,
+        key: String,
+    },
+    DirList {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
+    DirAuth {
+        view: Box<VersionView>,
+        scan: Box<DirScan>,
+    },
+    Output(Box<VersionView>),
+    Encryption(Box<VersionView>),
+    Config {
+        view: Box<VersionView>,
+        protected: bool,
+    },
+    Remote {
+        view: Box<VersionView>,
+        protected: bool,
+        local_only: bool,
+    },
+    Record,
+    Submit(Box<WorkflowRunRecord>),
+    Job(Box<WorkflowRunRecord>),
+    Failed(CatalogError),
+    Rollback(CatalogError),
+}
+
+/// Extracts `aruna://` and `s3://` addresses from workflow values so access, encryption, and
+/// remote capture checks cover file-valued parameters under every scheme the coordinator serves.
+fn value_refs(
+    value: &Value,
+    out: &mut Vec<(String, String, Option<Ulid>, Option<NodeId>)>,
+) -> Result<(), String> {
+    match value {
+        Value::String(text) if text.starts_with("aruna://") || text.starts_with("s3://") => {
+            let parsed = super::data::parse_address(text).map_err(|error| error.to_string())?;
+            out.push(parsed);
+        }
+        Value::Array(items) => {
+            for item in items {
+                value_refs(item, out)?;
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                value_refs(item, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Rewrites local unversioned file addresses in `value` with their resolved head versions.
+fn pin_versions(value: &mut Value, local: NodeId, versions: &BTreeMap<(String, String), Ulid>) {
+    match value {
+        Value::String(text) => {
+            let scheme = if text.starts_with("aruna://") {
+                Some("aruna://")
+            } else if text.starts_with("s3://") {
+                Some("s3://")
+            } else {
+                None
+            };
+            if let Some(scheme) = scheme
+                && let Ok((bucket, key, None, node)) = super::data::parse_address(text)
+                && node.is_none_or(|n| n == local)
+                && let Some(&version) = versions.get(&(bucket.clone(), key.clone()))
+            {
+                *text = super::data::format_address(scheme, &bucket, &key, Some(version), node);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                pin_versions(item, local, versions);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                pin_versions(item, local, versions);
+            }
+        }
+        _ => {}
     }
 }
 
