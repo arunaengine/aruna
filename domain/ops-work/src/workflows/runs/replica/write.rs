@@ -4,25 +4,27 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use aruna_core::calls::{IoCall, IoResult, Next};
+use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
     APPLETS_KEYSPACE, RUN_LOG_KEYSPACE, WORKFLOW_KEYSPACE, WORKFLOW_RUN_KEYSPACE,
     WORKFLOW_SOURCE_KEYSPACE, WORKFLOW_TOOL_KEYSPACE, WORKFLOW_VERSION_KEYSPACE,
 };
 use aruna_core::operation::{Operation, TransactionMode};
+use aruna_core::row_plan::PlanRows;
 use aruna_core::structs::execution::workflow::{
     ToolRecord, WorkflowFiles, WorkflowRecord, WorkflowVersionRecord, tool_key, version_key,
     workflow_key,
 };
 use aruna_core::structs::execution::workflow_run::{
-    ChunkKind, LogHead, ReplicatedWorkflow, WorkflowRunRecord, chunk_key, decode_page, head_key,
-    page_key, run_key, stage_prefix,
+    ChunkKind, LogHead, ReplicatedChunk, ReplicatedWorkflow, WorkflowRunRecord, chunk_key,
+    decode_page, head_key, page_key, run_key, stage_prefix,
 };
-use aruna_core::types::Key;
+use aruna_core::types::{Key, KeySpace, PageRows, Value};
 use aruna_core::workflow::source_digest;
 use aruna_workflow_contract::preflight::RunLogEntry;
 use byteview::ByteView;
+use ulid::Ulid;
 
 use super::super::run_row;
 use super::{
@@ -854,6 +856,48 @@ impl WriteReplicaOperation {
     }
 }
 
+impl Frame {
+    /// Writes a log page unless the stored copy holds more entries, and extends the head over it.
+    fn put_page(
+        &mut self,
+        run_id: Ulid,
+        number: u32,
+        bytes: Vec<u8>,
+        existing: Option<Value>,
+    ) -> Result<(), CatalogError> {
+        let page = decode_page(&bytes).map_err(|_| CatalogError::Forbidden)?;
+        let shorter = existing
+            .as_deref()
+            .and_then(|row| decode_page(row).ok())
+            .is_some_and(|old| old.entries.len() > page.entries.len());
+        if shorter {
+            return Ok(());
+        }
+        let head = &mut self.head;
+        if number + 1 > head.pages {
+            head.pages = number + 1;
+            head.entries = page.entries.len() as u32;
+        } else if number + 1 == head.pages {
+            head.entries = head.entries.max(page.entries.len() as u32);
+        }
+        for entry in &page.entries {
+            match entry {
+                RunLogEntry::Begin { .. } => head.begun = true,
+                RunLogEntry::Change { seq, .. } => {
+                    head.last_seq = Some(head.last_seq.map_or(*seq, |last| last.max(*seq)));
+                }
+            }
+        }
+        let row = (
+            RUN_LOG_KEYSPACE,
+            page_key(run_id, number),
+            ByteView::from(bytes),
+        );
+        self.writes.push(row);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum WriteStep {
     Read,
@@ -878,4 +922,84 @@ pub(super) struct StageScan {
     writes: Vec<(&'static str, Key, ByteView)>,
     deletes: Vec<(&'static str, Key)>,
     seen: Vec<(u64, u8, Key, Option<u64>)>,
+}
+
+/// The stored rows a frame is checked against.
+#[derive(Default)]
+struct StoredRows {
+    run: Option<WorkflowRunRecord>,
+    workflow: Option<Value>,
+    version: Option<Value>,
+    source: Option<Value>,
+    staged_workflow: Option<Value>,
+    staged_version: Option<Value>,
+    staged_source: Option<Value>,
+    /// The stamp of this transfer; a transfer without one is new on this node.
+    meta: Option<Value>,
+}
+
+/// What one frame decides: the rows it writes and deletes, the log head its pages make, the
+/// catalog rows and run its chunks assembled, and the tools staged for its transfer.
+#[derive(Default)]
+struct Frame {
+    transfer: u64,
+    more: bool,
+    stub: bool,
+    head: LogHead,
+    writes: Vec<(&'static str, Key, ByteView)>,
+    deletes: Vec<(&'static str, Key)>,
+    workflow: Option<Vec<u8>>,
+    version: Option<Vec<u8>>,
+    source: Option<Vec<u8>>,
+    run: Option<WorkflowRunRecord>,
+    staged_tools: Vec<(String, String)>,
+    tools_dirty: bool,
+}
+
+/// The rows `first` read, by key; a value count that does not match the read is a runner fault.
+fn known_rows(
+    reads: Vec<(KeySpace, Key)>,
+    values: Vec<Option<Value>>,
+    now_ms: u64,
+) -> Result<PlanRows, IoError> {
+    if values.len() != reads.len() {
+        return Err(IoError::Unexpected {
+            expected: "IoResult::Values with one value per read row",
+            got: "IoResult::Values",
+        });
+    }
+    Ok(PlanRows::with_rows(reads.into_iter().zip(values), now_ms))
+}
+
+/// A row `first` read; any other row is a fault of this operation.
+fn read_row(rows: &mut PlanRows, space: KeySpace, key: Key) -> Result<Option<Value>, IoError> {
+    rows.read(space, key).map_err(|_| IoError::Unexpected {
+        expected: "a row the first read asked for",
+        got: "a row it did not read",
+    })
+}
+
+/// Fills a catalog row of a final frame; a second copy of the same row is refused.
+fn hold_once(slot: &mut Option<Vec<u8>>, bytes: Vec<u8>) -> Result<(), CatalogError> {
+    if slot.is_some() {
+        return Err(CatalogError::Forbidden);
+    }
+    *slot = Some(bytes);
+    Ok(())
+}
+
+/// Writes `run` and its visitor index row unless the stored copy is newer.
+fn push_run(
+    writes: &mut Vec<(&'static str, Key, ByteView)>,
+    stored: Option<&WorkflowRunRecord>,
+    run: &WorkflowRunRecord,
+) -> Result<(), CatalogError> {
+    if stored.is_some_and(|old| keep_stored(old, run)) {
+        return Ok(());
+    }
+    writes.push(run_row(run)?);
+    if let Some(index_key) = run.visitor_index_key() {
+        writes.push((APPLETS_KEYSPACE, index_key, ByteView::from(Vec::new())));
+    }
+    Ok(())
 }
