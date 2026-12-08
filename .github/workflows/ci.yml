@@ -1134,13 +1134,14 @@ jobs:
   feature-checks:
     name: feature-checks (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Hang cap; after a lockfile change the writer leg also checks the node legs' dependencies.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: default and compute
-            cache-key: default-compute
+            writer: true
             run: |
               cargo check --workspace --locked
               cargo check -p aruna-compute --all-targets --no-default-features --locked
@@ -1149,12 +1150,10 @@ jobs:
               done
           # The node compiles its own configuration under each feature, so it is checked apart.
           - name: node and docker
-            cache-key: node-docker
             run: |
               cargo check -p aruna --lib --bins --no-default-features --locked
               cargo check -p aruna --lib --bins --no-default-features --features docker --locked
           - name: node apptainer and kubernetes
-            cache-key: node-apptainer-k8s
             run: |
               cargo check -p aruna --lib --bins --no-default-features --features apptainer --locked
               cargo check -p aruna --lib --bins --no-default-features --features kubernetes --locked
@@ -1163,16 +1162,34 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
+      # One cache for every leg; only the writer leg saves it, so the legs never race on main.
       - name: Set up Rust
+        id: rust
         uses: ./.github/actions/rust-setup
         with:
-          # Separate cache per leg so parallel runs on main do not overwrite each other's crates.
-          shared-key: feature-checks-${{ matrix.cache-key }}
+          shared-key: feature-checks
+          save: ${{ matrix.writer == true }}
 
       - name: Check the feature selection
         run: |
           set -euo pipefail
           ${{ matrix.run }}
+
+      # The node legs need other third-party features. The wrapper passes Cargo's rustc probes and
+      # fails each workspace crate at once; --keep-going still checks every third-party crate.
+      - name: Check the node legs' dependencies
+        if: matrix.writer && github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true'
+        run: |
+          export RUSTC_WORKSPACE_WRAPPER="$RUNNER_TEMP/rustc-skip"
+          cat > "$RUSTC_WORKSPACE_WRAPPER" <<'EOF'
+          #!/bin/sh
+          case " $* " in *" --crate-name ___ "*) ;; *" --crate-name "*) exit 1 ;; esac
+          exec "$@"
+          EOF
+          chmod +x "$RUSTC_WORKSPACE_WRAPPER"
+          for features in "" docker apptainer kubernetes; do
+            cargo check --keep-going -p aruna --lib --bins --no-default-features --features "$features" --locked || true
+          done
 
   # Builds the eLabFTW example for WASM and runs it in the plugin runtime against fakes.
   elabftw-example:
