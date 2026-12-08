@@ -316,6 +316,172 @@ impl PutOutputOperation {
         });
         self.call(PutStep::DeleteCopy, IoCall::child(delete))
     }
+
+    fn stage_created(&mut self, result: IoResult) -> PutNext {
+        match result.child::<BucketInfo, CreateBucketError>()? {
+            Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.read_config(),
+            Err(error) => Err(JobError::retryable(format!(
+                "output staging bucket create failed: {error}"
+            ))),
+        }
+    }
+
+    fn bucket_read(&mut self, result: IoResult) -> PutNext {
+        let scope = self.scope.clone();
+        let info = result
+            .child::<BucketInfo, GetBucketError>()?
+            .map_err(|error| bucket_lookup_error("output", error))?;
+        if info.group_id != scope.run.group_id {
+            return Err(JobError::permanent(
+                "output bucket is outside the execution group",
+            ));
+        }
+        let (bucket, key) = self.destination();
+        let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
+            auth_context: scope.auth(),
+            path: object_permission_path(
+                scope.run.realm_id,
+                scope.run.group_id,
+                scope.run.node_id,
+                bucket,
+                key,
+            ),
+            required_permission: Permission::WRITE,
+        });
+        self.call(PutStep::Allowed, IoCall::child(check))
+    }
+
+    fn write_allowed(&mut self, result: IoResult) -> PutNext {
+        let allowed = result
+            .child::<bool, AuthorizationError>()?
+            .map_err(|error| authorization_error("output", error))?;
+        if !allowed {
+            let (bucket, key) = self.destination();
+            return Err(JobError::permanent(format!(
+                "output {bucket}/{key} access denied"
+            )));
+        }
+        self.read_config()
+    }
+
+    fn quota_read(&mut self, result: IoResult) -> PutNext {
+        let config = result
+            .child::<RealmConfigDocument, GetConfigError>()?
+            .map_err(|error| JobError::retryable(format!("output quota lookup failed: {error}")))?;
+        self.quota_ceiling = config
+            .quota
+            .effective_group_ceiling(&self.scope.run.group_id);
+        self.fetch()
+    }
+
+    fn output_fetched(&mut self, result: IoResult) -> PutNext {
+        let body = match compute_answer(result)? {
+            ComputeAnswer::Output(body) => body.map_err(|error| output_read_error(&error))?,
+            ComputeAnswer::Stopped => return Err(capture_cancelled()),
+            _ => return Err(no_backend()),
+        };
+        self.size = body.size;
+        self.failure = body.failure.clone();
+        self.body = Some(body);
+        let routing = SnapshotOperation::new(
+            &self.scope.routing,
+            self.scope.run.group_id,
+            BucketRules::Named(self.write_bucket.clone()),
+        );
+        self.call(PutStep::Routing, IoCall::child(routing))
+    }
+
+    fn routing_read(&mut self, result: IoResult) -> PutNext {
+        let routing = result
+            .child::<RoutingSnapshot, RoutingInputsError>()?
+            .map_err(|error| routing_error("output write", error))?;
+        let gate = GateOperation::new(self.scope.run.realm_id, self.now_ms);
+        self.call(PutStep::Gate(Box::new(routing)), IoCall::child(gate))
+    }
+
+    fn gate_read(&mut self, result: IoResult, routing: RoutingSnapshot) -> PutNext {
+        let gate = result
+            .child::<Option<GateContext>, GateContextError>()?
+            .map_err(|error| gate_error("output write", error))?;
+        if gate.as_ref().is_some_and(|gate| !gate.admitting) {
+            return Err(gate_stopped("output write"));
+        }
+        self.put(routing, gate)
+    }
+
+    fn put_answered(&mut self, result: IoResult) -> PutNext {
+        // A failure caused by the container-side stream keeps its own classification.
+        let put = result.child::<PutObjectResult, PutObjectError>()?;
+        let put = put.map_err(|error| match self.failure.take() {
+            Some(backend) => output_read_error(&backend),
+            None => put_object_error("output write", error),
+        })?;
+        self.put_done(put)
+    }
+
+    fn source_authorized(&mut self, result: IoResult) -> PutNext {
+        let source = result
+            .child::<SourceAuthorization, SourceAuthorizationError>()?
+            .map_err(|error| match error {
+                SourceAuthorizationError::Denied => {
+                    JobError::permanent("output staging read access denied")
+                }
+                SourceAuthorizationError::Unavailable(error) => {
+                    JobError::retryable(format!("output staging authorization failed: {error}"))
+                }
+            })?;
+        let quota = QuotaOperation::new(self.scope.routing.clone());
+        self.call(PutStep::Quota(Box::new(source)), IoCall::child(quota))
+    }
+
+    fn copy_routing_read(&mut self, result: IoResult, source: SourceAuthorization) -> PutNext {
+        let routing = result
+            .child::<NodeRouting, RoutingInputsError>()?
+            .map_err(|error| routing_error("output copy", error))?;
+        self.replicate(source, routing)
+    }
+
+    fn copy_replicated(&mut self, result: IoResult) -> PutNext {
+        let copied = result
+            .child::<ReplicateScopeResult, ReplicateScopeError>()?
+            .map_err(|error| output_replication_error(error.failure(), error.to_string()))?;
+        if copied.failed > 0 || copied.replicated == 0 && copied.skipped == 0 {
+            return Err(output_replication_error(
+                copied.failure.unwrap_or(ReplicationFailure::Other),
+                copied
+                    .last_error
+                    .unwrap_or_else(|| "output copy made no progress".to_string()),
+            ));
+        }
+        self.delete_copy()
+    }
+
+    fn copy_deleted(&mut self, result: IoResult) -> PutNext {
+        match result.child::<DeleteObjectResult, DeleteObjectError>()? {
+            Ok(_) | Err(DeleteObjectError::NoSuchVersion) => {
+                let delete = DeleteBucketOperation::new(self.write_bucket.clone());
+                self.call(PutStep::DeleteStage, IoCall::child(delete))
+            }
+            Err(error) => Err(JobError::retryable(format!(
+                "output staging delete failed: {error}"
+            ))),
+        }
+    }
+
+    fn stage_deleted(&mut self, result: IoResult) -> PutNext {
+        match result.child::<(), DeleteBucketError>()? {
+            Ok(()) | Err(DeleteBucketError::NotFound) => self.finish(),
+            Err(error) => Err(JobError::retryable(format!(
+                "output staging bucket delete failed: {error}"
+            ))),
+        }
+    }
+
+    fn put_announced(&mut self, result: IoResult) -> PutNext {
+        // Live replication and watchers are best effort after a committed put.
+        let _ = result.child::<(), IoError>()?;
+        self.finish()
+    }
 }
 
 impl Operation for PutOutputOperation {
@@ -354,157 +520,21 @@ impl Operation for PutOutputOperation {
     }
 
     fn next(&mut self, result: IoResult) -> PutNext {
-        let scope = self.scope.clone();
         match std::mem::replace(&mut self.step, PutStep::Announce) {
-            PutStep::Stage => match result.child::<BucketInfo, CreateBucketError>()? {
-                Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.read_config(),
-                Err(error) => Err(JobError::retryable(format!(
-                    "output staging bucket create failed: {error}"
-                ))),
-            },
-            PutStep::Bucket => {
-                let info = result
-                    .child::<BucketInfo, GetBucketError>()?
-                    .map_err(|error| bucket_lookup_error("output", error))?;
-                if info.group_id != scope.run.group_id {
-                    return Err(JobError::permanent(
-                        "output bucket is outside the execution group",
-                    ));
-                }
-                let (bucket, key) = self.destination();
-                let check = CheckPermissionsOperation::new(CheckPermissionsConfig {
-                    auth_context: scope.auth(),
-                    path: object_permission_path(
-                        scope.run.realm_id,
-                        scope.run.group_id,
-                        scope.run.node_id,
-                        bucket,
-                        key,
-                    ),
-                    required_permission: Permission::WRITE,
-                });
-                self.call(PutStep::Allowed, IoCall::child(check))
-            }
-            PutStep::Allowed => {
-                let allowed = result
-                    .child::<bool, AuthorizationError>()?
-                    .map_err(|error| authorization_error("output", error))?;
-                if !allowed {
-                    let (bucket, key) = self.destination();
-                    return Err(JobError::permanent(format!(
-                        "output {bucket}/{key} access denied"
-                    )));
-                }
-                self.read_config()
-            }
-            PutStep::Config => {
-                let config = result
-                    .child::<RealmConfigDocument, GetConfigError>()?
-                    .map_err(|error| {
-                        JobError::retryable(format!("output quota lookup failed: {error}"))
-                    })?;
-                self.quota_ceiling = config.quota.effective_group_ceiling(&scope.run.group_id);
-                self.fetch()
-            }
-            PutStep::Fetch => {
-                let body = match compute_answer(result)? {
-                    ComputeAnswer::Output(body) => {
-                        body.map_err(|error| output_read_error(&error))?
-                    }
-                    ComputeAnswer::Stopped => return Err(capture_cancelled()),
-                    _ => return Err(no_backend()),
-                };
-                self.size = body.size;
-                self.failure = body.failure.clone();
-                self.body = Some(body);
-                let routing = SnapshotOperation::new(
-                    &scope.routing,
-                    scope.run.group_id,
-                    BucketRules::Named(self.write_bucket.clone()),
-                );
-                self.call(PutStep::Routing, IoCall::child(routing))
-            }
-            PutStep::Routing => {
-                let routing = result
-                    .child::<RoutingSnapshot, RoutingInputsError>()?
-                    .map_err(|error| routing_error("output write", error))?;
-                let gate = GateOperation::new(scope.run.realm_id, self.now_ms);
-                self.call(PutStep::Gate(Box::new(routing)), IoCall::child(gate))
-            }
-            PutStep::Gate(routing) => {
-                let gate = result
-                    .child::<Option<GateContext>, GateContextError>()?
-                    .map_err(|error| gate_error("output write", error))?;
-                if gate.as_ref().is_some_and(|gate| !gate.admitting) {
-                    return Err(gate_stopped("output write"));
-                }
-                self.put(*routing, gate)
-            }
-            PutStep::Put => {
-                // A failure caused by the container-side stream keeps its own classification.
-                let put = result.child::<PutObjectResult, PutObjectError>()?;
-                let put = put.map_err(|error| match self.failure.take() {
-                    Some(backend) => output_read_error(&backend),
-                    None => put_object_error("output write", error),
-                })?;
-                self.put_done(put)
-            }
-            PutStep::Source => {
-                let source = result
-                    .child::<SourceAuthorization, SourceAuthorizationError>()?
-                    .map_err(|error| match error {
-                        SourceAuthorizationError::Denied => {
-                            JobError::permanent("output staging read access denied")
-                        }
-                        SourceAuthorizationError::Unavailable(error) => JobError::retryable(
-                            format!("output staging authorization failed: {error}"),
-                        ),
-                    })?;
-                let quota = QuotaOperation::new(scope.routing.clone());
-                self.call(PutStep::Quota(Box::new(source)), IoCall::child(quota))
-            }
-            PutStep::Quota(source) => {
-                let routing = result
-                    .child::<NodeRouting, RoutingInputsError>()?
-                    .map_err(|error| routing_error("output copy", error))?;
-                self.replicate(*source, routing)
-            }
-            PutStep::Replicate => {
-                let copied = result
-                    .child::<ReplicateScopeResult, ReplicateScopeError>()?
-                    .map_err(|error| {
-                        output_replication_error(error.failure(), error.to_string())
-                    })?;
-                if copied.failed > 0 || copied.replicated == 0 && copied.skipped == 0 {
-                    return Err(output_replication_error(
-                        copied.failure.unwrap_or(ReplicationFailure::Other),
-                        copied
-                            .last_error
-                            .unwrap_or_else(|| "output copy made no progress".to_string()),
-                    ));
-                }
-                self.delete_copy()
-            }
-            PutStep::DeleteCopy => match result.child::<DeleteObjectResult, DeleteObjectError>()? {
-                Ok(_) | Err(DeleteObjectError::NoSuchVersion) => {
-                    let delete = DeleteBucketOperation::new(self.write_bucket.clone());
-                    self.call(PutStep::DeleteStage, IoCall::child(delete))
-                }
-                Err(error) => Err(JobError::retryable(format!(
-                    "output staging delete failed: {error}"
-                ))),
-            },
-            PutStep::DeleteStage => match result.child::<(), DeleteBucketError>()? {
-                Ok(()) | Err(DeleteBucketError::NotFound) => self.finish(),
-                Err(error) => Err(JobError::retryable(format!(
-                    "output staging bucket delete failed: {error}"
-                ))),
-            },
-            PutStep::Announce => {
-                // Live replication and watchers are best effort after a committed put.
-                let _ = result.child::<(), IoError>()?;
-                self.finish()
-            }
+            PutStep::Stage => self.stage_created(result),
+            PutStep::Bucket => self.bucket_read(result),
+            PutStep::Allowed => self.write_allowed(result),
+            PutStep::Config => self.quota_read(result),
+            PutStep::Fetch => self.output_fetched(result),
+            PutStep::Routing => self.routing_read(result),
+            PutStep::Gate(routing) => self.gate_read(result, *routing),
+            PutStep::Put => self.put_answered(result),
+            PutStep::Source => self.source_authorized(result),
+            PutStep::Quota(source) => self.copy_routing_read(result, *source),
+            PutStep::Replicate => self.copy_replicated(result),
+            PutStep::DeleteCopy => self.copy_deleted(result),
+            PutStep::DeleteStage => self.stage_deleted(result),
+            PutStep::Announce => self.put_announced(result),
         }
     }
 }
@@ -712,6 +742,85 @@ impl CaptureOutputsOperation {
         );
         self.call(CaptureStep::Put, IoCall::child(put))
     }
+
+    fn area_created(&mut self, result: IoResult) -> CaptureNext {
+        match result.child::<BucketInfo, CreateBucketError>()? {
+            Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.resolve_next(),
+            Err(error) => Err(JobError::retryable(format!(
+                "the run area bucket was not created: {error}"
+            ))),
+        }
+    }
+
+    fn wildcard_listed(&mut self, result: IoResult, output: OutputSelection) -> CaptureNext {
+        let mut matched = match compute_answer(result)? {
+            ComputeAnswer::Outputs(matched) => {
+                matched.map_err(|error| output_read_error(&error))?
+            }
+            ComputeAnswer::Stopped => return Err(capture_cancelled()),
+            _ => return Err(no_backend()),
+        };
+        matched.sort();
+        matched.dedup();
+        debug!(
+            pattern = %output.container_path,
+            matched = matched.len(),
+            "Expanded wildcard output"
+        );
+        let inputs = &self.scope.spec.inputs;
+        let expanded = expand_selection(&output, matched, inputs)?;
+        self.selections.extend(expanded);
+        self.resolve_next()
+    }
+
+    fn hint_read(&mut self, result: IoResult, bucket: String) -> CaptureNext {
+        match result.child::<BucketInfo, GetBucketError>()? {
+            Ok(info) => {
+                if let Some(binding) = info.distribution {
+                    let key = (self.scope.run.node_id, bucket);
+                    self.hints.insert(key, binding.hint());
+                }
+                self.next_hint()
+            }
+            Err(GetBucketError::NotFound) => self.next_hint(),
+            Err(error) => Err(JobError::retryable(format!(
+                "output bucket {bucket} could not be read: {error}"
+            ))),
+        }
+    }
+
+    fn commits_reserved(&mut self, result: IoResult) -> CaptureNext {
+        let control = result
+            .child::<AttemptControl, JobMutationError>()?
+            .map_err(|error| {
+                JobError::retryable(format!("output commit reservation failed: {error}"))
+            })?;
+        self.reserved(control)
+    }
+
+    fn role_read(&mut self, result: IoResult) -> CaptureNext {
+        if !result.child::<bool, IoError>()?.unwrap_or(false) {
+            let missing = uncaptured_input(&self.scope.spec, &self.scope.record);
+            let key = missing.unwrap_or_default();
+            return Err(JobError::permanent(format!(
+                "input `{key}` has no captured inputs to inherit refs from"
+            )));
+        }
+        self.inherit()
+    }
+
+    fn stops_read(&mut self, result: IoResult) -> CaptureNext {
+        match result.event()? {
+            Event::Job(JobEvent::Stops(stops)) if stops.cancelled => Err(capture_cancelled()),
+            _ => self.put_next(),
+        }
+    }
+
+    fn output_put(&mut self, result: IoResult) -> CaptureNext {
+        let output = result.child::<OutputObject, JobError>()??;
+        self.outputs.push(output);
+        self.next_output()
+    }
 }
 
 impl Operation for CaptureOutputsOperation {
@@ -744,72 +853,13 @@ impl Operation for CaptureOutputsOperation {
 
     fn next(&mut self, result: IoResult) -> CaptureNext {
         match std::mem::replace(&mut self.step, CaptureStep::Put) {
-            CaptureStep::Area => match result.child::<BucketInfo, CreateBucketError>()? {
-                Ok(_) | Err(CreateBucketError::BucketAlreadyExists) => self.resolve_next(),
-                Err(error) => Err(JobError::retryable(format!(
-                    "the run area bucket was not created: {error}"
-                ))),
-            },
-            CaptureStep::Resolve(output) => {
-                let mut matched = match compute_answer(result)? {
-                    ComputeAnswer::Outputs(matched) => {
-                        matched.map_err(|error| output_read_error(&error))?
-                    }
-                    ComputeAnswer::Stopped => return Err(capture_cancelled()),
-                    _ => return Err(no_backend()),
-                };
-                matched.sort();
-                matched.dedup();
-                debug!(
-                    pattern = %output.container_path,
-                    matched = matched.len(),
-                    "Expanded wildcard output"
-                );
-                let inputs = &self.scope.spec.inputs;
-                let expanded = expand_selection(&output, matched, inputs)?;
-                self.selections.extend(expanded);
-                self.resolve_next()
-            }
-            CaptureStep::Hint(bucket) => match result.child::<BucketInfo, GetBucketError>()? {
-                Ok(info) => {
-                    if let Some(binding) = info.distribution {
-                        let key = (self.scope.run.node_id, bucket);
-                        self.hints.insert(key, binding.hint());
-                    }
-                    self.next_hint()
-                }
-                Err(GetBucketError::NotFound) => self.next_hint(),
-                Err(error) => Err(JobError::retryable(format!(
-                    "output bucket {bucket} could not be read: {error}"
-                ))),
-            },
-            CaptureStep::Reserve => {
-                let control = result
-                    .child::<AttemptControl, JobMutationError>()?
-                    .map_err(|error| {
-                        JobError::retryable(format!("output commit reservation failed: {error}"))
-                    })?;
-                self.reserved(control)
-            }
-            CaptureStep::Role => {
-                if !result.child::<bool, IoError>()?.unwrap_or(false) {
-                    let missing = uncaptured_input(&self.scope.spec, &self.scope.record);
-                    let key = missing.unwrap_or_default();
-                    return Err(JobError::permanent(format!(
-                        "input `{key}` has no captured inputs to inherit refs from"
-                    )));
-                }
-                self.inherit()
-            }
-            CaptureStep::Stops => match result.event()? {
-                Event::Job(JobEvent::Stops(stops)) if stops.cancelled => Err(capture_cancelled()),
-                _ => self.put_next(),
-            },
-            CaptureStep::Put => {
-                let output = result.child::<OutputObject, JobError>()??;
-                self.outputs.push(output);
-                self.next_output()
-            }
+            CaptureStep::Area => self.area_created(result),
+            CaptureStep::Resolve(output) => self.wildcard_listed(result, output),
+            CaptureStep::Hint(bucket) => self.hint_read(result, bucket),
+            CaptureStep::Reserve => self.commits_reserved(result),
+            CaptureStep::Role => self.role_read(result),
+            CaptureStep::Stops => self.stops_read(result),
+            CaptureStep::Put => self.output_put(result),
         }
     }
 }
