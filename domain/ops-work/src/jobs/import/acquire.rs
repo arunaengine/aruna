@@ -46,20 +46,6 @@ pub(super) struct AcquiredSource {
     pub(super) pull: Option<PullProgress>,
 }
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Connector,
-    Current(aruna_core::structs::execution::harvest::RepositoryConnectorKind),
-    Repository,
-    Claim,
-    Bucket,
-    ObjectAllowed { group_id: Ulid },
-    Object,
-    SourceAllowed,
-    Source,
-    Spool,
-}
-
 /// Acquires the source the job's spec names.
 #[derive(Debug, PartialEq)]
 pub(super) struct AcquireSourceOperation {
@@ -69,6 +55,73 @@ pub(super) struct AcquireSourceOperation {
 }
 
 type Turn = Result<Next<AcquiredSource>, ImportFailure>;
+
+impl Operation for AcquireSourceOperation {
+    type Output = AcquiredSource;
+    type Error = ImportFailure;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Turn {
+        let spec = self.run.spec.clone();
+        let auth = &spec.auth_context;
+        match &spec.source {
+            ImportRoCrateSource::Repository {
+                group_id,
+                connector_id,
+                ..
+            } => {
+                self.step = Step::Connector;
+                let view = ConnectorViewOperation::new(*group_id, *connector_id);
+                Ok(Next::Call(IoCall::child(view)))
+            }
+            ImportRoCrateSource::Upload { upload_id } => {
+                self.step = Step::Claim;
+                let (upload_id, owner) = (*upload_id, auth.user_id);
+                let (job_id, now_ms) = (self.run.job_id, self.now_ms);
+                let build = move || ClaimUploadOperation::new(upload_id, owner, job_id, now_ms);
+                let seed = upload_id.to_bytes();
+                Ok(Next::Call(IoCall::retry_with(build, &seed)))
+            }
+            ImportRoCrateSource::Object { bucket, .. } => {
+                self.step = Step::Bucket;
+                Ok(Next::Call(bucket_call(bucket)))
+            }
+            ImportRoCrateSource::Connector {
+                group_id,
+                connector_id,
+                path,
+            } => {
+                self.step = Step::SourceAllowed;
+                let allowed = source_permission_path(
+                    auth.realm_id,
+                    *group_id,
+                    self.run.owner_node,
+                    *connector_id,
+                    path,
+                );
+                Ok(Next::Call(permission_call(auth, allowed, Permission::READ)))
+            }
+        }
+    }
+
+    fn next(&mut self, result: IoResult) -> Turn {
+        match std::mem::replace(&mut self.step, Step::Spool) {
+            Step::Connector => self.connector_read(result),
+            Step::Current(kind) => self.current_crate_read(result, kind),
+            Step::Repository => self.repository_acquired(result),
+            Step::Claim => self.upload_claimed(result),
+            Step::Bucket => self.bucket_read(result),
+            Step::ObjectAllowed { group_id } => self.object_allowed(result, group_id),
+            Step::Object => self.object_read(result),
+            Step::SourceAllowed => self.source_allowed(result),
+            Step::Source => self.source_read(result),
+            Step::Spool => Ok(acquired(result.child::<ImportInput, ImportFailure>()??)),
+        }
+    }
+}
 
 impl AcquireSourceOperation {
     pub(super) fn new(run: ImportRun) -> Self {
@@ -289,92 +342,18 @@ impl AcquireSourceOperation {
     }
 }
 
-fn wrong_source() -> ImportFailure {
-    ImportFailure::Retryable("the import source changed while it was read".to_string())
-}
-
-fn acquired(input: ImportInput) -> Next<AcquiredSource> {
-    Next::Done(AcquiredSource {
-        input,
-        identifiers: Vec::new(),
-        pull: None,
-    })
-}
-
-impl Operation for AcquireSourceOperation {
-    type Output = AcquiredSource;
-    type Error = ImportFailure;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Turn {
-        let spec = self.run.spec.clone();
-        let auth = &spec.auth_context;
-        match &spec.source {
-            ImportRoCrateSource::Repository {
-                group_id,
-                connector_id,
-                ..
-            } => {
-                self.step = Step::Connector;
-                let view = ConnectorViewOperation::new(*group_id, *connector_id);
-                Ok(Next::Call(IoCall::child(view)))
-            }
-            ImportRoCrateSource::Upload { upload_id } => {
-                self.step = Step::Claim;
-                let (upload_id, owner) = (*upload_id, auth.user_id);
-                let (job_id, now_ms) = (self.run.job_id, self.now_ms);
-                let build = move || ClaimUploadOperation::new(upload_id, owner, job_id, now_ms);
-                let seed = upload_id.to_bytes();
-                Ok(Next::Call(IoCall::retry_with(build, &seed)))
-            }
-            ImportRoCrateSource::Object { bucket, .. } => {
-                self.step = Step::Bucket;
-                Ok(Next::Call(bucket_call(bucket)))
-            }
-            ImportRoCrateSource::Connector {
-                group_id,
-                connector_id,
-                path,
-            } => {
-                self.step = Step::SourceAllowed;
-                let allowed = source_permission_path(
-                    auth.realm_id,
-                    *group_id,
-                    self.run.owner_node,
-                    *connector_id,
-                    path,
-                );
-                Ok(Next::Call(permission_call(auth, allowed, Permission::READ)))
-            }
-        }
-    }
-
-    fn next(&mut self, result: IoResult) -> Turn {
-        match std::mem::replace(&mut self.step, Step::Spool) {
-            Step::Connector => self.connector_read(result),
-            Step::Current(kind) => self.current_crate_read(result, kind),
-            Step::Repository => self.repository_acquired(result),
-            Step::Claim => self.upload_claimed(result),
-            Step::Bucket => self.bucket_read(result),
-            Step::ObjectAllowed { group_id } => self.object_allowed(result, group_id),
-            Step::Object => self.object_read(result),
-            Step::SourceAllowed => self.source_allowed(result),
-            Step::Source => self.source_read(result),
-            Step::Spool => Ok(acquired(result.child::<ImportInput, ImportFailure>()??)),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
-enum SpoolStep {
-    Guard,
+enum Step {
+    Connector,
+    Current(aruna_core::structs::execution::harvest::RepositoryConnectorKind),
+    Repository,
+    Claim,
+    Bucket,
+    ObjectAllowed { group_id: Ulid },
+    Object,
+    SourceAllowed,
+    Source,
     Spool,
-    Stops,
-    StopsAfterError(Box<aruna_core::errors::BlobError>),
-    Discard(ImportFailure),
 }
 
 /// Stores a source stream as the job's hidden input. A stop ends the stream, and a blob that
@@ -475,6 +454,27 @@ impl SpoolSourceOperation {
             Err(_) => Err(stopped),
         }
     }
+}
+
+#[derive(Debug, PartialEq)]
+enum SpoolStep {
+    Guard,
+    Spool,
+    Stops,
+    StopsAfterError(Box<aruna_core::errors::BlobError>),
+    Discard(ImportFailure),
+}
+
+fn wrong_source() -> ImportFailure {
+    ImportFailure::Retryable("the import source changed while it was read".to_string())
+}
+
+fn acquired(input: ImportInput) -> Next<AcquiredSource> {
+    Next::Done(AcquiredSource {
+        input,
+        identifiers: Vec::new(),
+        pull: None,
+    })
 }
 
 #[cfg(test)]
