@@ -91,14 +91,6 @@ pub struct ResolvedBackend {
     pub config_generation: u64,
 }
 
-#[derive(Debug, PartialEq)]
-enum ResolveStep {
-    Select,
-    Held(Box<BackendFacts>),
-    Subject(Box<BackendFacts>),
-    Fenced,
-}
-
 type ResolveNext = Result<Next<ResolvedBackend>, JobError>;
 
 /// Resolves the backend for a run, or an error when none is eligible. A receipted execution is
@@ -118,6 +110,28 @@ pub struct ResolveBackendOperation {
     config: (u64, [u8; 32]),
     current_generation: u64,
     step: ResolveStep,
+}
+
+impl Operation for ResolveBackendOperation {
+    type Output = ResolvedBackend;
+    type Error = JobError;
+
+    fn first(&mut self) -> ResolveNext {
+        let (backend, constraint) = (self.backend.clone(), self.constraint.clone());
+        Ok(Next::Call(compute_call(ComputeEffect::Select {
+            backend,
+            constraint,
+        })))
+    }
+
+    fn next(&mut self, result: IoResult) -> ResolveNext {
+        match std::mem::replace(&mut self.step, ResolveStep::Fenced) {
+            ResolveStep::Select => self.backend_selected(result),
+            ResolveStep::Held(facts) => self.reservations_read(result, facts),
+            ResolveStep::Subject(facts) => self.subject_read(result, *facts),
+            ResolveStep::Fenced => self.fence_checked(result),
+        }
+    }
 }
 
 impl ResolveBackendOperation {
@@ -234,62 +248,12 @@ impl ResolveBackendOperation {
     }
 }
 
-impl Operation for ResolveBackendOperation {
-    type Output = ResolvedBackend;
-    type Error = JobError;
-
-    fn first(&mut self) -> ResolveNext {
-        let (backend, constraint) = (self.backend.clone(), self.constraint.clone());
-        Ok(Next::Call(compute_call(ComputeEffect::Select {
-            backend,
-            constraint,
-        })))
-    }
-
-    fn next(&mut self, result: IoResult) -> ResolveNext {
-        match std::mem::replace(&mut self.step, ResolveStep::Fenced) {
-            ResolveStep::Select => self.backend_selected(result),
-            ResolveStep::Held(facts) => self.reservations_read(result, facts),
-            ResolveStep::Subject(facts) => self.subject_read(result, *facts),
-            ResolveStep::Fenced => self.fence_checked(result),
-        }
-    }
-}
-
 #[derive(Debug, PartialEq)]
-enum RunStep {
-    FreshCancel,
-    Recheck,
-    StartFence,
-    Deferred,
-    Resolve,
-    Preparing,
-    Published,
-    Parked,
-    Prepare,
-    ParkedOnError(Box<JobError>),
-    Ready(Box<PreparedTask>),
-    Image(Box<PreparedTask>),
-    Granted(String),
-    LaunchSite(Box<LaunchPlan>),
-    Intent(Box<TaskSpec>),
-    IntentIntent,
-    CancelWrite,
-    Fence(Box<TaskSpec>),
-    Submit,
-    Running,
-    Progress(bool),
-    Recover,
-    /// A child that ends the run.
-    Last,
-}
-
-/// What an attempt is launched with, once the backend granted its resources.
-#[derive(Debug, PartialEq)]
-struct LaunchPlan {
-    task: TaskSpec,
-    image: String,
-    granted: GrantedResources,
+enum ResolveStep {
+    Select,
+    Held(Box<BackendFacts>),
+    Subject(Box<BackendFacts>),
+    Fenced,
 }
 
 type RunNext = Result<Next<()>, IoError>;
@@ -311,6 +275,72 @@ pub struct ExecutionRunOperation {
     scope: Option<Arc<AttemptScope>>,
     now_ms: u64,
     step: RunStep,
+}
+
+impl Operation for ExecutionRunOperation {
+    type Output = ();
+    type Error = IoError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> RunNext {
+        if self.token.is_none() {
+            warn!(job_id = %self.job_id(), "Execution job has no claim token; skipping");
+            return Ok(Next::Done(()));
+        }
+        let spec = match &self.spec {
+            Some(spec) => spec.clone(),
+            None => return Ok(Next::Done(())),
+        };
+        // A fresh cancel before any attempt: no container exists, so the job ends directly.
+        if self.record.cancel_requested && self.record.attempt_intent.is_none() {
+            return self.cancel_write(RunStep::FreshCancel);
+        }
+        if self.wiring.serving.is_none() {
+            let error = JobError::permanent("execution needs a net handle");
+            let result = execution_result(&self.bucket, None, Vec::new(), Default::default());
+            let ending = RunEnding::Fail { error, result };
+            let settle = self.settle();
+            let end = EndRunOperation::new(self.job_id(), self.claim()?, ending, settle);
+            return self.call(RunStep::Last, IoCall::child(end));
+        }
+        // A device job's admission is rechecked first: a backend config change, including lost
+        // session support, is retryable, and the backend may be restored.
+        if let Some(recheck) = RecheckAdmission::of_job(&self.record, self.claim()?, spec) {
+            return self.call(RunStep::Recheck, IoCall::child(recheck));
+        }
+        self.resolve()
+    }
+
+    fn next(&mut self, result: IoResult) -> RunNext {
+        match std::mem::replace(&mut self.step, RunStep::Last) {
+            RunStep::FreshCancel => self.cancelled(result, "Fresh cancellation write failed"),
+            RunStep::StartFence => self.fenced(result),
+            RunStep::Deferred => self.deferral_written(result),
+            RunStep::Recheck => self.admission_rechecked(result),
+            RunStep::Resolve => self.backend_resolved(result),
+            RunStep::Preparing => self.preparing_written(result),
+            RunStep::Published => self.preparing_published(result),
+            RunStep::Parked => self.park_checked(result),
+            RunStep::Prepare => self.attempt_prepared(result),
+            RunStep::ParkedOnError(error) => self.error_parked(result, *error),
+            RunStep::Ready(prepared) => self.ready_written(result, *prepared),
+            RunStep::Image(prepared) => self.image_resolved(result, *prepared),
+            RunStep::Granted(image) => self.resources_granted(result, image),
+            RunStep::LaunchSite(plan) => self.site_read(result, *plan),
+            RunStep::Intent(task) => self.intent_answered(result, *task),
+            RunStep::IntentIntent => self.conflict_record_read(result),
+            RunStep::CancelWrite => self.cancelled(result, "Pre-submit cancellation write failed"),
+            RunStep::Fence(task) => self.fence_answered(result, task),
+            RunStep::Submit => self.submit_answered(result),
+            RunStep::Running => self.running_written(result),
+            RunStep::Progress(cancel_requested) => self.running_published(result, cancel_requested),
+            RunStep::Recover => self.recovery_answered(result),
+            RunStep::Last => self.run_settled(result),
+        }
+    }
 }
 
 impl ExecutionRunOperation {
@@ -799,70 +829,40 @@ impl ExecutionRunOperation {
     }
 }
 
-impl Operation for ExecutionRunOperation {
-    type Output = ();
-    type Error = IoError;
+#[derive(Debug, PartialEq)]
+enum RunStep {
+    FreshCancel,
+    Recheck,
+    StartFence,
+    Deferred,
+    Resolve,
+    Preparing,
+    Published,
+    Parked,
+    Prepare,
+    ParkedOnError(Box<JobError>),
+    Ready(Box<PreparedTask>),
+    Image(Box<PreparedTask>),
+    Granted(String),
+    LaunchSite(Box<LaunchPlan>),
+    Intent(Box<TaskSpec>),
+    IntentIntent,
+    CancelWrite,
+    Fence(Box<TaskSpec>),
+    Submit,
+    Running,
+    Progress(bool),
+    Recover,
+    /// A child that ends the run.
+    Last,
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> RunNext {
-        if self.token.is_none() {
-            warn!(job_id = %self.job_id(), "Execution job has no claim token; skipping");
-            return Ok(Next::Done(()));
-        }
-        let spec = match &self.spec {
-            Some(spec) => spec.clone(),
-            None => return Ok(Next::Done(())),
-        };
-        // A fresh cancel before any attempt: no container exists, so the job ends directly.
-        if self.record.cancel_requested && self.record.attempt_intent.is_none() {
-            return self.cancel_write(RunStep::FreshCancel);
-        }
-        if self.wiring.serving.is_none() {
-            let error = JobError::permanent("execution needs a net handle");
-            let result = execution_result(&self.bucket, None, Vec::new(), Default::default());
-            let ending = RunEnding::Fail { error, result };
-            let settle = self.settle();
-            let end = EndRunOperation::new(self.job_id(), self.claim()?, ending, settle);
-            return self.call(RunStep::Last, IoCall::child(end));
-        }
-        // A device job's admission is rechecked first: a backend config change, including lost
-        // session support, is retryable, and the backend may be restored.
-        if let Some(recheck) = RecheckAdmission::of_job(&self.record, self.claim()?, spec) {
-            return self.call(RunStep::Recheck, IoCall::child(recheck));
-        }
-        self.resolve()
-    }
-
-    fn next(&mut self, result: IoResult) -> RunNext {
-        match std::mem::replace(&mut self.step, RunStep::Last) {
-            RunStep::FreshCancel => self.cancelled(result, "Fresh cancellation write failed"),
-            RunStep::StartFence => self.fenced(result),
-            RunStep::Deferred => self.deferral_written(result),
-            RunStep::Recheck => self.admission_rechecked(result),
-            RunStep::Resolve => self.backend_resolved(result),
-            RunStep::Preparing => self.preparing_written(result),
-            RunStep::Published => self.preparing_published(result),
-            RunStep::Parked => self.park_checked(result),
-            RunStep::Prepare => self.attempt_prepared(result),
-            RunStep::ParkedOnError(error) => self.error_parked(result, *error),
-            RunStep::Ready(prepared) => self.ready_written(result, *prepared),
-            RunStep::Image(prepared) => self.image_resolved(result, *prepared),
-            RunStep::Granted(image) => self.resources_granted(result, image),
-            RunStep::LaunchSite(plan) => self.site_read(result, *plan),
-            RunStep::Intent(task) => self.intent_answered(result, *task),
-            RunStep::IntentIntent => self.conflict_record_read(result),
-            RunStep::CancelWrite => self.cancelled(result, "Pre-submit cancellation write failed"),
-            RunStep::Fence(task) => self.fence_answered(result, task),
-            RunStep::Submit => self.submit_answered(result),
-            RunStep::Running => self.running_written(result),
-            RunStep::Progress(cancel_requested) => self.running_published(result, cancel_requested),
-            RunStep::Recover => self.recovery_answered(result),
-            RunStep::Last => self.run_settled(result),
-        }
-    }
+/// What an attempt is launched with, once the backend granted its resources.
+#[derive(Debug, PartialEq)]
+struct LaunchPlan {
+    task: TaskSpec,
+    image: String,
+    granted: GrantedResources,
 }
 
 #[cfg(test)]
