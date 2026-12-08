@@ -132,7 +132,7 @@ fn claim_calls() {
     let read = read_row(FILL_CLAIM_KEYSPACE, b"fill".to_vec());
     assert_eq!(operation.first(), Ok(Next::Call(read)));
     let row = (
-        FILL_CLAIM_KEYSPACE.to_string(),
+        FILL_CLAIM_KEYSPACE,
         b"fill".to_vec().into(),
         claim(1, 1_000).to_bytes().unwrap().into(),
     );
@@ -260,7 +260,7 @@ async fn fenced_keeps_nothing() {
         ..LocalFence::default()
     };
     let write = Effect::Storage(StorageEffect::Write {
-        key_space: DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+        key_space: DISTRIBUTION_FENCE_KEYSPACE,
         key: LocalFence::key(id(1)).into(),
         value: fence.to_bytes().unwrap().into(),
         txn_id: None,

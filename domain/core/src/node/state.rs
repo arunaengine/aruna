@@ -27,12 +27,7 @@ pub enum NodeInfoError {
 /// The info document rows of `node_ids`, in this order.
 fn info_reads(node_ids: impl Iterator<Item = NodeId>) -> Vec<(KeySpace, Key)> {
     node_ids
-        .map(|node_id| {
-            (
-                NODE_INFO_KEYSPACE.to_string(),
-                Key::from(node_info_key(node_id)),
-            )
-        })
+        .map(|node_id| (NODE_INFO_KEYSPACE, Key::from(node_info_key(node_id))))
         .collect()
 }
 
@@ -139,7 +134,7 @@ impl InstallInfoOperation {
                 .to_bytes()
                 .map_err(|error| NodeInfoError::Invalid(error.to_string()))?;
             let key = Key::from(node_info_key(document.node_id));
-            writes.push((NODE_INFO_KEYSPACE.to_string(), key, Value::from(row)));
+            writes.push((NODE_INFO_KEYSPACE, key, Value::from(row)));
         }
         Ok(writes)
     }
@@ -252,7 +247,7 @@ mod info_tests {
             Next::Call(IoCall::Read(info_reads([node(1), node(2)].into_iter())))
         );
         let write = vec![(
-            NODE_INFO_KEYSPACE.to_string(),
+            NODE_INFO_KEYSPACE,
             Key::from(node_info_key(node(2))),
             Value::from(changed.to_bytes().unwrap()),
         )];
@@ -315,12 +310,7 @@ impl DrainStateOperation {
 
 /// The operator drain row, the departure report row, then the start fence row.
 fn drain_reads() -> Vec<(KeySpace, Key)> {
-    let read = |key: &[u8]| {
-        (
-            COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-            Key::from(key.to_vec()),
-        )
-    };
+    let read = |key: &[u8]| (COMPUTE_DEPARTURE_KEYSPACE, Key::from(key.to_vec()));
     vec![
         read(OPERATOR_DRAIN_KEY),
         read(DEPARTURE_KEY),
@@ -378,7 +368,7 @@ impl SetDrainOperation {
 
 fn drain_row() -> (KeySpace, Key) {
     (
-        COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+        COMPUTE_DEPARTURE_KEYSPACE,
         Key::from(OPERATOR_DRAIN_KEY.to_vec()),
     )
 }

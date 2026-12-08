@@ -313,9 +313,9 @@ fn unavailable<E>(_: E) -> MetadataApiError {
 }
 
 /// A page call of at most one row of `space`, to tell whether it holds any.
-fn any_row(space: &str) -> IoCall {
+fn any_row(space: &'static str) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: Key::from(Vec::new()),
         after: None,
         limit: 1,

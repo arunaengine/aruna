@@ -69,7 +69,7 @@ impl MemberKeysOperation {
     fn page(&mut self, after: Option<Key>) -> Next<MemberKeys> {
         self.paging = Some(true);
         Next::Call(IoCall::Page {
-            space: GROUP_ENCRYPTED_KEYSPACE.to_string(),
+            space: GROUP_ENCRYPTED_KEYSPACE,
             prefix: self.group_id.to_bytes().to_vec().into(),
             after,
             limit: BUCKET_PAGE,

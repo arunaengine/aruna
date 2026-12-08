@@ -71,7 +71,7 @@ fn failed(error: impl std::fmt::Display) -> BlobQueueError {
 
 fn catch_up_page(after: Option<Vec<u8>>, limit: usize) -> IoCall {
     IoCall::Page {
-        space: CATCH_UP_KEYSPACE.to_string(),
+        space: CATCH_UP_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after: after.map(Into::into),
         limit,
@@ -165,7 +165,7 @@ impl ProcessBootstrapOperation {
         let set_id = <[u8; 16]>::try_from(&key[..]).map(Ulid::from_bytes);
         let (Ok(set_id), Some((local, realm_id))) = (set_id, self.serving) else {
             self.step = DrainStep::Dropped;
-            let row = (CATCH_UP_KEYSPACE.to_string(), key);
+            let row = (CATCH_UP_KEYSPACE, key);
             return Ok(Next::Call(IoCall::Delete(vec![row])));
         };
         let walk = SetWalk {
@@ -824,7 +824,7 @@ impl SeedChildOperation {
         };
         let child = parent.for_child(self.scope.walk.set_id, &self.range);
         let row = (
-            BOOTSTRAP_KEYSPACE.to_string(),
+            BOOTSTRAP_KEYSPACE,
             self.key(self.range.range_id).into(),
             child.to_bytes()?.into(),
         );
@@ -1030,7 +1030,7 @@ mod tests {
         let store = |range_id: Ulid, cursor: BootstrapCursor| {
             let key = bootstrap_key(walk.set_id, target.member_id, range_id);
             let write = StorageEffect::Write {
-                key_space: BOOTSTRAP_KEYSPACE.to_string(),
+                key_space: BOOTSTRAP_KEYSPACE,
                 key: key.into(),
                 value: cursor.to_bytes().unwrap().into(),
                 txn_id: None,

@@ -134,11 +134,8 @@ impl Operation for IssueGrantOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, GrantError> {
         let job_id = self.config.job_id;
         Ok(Next::Call(IoCall::Read(vec![
-            (FEDERATION_KEYSPACE.to_string(), record_key(job_id).into()),
-            (
-                JOB_STATE_KEYSPACE.to_string(),
-                job_id.to_bytes().to_vec().into(),
-            ),
+            (FEDERATION_KEYSPACE, record_key(job_id).into()),
+            (JOB_STATE_KEYSPACE, job_id.to_bytes().to_vec().into()),
         ])))
     }
 

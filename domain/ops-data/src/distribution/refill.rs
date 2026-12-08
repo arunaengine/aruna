@@ -81,7 +81,7 @@ struct PageSpan {
 impl PageSpan {
     fn read(&self, end: IterEnd, config: &RefillConfig) -> IoCall {
         let range = StorageEffect::IterRange {
-            key_space: INVENTORY_KEYSPACE.to_string(),
+            key_space: INVENTORY_KEYSPACE,
             start: self.start.clone(),
             end,
             limit: config.page_rows,
@@ -132,7 +132,7 @@ struct RefillPageOperation {
     /// The head keys this page found, the sample it read, and the cursor it ends at.
     candidates: Vec<SampleEntry>,
     sample: Vec<SampleEntry>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     delta: i128,
     /// The sample read stopped before its end, so the count is not corrected yet.
     truncated: bool,
@@ -181,7 +181,7 @@ impl RefillPageOperation {
         };
         let (set_id, range_id) = (self.config.set_id, self.config.range_id);
         let sample = IoCall::Page {
-            space: KEY_SAMPLE_KEYSPACE.to_string(),
+            space: KEY_SAMPLE_KEYSPACE,
             prefix: sample_prefix(set_id, range_id).into(),
             after: None,
             limit: usize::from(SAMPLE_SIZE) + self.config.page_rows + SAMPLE_SLACK,
@@ -199,25 +199,16 @@ impl RefillPageOperation {
         kept.sort_by(|left, right| (left.priority, &left.key).cmp(&(right.priority, &right.key)));
         kept.dedup();
         kept.truncate(usize::from(SAMPLE_SIZE));
-        let mut writes: Vec<(String, Key, Value)> = (kept.iter())
+        let mut writes: Vec<(&'static str, Key, Value)> = (kept.iter())
             .filter(|entry| !current.contains(entry))
             .map(|entry| {
                 let key = entry.row_key(set_id, range_id);
-                (
-                    KEY_SAMPLE_KEYSPACE.to_string(),
-                    key.into(),
-                    Value::from(vec![]),
-                )
+                (KEY_SAMPLE_KEYSPACE, key.into(), Value::from(vec![]))
             })
             .collect();
         self.deletes = (current.iter())
             .filter(|entry| !kept.contains(entry))
-            .map(|entry| {
-                (
-                    KEY_SAMPLE_KEYSPACE.to_string(),
-                    entry.row_key(set_id, range_id).into(),
-                )
-            })
+            .map(|entry| (KEY_SAMPLE_KEYSPACE, entry.row_key(set_id, range_id).into()))
             .collect();
         let counted = stored
             .map(|value| RangeCounters::from_bytes(&value))
@@ -228,11 +219,7 @@ impl RefillPageOperation {
             false => size - counted.unwrap_or_default().sampled,
         };
         let cursor = postcard::to_allocvec(&self.next_cursor).map_err(ConversionError::from)?;
-        writes.push((
-            KEY_SAMPLE_KEYSPACE.to_string(),
-            cursor_key(&self.config),
-            cursor.into(),
-        ));
+        writes.push((KEY_SAMPLE_KEYSPACE, cursor_key(&self.config), cursor.into()));
         self.call(PageStep::Write, IoCall::Write(writes))
     }
 
@@ -253,7 +240,7 @@ impl RefillPageOperation {
         };
         let key = sample_count_key(self.config.set_id, self.config.range_id);
         let add = IoCall::AddCounters {
-            space: RANGE_COUNTER_KEYSPACE.to_string(),
+            space: RANGE_COUNTER_KEYSPACE,
             deltas: vec![(key.into(), delta)],
         };
         self.call(PageStep::AddCount, add)

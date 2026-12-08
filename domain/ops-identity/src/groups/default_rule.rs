@@ -242,7 +242,7 @@ impl Operation for PutDefaultOperation {
                 self.imports = inputs.imports;
                 self.state = DefaultState::ReadBackend;
                 Ok(Next::Call(IoCall::Read(vec![(
-                    STORAGE_BACKEND_KEYSPACE.to_string(),
+                    STORAGE_BACKEND_KEYSPACE,
                     backend_key(self.backend_id),
                 )])))
             }
@@ -314,7 +314,7 @@ impl DefaultWrite {
         }
     }
 
-    fn scan(&mut self, stage: WriteStage, space: &str, prefix: Key) -> DefaultTurn {
+    fn scan(&mut self, stage: WriteStage, space: &'static str, prefix: Key) -> DefaultTurn {
         let pages = PrefixPages::new(space, prefix, SCAN_PAGE);
         let call = pages.call();
         self.pages = Some(pages);
@@ -374,7 +374,7 @@ impl DefaultWrite {
             .take()
             .ok_or(PutGroupError::Unexpected("Write"))?;
         let mut writes = vec![(
-            STORAGE_ROUTING_KEYSPACE.to_string(),
+            STORAGE_ROUTING_KEYSPACE,
             routing_key(self.group_id),
             self.routing().to_bytes()?.into(),
         )];
@@ -425,10 +425,7 @@ impl Operation for DefaultWrite {
 
     fn first(&mut self) -> DefaultTurn {
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(self.backend_id),
-            ),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id)),
             group_fence_key(self.group_id),
         ])))
     }
@@ -575,7 +572,7 @@ mod tests {
     }
 
     /// The writes of a turn, as one write call.
-    fn written(turn: DefaultTurn) -> Vec<(String, Key, Value)> {
+    fn written(turn: DefaultTurn) -> Vec<(&'static str, Key, Value)> {
         match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes,
             _ => panic!("expected one write"),

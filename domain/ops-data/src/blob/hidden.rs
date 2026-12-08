@@ -83,9 +83,9 @@ fn within_budget(started_ms: u64, now_ms: u64) -> Result<(), MigrationError> {
     Ok(())
 }
 
-fn page_call(space: &str, after: Option<Vec<u8>>) -> IoCall {
+fn page_call(space: &'static str, after: Option<Vec<u8>>) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: Key::from(Vec::new()),
         after: after.map(Into::into),
         limit: SWEEP_PAGE_SIZE,
@@ -214,7 +214,7 @@ impl ProcessHiddenOperation {
         }
         let value = postcard::to_allocvec(&cursor).map_err(failed)?;
         let row = (
-            NODE_STATE_KEYSPACE.to_string(),
+            NODE_STATE_KEYSPACE,
             HIDDEN_CURSOR_KEY.to_vec().into(),
             value.into(),
         );
@@ -415,7 +415,7 @@ impl Operation for DeleteRowOperation {
 
     fn first(&mut self) -> Turn<()> {
         let key = self.key.take().ok_or_else(|| failed("no cleanup row"))?;
-        let row = (UPLOAD_CLEANUP_KEYSPACE.to_string(), key);
+        let row = (UPLOAD_CLEANUP_KEYSPACE, key);
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -875,7 +875,7 @@ impl DeleteUnclaimedOperation {
             return Ok(Next::Done(RecordCleanup::Protected));
         }
         self.step = ClaimStep::Deleted;
-        let row = (ROCRATE_UPLOAD_KEYSPACE.to_string(), self.row_key());
+        let row = (ROCRATE_UPLOAD_KEYSPACE, self.row_key());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -1099,7 +1099,7 @@ mod tests {
 
     async fn load_cursor(context: &DriverContext) -> SweepCursor {
         let read = StorageEffect::Read {
-            key_space: NODE_STATE_KEYSPACE.to_string(),
+            key_space: NODE_STATE_KEYSPACE,
             key: HIDDEN_CURSOR_KEY.to_vec().into(),
             txn_id: None,
         };
@@ -1190,11 +1190,16 @@ mod tests {
         })
     }
 
-    async fn write_row(storage: &StorageHandle, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn write_row(
+        storage: &StorageHandle,
+        key_space: &'static str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) {
         assert!(matches!(
             storage
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: ByteView::from(key),
                     value: ByteView::from(value),
                     txn_id: None,
@@ -1206,7 +1211,7 @@ mod tests {
 
     async fn stored_upload(storage: &StorageHandle, upload_id: Ulid) -> bool {
         let read = StorageEffect::Read {
-            key_space: ROCRATE_UPLOAD_KEYSPACE.to_string(),
+            key_space: ROCRATE_UPLOAD_KEYSPACE,
             key: upload_id.to_bytes().to_vec().into(),
             txn_id: None,
         };

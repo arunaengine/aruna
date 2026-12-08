@@ -82,7 +82,7 @@ pub fn mirror_delete_entry(
 pub fn repair_entry(record: SyncMirrorRecord) -> Result<(KeySpace, Key, Value), ConversionError> {
     let value = record.to_bytes()?;
     Ok((
-        MIRROR_REPAIR_KEYSPACE.to_string(),
+        MIRROR_REPAIR_KEYSPACE,
         repair_key(&record.relationship),
         ByteView::from(value),
     ))

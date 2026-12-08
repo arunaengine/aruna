@@ -778,7 +778,7 @@ impl Operation for RunCrateOperation {
                 let (record, _) = access_of(result)?;
                 self.step = ReadStep::Stored(Box::new(record));
                 Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_CRATE_KEYSPACE.to_string(),
+                    WORKFLOW_CRATE_KEYSPACE,
                     run_key(self.run_id),
                 )])))
             }
@@ -943,7 +943,7 @@ impl Operation for WriteProvenanceOperation {
                     }
                 };
                 let row = (
-                    WORKFLOW_CRATE_KEYSPACE.to_string(),
+                    WORKFLOW_CRATE_KEYSPACE,
                     run_key(self.run_id),
                     ByteView::from(jsonld.to_string().into_bytes()),
                 );

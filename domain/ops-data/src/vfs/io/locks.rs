@@ -276,7 +276,7 @@ impl VfsDispositionOperation {
             .map_err(|error| VfsError::Storage(error.to_string()))?;
         self.step = DispositionStep::Probe;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: prefix.into(),
             after: self.probe_after.clone(),
             limit: STATE_PAGE,

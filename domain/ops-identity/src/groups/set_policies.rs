@@ -255,7 +255,7 @@ impl GroupPoliciesWrite {
         }
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -312,16 +312,10 @@ impl Operation for GroupPoliciesWrite {
         let document = self.document_ref();
         let target = self.admin_target();
         Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*self.config.actor.realm_id.as_bytes()),
             ),
         ])))
@@ -411,7 +405,7 @@ mod tests {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: (*actor.realm_id.as_bytes()).into(),
                 value: document.to_bytes(actor).unwrap().into(),
                 txn_id: None,

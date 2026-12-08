@@ -150,7 +150,7 @@ impl DocumentSyncService {
             return Ok(false);
         };
         let key = topic_cursor_key(topic_id);
-        let stored = (self.storage_read(APPLIED_OPS_KEYSPACE.to_string(), key)).await?;
+        let stored = (self.storage_read(APPLIED_OPS_KEYSPACE, key)).await?;
         let cursor = applied_cursor_clock(self.node.storage(), topic_id, genesis, stored)?;
         Ok(targets.iter().all(|target| cursor.dominates(target)))
     }

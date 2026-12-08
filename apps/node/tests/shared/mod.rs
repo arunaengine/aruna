@@ -21,7 +21,7 @@ use aruna_api::routes::access::credentials::{
 use aruna_api::routes::access::groups::{
     CreateGroupRequest, CreateGroupResponse, GroupInfoResponse,
 };
-use aruna_api::s3::server::{S3Server, S3ServerHandle};
+use aruna_api::s3::server::{S3Server, S3ServerHandle, S3Settings};
 use aruna_api::server::state::ServerState;
 use aruna_api::server::{Server, ServerConfig};
 use aruna_blob::blob::BlobHandler;
@@ -222,11 +222,13 @@ async fn spawn_query_workers(
         address.to_string().as_str(),
         "localhost",
         context,
-        realm_id,
-        node_id,
-        encryption_key,
-        Default::default(),
-        test_cors_config(),
+        S3Settings {
+            realm_id,
+            node_id,
+            encryption_key,
+            rocrate_limits: Default::default(),
+            cors: test_cors_config(),
+        },
         Arc::new(NodeMetrics::new()),
     )
     .await?
@@ -422,7 +424,7 @@ pub(crate) async fn add_user(context: &DriverContext, user_id: UserId) -> TestRe
         attributes: Default::default(),
     };
     let row = (
-        aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+        aruna_core::keyspaces::USER_KEYSPACE,
         user_id.to_bytes().into(),
         postcard::to_allocvec(&user)?.into(),
     );
@@ -1478,11 +1480,13 @@ async fn spawn_s3_server(
         address.as_str(),
         host.clone(),
         context,
-        realm_id,
-        node_id,
-        encryption_key,
-        Default::default(),
-        test_cors_config(),
+        S3Settings {
+            realm_id,
+            node_id,
+            encryption_key,
+            rocrate_limits: Default::default(),
+            cors: test_cors_config(),
+        },
         metrics,
     )
     .await?;

@@ -32,7 +32,7 @@ impl Operation for AliasFamilyOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, JobRouteError> {
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_ALIAS_KEYSPACE.to_string(),
+            space: FAMILY_ALIAS_KEYSPACE,
             prefix: alias_prefix(self.job_id),
             after: None,
             limit: MAX_ALIAS_FAMILIES,
@@ -94,7 +94,7 @@ mod state_machine_tests {
         assert_eq!(
             alias.first(),
             Ok(Next::Call(IoCall::Page {
-                space: FAMILY_ALIAS_KEYSPACE.to_string(),
+                space: FAMILY_ALIAS_KEYSPACE,
                 prefix: alias_prefix(job()),
                 after: None,
                 limit: MAX_ALIAS_FAMILIES,

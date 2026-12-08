@@ -52,7 +52,6 @@ use s3s::{S3Request, S3Response, S3Result, s3_error};
 use tracing::{debug, error};
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn put_object(
     adapter: &ArunaS3Service,
     mut req: S3Request<PutObjectInput>,
@@ -282,7 +281,6 @@ pub(super) async fn put_object(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn copy_object(
     adapter: &ArunaS3Service,
     req: S3Request<CopyObjectInput>,

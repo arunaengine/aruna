@@ -186,7 +186,7 @@ async fn settles_gone_versions() {
     };
     let key = intent_key(Ulid::generate(), "raw/a.csv~X", id).to_vec();
     let write = aruna_core::effects::StorageEffect::Write {
-        key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: IMPORT_INTENT_KEYSPACE,
         key: key.clone().into(),
         value: intent.to_bytes().unwrap().into(),
         txn_id: None,
@@ -242,7 +242,7 @@ async fn settles_missing_copies() {
     };
     let row = intent_key(Ulid::generate(), "raw/a.txt~X", id).to_vec();
     let write = StorageEffect::Write {
-        key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: IMPORT_INTENT_KEYSPACE,
         key: row.clone().into(),
         value: intent.to_bytes().unwrap().into(),
         txn_id: None,

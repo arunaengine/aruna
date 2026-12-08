@@ -55,7 +55,7 @@ pub fn metadata_audit_key(group_id: GroupId, document_id: Ulid, audit_id: Ulid) 
 
 pub fn read_document_registry(document_id: Ulid, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: DOCUMENT_INDEX_KEYSPACE.to_string(),
+        key_space: DOCUMENT_INDEX_KEYSPACE,
         key: metadata_document_key(document_id),
         txn_id,
     })
@@ -63,7 +63,7 @@ pub fn read_document_registry(document_id: Ulid, txn_id: Option<TxnId>) -> Effec
 
 pub fn read_lifecycle_effect(graph_iri: &str, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+        key_space: GRAPH_LIFECYCLE_KEYSPACE,
         key: graph_lifecycle_key(graph_iri),
         txn_id,
     })
@@ -88,7 +88,7 @@ pub fn lifecycle_revision_entries(
     record: &MetadataLifecycleRecord,
     delete_actor: NodeId,
     placement: PlacementRef,
-) -> Result<Vec<(String, Key, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, ByteView)>, ConversionError> {
     let mut writes = vec![
         document_lifecycle_entry(record)?,
         lifecycle_revision_entry(record, delete_actor, placement)?,
@@ -103,9 +103,9 @@ pub fn lifecycle_revision_entries(
 pub fn audit_entry(
     record: &MetadataAuditRecord,
     audit_id: Ulid,
-) -> Result<(String, Key, ByteView), ConversionError> {
+) -> Result<(&'static str, Key, ByteView), ConversionError> {
     Ok((
-        METADATA_AUDIT_KEYSPACE.to_string(),
+        METADATA_AUDIT_KEYSPACE,
         metadata_audit_key(record.group_id, record.document_id, audit_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -116,10 +116,10 @@ pub fn create_outbox_entries(
     audit: &MetadataAuditRecord,
     audit_id: Ulid,
     outbox: Option<&DocumentOutboxRecord>,
-) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let mut writes = registry_write_entries(record)?;
     writes.push((
-        METADATA_AUDIT_KEYSPACE.to_string(),
+        METADATA_AUDIT_KEYSPACE,
         metadata_audit_key(record.group_id, record.document_id, audit_id),
         postcard::to_allocvec(audit)?.into(),
     ));
@@ -169,7 +169,7 @@ pub fn create_materialization_entries(
     outbox: Option<&DocumentOutboxRecord>,
     materialization_status: &MaterializationStatusRecord,
     materialization_job: &MetadataMaterializationRecord,
-) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let mut writes = create_outbox_entries(record, audit, audit_id, outbox)?;
     writes.push(materialization_status_entry(materialization_status)?);
     writes.push(materialization_job_entry(materialization_job)?);
@@ -183,7 +183,7 @@ pub fn event_projection_entries(
     outbox: Option<&DocumentOutboxRecord>,
     materialization_status: &MaterializationStatusRecord,
     materialization_job: &MetadataMaterializationRecord,
-) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
     let mut writes = aruna_core::storage_entries::logged_event_entries(event)?;
     writes.extend(aruna_core::storage_entries::checkpoint_entry(event));
     writes.extend(create_materialization_entries(
@@ -430,7 +430,7 @@ mod pure_tests {
         audit: &MetadataAuditRecord,
         audit_id: Ulid,
         outbox: &DocumentOutboxRecord,
-    ) -> Result<Vec<(String, ByteView, ByteView)>, ConversionError> {
+    ) -> Result<Vec<(&'static str, ByteView, ByteView)>, ConversionError> {
         create_outbox_entries(record, audit, audit_id, Some(outbox))
     }
 
@@ -444,17 +444,17 @@ mod pure_tests {
         write_create_effect(record, audit, audit_id, Some(outbox), txn_id)
     }
 
-    fn batch_parts(effect: Effect) -> (Vec<(String, ByteView, ByteView)>, Option<TxnId>) {
+    fn batch_parts(effect: Effect) -> (Vec<(&'static str, ByteView, ByteView)>, Option<TxnId>) {
         let Effect::Storage(StorageEffect::BatchWrite { writes, txn_id }) = effect else {
             panic!("expected one batch write");
         };
         (writes, txn_id)
     }
 
-    fn keys(writes: &[(String, ByteView, ByteView)]) -> Vec<(String, ByteView)> {
+    fn keys(writes: &[(&'static str, ByteView, ByteView)]) -> Vec<(&'static str, ByteView)> {
         writes
             .iter()
-            .map(|(key_space, key, _)| (key_space.clone(), key.clone()))
+            .map(|(key_space, key, _)| (*key_space, key.clone()))
             .collect()
     }
 
@@ -472,14 +472,14 @@ mod pure_tests {
         let revision_key = sync_revision_key(&outbox.target);
         let manifest_key = shard_manifest_key(&outbox.placement, &outbox.target);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE.to_string(), registry_key.clone()),
-            (DOCUMENT_INDEX_KEYSPACE.to_string(), document_key),
-            (METADATA_HOLDERS_KEYSPACE.to_string(), registry_key),
-            (UPDATED_INDEX_KEYSPACE.to_string(), updated_key),
-            (METADATA_AUDIT_KEYSPACE.to_string(), audit_key),
-            (SYNC_OUTBOX_KEYSPACE.to_string(), outbox_row_key),
-            (SYNC_REVISION_KEYSPACE.to_string(), revision_key),
-            (SHARD_MANIFEST_KEYSPACE.to_string(), manifest_key),
+            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (DOCUMENT_INDEX_KEYSPACE, document_key),
+            (METADATA_HOLDERS_KEYSPACE, registry_key),
+            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (METADATA_AUDIT_KEYSPACE, audit_key),
+            (SYNC_OUTBOX_KEYSPACE, outbox_row_key),
+            (SYNC_REVISION_KEYSPACE, revision_key),
+            (SHARD_MANIFEST_KEYSPACE, manifest_key),
         ];
 
         assert_eq!(keys(&writes), expected);
@@ -518,19 +518,19 @@ mod pure_tests {
         let updated_key = updated_index_key(record.updated_at_ms, record.document_id);
         let audit_key = metadata_audit_key(record.group_id, record.document_id, audit_id);
         let expected = vec![
-            (METADATA_INDEX_KEYSPACE.to_string(), registry_key.clone()),
-            (DOCUMENT_INDEX_KEYSPACE.to_string(), document_key),
-            (METADATA_HOLDERS_KEYSPACE.to_string(), registry_key),
-            (UPDATED_INDEX_KEYSPACE.to_string(), updated_key),
-            (METADATA_AUDIT_KEYSPACE.to_string(), audit_key),
-            (SYNC_OUTBOX_KEYSPACE.to_string(), outbox_key(&delete)),
+            (METADATA_INDEX_KEYSPACE, registry_key.clone()),
+            (DOCUMENT_INDEX_KEYSPACE, document_key),
+            (METADATA_HOLDERS_KEYSPACE, registry_key),
+            (UPDATED_INDEX_KEYSPACE, updated_key),
+            (METADATA_AUDIT_KEYSPACE, audit_key),
+            (SYNC_OUTBOX_KEYSPACE, outbox_key(&delete)),
         ];
 
         assert_eq!(writes.len(), 6);
         assert_eq!(keys(&writes), expected);
         for (key_space, _, _) in &writes {
-            assert_ne!(key_space.as_str(), SYNC_REVISION_KEYSPACE);
-            assert_ne!(key_space.as_str(), SHARD_MANIFEST_KEYSPACE);
+            assert_ne!(*key_space, SYNC_REVISION_KEYSPACE);
+            assert_ne!(*key_space, SHARD_MANIFEST_KEYSPACE);
         }
         Ok(())
     }

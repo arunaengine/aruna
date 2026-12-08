@@ -43,7 +43,7 @@ fn input(candidates: Vec<MembershipQuery>) -> PurgeVersionsInput {
         },
         auth: AuthContext::new(UserId::nil(realm()), realm()),
         candidates,
-        fences: vec![(BLOB_HEAD_KEYSPACE.to_string(), Key::from(vec![9]), None)],
+        fences: vec![(BLOB_HEAD_KEYSPACE, Key::from(vec![9]), None)],
         table: None,
     }
 }
@@ -57,11 +57,7 @@ where
 }
 
 fn release_guard() -> ReleaseGuards {
-    vec![(
-        BUCKET_RELEASE_KEYSPACE.to_string(),
-        Key::from(vec![1]),
-        None,
-    )]
+    vec![(BUCKET_RELEASE_KEYSPACE, Key::from(vec![1]), None)]
 }
 
 fn deleted(key: &str) -> BulkDeleteOutcome {

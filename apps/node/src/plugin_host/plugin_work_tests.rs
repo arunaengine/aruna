@@ -160,7 +160,7 @@ async fn locked_source_waits() {
             ..Default::default()
         };
         let write = StorageEffect::Write {
-            key_space: BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            key_space: BUCKET_ENCRYPTION_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             value: settings.to_bytes().unwrap().into(),
             txn_id: None,
@@ -173,7 +173,7 @@ async fn locked_source_waits() {
     let out_rec = BucketKeyRecord::new(out_key, Ulid::from_bytes([117; 16]), out_pub, 1);
     blob.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_KEY_KEYSPACE.to_string(),
+            key_space: BUCKET_KEY_KEYSPACE,
             key: out_key.key().into(),
             value: out_rec.to_bytes().unwrap().into(),
             txn_id: None,

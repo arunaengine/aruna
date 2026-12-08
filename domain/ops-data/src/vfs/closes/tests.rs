@@ -788,7 +788,7 @@ fn drain_drops_corrupt() {
     let Next::Call(IoCall::Delete(deletes)) = turn else {
         panic!("expected Delete for corrupt close row");
     };
-    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE.to_string(), corrupt_key)]);
+    assert_eq!(deletes, vec![(NFS_STATE_KEYSPACE, corrupt_key)]);
     let Next::Done(outcome) = op.next(IoResult::Done).unwrap() else {
         panic!("expected Done after deleting corrupt row");
     };

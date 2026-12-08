@@ -125,7 +125,7 @@ impl Operation for ObservedStateOperation {
 
     fn first(&mut self) -> Result<Next<LogicalJobState>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PROJECTION_KEYSPACE.to_string(),
+            space: FAMILY_PROJECTION_KEYSPACE,
             prefix: family_prefix(&self.family),
             after: None,
             limit: 1,
@@ -289,7 +289,7 @@ impl AdmitHereOperation {
         self.step = AdmitStep::Claims;
         let family = self.admission.identity.family();
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: kind_prefix(&family, JobRecordKind::Claim),
             after: None,
             limit: 1,

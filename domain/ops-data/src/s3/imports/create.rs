@@ -248,20 +248,14 @@ impl CreateImportOperation {
     }
 
     /// The bucket, its encryption, both storages, the group fence and any move rows.
-    fn reads(&self) -> Vec<(String, Key)> {
+    fn reads(&self) -> Vec<(&'static str, Key)> {
         let bucket: Key = self.input.bucket.as_bytes().to_vec().into();
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket),
-            (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(self.input.backend_id),
-            ),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(self.input.backend_id)),
             group_fence_key(self.input.group_id),
-            (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(self.write_backend()),
-            ),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(self.write_backend())),
         ];
         if self.input.move_existing {
             reads.extend(move_reads(&self.input.bucket).into_iter().skip(2));
@@ -415,7 +409,7 @@ impl CreateImportOperation {
     /// Reads one page of the group's rules; the state says what follows the last page.
     fn scan(&mut self, start_after: Option<Key>) -> Turn {
         let page = IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: self.input.group_id.to_bytes().to_vec().into(),
             after: start_after,
             limit: SCAN_PAGE,
@@ -455,13 +449,13 @@ impl CreateImportOperation {
         let id = self.ids.mint(self.now_ms);
         let record = self.record(id);
         let mut writes = vec![(
-            BACKEND_IMPORT_KEYSPACE.to_string(),
+            BACKEND_IMPORT_KEYSPACE,
             record.key(),
             record.to_bytes()?.into(),
         )];
         if let Some(bucket) = self.routed.take() {
             writes.push((
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 self.input.bucket.as_bytes().to_vec().into(),
                 bucket.to_bytes()?.into(),
             ));
@@ -495,7 +489,7 @@ impl CreateImportOperation {
     }
 
     /// The storage records with the state of each checked bucket, for the bucket icons.
-    fn noted_backends(&mut self) -> Result<Vec<(String, Key, Value)>, ImportRuleError> {
+    fn noted_backends(&mut self) -> Result<Vec<(&'static str, Key, Value)>, ImportRuleError> {
         let mut backends = std::mem::take(&mut self.backends);
         backends.dedup_by_key(|record| record.backend_id);
         let mut writes = Vec::new();
@@ -756,13 +750,10 @@ mod tests {
             panic!("expected one read, got {effects:?}");
         };
         let bucket: Key = b"bucket".to_vec().into();
-        let storage_row = (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
-            backend_key(backend_id()),
-        );
+        let storage_row = (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id()));
         let expected = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket),
             storage_row.clone(),
             group_fence_key(group()),
             storage_row,
@@ -975,8 +966,8 @@ mod tests {
         let [(rule_space, _, rule), (bucket_space, _, bucket)] = writes.as_slice() else {
             panic!("expected the rule and the bucket record")
         };
-        assert_eq!(rule_space, BACKEND_IMPORT_KEYSPACE);
-        assert_eq!(bucket_space, S3_BUCKET_KEYSPACE);
+        assert_eq!(*rule_space, BACKEND_IMPORT_KEYSPACE);
+        assert_eq!(*bucket_space, S3_BUCKET_KEYSPACE);
         let rule = BackendImport::from_bytes(rule).unwrap();
         assert_eq!(
             (rule.backend_prefix.as_str(), rule.key_prefix.as_str()),
@@ -1027,14 +1018,14 @@ mod tests {
             panic!("expected one batch write, got {effects:?}")
         };
         let (_, _, record) = (writes.iter())
-            .find(|(space, ..)| space == aruna_core::keyspaces::COMPRESSION_MIGRATION_KEYSPACE)
+            .find(|(space, ..)| *space == aruna_core::keyspaces::COMPRESSION_MIGRATION_KEYSPACE)
             .expect("the move record");
         let record = CompressionMigration::from_bytes(record).unwrap();
         assert!(record.moving);
         assert_eq!(record.prefix, "imported/");
         let queued = writes
             .iter()
-            .any(|(space, ..)| space == aruna_core::keyspaces::COMPRESSION_QUEUE_KEYSPACE);
+            .any(|(space, ..)| *space == aruna_core::keyspaces::COMPRESSION_QUEUE_KEYSPACE);
         assert!(queued);
         operation.step(Event::Storage(StorageEvent::BatchWriteResult {
             entries: Vec::new(),

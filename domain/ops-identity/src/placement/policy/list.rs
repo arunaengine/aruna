@@ -96,7 +96,7 @@ impl ListPoliciesOperation {
             Ok(true) => {
                 self.stage = ListStage::List;
                 Ok(Next::Call(IoCall::Page {
-                    space: PLACEMENT_POLICY_KEYSPACE.to_string(),
+                    space: PLACEMENT_POLICY_KEYSPACE,
                     prefix: Key::from(Vec::new()),
                     after: self.input.start_after.clone(),
                     limit: self.input.limit.clamp(1, POLICY_LIST_LIMIT),

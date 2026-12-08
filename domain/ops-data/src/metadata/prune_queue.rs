@@ -162,14 +162,12 @@ impl DeletedIndexOperation {
             let row = Key::from(document_key(document_id, &posting));
             match self.stage {
                 IndexStage::Iri => {
-                    self.iri
-                        .push((IRI_INDEX_KEYSPACE.to_string(), Key::from(posting)));
-                    self.iri.push((DOCUMENT_IRI_KEYSPACE.to_string(), row));
+                    self.iri.push((IRI_INDEX_KEYSPACE, Key::from(posting)));
+                    self.iri.push((DOCUMENT_IRI_KEYSPACE, row));
                 }
                 _ => {
-                    self.links.push((DOCUMENT_LINK_KEYSPACE.to_string(), row));
-                    self.links
-                        .push((DATA_LINK_KEYSPACE.to_string(), Key::from(posting)));
+                    self.links.push((DOCUMENT_LINK_KEYSPACE, row));
+                    self.links.push((DATA_LINK_KEYSPACE, Key::from(posting)));
                 }
             }
         }
@@ -513,7 +511,7 @@ impl PruneBatchOperation {
         self.stage = BatchStage::Finish;
         let deletes: Vec<(KeySpace, Key)> = std::mem::take(&mut self.completed)
             .into_iter()
-            .map(|key| (PRUNE_JOB_KEYSPACE.to_string(), ByteView::from(key)))
+            .map(|key| (PRUNE_JOB_KEYSPACE, ByteView::from(key)))
             .collect();
         if deletes.is_empty() {
             return Ok(self.result());
@@ -732,7 +730,7 @@ mod tests {
     async fn index_row_exists(storage: &StorageHandle, key: ByteView) -> bool {
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: aruna_core::keyspaces::IRI_INDEX_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::IRI_INDEX_KEYSPACE,
                 key,
                 txn_id: None,
             })
@@ -746,7 +744,7 @@ mod tests {
     async fn read_jobs(storage: &StorageHandle) -> Vec<GraphPruneRecord> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: PRUNE_JOB_KEYSPACE.to_string(),
+                key_space: PRUNE_JOB_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 16,
@@ -803,7 +801,7 @@ mod tests {
     #[test]
     fn foreign_graph_ignored() {
         let mut batch = pruned_batch("urn:other".to_string());
-        let job = (PRUNE_JOB_KEYSPACE.to_string(), ByteView::from(vec![1]));
+        let job = (PRUNE_JOB_KEYSPACE, ByteView::from(vec![1]));
         assert_eq!(
             batch.next(pruned()),
             Ok(Next::Call(IoCall::Delete(vec![job])))
@@ -917,12 +915,12 @@ mod tests {
             &storage,
             vec![
                 (
-                    aruna_core::keyspaces::IRI_INDEX_KEYSPACE.to_string(),
+                    aruna_core::keyspaces::IRI_INDEX_KEYSPACE,
                     index_key.clone(),
                     ByteView::from(vec![1u8]),
                 ),
                 (
-                    aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE.to_string(),
+                    aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE,
                     ByteView::from(document_row),
                     ByteView::from(Vec::new()),
                 ),
@@ -966,8 +964,8 @@ mod tests {
         );
         let document_row =
             aruna_core::structs::storage::data::link::document_key(record.document_id, &index_key);
-        let index = aruna_core::keyspaces::IRI_INDEX_KEYSPACE.to_string();
-        let document = aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE.to_string();
+        let index = aruna_core::keyspaces::IRI_INDEX_KEYSPACE;
+        let document = aruna_core::keyspaces::DOCUMENT_IRI_KEYSPACE;
         let rows = vec![
             (index, index_key.clone(), ByteView::from(vec![1u8])),
             (
@@ -1069,7 +1067,7 @@ mod tests {
         write_entries(
             &storage,
             vec![(
-                PRUNE_JOB_KEYSPACE.to_string(),
+                PRUNE_JOB_KEYSPACE,
                 ByteView::from(corrupt_key.clone()),
                 ByteView::from(vec![1, 2, 3]),
             )],
@@ -1106,7 +1104,7 @@ mod tests {
             &storage,
             vec![
                 (
-                    PRUNE_JOB_KEYSPACE.to_string(),
+                    PRUNE_JOB_KEYSPACE,
                     ByteView::from(corrupt_key.clone()),
                     ByteView::from(vec![1, 2, 3]),
                 ),

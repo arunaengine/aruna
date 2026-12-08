@@ -27,7 +27,7 @@ use super::{
 };
 use crate::harvest::read_connector::ConnectorView;
 use crate::jobs::repository::connector::ConnectorViewOperation;
-use crate::jobs::repository::invenio::reference::WriteRepositoryReference;
+use crate::jobs::repository::invenio::reference::{ReferenceTarget, WriteRepositoryReference};
 use crate::jobs::repository::{TransferError, is_reference, reference_source};
 use aruna_core::live_version::{LiveVersionInput, LiveVersionOperation};
 use aruna_ops_data::s3::object::put::{
@@ -355,17 +355,17 @@ impl Operation for WriteEntryOperation {
                 let bucket = self.bucket.take().ok_or_else(lost)?;
                 let random = (u128::from(self.run.seed) << 32) | u128::from(self.index);
                 self.step = Step::Reference;
-                Ok(Next::Call(IoCall::child(WriteRepositoryReference::new(
-                    kind,
-                    self.run.scope.clone(),
-                    self.run.job.clone(),
-                    (*spec).clone(),
+                let target = ReferenceTarget {
                     bucket,
-                    entry.target_key,
-                    entry.version_id,
+                    key: entry.target_key,
+                    version_id: entry.version_id,
                     descriptor,
-                    Ulid::from_parts(self.now_ms, random),
-                ))))
+                    operation_id: Ulid::from_parts(self.now_ms, random),
+                };
+                let (scope, job) = (self.run.scope.clone(), self.run.job.clone());
+                let write =
+                    WriteRepositoryReference::new(kind, scope, job, (*spec).clone(), target);
+                Ok(Next::Call(IoCall::child(write)))
             }
             Step::Reference => {
                 let metadata =

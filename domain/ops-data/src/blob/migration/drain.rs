@@ -324,7 +324,7 @@ impl Operation for ProcessMigrationsOperation {
 
     fn first(&mut self) -> RunTurn {
         Ok(Next::Call(IoCall::Page {
-            space: COMPRESSION_QUEUE_KEYSPACE.to_string(),
+            space: COMPRESSION_QUEUE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.take(),
             limit: BUCKET_PAGE,
@@ -669,7 +669,7 @@ impl MigratePageOperation {
 
     fn read_versions(&mut self) -> PageTurn {
         let page = IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
             after: self.record.cursor.clone().map(Into::into),
             limit: MIGRATION_ROWS,
@@ -1090,13 +1090,10 @@ pub(super) fn handover_call(
 ) -> Result<IoCall, MigrationError> {
     let key = bucket_key(bucket);
     let Some(handover) = handover else {
-        return Ok(IoCall::Delete(vec![(
-            MOVE_HANDOVER_KEYSPACE.to_string(),
-            key,
-        )]));
+        return Ok(IoCall::Delete(vec![(MOVE_HANDOVER_KEYSPACE, key)]));
     };
     let value = postcard::to_allocvec(handover).map_err(MigrationError::failed)?;
-    let row = (MOVE_HANDOVER_KEYSPACE.to_string(), key, value.into());
+    let row = (MOVE_HANDOVER_KEYSPACE, key, value.into());
     Ok(IoCall::Write(vec![row]))
 }
 
@@ -1158,7 +1155,7 @@ impl HandOverOperation {
         let after = place.after.take().map(Into::into);
         self.step = HandStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: IMPORT_INTENT_KEYSPACE.to_string(),
+            space: IMPORT_INTENT_KEYSPACE,
             prefix: object_prefix(import_id),
             after,
             limit: RULE_PAGE,
@@ -1179,7 +1176,7 @@ impl HandOverOperation {
                 intents: vec![(key.to_vec(), intent)],
             };
             let value = work.to_bytes()?.into();
-            writes.push((BLOB_CLEANUP_KEYSPACE.to_string(), key, value));
+            writes.push((BLOB_CLEANUP_KEYSPACE, key, value));
         }
         self.more = next;
         if writes.is_empty() {
@@ -1298,7 +1295,7 @@ impl StoreMigrationOperation {
             return self.leave();
         };
         self.step = StoreStep::Ahead;
-        let space = MIGRATION_AHEAD_KEYSPACE.to_string();
+        let space = MIGRATION_AHEAD_KEYSPACE;
         let key = self.key.clone();
         if ahead.rows.is_empty() {
             return Ok(Next::Call(IoCall::Delete(vec![(space, key)])));
@@ -1348,7 +1345,7 @@ impl Operation for StoreMigrationOperation {
                 }
                 self.step = StoreStep::Progress;
                 let row = (
-                    COMPRESSION_MIGRATION_KEYSPACE.to_string(),
+                    COMPRESSION_MIGRATION_KEYSPACE,
                     self.key.clone(),
                     record.to_bytes().map_err(MigrationError::failed)?.into(),
                 );
@@ -1368,9 +1365,9 @@ impl Operation for StoreMigrationOperation {
                 let aborted = request.is_some_and(|request| {
                     request.is_ok_and(|request| request.aborted_at_ms.is_some())
                 });
-                let mut deletes = vec![(COMPRESSION_QUEUE_KEYSPACE.to_string(), self.key.clone())];
+                let mut deletes = vec![(COMPRESSION_QUEUE_KEYSPACE, self.key.clone())];
                 if !aborted {
-                    deletes.push((RENAME_MOVE_KEYSPACE.to_string(), self.key.clone()));
+                    deletes.push((RENAME_MOVE_KEYSPACE, self.key.clone()));
                 }
                 self.step = StoreStep::Left;
                 Ok(Next::Call(IoCall::Delete(deletes)))
@@ -1472,7 +1469,7 @@ impl SettleMoveOperation {
             return self.call(SettleStep::Abandon, IoCall::child(abandon));
         }
         let deletes = (self.keys.iter())
-            .map(|key| (IMPORT_INTENT_KEYSPACE.to_string(), key.clone().into()))
+            .map(|key| (IMPORT_INTENT_KEYSPACE, key.clone().into()))
             .collect();
         self.call(SettleStep::Dropped, IoCall::Delete(deletes))
     }
@@ -1651,11 +1648,7 @@ impl AbandonOperation {
             version,
         };
         self.step = AbandonStep::Queued;
-        let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
-            key.into(),
-            work.to_bytes()?.into(),
-        );
+        let row = (BLOB_CLEANUP_KEYSPACE, key.into(), work.to_bytes()?.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }

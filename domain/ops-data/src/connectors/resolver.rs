@@ -463,7 +463,7 @@ pub fn read_offered_effect(source: &VersionSourceBinding) -> Result<Effect, Sour
         .filter(|bucket| !bucket.is_empty())
         .ok_or(SourceResolutionError::ResolveFailed)?;
     Ok(Effect::Storage(StorageEffect::Read {
-        key_space: OFFERED_DIRECTORY_KEYSPACE.to_string(),
+        key_space: OFFERED_DIRECTORY_KEYSPACE,
         key: bucket.as_bytes().into(),
         txn_id: None,
     }))

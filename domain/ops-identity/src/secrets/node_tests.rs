@@ -68,7 +68,7 @@ fn stored_info() -> SecretRecord {
     };
     let row = writes
         .iter()
-        .find(|(space, ..)| space == NODE_SECRETS_KEYSPACE)
+        .find(|(space, ..)| *space == NODE_SECRETS_KEYSPACE)
         .unwrap();
     postcard::from_bytes(&row.2).unwrap()
 }
@@ -80,7 +80,7 @@ fn create_writes_record() {
     let Next::Call(IoCall::Write(writes)) = next else {
         panic!("expected the record and audit write, got {next:?}");
     };
-    let spaces: Vec<_> = writes.iter().map(|(space, ..)| space.as_str()).collect();
+    let spaces: Vec<_> = writes.iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [ADMIN_AUDIT_KEYSPACE, NODE_SECRETS_KEYSPACE]);
     let next = operation.next(IoResult::Done).unwrap();
     let StorageEffect::VaultWrite { entry, txn_id, .. } = passed(&next) else {
@@ -223,7 +223,7 @@ fn widening_notifies_admins() {
         panic!("expected the record, audit and notice writes, got {next:?}");
     };
     let notices: Vec<NotificationOutboxRecord> = (writes.iter())
-        .filter(|(space, ..)| space == NOTIFICATION_OUTBOX_KEYSPACE)
+        .filter(|(space, ..)| *space == NOTIFICATION_OUTBOX_KEYSPACE)
         .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
         .collect();
     let mut recipients: Vec<_> = notices
@@ -264,6 +264,6 @@ fn widening_notifies_admins() {
     assert!(
         !writes
             .iter()
-            .any(|(space, ..)| space == NOTIFICATION_OUTBOX_KEYSPACE)
+            .any(|(space, ..)| *space == NOTIFICATION_OUTBOX_KEYSPACE)
     );
 }

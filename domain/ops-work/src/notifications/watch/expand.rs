@@ -213,7 +213,7 @@ mod tests {
                 context
                     .storage_handle
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -227,7 +227,7 @@ mod tests {
     async fn retry_rows(storage: &StorageHandle, realm: RealmId) -> Vec<(Vec<u8>, Vec<u8>)> {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 prefix: Some(watch_retry_prefix(realm).into()),
                 start: None,
                 limit: 64,
@@ -249,7 +249,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                    key_space: WATCH_INTEREST_KEYSPACE,
                     key: key.to_vec().into(),
                     value: value.into(),
                     txn_id: None,
@@ -262,7 +262,7 @@ mod tests {
     async fn count_inbox(storage: &StorageHandle) -> usize {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_INBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1024,
@@ -370,7 +370,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: AUTH_KEYSPACE.to_string(),
+                    key_space: AUTH_KEYSPACE,
                     key: group_id.to_bytes().to_vec().into(),
                     value: group.to_bytes(&actor_record).unwrap().into(),
                     txn_id: None,
@@ -437,7 +437,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: AUTH_KEYSPACE.to_string(),
+                    key_space: AUTH_KEYSPACE,
                     key: group_id.to_bytes().to_vec().into(),
                     value: replacement.to_bytes(&actor_record).unwrap().into(),
                     txn_id: None,

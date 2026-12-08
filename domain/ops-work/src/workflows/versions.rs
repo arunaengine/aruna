@@ -137,9 +137,9 @@ impl Operation for GetVersionOperation {
         let Some((workflow, access)) = self.workflow.take() else {
             self.workflow = Some(result.child::<(WorkflowRecord, Access), CatalogError>()??);
             let key = version_key(self.workflow_id, self.version);
-            let mut reads = vec![(WORKFLOW_VERSION_KEYSPACE.to_string(), key.clone())];
+            let mut reads = vec![(WORKFLOW_VERSION_KEYSPACE, key.clone())];
             if self.with_files {
-                reads.push((WORKFLOW_SOURCE_KEYSPACE.to_string(), key));
+                reads.push((WORKFLOW_SOURCE_KEYSPACE, key));
             }
             return Ok(Next::Call(IoCall::Read(reads)));
         };

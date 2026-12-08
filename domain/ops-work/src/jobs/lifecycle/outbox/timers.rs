@@ -39,7 +39,7 @@ impl Operation for LifecycleTimersOperation {
 
     fn first(&mut self) -> Result<Next<Vec<Effect>>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: WITNESS_DEADLINE_KEYSPACE.to_string(),
+            space: WITNESS_DEADLINE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,

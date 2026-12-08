@@ -98,10 +98,7 @@ impl Operation for DeleteReplicaOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        let row = (
-            DEVICE_REPLICA_KEYSPACE.to_string(),
-            replica_key(self.document_id),
-        );
+        let row = (DEVICE_REPLICA_KEYSPACE, replica_key(self.document_id));
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -160,7 +157,7 @@ impl Operation for StoreBudgetOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = (
-            NODE_STATE_KEYSPACE.to_string(),
+            NODE_STATE_KEYSPACE,
             CACHE_BUDGET_KEY.to_vec().into(),
             self.0.to_be_bytes().to_vec().into(),
         );
@@ -203,7 +200,7 @@ mod tests {
         held.displayed_jsonld = "x".repeat(100);
         assert!(drive(store_replica(&held), &context).await.is_ok());
         let size = StorageEffect::Write {
-            key_space: DEVICE_GRAPH_KEYSPACE.to_string(),
+            key_space: DEVICE_GRAPH_KEYSPACE,
             key: replica_key(held.document_id),
             value: 4_000u64.to_be_bytes().to_vec().into(),
             txn_id: None,
@@ -248,10 +245,7 @@ mod tests {
         assert_eq!(store.first(), Ok(Next::Call(IoCall::Write(vec![row]))));
         assert_eq!(store.next(IoResult::Done), Ok(Next::Done(())));
         let mut delete = delete_replica(held.document_id);
-        let row = (
-            DEVICE_REPLICA_KEYSPACE.to_string(),
-            replica_key(held.document_id),
-        );
+        let row = (DEVICE_REPLICA_KEYSPACE, replica_key(held.document_id));
         assert_eq!(delete.first(), Ok(Next::Call(IoCall::Delete(vec![row]))));
         assert_eq!(delete.next(IoResult::Done), Ok(Next::Done(())));
     }

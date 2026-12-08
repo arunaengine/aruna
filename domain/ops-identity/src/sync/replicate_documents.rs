@@ -256,7 +256,7 @@ impl ReplicateDocumentsOperation {
             PlacementAction::Delete(placement) => {
                 self.retry_needed = false;
                 let key = placement_key(self.config.realm_id, &placement);
-                IoCall::Delete(vec![(SYNC_PLACEMENT_KEYSPACE.to_string(), key)])
+                IoCall::Delete(vec![(SYNC_PLACEMENT_KEYSPACE, key)])
             }
         };
         Ok(Next::Call(call))

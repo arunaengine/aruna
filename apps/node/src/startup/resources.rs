@@ -886,7 +886,7 @@ mod tests {
     async fn read_usage(storage_handle: &StorageHandle, key: Vec<u8>) -> Option<Vec<u8>> {
         let event = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: USAGE_STATS_KEYSPACE.to_string(),
+                key_space: USAGE_STATS_KEYSPACE,
                 key: key.into(),
                 txn_id: None,
             })
@@ -943,7 +943,7 @@ mod tests {
         for key in global_shard_keys() {
             let event = storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: USAGE_STATS_KEYSPACE.to_string(),
+                    key_space: USAGE_STATS_KEYSPACE,
                     key: key.into(),
                     txn_id: None,
                 })
@@ -987,7 +987,7 @@ mod tests {
         };
         storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: b"older".to_vec().into(),
                 value: info.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1001,7 +1001,7 @@ mod tests {
         rebuild(&driver_ctx).await;
         let event = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: USAGE_STATS_KEYSPACE.to_string(),
+                key_space: USAGE_STATS_KEYSPACE,
                 key: usage_bucket_key("older").into(),
                 txn_id: None,
             })
@@ -1034,7 +1034,7 @@ mod tests {
 
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "late".to_string(),
+                key_space: "late",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -1070,7 +1070,7 @@ mod tests {
 
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "late".to_string(),
+                key_space: "late",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -1125,7 +1125,7 @@ mod tests {
 
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "late".to_string(),
+                key_space: "late",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,

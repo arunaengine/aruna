@@ -130,8 +130,8 @@ impl Operation for OlderJobOperation {
 #[derive(Debug, PartialEq)]
 pub(super) struct MaterializedCreateEvent {
     pub(super) raw_revision: Option<MetadataRawRevision>,
-    pub(super) raw_state_write: (String, ByteView, ByteView),
-    pub(super) validation_write: Option<(String, ByteView, ByteView)>,
+    pub(super) raw_state_write: (&'static str, ByteView, ByteView),
+    pub(super) validation_write: Option<(&'static str, ByteView, ByteView)>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -243,7 +243,7 @@ impl MaterializationJobOperation {
             MaterializationJobObsolescence::RetryAdvanced => {
                 self.stage = JobStage::Removed;
                 let index = (
-                    MATERIALIZATION_JOB_KEYSPACE.to_string(),
+                    MATERIALIZATION_JOB_KEYSPACE,
                     ByteView::from(std::mem::take(&mut self.job_key)),
                 );
                 return Ok(Next::Call(IoCall::Delete(vec![index])));
@@ -445,7 +445,7 @@ impl MaterializationJobOperation {
     ) -> MaterializationTurn<ProcessedMaterializationJob> {
         // The hold keeps refreshes off the raw view; the finish queues the mark itself.
         let hold = (
-            MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+            MATERIALIZATION_CAPTURE_KEYSPACE,
             document_job_key(self.job.document_id, self.job.event_id),
             ByteView::from(Vec::new()),
         );

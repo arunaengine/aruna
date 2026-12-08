@@ -53,16 +53,16 @@ impl From<IoError> for CatalogError {
 /// Rows a fenced write requires as read, and the rows it records its version in.
 #[derive(Debug, PartialEq)]
 struct Fence {
-    guards: Vec<(String, Key, Option<Value>)>,
-    receipts: Vec<(String, Key)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
+    receipts: Vec<(&'static str, Key)>,
 }
 
 /// The guard that the namespace marker still reads `marker`, and the receipt that advances it.
 fn marker_fence(bucket: &str, namespace: &str, marker: Option<Value>) -> Fence {
     let key: Key = namespace_marker(bucket, namespace).into();
-    let space = TABLE_MARKER_KEYSPACE.to_string();
+    let space = TABLE_MARKER_KEYSPACE;
     Fence {
-        guards: vec![(space.clone(), key.clone(), marker)],
+        guards: vec![(space, key.clone(), marker)],
         receipts: vec![(space, key)],
     }
 }
@@ -240,7 +240,7 @@ impl Operation for DropTableOperation {
             .ok_or_else(|| unreadable("the drop already ran"))?;
         let entry_id = self.ids.mint(self.now_ms).to_bytes();
         let row = (
-            TABLE_RETIREMENT_KEYSPACE.to_string(),
+            TABLE_RETIREMENT_KEYSPACE,
             Key::from(self.entry.key(&self.bucket, entry_id)),
             Value::from(self.entry.to_bytes().map_err(unreadable)?),
         );

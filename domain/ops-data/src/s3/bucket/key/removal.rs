@@ -124,7 +124,7 @@ impl RemoveHolderOperation {
         }
     }
 
-    fn scan(&mut self, step: RemovalStep, key_space: &str) -> Step {
+    fn scan(&mut self, step: RemovalStep, key_space: &'static str) -> Step {
         let bucket_id = self.settings.bucket_id.ok_or(RemovalError::NotEncrypted)?;
         self.step = step;
         let prefix = bucket_id.to_bytes().to_vec().into();
@@ -204,12 +204,12 @@ impl RemoveHolderOperation {
         if breaks && !self.input.confirm_recovery {
             return Err(RemovalError::RecoveryConfirmationRequired);
         }
-        let mut deletes: Vec<(String, Key)> =
-            vec![(BUCKET_HOLDER_KEYSPACE.to_string(), grant.key().into())];
+        let mut deletes: Vec<(&'static str, Key)> =
+            vec![(BUCKET_HOLDER_KEYSPACE, grant.key().into())];
         deletes.extend(
             removed
                 .iter()
-                .map(|copy| (KEY_COPY_KEYSPACE.to_string(), copy.key().into())),
+                .map(|copy| (KEY_COPY_KEYSPACE, copy.key().into())),
         );
         let active = self.settings.active_key();
         self.output = Some(RemovalResult {
@@ -281,11 +281,7 @@ impl Operation for RemoveHolderOperation {
                 let record = self.audit.take().ok_or(IoError::Unfinished)?;
                 let value = record.to_bytes()?;
                 self.step = RemovalStep::WriteAudit;
-                let row = (
-                    BUCKET_AUDIT_KEYSPACE.to_string(),
-                    record.key().into(),
-                    value.into(),
-                );
+                let row = (BUCKET_AUDIT_KEYSPACE, record.key().into(), value.into());
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             RemovalStep::WriteAudit => {

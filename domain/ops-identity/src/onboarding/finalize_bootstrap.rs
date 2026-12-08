@@ -767,7 +767,7 @@ mod tests {
     ) -> OnboardingSecretState {
         let state_value = match storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: ONBOARDING_KEYSPACE.to_string(),
+                key_space: ONBOARDING_KEYSPACE,
                 key: secret_state_key(enrollment_id),
                 txn_id: None,
             })
@@ -867,7 +867,7 @@ mod tests {
         fixture
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: (*fixture.realm_id.as_bytes()).into(),
                 value: value.into(),
                 txn_id: None,
@@ -894,7 +894,7 @@ mod tests {
         let event = fixture
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -911,7 +911,7 @@ mod tests {
     ) -> Vec<NotificationOutboxRecord> {
         match storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_OUTBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1024,
@@ -1179,7 +1179,7 @@ mod tests {
         let event = fixture
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: config_target.storage_keyspace().to_string(),
+                key_space: config_target.storage_keyspace(),
                 key: config_target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,

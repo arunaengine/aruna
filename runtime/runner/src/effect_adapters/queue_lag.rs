@@ -252,7 +252,7 @@ pub async fn probe_materialization_lag(
 /// Probe the depth of a keyspace-backed queue without record-age semantics.
 pub async fn probe_queue_depth(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     assume_active: bool,
 ) -> Result<QueueLagSnapshot, String> {
     let mut depth = 0usize;
@@ -306,13 +306,13 @@ fn advance(
 
 async fn iter_page(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     start_after: Option<ByteView>,
     limit: usize,
 ) -> Result<(Vec<ByteView>, Option<ByteView>), String> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: start_after.map(IterStart::After),
             limit,
@@ -367,10 +367,10 @@ mod tests {
         assert_eq!(due_prefix_ms(&[1, 2, 3]), None);
     }
 
-    async fn write_key(storage: &StorageHandle, key_space: &str, key: Vec<u8>) {
+    async fn write_key(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>) {
         let event = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: ByteView::from(key),
                 value: ByteView::from(&b"1"[..]),
                 txn_id: None,

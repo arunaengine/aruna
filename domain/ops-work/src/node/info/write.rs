@@ -164,12 +164,12 @@ impl InfoWriteOperation {
         let owed = document.epoch.publisher_generation.to_be_bytes().to_vec();
         Ok(vec![
             (
-                NODE_INFO_KEYSPACE.to_string(),
+                NODE_INFO_KEYSPACE,
                 Key::from(node_info_key(document.node_id)),
                 Value::from(row),
             ),
             (
-                COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+                COMPUTE_DEPARTURE_KEYSPACE,
                 Key::from(PUBLISH_OWED_KEY.to_vec()),
                 Value::from(owed),
             ),
@@ -186,16 +186,10 @@ impl InfoWriteOperation {
             realm_id: self.realm_id,
         };
         vec![
+            (SYNC_REVISION_KEYSPACE, sync_revision_key(&target)),
+            (NODE_INFO_KEYSPACE, Key::from(node_info_key(node_id))),
             (
-                SYNC_REVISION_KEYSPACE.to_string(),
-                sync_revision_key(&target),
-            ),
-            (
-                NODE_INFO_KEYSPACE.to_string(),
-                Key::from(node_info_key(node_id)),
-            ),
-            (
-                COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+                COMPUTE_DEPARTURE_KEYSPACE,
                 Key::from(OPERATOR_DRAIN_KEY.to_vec()),
             ),
         ]
@@ -301,7 +295,7 @@ impl Operation for InfoWriteOperation {
     fn first(&mut self) -> Turn {
         if let Write::Seed(document) = &self.write {
             let row = (
-                NODE_INFO_KEYSPACE.to_string(),
+                NODE_INFO_KEYSPACE,
                 Key::from(node_info_key(document.node_id)),
             );
             return Ok(Next::Call(IoCall::Read(vec![row])));
@@ -429,10 +423,7 @@ mod state_machine_tests {
     fn reading(change: InfoChange) -> InfoWriteOperation {
         let mut operation = InfoWriteOperation::revise(REALM, node(), change, NOW);
         let target = DocumentTarget::RealmConfig { realm_id: REALM };
-        let revision = (
-            SYNC_REVISION_KEYSPACE.to_string(),
-            sync_revision_key(&target),
-        );
+        let revision = (SYNC_REVISION_KEYSPACE, sync_revision_key(&target));
         let first = operation.first();
         let Ok(Next::Call(IoCall::Read(reads))) = &first else {
             panic!("a revision reads first, got {first:?}");
@@ -449,10 +440,7 @@ mod state_machine_tests {
             operation.transaction(),
             aruna_core::operation::TransactionMode::Write
         );
-        let row = (
-            NODE_INFO_KEYSPACE.to_string(),
-            Key::from(node_info_key(seeded.node_id)),
-        );
+        let row = (NODE_INFO_KEYSPACE, Key::from(node_info_key(seeded.node_id)));
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         assert_eq!(
             operation.next(IoResult::Values(vec![None])),

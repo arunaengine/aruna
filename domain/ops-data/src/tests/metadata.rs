@@ -13,12 +13,12 @@ use byteview::ByteView;
 
 pub(crate) async fn storage_key_exists(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
 ) -> bool {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             txn_id: None,
         })

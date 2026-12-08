@@ -32,7 +32,7 @@ async fn object(test: &TestState, key: &str) -> Ulid {
     let head = CurrentVersionPointer::new(id);
     let writes = vec![
         (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             VersionKey::new(&test.bucket, key, id)
                 .to_bytes()
                 .unwrap()
@@ -40,7 +40,7 @@ async fn object(test: &TestState, key: &str) -> Ulid {
             version.to_bytes().unwrap().into(),
         ),
         (
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             BlobHeadKey::new(&test.bucket, key)
                 .to_bytes()
                 .unwrap()

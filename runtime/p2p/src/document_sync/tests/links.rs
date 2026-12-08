@@ -4,10 +4,10 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{REPOSITORY_LINK_KEYSPACE, SHARD_MANIFEST_KEYSPACE};
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::repository::link::{LinkRemote, LinkStatus, RepositoryLink, link_key};
 use aruna_core::storage_entries::shard_manifest_key;
 use aruna_core::structs::execution::job::input::RoCrateLimits;
@@ -51,9 +51,7 @@ async fn link_replication_order() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

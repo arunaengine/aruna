@@ -95,11 +95,8 @@ fn guard_reads_authorization() {
     }]
     .into();
     let reads = operation.guard_reads(&candidates);
-    let realm_row = (
-        AUTH_KEYSPACE.to_string(),
-        Key::from(REALM.as_bytes().to_vec()),
-    );
-    let group_row = (AUTH_KEYSPACE.to_string(), Key::from(vec![5; 16]));
+    let realm_row = (AUTH_KEYSPACE, Key::from(REALM.as_bytes().to_vec()));
+    let group_row = (AUTH_KEYSPACE, Key::from(vec![5; 16]));
     assert_eq!(reads.len(), 3);
     assert!(reads.contains(&realm_row) && reads.contains(&group_row));
     let changed = vec![Some(Value::from(vec![1])), None, None];

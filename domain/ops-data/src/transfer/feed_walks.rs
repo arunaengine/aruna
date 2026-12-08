@@ -130,24 +130,24 @@ fn index(effect: IndexEffect) -> IoCall {
     IoCall::Effect(Box::new(Effect::Index(Box::new(effect))))
 }
 
-fn page(key_space: &str, after: Option<Vec<u8>>, limit: usize) -> IoCall {
+fn page(key_space: &'static str, after: Option<Vec<u8>>, limit: usize) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: Key::from(Vec::new()),
         after: after.map(Key::from),
         limit,
     }
 }
 
-fn batch_read(key_space: &str, keys: impl IntoIterator<Item = Vec<u8>>) -> IoCall {
+fn batch_read(key_space: &'static str, keys: impl IntoIterator<Item = Vec<u8>>) -> IoCall {
     let reads = (keys.into_iter())
-        .map(|key| (key_space.to_string(), Key::from(key)))
+        .map(|key| (key_space, Key::from(key)))
         .collect();
     IoCall::Read(reads)
 }
 
-fn put_row(key_space: &str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    IoCall::Write(vec![(key_space.to_string(), key.into(), value.into())])
+fn put_row(key_space: &'static str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
+    IoCall::Write(vec![(key_space, key.into(), value.into())])
 }
 
 fn record_read(set_id: Ulid) -> IoCall {
@@ -196,7 +196,7 @@ impl Located {
 /// The range index row after `slot_seek(set_id, key)`, as the inventory update finds it.
 fn locate_call(set_id: Ulid, key: &str) -> IoCall {
     IoCall::Page {
-        space: RANGE_INDEX_KEYSPACE.to_string(),
+        space: RANGE_INDEX_KEYSPACE,
         prefix: set_id.to_bytes().to_vec().into(),
         after: Some(slot_seek(set_id, key).into()),
         limit: 1,
@@ -329,7 +329,7 @@ impl Operation for SettleFeedOperation {
 
     fn first(&mut self) -> Result<Next<usize>, FeedError> {
         let reads = (self.settled.iter())
-            .map(|(key, _)| (SEARCH_FEED_KEYSPACE.to_string(), key.clone()))
+            .map(|(key, _)| (SEARCH_FEED_KEYSPACE, key.clone()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -340,9 +340,9 @@ impl Operation for SettleFeedOperation {
             return Ok(Next::Done(dropped));
         }
         let settled = std::mem::take(&mut self.settled);
-        let deletes: Vec<(String, Key)> = (settled.into_iter().zip(result.values()?))
+        let deletes: Vec<(&'static str, Key)> = (settled.into_iter().zip(result.values()?))
             .filter(|((_, seen), now)| now.as_ref().is_some_and(|now| now == seen))
-            .map(|((key, _), _)| (SEARCH_FEED_KEYSPACE.to_string(), key))
+            .map(|((key, _), _)| (SEARCH_FEED_KEYSPACE, key))
             .collect();
         if deletes.is_empty() {
             return Ok(Next::Done(0));
@@ -962,7 +962,7 @@ impl StateWalk {
             None => IterStart::At(build.lower.clone().into()),
         };
         let range = StorageEffect::IterRange {
-            key_space: INVENTORY_KEYSPACE.to_string(),
+            key_space: INVENTORY_KEYSPACE,
             start,
             end: IterEnd::Before(build.end.clone().into()),
             limit: self.limits.rebuild_rows,
@@ -1086,7 +1086,7 @@ impl Operation for StateWalk {
             StateStep::PruneGone => match index_event(result)? {
                 IndexEvent::Pruned => {
                     let key = self.current()?.key.clone();
-                    let delete = (SEARCH_INDEX_KEYSPACE.to_string(), key.into());
+                    let delete = (SEARCH_INDEX_KEYSPACE, key.into());
                     self.call(StateStep::DeleteGone, IoCall::Delete(vec![delete]))
                 }
                 other => Err(wrong_index(other)),
@@ -1510,7 +1510,7 @@ mod tests {
         };
         let mut same = settle();
         assert_eq!(same.transaction(), TransactionMode::Write);
-        let reads = vec![(SEARCH_FEED_KEYSPACE.to_string(), Key::from(vec![1]))];
+        let reads = vec![(SEARCH_FEED_KEYSPACE, Key::from(vec![1]))];
         assert_eq!(same.first(), Ok(Next::Call(IoCall::Read(reads.clone()))));
         assert_eq!(
             same.next(read(vec![Some(vec![0xFF])])),
@@ -1605,7 +1605,7 @@ mod tests {
             keep: None,
         });
         assert_eq!(walk.next(read(vec![None])), Ok(Next::Call(prune)));
-        let delete = (SEARCH_INDEX_KEYSPACE.to_string(), key.into());
+        let delete = (SEARCH_INDEX_KEYSPACE, key.into());
         assert_eq!(
             walk.next(indexed(IndexEvent::Pruned)),
             Ok(Next::Call(IoCall::Delete(vec![delete])))

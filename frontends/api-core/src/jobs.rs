@@ -12,7 +12,6 @@ use aruna_core::compute::runtimes::{MOUNT_PREFIX_TAG, SESSION_TAG, SESSION_TAG_N
 use aruna_core::compute::session::{SessionAnswer, SessionError, SessionRequest};
 use aruna_core::id::NodeId;
 use aruna_core::job_request::{SubmissionScope, SubmitJobError};
-use aruna_core::metadata::AuthToken;
 use aruna_core::request_policy::PolicyRequestExtras;
 use aruna_core::structs::execution::job::family::MAX_EXECUTION_OUTPUTS;
 use aruna_core::structs::execution::job::identity::{JobId, JobState};
@@ -27,7 +26,6 @@ use aruna_core::structs::identity::features::{Feature, Resolved};
 use aruna_core::structs::storage::blob::{
     bucket_permission_path, group_permission_path, object_permission_path,
 };
-use aruna_core::user::id::UserId;
 use aruna_ops_work::jobs::command::{
     AcceptedExecution, CollisionPolicy as CommandCollisionPolicy, ExecutionInput, ExecutionOutput,
     ExecutionTarget, InputMode as CommandInputMode, SubmitExecutionCommand,
@@ -376,18 +374,19 @@ pub async fn submit_realm(
         workspace_mode,
         workspace_bucket,
     } = realm;
-    let result = submit_external_job(
-        state,
+    let submission = ExternalSubmission {
         spec,
-        auth.user_id,
-        idempotency_key,
+        created_by: auth.user_id,
+        scope: submission_scope(idempotency_key),
         workspace_mode,
         workspace_bucket,
-        state.rocrate_limits().artifact_retention_ms,
-        crate::metadata::forwarded_auth_token(bearer).map_err(JobRequestError::from_server)?,
-    )
-    .await
-    .map_err(JobRequestError::from_submit)?;
+        retention_ms: state.rocrate_limits().artifact_retention_ms,
+        auth_token: crate::metadata::forwarded_auth_token(bearer)
+            .map_err(JobRequestError::from_server)?,
+    };
+    let result = submit_external_job(state, submission)
+        .await
+        .map_err(JobRequestError::from_submit)?;
     Ok(AcceptedExecution {
         job_id: result.job_id,
         created: result.created,
@@ -476,31 +475,19 @@ pub async fn family_report(
     drive(read, context).await.transpose()
 }
 
-/// Normalizes, authorizes and admits one external execution request.
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_external_job(
-    state: &ServerState,
-    spec: ExecutionSpec,
-    created_by: UserId,
-    idempotency_key: Option<String>,
-    workspace_mode: WorkspaceMode,
-    workspace_bucket: Option<String>,
-    retention_ms: u64,
-    auth_token: Option<AuthToken>,
-) -> Result<AcceptedSubmission, SubmitJobError> {
-    let scope = match idempotency_key {
+/// The scope of a request's idempotency key; a request without one is its own submission.
+pub fn submission_scope(idempotency_key: Option<String>) -> SubmissionScope {
+    match idempotency_key {
         Some(key) => SubmissionScope::Keyed(key),
         None => SubmissionScope::Unkeyed(Ulid::generate()),
-    };
-    let submission = ExternalSubmission {
-        spec,
-        created_by,
-        scope,
-        workspace_mode,
-        workspace_bucket,
-        retention_ms,
-        auth_token,
-    };
+    }
+}
+
+/// Normalizes, authorizes and admits one external execution request.
+pub async fn submit_external_job(
+    state: &ServerState,
+    submission: ExternalSubmission,
+) -> Result<AcceptedSubmission, SubmitJobError> {
     let context = state.get_ctx();
     let node = ingress_node(
         context.node_and_realm(),

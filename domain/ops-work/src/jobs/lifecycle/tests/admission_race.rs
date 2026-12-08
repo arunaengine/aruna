@@ -216,7 +216,11 @@ async fn admit(
     commit_receipt(ctx, config, launch).await
 }
 
-pub(super) async fn rows(ctx: &DriverContext, key_space: &str, prefix: Option<Key>) -> usize {
+pub(super) async fn rows(
+    ctx: &DriverContext,
+    key_space: &'static str,
+    prefix: Option<Key>,
+) -> usize {
     iter_prefix_page(&ctx.storage_handle, key_space, prefix, None, 64, None)
         .await
         .expect("row scan")

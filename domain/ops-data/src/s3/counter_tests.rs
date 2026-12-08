@@ -283,7 +283,7 @@ async fn read_optional_counters(ctx: &DriverContext, key: Vec<u8>) -> Option<Usa
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         })
@@ -303,7 +303,7 @@ async fn read_counters(ctx: &DriverContext, key: Vec<u8>) -> UsageCounters {
 
 async fn read_bucket(ctx: &DriverContext, bucket: &str) -> BucketCounters {
     let read = StorageEffect::Read {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         key: usage_bucket_key(bucket).into(),
         txn_id: None,
     };
@@ -327,7 +327,7 @@ async fn write_counters(ctx: &DriverContext, key: Vec<u8>, counters: UsageCounte
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: key.into(),
             value: counters.to_bytes().unwrap().into(),
             txn_id: None,
@@ -377,7 +377,7 @@ fn update_applies_deltas() {
     assert!(
         writes
             .iter()
-            .all(|(key_space, ..)| key_space == NODE_STATS_KEYSPACE)
+            .all(|(key_space, ..)| *key_space == NODE_STATS_KEYSPACE)
     );
     // Each marker carries the generation the host minted.
     let carried = generation.to_bytes();
@@ -576,7 +576,7 @@ async fn rebuild_counts_bytes() {
         };
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: bucket.as_bytes().to_vec().into(),
                 value: info.to_bytes().unwrap().into(),
                 txn_id: Some(txn_id),
@@ -594,7 +594,7 @@ async fn rebuild_counts_bytes() {
         hashes.push(hash);
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new(hash, EncodingClass::Raw, loc.backend.clone())
                     .to_bytes()
                     .into(),
@@ -609,7 +609,7 @@ async fn rebuild_counts_bytes() {
         let version_id = Ulid::generate();
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(bucket, key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -623,7 +623,7 @@ async fn rebuild_counts_bytes() {
     let write_head = async |bucket: &str, key: &str, version_id: Ulid| {
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(bucket, key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -752,7 +752,7 @@ async fn rebuild_counts_bytes() {
         };
         ctx.storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: UPLOAD_KEYSPACE.to_string(),
+                key_space: UPLOAD_KEYSPACE,
                 key: upload.upload_id.to_bytes().to_vec().into(),
                 value: upload.to_bytes().unwrap().into(),
                 txn_id: Some(txn_id),
@@ -819,7 +819,7 @@ async fn rebuild_removes_stale() {
         .send_storage_effect(StorageEffect::BatchWrite {
             writes: vec![
                 (
-                    USAGE_STATS_KEYSPACE.to_string(),
+                    USAGE_STATS_KEYSPACE,
                     stale_key.clone().into(),
                     UsageCounters {
                         buckets: 9,
@@ -830,7 +830,7 @@ async fn rebuild_removes_stale() {
                     .into(),
                 ),
                 (
-                    USAGE_STATS_KEYSPACE.to_string(),
+                    USAGE_STATS_KEYSPACE,
                     b"global".to_vec().into(),
                     UsageCounters {
                         objects: 9,
@@ -868,7 +868,7 @@ async fn read_node_stat(ctx: &DriverContext, key: Vec<u8>) -> Option<Vec<u8>> {
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         })
@@ -883,7 +883,7 @@ async fn write_node_stat(ctx: &DriverContext, key: Vec<u8>, value: Vec<u8>) {
     write_stat(ctx, NODE_STATS_KEYSPACE, key, value).await;
 }
 
-async fn write_stat(ctx: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_stat(ctx: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     aruna_runner::testing::write_value(&ctx.storage_handle, key_space, key, value).await;
 }
 
@@ -1158,7 +1158,7 @@ async fn write_bucket(
         distribution,
     };
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: bucket.as_bytes().to_vec().into(),
         value: info.to_bytes().unwrap().into(),
         txn_id: None,
@@ -1532,7 +1532,7 @@ async fn failure_preserves_markers() {
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: config_key,
             value: Value::from(b"corrupt".to_vec()),
             txn_id: None,
@@ -1590,7 +1590,7 @@ async fn replication_failure_redirties() {
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: config_key,
             value: Value::from(b"corrupt".to_vec()),
             txn_id: None,

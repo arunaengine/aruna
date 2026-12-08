@@ -230,18 +230,18 @@ pub fn publish_key(draft_id: Ulid) -> Key {
     ByteView::from(draft_id.to_bytes().to_vec())
 }
 
-pub fn publish_entry(entry: &PublishEntry) -> Result<(String, Key, Value), ConversionError> {
+pub fn publish_entry(entry: &PublishEntry) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        DEVICE_INTAKE_KEYSPACE.to_string(),
+        DEVICE_INTAKE_KEYSPACE,
         publish_key(entry.draft_id),
         ByteView::from(entry.to_bytes()?),
     ))
 }
 
 /// The issue time of the token that authored one queued draft.
-pub fn fence_entry(draft_id: Ulid, issued_at: u64) -> (String, Key, Value) {
+pub fn fence_entry(draft_id: Ulid, issued_at: u64) -> (&'static str, Key, Value) {
     (
-        DEVICE_FENCE_KEYSPACE.to_string(),
+        DEVICE_FENCE_KEYSPACE,
         publish_key(draft_id),
         ByteView::from(issued_at.to_be_bytes().to_vec()),
     )
@@ -260,7 +260,7 @@ pub fn token_issued_at(auth_token: Option<&AuthToken>) -> u64 {
 
 pub fn scan_publish_queue(start_after: Option<Key>, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: DEVICE_INTAKE_KEYSPACE.to_string(),
+        key_space: DEVICE_INTAKE_KEYSPACE,
         prefix: None,
         start: start_after.map(IterStart::After),
         limit: PUBLISH_PAGE_SIZE,
@@ -505,10 +505,7 @@ mod pure_tests {
             claim.transaction(),
             aruna_core::operation::TransactionMode::Write
         );
-        let read = (
-            DEVICE_INTAKE_KEYSPACE.to_string(),
-            publish_key(entry.draft_id),
-        );
+        let read = (DEVICE_INTAKE_KEYSPACE, publish_key(entry.draft_id));
         assert_eq!(claim.first(), Ok(Next::Call(IoCall::Read(vec![read]))));
         let row = publish_entry(&entry_with_state(&entry, publishing())).unwrap();
         assert_eq!(

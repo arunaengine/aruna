@@ -197,7 +197,7 @@ fn claiming() -> CommitTableOperation {
     });
     commit.first().unwrap();
     commit.next(files(&[])).unwrap();
-    let read = IoCall::Read(vec![(JOB_KEYSPACE.to_string(), Key::from(vec![4; 16]))]);
+    let read = IoCall::Read(vec![(JOB_KEYSPACE, Key::from(vec![4; 16]))]);
     assert_eq!(commit.next(files(&[])), Ok(Next::Call(read)));
     commit
 }

@@ -425,7 +425,7 @@ impl EnsureConfigOperation {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -479,16 +479,10 @@ impl Operation for EnsureConfigOperation {
         let document = self.document_ref();
         let target = self.admin_target();
         Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
-            (
-                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE.to_string(),
+                aruna_core::keyspaces::GROUP_DELETE_KEYSPACE,
                 MembershipFence::key(self.config.actor.realm_id),
             ),
         ])))
@@ -708,7 +702,7 @@ mod pure_tests {
     fn write_value<'a>(writes: &'a [(KeySpace, Key, Value)], keyspace: &str) -> &'a Value {
         &writes
             .iter()
-            .find(|(candidate, _, _)| candidate == keyspace)
+            .find(|(candidate, _, _)| *candidate == keyspace)
             .expect("write exists")
             .2
     }
@@ -766,7 +760,7 @@ mod pure_tests {
         assert_eq!(
             operation.next(IoResult::Done),
             Ok(Next::Call(IoCall::Delete(vec![(
-                DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+                DOCUMENT_CONFLICT_KEYSPACE,
                 reducer_conflict_key(&target, &path),
             )])))
         );

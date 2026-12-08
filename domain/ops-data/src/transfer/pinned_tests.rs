@@ -195,11 +195,7 @@ fn free_version_guarded() {
     let version_id = Ulid::from_bytes([1; 16]);
     let mut operation = RefusePinnedOperation::new(scope(&info), &auth(), ("db/a", version_id));
     operation.first().unwrap();
-    let guards = vec![(
-        BUCKET_RELEASE_KEYSPACE.to_string(),
-        Key::from(vec![1]),
-        None,
-    )];
+    let guards = vec![(BUCKET_RELEASE_KEYSPACE, Key::from(vec![1]), None)];
     let pins = Ok::<PinsOutput, PinnedError>((vec![false], guards.clone()));
     assert_eq!(operation.next(child(pins)), Ok(Next::Done(guards)));
 }

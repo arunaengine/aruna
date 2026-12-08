@@ -92,10 +92,10 @@ pub fn kept_source_reads(
 ) -> Vec<(KeySpace, Key)> {
     vec![
         (
-            ATTACHMENT_KEYSPACE.to_string(),
+            ATTACHMENT_KEYSPACE,
             attachment_key(set_id, version_id).into(),
         ),
-        (CACHE_ENTRY_KEYSPACE.to_string(), identity.to_vec().into()),
+        (CACHE_ENTRY_KEYSPACE, identity.to_vec().into()),
     ]
 }
 

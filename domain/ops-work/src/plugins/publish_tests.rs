@@ -34,9 +34,9 @@ fn auth(actor: &Actor) -> AuthContext {
     AuthContext::new(actor.user_id, actor.realm_id)
 }
 
-async fn write(ctx: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+async fn write(ctx: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
     let effect = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key,
         value: value.into(),
         txn_id: None,

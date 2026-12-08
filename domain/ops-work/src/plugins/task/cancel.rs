@@ -229,7 +229,7 @@ impl CancelOrphans {
         }
         self.phase = OrphanPhase::Page;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PROJECTION_KEYSPACE.to_string(),
+            space: FAMILY_PROJECTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: ORPHAN_PAGE,
@@ -243,7 +243,7 @@ impl CancelOrphans {
         };
         self.phase = OrphanPhase::Spec;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: kind_prefix(&family, JobRecordKind::Spec),
             after: None,
             limit: ORPHAN_PAGE,

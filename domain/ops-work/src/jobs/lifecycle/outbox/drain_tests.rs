@@ -38,7 +38,7 @@ fn cursor_key() -> Key {
 fn config_read() -> Step {
     let config = DocumentTarget::RealmConfig { realm_id: REALM };
     Ok(Next::Call(IoCall::Read(vec![(
-        config.storage_keyspace().to_string(),
+        config.storage_keyspace(),
         config.storage_key(),
     )])))
 }
@@ -53,7 +53,7 @@ fn config_row(family: &Family) -> IoResult {
 
 fn cursor_read() -> Step {
     Ok(Next::Call(IoCall::Read(vec![(
-        NODE_STATE_KEYSPACE.to_string(),
+        NODE_STATE_KEYSPACE,
         cursor_key(),
     )])))
 }
@@ -70,13 +70,13 @@ fn page(keys: Vec<Key>, next: Option<Key>) -> IoResult {
 
 fn record_read(key: &Key) -> Step {
     Ok(Next::Call(IoCall::Read(vec![(
-        FAMILY_RECORD_KEYSPACE.to_string(),
+        FAMILY_RECORD_KEYSPACE,
         key.clone(),
     )])))
 }
 
 fn cursor_write(cursor: Option<Key>) -> Step {
-    let row = (NODE_STATE_KEYSPACE.to_string(), cursor_key());
+    let row = (NODE_STATE_KEYSPACE, cursor_key());
     Ok(Next::Call(match cursor {
         Some(value) => IoCall::Write(vec![(row.0, row.1, value)]),
         None => IoCall::Delete(vec![row]),
@@ -181,7 +181,7 @@ fn clears_without_holders() {
     assert_eq!(
         drain.next(row),
         Ok(Next::Call(IoCall::Delete(vec![(
-            FAMILY_OUTBOX_KEYSPACE.to_string(),
+            FAMILY_OUTBOX_KEYSPACE,
             key,
         )])))
     );

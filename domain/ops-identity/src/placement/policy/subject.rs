@@ -120,7 +120,7 @@ impl SubjectScanOperation {
         self.record = Some(record);
         self.state = next;
         Ok(Next::Call(IoCall::Write(vec![(
-            NODE_SUBJECT_KEYSPACE.to_string(),
+            NODE_SUBJECT_KEYSPACE,
             Key::from(NODE_SUBJECT_KEY.to_vec()),
             value.into(),
         )])))
@@ -288,7 +288,7 @@ impl SubjectScanOperation {
 /// The stored row of one managed copy.
 fn copy_row(record: &ManagedCopyRecord) -> Result<(KeySpace, Key, Value), ManagedCopyError> {
     Ok((
-        MANAGED_COPY_KEYSPACE.to_string(),
+        MANAGED_COPY_KEYSPACE,
         record.key().to_bytes()?.into(),
         record.to_bytes()?.into(),
     ))
@@ -300,10 +300,7 @@ impl Operation for SubjectScanOperation {
 
     fn first(&mut self) -> ScanTurn {
         self.state = ScanState::ReadRecord;
-        let row = (
-            NODE_SUBJECT_KEYSPACE.to_string(),
-            Key::from(NODE_SUBJECT_KEY.to_vec()),
-        );
+        let row = (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec()));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -424,7 +421,7 @@ mod pure_tests {
     fn written(turn: &ScanTurn) -> Option<NodeSubjectRecord> {
         match turn {
             Ok(Next::Call(IoCall::Write(rows))) => match rows.as_slice() {
-                [(space, _, value)] if space != MANAGED_COPY_KEYSPACE => {
+                [(space, _, value)] if *space != MANAGED_COPY_KEYSPACE => {
                     NodeSubjectRecord::from_bytes(value.as_ref()).ok()
                 }
                 _ => None,
@@ -547,7 +544,7 @@ mod pure_tests {
         ];
 
         for turn in turns {
-            let spaces: Vec<String> = match turn {
+            let spaces: Vec<&str> = match turn {
                 Ok(Next::Call(IoCall::Write(rows))) => {
                     rows.into_iter().map(|(space, _, _)| space).collect()
                 }

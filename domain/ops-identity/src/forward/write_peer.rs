@@ -180,7 +180,7 @@ impl WritePeerOperation {
     fn config(&mut self, auth: AuthContext, trust: PeerTrust) -> Turn {
         let key = Key::from(auth.realm_id.as_bytes().to_vec());
         self.stage = PeerStage::Config { auth, trust };
-        let read = vec![(REALM_CONFIG_KEYSPACE.to_string(), key)];
+        let read = vec![(REALM_CONFIG_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 

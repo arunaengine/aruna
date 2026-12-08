@@ -70,11 +70,8 @@ pub enum PruneStep {
 
 pub(super) fn index_rows(family: &JobFamilyId, due_ms: u64) -> JobDeletes {
     vec![
-        (
-            FAMILY_PRUNE_KEYSPACE.to_string(),
-            prune_due_key(due_ms, family),
-        ),
-        (FAMILY_PRUNE_KEYSPACE.to_string(), prune_slot_key(family)),
+        (FAMILY_PRUNE_KEYSPACE, prune_due_key(due_ms, family)),
+        (FAMILY_PRUNE_KEYSPACE, prune_slot_key(family)),
     ]
 }
 

@@ -223,10 +223,7 @@ impl ReleaseVaultSecrets {
             WorkflowSecretScope::Node => {
                 let key = record_key(&binding.name).into();
                 self.step = Step::NodeRecord { env_name, binding };
-                Ok(Next::Call(IoCall::Read(vec![(
-                    NODE_SECRETS_KEYSPACE.to_string(),
-                    key,
-                )])))
+                Ok(Next::Call(IoCall::Read(vec![(NODE_SECRETS_KEYSPACE, key)])))
             }
         }
     }
@@ -382,7 +379,7 @@ impl Operation for ReleaseVaultSecrets {
     fn first(&mut self) -> SecretNext {
         self.step = Step::VerifyRun;
         Ok(Next::Call(IoCall::Read(vec![(
-            WORKFLOW_RUN_KEYSPACE.to_string(),
+            WORKFLOW_RUN_KEYSPACE,
             run_key(self.run_id),
         )])))
     }

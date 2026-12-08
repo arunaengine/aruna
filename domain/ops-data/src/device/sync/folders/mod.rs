@@ -455,7 +455,7 @@ mod tests {
     async fn store_upload(context: &Arc<DriverContext>, upload: &MultipartUpload) {
         let key = upload.upload_id.to_bytes().to_vec().into();
         let value = upload.to_bytes().expect("upload encodes").into();
-        let row = (UPLOAD_KEYSPACE.to_string(), key, value);
+        let row = (UPLOAD_KEYSPACE, key, value);
         assert!(write_rows(context, vec![row], None).await);
     }
 
@@ -694,10 +694,7 @@ mod tests {
         assert!(
             delete_rows(
                 &context,
-                vec![(
-                    SYNCED_FOLDER_KEYSPACE.to_string(),
-                    folder_key(pass.folder_id)
-                )],
+                vec![(SYNCED_FOLDER_KEYSPACE, folder_key(pass.folder_id))],
                 None
             )
             .await
@@ -807,10 +804,7 @@ mod tests {
             Ok(deleting)
         );
 
-        let row = vec![(
-            SYNCED_FOLDER_KEYSPACE.to_string(),
-            folder_key(listed.folder_id),
-        )];
+        let row = vec![(SYNCED_FOLDER_KEYSPACE, folder_key(listed.folder_id))];
         assert!(delete_rows(&context, row, None).await);
         assert_eq!(
             drive(finish_binding(listed.folder_id), &context).await,
@@ -853,7 +847,7 @@ mod tests {
         let writes_held = move |effect: &aruna_core::effects::StorageEffect| match effect {
             aruna_core::effects::StorageEffect::BatchWrite { writes, .. } => {
                 writes.iter().any(|(key_space, _, value)| {
-                    key_space == SYNCED_FOLDER_KEYSPACE
+                    *key_space == SYNCED_FOLDER_KEYSPACE
                         && SyncedFolder::from_bytes(value).is_ok_and(|row| row.state == held)
                 })
             }

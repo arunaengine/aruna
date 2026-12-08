@@ -84,10 +84,7 @@ fn reads_group_snapshot() {
     let mut operation = group_read();
     assert_eq!(operation.transaction(), TransactionMode::ReadSnapshot);
     let key: Key = group.group_id.to_bytes().into();
-    let reads = vec![
-        (GROUP_KEYSPACE.to_string(), key.clone()),
-        (AUTH_KEYSPACE.to_string(), key),
-    ];
+    let reads = vec![(GROUP_KEYSPACE, key.clone()), (AUTH_KEYSPACE, key)];
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(reads))));
     let answer = IoResult::Values(vec![Some(group_bytes.into()), Some(auth_bytes.into())]);
     assert_eq!(operation.next(answer), Ok(Next::Done((group, auth))));

@@ -35,9 +35,9 @@ pub(crate) fn time_of(now_ms: u64) -> SystemTime {
 }
 
 /// The row of one stored link.
-pub(crate) fn link_row(document_id: Ulid, link_id: Ulid) -> (String, Key) {
+pub(crate) fn link_row(document_id: Ulid, link_id: Ulid) -> (&'static str, Key) {
     (
-        REPOSITORY_LINK_KEYSPACE.to_string(),
+        REPOSITORY_LINK_KEYSPACE,
         ByteView::from(link_key(document_id, link_id)),
     )
 }
@@ -50,8 +50,8 @@ pub(crate) fn parse_link(row: Option<Value>) -> Result<Option<RepositoryLink>, L
 }
 
 /// The row of a link's sealed token.
-pub(crate) fn secret_row(link_id: Ulid) -> (String, Key) {
-    (LINK_SECRET_KEYSPACE.to_string(), id_key(link_id))
+pub(crate) fn secret_row(link_id: Ulid) -> (&'static str, Key) {
+    (LINK_SECRET_KEYSPACE, id_key(link_id))
 }
 
 /// The sealed token of a row read with [`secret_row`].
@@ -164,7 +164,7 @@ impl Operation for ListLinksOperation {
             }
             let reads = links
                 .iter()
-                .map(|link| (LINK_QUEUE_KEYSPACE.to_string(), id_key(link.link_id)))
+                .map(|link| (LINK_QUEUE_KEYSPACE, id_key(link.link_id)))
                 .collect();
             self.links = Some(links);
             return Ok(Next::Call(IoCall::Read(reads)));

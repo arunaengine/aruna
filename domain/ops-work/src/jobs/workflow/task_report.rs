@@ -142,10 +142,7 @@ impl Operation for StoreReport {
                 Found::Row(Some((key, row))) => {
                     let (space, task_key) = task_place(self.ids.0, self.ids.1);
                     self.phase = StorePhase::Task(key, Box::new(row));
-                    Ok(Next::Call(IoCall::Read(vec![(
-                        space.to_string(),
-                        Key::from(task_key),
-                    )])))
+                    Ok(Next::Call(IoCall::Read(vec![(space, Key::from(task_key))])))
                 }
             },
             StorePhase::Task(key, row) => {
@@ -157,12 +154,8 @@ impl Operation for StoreReport {
                 task.report = self.report.take();
                 let (space, task_key) = task_place(self.ids.0, self.ids.1);
                 let rows = vec![
-                    (
-                        PLUGIN_WORK_KEYSPACE.to_string(),
-                        Key::from(key),
-                        encode(&*row)?,
-                    ),
-                    (space.to_string(), Key::from(task_key), encode(&task)?),
+                    (PLUGIN_WORK_KEYSPACE, Key::from(key), encode(&*row)?),
+                    (space, Key::from(task_key), encode(&task)?),
                 ];
                 Ok(Next::Call(IoCall::Write(rows)))
             }

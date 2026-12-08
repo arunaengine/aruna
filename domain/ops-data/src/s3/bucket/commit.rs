@@ -176,7 +176,7 @@ pub struct CommitTable {
     /// The job commit receipt, written with the move under the job's key.
     pub receipt: Option<(Key, Value)>,
     /// Rows the move requires as read.
-    pub guards: Vec<(String, Key, Option<Value>)>,
+    pub guards: Vec<(&'static str, Key, Option<Value>)>,
     /// The job the move finishes, its row read after every file check and fenced as read.
     pub claim: Option<ClaimFence>,
 }
@@ -210,7 +210,7 @@ pub struct CommitTableOperation {
     step: Step,
     known: BTreeSet<String>,
     added: VecDeque<String>,
-    guards: Vec<(String, Key, Option<Value>)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
 }
 
 type Turn = Result<Next<PutObjectResult>, CommitTableError>;
@@ -275,8 +275,7 @@ impl CommitTableOperation {
         }
         let head_key = BlobHeadKey::new(&self.scope.bucket, &key).to_bytes();
         let head_key = head_key.map_err(|error| CommitTableError::Invalid(error.to_string()))?;
-        self.guards
-            .push((BLOB_HEAD_KEYSPACE.to_string(), head_key.into(), row));
+        self.guards.push((BLOB_HEAD_KEYSPACE, head_key.into(), row));
         self.next_file()
     }
 
@@ -285,7 +284,7 @@ impl CommitTableOperation {
         let Some(claim) = self.commit.claim.take() else {
             return self.move_pointer();
         };
-        let read = IoCall::Read(vec![(JOB_KEYSPACE.to_string(), claim.key.clone())]);
+        let read = IoCall::Read(vec![(JOB_KEYSPACE, claim.key.clone())]);
         self.step = Step::Claim(claim);
         Ok(Next::Call(read))
     }
@@ -296,14 +295,14 @@ impl CommitTableOperation {
         let entry_id = self.ids.mint(self.now_ms).to_bytes();
         let retired = &self.commit.retired;
         let mut rows = vec![(
-            TABLE_RETIREMENT_KEYSPACE.to_string(),
+            TABLE_RETIREMENT_KEYSPACE,
             Key::from(retired.key(&self.scope.bucket, entry_id)),
             Value::from(retired.to_bytes().map_err(retry)?),
         )];
         let mut guards = std::mem::take(&mut self.commit.guards);
         if let Some((key, receipt)) = self.commit.receipt.take() {
-            guards.push((JOB_COMMIT_KEYSPACE.to_string(), key.clone(), None));
-            rows.push((JOB_COMMIT_KEYSPACE.to_string(), key, receipt));
+            guards.push((JOB_COMMIT_KEYSPACE, key.clone(), None));
+            rows.push((JOB_COMMIT_KEYSPACE, key, receipt));
         }
         guards.append(&mut self.guards);
         let put = put.with_expected_head(Some(self.commit.head));
@@ -367,8 +366,7 @@ impl Operation for CommitTableOperation {
                 let read = <[Option<Value>; 1]>::try_from(result.values()?);
                 let [row] = read.map_err(|_| retry("the job row read answered another shape"))?;
                 let row = claimed_row(row, claim.token).map_err(CommitTableError::Released)?;
-                self.guards
-                    .push((JOB_KEYSPACE.to_string(), claim.key, Some(row)));
+                self.guards.push((JOB_KEYSPACE, claim.key, Some(row)));
                 self.move_pointer()
             }
             Step::Move => match result

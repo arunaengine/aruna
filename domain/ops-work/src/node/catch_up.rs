@@ -214,10 +214,7 @@ impl Operation for CatchUpOperation {
     }
 
     fn first(&mut self) -> CatchUpNext {
-        let marker = (
-            COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-            Key::from(DISCARD_KEY),
-        );
+        let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
         Ok(Next::Call(IoCall::Read(vec![marker])))
     }
 
@@ -319,7 +316,7 @@ impl Operation for RefreshContactOperation {
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let value = Value::from(self.now_ms.to_be_bytes().as_slice());
         let row = (
-            COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+            COMPUTE_DEPARTURE_KEYSPACE,
             Key::from(LAST_CONTACT_KEY),
             value,
         );
@@ -332,10 +329,7 @@ impl Operation for RefreshContactOperation {
             return Ok(Next::Done(()));
         }
         self.deleting = true;
-        let marker = (
-            COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-            Key::from(DISCARD_KEY),
-        );
+        let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
         Ok(Next::Call(IoCall::Delete(vec![marker])))
     }
 }

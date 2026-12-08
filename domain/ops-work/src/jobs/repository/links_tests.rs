@@ -86,7 +86,7 @@ fn read_queued(
     let Ok(Next::Call(IoCall::Read(reads))) = op.first() else {
         panic!("expected the link and queue read");
     };
-    let read = reads.iter().map(|row| row.0.as_str()).collect::<Vec<_>>();
+    let read = reads.iter().map(|row| row.0).collect::<Vec<_>>();
     assert_eq!(read, [REPOSITORY_LINK_KEYSPACE, LINK_QUEUE_KEYSPACE]);
     op.next(IoResult::Values(vec![
         stored.map(|link| ByteView::from(link.to_bytes().unwrap())),
@@ -101,11 +101,11 @@ fn queued_entry(step: &Step) -> Option<LinkQueueEntry> {
         .map(|row| postcard::from_bytes(&row.2).unwrap())
 }
 
-fn keyspaces<T>(rows: &[(String, Key, T)]) -> Vec<&str> {
-    rows.iter().map(|row| row.0.as_str()).collect()
+fn keyspaces<T>(rows: &[(&'static str, Key, T)]) -> Vec<&'static str> {
+    rows.iter().map(|row| row.0).collect()
 }
 
-fn written(step: &Step) -> Vec<(String, Key, Value)> {
+fn written(step: &Step) -> Vec<(&'static str, Key, Value)> {
     match step {
         Ok(Next::Call(IoCall::Write(writes))) => writes.clone(),
         other => panic!("expected one batch write, got {other:?}"),
@@ -113,7 +113,7 @@ fn written(step: &Step) -> Vec<(String, Key, Value)> {
 }
 
 /// The delete that follows the written rows.
-fn deleted(op: &mut ChangeLinkOperation, step: &Step) -> Vec<(String, Key)> {
+fn deleted(op: &mut ChangeLinkOperation, step: &Step) -> Vec<(&'static str, Key)> {
     written(step);
     match op.next(IoResult::Done) {
         Ok(Next::Call(IoCall::Delete(deletes))) => deletes,
@@ -206,7 +206,7 @@ fn delete_removes_secret() {
     let mut op = operation(LinkChange::Delete);
     let step = read(&mut op, Some(&link));
     let deletes = deleted(&mut op, &step);
-    let spaces = deletes.iter().map(|row| row.0.as_str()).collect::<Vec<_>>();
+    let spaces = deletes.iter().map(|row| row.0).collect::<Vec<_>>();
     assert_eq!(
         spaces,
         [
@@ -394,7 +394,7 @@ fn fenced(
     ]))
 }
 
-fn outbox_event(rows: &[(String, Key, Value)]) -> DocumentOutboxEvent {
+fn outbox_event(rows: &[(&'static str, Key, Value)]) -> DocumentOutboxEvent {
     let row = rows
         .iter()
         .find(|row| row.0 == SYNC_OUTBOX_KEYSPACE)
@@ -637,12 +637,7 @@ fn check_replaces_row() {
     let step = read_queued(&mut op, Some(&paused), Some(&queued));
     assert_eq!(keyspaces(&written(&step)), [REPOSITORY_LINK_KEYSPACE]);
     let deletes = deleted(&mut op, &step);
-    assert!(
-        deletes
-            .iter()
-            .map(|row| row.0.as_str())
-            .eq([LINK_QUEUE_KEYSPACE])
-    );
+    assert!(deletes.iter().map(|row| row.0).eq([LINK_QUEUE_KEYSPACE]));
 }
 
 fn queue_entry(due_at_ms: u64) -> LinkQueueEntry {
@@ -661,7 +656,7 @@ fn settles_queued_check() {
     use crate::jobs::store::mutation::{Rows, run_in_memory};
     let link_id = Ulid::from_bytes([5u8; 16]);
     let (space, key, queued) = queue_row(link_id, &queue_entry(100)).unwrap();
-    let row = (space.clone(), key.to_vec());
+    let row = (space, key.to_vec());
     let mut rows = Rows::from([(row.clone(), queued.to_vec())]);
     let delete = SettleCheckOperation::new(link_id, queued.clone(), None);
     assert_eq!(delete.transaction(), TransactionMode::Write);

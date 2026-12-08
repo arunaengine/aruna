@@ -406,7 +406,7 @@ async fn seed_auth(harness: &Harness) {
             .driver
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -925,7 +925,7 @@ async fn output_wakes_replication() {
 /// Live replication obligations this node holds.
 async fn obligations(harness: &Harness) -> Vec<aruna_core::types::Key> {
     let scan = StorageEffect::Iter {
-        key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+        key_space: REPLICATION_OBLIGATION_KEYSPACE,
         prefix: None,
         start: None,
         limit: 64,
@@ -991,7 +991,7 @@ async fn replay_skips_announce() {
         "the committed output owes continuous sync"
     );
     let deletes = drained.into_iter();
-    let deletes = deletes.map(|key| (REPLICATION_OBLIGATION_KEYSPACE.to_string(), key));
+    let deletes = deletes.map(|key| (REPLICATION_OBLIGATION_KEYSPACE, key));
     assert!(matches!(
         harness
             .driver

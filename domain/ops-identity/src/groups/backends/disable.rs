@@ -100,10 +100,7 @@ impl Operation for SetDisabledOperation {
     }
 
     fn first(&mut self) -> Result<Next<GroupStorage>, SetDisabledError> {
-        let row = (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
-            backend_key(self.backend_id),
-        );
+        let row = (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -196,7 +193,7 @@ mod pure_tests {
         assert_eq!(
             writes
                 .iter()
-                .map(|(key_space, ..)| key_space.as_str())
+                .map(|(key_space, ..)| *key_space)
                 .collect::<Vec<_>>(),
             [STORAGE_BACKEND_KEYSPACE, BACKEND_INDEX_KEYSPACE]
         );

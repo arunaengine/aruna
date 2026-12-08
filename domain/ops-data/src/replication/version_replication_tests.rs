@@ -195,7 +195,7 @@ async fn source_auth(input: &ReplicateScopeInput, allow: bool) -> (TempDir, Sour
             writes: vec![
                 // Policy loading fails closed without the realm config document.
                 (
-                    REALM_CONFIG_KEYSPACE.to_string(),
+                    REALM_CONFIG_KEYSPACE,
                     realm_id.as_bytes().to_vec().into(),
                     RealmConfigDocument::default_for_realm(realm_id, Vec::new())
                         .to_bytes(&actor)
@@ -203,18 +203,18 @@ async fn source_auth(input: &ReplicateScopeInput, allow: bool) -> (TempDir, Sour
                         .into(),
                 ),
                 (
-                    AUTH_KEYSPACE.to_string(),
+                    AUTH_KEYSPACE,
                     realm_id.as_bytes().to_vec().into(),
                     realm.to_bytes(&actor).unwrap().into(),
                 ),
                 (
-                    AUTH_KEYSPACE.to_string(),
+                    AUTH_KEYSPACE,
                     group_id.to_bytes().into(),
                     group.to_bytes(&actor).unwrap().into(),
                 ),
                 // Policy loading resolves the group record before group policies apply.
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     group_id.to_bytes().into(),
                     Group {
                         display_name: "replication-group".to_string(),
@@ -924,7 +924,7 @@ fn compact_version_hydrated() {
     let Effect::Storage(StorageEffect::Read { key_space, .. }) = asked(&effects) else {
         panic!("expected the root read, got {effects:?}");
     };
-    assert_eq!(key_space, ROOT_RECORD_KEYSPACE);
+    assert_eq!(*key_space, ROOT_RECORD_KEYSPACE);
     op.next(event_result(Event::Storage(StorageEvent::ReadResult {
         key: vec![2u8].into(),
         value: Some(root.to_bytes().unwrap().into()),

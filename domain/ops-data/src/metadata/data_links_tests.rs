@@ -108,7 +108,7 @@ pub(crate) async fn apply_rows(
 /// The rows of the data link keyspace below `prefix`.
 async fn rows_below(storage: &StorageHandle, prefix: Vec<u8>) -> Vec<(ByteView, ByteView)> {
     let scan = StorageEffect::Iter {
-        key_space: DATA_LINK_KEYSPACE.to_string(),
+        key_space: DATA_LINK_KEYSPACE,
         prefix: Some(prefix.into()),
         start: None,
         limit: 64,
@@ -300,7 +300,7 @@ fn members(set_id: Ulid) -> BTreeMap<SetHint, Vec<Ulid>> {
 
 fn index_read(set_id: Ulid) -> IoCall {
     let key = Key::from(index_key(set_id, version()));
-    IoCall::Read(vec![(VERSION_INDEX_KEYSPACE.to_string(), key)])
+    IoCall::Read(vec![(VERSION_INDEX_KEYSPACE, key)])
 }
 
 #[test]
@@ -388,7 +388,7 @@ fn unverified_row() -> (Key, ByteView) {
 fn retry_empty_page() {
     let mut retry = RetryUnverifiedOperation::new(None, None);
     let page = IoCall::Page {
-        space: DATA_LINK_KEYSPACE.to_string(),
+        space: DATA_LINK_KEYSPACE,
         prefix: Key::from(unverified_key()),
         after: None,
         limit: RETRY_PAGE,

@@ -90,7 +90,7 @@ impl ApplyEventPlan {
     fn placed(
         &self,
         outcome: PlacementOutcome<bool>,
-        deletes: Vec<(String, ByteView)>,
+        deletes: Vec<(&'static str, ByteView)>,
         writes: Vec<Row>,
         mismatch: &str,
     ) -> EventStep {
@@ -623,7 +623,7 @@ impl ApplyEventPlan {
         };
         // The revision and manifest rows let this holder prove the shard in a handover.
         let mut writes = vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             bytes.clone().into(),
         )];
@@ -678,7 +678,7 @@ impl ApplyEventPlan {
                 let retired = rows.read(VAULT_RETIRED_KEYSPACE, marker.clone())?.is_some();
                 if retired {
                     writes.retain(|(space, key, _)| {
-                        space != VAULT_REVISION_KEYSPACE || key != &marker
+                        *space != VAULT_REVISION_KEYSPACE || key != &marker
                     });
                 }
                 let output = if retired {
@@ -851,7 +851,7 @@ fn register_target(target: &DocumentTarget) -> bool {
 }
 
 /// The rows a change deletes and writes.
-type RowChanges = (Vec<(String, ByteView)>, Vec<Row>);
+type RowChanges = (Vec<(&'static str, ByteView)>, Vec<Row>);
 
 /// The rows of a watch or setting change, or `None` when the stored revision wins.
 fn watch_rows(
@@ -873,12 +873,12 @@ fn watch_rows(
     // Only watch subscriptions feed the interest digest; notification settings share the path.
     if let DocumentTarget::WatchSubscription { owner, .. } = target {
         writes.push((
-            WATCH_INTEREST_KEYSPACE.to_string(),
+            WATCH_INTEREST_KEYSPACE,
             ByteView::from(interest_dirty_key(owner.realm_id)),
             ByteView::from(change.current.event_id.to_bytes().to_vec()),
         ));
     }
-    let row = (target.storage_keyspace().to_string(), target.storage_key());
+    let row = (target.storage_keyspace(), target.storage_key());
     let deletes = match bytes {
         Some(bytes) => {
             writes.push((row.0, row.1, ByteView::from(bytes.clone())));
@@ -944,7 +944,7 @@ fn plain_upsert(rows: &mut PlanRows, target: &DocumentTarget, bytes: &[u8]) -> S
         _ => {}
     }
     Ok(vec![(
-        target.storage_keyspace().to_string(),
+        target.storage_keyspace(),
         target.storage_key(),
         bytes.to_vec().into(),
     )])

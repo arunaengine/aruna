@@ -65,7 +65,7 @@ async fn node(snapshot: &DistributionSnapshot, bytes: &[u8], seed: u8) -> Node {
         distribution: Some(binding(snapshot, seed, 5)),
     };
     let row = (
-        S3_BUCKET_KEYSPACE.to_string(),
+        S3_BUCKET_KEYSPACE,
         Key::from(b"spire".to_vec()),
         Value::from(bucket.to_bytes().unwrap()),
     );
@@ -73,7 +73,7 @@ async fn node(snapshot: &DistributionSnapshot, bytes: &[u8], seed: u8) -> Node {
     Node { _dir: dir, handle }
 }
 
-async fn write(handle: &StorageHandle, writes: Vec<(String, Key, Value)>) {
+async fn write(handle: &StorageHandle, writes: Vec<(&'static str, Key, Value)>) {
     for chunk in writes.chunks(2048) {
         let write = StorageEffect::BatchWrite {
             writes: chunk.to_vec(),
@@ -88,11 +88,11 @@ async fn write(handle: &StorageHandle, writes: Vec<(String, Key, Value)>) {
 }
 
 /// Every row of a keyspace.
-async fn rows(handle: &StorageHandle, key_space: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+async fn rows(handle: &StorageHandle, key_space: &'static str) -> Vec<(Vec<u8>, Vec<u8>)> {
     let (mut all, mut start) = (Vec::new(), None);
     loop {
         let iter = StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: start
                 .take()
@@ -117,7 +117,7 @@ async fn rows(handle: &StorageHandle, key_space: &str) -> Vec<(Vec<u8>, Vec<u8>)
 
 /// A reference version of `key` committed by the coordinator at `generation`, with its head
 /// when `head` and the obligation an import writes with it.
-fn committed(key: &str, id: u128, generation: u64, head: bool) -> Vec<(String, Key, Value)> {
+fn committed(key: &str, id: u128, generation: u64, head: bool) -> Vec<(&'static str, Key, Value)> {
     let version_id = Ulid::from_parts(1_700_000_000_000, id);
     let metadata = SourceMetadata {
         content_length: 10,
@@ -136,14 +136,14 @@ fn committed(key: &str, id: u128, generation: u64, head: bool) -> Vec<(String, K
         .to_bytes()
         .unwrap();
     let mut rows = vec![(
-        BLOB_VERSIONS_KEYSPACE.to_string(),
+        BLOB_VERSIONS_KEYSPACE,
         version_key.into(),
         version.to_bytes().unwrap().into(),
     )];
     if head {
         let pointer = CurrentVersionPointer::new_with_generation(version_id, generation);
         rows.push((
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             BlobHeadKey::new("spire", key).to_bytes().unwrap().into(),
             pointer.to_bytes().unwrap().into(),
         ));
@@ -258,7 +258,7 @@ async fn deliver_pages(
 
 async fn counters(handle: &StorageHandle) -> BucketCounters {
     let read = StorageEffect::Read {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         key: usage_bucket_key("spire").into(),
         txn_id: None,
     };

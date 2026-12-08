@@ -22,8 +22,8 @@ impl From<IoError> for UploadStoreError {
     }
 }
 
-fn upload_row(upload_id: Ulid) -> (String, aruna_core::types::Key) {
-    (ROCRATE_UPLOAD_KEYSPACE.to_string(), upload_key(upload_id))
+fn upload_row(upload_id: Ulid) -> (&'static str, aruna_core::types::Key) {
+    (ROCRATE_UPLOAD_KEYSPACE, upload_key(upload_id))
 }
 
 fn decoded(

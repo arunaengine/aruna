@@ -85,7 +85,7 @@ pub fn bound_view(binding: &DistributionBinding) -> BoundQuestion<(), Distributi
 pub fn local_fence(set_id: Ulid) -> RouteOperation<(), LocalFence> {
     let key = LocalFence::key(set_id).into();
     RouteOperation {
-        reads: vec![(DISTRIBUTION_FENCE_KEYSPACE.to_string(), key)],
+        reads: vec![(DISTRIBUTION_FENCE_KEYSPACE, key)],
         args: (),
         decide: fence_row,
     }

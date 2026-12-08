@@ -924,7 +924,7 @@ async fn long_history() -> Result<(), Box<dyn std::error::Error>> {
                 .context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: aruna_core::keyspaces::METADATA_ACTOR_KEYSPACE.to_string(),
+                    key_space: aruna_core::keyspaces::METADATA_ACTOR_KEYSPACE,
                     key: aruna_core::storage_entries::metadata_actor_key(document_id),
                     txn_id: None,
                 })
@@ -979,7 +979,7 @@ async fn long_history() -> Result<(), Box<dyn std::error::Error>> {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::METADATA_CHECKPOINT_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::METADATA_CHECKPOINT_KEYSPACE,
             prefix: Some(aruna_core::storage_entries::event_log_prefix(document_id)),
             start: None,
             limit: 100,
@@ -1450,7 +1450,7 @@ async fn read_event_value(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: EVENT_LOG_KEYSPACE.to_string(),
+            key_space: EVENT_LOG_KEYSPACE,
             key: event_log_key(document_id, event_id),
             txn_id: None,
         }))
@@ -1474,8 +1474,8 @@ async fn read_holder_set(
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::BatchRead {
             reads: vec![
-                (METADATA_INDEX_KEYSPACE.to_string(), key.clone()),
-                (METADATA_HOLDERS_KEYSPACE.to_string(), key),
+                (METADATA_INDEX_KEYSPACE, key.clone()),
+                (METADATA_HOLDERS_KEYSPACE, key),
             ],
             txn_id: None,
         }))

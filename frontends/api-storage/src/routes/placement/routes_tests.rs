@@ -71,12 +71,12 @@ fn policy() -> VerifiedPolicy {
     VerifiedPolicy::verify(policy).expect("policy verifies")
 }
 
-async fn write_fixture(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_fixture(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     match state
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,
@@ -422,7 +422,7 @@ mod mint {
             .unwrap();
         let head = BlobHeadKey::new(BUCKET, "a.md").to_bytes().unwrap();
         let read = StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: head.into(),
             txn_id: None,
         };

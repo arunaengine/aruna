@@ -179,7 +179,7 @@ async fn pages_reservations() {
                 config_digest: [0; 32],
             };
             (
-                JOB_RESERVATION_KEYSPACE.to_string(),
+                JOB_RESERVATION_KEYSPACE,
                 execution_id.to_bytes().as_slice().into(),
                 postcard::to_allocvec(&reservation)
                     .expect("reservation encodes")

@@ -64,11 +64,11 @@ impl Operation for GetRepositoryOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, ReadConnectorError> {
         Ok(Next::Call(IoCall::Read(vec![
             (
-                CONNECTOR_INDEX_KEYSPACE.to_string(),
+                CONNECTOR_INDEX_KEYSPACE,
                 connector_key(self.group_id, self.connector_id),
             ),
             (
-                CONNECTOR_SECRET_KEYSPACE.to_string(),
+                CONNECTOR_SECRET_KEYSPACE,
                 connector_secret_key(self.connector_id),
             ),
         ])))
@@ -104,7 +104,7 @@ impl ListRepositoryOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<ConnectorView>> {
         Next::Call(IoCall::Page {
-            space: CONNECTOR_INDEX_KEYSPACE.to_string(),
+            space: CONNECTOR_INDEX_KEYSPACE,
             prefix: connector_prefix(self.group_id),
             after,
             limit: HARVEST_PAGE_SIZE,
@@ -147,7 +147,7 @@ impl Operation for ListRepositoryOperation {
         let reads = (self.connectors.iter())
             .map(|connector| {
                 (
-                    CONNECTOR_SECRET_KEYSPACE.to_string(),
+                    CONNECTOR_SECRET_KEYSPACE,
                     connector_secret_key(connector.connector_id),
                 )
             })

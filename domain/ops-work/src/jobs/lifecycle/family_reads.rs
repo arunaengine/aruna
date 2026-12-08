@@ -107,10 +107,7 @@ impl FamilyProjectionOperation {
             PruneCheck::Alias => match result.child::<Option<JobFamilyId>, JobRouteError>()?? {
                 Some(family) => {
                     self.checking = Some(PruneCheck::Tombstone(family));
-                    let row = (
-                        FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-                        family_prefix(&family),
-                    );
+                    let row = (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(&family));
                     Ok(Next::Call(IoCall::Read(vec![row])))
                 }
                 None => self.project(),

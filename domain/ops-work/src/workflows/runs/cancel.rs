@@ -225,10 +225,10 @@ impl DeleteRunOperation {
             auth: auth.clone(),
             run_id,
             spaces: vec![
-                WORKFLOW_CRATE_KEYSPACE.to_string(),
-                RUN_LOG_KEYSPACE.to_string(),
-                RUN_EVENT_KEYSPACE.to_string(),
-                WORKFLOW_TASK_KEYSPACE.to_string(),
+                WORKFLOW_CRATE_KEYSPACE,
+                RUN_LOG_KEYSPACE,
+                RUN_EVENT_KEYSPACE,
+                WORKFLOW_TASK_KEYSPACE,
             ],
             accessed: false,
         }
@@ -237,7 +237,7 @@ impl DeleteRunOperation {
     fn page(&self) -> Next<()> {
         match self.spaces.last() {
             Some(space) => Next::Call(IoCall::Page {
-                space: space.clone(),
+                space,
                 prefix: run_prefix(self.run_id),
                 after: None,
                 limit: DELETE_ROWS,
@@ -266,9 +266,9 @@ impl Operation for DeleteRunOperation {
                     record.state.as_str()
                 )));
             }
-            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE.to_string(), run_key(self.run_id))];
+            let mut deletes = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
             if let Some(index_key) = record.visitor_index_key() {
-                deletes.push((APPLETS_KEYSPACE.to_string(), index_key));
+                deletes.push((APPLETS_KEYSPACE, index_key));
             }
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
@@ -281,7 +281,7 @@ impl Operation for DeleteRunOperation {
                     return Ok(self.page());
                 }
                 let space = self.spaces.last().cloned().unwrap_or_default();
-                let deletes = rows.into_iter().map(|(key, _)| (space.clone(), key));
+                let deletes = rows.into_iter().map(|(key, _)| (space, key));
                 Ok(Next::Call(IoCall::Delete(deletes.collect())))
             }
         }

@@ -76,7 +76,7 @@ pub async fn seed(storage: &StorageHandle, records: &[NotificationRecord]) {
 /// Stores one register write of a setting on this node, as a local write or sync would.
 pub async fn store_setting(storage: &StorageHandle, target: &DocumentTarget, bytes: Vec<u8>) {
     let write = aruna_core::effects::StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: bytes.into(),
         txn_id: None,

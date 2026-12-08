@@ -187,7 +187,10 @@ async fn upload_part_bytes(
     .unwrap()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each input of the completion it drives"
+)]
 async fn complete_upload(
     context: &TestContext,
     bucket: &str,
@@ -499,7 +502,7 @@ async fn completion_persists_parts() {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: complete.location.get_blake3().unwrap().to_vec().into(),
             txn_id: None,
         })
@@ -1270,7 +1273,7 @@ async fn checksum_mismatch_cleans() {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: UPLOAD_PART_KEYSPACE.to_string(),
+            key_space: UPLOAD_PART_KEYSPACE,
             key: MultipartPartKey::new(upload_id, 1)
                 .to_bytes()
                 .unwrap()
@@ -1886,7 +1889,7 @@ async fn write_upload(context: &TestContext, record: &MultipartUpload) {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: UPLOAD_KEYSPACE.to_string(),
+            key_space: UPLOAD_KEYSPACE,
             key: record.upload_id.to_bytes().to_vec().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -2150,7 +2153,7 @@ async fn write_target_row(context: &TestContext, key: Ulid, location: &BackendLo
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             key: key.to_bytes().to_vec().into(),
             value: work.to_bytes().unwrap().into(),
             txn_id: None,
@@ -2260,7 +2263,7 @@ async fn set_compression(
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,

@@ -56,7 +56,7 @@ impl DueMarks {
     fn page(&self, after: Option<Key>) -> IoCall {
         let prefix = self.group_id.map(|group| group.to_bytes().to_vec());
         IoCall::Page {
-            space: GROUP_ENCRYPTED_KEYSPACE.to_string(),
+            space: GROUP_ENCRYPTED_KEYSPACE,
             prefix: Key::from(prefix.unwrap_or_default()),
             after,
             limit: DUE_PAGE,
@@ -98,7 +98,7 @@ impl DueMarks {
             let reads = (buckets.iter())
                 .map(|bucket| {
                     let key = Key::from(bucket.as_bytes().to_vec());
-                    (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key)
+                    (BUCKET_ENCRYPTION_KEYSPACE, key)
                 })
                 .collect::<Vec<_>>();
             if reads.is_empty() {

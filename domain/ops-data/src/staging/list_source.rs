@@ -144,7 +144,6 @@ mod pure_tests {
                 SourceConnectorKind::Http,
                 HashMap::new(),
                 SystemTime::UNIX_EPOCH,
-                SystemTime::UNIX_EPOCH,
                 Default::default(),
             ),
             secret_fingerprint: None,

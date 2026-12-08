@@ -576,7 +576,7 @@ impl<P: Operation> CallRun<P> {
                 self.state = State::Starting(call);
                 let start = match self.mode {
                     TransactionMode::UsageRebuild => StorageEffect::BeginUsageRebuild {
-                        key_space: USAGE_STATS_KEYSPACE.to_string(),
+                        key_space: USAGE_STATS_KEYSPACE,
                     },
                     mode => StorageEffect::StartTransaction {
                         read: mode == TransactionMode::ReadSnapshot,

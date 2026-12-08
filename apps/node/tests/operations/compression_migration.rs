@@ -103,7 +103,7 @@ async fn clear_timers(context: &TestContext) {
     let storage = &context.driver.storage_handle;
     let Event::Storage(StorageEvent::IterResult { values, .. }) = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             prefix: None,
             start: None,
             limit: usize::MAX,
@@ -116,7 +116,7 @@ async fn clear_timers(context: &TestContext) {
     for (key, _) in values {
         storage
             .send_storage_effect(StorageEffect::Delete {
-                key_space: TASK_TIMER_KEYSPACE.to_string(),
+                key_space: TASK_TIMER_KEYSPACE,
                 key,
                 txn_id: None,
             })

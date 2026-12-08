@@ -75,7 +75,7 @@ impl SubjectCheckOperation {
         let reads = (user.subject_ids.iter())
             .map(|subject| {
                 let key = ByteView::from(subject.as_bytes().to_vec());
-                (SUBJECT_INDEX_KEYSPACE.to_string(), key)
+                (SUBJECT_INDEX_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))

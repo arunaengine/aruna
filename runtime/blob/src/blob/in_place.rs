@@ -102,7 +102,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key,
                 value,
                 txn_id: None,
@@ -269,7 +269,6 @@ impl BlobHandler {
 
     /// Writes a part of an in-place upload. While another attempt holds the provider part, this
     /// one waits in a blob of its own, which completion copies in if its record is accepted.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn write_part(
         &self,
         upload: BackendUpload,
@@ -285,16 +284,12 @@ impl BlobHandler {
         let attempt = Ulid::generate();
         match self.claim_part(&upload.upload_id, part.part_number, attempt) {
             Ok(Some(chain)) => {
-                Box::pin(self.stream_part(
-                    upload,
-                    part.part_number,
+                let claim = PartClaim {
+                    part_number: part.part_number,
                     attempt,
                     chain,
-                    size,
-                    created_by,
-                    blob,
-                ))
-                .await
+                };
+                Box::pin(self.stream_part(upload, claim, size, created_by, blob)).await
             }
             Ok(None) => Box::pin(self.write_blob_part(part, resolved, created_by, blob)).await,
             Err(error) => BlobEvent::Error(error),
@@ -313,16 +308,12 @@ impl BlobHandler {
         let attempt = Ulid::generate();
         match self.claim_part(&upload.upload_id, part_number, attempt) {
             Ok(Some(chain)) => {
-                Box::pin(self.stream_part(
-                    upload,
+                let claim = PartClaim {
                     part_number,
                     attempt,
                     chain,
-                    size,
-                    created_by,
-                    blob,
-                ))
-                .await
+                };
+                Box::pin(self.stream_part(upload, claim, size, created_by, blob)).await
             }
             Ok(None) => BlobEvent::Error(BlobError::WriteError(
                 "another write holds this provider part".to_string(),
@@ -332,17 +323,19 @@ impl BlobHandler {
     }
 
     /// Streams one claimed part into the provider upload, hashing it as it passes.
-    #[allow(clippy::too_many_arguments)]
     async fn stream_part(
         &self,
         upload: BackendUpload,
-        part_number: u16,
-        attempt: Ulid,
-        chain: Option<Hasher>,
+        claim: PartClaim,
         size: Option<u64>,
         created_by: UserId,
         blob: BackendStream<Result<Bytes, StreamError>>,
     ) -> BlobEvent {
+        let PartClaim {
+            part_number,
+            attempt,
+            chain,
+        } = claim;
         let write = PartWrite {
             handler: self.clone(),
             upload: upload.clone(),
@@ -799,6 +792,14 @@ impl BlobHandler {
             }
         }
     }
+}
+
+/// A provider part this write claimed: its number, the attempt that holds it, and the hash
+/// state `claim_part` gave it to feed.
+struct PartClaim {
+    part_number: u16,
+    attempt: Ulid,
+    chain: Option<Hasher>,
 }
 
 /// One part write in flight. Dropped unfinished, as when its request is cancelled, it still

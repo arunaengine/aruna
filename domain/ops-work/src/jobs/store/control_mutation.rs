@@ -101,7 +101,7 @@ where
         self.step = ControlStep::Control;
         let key = ByteView::from(attempt_control_key(self.job_id, self.epoch));
         Ok(Next::Call(IoCall::Read(vec![(
-            ATTEMPT_CONTROL_KEYSPACE.to_string(),
+            ATTEMPT_CONTROL_KEYSPACE,
             key,
         )])))
     }
@@ -134,7 +134,7 @@ where
             .to_bytes()
             .map_err(|error| JobMutationError::Storage(error.to_string()))?;
         writes.push((
-            ATTEMPT_CONTROL_KEYSPACE.to_string(),
+            ATTEMPT_CONTROL_KEYSPACE,
             ByteView::from(attempt_control_key(self.job_id, self.epoch)),
             ByteView::from(value),
         ));

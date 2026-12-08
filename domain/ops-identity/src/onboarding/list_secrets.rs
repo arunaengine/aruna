@@ -101,7 +101,7 @@ impl ListSecretsOperation {
         let reads = (self.records.iter())
             .map(|record| {
                 let key = secret_state_key(record.enrollment_id);
-                (ONBOARDING_KEYSPACE.to_string(), key)
+                (ONBOARDING_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
@@ -120,7 +120,7 @@ impl Operation for ListSecretsOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, ListSecretsError> {
         self.phase = Phase::Page;
         Ok(Next::Call(IoCall::Page {
-            space: ONBOARDING_KEYSPACE.to_string(),
+            space: ONBOARDING_KEYSPACE,
             prefix: ByteView::from(b"secret:".as_slice()),
             after: self.after.take(),
             limit: SECRET_PAGE,

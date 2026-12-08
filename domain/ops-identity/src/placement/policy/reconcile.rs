@@ -110,7 +110,7 @@ impl Operation for SubjectSyncOperation {
     fn first(&mut self) -> SyncTurn {
         self.state = SyncState::Config;
         let row = (
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             Key::from(self.realm_id.as_bytes().to_vec()),
         );
         Ok(Next::Call(IoCall::Read(vec![row])))
@@ -168,10 +168,7 @@ impl Operation for LocalSubjectOperation {
 
 /// The row of the subject record this node advertises.
 fn local_row() -> (KeySpace, Key) {
-    (
-        NODE_SUBJECT_KEYSPACE.to_string(),
-        Key::from(NODE_SUBJECT_KEY.to_vec()),
-    )
+    (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec()))
 }
 
 fn local_record(value: Option<Value>) -> Result<Option<NodeSubjectRecord>, SubjectScanError> {

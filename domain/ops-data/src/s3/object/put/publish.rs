@@ -74,14 +74,8 @@ impl PutObjectOperation {
         let scope = (request.bucket.as_str(), request.key.as_str());
         check_published(values, scope, authority, self.table.as_ref())?;
         let reads = vec![
-            (
-                S3_BUCKET_KEYSPACE.to_string(),
-                request.bucket.as_bytes().into(),
-            ),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (S3_BUCKET_KEYSPACE, request.bucket.as_bytes().into()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ];
         self.call(PutObjectState::CheckBucket, IoCall::Read(reads))
     }
@@ -208,14 +202,14 @@ impl PutObjectOperation {
     /// The location row of new bytes, written with the head or the path index, so a version an
     /// import registered meanwhile commits nothing. A row read in this transaction is not
     /// rewritten: identical uploads would conflict on it, and its read already fences a reclaim.
-    pub(super) fn location_rows(&self) -> Result<Vec<(String, Key, Value)>, PutObjectError> {
+    pub(super) fn location_rows(&self) -> Result<Vec<(&'static str, Key, Value)>, PutObjectError> {
         match self.new_blob {
             true => Ok(vec![self.location_row()?]),
             false => Ok(Vec::new()),
         }
     }
 
-    pub(super) fn location_row(&self) -> Result<(String, Key, Value), PutObjectError> {
+    pub(super) fn location_row(&self) -> Result<(&'static str, Key, Value), PutObjectError> {
         let location = self.get_output();
         stored_row(location.ok_or(PutObjectError::MissingOutput)?)
     }
@@ -234,7 +228,7 @@ impl PutObjectOperation {
         let request = &self.config.request;
         let head = BlobHeadKey::new(request.bucket.clone(), request.key.clone()).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            (BLOB_HEAD_KEYSPACE, head.into()),
             crate::s3::watch_entry(&request.bucket, &request.key)?,
         ];
         self.call(PutObjectState::ReadObjectLookup, IoCall::Read(reads))
@@ -399,7 +393,7 @@ impl PutObjectOperation {
         };
         let pointer = stamp_head(pointer, self.binding.as_ref(), self.version_epoch);
         let head = (
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             self.alias_context().head_key().to_bytes()?.into(),
             pointer.to_bytes()?.into(),
         );
@@ -461,7 +455,7 @@ impl PutObjectOperation {
             rows.extend(self.location_rows()?);
         }
         rows.push((
-            PATHS_INDEX_KEYSPACE.to_string(),
+            PATHS_INDEX_KEYSPACE,
             index.to_bytes()?.into(),
             Value::from(Vec::new()),
         ));
@@ -510,7 +504,7 @@ impl PutObjectOperation {
         self.stored_policies = version.placement_policies.clone();
         self.version_epoch = version.original_epoch;
         let mut rows = vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             version.to_bytes()?.into(),
         )];
@@ -541,7 +535,7 @@ impl PutObjectOperation {
         }
         let owner = CopyOwner::new(ArchiveKey::of(location), self.version_key(version_id));
         let row = (
-            COPY_OWNER_KEYSPACE.to_string(),
+            COPY_OWNER_KEYSPACE,
             owner.key()?.into(),
             Value::from(Vec::new()),
         );
@@ -716,11 +710,7 @@ impl PutObjectOperation {
         let location = location.ok_or(PutObjectError::MissingOutput)?;
         let key = location.ulid.to_bytes().to_vec().into();
         let work = self.reconcile_work(location)?;
-        let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
-            key,
-            work.to_bytes()?.into(),
-        );
+        let row = (BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into());
         self.call(PutObjectState::WriteCleanupRow, IoCall::Write(vec![row]))
     }
 
@@ -813,7 +803,7 @@ impl PutObjectOperation {
     }
 
     /// Present watch rows for heads this transaction actually replaced.
-    fn watch_deletes(&self) -> Result<Vec<(String, Key)>, PutObjectError> {
+    fn watch_deletes(&self) -> Result<Vec<(&'static str, Key)>, PutObjectError> {
         let bucket = &self.config.request.bucket;
         let mut deletes = Vec::new();
         if self.head_pointer.is_some() && self.watch_present {
@@ -844,7 +834,7 @@ fn fence_error(error: FenceError) -> PutObjectError {
 }
 
 /// The location row of `location`, keyed by its hash, encoding and backend.
-fn stored_row(location: &BackendLocation) -> Result<(String, Key, Value), PutObjectError> {
+fn stored_row(location: &BackendLocation) -> Result<(&'static str, Key, Value), PutObjectError> {
     let blake3_hash = location.get_blake3();
     let blake3_hash = blake3_hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
     let blake3_hash = <[u8; 32]>::try_from(blake3_hash).map_err(ConversionError::from)?;
@@ -854,7 +844,7 @@ fn stored_row(location: &BackendLocation) -> Result<(String, Key, Value), PutObj
         location.backend.clone(),
     );
     Ok((
-        BLOB_LOCATIONS_KEYSPACE.to_string(),
+        BLOB_LOCATIONS_KEYSPACE,
         key.to_bytes().into(),
         location.to_bytes()?.into(),
     ))
@@ -873,12 +863,9 @@ impl PutObjectOperation {
         let bucket = &self.config.request.bucket;
         let head = BlobHeadKey::new(bucket.clone(), source.key.clone()).to_bytes()?;
         let reads = vec![
-            (PURGE_FENCE_KEYSPACE.to_string(), fence_key(bucket)),
-            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
-            (
-                BUCKET_CREATION_KEYSPACE.to_string(),
-                bucket.as_bytes().to_vec().into(),
-            ),
+            (PURGE_FENCE_KEYSPACE, fence_key(bucket)),
+            (BLOB_HEAD_KEYSPACE, head.into()),
+            (BUCKET_CREATION_KEYSPACE, bucket.as_bytes().to_vec().into()),
             crate::s3::watch_entry(bucket, &source.key)?,
         ];
         self.call(PutObjectState::ReadSourceHead, IoCall::Read(reads))
@@ -964,23 +951,19 @@ impl PutObjectOperation {
         let audit_id = self.ids.mint(self.now_ms);
         let trail = trail_key(&record, self.source_incarnation, audit_id);
         let rows = vec![
+            (BLOB_HEAD_KEYSPACE, head.into(), pointer.to_bytes()?.into()),
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
-                head.into(),
-                pointer.to_bytes()?.into(),
-            ),
-            (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 version_key.to_bytes()?.into(),
                 version.to_bytes()?.into(),
             ),
             live_obligation_entry(&obligation)?,
             (
-                DELETE_AUDIT_KEYSPACE.to_string(),
+                DELETE_AUDIT_KEYSPACE,
                 delete_audit_key(self.config.group_id, audit_id).into(),
                 audit.clone(),
             ),
-            (DELETE_TRAIL_KEYSPACE.to_string(), trail.into(), audit),
+            (DELETE_TRAIL_KEYSPACE, trail.into(), audit),
         ];
         self.call(PutObjectState::WriteSource, IoCall::Write(rows))
     }
@@ -1052,11 +1035,8 @@ impl PutObjectOperation {
         let bucket = self.config.request.bucket.clone();
         let head = BlobHeadKey::new(bucket.clone(), marker.key.clone()).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
-            (
-                BLOB_LOCATIONS_KEYSPACE.to_string(),
-                stored.to_bytes().into(),
-            ),
+            (BLOB_HEAD_KEYSPACE, head.into()),
+            (BLOB_LOCATIONS_KEYSPACE, stored.to_bytes().into()),
             crate::s3::watch_entry(&bucket, &marker.key)?,
         ];
         self.call(PutObjectState::ReadMarkerRows, IoCall::Read(reads))
@@ -1090,7 +1070,7 @@ impl PutObjectOperation {
         rows.extend(self.marker_entries(&marker, head.as_ref(), &output)?);
         let work = self.reconcile_work(written.clone())?;
         rows.push((
-            BLOB_CLEANUP_KEYSPACE.to_string(),
+            BLOB_CLEANUP_KEYSPACE,
             written.ulid.to_bytes().to_vec().into(),
             work.to_bytes()?.into(),
         ));
@@ -1104,7 +1084,7 @@ impl PutObjectOperation {
         marker: &ParentMarker,
         existing: Option<&CurrentVersionPointer>,
         output: &BackendLocation,
-    ) -> Result<Vec<(String, Key, Value)>, PutObjectError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, PutObjectError> {
         let (config, version_id) = (&self.config, marker.version_id);
         let hash = output.get_blake3();
         let hash = hash.ok_or(PutObjectError::MissingHash("blake3".to_string()))?;
@@ -1140,17 +1120,17 @@ impl PutObjectOperation {
         );
         let mut rows = vec![
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 context.head_key().to_bytes()?.into(),
                 pointer.to_bytes()?.into(),
             ),
             (
-                PATHS_INDEX_KEYSPACE.to_string(),
+                PATHS_INDEX_KEYSPACE,
                 context.path_index_key(hash, version_id).to_bytes()?.into(),
                 Value::from(Vec::new()),
             ),
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 key.to_bytes()?.into(),
                 version.to_bytes()?.into(),
             ),
@@ -1158,7 +1138,7 @@ impl PutObjectOperation {
         if output.format.bucket_key().is_some() {
             let owner = CopyOwner::new(ArchiveKey::of(output), key.clone());
             let empty = Value::from(Vec::new());
-            rows.push((COPY_OWNER_KEYSPACE.to_string(), owner.key()?.into(), empty));
+            rows.push((COPY_OWNER_KEYSPACE, owner.key()?.into(), empty));
         }
         rows.push(register_entry(CopyRegistration {
             version: key,

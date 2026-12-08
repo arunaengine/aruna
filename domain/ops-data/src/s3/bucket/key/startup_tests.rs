@@ -34,7 +34,7 @@ fn scanned(records: &[BucketKeyRecord]) -> (OpenManagedOperation, StartupTurn) {
     let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
         panic!("expected the key scan, got {turn:?}");
     };
-    assert_eq!(space, BUCKET_KEY_KEYSPACE);
+    assert_eq!(*space, BUCKET_KEY_KEYSPACE);
     assert_eq!(prefix.as_ref(), &MANAGED.to_bytes()[..]);
     let values = records.iter().map(|record| record.to_bytes().unwrap());
     let turn = operation.next(rows(values.collect()));

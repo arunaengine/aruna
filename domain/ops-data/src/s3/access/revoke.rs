@@ -98,21 +98,14 @@ impl RevokeUserOperation {
             return Ok(self.delete_access());
         }
         self.stage = Stage::Index;
-        let row = (
-            ACCESS_OWNER_KEYSPACE.to_string(),
-            owner,
-            encode_index(&index)?,
-        );
+        let row = (ACCESS_OWNER_KEYSPACE, owner, encode_index(&index)?);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
     fn delete_access(&mut self) -> Next<UserAccess> {
         self.stage = Stage::Credential;
         let key = Key::from(self.access_key.as_bytes());
-        Next::Call(IoCall::Delete(vec![(
-            USER_ACCESS_KEYSPACE.to_string(),
-            key,
-        )]))
+        Next::Call(IoCall::Delete(vec![(USER_ACCESS_KEYSPACE, key)]))
     }
 
     /// The credential's token requests and grants go in the same transaction, one page at a time.
@@ -264,10 +257,7 @@ mod tests {
 
     fn credential_delete(access: &UserAccess) -> Next<UserAccess> {
         let key = Key::from(access.access_key.as_bytes());
-        Next::Call(IoCall::Delete(vec![(
-            USER_ACCESS_KEYSPACE.to_string(),
-            key,
-        )]))
+        Next::Call(IoCall::Delete(vec![(USER_ACCESS_KEYSPACE, key)]))
     }
 
     /// Answers the token scan with no rows and the marks scan with no bucket.
@@ -300,11 +290,7 @@ mod tests {
         let index = BTreeSet::from([access.access_key.clone(), "otherkey".to_string()]);
         let answer = IoResult::Values(vec![Some(encode_index(&index).unwrap())]);
         let kept = encode_index(&BTreeSet::from(["otherkey".to_string()])).unwrap();
-        let row = (
-            ACCESS_OWNER_KEYSPACE.to_string(),
-            owner_key(access.user_identity),
-            kept,
-        );
+        let row = (ACCESS_OWNER_KEYSPACE, owner_key(access.user_identity), kept);
         assert_eq!(
             operation.next(answer),
             Ok(Next::Call(IoCall::Write(vec![row])))
@@ -420,7 +406,7 @@ mod tests {
 
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: access_key.clone().into(),
                 value: user_access.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -429,7 +415,7 @@ mod tests {
         let index = encode_index(&std::collections::BTreeSet::from([access_key.clone()])).unwrap();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: ACCESS_OWNER_KEYSPACE.to_string(),
+                key_space: ACCESS_OWNER_KEYSPACE,
                 key: owner_key(user_access.user_identity),
                 value: index,
                 txn_id: None,
@@ -447,7 +433,7 @@ mod tests {
         );
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: result.access_key.as_bytes().into(),
                 txn_id: None,
             })
@@ -458,7 +444,7 @@ mod tests {
         assert!(value.is_none());
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: ACCESS_OWNER_KEYSPACE.to_string(),
+                key_space: ACCESS_OWNER_KEYSPACE,
                 key: owner_key(user_access.user_identity),
                 txn_id: None,
             })
@@ -494,8 +480,8 @@ mod tests {
             issued_by: [0u8; 32],
             revoked_at: None,
         };
-        let write = |key_space: &str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
-            key_space: key_space.to_string(),
+        let write = |key_space: &'static str, key: Vec<u8>, value: Vec<u8>| StorageEffect::Write {
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -538,7 +524,7 @@ mod tests {
             let index = [prefix, key.clone()].concat();
             for (key_space, key) in [(key_space, key), (TOKEN_GRANT_KEYSPACE, index)] {
                 let read = StorageEffect::Read {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     txn_id: None,
                 };

@@ -41,7 +41,11 @@ fn count_files(path: &Path) -> usize {
         .sum()
 }
 
-async fn read_value(context: &DriverContext, key_space: &str, key: Vec<u8>) -> Option<Value> {
+async fn read_value(
+    context: &DriverContext,
+    key_space: &'static str,
+    key: Vec<u8>,
+) -> Option<Value> {
     aruna_runner::testing::read_value(&context.storage_handle, key_space, key).await
 }
 
@@ -121,7 +125,7 @@ pub(super) fn read_spaces(turn: &Turn) -> Vec<&str> {
     }
 }
 
-pub(super) fn written(turn: &Turn) -> &[(String, Key, Value)] {
+pub(super) fn written(turn: &Turn) -> &[(&'static str, Key, Value)] {
     match turn {
         Ok(Next::Call(IoCall::Write(rows))) => rows,
         other => panic!("expected a write, got {other:?}"),
@@ -384,11 +388,9 @@ fn fence_refuses_replay() {
     // Two pulls of one device version race: the loser's commit conflicts, its rerun reads the
     // winner's receipt and drops its own bytes instead of minting a second version.
     let receipt: Key = b"receipt".to_vec().into();
-    let space = "receipts".to_string();
-    let operation = PutObjectOperation::new(config()).with_fence(
-        vec![(space.clone(), receipt.clone(), None)],
-        vec![(space, receipt)],
-    );
+    let space = "receipts";
+    let operation = PutObjectOperation::new(config())
+        .with_fence(vec![(space, receipt.clone(), None)], vec![(space, receipt)]);
     let location = hashed(test_location(UserId::default()));
     let mut parent = operation;
     parent.written_location = Some(location.clone());
@@ -424,15 +426,11 @@ fn fence_refuses_replay() {
 #[test]
 fn fence_rows_follow() {
     // Fence rows and deletes run after the version rows, in the same transaction.
-    let space = "nfs_state".to_string();
+    let space = "nfs_state";
     let (marker, watch): (Key, Key) = (b"m".to_vec().into(), b"w".to_vec().into());
     let fence = RowFence::new(Vec::new(), Vec::new())
-        .with_writes(vec![(
-            space.clone(),
-            marker.clone(),
-            Value::from(Vec::new()),
-        )])
-        .with_deletes(vec![(space.clone(), watch.clone())]);
+        .with_writes(vec![(space, marker.clone(), Value::from(Vec::new()))])
+        .with_deletes(vec![(space, watch.clone())]);
     let operation = PutObjectOperation::new(config()).with_row_fence(fence);
     let mut child = publisher(operation, hashed(test_location(UserId::default())));
     let turn = child.object_lookup_read(vec![None, None]);
@@ -560,7 +558,7 @@ fn source_delete_joins() {
     // After the destination's rows, the source's marker rows follow in the same transaction.
     let turn = child.write_cleanup_row();
     let rows = written(&turn).to_vec();
-    let spaces: Vec<_> = rows.iter().map(|(space, ..)| space.as_str()).collect();
+    let spaces: Vec<_> = rows.iter().map(|(space, ..)| *space).collect();
     assert_eq!(
         spaces[..2],
         [BLOB_HEAD_KEYSPACE, BLOB_VERSIONS_KEYSPACE],
@@ -610,7 +608,7 @@ fn source_change_aborts() {
 fn range_guard_hosted() {
     // A live head below a guarded range refuses the version before any row is written.
     let range = RangeGuard {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         prefix: b"mybucket/d/".to_vec().into(),
         exclude_key: None,
     };
@@ -628,7 +626,7 @@ fn range_guard_hosted() {
     assert_eq!(child.next(page).err(), Some(PutObjectError::FenceTaken));
     let operation = PutObjectOperation::new(config()).with_row_fence(
         RowFence::new(Vec::new(), Vec::new()).with_range_guards(vec![RangeGuard {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             prefix: b"mybucket/d/".to_vec().into(),
             exclude_key: None,
         }]),
@@ -698,7 +696,7 @@ fn marker_joins_publish() {
     let rows = written(&turn);
     let head = rows
         .iter()
-        .find(|(space, key, _)| space == BLOB_HEAD_KEYSPACE && key.as_ref() == b"mybucket/d/");
+        .find(|(space, key, _)| *space == BLOB_HEAD_KEYSPACE && key.as_ref() == b"mybucket/d/");
     let head = CurrentVersionPointer::from_bytes(head.unwrap().2.as_ref()).unwrap();
     assert_eq!(
         (head.version_id, head.life_id),
@@ -727,7 +725,7 @@ fn writes_before_commit() {
     let [(space, key, value)] = written(&turn) else {
         panic!("expected a reconciliation row, got {turn:?}")
     };
-    assert_eq!(space, BLOB_CLEANUP_KEYSPACE);
+    assert_eq!(*space, BLOB_CLEANUP_KEYSPACE);
     assert_eq!(key.as_ref(), location.ulid.to_bytes());
     assert!(matches!(
         BlobCleanupWork::from_bytes(value.as_ref()).unwrap(),
@@ -933,7 +931,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             key: BlobLocationKey::from_blake3(
                 result.location.get_blake3().unwrap(),
                 EncodingClass::Raw,
@@ -959,7 +957,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("mybucket", "some-file.txt")
                 .to_bytes()
                 .unwrap()
@@ -981,7 +979,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("mybucket", "some-file.txt", result.version_id)
                 .to_bytes()
                 .unwrap()
@@ -1005,7 +1003,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: PATHS_INDEX_KEYSPACE.to_string(),
+            key_space: PATHS_INDEX_KEYSPACE,
             key: HashIndex::new(
                 result.location.get_blake3().unwrap().try_into().unwrap(),
                 result.version_id,
@@ -1032,7 +1030,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: result.location.get_blake3().unwrap().to_vec().into(),
             txn_id: None,
         })
@@ -1089,7 +1087,7 @@ pub async fn test_put_object() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("mybucket", "some-file.txt")
                 .to_bytes()
                 .unwrap()
@@ -1899,10 +1897,7 @@ fn existing_location_kept() {
     let mut child = publishing(config, output);
     child.new_blob = false;
     let turn = child.object_lookup_read(vec![None, None]);
-    let spaces: Vec<_> = written(&turn)
-        .iter()
-        .map(|(space, ..)| space.as_str())
-        .collect();
+    let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_HEAD_KEYSPACE]);
 }
 
@@ -1948,8 +1943,8 @@ fn generation_increments() {
     let [(location_space, ..), (head_space, _, head)] = written(&turn) else {
         panic!("expected the location and head rows, got {turn:?}")
     };
-    assert_eq!(location_space, BLOB_LOCATIONS_KEYSPACE);
-    assert_eq!(head_space, BLOB_HEAD_KEYSPACE);
+    assert_eq!(*location_space, BLOB_LOCATIONS_KEYSPACE);
+    assert_eq!(*head_space, BLOB_HEAD_KEYSPACE);
     assert_eq!(
         CurrentVersionPointer::from_bytes(head.as_ref()).unwrap(),
         CurrentVersionPointer::new_with_generation(version_id, 5)
@@ -1985,7 +1980,7 @@ fn dedup_keeps_writer() {
     // The new version is journaled in the same write: a kept row, plugin and automation pending
     // rows, and its source-id row.
     let journal: Vec<_> = (writes.iter())
-        .filter(|(space, key, _)| space == "event_journal" && key[0] != b'i')
+        .filter(|(space, key, _)| *space == "event_journal" && key[0] != b'i')
         .map(|(_, _, value)| SourceEvent::from_bytes(value).unwrap())
         .collect();
     assert_eq!(journal.len(), 3);
@@ -2025,10 +2020,7 @@ fn history_keeps_head() {
     assert_eq!(read_spaces(&turn), [BLOB_VERSIONS_KEYSPACE]);
     assert_eq!(child.state, PutObjectState::ReadHistory);
     let turn = child.history_read(None);
-    let spaces: Vec<_> = written(&turn)
-        .iter()
-        .map(|(space, ..)| space.as_str())
-        .collect();
+    let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(spaces, [BLOB_LOCATIONS_KEYSPACE, PATHS_INDEX_KEYSPACE]);
 
     // No replication obligation, no new live object and the head keeps its charge.
@@ -2322,7 +2314,7 @@ async fn plain_owns_copy() {
         let key = state.location_key().unwrap();
         let event = storage
             .send_effect(aruna_core::effects::Effect::Storage(StorageEffect::Read {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: key.to_bytes().into(),
                 txn_id: None,
             }))

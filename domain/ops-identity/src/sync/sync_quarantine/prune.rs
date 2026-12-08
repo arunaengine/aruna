@@ -58,7 +58,7 @@ impl PruneQuarantineOperation {
         for (key, value) in rows {
             if SyncQuarantineRecord::from_bytes(value.as_ref())?.acknowledged {
                 released = released.saturating_add(value.len() as u64);
-                deletes.push((SYNC_QUARANTINE_KEYSPACE.to_string(), key));
+                deletes.push((SYNC_QUARANTINE_KEYSPACE, key));
             }
         }
         Ok(Phase::Usage { deletes, released })
@@ -173,7 +173,7 @@ mod tests {
         };
         let mut operation = scanning();
         assert_eq!(operation.next(page()), Ok(Next::Call(usage_read())));
-        let deletes = vec![(SYNC_QUARANTINE_KEYSPACE.to_string(), key(1))];
+        let deletes = vec![(SYNC_QUARANTINE_KEYSPACE, key(1))];
         assert_eq!(
             operation.next(read(Some(usage_bytes(usage)))),
             Ok(Next::Call(IoCall::Delete(deletes)))

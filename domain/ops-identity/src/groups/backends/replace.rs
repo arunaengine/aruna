@@ -223,10 +223,7 @@ impl Operation for ReplaceBackendOperation {
 }
 
 fn record_row(backend_id: Ulid) -> (KeySpace, Key) {
-    (
-        STORAGE_BACKEND_KEYSPACE.to_string(),
-        backend_key(backend_id),
-    )
+    (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id))
 }
 
 /// Where the replacement's write transaction stands.
@@ -370,7 +367,7 @@ mod pure_tests {
     fn commit_update(
         operation: &mut ReplaceBackendOperation,
         stored: GroupStorage,
-    ) -> (Vec<(String, Key, Value)>, GroupStorage) {
+    ) -> (Vec<(&'static str, Key, Value)>, GroupStorage) {
         let checked = operation.next(event(Event::blob(BlobEvent::GroupBackendChecked)));
         assert!(matches!(checked, Ok(Next::Call(IoCall::Child(_)))));
         let mut write = operation.write().unwrap();

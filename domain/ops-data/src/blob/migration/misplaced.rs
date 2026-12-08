@@ -127,7 +127,7 @@ impl CountMisplacedOperation {
     fn read_page(&mut self) -> Turn<Misplaced> {
         self.step = CountStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
             after: self.after.take(),
             limit: COUNT_PAGE,
@@ -519,7 +519,7 @@ impl<R: KeyRule, W: KeyRule> RenamePageOperation<R, W> {
             .collect();
         let mut reads = Vec::with_capacity(self.keys.len());
         for key in &self.keys {
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), key.to_bytes()?.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
         }
         self.call(PlanStep::Versions, IoCall::Read(reads))
     }
@@ -540,10 +540,7 @@ impl<R: KeyRule, W: KeyRule> RenamePageOperation<R, W> {
             };
             let target = (resolved.backend.clone(), resolved.compression.into());
             if let Some(source) = source_key(&version, |_: &_| target.clone(), true) {
-                reads.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
-                    source.to_bytes().into(),
-                ));
+                reads.push((BLOB_LOCATIONS_KEYSPACE, source.to_bytes().into()));
                 self.places.push((index, plain));
             }
         }
@@ -612,7 +609,7 @@ impl<R: KeyRule, W: KeyRule> RenamePageOperation<R, W> {
         let reads = (self.renames.iter())
             .map(|(_, _, to)| {
                 let row = object_key(import_id, to);
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), row)
+                (IMPORTED_OBJECT_KEYSPACE, row)
             })
             .collect();
         self.call(PlanStep::Taken, IoCall::Read(reads))

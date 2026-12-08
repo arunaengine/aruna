@@ -472,7 +472,7 @@ impl BlobHandler {
         };
         let key: aruna_core::types::Key = attempt.to_bytes().to_vec().into();
         let read = StorageEffect::Read {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             key: key.clone(),
             txn_id: Some(txn_id),
         };
@@ -494,7 +494,7 @@ impl BlobHandler {
             });
         let effect = match same {
             true => StorageEffect::Delete {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key,
                 txn_id: Some(txn_id),
             },
@@ -539,7 +539,7 @@ impl BlobHandler {
         attempt: ulid::Ulid,
     ) -> Result<Option<(BackendLocation, String)>, BlobError> {
         let read = StorageEffect::Read {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             key: attempt.to_bytes().to_vec().into(),
             txn_id: None,
         };
@@ -573,7 +573,7 @@ impl BlobHandler {
         upload: Option<(&BackendLocation, &str)>,
     ) -> Result<(), BlobError> {
         let key = attempt.to_bytes().to_vec().into();
-        let space = BLOB_CLEANUP_KEYSPACE.to_string();
+        let space = BLOB_CLEANUP_KEYSPACE;
         let effect = match upload {
             Some((location, upload_id)) => {
                 let since_ms = unix_timestamp_millis();
@@ -953,7 +953,7 @@ impl BlobHandler {
             return Ok(None);
         }
         let read = StorageEffect::Read {
-            key_space: BACKEND_VERSION_KEYSPACE.to_string(),
+            key_space: BACKEND_VERSION_KEYSPACE,
             key: version_key(location.ulid),
             txn_id: None,
         };

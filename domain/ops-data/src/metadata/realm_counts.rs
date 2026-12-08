@@ -210,7 +210,7 @@ mod tests {
         let mut count = RealmGroupsOperation::new(realm());
         assert_eq!(count.transaction(), TransactionMode::ReadSnapshot);
         let first = IoCall::Page {
-            space: GROUP_KEYSPACE.to_string(),
+            space: GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: GROUP_PAGE_SIZE,
@@ -222,7 +222,7 @@ mod tests {
             next: Some(next.clone()),
         });
         let second = IoCall::Page {
-            space: GROUP_KEYSPACE.to_string(),
+            space: GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: Some(next),
             limit: GROUP_PAGE_SIZE,

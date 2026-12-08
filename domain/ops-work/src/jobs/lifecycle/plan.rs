@@ -253,7 +253,7 @@ impl BuildPlanOperation {
         self.step = PlanStep::PolicyRows;
         let mut rows = policy_reads(spec.realm_id, Some(spec.group_id));
         let realm_auth = Key::from(spec.realm_id.as_bytes().to_vec());
-        rows.push((AUTH_KEYSPACE.to_string(), realm_auth));
+        rows.push((AUTH_KEYSPACE, realm_auth));
         Ok(Next::Call(IoCall::Read(rows)))
     }
 
@@ -841,7 +841,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: NODE_INFO_KEYSPACE.to_string(),
+                key_space: NODE_INFO_KEYSPACE,
                 key: node_info_key(document.node_id).into(),
                 value: document.to_bytes().expect("advertisement is valid").into(),
                 txn_id: None,

@@ -200,7 +200,7 @@ impl MaterializeEntryOperation {
         &self,
         outcome: &MaterializeOutcome,
         written: Option<(String, [u8; 32], u64)>,
-    ) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
         let after = written.as_ref().map(|(_, blake3, _)| *blake3);
         let base = self.base_row(outcome, written);
         let mut rows = vec![base_entry(
@@ -264,9 +264,9 @@ impl MaterializeEntryOperation {
 /// reruns it from a clone.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CommitMaterialize {
-    pub(super) writes: Vec<(String, Key, Value)>,
+    pub(super) writes: Vec<(&'static str, Key, Value)>,
     /// Rows dropped after the writes, in the same transaction.
-    pub(super) deletes: Vec<(String, Key)>,
+    pub(super) deletes: Vec<(&'static str, Key)>,
 }
 
 impl CommitMaterialize {

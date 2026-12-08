@@ -209,11 +209,8 @@ impl CreateBucketOperation {
                 self.state = CreateBucketState::ReadStorage;
                 let group = self.bucket_info.group_id.to_bytes().to_vec().into();
                 Ok(Next::Call(self.staged(IoCall::Read(vec![
-                    (
-                        STORAGE_BACKEND_KEYSPACE.to_string(),
-                        backend_key(backend_id),
-                    ),
-                    (GROUP_KEYSPACE.to_string(), group),
+                    (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id)),
+                    (GROUP_KEYSPACE, group),
                 ]))))
             }
             _ => self.checked(),
@@ -284,7 +281,7 @@ impl CreateBucketOperation {
     fn scan_links(&mut self, start: Option<Key>) -> Turn {
         self.state = CreateBucketState::ScanLinks;
         Ok(Next::Call(self.staged(IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: self.bucket_info.group_id.to_bytes().to_vec().into(),
             after: start,
             limit: LINK_PAGE,
@@ -325,12 +322,8 @@ impl CreateBucketOperation {
         self.state = CreateBucketState::CreateBucket;
         let key: Key = self.bucket.as_bytes().into();
         let mut writes = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone(), bytes.into()),
-            (
-                BUCKET_CREATION_KEYSPACE.to_string(),
-                key,
-                creation.to_vec().into(),
-            ),
+            (S3_BUCKET_KEYSPACE, key.clone(), bytes.into()),
+            (BUCKET_CREATION_KEYSPACE, key, creation.to_vec().into()),
         ];
         if self.table {
             if self.bucket_info.distribution.is_some() {
@@ -341,18 +334,11 @@ impl CreateBucketOperation {
                 created_at_ms: self.now_ms,
                 created_by: self.bucket_info.created_by,
             };
-            let row = (
-                TABLE_BUCKET_KEYSPACE.to_string(),
-                bucket_key(&self.bucket).into(),
-            );
+            let row = (TABLE_BUCKET_KEYSPACE, bucket_key(&self.bucket).into());
             writes.push((row.0, row.1, table.to_bytes()?.into()));
             // The group's listing pages this index, never another group's registrations.
             let index = group_key(self.bucket_info.group_id, &self.bucket);
-            let index = (
-                TABLE_GROUP_KEYSPACE.to_string(),
-                index.into(),
-                Vec::new().into(),
-            );
+            let index = (TABLE_GROUP_KEYSPACE, index.into(), Vec::new().into());
             writes.push(index);
         }
         Ok(Next::Call(IoCall::Write(writes)))
@@ -417,7 +403,7 @@ impl Operation for CreateBucketOperation {
         self.state = CreateBucketState::CheckExists;
         let key: Key = self.bucket.as_bytes().into();
         Ok(Next::Call(self.staged(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key),
             group_fence_key(self.bucket_info.group_id),
         ]))))
     }
@@ -676,14 +662,14 @@ mod mapped_tests {
         };
         let rule = writes
             .iter()
-            .find(|(space, ..)| space == BACKEND_IMPORT_KEYSPACE)
+            .find(|(space, ..)| *space == BACKEND_IMPORT_KEYSPACE)
             .map(|(_, _, value)| BackendImport::from_bytes(value).unwrap())
             .unwrap();
         assert_eq!(rule.mapped_bucket(), Some("team-a-x"));
         assert_eq!((rule.bucket.as_str(), rule.schedule), ("x", None));
         let record = writes
             .iter()
-            .find(|(space, ..)| space == STORAGE_BACKEND_KEYSPACE)
+            .find(|(space, ..)| *space == STORAGE_BACKEND_KEYSPACE)
             .map(|(_, _, value)| GroupStorage::from_bytes(value).unwrap())
             .unwrap();
         assert_eq!(
@@ -838,7 +824,7 @@ mod mapped_tests {
         let [Effect::Storage(StorageEffect::BatchWrite { writes, .. })] = effects.as_slice() else {
             panic!("one write: {effects:?}")
         };
-        let spaces: Vec<&str> = writes.iter().map(|write| write.0.as_str()).collect();
+        let spaces: Vec<&str> = writes.iter().map(|write| write.0).collect();
         let expected = [
             S3_BUCKET_KEYSPACE,
             BUCKET_CREATION_KEYSPACE,
@@ -1011,7 +997,7 @@ mod test {
             let create = CreateBucketOperation::new("bucket-a".to_string(), bucket_info.clone());
             drive(create, &driver_ctx).await.unwrap();
             let read = StorageEffect::Read {
-                key_space: BUCKET_CREATION_KEYSPACE.to_string(),
+                key_space: BUCKET_CREATION_KEYSPACE,
                 key: b"bucket-a".to_vec().into(),
                 txn_id: None,
             };
@@ -1025,7 +1011,7 @@ mod test {
                 &value,
             )));
             let delete = StorageEffect::Delete {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: b"bucket-a".to_vec().into(),
                 txn_id: None,
             };
@@ -1070,7 +1056,7 @@ mod test {
         let create = CreateBucketOperation::new("bucket-a".to_string(), bucket_info);
         let created = drive(create, &driver_ctx).await.unwrap();
         let read = StorageEffect::Read {
-            key_space: BUCKET_CREATION_KEYSPACE.to_string(),
+            key_space: BUCKET_CREATION_KEYSPACE,
             key: b"bucket-a".to_vec().into(),
             txn_id: None,
         };

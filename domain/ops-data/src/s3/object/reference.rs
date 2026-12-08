@@ -338,7 +338,12 @@ impl WriteReferenceOperation {
         Ok(Next::Call(call))
     }
 
-    fn read(&mut self, state: WriteState, key_space: &str, key: impl Into<Key>) -> WriteNext {
+    fn read(
+        &mut self,
+        state: WriteState,
+        key_space: &'static str,
+        key: impl Into<Key>,
+    ) -> WriteNext {
         self.call(state, read_row(key_space, key))
     }
 
@@ -441,7 +446,7 @@ impl WriteReferenceOperation {
     fn pointer(&mut self) -> WriteNext {
         let head = BlobHeadKey::new(&self.write.bucket, &self.write.key).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), head.into()),
+            (BLOB_HEAD_KEYSPACE, head.into()),
             crate::s3::watch_entry(&self.write.bucket, &self.write.key)?,
         ];
         self.call(WriteState::Pointer, IoCall::Read(reads))
@@ -852,7 +857,6 @@ mod tests {
                 ("region".to_string(), "eu-central-1".to_string()),
             ]),
             SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
             Default::default(),
         )
     }
@@ -870,7 +874,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+                key_space: SOURCE_INDEX_KEYSPACE,
                 key: source_connector_key(connector.group_id, connector.connector_id),
                 value: connector.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -897,7 +901,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+                key_space: SOURCE_INDEX_KEYSPACE,
                 key: source_connector_key(connector.group_id, connector.connector_id),
                 txn_id: None,
             })
@@ -985,7 +989,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: b"bucket-a".to_vec().into(),
                 value: bucket.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1008,7 +1012,7 @@ mod tests {
 
     async fn read_value(
         context: &DriverContext,
-        key_space: &str,
+        key_space: &'static str,
         key: Vec<u8>,
     ) -> Option<aruna_core::types::Value> {
         aruna_runner::testing::read_value(&context.storage_handle, key_space, key).await
@@ -1123,7 +1127,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_BUCKET_KEYSPACE.to_string(),
+                key_space: S3_BUCKET_KEYSPACE,
                 key: b"bucket-a".to_vec().into(),
                 value: recreated.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1325,7 +1329,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: PURGE_FENCE_KEYSPACE.to_string(),
+                key_space: PURGE_FENCE_KEYSPACE,
                 key: b"bucket-a".to_vec().into(),
                 value: fence.to_bytes().unwrap().into(),
                 txn_id: None,

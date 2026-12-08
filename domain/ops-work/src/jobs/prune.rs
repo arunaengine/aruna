@@ -260,8 +260,7 @@ impl PruneJobsOperation {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     warn!(error = %error, "Deleting malformed job prune index row");
-                    self.deletes
-                        .push((SCHEDULE_INDEX_KEYSPACE.to_string(), key));
+                    self.deletes.push((SCHEDULE_INDEX_KEYSPACE, key));
                     continue;
                 }
             };
@@ -293,12 +292,9 @@ impl PruneJobsOperation {
             let job_id = parse_schedule_key(key.as_ref())
                 .map(|(_, job_id)| job_id)
                 .map_err(|error| PruneError(error.to_string()))?;
+            self.deletes.push((SCHEDULE_INDEX_KEYSPACE, key));
             self.deletes
-                .push((SCHEDULE_INDEX_KEYSPACE.to_string(), key));
-            self.deletes.push((
-                ARTIFACT_TOMBSTONE_KEYSPACE.to_string(),
-                artifact_tombstone_key(job_id),
-            ));
+                .push((ARTIFACT_TOMBSTONE_KEYSPACE, artifact_tombstone_key(job_id)));
             return self.counted();
         };
         if let Some(checked) = &self.checked
@@ -760,7 +756,7 @@ pub(crate) mod tests {
         )
     }
 
-    async fn count(context: &DriverContext, key_space: &str) -> usize {
+    async fn count(context: &DriverContext, key_space: KeySpace) -> usize {
         iter_prefix_page(&context.storage_handle, key_space, None, None, 64, None)
             .await
             .unwrap()
@@ -840,7 +836,7 @@ pub(crate) mod tests {
             .into_iter()
             .map(|key_space| {
                 (
-                    key_space.to_string(),
+                    key_space,
                     ByteView::from(row.clone()),
                     ByteView::from(Vec::new()),
                 )
@@ -1073,11 +1069,7 @@ pub(crate) mod tests {
                 let mut row = large.to_bytes().to_vec();
                 row.push(seed);
                 let row = ByteView::from(row);
-                (
-                    STAGING_QUEUE_KEYSPACE.to_string(),
-                    row,
-                    ByteView::from(Vec::new()),
-                )
+                (STAGING_QUEUE_KEYSPACE, row, ByteView::from(Vec::new()))
             })
             .collect();
         storage

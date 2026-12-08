@@ -185,7 +185,7 @@ async fn write_digest(
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+                key_space: WATCH_INTEREST_KEYSPACE,
                 key: interest_node_key(realm_id, node_id).into(),
                 value: ByteView::from(digest.to_bytes().unwrap()),
                 txn_id: None,
@@ -199,7 +199,7 @@ async fn read_marker(context: &DriverContext, realm_id: RealmId) -> Option<ByteV
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: interest_dirty_key(realm_id).into(),
             txn_id: None,
         })
@@ -245,7 +245,7 @@ async fn write_config_nodes(
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: ByteView::from(config.to_bytes(&actor).unwrap()),
                 txn_id: None,
@@ -593,7 +593,7 @@ async fn publication_retries() {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: realm_id.as_bytes().to_vec().into(),
                 value: ByteView::from(b"corrupt".to_vec()),
                 txn_id: None,
@@ -700,7 +700,7 @@ async fn read_digest(
     match context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: interest_node_key(realm_id, node_id).into(),
             txn_id: None,
         })
@@ -751,7 +751,7 @@ async fn existing_watch_digest() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: interest_node_key(realm_id, node_id).into(),
             value: ByteView::from(digest.to_bytes().unwrap()),
             txn_id: None,

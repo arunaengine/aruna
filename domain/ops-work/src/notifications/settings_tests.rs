@@ -319,7 +319,7 @@ fn delays_double_capped() {
 
 async fn outbox_rows(ctx: &DriverContext) -> usize {
     let page = StorageEffect::Iter {
-        key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+        key_space: SYNC_OUTBOX_KEYSPACE,
         prefix: None,
         start: None,
         limit: 64,

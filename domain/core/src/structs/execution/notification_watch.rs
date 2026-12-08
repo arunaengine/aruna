@@ -738,7 +738,7 @@ impl QueuedWatchEvent {
     /// The row the drain reads; its key is the event id, so a retry rewrites the same row.
     pub fn entry(&self) -> Result<(KeySpace, Key, Value), ConversionError> {
         Ok((
-            WATCH_OUTBOX_KEYSPACE.to_string(),
+            WATCH_OUTBOX_KEYSPACE,
             Key::from(self.event.event_id.to_bytes().to_vec()),
             Value::from(postcard::to_allocvec(self)?),
         ))
@@ -781,7 +781,7 @@ pub fn schedule_publish_effect() -> Effect {
 pub fn dirty_marker_write(realm_id: RealmId, generation: Ulid) -> (KeySpace, Key, Value) {
     let generation = ByteView::from(generation.to_bytes().to_vec());
     (
-        WATCH_INTEREST_KEYSPACE.to_string(),
+        WATCH_INTEREST_KEYSPACE,
         ByteView::from(interest_dirty_key(realm_id)),
         generation,
     )

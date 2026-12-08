@@ -309,7 +309,10 @@ pub async fn recover_until_stopped(
 
 /// A supervised job's outcome, or none when its run lost the job; the outcome stays inline like
 /// `JobRunOutcome` itself.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the outcome stays inline like `JobRunOutcome` itself"
+)]
 enum SuperviseResult {
     Outcome(JobRunOutcome),
     Zombie,

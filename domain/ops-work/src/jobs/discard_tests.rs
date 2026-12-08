@@ -150,7 +150,7 @@ fn ends_and_releases() {
         rows: vec![row],
         next: None,
     };
-    let delete = vec![(PLAN_EXPLAIN_KEYSPACE.to_string(), Key::from(&b"e"[..]))];
+    let delete = vec![(PLAN_EXPLAIN_KEYSPACE, Key::from(&b"e"[..]))];
     assert_eq!(discard.next(page), Ok(Next::Call(IoCall::Delete(delete))));
     assert!(matches!(
         discard.next(IoResult::Done),

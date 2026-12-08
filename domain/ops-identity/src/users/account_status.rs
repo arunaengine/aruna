@@ -135,11 +135,8 @@ impl AccountStatusOperation {
         self
     }
 
-    fn user_read(user_id: &UserId) -> (String, ByteView) {
-        (
-            USER_KEYSPACE.to_string(),
-            ByteView::from(user_id.to_bytes()),
-        )
+    fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
+        (USER_KEYSPACE, ByteView::from(user_id.to_bytes()))
     }
 
     fn authorize(&mut self, values: Vec<Option<Value>>) -> Turn {
@@ -322,10 +319,7 @@ impl Operation for AccountStatusOperation {
         Ok(Next::Call(IoCall::Read(vec![
             Self::user_read(&self.config.target),
             Self::user_read(&self.config.auth_context.user_id),
-            (
-                realm_auth.storage_keyspace().to_string(),
-                realm_auth.storage_key(),
-            ),
+            (realm_auth.storage_keyspace(), realm_auth.storage_key()),
         ])))
     }
 

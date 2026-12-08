@@ -288,7 +288,7 @@ impl Operation for AdmitTask {
                 Found::Row(found) => {
                     let work_id = self.work_id.ok_or(ScreenError::Malformed)?;
                     let (space, key) = task_place(install.install_id, work_id);
-                    let read = IoCall::Read(vec![(space.to_string(), Key::from(key))]);
+                    let read = IoCall::Read(vec![(space, Key::from(key))]);
                     let row = found.map(|(_, row)| row);
                     self.phase = Some(AdmitPhase::Task(install, row));
                     Ok(Next::Call(read))

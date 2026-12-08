@@ -78,7 +78,7 @@ impl From<IoError> for ResolveUsersError {
 fn user_reads(ids: &[UserId]) -> IoCall {
     let reads = ids
         .iter()
-        .map(|id| (USER_KEYSPACE.to_string(), Key::from(id.to_bytes())))
+        .map(|id| (USER_KEYSPACE, Key::from(id.to_bytes())))
         .collect();
     IoCall::Read(reads)
 }

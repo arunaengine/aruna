@@ -62,7 +62,11 @@ pub struct GroupSeed {
     pub auth: aruna_core::structs::identity::auth::AuthContext,
     pub plan: aruna_core::structs::identity::group_delete::GroupDeletePlan,
     pub config: aruna_core::structs::identity::realm::RealmConfigDocument,
-    pub rows: Vec<(String, aruna_core::types::Key, aruna_core::types::Value)>,
+    pub rows: Vec<(
+        &'static str,
+        aruna_core::types::Key,
+        aruna_core::types::Value,
+    )>,
 }
 
 impl GroupSeed {
@@ -150,12 +154,12 @@ impl GroupSeed {
             .unwrap();
         let rows = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 realm_id.as_bytes().to_vec().into(),
                 config.to_bytes(&actor).unwrap().into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 realm_id.as_bytes().to_vec().into(),
                 RealmAuthorizationDocument::default_realm_doc(realm_id)
                     .to_bytes(&actor)
@@ -163,17 +167,17 @@ impl GroupSeed {
                     .into(),
             ),
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().into(),
                 group.to_bytes(&actor).unwrap().into(),
             ),
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 group_id.to_bytes().into(),
                 authorization.to_bytes(&actor).unwrap().into(),
             ),
             (
-                OWNER_INDEX_KEYSPACE.to_string(),
+                OWNER_INDEX_KEYSPACE,
                 owner_group_key(owner, group_id).into(),
                 Vec::new().into(),
             ),

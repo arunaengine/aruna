@@ -140,7 +140,7 @@ impl WriteChatOperation {
         totals: Option<AssistantChatTotals>,
     ) -> Result<Next<AssistantChatHead>, ChatStoreError> {
         let mut rows = vec![(
-            CHAT_HEAD_KEYSPACE.to_string(),
+            CHAT_HEAD_KEYSPACE,
             head_key(self.user_id, &self.chat_id),
             head.to_bytes()?.into(),
         )];
@@ -243,7 +243,7 @@ impl DeleteChatOperation {
         head.updated_at = self.now;
         head.revision = head.revision.saturating_add(1);
         let row = (
-            CHAT_HEAD_KEYSPACE.to_string(),
+            CHAT_HEAD_KEYSPACE,
             head_key(self.user_id, &self.chat_id),
             head.to_bytes()?.into(),
         );
@@ -278,7 +278,7 @@ impl Operation for DeleteChatOperation {
                 }
                 let deletes = rows
                     .into_iter()
-                    .map(|(key, _)| (CHAT_TURN_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (CHAT_TURN_KEYSPACE, key))
                     .collect();
                 self.stage = DeleteChatStage::Deleted(head);
                 Ok(Next::Call(IoCall::Delete(deletes)))

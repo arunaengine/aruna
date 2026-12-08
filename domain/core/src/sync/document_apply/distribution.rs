@@ -193,17 +193,13 @@ fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row
     let revision = postcard::to_allocvec(&head.revision()).map_err(invalid)?;
     let set_key = || Key::from(set_id.to_bytes().to_vec());
     // Coordinators find the sets whose catching-up members or new copies they walk here.
-    let catch_up = head.bootstrap_open().then(|| {
-        (
-            CATCH_UP_KEYSPACE.to_string(),
-            set_key(),
-            Value::from(Vec::new()),
-        )
-    });
+    let catch_up = head
+        .bootstrap_open()
+        .then(|| (CATCH_UP_KEYSPACE, set_key(), Value::from(Vec::new())));
     // Nodes find the sets whose transfers, deletion or departures they act on through this row.
     let lifecycle = head.lifecycle_open().then(|| {
         (
-            DISTRIBUTION_LIFECYCLE_KEYSPACE.to_string(),
+            DISTRIBUTION_LIFECYCLE_KEYSPACE,
             set_key(),
             Value::from(Vec::new()),
         )
@@ -222,19 +218,19 @@ fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row
         });
     let share = bucket.map(|info| {
         (
-            NODE_STATS_KEYSPACE.to_string(),
+            NODE_STATS_KEYSPACE,
             Key::from(dirty_share_key(info.group_id)),
             Value::from(fold.last_event.to_bytes().to_vec()),
         )
     });
     Ok([
         (
-            DISTRIBUTION_PUBLISHER_KEYSPACE.to_string(),
+            DISTRIBUTION_PUBLISHER_KEYSPACE,
             Key::from(publisher_key(&head.root.publisher, set_id)),
             revision.into(),
         ),
         reducer_state_entry(&fold.state).map_err(invalid)?,
-        (DISTRIBUTION_KEYSPACE.to_string(), set_key(), bytes.into()),
+        (DISTRIBUTION_KEYSPACE, set_key(), bytes.into()),
     ]
     .into_iter()
     .chain(catch_up)
@@ -251,8 +247,8 @@ fn parked_entry(rows: &mut PlanRows, key: &ByteView) -> Step<Option<ParkedEntry>
 
 fn unpark_rows(key: ByteView) -> Vec<(KeySpace, Key)> {
     vec![
-        (PARKED_INDEX_KEYSPACE.to_string(), key.clone()),
-        (DISTRIBUTION_PARKED_KEYSPACE.to_string(), key),
+        (PARKED_INDEX_KEYSPACE, key.clone()),
+        (DISTRIBUTION_PARKED_KEYSPACE, key),
     ]
 }
 
@@ -286,11 +282,11 @@ impl DistributionPlan {
         let body = postcard::to_allocvec(&*entry).map_err(invalid)?;
         let writes = vec![
             (
-                PARKED_INDEX_KEYSPACE.to_string(),
+                PARKED_INDEX_KEYSPACE,
                 key.clone(),
                 entry.number().to_be_bytes().to_vec().into(),
             ),
-            (DISTRIBUTION_PARKED_KEYSPACE.to_string(), key, body.into()),
+            (DISTRIBUTION_PARKED_KEYSPACE, key, body.into()),
         ];
         Ok(Planned::changes(Handled::Done, Vec::new(), writes))
     }

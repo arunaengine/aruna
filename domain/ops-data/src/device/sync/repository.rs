@@ -92,9 +92,9 @@ pub fn folder_key(folder_id: Ulid) -> Key {
     ByteView::from(folder_id.to_bytes().to_vec())
 }
 
-pub fn folder_entry(folder: &SyncedFolder) -> Result<(String, Key, Value), ConversionError> {
+pub fn folder_entry(folder: &SyncedFolder) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        SYNCED_FOLDER_KEYSPACE.to_string(),
+        SYNCED_FOLDER_KEYSPACE,
         folder_key(folder.folder_id),
         ByteView::from(folder.to_bytes()?),
     ))
@@ -124,17 +124,17 @@ pub fn base_entry(
     folder_id: Ulid,
     relative: &str,
     base: &SyncBase,
-) -> Result<(String, Key, Value), ConversionError> {
+) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        SYNC_BASE_KEYSPACE.to_string(),
+        SYNC_BASE_KEYSPACE,
         base_key(folder_id, relative),
         ByteView::from(base.to_bytes()?),
     ))
 }
 
-pub fn upload_entry(upload: &SyncUpload) -> Result<(String, Key, Value), ConversionError> {
+pub fn upload_entry(upload: &SyncUpload) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        SYNC_UPLOAD_KEYSPACE.to_string(),
+        SYNC_UPLOAD_KEYSPACE,
         base_key(upload.folder_id, &upload.relative),
         ByteView::from(upload.to_bytes()?),
     ))
@@ -142,11 +142,13 @@ pub fn upload_entry(upload: &SyncUpload) -> Result<(String, Key, Value), Convers
 
 /// Action rows are keyed by folder and a ULID, so a folder's audit reads in
 /// the order the owner acted.
-pub fn action_entry(record: &SyncActionRecord) -> Result<(String, Key, Value), ConversionError> {
+pub fn action_entry(
+    record: &SyncActionRecord,
+) -> Result<(&'static str, Key, Value), ConversionError> {
     let mut key = record.folder_id.to_bytes().to_vec();
     key.extend_from_slice(&record.action_id.to_bytes());
     Ok((
-        SYNC_LOG_KEYSPACE.to_string(),
+        SYNC_LOG_KEYSPACE,
         ByteView::from(key),
         ByteView::from(record.to_bytes()?),
     ))
@@ -154,7 +156,7 @@ pub fn action_entry(record: &SyncActionRecord) -> Result<(String, Key, Value), C
 
 pub fn scan_folders(start_after: Option<Key>, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: SYNCED_FOLDER_KEYSPACE.to_string(),
+        key_space: SYNCED_FOLDER_KEYSPACE,
         prefix: None,
         start: start_after.map(IterStart::After),
         limit: MAX_SYNCED_FOLDERS,
@@ -164,13 +166,13 @@ pub fn scan_folders(start_after: Option<Key>, txn_id: Option<TxnId>) -> Effect {
 
 /// One page of a keyspace restricted to one folder.
 pub fn scan_folder(
-    key_space: &str,
+    key_space: &'static str,
     folder_id: Ulid,
     start_after: Option<Key>,
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: key_space.to_string(),
+        key_space,
         prefix: Some(folder_prefix(folder_id)),
         start: start_after.map(IterStart::After),
         limit: SYNC_PAGE_SIZE,
@@ -257,7 +259,7 @@ impl Operation for StoreUploadOperation {
             return Ok(self.write());
         }
         let key = base_key(self.upload.folder_id, &self.upload.relative);
-        let row = (SYNC_UPLOAD_KEYSPACE.to_string(), key);
+        let row = (SYNC_UPLOAD_KEYSPACE, key);
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -334,10 +336,7 @@ mod pure_tests {
             store.transaction(),
             aruna_core::operation::TransactionMode::Write
         );
-        let read = (
-            SYNC_UPLOAD_KEYSPACE.to_string(),
-            base_key(row.folder_id, &row.relative),
-        );
+        let read = (SYNC_UPLOAD_KEYSPACE, base_key(row.folder_id, &row.relative));
         assert_eq!(store.first(), Ok(Next::Call(IoCall::Read(vec![read]))));
         let written = upload_entry(&upload(due())).unwrap();
         let write = Next::Call(IoCall::Write(vec![written.clone()]));

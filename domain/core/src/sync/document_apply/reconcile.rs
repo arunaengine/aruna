@@ -253,7 +253,7 @@ impl ReconcileTopicsOperation {
             // to mark as applied.
             return self.next_topic();
         }
-        let write = (APPLIED_OPS_KEYSPACE.to_string(), key, value);
+        let write = (APPLIED_OPS_KEYSPACE, key, value);
         if outcome.deferred_creates {
             self.rejections.append(&mut outcome.rejections);
             self.cursor_writes.push((topic_id, write));
@@ -299,7 +299,7 @@ impl ReconcileTopicsOperation {
     fn deferred_row(&self) -> Result<(Vec<u8>, IoCall), ApplyError> {
         let bytes = postcard::to_allocvec(&self.work.deferred).map_err(invalid)?;
         let row = (
-            APPLIED_OPS_KEYSPACE.to_string(),
+            APPLIED_OPS_KEYSPACE,
             deferred_topics_key(),
             Value::from(bytes.clone()),
         );
@@ -431,7 +431,7 @@ impl Operation for ReconcileTopicsOperation {
                     return self.settle(cursor, *outcome);
                 }
                 let row = (
-                    APPLIED_OPS_KEYSPACE.to_string(),
+                    APPLIED_OPS_KEYSPACE,
                     overflow_key(cursor.topic_id),
                     cursor.start.clone(),
                 );

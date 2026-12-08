@@ -46,10 +46,7 @@ pub fn checkpoint_key(job_id: JobId, slot: Option<u64>) -> ByteView {
 
 /// The read of a job's own checkpoint row.
 pub fn main_read(job_id: JobId) -> IoCall {
-    let row = (
-        STAGING_STATE_KEYSPACE.to_string(),
-        checkpoint_key(job_id, None),
-    );
+    let row = (STAGING_STATE_KEYSPACE, checkpoint_key(job_id, None));
     IoCall::Read(vec![row])
 }
 
@@ -64,7 +61,7 @@ pub fn decode_main(result: IoResult) -> Result<Option<StagingJobCheckpoint>, IoE
 /// The page of a job's state rows that holds its open lanes.
 pub fn lanes_page(job_id: JobId) -> IoCall {
     IoCall::Page {
-        space: STAGING_STATE_KEYSPACE.to_string(),
+        space: STAGING_STATE_KEYSPACE,
         prefix: ByteView::from(job_id.to_bytes().to_vec()),
         after: None,
         limit: LANE_ROWS,

@@ -144,7 +144,7 @@ impl EntryReader {
             realm_id: self.realm_id,
         };
         Effect::Storage(StorageEffect::Read {
-            key_space: DOCUMENT_STATE_KEYSPACE.to_string(),
+            key_space: DOCUMENT_STATE_KEYSPACE,
             key: reducer_state_key(&target),
             txn_id,
         })
@@ -152,7 +152,7 @@ impl EntryReader {
 
     fn page(&self, start: Option<IterStart>, txn_id: Option<TxnId>) -> Effect {
         Effect::Storage(StorageEffect::Iter {
-            key_space: OWNER_SECRETS_KEYSPACE.to_string(),
+            key_space: OWNER_SECRETS_KEYSPACE,
             prefix: Some(self.prefix.clone().into()),
             start,
             limit: PAGE,
@@ -450,7 +450,7 @@ impl OwnerSecretOperation {
                 false,
             );
             writes.push((
-                target.storage_keyspace().to_string(),
+                target.storage_keyspace(),
                 target.storage_key(),
                 bytes.into(),
             ));
@@ -577,7 +577,7 @@ impl OwnerSecretsOperation {
 
     fn page(&self, after: Option<Key>) -> Next<(Vec<SecretEntry>, bool)> {
         Next::Call(IoCall::Page {
-            space: OWNER_SECRETS_KEYSPACE.to_string(),
+            space: OWNER_SECRETS_KEYSPACE,
             prefix: self.prefix.clone().into(),
             after,
             limit: PAGE,

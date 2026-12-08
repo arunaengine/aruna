@@ -122,12 +122,8 @@ impl UnlockLimitOperation {
         let bucket: Key = self.input.bucket.as_bytes().to_vec().into();
         self.settings = Some(settings);
         Ok(Next::Call(IoCall::Write(vec![
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket, value.into()),
-            (
-                BUCKET_AUDIT_KEYSPACE.to_string(),
-                record.key().into(),
-                audit.into(),
-            ),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket, value.into()),
+            (BUCKET_AUDIT_KEYSPACE, record.key().into(), audit.into()),
         ])))
     }
 }

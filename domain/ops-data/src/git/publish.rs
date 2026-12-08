@@ -29,7 +29,7 @@ use aruna_ops_identity::sync::outbox::record::{
 };
 
 type Document = MetadataRegistryRecord;
-type Row = (String, byteview::ByteView, byteview::ByteView);
+type Row = (&'static str, byteview::ByteView, byteview::ByteView);
 
 fn config_call(document: &Document) -> IoCall {
     IoCall::child(GetConfigOperation::new(document.realm_id))
@@ -217,7 +217,7 @@ fn pack_writes(
     let bytes = postcard::to_allocvec(pack).map_err(|_| GitError::Invalid)?;
     let mut writes = vec![
         (
-            GIT_PACK_KEYSPACE.to_string(),
+            GIT_PACK_KEYSPACE,
             target.storage_key(),
             bytes.clone().into(),
         ),

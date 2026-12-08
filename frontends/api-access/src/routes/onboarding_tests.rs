@@ -246,7 +246,7 @@ async fn server_secret_consumed() {
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: byteview::ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))
@@ -263,7 +263,7 @@ async fn server_secret_consumed() {
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DOCUMENT_STATE_KEYSPACE.to_string(),
+            key_space: DOCUMENT_STATE_KEYSPACE,
             key: reducer_state_key(&AdminDocumentTarget::RealmConfig { realm_id }),
             txn_id: None,
         }))
@@ -422,7 +422,7 @@ async fn read_realm_config(state: &Arc<ServerState>, realm_id: RealmId) -> Realm
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: byteview::ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))
@@ -449,7 +449,7 @@ async fn write_realm_config(
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: byteview::ByteView::from(*realm_id.as_bytes()),
             value: byteview::ByteView::from(config.to_bytes(&actor).unwrap()),
             txn_id: None,
@@ -672,7 +672,7 @@ async fn enrolls_user_device() {
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: byteview::ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))

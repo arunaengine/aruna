@@ -183,7 +183,7 @@ impl LocationSummaryOperation {
         Ok(Next::Call(call))
     }
 
-    fn read(&mut self, state: SummaryState, space: &str, key: Vec<u8>) -> Turn {
+    fn read(&mut self, state: SummaryState, space: &'static str, key: Vec<u8>) -> Turn {
         self.call(state, read_row(space, key))
     }
 
@@ -214,14 +214,14 @@ impl LocationSummaryOperation {
         };
         let mut reads = vec![
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 self.request.bucket.as_bytes().to_vec().into(),
             ),
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 self.request.realm_id.as_bytes().to_vec().into(),
             ),
-            (AUTH_KEYSPACE.to_string(), bucket.group_id.to_bytes().into()),
+            (AUTH_KEYSPACE, bucket.group_id.to_bytes().into()),
         ];
         // The caller's roles are read in this snapshot, after the three policy rows.
         let roles = self.read_check().map(|check| check.reads());

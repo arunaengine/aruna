@@ -79,12 +79,9 @@ impl PrepareAbe {
             _ => return Err(AbeError::Context.into()),
         };
         let reads = vec![
+            (ABE_PARAMETERS_KEYSPACE, parameters.key.key().into()),
             (
-                ABE_PARAMETERS_KEYSPACE.to_string(),
-                parameters.key.key().into(),
-            ),
-            (
-                ABE_EPOCH_KEYSPACE.to_string(),
+                ABE_EPOCH_KEYSPACE,
                 parameters.key.bucket_id.to_bytes().to_vec().into(),
             ),
         ];
@@ -103,13 +100,13 @@ impl PrepareAbe {
             return Err(AbeError::Parameters.into());
         }
         let mut writes = vec![(
-            ABE_PARAMETERS_KEYSPACE.to_string(),
+            ABE_PARAMETERS_KEYSPACE,
             parameters.key.key().into(),
             parameters.to_bytes()?.into(),
         )];
         match &epoch {
             None => writes.push((
-                ABE_EPOCH_KEYSPACE.to_string(),
+                ABE_EPOCH_KEYSPACE,
                 parameters.key.bucket_id.to_bytes().to_vec().into(),
                 1u64.to_be_bytes().to_vec().into(),
             )),

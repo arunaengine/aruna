@@ -77,17 +77,7 @@ impl RowPlan for ValidateAdminPlan {
 
     fn plan(&self, rows: &mut PlanRows) -> Step<Planned<Self::Output>> {
         let mut cache = self.cache.clone();
-        let validation = validate_admin_event(
-            rows,
-            self.topic_id,
-            self.actor_id,
-            &self.target,
-            &self.event,
-            self.realm_id,
-            &self.placement,
-            &self.signature,
-            &mut cache,
-        )?;
+        let validation = validate_admin_event(rows, self, &mut cache)?;
         Ok(Planned::output((validation, cache)))
     }
 
@@ -539,17 +529,19 @@ pub fn validate_group_authority(
 /// Shared admission prerequisites for every replicated admin event: the topic
 /// binding, origin signature, relay permission, actor pairing, and observed
 /// clock. `Accepted` means the event may reach its family decision.
-#[allow(clippy::too_many_arguments)]
 fn validate_admin_envelope(
     rows: &mut PlanRows,
-    topic_id: irokle::TopicId,
-    authenticated_actor_id: irokle::ActorId,
-    target: &DocumentTarget,
-    event: &AdminDocumentEvent,
-    realm_id: RealmId,
-    placement: &PlacementRef,
-    origin_signature: &iroh::Signature,
+    plan: &ValidateAdminPlan,
 ) -> Step<AdminEventValidation> {
+    let ValidateAdminPlan {
+        target,
+        event,
+        placement,
+        signature: origin_signature,
+        ..
+    } = plan;
+    let (topic_id, authenticated_actor_id) = (plan.topic_id, plan.actor_id);
+    let realm_id = plan.realm_id;
     let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
 
     if target.sync_topic_id(realm_id, placement) != topic_id {
@@ -605,30 +597,15 @@ fn accept_reducer_event(
 /// Validates one replicated administrative event. Authority comes from the
 /// origin's signature, never the transport publisher: a relay may carry an
 /// origin's event but cannot forge, re-target, or re-actor it.
-#[allow(clippy::too_many_arguments)]
 pub fn validate_admin_event(
     rows: &mut PlanRows,
-    topic_id: irokle::TopicId,
-    authenticated_actor_id: irokle::ActorId,
-    target: &DocumentTarget,
-    event: &AdminDocumentEvent,
-    realm_id: RealmId,
-    placement: &PlacementRef,
-    origin_signature: &iroh::Signature,
+    plan: &ValidateAdminPlan,
     cache: &mut Option<Arc<ConfigSnapshot>>,
 ) -> Step<AdminEventValidation> {
     let reject = |reason: &str| Ok(AdminEventValidation::Rejected(reason.to_string()));
+    let (target, event) = (&plan.target, &plan.event);
 
-    let admission = validate_admin_envelope(
-        rows,
-        topic_id,
-        authenticated_actor_id,
-        target,
-        event,
-        realm_id,
-        placement,
-        origin_signature,
-    )?;
+    let admission = validate_admin_envelope(rows, plan)?;
     if !matches!(admission, AdminEventValidation::Accepted) {
         return Ok(admission);
     }

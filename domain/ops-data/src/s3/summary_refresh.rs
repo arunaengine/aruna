@@ -34,7 +34,7 @@ pub enum RefreshUsageError {
 #[derive(Debug, PartialEq)]
 enum Stage {
     Idle,
-    ClearScan(Vec<(String, Key)>),
+    ClearScan(Vec<(&'static str, Key)>),
     ClearDelete,
     BucketScan(BTreeSet<GroupId>),
     MarkWrite,
@@ -108,7 +108,7 @@ impl RefreshUsageOperation {
 
     fn summary_page(start: Option<Key>) -> Turn {
         best_effort(StorageEffect::Iter {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             prefix: Some(Key::from(SUMMARY_GROUP_PREFIX.to_vec())),
             start: start.map(IterStart::After),
             limit: PAGE_LIMIT,
@@ -118,7 +118,7 @@ impl RefreshUsageOperation {
 
     fn bucket_page(start: Option<Key>) -> Turn {
         best_effort(StorageEffect::Iter {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             prefix: None,
             start: start.map(IterStart::After),
             limit: PAGE_LIMIT,
@@ -154,14 +154,14 @@ impl RefreshUsageOperation {
         self.begin_summary()
     }
 
-    fn scan_summary(&mut self, mut deletes: Vec<(String, Key)>, event: StorageEvent) -> Turn {
+    fn scan_summary(&mut self, mut deletes: Vec<(&'static str, Key)>, event: StorageEvent) -> Turn {
         match event {
             StorageEvent::IterResult {
                 values,
                 next_start_after,
             } => {
                 let keys = values.into_iter().map(|(key, _)| key);
-                deletes.extend(keys.map(|key| (NODE_STATS_KEYSPACE.to_string(), key)));
+                deletes.extend(keys.map(|key| (NODE_STATS_KEYSPACE, key)));
                 if let Some(start) = next_start_after {
                     self.stage = Stage::ClearScan(deletes);
                     return Self::summary_page(Some(start));
@@ -228,7 +228,7 @@ impl Operation for RefreshUsageOperation {
             return self.begin_summary();
         }
         let global = Key::from(SUMMARY_GLOBAL_KEY.to_vec());
-        self.stage = Stage::ClearScan(vec![(NODE_STATS_KEYSPACE.to_string(), global)]);
+        self.stage = Stage::ClearScan(vec![(NODE_STATS_KEYSPACE, global)]);
         Self::summary_page(None)
     }
 
@@ -366,11 +366,8 @@ mod state_machine_tests {
             GROUP,
         ));
         let deletes = vec![
-            (
-                NODE_STATS_KEYSPACE.to_string(),
-                Key::from(SUMMARY_GLOBAL_KEY.to_vec()),
-            ),
-            (NODE_STATS_KEYSPACE.to_string(), summary.clone()),
+            (NODE_STATS_KEYSPACE, Key::from(SUMMARY_GLOBAL_KEY.to_vec())),
+            (NODE_STATS_KEYSPACE, summary.clone()),
         ];
         let plain = bucket(Ulid::from_parts(7, 7), false);
         let buckets = vec![(Key::from(b"plain".to_vec()), plain), spire()[0].clone()];

@@ -48,10 +48,7 @@ impl Operation for GetBackendOperation {
     type Error = GroupQueryError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, Self::Error> {
-        let row = (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
-            backend_key(self.backend_id),
-        );
+        let row = (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -95,7 +92,7 @@ impl ListBackendsOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<GroupStorage>> {
         Next::Call(IoCall::Page {
-            space: BACKEND_INDEX_KEYSPACE.to_string(),
+            space: BACKEND_INDEX_KEYSPACE,
             prefix: index_prefix(self.group_id),
             after,
             limit: LIST_PAGE_SIZE.min(self.limit.saturating_sub(self.found.len())),
@@ -234,10 +231,7 @@ mod pure_tests {
         let backend_id = Ulid::from_bytes([9u8; 16]);
         let stored = record(Ulid::from_bytes([1u8; 16]));
         let mut operation = GetBackendOperation::new(backend_id);
-        let row = (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
-            backend_key(backend_id),
-        );
+        let row = (STORAGE_BACKEND_KEYSPACE, backend_key(backend_id));
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         let answer = IoResult::Values(vec![Some(stored.to_bytes().unwrap().into())]);
         assert_eq!(operation.next(answer), Ok(Next::Done(Some(stored))));
@@ -258,7 +252,7 @@ mod pure_tests {
         let mut operation = ListBackendsOperation::new(group_id);
         let page = |after| {
             Next::Call(IoCall::Page {
-                space: BACKEND_INDEX_KEYSPACE.to_string(),
+                space: BACKEND_INDEX_KEYSPACE,
                 prefix: index_prefix(group_id),
                 after,
                 limit: LIST_PAGE_SIZE,

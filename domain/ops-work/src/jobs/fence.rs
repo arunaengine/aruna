@@ -33,10 +33,7 @@ pub const FENCE_RECHECK: Duration = Duration::from_secs(10);
 const RESERVATION_PAGE: usize = 256;
 
 fn fence_row() -> (KeySpace, Key) {
-    (
-        COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-        Key::from(START_FENCE_KEY),
-    )
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(START_FENCE_KEY))
 }
 
 /// The read of the fence row, for an operation that checks the fence before new work.
@@ -153,7 +150,7 @@ impl LiftFenceOperation {
     fn page(&mut self, after: Option<Key>) -> LiftNext {
         self.step = LiftStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: JOB_RESERVATION_KEYSPACE.to_string(),
+            space: JOB_RESERVATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: RESERVATION_PAGE,

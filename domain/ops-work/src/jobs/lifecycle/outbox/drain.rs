@@ -69,7 +69,7 @@ type Step = Result<Next<bool>, LifecycleError>;
 /// The page of outbox entries after `after`.
 fn scan(after: Option<Key>, limit: usize) -> Step {
     Ok(Next::Call(IoCall::Page {
-        space: FAMILY_OUTBOX_KEYSPACE.to_string(),
+        space: FAMILY_OUTBOX_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after,
         limit,
@@ -102,12 +102,12 @@ impl DrainOutboxOperation {
             }
             self.phase = Phase::Record(key.clone());
             return Ok(Next::Call(IoCall::Read(vec![(
-                FAMILY_RECORD_KEYSPACE.to_string(),
+                FAMILY_RECORD_KEYSPACE,
                 key,
             )])));
         }
         self.phase = Phase::WriteCursor;
-        let row = (NODE_STATE_KEYSPACE.to_string(), Self::cursor_key());
+        let row = (NODE_STATE_KEYSPACE, Self::cursor_key());
         Ok(Next::Call(match self.next_cursor.take() {
             Some(value) => IoCall::Write(vec![(row.0, row.1, value)]),
             None => IoCall::Delete(vec![row]),
@@ -136,7 +136,7 @@ impl DrainOutboxOperation {
         if holders.is_empty() {
             self.phase = Phase::Clear;
             return Ok(Next::Call(IoCall::Delete(vec![(
-                FAMILY_OUTBOX_KEYSPACE.to_string(),
+                FAMILY_OUTBOX_KEYSPACE,
                 key,
             )])));
         }
@@ -157,7 +157,7 @@ impl DrainOutboxOperation {
     /// Reads one record that goes with the queued one.
     fn read_bundled(&mut self, phase: Phase, key: JobRecordKey) -> Step {
         self.phase = phase;
-        let row = (FAMILY_RECORD_KEYSPACE.to_string(), record_key(&key));
+        let row = (FAMILY_RECORD_KEYSPACE, record_key(&key));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -292,7 +292,7 @@ impl Operation for DrainOutboxOperation {
                         self.realm = Some(Box::new(realm));
                         self.phase = Phase::Cursor;
                         Ok(Next::Call(IoCall::Read(vec![(
-                            NODE_STATE_KEYSPACE.to_string(),
+                            NODE_STATE_KEYSPACE,
                             Self::cursor_key(),
                         )])))
                     }

@@ -282,7 +282,7 @@ impl SetAdminWrite {
         let placement = target_placement_ref(&config, &document_target, Default::default());
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 (*actor.realm_id.as_bytes()).into(),
                 auth_doc.to_bytes(actor)?.into(),
             ),
@@ -352,12 +352,9 @@ impl Operation for SetAdminWrite {
         let config = DocumentTarget::RealmConfig { realm_id };
         let target = AdminDocumentTarget::Realm { realm_id };
         Ok(Next::Call(IoCall::Read(vec![
-            (config.storage_keyspace().to_string(), config.storage_key()),
-            (AUTH_KEYSPACE.to_string(), (*realm_id.as_bytes()).into()),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
+            (config.storage_keyspace(), config.storage_key()),
+            (AUTH_KEYSPACE, (*realm_id.as_bytes()).into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
         ])))
     }
 

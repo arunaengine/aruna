@@ -15,9 +15,9 @@ pub const SEALED_KEYSPACES: [&str; 2] = [CONNECTOR_SECRET_KEYSPACE, SHARE_LINK_K
 /// Which sealed rows a read returns, captured before its effect is dispatched.
 pub(super) enum Opening {
     /// The keyspace of each requested row of a `Read` or `BatchRead`.
-    Rows(Vec<String>),
+    Rows(Vec<&'static str>),
     /// The keyspace of an `Iter`, `IterRange` or `Last`.
-    Scan(String),
+    Scan(&'static str),
 }
 
 fn is_sealed(key_space: &str) -> bool {
@@ -83,16 +83,13 @@ pub(super) fn seal_effect(
             None
         }
         StorageEffect::Read { key_space, .. } if is_sealed(key_space) => {
-            Some(Opening::Rows(vec![key_space.clone()]))
+            Some(Opening::Rows(vec![key_space]))
         }
         StorageEffect::BatchRead { reads, .. }
             if reads.iter().any(|(key_space, _)| is_sealed(key_space)) =>
         {
             Some(Opening::Rows(
-                reads
-                    .iter()
-                    .map(|(key_space, _)| key_space.clone())
-                    .collect(),
+                reads.iter().map(|(key_space, _)| *key_space).collect(),
             ))
         }
         StorageEffect::Iter { key_space, .. }
@@ -100,7 +97,7 @@ pub(super) fn seal_effect(
         | StorageEffect::Last { key_space, .. }
             if is_sealed(key_space) =>
         {
-            Some(Opening::Scan(key_space.clone()))
+            Some(Opening::Scan(key_space))
         }
         _ => None,
     };
@@ -120,7 +117,7 @@ pub(super) fn open_event(
                 key,
                 value: Some(value),
             },
-        ) => open(secret_key, &spaces[0], key, value).map(|plain| *value = plain),
+        ) => open(secret_key, spaces[0], key, value).map(|plain| *value = plain),
         (Opening::Rows(spaces), StorageEvent::BatchReadResult { values }) => spaces
             .iter()
             .zip(values.iter_mut())
@@ -149,7 +146,7 @@ mod tests {
 
     fn write(key: &[u8]) -> StorageEffect {
         StorageEffect::Write {
-            key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+            key_space: CONNECTOR_SECRET_KEYSPACE,
             key: key.to_vec().into(),
             value: CANARY.to_vec().into(),
             txn_id: None,
@@ -173,7 +170,7 @@ mod tests {
         let read = |key: &[u8], secret_key: &CredentialEncryptionKey| {
             open_event(
                 secret_key,
-                Opening::Rows(vec![CONNECTOR_SECRET_KEYSPACE.to_string()]),
+                Opening::Rows(vec![CONNECTOR_SECRET_KEYSPACE]),
                 StorageEvent::ReadResult {
                     key: key.to_vec().into(),
                     value: Some(value.clone()),
@@ -200,19 +197,16 @@ mod tests {
         handle.send_storage_effect(write(b"row-a")).await;
         let reads = [
             StorageEffect::Read {
-                key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+                key_space: CONNECTOR_SECRET_KEYSPACE,
                 key: b"row-a".to_vec().into(),
                 txn_id: None,
             },
             StorageEffect::BatchRead {
-                reads: vec![(
-                    CONNECTOR_SECRET_KEYSPACE.to_string(),
-                    b"row-a".to_vec().into(),
-                )],
+                reads: vec![(CONNECTOR_SECRET_KEYSPACE, b"row-a".to_vec().into())],
                 txn_id: None,
             },
             StorageEffect::Iter {
-                key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+                key_space: CONNECTOR_SECRET_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 10,

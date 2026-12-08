@@ -79,7 +79,7 @@ impl HeadVersionsOperation {
         }
         let (version_keys, reads): (Vec<_>, Vec<_>) = keys
             .into_iter()
-            .map(|(key, row)| (key, (BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(row))))
+            .map(|(key, row)| (key, (BLOB_VERSIONS_KEYSPACE, Key::from(row))))
             .unzip();
         self.version_keys = version_keys;
         Ok(Next::Call(IoCall::Read(reads)))
@@ -172,7 +172,7 @@ mod call_tests {
 
     fn heads_call(limit: usize) -> HeadsTurn {
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: prefix(),
             after: None,
             limit,
@@ -184,7 +184,7 @@ mod call_tests {
             .iter()
             .map(|key| {
                 let row = key.to_bytes().unwrap();
-                (BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(row))
+                (BLOB_VERSIONS_KEYSPACE, Key::from(row))
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))

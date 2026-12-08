@@ -74,7 +74,7 @@ async fn many(context: &DriverContext, count: usize) {
     let writes = names
         .map(|key| {
             let value = head.clone().into();
-            (BLOB_HEAD_KEYSPACE.to_string(), head_key(&key).into(), value)
+            (BLOB_HEAD_KEYSPACE, head_key(&key).into(), value)
         })
         .collect();
     let event = context

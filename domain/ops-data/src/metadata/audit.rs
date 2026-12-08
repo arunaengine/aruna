@@ -153,7 +153,7 @@ fn audit_iter_effect(
     limit: usize,
 ) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: METADATA_AUDIT_KEYSPACE.to_string(),
+        key_space: METADATA_AUDIT_KEYSPACE,
         prefix: Some(audit_prefix(group_id, document_id).into()),
         start: start_after.clone().map(|key| IterStart::After(key.into())),
         limit,
@@ -231,7 +231,7 @@ impl Operation for LocalPageOperation {
 
     fn first(&mut self) -> Result<Next<AuditPageResponse>, ListAuditError> {
         Ok(Next::Call(IoCall::Page {
-            space: METADATA_AUDIT_KEYSPACE.to_string(),
+            space: METADATA_AUDIT_KEYSPACE,
             prefix: audit_prefix(self.group_id, self.document_id).into(),
             after: self.start_after.clone().map(Key::from),
             limit: self.limit,
@@ -329,22 +329,24 @@ pub struct ListAuditOperation {
 type AuditTurn = Result<Next<AuditAggregate>, ListAuditError>;
 
 impl ListAuditOperation {
-    #[allow(clippy::too_many_arguments)]
     pub fn new<I>(
-        realm_id: RealmId,
+        request: AuditPageRequest,
         local_node: NodeId,
         include_local: bool,
-        group_id: GroupId,
-        document_id: Option<Ulid>,
         peers: I,
-        start_after: Option<Vec<u8>>,
-        limit: usize,
-        auth_token: Option<AuthToken>,
-        config_digest: [u8; 32],
     ) -> Self
     where
         I: IntoIterator<Item = NodeId>,
     {
+        let AuditPageRequest {
+            auth_token,
+            config_digest,
+            realm_id,
+            group_id,
+            document_id,
+            start_after,
+            limit,
+        } = request;
         let limit = limit.clamp(1, AUDIT_PAGE_LIMIT);
         let scope = audit_scope(
             realm_id,
@@ -756,16 +758,18 @@ mod tests {
         let mut peers = unique.clone();
         peers.insert(1, unique[0]);
         let mut operation = ListAuditOperation::new(
-            RealmId([0u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([0u8; 32]),
+                group_id: Ulid::from_bytes([3u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             unique[0],
             true,
-            Ulid::from_bytes([3u8; 16]),
-            None,
             peers,
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         let Ok(Next::Call(IoCall::Group(group))) = operation.first() else {
             panic!("expected one audit group");
@@ -815,28 +819,32 @@ mod tests {
             .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
             .collect();
         let first = ListAuditOperation::new(
-            RealmId([1u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [3u8; 32],
+                realm_id: RealmId([1u8; 32]),
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             peers[0],
             false,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             peers.clone(),
-            None,
-            10,
-            None,
-            [3u8; 32],
         );
         let second = ListAuditOperation::new(
-            RealmId([1u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [3u8; 32],
+                realm_id: RealmId([1u8; 32]),
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             peers[1],
             false,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             peers,
-            None,
-            10,
-            None,
-            [3u8; 32],
         );
         assert_ne!(first.peers, second.peers);
     }
@@ -850,16 +858,18 @@ mod tests {
             .collect();
         for include_local in [true, false] {
             let mut operation = ListAuditOperation::new(
-                realm_id,
+                AuditPageRequest {
+                    auth_token: None,
+                    config_digest: [0u8; 32],
+                    realm_id,
+                    group_id: Ulid::from_bytes([2u8; 16]),
+                    document_id: None,
+                    start_after: None,
+                    limit: 10,
+                },
                 local,
                 include_local,
-                Ulid::from_bytes([2u8; 16]),
-                None,
                 peers.clone(),
-                None,
-                10,
-                None,
-                [0u8; 32],
             );
             assert_eq!(asked(&mut operation).len(), MAX_AUDIT_PEERS);
         }
@@ -875,16 +885,18 @@ mod tests {
             .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
             .collect();
         let mut operation = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id,
+                group_id: group,
+                document_id: Some(doc),
+                start_after: None,
+                limit: 10,
+            },
             local,
             true,
-            group,
-            Some(doc),
             peers.clone(),
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         let record = record(group, doc, realm_id);
         let local_page = local_page(vec![(
@@ -904,16 +916,18 @@ mod tests {
     fn limit_clamps() {
         let node = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
         let mut operation = ListAuditOperation::new(
-            RealmId([1u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([1u8; 32]),
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: usize::MAX,
+            },
             node,
             true,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             Vec::new(),
-            None,
-            usize::MAX,
-            None,
-            [0u8; 32],
         )
         .within(Duration::from_secs(AUDIT_DEADLINE_SECS));
         let Ok(Next::Call(IoCall::Group(group))) = operation.first() else {
@@ -937,16 +951,18 @@ mod tests {
             (Vec::new(), None),
         ] {
             let mut operation = ListAuditOperation::new(
-                RealmId([1u8; 32]),
+                AuditPageRequest {
+                    auth_token: None,
+                    config_digest: [0u8; 32],
+                    realm_id: RealmId([1u8; 32]),
+                    group_id: Ulid::from_bytes([2u8; 16]),
+                    document_id: None,
+                    start_after: None,
+                    limit: 10,
+                },
                 node,
                 true,
-                Ulid::from_bytes([2u8; 16]),
-                None,
                 peers,
-                None,
-                10,
-                None,
-                [0u8; 32],
             );
             let Ok(Next::Call(IoCall::Group(group))) = operation.first() else {
                 panic!("expected one audit group");
@@ -960,16 +976,18 @@ mod tests {
         // A local page still running at the deadline marks this node missing.
         let node = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
         let mut operation = ListAuditOperation::new(
-            RealmId([1u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([1u8; 32]),
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             node,
             true,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             Vec::new(),
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         let result = aggregate(&mut operation, vec![GroupResult::Unfinished]).unwrap();
         assert!(result.partial);
@@ -990,16 +1008,18 @@ mod tests {
             ),
         };
         let mut operation = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id,
+                group_id: group,
+                document_id: Some(doc),
+                start_after: None,
+                limit: 10,
+            },
             node,
             true,
-            group,
-            Some(doc),
             vec![node],
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         let mut results = vec![empty_local()];
         results.extend(peer_pages(&mut operation, &[(node, page)]));
@@ -1016,16 +1036,18 @@ mod tests {
             .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
             .collect();
         let mut operation = ListAuditOperation::new(
-            RealmId([0u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([0u8; 32]),
+                group_id: Ulid::from_bytes([3u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             peers[0],
             true,
-            Ulid::from_bytes([3u8; 16]),
-            None,
             peers.clone(),
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
 
         let mut results = vec![empty_local()];
@@ -1058,16 +1080,18 @@ mod tests {
         };
 
         let mut operation = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id,
+                group_id: group,
+                document_id: Some(doc),
+                start_after: None,
+                limit: 2,
+            },
             live,
             true,
-            group,
-            Some(doc),
             vec![live, missing],
-            None,
-            2,
-            None,
-            [0u8; 32],
         );
         let mut results = vec![empty_local()];
         results.extend(peer_pages(&mut operation, &[(live, live_page.clone())]));
@@ -1076,16 +1100,18 @@ mod tests {
         assert!(partial.next_cursor.is_none());
 
         let mut retry = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id,
+                group_id: group,
+                document_id: Some(doc),
+                start_after: None,
+                limit: 2,
+            },
             live,
             true,
-            group,
-            Some(doc),
             vec![live, missing],
-            None,
-            2,
-            None,
-            [0u8; 32],
         );
         let missing_page = AuditPageResponse {
             records: vec![first_entry],
@@ -1183,16 +1209,18 @@ mod tests {
             .map(|seed| iroh::SecretKey::from_bytes(&[seed; 32]).public())
             .collect();
         let mut operation = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: Some(AuthToken::bearer("test").unwrap()),
+                config_digest: [3u8; 32],
+                realm_id,
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             local,
             false,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             peers,
-            None,
-            10,
-            Some(AuthToken::bearer("test").unwrap()),
-            [3u8; 32],
         );
         let result = aggregate(&mut operation, vec![GroupResult::Unfinished]).unwrap();
         assert!(result.partial);
@@ -1206,16 +1234,18 @@ mod tests {
         let node = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
         let stranger = iroh::SecretKey::from_bytes(&[9u8; 32]).public();
         let mut operation = ListAuditOperation::new(
-            RealmId([1u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([1u8; 32]),
+                group_id: Ulid::from_bytes([2u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             node,
             true,
-            Ulid::from_bytes([2u8; 16]),
-            None,
             vec![node],
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         let results = vec![empty_local(), answer(stranger, empty_page())];
         let aggregate = aggregate(&mut operation, results).unwrap();
@@ -1265,16 +1295,18 @@ mod tests {
     fn user_skips_local() {
         let node = iroh::SecretKey::from_bytes(&[3u8; 32]).public();
         let mut operation = ListAuditOperation::new(
-            RealmId([9u8; 32]),
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id: RealmId([9u8; 32]),
+                group_id: Ulid::from_bytes([4u8; 16]),
+                document_id: None,
+                start_after: None,
+                limit: 10,
+            },
             node,
             false,
-            Ulid::from_bytes([4u8; 16]),
-            None,
             vec![node],
-            None,
-            10,
-            None,
-            [0u8; 32],
         );
         assert!(matches!(
             members(&mut operation).as_slice(),
@@ -1353,7 +1385,7 @@ mod tests {
             assert!(matches!(
                 storage
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -1442,16 +1474,18 @@ mod tests {
         let node = iroh::SecretKey::from_bytes(&[7u8; 32]).public();
         let other = iroh::SecretKey::from_bytes(&[8u8; 32]).public();
         let mut operation = ListAuditOperation::new(
-            realm_id,
+            AuditPageRequest {
+                auth_token: None,
+                config_digest: [0u8; 32],
+                realm_id,
+                group_id: group,
+                document_id: Some(doc),
+                start_after: None,
+                limit: 2,
+            },
             node,
             true,
-            group,
-            Some(doc),
             vec![node, other],
-            None,
-            2,
-            None,
-            [0u8; 32],
         );
         let pages = [(node, page(&ids[..2])), (other, page(&ids[2..]))];
         let mut results = vec![empty_local()];
@@ -1540,7 +1574,7 @@ mod tests {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Page {
-                space: METADATA_AUDIT_KEYSPACE.to_string(),
+                space: METADATA_AUDIT_KEYSPACE,
                 prefix: prefix.into(),
                 after: after.map(Key::from),
                 limit: 1,

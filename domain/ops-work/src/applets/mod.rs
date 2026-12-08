@@ -155,7 +155,7 @@ pub(crate) fn allowed(result: IoResult) -> Result<bool, AppletError> {
 }
 
 pub(crate) fn read_applet(applet_id: Ulid) -> IoCall {
-    IoCall::Read(vec![(APPLETS_KEYSPACE.to_string(), applet_key(applet_id))])
+    IoCall::Read(vec![(APPLETS_KEYSPACE, applet_key(applet_id))])
 }
 
 pub(crate) fn applet_answer(result: IoResult) -> Result<Option<Applet>, AppletError> {
@@ -165,10 +165,10 @@ pub(crate) fn applet_answer(result: IoResult) -> Result<Option<Applet>, AppletEr
 
 /// The record row and its group index row.
 pub(crate) fn record_rows(applet: &Applet) -> Result<Vec<(KeySpace, Key, Value)>, AppletError> {
-    let space = APPLETS_KEYSPACE.to_string();
+    let space = APPLETS_KEYSPACE;
     Ok(vec![
         (
-            space.clone(),
+            space,
             applet_key(applet.applet_id),
             ByteView::from(applet.to_bytes()?),
         ),
@@ -183,11 +183,7 @@ pub(crate) fn record_rows(applet: &Applet) -> Result<Vec<(KeySpace, Key, Value)>
 /// The host index row of `host` naming `row`.
 pub(crate) fn host_row(host: &str, row: HostRow) -> Result<(KeySpace, Key, Value), AppletError> {
     let value = postcard::to_allocvec(&row).map_err(ConversionError::from)?;
-    Ok((
-        APPLET_HOSTS_KEYSPACE.to_string(),
-        host_key(host),
-        ByteView::from(value),
-    ))
+    Ok((APPLET_HOSTS_KEYSPACE, host_key(host), ByteView::from(value)))
 }
 
 pub(crate) fn host_answer(value: Option<Value>) -> Result<Option<HostRow>, AppletError> {

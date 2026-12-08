@@ -36,10 +36,7 @@ pub fn routing_key(group_id: GroupId) -> Key {
 }
 
 fn routing_read(group_id: GroupId) -> IoCall {
-    IoCall::Read(vec![(
-        STORAGE_ROUTING_KEYSPACE.to_string(),
-        routing_key(group_id),
-    )])
+    IoCall::Read(vec![(STORAGE_ROUTING_KEYSPACE, routing_key(group_id))])
 }
 
 /// What the inputs load reads next.
@@ -117,7 +114,7 @@ impl GroupInputsOperation {
     }
 
     /// The next page of the current scan, or the first page of the next one.
-    fn advance(&mut self, next: InputsStage, space: &str) -> InputsTurn {
+    fn advance(&mut self, next: InputsStage, space: &'static str) -> InputsTurn {
         if !self.pages.done() {
             return Ok(Next::Call(self.pages.call()));
         }
@@ -304,7 +301,7 @@ impl PutGroupOperation {
     fn record_write(&self) -> Result<GroupWriteOperation, PutGroupError> {
         let value = self.record.to_bytes()?;
         let row = (
-            STORAGE_ROUTING_KEYSPACE.to_string(),
+            STORAGE_ROUTING_KEYSPACE,
             routing_key(self.record.group_id),
             value.into(),
         );
@@ -498,7 +495,7 @@ mod pure_tests {
         let [(key_space, key, value)] = writes.as_slice() else {
             panic!("expected one record");
         };
-        assert_eq!(key_space, STORAGE_ROUTING_KEYSPACE);
+        assert_eq!(*key_space, STORAGE_ROUTING_KEYSPACE);
         assert_eq!(key, &routing_key(group()));
         assert_eq!(
             GroupStorageRouting::from_bytes(value.as_ref()).unwrap(),
@@ -589,7 +586,7 @@ mod pure_tests {
         let mine = Ulid::from_bytes([4u8; 16]);
         let disabled = Ulid::from_bytes([5u8; 16]);
         let mut operation = GroupInputsOperation::new(group());
-        let read = vec![(STORAGE_ROUTING_KEYSPACE.to_string(), routing_key(group()))];
+        let read = vec![(STORAGE_ROUTING_KEYSPACE, routing_key(group()))];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
 
         let stored = record(Some(RoutingTarget::Class("cold".to_string())));

@@ -233,7 +233,7 @@ impl QuotaWrite {
         let placement = target_placement_ref(&document, &document_target, Default::default());
         let mut writes = vec![
             (
-                document_target.storage_keyspace().to_string(),
+                document_target.storage_keyspace(),
                 document_target.storage_key(),
                 document.to_bytes(&self.config.actor)?.into(),
             ),
@@ -646,13 +646,10 @@ mod tests {
         let (_, _, reducer_value) = reducer_state_entry(&reducer).unwrap();
         let document_target = DocumentTarget::RealmConfig { realm_id };
         let document_key = (
-            document_target.storage_keyspace().to_string(),
+            document_target.storage_keyspace(),
             document_target.storage_key(),
         );
-        let reducer_key = (
-            DOCUMENT_STATE_KEYSPACE.to_string(),
-            reducer_state_key(&target),
-        );
+        let reducer_key = (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target));
 
         let mut write = QuotaWrite::new(Arc::new(quota_config(&owner, custom_quota())));
         assert_eq!(
@@ -669,7 +666,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Write(writes))) = write.next(read) else {
             panic!("the write stores its rows in one batch");
         };
-        let value_of = |(space, key): &(String, Key)| {
+        let value_of = |(space, key): &(&'static str, Key)| {
             writes
                 .iter()
                 .find(|(write_space, write_key, _)| write_space == space && write_key == key)

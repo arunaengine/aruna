@@ -365,12 +365,9 @@ impl Operation for NameWrite {
             realm_id: self.config.actor.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![
+            (document.storage_keyspace(), document.storage_key()),
             (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
+                DOCUMENT_STATE_KEYSPACE,
                 reducer_state_key(&self.admin_target()),
             ),
         ])))
@@ -423,7 +420,7 @@ impl Operation for ReadNamesOperation {
             realm_id: self.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            DOCUMENT_STATE_KEYSPACE.to_string(),
+            DOCUMENT_STATE_KEYSPACE,
             reducer_state_key(&target),
         )])))
     }

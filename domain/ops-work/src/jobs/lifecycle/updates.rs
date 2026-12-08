@@ -527,7 +527,7 @@ impl SettleTerminalsOperation {
         let Some(reservation) = self.held.pop_front() else {
             return Ok(Next::Done(self.pending));
         };
-        let row = (JOB_KEYSPACE.to_string(), job_record_key(reservation.job_id));
+        let row = (JOB_KEYSPACE, job_record_key(reservation.job_id));
         self.current = Some(reservation);
         Ok(Next::Call(IoCall::Read(vec![row])))
     }

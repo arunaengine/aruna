@@ -164,10 +164,7 @@ impl RevokeSessionOperation {
 }
 
 fn session_row(session_id: &str) -> (KeySpace, Key) {
-    (
-        USER_SESSION_KEYSPACE.to_string(),
-        session_id.as_bytes().into(),
-    )
+    (USER_SESSION_KEYSPACE, session_id.as_bytes().into())
 }
 
 /// The stored session of `owner` under `session_id`; another one is not found.

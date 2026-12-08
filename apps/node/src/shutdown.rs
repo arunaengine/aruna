@@ -685,11 +685,14 @@ mod tests {
             address.to_string().as_str(),
             "localhost",
             context,
-            aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]),
-            iroh::SecretKey::from_bytes(&[2; 32]).public(),
-            aruna_core::credential_encryption::CredentialEncryptionKey::random(),
-            Default::default(),
-            aruna_api::cors::CorsConfig::new(Vec::new()),
+            aruna_api::s3::server::S3Settings {
+                realm_id: aruna_core::structs::identity::realm::RealmId::from_bytes([1; 32]),
+                node_id: iroh::SecretKey::from_bytes(&[2; 32]).public(),
+                encryption_key: aruna_core::credential_encryption::CredentialEncryptionKey::random(
+                ),
+                rocrate_limits: Default::default(),
+                cors: aruna_api::cors::CorsConfig::new(Vec::new()),
+            },
             Arc::new(aruna_core::metrics::NodeMetrics::new()),
         )
         .await
@@ -906,7 +909,7 @@ mod tests {
         assert!(readiness.is_draining());
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: "late".to_string(),
+                key_space: "late",
                 key: b"key".to_vec().into(),
                 value: b"value".to_vec().into(),
                 txn_id: None,
@@ -938,7 +941,7 @@ mod tests {
             // before the close rather than behind it.
             child_storage
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: "child".to_string(),
+                    key_space: "child",
                     key: b"key".to_vec().into(),
                     value: b"value".to_vec().into(),
                     txn_id: None,
@@ -1051,7 +1054,7 @@ mod tests {
         shutdown: &Shutdown,
     ) -> (std::net::SocketAddr, aruna_api::s3::server::S3ServerHandle) {
         use aruna_api::cors::CorsConfig;
-        use aruna_api::s3::server::S3Server;
+        use aruna_api::s3::server::{S3Server, S3Settings};
         use aruna_core::listener::S3ServerTimeouts;
         use aruna_core::metrics::NodeMetrics;
         use aruna_core::structs::execution::job::input::RoCrateLimits;
@@ -1076,11 +1079,15 @@ mod tests {
             "127.0.0.1:0",
             "localhost",
             driver_ctx,
-            RealmId::from_bytes([0x58; 32]),
-            secret.public(),
-            aruna_core::credential_encryption::CredentialEncryptionKey::derive(&secret.to_bytes()),
-            RoCrateLimits::default(),
-            CorsConfig::default(),
+            S3Settings {
+                realm_id: RealmId::from_bytes([0x58; 32]),
+                node_id: secret.public(),
+                encryption_key: aruna_core::credential_encryption::CredentialEncryptionKey::derive(
+                    &secret.to_bytes(),
+                ),
+                rocrate_limits: RoCrateLimits::default(),
+                cors: CorsConfig::default(),
+            },
             Arc::new(NodeMetrics::new()),
         )
         .await
@@ -1168,7 +1175,6 @@ mod tests {
     }
 
     impl aruna_scheduler::InboundTaskHandler for PendingTaskHandler {
-        #[allow(clippy::type_complexity)]
         fn handle_timer<'life0, 'async_trait>(
             &'life0 self,
             _key: aruna_core::task::TaskKey,

@@ -12,14 +12,11 @@ use aruna_core::operation::{Operation, TransactionMode, boxed_suboperation};
 use aruna_core::structs::identity::group_delete::{GroupWriteError, check_group_write};
 use aruna_core::types::{GroupId, Key, TxnId, Value};
 
-pub fn group_fence_key(group_id: GroupId) -> (String, Key) {
-    (
-        GROUP_DELETE_KEYSPACE.to_string(),
-        group_id.to_bytes().into(),
-    )
+pub fn group_fence_key(group_id: GroupId) -> (&'static str, Key) {
+    (GROUP_DELETE_KEYSPACE, group_id.to_bytes().into())
 }
 
-pub fn write_group_records(group_id: GroupId, writes: Vec<(String, Key, Value)>) -> Effect {
+pub fn write_group_records(group_id: GroupId, writes: Vec<(&'static str, Key, Value)>) -> Effect {
     Effect::SubOperation(boxed_suboperation(
         GroupWriteOperation::new(group_id, writes),
         |result| Event::SubOperation(SubOperationEvent::GroupWritten { result }),
@@ -30,9 +27,9 @@ pub fn write_group_records(group_id: GroupId, writes: Vec<(String, Key, Value)>)
 /// the row is read in the write's transaction, so a concurrent writer of it conflicts.
 pub fn write_group_new(
     group_id: GroupId,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     secret: Option<(VaultEntry, SecretBytes)>,
-    absent: (String, Key),
+    absent: (&'static str, Key),
 ) -> Effect {
     let mut operation = GroupWriteOperation::new(group_id, writes);
     operation.secret = secret;
@@ -45,7 +42,7 @@ pub fn write_group_new(
 /// Like [`write_group_records`], and seals `secret` into the node vault in the same transaction.
 pub fn write_group_secret(
     group_id: GroupId,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     entry: VaultEntry,
     secret: SecretBytes,
 ) -> Effect {
@@ -62,9 +59,14 @@ pub fn group_write_result(event: Event) -> Result<(), GroupWriteError> {
     }
 }
 
-pub fn read_group_record(group_id: GroupId, key_space: &str, key: Key, txn_id: TxnId) -> Effect {
+pub fn read_group_record(
+    group_id: GroupId,
+    key_space: &'static str,
+    key: Key,
+    txn_id: TxnId,
+) -> Effect {
     Effect::Storage(StorageEffect::BatchRead {
-        reads: vec![(key_space.to_string(), key), group_fence_key(group_id)],
+        reads: vec![(key_space, key), group_fence_key(group_id)],
         txn_id: Some(txn_id),
     })
 }
@@ -94,14 +96,14 @@ enum Stage {
 #[derive(Debug, PartialEq)]
 pub struct GroupWriteOperation {
     group_id: GroupId,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     secret: Option<(VaultEntry, SecretBytes)>,
-    absent: Option<(String, Key)>,
+    absent: Option<(&'static str, Key)>,
     stage: Stage,
 }
 
 impl GroupWriteOperation {
-    pub fn new(group_id: GroupId, writes: Vec<(String, Key, Value)>) -> Self {
+    pub fn new(group_id: GroupId, writes: Vec<(&'static str, Key, Value)>) -> Self {
         Self {
             group_id,
             writes,
@@ -178,8 +180,8 @@ mod tests {
     fn taken_row_refused() {
         // An open fence admits the write; an existing row it must create refuses it.
         let group_id = ulid::Ulid::from_bytes([1; 16]);
-        let row = ("rows".to_string(), Key::from(b"a".to_vec()));
-        let writes = vec![(row.0.clone(), row.1.clone(), Value::from(b"v".to_vec()))];
+        let row = ("rows", Key::from(b"a".to_vec()));
+        let writes = vec![(row.0, row.1.clone(), Value::from(b"v".to_vec()))];
         let mut operation = GroupWriteOperation::new(group_id, writes.clone());
         operation.absent = Some(row.clone());
         let reads = vec![group_fence_key(group_id), row];

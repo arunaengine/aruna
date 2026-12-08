@@ -59,7 +59,7 @@ pub async fn realm_bootstrap_exists(
         match driver_ctx
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.clone(),
                 txn_id: None,
             }))
@@ -162,7 +162,7 @@ pub async fn prepare_core_documents(
     match driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             prefix: Some(UserId::storage_prefix(realm_id)),
             start: None,
             limit: 10_000,
@@ -412,7 +412,7 @@ async fn load_realm_config(
     match driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))

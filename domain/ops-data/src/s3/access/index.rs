@@ -60,16 +60,16 @@ pub fn token_pages(access_key: &str) -> PrefixPages {
 pub fn token_deletes(
     access_key: &str,
     rows: Vec<(Key, Value)>,
-) -> Result<Vec<(String, Key)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key)>, ConversionError> {
     let prefix = token_prefix(access_key);
     let mut deletes = Vec::with_capacity(rows.len() * 3);
     for (key, _) in rows {
         let request = key
             .strip_prefix(prefix.as_slice())
             .ok_or_else(|| ConversionError::InvalidLength("token grant key".to_string()))?;
-        deletes.push((ABE_REQUEST_KEYSPACE.to_string(), request.to_vec().into()));
-        deletes.push((ABE_GRANT_KEYSPACE.to_string(), request.to_vec().into()));
-        deletes.push((TOKEN_GRANT_KEYSPACE.to_string(), key));
+        deletes.push((ABE_REQUEST_KEYSPACE, request.to_vec().into()));
+        deletes.push((ABE_GRANT_KEYSPACE, request.to_vec().into()));
+        deletes.push((TOKEN_GRANT_KEYSPACE, key));
     }
     Ok(deletes)
 }

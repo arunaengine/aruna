@@ -186,20 +186,24 @@ fn audit_gains_secret() {
 
 #[test]
 fn harvest_gains_job() {
-    let mut source = HarvestSource::new(
-        Ulid::from_parts(1, 1),
-        Ulid::from_parts(2, 2),
-        Ulid::from_parts(3, 3),
-        "oai".to_string(),
-        "/harvest".to_string(),
-        HarvestSelector {
+    let mut source = HarvestSource {
+        source_id: Ulid::from_parts(1, 1),
+        group_id: Ulid::from_parts(2, 2),
+        connector_id: Ulid::from_parts(3, 3),
+        namespace: "oai".to_string(),
+        target_prefix: "/harvest".to_string(),
+        selector: HarvestSelector {
             set: Some("set".to_string()),
             metadata_prefix: None,
         },
-        Some(60_000),
-        UNIX_EPOCH + Duration::from_secs(5),
-        user(4),
-    );
+        schedule_interval_ms: Some(60_000),
+        granularity: None,
+        cursor: None,
+        created_at: UNIX_EPOCH + Duration::from_secs(5),
+        updated_at: UNIX_EPOCH + Duration::from_secs(5),
+        created_by: user(4),
+        last_job: None,
+    };
     let ended = source.to_bytes().expect("source encodes");
     // The row ends with `last_job: None`, one zero byte the old shape lacked.
     let old = ended[..ended.len() - 1].to_vec();

@@ -61,7 +61,7 @@ impl Operation for DeleteRepositoryOperation {
                     .map_err(|_| UpdateConnectorError::Unexpected)?;
                 self.stage = Stage::Links;
                 Ok(Next::Call(IoCall::Page {
-                    space: LINK_CONNECTOR_KEYSPACE.to_string(),
+                    space: LINK_CONNECTOR_KEYSPACE,
                     prefix: ByteView::from(self.connector_id.to_bytes().to_vec()),
                     after: None,
                     limit: 1,
@@ -74,11 +74,11 @@ impl Operation for DeleteRepositoryOperation {
                 self.stage = Stage::Delete;
                 Ok(Next::Call(IoCall::Delete(vec![
                     (
-                        CONNECTOR_INDEX_KEYSPACE.to_string(),
+                        CONNECTOR_INDEX_KEYSPACE,
                         connector_key(self.group_id, self.connector_id),
                     ),
                     (
-                        CONNECTOR_SECRET_KEYSPACE.to_string(),
+                        CONNECTOR_SECRET_KEYSPACE,
                         connector_secret_key(self.connector_id),
                     ),
                 ])))
@@ -143,7 +143,7 @@ mod tests {
         let written = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: LINK_CONNECTOR_KEYSPACE.to_string(),
+                key_space: LINK_CONNECTOR_KEYSPACE,
                 key: ByteView::from(key.clone()),
                 value: ByteView::from(Ulid::generate().to_bytes().to_vec()),
                 txn_id: None,
@@ -162,7 +162,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: LINK_CONNECTOR_KEYSPACE.to_string(),
+                key_space: LINK_CONNECTOR_KEYSPACE,
                 key: ByteView::from(key),
                 txn_id: None,
             })

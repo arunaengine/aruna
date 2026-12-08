@@ -78,7 +78,7 @@ impl LoadFamilyOperation {
 
     fn page<T>(&self, after: Option<Key>) -> Next<T> {
         Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: self.prefix.clone(),
             after,
             limit: RECORD_PAGE_SIZE,

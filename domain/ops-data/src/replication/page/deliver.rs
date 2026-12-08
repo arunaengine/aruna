@@ -147,7 +147,7 @@ fn version_of(job: &BlobJobRecord) -> Option<ulid::Ulid> {
 /// The batch delete of finished jobs; the jobs of a page go together, never one by one.
 fn delete_call(keys: Vec<Vec<u8>>) -> Option<IoCall> {
     let deletes: Vec<_> = (keys.into_iter())
-        .map(|key| (REPLICATION_JOB_KEYSPACE.to_string(), key.into()))
+        .map(|key| (REPLICATION_JOB_KEYSPACE, key.into()))
         .collect();
     (!deletes.is_empty()).then_some(IoCall::Delete(deletes))
 }
@@ -174,11 +174,7 @@ fn reschedule_call(
             }
         }
         due = min_due_at(due, job.due_at_ms);
-        writes.push((
-            REPLICATION_JOB_KEYSPACE.to_string(),
-            key.into(),
-            job.to_bytes()?.into(),
-        ));
+        writes.push((REPLICATION_JOB_KEYSPACE, key.into(), job.to_bytes()?.into()));
     }
     Ok(((!writes.is_empty()).then_some(IoCall::Write(writes)), due))
 }

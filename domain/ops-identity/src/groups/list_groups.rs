@@ -69,7 +69,7 @@ impl Operation for ListGroupOperation {
 
     fn first(&mut self) -> Result<Next<Vec<Group>>, ListGroupError> {
         Ok(Next::Call(IoCall::Page {
-            space: GROUP_KEYSPACE.to_string(),
+            space: GROUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: self.offset.saturating_add(self.limit).max(1),

@@ -147,7 +147,7 @@ impl RealmUsageOperation {
             RealmUsageScope::Global => global_shard_rows(),
             RealmUsageScope::Group(group_id) => {
                 let key = Key::from(usage_group_key(*group_id));
-                vec![(USAGE_STATS_KEYSPACE.to_string(), key)]
+                vec![(USAGE_STATS_KEYSPACE, key)]
             }
         };
         Ok(Next::Call(IoCall::Read(reads)))
@@ -170,7 +170,7 @@ impl RealmUsageOperation {
             _ => USAGE_GLOBAL_PREFIX.to_vec(),
         };
         Ok(Next::Call(IoCall::Page {
-            space: NODE_STATS_KEYSPACE.to_string(),
+            space: NODE_STATS_KEYSPACE,
             prefix: Key::from(prefix),
             after,
             limit: PAGE_LIMIT,
@@ -213,7 +213,7 @@ impl RealmUsageOperation {
                     RealmUsageScope::Group(group_id) => usage_summary_key(*group_id),
                 };
                 let value = Value::from(total.counters.to_bytes()?);
-                writes.push((NODE_STATS_KEYSPACE.to_string(), Key::from(key), value));
+                writes.push((NODE_STATS_KEYSPACE, Key::from(key), value));
             }
         }
         self.phase = Phase::Summary;
@@ -231,10 +231,7 @@ impl Operation for RealmUsageOperation {
             return self.next_scope();
         };
         let key = DocumentTarget::RealmConfig { realm_id }.storage_key();
-        Ok(Next::Call(IoCall::Read(vec![(
-            REALM_CONFIG_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Turn {
@@ -355,7 +352,7 @@ mod state_machine_tests {
 
     fn snapshots(prefix: Vec<u8>, after: Option<Key>) -> Turn {
         call(IoCall::Page {
-            space: NODE_STATS_KEYSPACE.to_string(),
+            space: NODE_STATS_KEYSPACE,
             prefix: Key::from(prefix),
             after,
             limit: 1_000,
@@ -364,12 +361,12 @@ mod state_machine_tests {
 
     fn config_read() -> Turn {
         let key = DocumentTarget::RealmConfig { realm_id: REALM }.storage_key();
-        call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE.to_string(), key)]))
+        call(IoCall::Read(vec![(REALM_CONFIG_KEYSPACE, key)]))
     }
 
     fn group_read() -> Turn {
         let key = Key::from(usage_group_key(GROUP));
-        call(IoCall::Read(vec![(USAGE_STATS_KEYSPACE.to_string(), key)]))
+        call(IoCall::Read(vec![(USAGE_STATS_KEYSPACE, key)]))
     }
 
     /// Shard 0 and 2 hold counters, every other shard is absent.
@@ -394,7 +391,7 @@ mod state_machine_tests {
     fn summary_write(global: &RealmUsage, group: &RealmUsage) -> Turn {
         let row = |key: Vec<u8>, total: &RealmUsage| {
             let value = Value::from(total.counters.to_bytes().unwrap());
-            (NODE_STATS_KEYSPACE.to_string(), Key::from(key), value)
+            (NODE_STATS_KEYSPACE, Key::from(key), value)
         };
         call(IoCall::Write(vec![
             row(SUMMARY_GLOBAL_KEY.to_vec(), global),

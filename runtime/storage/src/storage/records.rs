@@ -54,31 +54,31 @@ impl FjallStorage {
     )]
     pub(super) fn read(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         key: ByteView,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
         if let Some(snapshot) = self.view(txn_id) {
-            return match self.view_get(snapshot, &key_space, &key) {
+            return match self.view_get(snapshot, key_space, &key) {
                 Ok(value) => StorageEvent::ReadResult { key, value },
                 Err(error) => StorageEvent::Error { error },
             };
         }
         match self.txn_of(txn_id) {
-            Ok(txn) => read_row(&self.store, txn, &key_space, key),
+            Ok(txn) => read_row(&self.store, txn, key_space, key),
             Err(error) => StorageEvent::Error { error },
         }
     }
 
     pub(super) fn batch_read(
         &mut self,
-        reads: Vec<(String, ByteView)>,
+        reads: Vec<(&'static str, ByteView)>,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
         if let Some(snapshot) = self.view(txn_id) {
             let mut values = Vec::with_capacity(reads.len());
             for (key_space, key) in reads {
-                match self.view_get(snapshot, &key_space, &key) {
+                match self.view_get(snapshot, key_space, &key) {
                     Ok(value) => values.push((key, value)),
                     Err(error) => return StorageEvent::Error { error },
                 }
@@ -99,12 +99,12 @@ impl FjallStorage {
     )]
     pub(super) fn write(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         key: ByteView,
         value: ByteView,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
-        let keyspace = match self.store.resolve_keyspace(&key_space) {
+        let keyspace = match self.store.resolve_keyspace(key_space) {
             Ok(keyspace) => keyspace,
             Err(error) => return StorageEvent::Error { error },
         };
@@ -112,14 +112,14 @@ impl FjallStorage {
             return match self.write_txn(txn_id) {
                 Ok(txn) => {
                     txn.insert(keyspace, key.clone(), value);
-                    self.note_rows(txn_id, [(key_space.as_str(), &key)]);
+                    self.note_rows(txn_id, [(key_space, &key)]);
                     StorageEvent::WriteResult { key }
                 }
                 Err(error) => StorageEvent::Error { error },
             };
         }
         let result = self.buffered_write_tx().and_then(|mut tx| {
-            self.keep_preimages(&mut tx, [(key_space.as_str(), &key)])?;
+            self.keep_preimages(&mut tx, [(key_space, &key)])?;
             tx.insert(keyspace, key.clone(), value);
             self.commit_buffered(tx)?;
             self.persist_journal()
@@ -138,13 +138,13 @@ impl FjallStorage {
     )]
     pub(super) fn batch_write(
         &mut self,
-        writes: Vec<(String, ByteView, ByteView)>,
+        writes: Vec<(&'static str, ByteView, ByteView)>,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
         let mut entries = Vec::with_capacity(writes.len());
         let mut resolved = Vec::with_capacity(writes.len());
         for (key_space, key, value) in writes {
-            let keyspace = match self.store.resolve_keyspace(&key_space) {
+            let keyspace = match self.store.resolve_keyspace(key_space) {
                 Ok(keyspace) => keyspace,
                 Err(error) => return StorageEvent::Error { error },
             };
@@ -159,10 +159,7 @@ impl FjallStorage {
                 txn.insert(keyspace, key.clone(), value);
                 entries.push((key_space, key));
             }
-            self.note_rows(
-                txn_id,
-                entries.iter().map(|(space, key)| (space.as_str(), key)),
-            );
+            self.note_rows(txn_id, entries.iter().map(|(space, key)| (*space, key)));
         } else {
             let mut tx = match self.buffered_write_tx() {
                 Ok(tx) => tx,
@@ -172,7 +169,7 @@ impl FjallStorage {
                 tx.insert(keyspace, key.clone(), value);
                 entries.push((key_space, key));
             }
-            let rows = entries.iter().map(|(space, key)| (space.as_str(), key));
+            let rows = entries.iter().map(|(space, key)| (*space, key));
             if let Err(error) = self
                 .keep_preimages(&mut tx, rows)
                 .and_then(|()| self.commit_buffered(tx))
@@ -192,11 +189,11 @@ impl FjallStorage {
     )]
     pub(super) fn delete(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         key: ByteView,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
-        let keyspace = match self.store.resolve_keyspace(&key_space) {
+        let keyspace = match self.store.resolve_keyspace(key_space) {
             Ok(keyspace) => keyspace,
             Err(error) => return StorageEvent::Error { error },
         };
@@ -204,8 +201,8 @@ impl FjallStorage {
             return match self.write_txn(txn_id) {
                 Ok(txn) => {
                     txn.remove(keyspace, key.clone());
-                    self.hold_txn_delete(txn_id, &key_space);
-                    self.note_rows(txn_id, [(key_space.as_str(), &key)]);
+                    self.hold_txn_delete(txn_id, key_space);
+                    self.note_rows(txn_id, [(key_space, &key)]);
                     StorageEvent::DeleteResult { key }
                 }
                 Err(error) => StorageEvent::Error { error },
@@ -217,13 +214,13 @@ impl FjallStorage {
         };
         tx.remove(keyspace, key.clone());
         if let Err(error) = self
-            .keep_preimages(&mut tx, [(key_space.as_str(), &key)])
+            .keep_preimages(&mut tx, [(key_space, &key)])
             .and_then(|()| self.commit_buffered(tx))
             .and_then(|()| self.persist_journal())
         {
             return StorageEvent::Error { error };
         }
-        self.note_deletes(&key_space, 1);
+        self.note_deletes(key_space, 1);
         StorageEvent::DeleteResult { key }
     }
 
@@ -235,13 +232,13 @@ impl FjallStorage {
     )]
     pub(super) fn batch_delete(
         &mut self,
-        deletes: Vec<(String, ByteView)>,
+        deletes: Vec<(&'static str, ByteView)>,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
         let mut entries = Vec::with_capacity(deletes.len());
         let mut resolved = Vec::with_capacity(deletes.len());
         for (key_space, key) in deletes {
-            let keyspace = match self.store.resolve_keyspace(&key_space) {
+            let keyspace = match self.store.resolve_keyspace(key_space) {
                 Ok(keyspace) => keyspace,
                 Err(error) => return StorageEvent::Error { error },
             };
@@ -259,10 +256,7 @@ impl FjallStorage {
             for (key_space, _) in &entries {
                 self.hold_txn_delete(txn_id, key_space);
             }
-            self.note_rows(
-                txn_id,
-                entries.iter().map(|(space, key)| (space.as_str(), key)),
-            );
+            self.note_rows(txn_id, entries.iter().map(|(space, key)| (*space, key)));
         } else {
             let mut tx = match self.buffered_write_tx() {
                 Ok(tx) => tx,
@@ -272,7 +266,7 @@ impl FjallStorage {
                 tx.remove(keyspace, key.clone());
                 entries.push((key_space, key));
             }
-            let rows = entries.iter().map(|(space, key)| (space.as_str(), key));
+            let rows = entries.iter().map(|(space, key)| (*space, key));
             if let Err(error) = self
                 .keep_preimages(&mut tx, rows)
                 .and_then(|()| self.commit_buffered(tx))
@@ -295,7 +289,7 @@ impl FjallStorage {
     )]
     pub(super) fn iterate(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         prefix: Option<ByteView>,
         start: Option<IterStart>,
         limit: usize,
@@ -304,19 +298,19 @@ impl FjallStorage {
         if let Some(snapshot) = self.view(txn_id) {
             let page = match limit {
                 0 => Ok((Vec::new(), None)),
-                _ => self.view_page(snapshot, &key_space, prefix.as_ref(), start.as_ref(), limit),
+                _ => self.view_page(snapshot, key_space, prefix.as_ref(), start.as_ref(), limit),
             };
             return page_event(page);
         }
         match self.txn_of(txn_id) {
-            Ok(txn) => iterate_rows(&self.store, txn, &key_space, (prefix, start, limit)),
+            Ok(txn) => iterate_rows(&self.store, txn, key_space, (prefix, start, limit)),
             Err(error) => StorageEvent::Error { error },
         }
     }
 
     pub(super) fn iterate_range(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         start: IterStart,
         end: IterEnd,
         budget: (usize, usize),
@@ -328,14 +322,14 @@ impl FjallStorage {
             };
         }
         match self.txn_of(txn_id) {
-            Ok(txn) => range_rows(&self.store, txn, &key_space, (&start, &end), budget),
+            Ok(txn) => range_rows(&self.store, txn, key_space, (&start, &end), budget),
             Err(error) => StorageEvent::Error { error },
         }
     }
 
     pub(super) fn last(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         prefix: Option<ByteView>,
         txn_id: Option<Ulid>,
     ) -> StorageEvent {
@@ -345,7 +339,7 @@ impl FjallStorage {
             };
         }
         match self.txn_of(txn_id) {
-            Ok(txn) => last_row(&self.store, txn, &key_space, prefix),
+            Ok(txn) => last_row(&self.store, txn, key_space, prefix),
             Err(error) => StorageEvent::Error { error },
         }
     }
@@ -354,7 +348,7 @@ impl FjallStorage {
 /// Runs a read effect in `txn`, or on the latest committed rows without one.
 pub(super) fn run_read(store: &Store, txn: Option<&Txn>, effect: StorageEffect) -> StorageEvent {
     match effect {
-        StorageEffect::Read { key_space, key, .. } => read_row(store, txn, &key_space, key),
+        StorageEffect::Read { key_space, key, .. } => read_row(store, txn, key_space, key),
         StorageEffect::BatchRead { reads, .. } => read_rows(store, txn, reads),
         StorageEffect::Iter {
             key_space,
@@ -362,7 +356,7 @@ pub(super) fn run_read(store: &Store, txn: Option<&Txn>, effect: StorageEffect) 
             start,
             limit,
             ..
-        } => iterate_rows(store, txn, &key_space, (prefix, start, limit)),
+        } => iterate_rows(store, txn, key_space, (prefix, start, limit)),
         StorageEffect::IterRange {
             key_space,
             start,
@@ -370,10 +364,10 @@ pub(super) fn run_read(store: &Store, txn: Option<&Txn>, effect: StorageEffect) 
             limit,
             max_bytes,
             ..
-        } => range_rows(store, txn, &key_space, (&start, &end), (limit, max_bytes)),
+        } => range_rows(store, txn, key_space, (&start, &end), (limit, max_bytes)),
         StorageEffect::Last {
             key_space, prefix, ..
-        } => last_row(store, txn, &key_space, prefix),
+        } => last_row(store, txn, key_space, prefix),
         _ => StorageEvent::Error {
             error: StorageError::InvalidEffect,
         },
@@ -424,7 +418,11 @@ fn read_row(store: &Store, txn: Option<&Txn>, key_space: &str, key: ByteView) ->
     }
 }
 
-fn read_rows(store: &Store, txn: Option<&Txn>, reads: Vec<(String, ByteView)>) -> StorageEvent {
+fn read_rows(
+    store: &Store,
+    txn: Option<&Txn>,
+    reads: Vec<(&'static str, ByteView)>,
+) -> StorageEvent {
     match txn {
         Some(Txn::Read(snapshot)) => batch_read_with(store, snapshot, reads, false),
         Some(Txn::Write(txn)) => batch_read_with(store, txn.as_ref(), reads, true),

@@ -35,7 +35,7 @@ pub const PRUNE_RETRY: Duration = Duration::from_secs(5);
 /// Queues pruning of `connector_id`'s rows after `cursor`, the last row a check covered.
 pub fn prune_queue_write(connector_id: Ulid, cursor: Key) -> (KeySpace, Key, Value) {
     (
-        CONNECTOR_PRUNE_KEYSPACE.to_string(),
+        CONNECTOR_PRUNE_KEYSPACE,
         ByteView::from(connector_id.to_bytes().to_vec()),
         cursor,
     )
@@ -51,7 +51,7 @@ pub fn schedule_prune() -> Effect {
 /// The queue rows to advance, `limit` at most; the queue is read outside any transaction.
 fn queue_read(limit: usize) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: CONNECTOR_PRUNE_KEYSPACE.to_string(),
+        key_space: CONNECTOR_PRUNE_KEYSPACE,
         prefix: None,
         start: None,
         limit,
@@ -232,7 +232,7 @@ impl PrunePageOperation {
     }
 
     fn queue_row(&self) -> (KeySpace, Key) {
-        (CONNECTOR_PRUNE_KEYSPACE.to_string(), self.queue_key.clone())
+        (CONNECTOR_PRUNE_KEYSPACE, self.queue_key.clone())
     }
 
     /// Stale rows up to the first live reference are deleted; the queue row moves on when more
@@ -250,8 +250,7 @@ impl PrunePageOperation {
                 live = true;
                 break;
             }
-            self.deletes
-                .push((CONNECTOR_REFERENCE_KEYSPACE.to_string(), row));
+            self.deletes.push((CONNECTOR_REFERENCE_KEYSPACE, row));
         }
         self.queued = !live && self.next.is_some();
         match self.next.take().filter(|_| self.queued) {
@@ -280,7 +279,7 @@ impl Operation for PrunePageOperation {
         };
         let cursor = std::mem::take(&mut self.cursor);
         Ok(Next::Call(IoCall::Page {
-            space: CONNECTOR_REFERENCE_KEYSPACE.to_string(),
+            space: CONNECTOR_REFERENCE_KEYSPACE,
             prefix: ByteView::from(connector.to_vec()),
             after: (!cursor.is_empty()).then_some(cursor),
             limit: PRUNE_PAGE,
@@ -296,10 +295,7 @@ impl Operation for PrunePageOperation {
                 let reads = (self.rows.iter())
                     .map(|row| {
                         let version_key = row.get(ROW_PREFIX..).unwrap_or_default();
-                        (
-                            BLOB_VERSIONS_KEYSPACE.to_string(),
-                            ByteView::from(version_key.to_vec()),
-                        )
+                        (BLOB_VERSIONS_KEYSPACE, ByteView::from(version_key.to_vec()))
                     })
                     .collect();
                 self.stage = Stage::Versions;
@@ -341,9 +337,9 @@ mod tests {
         aruna_runner::testing::write_entries(&context.storage_handle, writes).await;
     }
 
-    async fn count(context: &DriverContext, key_space: &str) -> usize {
+    async fn count(context: &DriverContext, key_space: KeySpace) -> usize {
         let iter = StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 1000,
@@ -414,7 +410,7 @@ mod tests {
             .map(|index| {
                 let key = VersionKey::new("bucket", format!("gone-{index}"), Ulid::nil());
                 (
-                    CONNECTOR_REFERENCE_KEYSPACE.to_string(),
+                    CONNECTOR_REFERENCE_KEYSPACE,
                     connector_reference_key(connector_id, &key).unwrap(),
                     ByteView::from(Vec::new()),
                 )
@@ -437,7 +433,7 @@ mod tests {
         let version = live_reference(connector_id);
         let key = VersionKey::new("bucket", "live", Ulid::nil());
         let mut writes = vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             key.to_bytes().unwrap().into(),
             version.to_bytes().unwrap().into(),
         )];

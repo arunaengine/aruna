@@ -129,7 +129,7 @@ impl PublishRecordOperation {
     fn clear(&mut self) -> Next<PublishOutcome> {
         self.clearing = true;
         Next::Call(IoCall::Delete(vec![(
-            FAMILY_OUTBOX_KEYSPACE.to_string(),
+            FAMILY_OUTBOX_KEYSPACE,
             self.row_key(),
         )]))
     }
@@ -137,7 +137,7 @@ impl PublishRecordOperation {
     fn store(&mut self) -> Result<Next<PublishOutcome>, LifecycleError> {
         let value = to_bytes(&self.entry)?;
         Ok(Next::Call(IoCall::Write(vec![(
-            FAMILY_OUTBOX_KEYSPACE.to_string(),
+            FAMILY_OUTBOX_KEYSPACE,
             self.row_key(),
             value.into(),
         )])))
@@ -311,7 +311,7 @@ impl Operation for PublishRecordOperation {
 
     fn first(&mut self) -> Result<Next<PublishOutcome>, LifecycleError> {
         Ok(Next::Call(IoCall::Read(vec![(
-            FAMILY_OUTBOX_KEYSPACE.to_string(),
+            FAMILY_OUTBOX_KEYSPACE,
             self.row_key(),
         )])))
     }

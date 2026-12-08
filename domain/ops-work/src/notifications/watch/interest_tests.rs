@@ -32,7 +32,7 @@ fn markers_by_generation() {
     assert_eq!(clear.transaction(), TransactionMode::Write);
     assert!(matches!(clear.first(), Ok(Next::Call(IoCall::Read(reads))) if reads.len() == 2));
     let current = IoResult::Values(vec![Some(kept.1.clone()), Some(Value::from(vec![2]))]);
-    let delete = vec![(WATCH_INTEREST_KEYSPACE.to_string(), kept.0)];
+    let delete = vec![(WATCH_INTEREST_KEYSPACE, kept.0)];
     assert_eq!(clear.next(current), Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(clear.next(IoResult::Done), Ok(Next::Done(())));
 }

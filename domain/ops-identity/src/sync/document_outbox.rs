@@ -129,13 +129,8 @@ fn outbox_deletes(rows: &mut PlanRows, keys: &[Vec<u8>]) -> Step<Vec<(KeySpace, 
     for key in keys {
         match index_row(rows, key) {
             Ok(index_key) => {
-                deletes.push((
-                    SYNC_OUTBOX_KEYSPACE.to_string(),
-                    ByteView::from(key.clone()),
-                ));
-                deletes.extend(
-                    index_key.map(|index_key| (OUTBOX_INDEX_KEYSPACE.to_string(), index_key)),
-                );
+                deletes.push((SYNC_OUTBOX_KEYSPACE, ByteView::from(key.clone())));
+                deletes.extend(index_key.map(|index_key| (OUTBOX_INDEX_KEYSPACE, index_key)));
             }
             Err(PlanStop::NeedsRows) => waiting = true,
             Err(stop) => return Err(stop),
@@ -184,7 +179,7 @@ impl OutboxTailsOperation {
             return Next::Done(std::mem::take(&mut self.tails));
         };
         let last = StorageEffect::Last {
-            key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: SYNC_OUTBOX_KEYSPACE,
             prefix: Some(prefix.to_vec().into()),
             txn_id: None,
         };
@@ -243,7 +238,7 @@ impl Operation for OutboxTimerOperation {
 
     fn first(&mut self) -> Result<Next<()>, ApplyError> {
         Ok(Next::Call(IoCall::Page {
-            space: SYNC_OUTBOX_KEYSPACE.to_string(),
+            space: SYNC_OUTBOX_KEYSPACE,
             prefix: ByteView::from(Vec::new()),
             after: None,
             limit: 1,
@@ -409,7 +404,7 @@ mod tests {
     async fn write_raw_record(storage: &StorageHandle, key: Vec<u8>, value: Vec<u8>) {
         match storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+                key_space: SYNC_OUTBOX_KEYSPACE,
                 key: ByteView::from(key),
                 value: ByteView::from(value),
                 txn_id: None,
@@ -424,7 +419,7 @@ mod tests {
     async fn write_index(storage: &StorageHandle, key: Vec<u8>) {
         match storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: OUTBOX_INDEX_KEYSPACE.to_string(),
+                key_space: OUTBOX_INDEX_KEYSPACE,
                 key: ByteView::from(key),
                 value: Value::from(vec![1u8]),
                 txn_id: None,
@@ -749,7 +744,7 @@ mod tests {
         );
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: OUTBOX_INDEX_KEYSPACE.to_string(),
+                key_space: OUTBOX_INDEX_KEYSPACE,
                 key: index_key,
                 txn_id: None,
             })
@@ -809,7 +804,7 @@ mod tests {
         for key in [metadata_key, admin_key] {
             match storage
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: OUTBOX_INDEX_KEYSPACE.to_string(),
+                    key_space: OUTBOX_INDEX_KEYSPACE,
                     key: ByteView::from(key),
                     txn_id: None,
                 })
@@ -843,7 +838,7 @@ mod tests {
             .expect("outbox delete succeeds");
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: OUTBOX_INDEX_KEYSPACE.to_string(),
+                key_space: OUTBOX_INDEX_KEYSPACE,
                 key: ByteView::from(record_key),
                 txn_id: None,
             })

@@ -81,11 +81,7 @@ impl StoreProgressOperation {
         let value = (self.applied(current).to_bytes())
             .map_err(|error| StoreProgressError::Encoding(error.to_string()))?;
         self.writing = true;
-        let row = (
-            LINKED_JOB_KEYSPACE.to_string(),
-            self.key.clone(),
-            value.into(),
-        );
+        let row = (LINKED_JOB_KEYSPACE, self.key.clone(), value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
@@ -113,7 +109,7 @@ impl Operation for StoreProgressOperation {
     type Error = StoreProgressError;
 
     fn first(&mut self) -> Result<Next<()>, StoreProgressError> {
-        let read = (LINKED_JOB_KEYSPACE.to_string(), self.key.clone());
+        let read = (LINKED_JOB_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -196,7 +192,7 @@ mod tests {
 
     fn write(row: LinkedJob) -> Next<()> {
         Next::Call(IoCall::Write(vec![(
-            LINKED_JOB_KEYSPACE.to_string(),
+            LINKED_JOB_KEYSPACE,
             b"bucket".to_vec().into(),
             row.to_bytes().unwrap().into(),
         )]))
@@ -215,7 +211,7 @@ mod tests {
     #[test]
     fn stores_page_progress() {
         let mut operation = operation(false, None);
-        let read = vec![(LINKED_JOB_KEYSPACE.to_string(), b"bucket".to_vec().into())];
+        let read = vec![(LINKED_JOB_KEYSPACE, b"bucket".to_vec().into())];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
         assert_eq!(
             operation.transaction(),

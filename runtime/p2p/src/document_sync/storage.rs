@@ -13,7 +13,7 @@ use byteview::ByteView;
 impl DocumentSyncService {
     pub(super) async fn storage_read(
         &self,
-        key_space: String,
+        key_space: &'static str,
         key: ByteView,
     ) -> Result<Option<Value>> {
         storage_read_from(&self.storage, key_space, key).await
@@ -21,7 +21,7 @@ impl DocumentSyncService {
 
     pub(super) async fn storage_batch_write(
         &self,
-        writes: Vec<(String, ByteView, Value)>,
+        writes: Vec<(&'static str, ByteView, Value)>,
     ) -> Result<()> {
         batch_write_to(&self.storage, writes).await
     }
@@ -29,7 +29,7 @@ impl DocumentSyncService {
 
 pub(super) async fn storage_read_from(
     storage: &dyn StoragePort,
-    key_space: String,
+    key_space: &'static str,
     key: ByteView,
 ) -> Result<Option<Value>> {
     match storage
@@ -50,7 +50,7 @@ pub(super) async fn storage_read_from(
 
 pub(crate) async fn batch_write_to(
     storage: &dyn StoragePort,
-    writes: Vec<(String, ByteView, Value)>,
+    writes: Vec<(&'static str, ByteView, Value)>,
 ) -> Result<()> {
     match storage
         .send_storage_effect(StorageEffect::BatchWrite {

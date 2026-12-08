@@ -118,7 +118,7 @@ fn done<T: std::fmt::Debug>(turn: Result<Next<T>, ChatStoreError>) -> T {
 }
 
 fn is_heads_page(call: &IoCall) -> bool {
-    matches!(call, IoCall::Page { space, .. } if space == CHAT_HEAD_KEYSPACE)
+    matches!(call, IoCall::Page { space, .. } if *space == CHAT_HEAD_KEYSPACE)
 }
 
 /// The first seq and the limit of a turn page.
@@ -132,7 +132,7 @@ fn turns_from(call: &IoCall) -> (u32, usize) {
     else {
         panic!("expected a turn page, got {call:?}");
     };
-    assert_eq!(space, CHAT_TURN_KEYSPACE);
+    assert_eq!(*space, CHAT_TURN_KEYSPACE);
     assert_eq!(*prefix, ByteView::from(turn_prefix(user(), CHAT)));
     let from = after.as_ref().map_or(0, |after| {
         let bytes = after.to_vec();
@@ -158,7 +158,9 @@ fn written_totals(call: &IoCall) -> AssistantChatTotals {
     let IoCall::Write(rows) = call else {
         panic!("expected a write, got {call:?}");
     };
-    let totals = rows.iter().find(|(space, ..)| space == CHAT_TOTAL_KEYSPACE);
+    let totals = rows
+        .iter()
+        .find(|(space, ..)| *space == CHAT_TOTAL_KEYSPACE);
     let (_, _, value) = totals.expect("the write holds the totals");
     AssistantChatTotals::from_bytes(value.as_ref()).unwrap()
 }
@@ -394,10 +396,7 @@ fn trims_old_turns() {
     let trim = call(operation.next(heads_rows(&[full.clone()])));
     assert_eq!(
         trim,
-        IoCall::Delete(vec![(
-            CHAT_TURN_KEYSPACE.to_string(),
-            turn_key(user(), CHAT, 10)
-        )])
+        IoCall::Delete(vec![(CHAT_TURN_KEYSPACE, turn_key(user(), CHAT, 10))])
     );
     let write = call(operation.next(IoResult::Done));
     let saved = written_head(&write);

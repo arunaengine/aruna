@@ -84,7 +84,6 @@ mod specification_tests {
 
 /// Credential a forwarded metadata or job-control request carries to the holder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[allow(clippy::large_enum_variant)]
 pub enum AuthToken {
     Bearer(MetadataBearerToken),
     Internal(AuthContext),
@@ -2044,8 +2043,8 @@ mod tests {
         let [(log_space, log_key, log), (size_space, size_key, size)] = entries.as_slice() else {
             panic!("an event log row and a size row");
         };
-        assert_eq!(log_space, crate::keyspaces::EVENT_LOG_KEYSPACE);
-        assert_eq!(size_space, crate::keyspaces::EVENT_SIZE_KEYSPACE);
+        assert_eq!(*log_space, crate::keyspaces::EVENT_LOG_KEYSPACE);
+        assert_eq!(*size_space, crate::keyspaces::EVENT_SIZE_KEYSPACE);
         assert_eq!(size_key, log_key, "both rows share the event log key");
         let size: super::EventSize = postcard::from_bytes(size).expect("size decodes");
         assert_eq!(size.node_id, event.node_id);

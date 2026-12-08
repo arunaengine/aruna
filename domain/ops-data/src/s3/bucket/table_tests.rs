@@ -84,10 +84,7 @@ fn cursors_stay_inside() {
 fn registration_decodes() {
     // The registration row decodes; no row is an ordinary bucket and a bad row fails.
     let mut read = ReadTableOperation::new("lake");
-    let call = IoCall::Read(vec![(
-        TABLE_BUCKET_KEYSPACE.into(),
-        b"lake".to_vec().into(),
-    )]);
+    let call = IoCall::Read(vec![(TABLE_BUCKET_KEYSPACE, b"lake".to_vec().into())]);
     assert_eq!(read.first(), Ok(Next::Call(call)));
     let found = read.next(IoResult::Values(vec![row(&registration())]));
     assert_eq!(found, Ok(Next::Done(Some(registration()))));
@@ -180,7 +177,7 @@ fn single_rows_read() {
     // The marker and the head row read their one key and answer the row as stored.
     let mut marker = ReadMarkerOperation::new("lake", "ns");
     let key = Key::from(namespace_marker("lake", "ns"));
-    let call = IoCall::Read(vec![(TABLE_MARKER_KEYSPACE.into(), key)]);
+    let call = IoCall::Read(vec![(TABLE_MARKER_KEYSPACE, key)]);
     assert_eq!(marker.first(), Ok(Next::Call(call)));
     let value = Some(Value::from(vec![1]));
     let answer = marker.next(IoResult::Values(vec![value.clone()]));
@@ -188,7 +185,7 @@ fn single_rows_read() {
 
     let mut head = HeadRowOperation::new("lake", "a/b").unwrap();
     let key = Key::from(BlobHeadKey::new("lake", "a/b").to_bytes().unwrap());
-    let call = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE.into(), key)]);
+    let call = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE, key)]);
     assert_eq!(head.first(), Ok(Next::Call(call)));
     assert_eq!(
         head.next(IoResult::Values(vec![None])),
@@ -258,7 +255,7 @@ fn ledger_pages_decode() {
     let after = Some(Key::from(vec![1]));
     let mut ledger = RetirementsOperation::new(("lake", "ns", "t"), after.clone());
     let call = IoCall::Page {
-        space: TABLE_RETIREMENT_KEYSPACE.into(),
+        space: TABLE_RETIREMENT_KEYSPACE,
         prefix: table_prefix("lake", "ns", "t").into(),
         after,
         limit: PAGE_ROWS,
@@ -286,8 +283,8 @@ fn retirements_dropped() {
     let keys = vec![Key::from(vec![1]), Key::from(vec![2])];
     let mut drop = DropRetirementsOperation::new(keys.clone());
     assert_eq!(drop.transaction(), TransactionMode::Write);
-    let space = TABLE_RETIREMENT_KEYSPACE.to_string();
-    let rows = keys.into_iter().map(|key| (space.clone(), key)).collect();
+    let space = TABLE_RETIREMENT_KEYSPACE;
+    let rows = keys.into_iter().map(|key| (space, key)).collect();
     assert_eq!(drop.first(), Ok(Next::Call(IoCall::Delete(rows))));
     assert_eq!(drop.next(IoResult::Done), Ok(Next::Done(())));
 }

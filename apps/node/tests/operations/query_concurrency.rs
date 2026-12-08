@@ -117,7 +117,7 @@ async fn open_harness(
     for (key_space, key, value) in writes {
         match storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key,
                 value,
                 txn_id: None,
@@ -180,7 +180,7 @@ async fn write_registry_records(
             .iter()
             .map(|record| {
                 Ok((
-                    METADATA_INDEX_KEYSPACE.to_string(),
+                    METADATA_INDEX_KEYSPACE,
                     metadata_registry_key(record.group_id, record.document_id),
                     postcard::to_allocvec(record)?.into(),
                 ))
@@ -391,14 +391,14 @@ fn visibility_record(group_id: GroupId, path: &str, public: bool) -> MetadataReg
 
 async fn write_value(
     harness: &TestHarness,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     value: Value,
 ) -> Result<(), BoxError> {
     match harness
         .storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value,
             txn_id: None,
@@ -459,7 +459,7 @@ async fn write_deleted_lifecycle(
         1,
     );
     let (key_space, key, value) = graph_lifecycle_entry(&lifecycle)?;
-    write_value(harness, &key_space, key, value).await
+    write_value(harness, key_space, key, value).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -727,7 +727,7 @@ async fn lazy_matches_eager() -> Result<(), BoxError> {
         1,
     );
     let (key_space, key, value) = graph_lifecycle_entry(&lifecycle)?;
-    write_value(&harness, &key_space, key, value).await?;
+    write_value(&harness, key_space, key, value).await?;
 
     let member_auth = AuthContext {
         user_id: member,

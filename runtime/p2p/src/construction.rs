@@ -26,11 +26,13 @@ use ulid::Ulid;
 use crate::config::{DiscoveryMethod, NetConfig, RelayMethod};
 use crate::connection_pool::{ConnectionPool, ConnectionPoolOptions};
 use crate::connectivity::{
-    PeerEvent, PeerManagerState, run_connectivity_manager, send_connectivity_event,
+    Connectivity, PeerEvent, PeerManagerState, run_connectivity_manager, send_connectivity_event,
 };
 use crate::dht::handle::{DhtHandle, DhtSpawnResources};
-use crate::discovery::{local_endpoint_addr, read_persisted_peers, spawn_signed_publisher};
-use crate::document_sync::DocumentSyncService;
+use crate::discovery::{
+    SignedPublisher, local_endpoint_addr, read_persisted_peers, spawn_signed_publisher,
+};
+use crate::document_sync::{DocumentSyncService, SyncOptions};
 use crate::effect_handlers::{self, NetEffectContext};
 use crate::error::{NetError, Result};
 use crate::eviction::spawn_eviction_maintenance;
@@ -375,14 +377,17 @@ impl NetworkServices {
         // A failed open drops the temporary folder after the database it held.
         let opened = match sync_storage(config.sync_storage_path.clone()) {
             Ok((path, fallback)) => {
+                let options = SyncOptions {
+                    alpns: runtime.app_alpns.clone(),
+                    runtime: config.document_sync_runtime.unwrap_or_default(),
+                    persist_policy: config.fjall_persist_policy,
+                };
                 let service = DocumentSyncService::open_with_policy(
                     runtime.endpoint.clone(),
                     storage.clone(),
                     path,
                     &document_sync_peers,
-                    runtime.app_alpns.clone(),
-                    config.document_sync_runtime.unwrap_or_default(),
-                    config.fjall_persist_policy,
+                    options,
                     config.realm_id,
                 );
                 service.map(|service| (service, fallback))
@@ -527,15 +532,18 @@ impl BackgroundRuntime {
             eviction_shutdown.clone(),
         ));
 
+        let connectivity = Connectivity {
+            dht: services.dht.clone(),
+            address_lookup: runtime.address_lookup.clone(),
+            connection_pool: services.connection_pool.clone(),
+            discovery_method: runtime.discovery_method.clone(),
+            realm_id: config.realm_id,
+            signed_authorized_nodes: peers.signed_authorized_nodes.clone(),
+            state: peers.peer_connectivity.clone(),
+            diagnostics: peers.network_diagnostics.clone(),
+        };
         tasks.push(tokio::spawn(run_connectivity_manager(
-            services.dht.clone(),
-            runtime.address_lookup.clone(),
-            services.connection_pool.clone(),
-            runtime.discovery_method.clone(),
-            config.realm_id,
-            peers.signed_authorized_nodes.clone(),
-            peers.peer_connectivity.clone(),
-            peers.network_diagnostics.clone(),
+            connectivity,
             peers
                 .peer_connectivity_rx
                 .take()
@@ -544,16 +552,17 @@ impl BackgroundRuntime {
         )));
 
         if let Some((ttl, refresh_after)) = runtime.discovery_method.dht_signed_config() {
-            tasks.push(spawn_signed_publisher(
-                services.dht.clone(),
-                runtime.endpoint.clone(),
-                config.realm_id,
-                runtime.configured_relay_urls.clone(),
+            let publisher = SignedPublisher {
+                dht: services.dht.clone(),
+                endpoint: runtime.endpoint.clone(),
+                realm_id: config.realm_id,
+                configured_relay_urls: runtime.configured_relay_urls.clone(),
                 ttl,
                 refresh_after,
-                peers.network_diagnostics.clone(),
-                runtime.shutdown.child_token(),
-            ));
+                diagnostics: peers.network_diagnostics.clone(),
+            };
+            let shutdown = runtime.shutdown.child_token();
+            tasks.push(spawn_signed_publisher(publisher, shutdown));
         }
 
         // The DHT driver task joins through the same owner as every other loop.

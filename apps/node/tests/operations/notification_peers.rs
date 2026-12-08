@@ -148,7 +148,7 @@ async fn write_config(node: &Node, realm_id: RealmId, config: &RealmConfigDocume
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: ByteView::from(bytes),
             txn_id: None,
@@ -219,7 +219,7 @@ async fn install_watch_authorization(
             node.context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: key_space.to_string(),
+                    key_space,
                     key: key.into(),
                     value: value.into(),
                     txn_id: None,
@@ -245,7 +245,7 @@ async fn read_inbox(node: &Node) -> Vec<NotificationRecord> {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            key_space: NOTIFICATION_INBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1024,
@@ -987,7 +987,7 @@ async fn list_skips_revoked() {
         b.context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: data_group_id().to_bytes().to_vec().into(),
                 value: vec![0xff].into(),
                 txn_id: None,
@@ -1749,7 +1749,7 @@ async fn stale_subscription_skipped() {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: dirty_key.clone().into(),
             txn_id: None,
         })
@@ -1786,7 +1786,7 @@ async fn stale_subscription_skipped() {
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             key: dirty_key.into(),
             txn_id: None,
         })

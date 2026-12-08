@@ -318,7 +318,7 @@ impl CommitBundleOperation {
         } else {
             workflow.updated_at_ms = self.input.now_ms;
             let row = (
-                WORKFLOW_KEYSPACE.into(),
+                WORKFLOW_KEYSPACE,
                 workflow_key(workflow_id),
                 workflow.to_bytes()?.into(),
             );
@@ -359,13 +359,10 @@ impl Operation for CommitBundleOperation {
         let workflow_id = self.input.workflow_target.id();
         let automation_id = self.input.automation_target.id();
         self.step = CommitStep::Read;
-        let mut reads = vec![(WORKFLOW_KEYSPACE.to_string(), workflow_key(workflow_id))];
+        let mut reads = vec![(WORKFLOW_KEYSPACE, workflow_key(workflow_id))];
         if !self.input.automation_target.is_create() {
-            reads.push((AUTOMATIONS_KEYSPACE.to_string(), record_key(automation_id)));
-            reads.push((
-                AUTOMATIONS_KEYSPACE.to_string(),
-                schedule_cursor_key(automation_id),
-            ));
+            reads.push((AUTOMATIONS_KEYSPACE, record_key(automation_id)));
+            reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(automation_id)));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }

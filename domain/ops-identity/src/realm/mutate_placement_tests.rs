@@ -66,7 +66,7 @@ pub(crate) async fn seed_config(context: &DriverContext, actor: &Actor) -> Realm
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: document.to_bytes(actor).unwrap().into(),
             txn_id: None,
@@ -150,7 +150,7 @@ fn create_event(actor: &Actor, strategy_id: Ulid, document_seed: u8) -> Metadata
     }
 }
 
-async fn write_entries(context: &DriverContext, writes: Vec<(String, Key, Value)>) {
+async fn write_entries(context: &DriverContext, writes: Vec<(&'static str, Key, Value)>) {
     aruna_runner::testing::write_entries(&context.storage_handle, writes).await;
 }
 
@@ -622,7 +622,7 @@ async fn seed_placement_config(
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: document.to_bytes(actor).unwrap().into(),
             txn_id: None,

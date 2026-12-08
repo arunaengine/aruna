@@ -132,11 +132,8 @@ impl ServiceCheckOperation {
     }
 }
 
-fn user_read(user_id: &UserId) -> (String, ByteView) {
-    (
-        USER_KEYSPACE.to_string(),
-        ByteView::from(user_id.to_bytes()),
-    )
+fn user_read(user_id: &UserId) -> (&'static str, ByteView) {
+    (USER_KEYSPACE, ByteView::from(user_id.to_bytes()))
 }
 
 impl Operation for ServiceCheckOperation {

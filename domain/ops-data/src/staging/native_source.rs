@@ -443,7 +443,7 @@ impl Operation for ReadExactOperation {
                     let key = Key::from(self.request.bucket.as_bytes().to_vec());
                     self.step = ReadStep::Encryption;
                     return Ok(Next::Call(IoCall::Read(vec![(
-                        BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                        BUCKET_ENCRYPTION_KEYSPACE,
                         key,
                     )])));
                 }
@@ -933,7 +933,7 @@ mod tests {
             distribution: None,
         };
         let write = aruna_core::effects::StorageEffect::Write {
-            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
             key: b"source".to_vec().into(),
             value: info.to_bytes().unwrap().into(),
             txn_id: None,

@@ -192,7 +192,7 @@ fn published(
 fn rewritten(
     operation: &mut RewriteVersionOperation,
     (target, settings): (Option<SealPlan>, Vec<u8>),
-) -> Vec<(String, Key, Value)> {
+) -> Vec<(&'static str, Key, Value)> {
     let old = location(None);
     let step = located(operation, &old);
     let Some(BlobEffect::RewriteCopy {
@@ -212,7 +212,7 @@ fn rewritten(
     let Ok(Next::Call(IoCall::Write(writes))) = &step else {
         panic!("expected the row writes, got {step:?}")
     };
-    let mut spaces: Vec<&str> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let mut spaces: Vec<&str> = writes.iter().map(|(space, _, _)| *space).collect();
     // Only a sealed copy has an owner row.
     assert_eq!(spaces.contains(&COPY_OWNER_KEYSPACE), target.is_some());
     spaces.retain(|space| *space != COPY_OWNER_KEYSPACE);
@@ -322,10 +322,7 @@ fn rotation_keeps_blocks() {
     let Ok(Next::Call(IoCall::Delete(deletes))) = step else {
         panic!("expected the owner delete")
     };
-    let row = (
-        COPY_OWNER_KEYSPACE.to_string(),
-        Key::from(owner.key().unwrap()),
-    );
+    let row = (COPY_OWNER_KEYSPACE, Key::from(owner.key().unwrap()));
     assert_eq!(deletes, [row]);
 }
 
@@ -493,7 +490,7 @@ mod envelopes {
         (old, answer): (&BackendLocation, impl Fn(&str) -> Option<Vec<u8>>),
         settings: Vec<u8>,
         new: BackendLocation,
-    ) -> Vec<(String, Key, Value)> {
+    ) -> Vec<(&'static str, Key, Value)> {
         fenced(operation, (old, answer), (settings, new, 1)).unwrap();
         operation
             .next(read_result(Some(version(old).to_bytes().unwrap())))
@@ -506,7 +503,7 @@ mod envelopes {
     }
 
     /// Answers the row writes and the old owner delete; returns the envelope deletes.
-    fn deletes(operation: &mut RewriteVersionOperation) -> Vec<(String, Key)> {
+    fn deletes(operation: &mut RewriteVersionOperation) -> Vec<(&'static str, Key)> {
         operation.next(IoResult::Done).unwrap();
         match operation.next(IoResult::Done) {
             Ok(Next::Call(IoCall::Delete(deletes))) => deletes,
@@ -514,8 +511,8 @@ mod envelopes {
         }
     }
 
-    fn spaces<T>(rows: &[(String, Key, T)]) -> Vec<&str> {
-        rows.iter().map(|(space, ..)| space.as_str()).collect()
+    fn spaces<T>(rows: &[(&'static str, Key, T)]) -> Vec<&'static str> {
+        rows.iter().map(|(space, ..)| *space).collect()
     }
 
     #[test]
@@ -541,7 +538,7 @@ mod envelopes {
                 assert!(written.contains(&space), "{written:?}");
             }
             let deleted = deletes(&mut operation);
-            let deleted: Vec<&str> = deleted.iter().map(|(space, _)| space.as_str()).collect();
+            let deleted: Vec<&str> = deleted.iter().map(|(space, _)| *space).collect();
             let expected: &[&str] = if copy { &[ABE_COPY_KEYSPACE] } else { &[] };
             assert_eq!(deleted, expected);
         }
@@ -598,7 +595,7 @@ mod envelopes {
         );
         let written = spaces(&writes);
         assert!(!written.contains(&ABE_ENVELOPE_KEYSPACE), "{written:?}");
-        let mut deleted: Vec<String> = deletes(&mut operation)
+        let mut deleted: Vec<&str> = deletes(&mut operation)
             .into_iter()
             .map(|(space, _)| space)
             .collect();
@@ -640,8 +637,8 @@ mod envelopes {
             .0
     }
 
-    fn written<'a>(writes: &'a [(String, Key, Value)], space: &str) -> Option<&'a Value> {
-        let mut found = writes.iter().filter(|(written, ..)| written == space);
+    fn written<'a>(writes: &'a [(&'static str, Key, Value)], space: &str) -> Option<&'a Value> {
+        let mut found = writes.iter().filter(|(written, ..)| *written == space);
         found.next().map(|(_, _, value)| value)
     }
 

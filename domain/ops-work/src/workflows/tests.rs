@@ -217,9 +217,14 @@ pub(super) struct Fixture {
     pub(super) group_b: Ulid,
 }
 
-pub(super) async fn write(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+pub(super) async fn write(
+    context: &DriverContext,
+    space: &'static str,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) {
     let effect = StorageEffect::Write {
-        key_space: space.into(),
+        key_space: space,
         key: key.into(),
         value: value.into(),
         txn_id: None,

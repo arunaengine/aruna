@@ -161,7 +161,7 @@ impl InventoryUploadsOperation {
             false => IterStart::At(self.start.clone().into()),
         };
         let range = StorageEffect::IterRange {
-            key_space: UPLOAD_INVENTORY_KEYSPACE.to_string(),
+            key_space: UPLOAD_INVENTORY_KEYSPACE,
             start,
             end: IterEnd::Before(self.end.clone().into()),
             limit: remaining.saturating_add(1),
@@ -213,7 +213,7 @@ impl InventoryUploadsOperation {
             return self.finish(Vec::new());
         }
         let reads = (self.candidates.iter())
-            .map(|(_, id)| (UPLOAD_KEYSPACE.to_string(), id.to_bytes().to_vec().into()))
+            .map(|(_, id)| (UPLOAD_KEYSPACE, id.to_bytes().to_vec().into()))
             .collect();
         self.state = State::Records;
         Next::Call(IoCall::Read(reads))

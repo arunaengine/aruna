@@ -73,7 +73,7 @@ pub const STATE_PAGE: usize = 256;
 /// Bytes one base-object read moves into a checkpoint or a read reply at most.
 pub const CHUNK_BYTES: u64 = 1024 * 1024;
 /// Rows one namespace transition writes and deletes together.
-pub(crate) type StateChanges = (Vec<(String, Key, Value)>, Vec<(String, Key)>);
+pub(crate) type StateChanges = (Vec<(&'static str, Key, Value)>, Vec<(&'static str, Key)>);
 
 /// A typed file server failure, mapped to a legal wire error by each frontend.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -198,7 +198,7 @@ pub(crate) fn state_key(key: &VfsKey) -> VfsResult<Key> {
 
 /// Reads `keys` of `nfs_state` in this order.
 pub(crate) fn state_read(keys: &[VfsKey]) -> VfsResult<IoCall> {
-    let space = || NFS_STATE_KEYSPACE.to_string();
+    let space = || NFS_STATE_KEYSPACE;
     let reads = keys.iter().map(|key| Ok((space(), state_key(key)?)));
     Ok(IoCall::Read(reads.collect::<VfsResult<_>>()?))
 }
@@ -208,15 +208,11 @@ pub(crate) fn state_row<T: VfsRecord>(
     record: &T,
 ) -> VfsResult<(KeySpace, Key, Value)> {
     let value = record.to_bytes()?;
-    Ok((
-        NFS_STATE_KEYSPACE.to_string(),
-        state_key(key)?,
-        value.into(),
-    ))
+    Ok((NFS_STATE_KEYSPACE, state_key(key)?, value.into()))
 }
 
 pub(crate) fn state_delete(key: &VfsKey) -> VfsResult<(KeySpace, Key)> {
-    Ok((NFS_STATE_KEYSPACE.to_string(), state_key(key)?))
+    Ok((NFS_STATE_KEYSPACE, state_key(key)?))
 }
 
 pub(crate) fn record_of<T: VfsRecord>(value: Option<&Value>) -> VfsResult<Option<T>> {
@@ -227,7 +223,7 @@ pub(crate) fn record_of<T: VfsRecord>(value: Option<&Value>) -> VfsResult<Option
 /// A page of `nfs_state` rows below `prefix`, after `after` when given.
 pub(crate) fn state_page(prefix: Vec<u8>, after: Option<Key>, limit: usize) -> IoCall {
     IoCall::Page {
-        space: NFS_STATE_KEYSPACE.to_string(),
+        space: NFS_STATE_KEYSPACE,
         prefix: prefix.into(),
         after,
         limit,
@@ -245,8 +241,8 @@ pub(crate) fn watch_key(bucket: &str, key: &str) -> VfsResult<Key> {
 /// The head and watch key rows of one exact name, in this order.
 pub(crate) fn name_reads(bucket: &str, key: &str) -> VfsResult<Vec<(KeySpace, Key)>> {
     Ok(vec![
-        (BLOB_HEAD_KEYSPACE.to_string(), head_key(bucket, key)?),
-        (VFS_WATCH_KEYSPACE.to_string(), watch_key(bucket, key)?),
+        (BLOB_HEAD_KEYSPACE, head_key(bucket, key)?),
+        (VFS_WATCH_KEYSPACE, watch_key(bucket, key)?),
     ])
 }
 
@@ -263,11 +259,7 @@ pub(crate) fn token_of(value: Option<&Value>) -> VfsResult<Option<Ulid>> {
 /// The watch key row that binds an unpublished name to `token`.
 pub(crate) fn watch_row(bucket: &str, key: &str, token: Ulid) -> VfsResult<(KeySpace, Key, Value)> {
     let value = Value::from(encode_token(token).to_vec());
-    Ok((
-        VFS_WATCH_KEYSPACE.to_string(),
-        watch_key(bucket, key)?,
-        value,
-    ))
+    Ok((VFS_WATCH_KEYSPACE, watch_key(bucket, key)?, value))
 }
 
 /// The live life of a head, `None` for an absent head or a delete marker.

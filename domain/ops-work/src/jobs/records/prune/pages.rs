@@ -109,7 +109,7 @@ impl PrunePagesOperation {
 
     fn scan(&self, after: Option<Key>) -> PagesNext {
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: submission_prefix(self.family.submission_id),
             after,
             limit: FAMILY_PRUNE_PAGE,
@@ -138,7 +138,7 @@ impl PrunePagesOperation {
             .take(FAMILY_PRUNE_PAGE)
             .map(|digest| {
                 let key = page_key(&self.family.submission_id, digest);
-                (INPUT_PAGE_KEYSPACE.to_string(), key)
+                (INPUT_PAGE_KEYSPACE, key)
             })
             .collect()
     }
@@ -260,6 +260,6 @@ mod tests {
         };
         // The tail is kept by the other family, so only the head goes.
         let head_key = page_key(&family(1).submission_id, &head_digest);
-        assert_eq!(deletes, vec![(INPUT_PAGE_KEYSPACE.to_string(), head_key)]);
+        assert_eq!(deletes, vec![(INPUT_PAGE_KEYSPACE, head_key)]);
     }
 }

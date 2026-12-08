@@ -79,7 +79,7 @@ pub fn page_call(
     limit: usize,
 ) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: prefix.into(),
         after: after.map(Into::into),
         limit,
@@ -88,7 +88,7 @@ pub fn page_call(
 
 fn spaced(keys: Vec<(&'static str, Vec<u8>)>) -> Vec<(KeySpace, Key)> {
     (keys.into_iter())
-        .map(|(space, key)| (space.to_string(), key.into()))
+        .map(|(space, key)| (space, key.into()))
         .collect()
 }
 
@@ -118,8 +118,8 @@ pub fn all_values(result: IoResult) -> Result<Vec<Option<Vec<u8>>>, StoreError> 
 /// One row to write: key space, key and value.
 pub type Row = (KeySpace, Key, Value);
 
-pub fn row(space: &str, key: Vec<u8>, value: Vec<u8>) -> Row {
-    (space.to_string(), key.into(), value.into())
+pub fn row(space: KeySpace, key: Vec<u8>, value: Vec<u8>) -> Row {
+    (space, key.into(), value.into())
 }
 
 /// Rows a scan reads per page.

@@ -367,7 +367,7 @@ impl HitBuilder {
                 let head = &candidate.head;
                 VersionKey::new(&head.bucket, &head.key, candidate.version_id)
                     .to_bytes()
-                    .map(|key| (BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(key)))
+                    .map(|key| (BLOB_VERSIONS_KEYSPACE, Key::from(key)))
             })
             .collect::<Result<Vec<_>, _>>()?;
         self.step = BuildStep::Versions(heads);
@@ -421,12 +421,7 @@ impl HitBuilder {
             }
         }
         let reads = (names.iter())
-            .map(|name| {
-                (
-                    S3_BUCKET_KEYSPACE.to_string(),
-                    Key::from(name.as_bytes().to_vec()),
-                )
-            })
+            .map(|name| (S3_BUCKET_KEYSPACE, Key::from(name.as_bytes().to_vec())))
             .collect();
         self.step = BuildStep::Buckets(names);
         Ok(BuildTurn::Call(IoCall::Read(reads)))
@@ -456,10 +451,7 @@ impl HitBuilder {
             }
             if let Some(key) = candidate.version.location_key() {
                 slots.push(index);
-                reads.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
-                    Key::from(key.to_bytes()),
-                ));
+                reads.push((BLOB_LOCATIONS_KEYSPACE, Key::from(key.to_bytes())));
             }
         }
         if reads.is_empty() {
@@ -598,7 +590,7 @@ impl HitBuilder {
 
 fn versions_page(prefix: Vec<u8>, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: BLOB_VERSIONS_KEYSPACE.to_string(),
+        space: BLOB_VERSIONS_KEYSPACE,
         prefix: Key::from(prefix),
         after,
         limit: VERSION_BATCH,
@@ -660,7 +652,7 @@ impl ScanBatchOperation {
         let reads = (names.iter())
             .map(|name| {
                 let key = Key::from(name.as_bytes().to_vec());
-                (S3_BUCKET_KEYSPACE.to_string(), key)
+                (S3_BUCKET_KEYSPACE, key)
             })
             .collect();
         self.step = ScanStep::Buckets(names, values);
@@ -725,7 +717,7 @@ impl Operation for ScanBatchOperation {
             (None, _) => None,
         };
         let scan = StorageEffect::Iter {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             prefix: prefix.map(Into::into),
             start: self.start.take(),
             limit: self.limit,
@@ -982,14 +974,14 @@ mod tests {
 
     pub(super) async fn write_value(
         context: &DriverContext,
-        keyspace: &str,
+        keyspace: &'static str,
         key: Vec<u8>,
         value: Vec<u8>,
     ) {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: keyspace.to_string(),
+                key_space: keyspace,
                 key: ByteView::from(key),
                 value: ByteView::from(value),
                 txn_id: None,
@@ -1551,8 +1543,8 @@ mod tests {
         assert_eq!(
             reads,
             vec![
-                (S3_BUCKET_KEYSPACE.to_string(), Key::from("alpha")),
-                (S3_BUCKET_KEYSPACE.to_string(), Key::from("beta")),
+                (S3_BUCKET_KEYSPACE, Key::from("alpha")),
+                (S3_BUCKET_KEYSPACE, Key::from("beta")),
             ]
         );
         let Ok(BuildTurn::Call(_)) = builder.answer(IoResult::Values(vec![

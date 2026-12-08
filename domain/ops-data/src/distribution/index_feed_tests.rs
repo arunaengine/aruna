@@ -60,9 +60,9 @@ async fn fixture() -> Fixture {
     }
 }
 
-async fn put(handle: &StorageHandle, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let write = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,

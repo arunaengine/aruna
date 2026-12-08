@@ -57,7 +57,7 @@ async fn deleted_versions_skipped() {
     ] {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new("bucket", key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -68,7 +68,7 @@ async fn deleted_versions_skipped() {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("bucket", key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -96,7 +96,7 @@ async fn deleted_versions_skipped() {
     };
     let event = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             key: BlobLocationKey::new(live_hash, EncodingClass::Raw, location.backend.clone())
                 .to_bytes()
                 .into(),
@@ -244,7 +244,7 @@ async fn zero_limit_honored() {
 
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("bucket", "alpha")
                 .to_bytes()
                 .unwrap()
@@ -258,7 +258,7 @@ async fn zero_limit_honored() {
         .await;
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("bucket", "alpha", version_id)
                 .to_bytes()
                 .unwrap()
@@ -423,7 +423,7 @@ async fn reference_object_lists() {
     // Write head entry
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("bucket", "ref-object")
                 .to_bytes()
                 .unwrap()
@@ -439,7 +439,7 @@ async fn reference_object_lists() {
     // Write version entry (reference, no location)
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("bucket", "ref-object", version_id)
                 .to_bytes()
                 .unwrap()
@@ -500,7 +500,7 @@ async fn seed_materialized_keys(
         );
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(bucket, *key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -511,7 +511,7 @@ async fn seed_materialized_keys(
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(bucket, *key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -522,7 +522,7 @@ async fn seed_materialized_keys(
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new(hash, EncodingClass::Raw, BackendRef::node_default())
                     .to_bytes()
                     .into(),
@@ -562,7 +562,7 @@ async fn seed_deleted_keys(
         let version = BlobVersion::deleted(created_at, created_by);
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(bucket, *key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -573,7 +573,7 @@ async fn seed_deleted_keys(
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(bucket, *key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -828,7 +828,7 @@ async fn hydration_preserves_order() {
         let version_id = Ulid::generate();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new("bucket", key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -839,7 +839,7 @@ async fn hydration_preserves_order() {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("bucket", key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -1209,7 +1209,7 @@ async fn pending_archives_listed() {
     for (key_space, key, value) in rows {
         let event = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,

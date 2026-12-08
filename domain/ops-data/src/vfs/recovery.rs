@@ -121,7 +121,7 @@ impl VfsReceiptOperation {
             ReceiptChange::Remove { key, .. } => key.clone(),
         };
         self.receipt = Some(receipt);
-        let space = BLOB_HEAD_KEYSPACE.to_string();
+        let space = BLOB_HEAD_KEYSPACE;
         let read = (space, head_key(&self.input.scope.bucket, &target)?);
         self.call(ReceiptStep::Head, IoCall::Read(vec![read]))
     }
@@ -656,8 +656,8 @@ impl ColdStartOperation {
         }
         let bucket = Key::from(scope.bucket.as_bytes().to_vec());
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), bucket),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (BUCKET_CREATION_KEYSPACE, bucket),
         ];
         self.call(ColdStep::Bucket, IoCall::Read(reads))
     }
@@ -1002,7 +1002,7 @@ pub struct SweepTombstonesOperation {
     cursor: Option<Vec<u8>>,
     step: SweepStep,
     outcome: SweepOutcome,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     receipts: VecDeque<VfsReceipt>,
     /// Expired retained checkpoints: their row key and record.
     stages: VecDeque<(Key, NfsStageRecord)>,
@@ -1063,13 +1063,13 @@ impl SweepTombstonesOperation {
                     if let Some(VfsHandleRow::Tombstone { retired_at_ms, .. }) = row
                         && self.expired(retired_at_ms)
                     {
-                        self.deletes.push((NFS_STATE_KEYSPACE.to_string(), key));
+                        self.deletes.push((NFS_STATE_KEYSPACE, key));
                     }
                 }
                 VfsKey::Cookie(..) => {
                     let position = record_of::<CookiePosition>(Some(&value)).ok().flatten();
                     if position.is_some_and(|position| self.expired(position.retired_at_ms)) {
-                        self.deletes.push((NFS_STATE_KEYSPACE.to_string(), key));
+                        self.deletes.push((NFS_STATE_KEYSPACE, key));
                     }
                 }
                 VfsKey::Receipt(_) => {
@@ -1187,7 +1187,7 @@ impl SweepTombstonesOperation {
 
     fn token_page(&mut self, after: Option<Key>) -> SweepTurn {
         let call = IoCall::Page {
-            space: VFS_WATCH_KEYSPACE.to_string(),
+            space: VFS_WATCH_KEYSPACE,
             prefix: vec![aruna_core::structs::storage::vfs::WATCH_TAG].into(),
             after,
             limit: STATE_PAGE,
@@ -1213,7 +1213,7 @@ impl SweepTombstonesOperation {
             return self.finish(next);
         };
         let bucket = Key::from(watch.bucket.as_bytes().to_vec());
-        let reads = vec![(BUCKET_CREATION_KEYSPACE.to_string(), bucket)];
+        let reads = vec![(BUCKET_CREATION_KEYSPACE, bucket)];
         self.token = Some((watch, value, BucketScope::new("", 0)));
         self.call(SweepStep::TokenRows, IoCall::Read(reads))
     }
@@ -1283,10 +1283,10 @@ impl SweepTombstonesOperation {
             );
         }
         self.close_cursor = None;
-        let space = VFS_WATCH_KEYSPACE.to_string();
+        let space = VFS_WATCH_KEYSPACE;
         let row = Key::from(watch.to_bytes()?);
         let mut plan = MovePlan::default();
-        plan.guards.push((space.clone(), row.clone(), Some(value)));
+        plan.guards.push((space, row.clone(), Some(value)));
         plan.guard(&VfsKey::Name(scope, watch.key.clone()), None)?;
         plan.deletes.push((space, row));
         let seed = watch.to_bytes()?;
@@ -1348,7 +1348,7 @@ impl Operation for SweepTombstonesOperation {
                 let (key, _) = self.stages.pop_front().ok_or(VfsError::Conflict)?;
                 // A checkpoint the adapter could not remove keeps its row for the next sweep.
                 if vfs_event(result).is_ok() {
-                    self.deletes.push((NFS_STATE_KEYSPACE.to_string(), key));
+                    self.deletes.push((NFS_STATE_KEYSPACE, key));
                 }
                 self.next_stage()
             }

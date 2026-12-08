@@ -63,7 +63,7 @@ fn list_marks_queued() {
     let read = operation
         .next(child::<_, LinkError>(Ok(vec![stored.clone()])))
         .unwrap();
-    let row = (LINK_QUEUE_KEYSPACE.to_string(), id_key(stored.link_id));
+    let row = (LINK_QUEUE_KEYSPACE, id_key(stored.link_id));
     assert_eq!(read, Next::Call(IoCall::Read(vec![row])));
     let answer = IoResult::Values(vec![Some(ByteView::from(vec![1]))]);
     assert_eq!(operation.next(answer), Ok(Next::Done(vec![(stored, true)])));

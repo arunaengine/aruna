@@ -59,7 +59,7 @@ pub struct PurgeVersionsInput {
     pub auth: AuthContext,
     pub candidates: Vec<MembershipQuery>,
     /// Rows each delete transaction must still read as given, such as a pointer head.
-    pub fences: Vec<(String, Key, Option<Value>)>,
+    pub fences: Vec<(&'static str, Key, Option<Value>)>,
     /// The class the deletes take in a table bucket, which refuses unclassed ones.
     pub table: Option<TableWrite>,
 }

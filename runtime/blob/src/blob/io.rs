@@ -61,6 +61,16 @@ struct WriteLimits {
     held: Option<Held>,
 }
 
+/// How a composed object is written: its chunk size, its compression, whether its path must be
+/// free or still held by this write, and the memory reservation its compression keeps.
+struct ComposeWrite<'a> {
+    chunk: Option<usize>,
+    compression: Compression,
+    if_not_exists: bool,
+    held: Option<&'a Held>,
+    guard: Option<Guard>,
+}
+
 /// Turns original bytes into stored bytes: zstd frames, or one Pithos archive of a bucket key.
 enum Encoder {
     Frames(FrameEncoder),
@@ -1014,7 +1024,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 value,
                 txn_id: None,
@@ -1086,7 +1096,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: key.to_bytes().into(),
                 txn_id: None,
             }))
@@ -1135,12 +1145,12 @@ impl BlobHandler {
         let archive = ArchiveKey::of(location);
         let reads = [
             StorageEffect::Read {
-                key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+                key_space: PENDING_LOCATION_KEYSPACE,
                 key: archive.to_bytes().into(),
                 txn_id: None,
             },
             StorageEffect::Iter {
-                key_space: COPY_OWNER_KEYSPACE.to_string(),
+                key_space: COPY_OWNER_KEYSPACE,
                 prefix: Some(CopyOwner::prefix(&archive).into()),
                 start: None,
                 limit: 1,
@@ -1474,15 +1484,14 @@ impl BlobHandler {
                 .iter()
                 .any(|(part, _)| matches!(part.format.layout, StoredLayout::Frames(_)));
         let chunk = compose_chunk(&backend_type, total, framed);
-        let composed = self.compose_ranges(
-            location.clone(),
-            operator,
-            parts,
+        let write = ComposeWrite {
             chunk,
-            resolved.compression,
-            (false, None),
+            compression: resolved.compression,
+            if_not_exists: false,
+            held: None,
             guard,
-        );
+        };
+        let composed = self.compose_ranges(location.clone(), operator, parts, write);
         match Box::pin(composed).await {
             BlobEvent::WriteFinished { location } => {
                 reservation.retain();
@@ -1521,29 +1530,31 @@ impl BlobHandler {
                 (part, range)
             })
             .collect();
-        let composed = self.compose_ranges(
-            location,
-            operator,
-            parts,
+        let write = ComposeWrite {
             chunk,
             compression,
-            (if_not_exists, held),
-            None,
-        );
+            if_not_exists,
+            held,
+            guard: None,
+        };
+        let composed = self.compose_ranges(location, operator, parts, write);
         Box::pin(composed).await
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn compose_ranges(
         &self,
         mut location: BackendLocation,
         operator: Operator,
         parts: Vec<(BackendLocation, Range<u64>)>,
-        chunk: Option<usize>,
-        compression: Compression,
-        (if_not_exists, held): (bool, Option<&Held>),
-        guard: Option<Guard>,
+        write: ComposeWrite<'_>,
     ) -> BlobEvent {
+        let ComposeWrite {
+            chunk,
+            compression,
+            if_not_exists,
+            held,
+            guard,
+        } = write;
         let mut encoder = match (compression, guard.clone()) {
             (Compression::Off, _) => None,
             (Compression::Zstd { level }, None) => Some(FrameEncoder::new(level)),
@@ -2220,7 +2231,7 @@ impl BlobHandler {
             self.io_timeout(),
             self.storage
                 .send_effect(Effect::Storage(StorageEffect::Iter {
-                    key_space: aruna_core::keyspaces::HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                    key_space: aruna_core::keyspaces::HIDDEN_RESERVATION_KEYSPACE,
                     prefix: None,
                     start: start_after.map(|key| IterStart::After(key.into())),
                     limit: HIDDEN_LIST_PAGE,

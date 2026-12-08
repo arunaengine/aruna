@@ -35,7 +35,7 @@ impl Operation for ReadJobOperation {
     type Error = IoError;
 
     fn first(&mut self) -> Result<Next<Option<JobRecord>>, IoError> {
-        let row = (JOB_KEYSPACE.to_string(), job_record_key(self.job_id));
+        let row = (JOB_KEYSPACE, job_record_key(self.job_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -95,7 +95,7 @@ impl Operation for PutRowsOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, JobMutationError> {
-        let row = (JOB_CLAIM_KEYSPACE.to_string(), job_record_key(self.job_id));
+        let row = (JOB_CLAIM_KEYSPACE, job_record_key(self.job_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -170,7 +170,7 @@ impl Operation for PutEntryOperation {
             return Err(JobMutationError::ReportFrozen);
         }
         guard_token(&record, self.token)?;
-        let row = (JOB_ENTRY_KEYSPACE.to_string(), key, value);
+        let row = (JOB_ENTRY_KEYSPACE, key, value);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }

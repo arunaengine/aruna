@@ -242,7 +242,7 @@ impl PrepareWrite {
                 event: None,
             };
             writes.push((
-                GROUP_DELETE_KEYSPACE.to_string(),
+                GROUP_DELETE_KEYSPACE,
                 self.plan.group_id.to_bytes().into(),
                 record.to_bytes()?.into(),
             ));
@@ -252,7 +252,7 @@ impl PrepareWrite {
             GroupDeletePhase::Aborting | GroupDeletePhase::Cancelled
         ) {
             writes.push((
-                GROUP_DELETE_KEYSPACE.to_string(),
+                GROUP_DELETE_KEYSPACE,
                 self.plan.cancelled_key().into(),
                 vec![1].into(),
             ));
@@ -276,27 +276,15 @@ impl Operation for PrepareWrite {
             group_id: plan.group_id,
         };
         Ok(Next::Call(IoCall::Read(vec![
+            (GROUP_DELETE_KEYSPACE, plan.group_id.to_bytes().into()),
+            (GROUP_DELETE_KEYSPACE, plan.cancelled_key().into()),
             (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                plan.group_id.to_bytes().into(),
-            ),
-            (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                plan.cancelled_key().into(),
-            ),
-            (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 plan.realm_id.as_bytes().to_vec().into(),
             ),
-            (GROUP_KEYSPACE.to_string(), plan.group_id.to_bytes().into()),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&reducer),
-            ),
-            (
-                GROUP_DELETE_KEYSPACE.to_string(),
-                MembershipFence::key(plan.realm_id),
-            ),
+            (GROUP_KEYSPACE, plan.group_id.to_bytes().into()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&reducer)),
+            (GROUP_DELETE_KEYSPACE, MembershipFence::key(plan.realm_id)),
         ])))
     }
 

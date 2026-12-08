@@ -81,7 +81,7 @@ fn sweeping(full: Option<Value>) -> ReplayOverflowOperation {
     };
     let reads = [scan_key(), full_key(), topic_cursor_key(config_topic())]
         .into_iter()
-        .map(|key| (APPLIED_OPS_KEYSPACE.to_string(), key))
+        .map(|key| (APPLIED_OPS_KEYSPACE, key))
         .collect();
     assert_eq!(operation.next(listed), call(IoCall::Read(reads)));
     let stored = IoResult::Values(vec![None, full, Some(value(9))]);
@@ -93,7 +93,7 @@ fn sweeping(full: Option<Value>) -> ReplayOverflowOperation {
 fn lists_checkpoints() {
     let mut operation = ReplayOverflowOperation::new(realm());
     let list = IoCall::Page {
-        space: APPLIED_OPS_KEYSPACE.to_string(),
+        space: APPLIED_OPS_KEYSPACE,
         prefix: ByteView::from(OVERFLOW_PREFIX.to_vec()),
         after: None,
         limit: MAX_OVERFLOW_TOPICS,

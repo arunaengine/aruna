@@ -69,7 +69,7 @@ impl AutoUpkeepOperation {
 
     fn page(prefix: Key, after: Option<Key>) -> Next<UpkeepReport> {
         Next::Call(IoCall::Page {
-            space: AUTOMATIONS_KEYSPACE.to_string(),
+            space: AUTOMATIONS_KEYSPACE,
             prefix,
             after,
             limit: 256,
@@ -127,7 +127,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(k, _)| counter_ended(k, self.now_ms))
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE.to_string(), k))
+                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Counters(Some(after)),
@@ -145,7 +145,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(_, v)| count_u64(Some(v)) < cutoff)
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE.to_string(), k))
+                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Seen(Some(after)),
@@ -165,7 +165,7 @@ impl Operation for AutoUpkeepOperation {
                     .filter(|(_, v)| {
                         KeptEvent::from_bytes(v).is_ok_and(|ev| ev.kept_at_ms < cutoff)
                     })
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE.to_string(), k))
+                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Kept(Some(after)),
@@ -183,7 +183,7 @@ impl Operation for AutoUpkeepOperation {
                 let dead: Vec<_> = rows
                     .into_iter()
                     .filter(|(_, v)| parse_replay(v).is_some_and(|(_, at)| at < cutoff))
-                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE.to_string(), k))
+                    .map(|(k, _)| (AUTOMATIONS_KEYSPACE, k))
                     .collect();
                 let follow = match next {
                     Some(after) => UpkeepPhase::Replay(Some(after)),

@@ -36,7 +36,7 @@ pub fn test_storage() -> (TempDir, StorageHandle) {
 /// Stores a multipart upload record as a test seed.
 pub async fn seed_upload(storage: &StorageHandle, record: &MultipartUpload) {
     let write = StorageEffect::Write {
-        key_space: UPLOAD_KEYSPACE.to_string(),
+        key_space: UPLOAD_KEYSPACE,
         key: record.upload_id.to_bytes().to_vec().into(),
         value: record.to_bytes().unwrap().into(),
         txn_id: None,
@@ -110,7 +110,7 @@ pub async fn write_version(context: &DriverContext, bucket: &str, key: &str, ver
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new(bucket, key).to_bytes().unwrap().into(),
             value: CurrentVersionPointer::new(version_id)
                 .to_bytes()
@@ -122,7 +122,7 @@ pub async fn write_version(context: &DriverContext, bucket: &str, key: &str, ver
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(bucket, key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -165,7 +165,7 @@ pub fn cleanup_works(
     });
     rows.flatten()
         .map(|(space, _, value)| {
-            assert_eq!(space, aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE);
+            assert_eq!(*space, aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE);
             aruna_core::structs::storage::blob::BlobCleanupWork::from_bytes(value.as_ref()).unwrap()
         })
         .collect()

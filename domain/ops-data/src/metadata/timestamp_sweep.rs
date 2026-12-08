@@ -26,7 +26,7 @@ const SWEEP_DELETE_BATCH: usize = 128;
 /// page call cannot express, so it goes out as an effect.
 pub fn scan_call(start: IterStart) -> IoCall {
     IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
-        key_space: UPDATED_INDEX_KEYSPACE.to_string(),
+        key_space: UPDATED_INDEX_KEYSPACE,
         prefix: None,
         start: Some(start),
         limit: INDEX_SCAN_BATCH,
@@ -38,12 +38,7 @@ pub fn scan_call(start: IterStart) -> IoCall {
 pub fn records_call(documents: impl IntoIterator<Item = Ulid>) -> IoCall {
     let reads = documents
         .into_iter()
-        .map(|document_id| {
-            (
-                DOCUMENT_INDEX_KEYSPACE.to_string(),
-                metadata_document_key(document_id),
-            )
-        })
+        .map(|document_id| (DOCUMENT_INDEX_KEYSPACE, metadata_document_key(document_id)))
         .collect();
     IoCall::Read(reads)
 }
@@ -229,7 +224,7 @@ impl TimestampSweepOperation {
         self.deleted += batch.len();
         let deletes = batch
             .into_iter()
-            .map(|key| (UPDATED_INDEX_KEYSPACE.to_string(), key))
+            .map(|key| (UPDATED_INDEX_KEYSPACE, key))
             .collect();
         Ok(Next::Call(IoCall::Delete(deletes)))
     }
@@ -329,7 +324,7 @@ pub(crate) mod state_machine_tests {
     fn delete_call(keys: &[Key]) -> SweepTurn {
         let deletes = keys
             .iter()
-            .map(|key| (UPDATED_INDEX_KEYSPACE.to_string(), key.clone()))
+            .map(|key| (UPDATED_INDEX_KEYSPACE, key.clone()))
             .collect();
         Ok(Next::Call(IoCall::Delete(deletes)))
     }

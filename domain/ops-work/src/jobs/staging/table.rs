@@ -1157,11 +1157,8 @@ impl FolderRowsOperation {
         let value = postcard::to_allocvec(&directory)
             .map_err(|error| PageFailure::Permanent(error.to_string()))?;
         let key = queue_key(self.run.job_id, self.next.queue_tail);
-        self.writes.push((
-            STAGING_QUEUE_KEYSPACE.to_string(),
-            key,
-            ByteView::from(value),
-        ));
+        self.writes
+            .push((STAGING_QUEUE_KEYSPACE, key, ByteView::from(value)));
         self.next.queue_tail += 1;
         self.advance()
     }

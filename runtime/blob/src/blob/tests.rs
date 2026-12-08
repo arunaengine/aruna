@@ -550,7 +550,7 @@ async fn bucket_load(
     key.extend_from_slice(bucket.as_bytes());
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BUCKET_STATS_DB.to_string(),
+            key_space: BUCKET_STATS_DB,
             key: key.into(),
             txn_id: None,
         })
@@ -564,10 +564,13 @@ async fn bucket_load(
         .unwrap_or(0)
 }
 
-async fn keyspace_count(storage_handle: &storage::handle::StorageHandle, key_space: &str) -> usize {
+async fn keyspace_count(
+    storage_handle: &storage::handle::StorageHandle,
+    key_space: &'static str,
+) -> usize {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 16,
@@ -584,7 +587,7 @@ async fn keyspace_count(storage_handle: &storage::handle::StorageHandle, key_spa
 async fn upload_rows(storage_handle: &storage::handle::StorageHandle, record_id: Ulid) -> usize {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE,
             prefix: None,
             start: None,
             limit: 256,
@@ -750,7 +753,7 @@ async fn committed_part_survives() {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE,
                 key: key.clone().into(),
                 value: committed.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -775,7 +778,7 @@ async fn committed_part_survives() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::BLOB_CLEANUP_KEYSPACE,
             key: key.into(),
             txn_id: None,
         })
@@ -1439,7 +1442,7 @@ async fn backfills_free_index() {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_STATS_DB.to_string(),
+            key_space: BUCKET_STATS_DB,
             key: key.into(),
             value: 1u64.to_le_bytes().to_vec().into(),
             txn_id: None,
@@ -4136,7 +4139,7 @@ async fn write_group_backend(context: &TestContext, backend_id: Ulid, paired: bo
         cleanup: aruna_core::structs::storage::cleanup::CleanupStrategy::Retain,
     };
     let writes = vec![(
-        STORAGE_BACKEND_KEYSPACE.to_string(),
+        STORAGE_BACKEND_KEYSPACE,
         key.clone(),
         record.to_bytes().unwrap().into(),
     )];
@@ -4224,7 +4227,7 @@ async fn quarantine_upserts_record() {
                 value: Some(bytes), ..
             }) = storage
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: BLOB_QUARANTINE_KEYSPACE.to_string(),
+                    key_space: BLOB_QUARANTINE_KEYSPACE,
                     key: key.into(),
                     txn_id: None,
                 })
@@ -4625,7 +4628,7 @@ async fn s3_copies_plain() {
         ("null".to_string(), "raw/a.bin~8"),
     ] {
         let mark = aruna_core::effects::StorageEffect::Write {
-            key_space: BACKEND_VERSION_KEYSPACE.to_string(),
+            key_space: BACKEND_VERSION_KEYSPACE,
             key: version_key(location.ulid),
             value: recorded.into_bytes().into(),
             txn_id: None,
@@ -4647,7 +4650,7 @@ async fn s3_copies_plain() {
         assert_eq!(copy.get_blake3(), location.get_blake3());
         assert_eq!(read_back(&handler, copy).await, b"renamed bytes");
         let read = aruna_core::effects::StorageEffect::Read {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             key: target.ulid.to_bytes().to_vec().into(),
             txn_id: None,
         };

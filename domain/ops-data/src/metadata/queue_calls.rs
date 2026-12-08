@@ -100,9 +100,9 @@ fn is_child<T>(next: &MaterializationTurn<T>) -> bool {
     matches!(next, Ok(Next::Call(IoCall::Child(_))))
 }
 
-fn page(space: &str, limit: usize) -> MaterializationTurn<()> {
+fn page(space: &'static str, limit: usize) -> MaterializationTurn<()> {
     Ok(Next::Call(IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: Key::from(Vec::new()),
         after: None,
         limit,
@@ -195,8 +195,8 @@ fn prune_drops_rows() {
     let sidecar = Key::from(sidecar_key());
     let deletes = vec![
         global_row(job_key()),
-        (DOCUMENT_JOB_KEYSPACE.to_string(), sidecar.clone()),
-        (MATERIALIZATION_CAPTURE_KEYSPACE.to_string(), sidecar),
+        (DOCUMENT_JOB_KEYSPACE, sidecar.clone()),
+        (MATERIALIZATION_CAPTURE_KEYSPACE, sidecar),
     ];
     let deleted = prune.next(IoResult::Values(vec![Some(sidecar_row(&job(1)))]));
     assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(deletes))));
@@ -229,7 +229,7 @@ fn load_drops_malformed() {
     let page = load.next(IoResult::Values(vec![None]));
     let prefix = Key::from(document_job_prefix(document_id));
     let call = IoCall::Page {
-        space: DOCUMENT_JOB_KEYSPACE.to_string(),
+        space: DOCUMENT_JOB_KEYSPACE,
         prefix,
         after: None,
         limit: MATERIALIZATION_PAGE_SIZE,
@@ -238,7 +238,7 @@ fn load_drops_malformed() {
     let key = Key::from(sidecar_key());
     let rows = vec![(key.clone(), Value::from(vec![1, 2, 3]))];
     let deleted = load.next(IoResult::Page { rows, next: None });
-    let delete = vec![(DOCUMENT_JOB_KEYSPACE.to_string(), key)];
+    let delete = vec![(DOCUMENT_JOB_KEYSPACE, key)];
     assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(
         load.next(IoResult::Done),
@@ -388,17 +388,14 @@ fn plan_parks_job() {
     };
     let mut commit = CommitFinishOperation::new(vec![parked]);
     commit.stamp(5);
-    let dead_letter = (
-        DEAD_LETTER_KEYSPACE.to_string(),
-        dead_letter_key(document_id, event_id),
-    );
+    let dead_letter = (DEAD_LETTER_KEYSPACE, dead_letter_key(document_id, event_id));
     let reads = vec![status_read(document_id), dead_letter];
     assert_eq!(commit.first(), Ok(Next::Call(IoCall::Read(reads))));
     let written = commit.next(IoResult::Values(vec![None, None]));
     let Ok(Next::Call(IoCall::Write(writes))) = written else {
         panic!("expected the finish writes, got {written:?}");
     };
-    assert!((writes.iter()).any(|(space, _, _)| space == DEAD_LETTER_KEYSPACE));
+    assert!((writes.iter()).any(|(space, _, _)| *space == DEAD_LETTER_KEYSPACE));
     let deleted = commit.next(IoResult::Done);
     let Ok(Next::Call(IoCall::Delete(deletes))) = deleted else {
         panic!("expected the finish deletes, got {deleted:?}");
@@ -441,7 +438,7 @@ fn marking() -> MaterializationJobOperation {
 
 fn materialized(raw_revision: Option<MetadataRawRevision>) -> MaterializedCreateEvent {
     let state_write = (
-        RAW_REVISION_KEYSPACE.to_string(),
+        RAW_REVISION_KEYSPACE,
         Key::from(vec![1]),
         Value::from(vec![2]),
     );
@@ -455,7 +452,7 @@ fn materialized(raw_revision: Option<MetadataRawRevision>) -> MaterializedCreate
 // The hold row a job writes before its finish; the job keeps the mark itself for the finish.
 fn hold_write() -> MaterializationTurn<ProcessedMaterializationJob> {
     let row = (
-        MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+        MATERIALIZATION_CAPTURE_KEYSPACE,
         Key::from(sidecar_key()),
         Value::from(Vec::new()),
     );
@@ -572,24 +569,21 @@ fn finish_readies_mark() {
     assert!(deletes.contains(&hold()));
 }
 
-fn hold() -> (String, Key) {
-    (
-        MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
-        Key::from(sidecar_key()),
-    )
+fn hold() -> (&'static str, Key) {
+    (MATERIALIZATION_CAPTURE_KEYSPACE, Key::from(sidecar_key()))
 }
 
-fn queued(sequence: u64, mark: &CaptureMark) -> (String, Key, Value) {
+fn queued(sequence: u64, mark: &CaptureMark) -> (&'static str, Key, Value) {
     (
-        MATERIALIZATION_CAPTURE_KEYSPACE.to_string(),
+        MATERIALIZATION_CAPTURE_KEYSPACE,
         capture_key(ids().0, sequence),
         Value::from(mark.to_bytes().unwrap()),
     )
 }
 
-fn counter(next: u64) -> (String, Key, Value) {
+fn counter(next: u64) -> (&'static str, Key, Value) {
     (
-        CAPTURE_SEQUENCE_KEYSPACE.to_string(),
+        CAPTURE_SEQUENCE_KEYSPACE,
         Key::from(ids().0.to_bytes().to_vec()),
         Value::from(next.to_be_bytes().to_vec()),
     )
@@ -625,7 +619,7 @@ fn captured(event_id: Ulid, jsonld: &str, merge: bool) -> FinishedMaterializatio
     done.status = Some(materialization_success_status(&job, &event, None, 50));
     done.merge = merge;
     let raw_state = (
-        RAW_REVISION_KEYSPACE.to_string(),
+        RAW_REVISION_KEYSPACE,
         Key::from(vec![1]),
         Value::from(vec![2]),
     );
@@ -810,7 +804,7 @@ fn sweep_drops_malformed() {
     let key = Key::from(vec![7]);
     let rows = vec![(key.clone(), Value::from(vec![1, 2, 3]))];
     let deleted = sweep.next(IoResult::Page { rows, next: None });
-    let delete = vec![(DEAD_LETTER_KEYSPACE.to_string(), key)];
+    let delete = vec![(DEAD_LETTER_KEYSPACE, key)];
     assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(sweep.next(IoResult::Done), Ok(Next::Done(0)));
 }
@@ -821,10 +815,7 @@ fn requeue_drops_orphan() {
     let mut requeue = RequeueJobOperation::new(dead_letter(1));
     requeue.first().unwrap();
     let dropped = requeue.next(IoResult::Values(vec![None, None]));
-    let delete = vec![(
-        DEAD_LETTER_KEYSPACE.to_string(),
-        dead_letter_key(document_id, event_id),
-    )];
+    let delete = vec![(DEAD_LETTER_KEYSPACE, dead_letter_key(document_id, event_id))];
     assert_eq!(dropped, Ok(Next::Call(IoCall::Delete(delete))));
     assert_eq!(requeue.next(IoResult::Done), Ok(Next::Done(false)));
 }

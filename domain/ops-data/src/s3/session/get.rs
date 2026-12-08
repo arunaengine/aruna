@@ -28,10 +28,7 @@ impl Operation for GetS3Operation {
             return Err(S3SessionError::InvalidAccessKey);
         }
         let key = self.access_key.as_bytes().into();
-        Ok(Next::Call(IoCall::Read(vec![(
-            S3_SESSION_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(S3_SESSION_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, S3SessionError> {
@@ -58,7 +55,7 @@ mod tests {
 
     fn read(key: &str) -> Next<Option<S3Session>> {
         Next::Call(IoCall::Read(vec![(
-            S3_SESSION_KEYSPACE.to_string(),
+            S3_SESSION_KEYSPACE,
             key.as_bytes().into(),
         )]))
     }

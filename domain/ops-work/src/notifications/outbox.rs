@@ -103,7 +103,7 @@ impl DrainOutboxOperation {
     fn read_page(&mut self) -> Turn {
         self.state = DrainState::Page;
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_OUTBOX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.start_after.clone(),
             limit: OUTBOX_BATCH_SIZE + 1,
@@ -112,7 +112,7 @@ impl DrainOutboxOperation {
 
     fn delete(&mut self, state: DrainState, keys: Vec<Key>) -> Turn {
         self.state = state;
-        let space = || NOTIFICATION_OUTBOX_KEYSPACE.to_string();
+        let space = || NOTIFICATION_OUTBOX_KEYSPACE;
         let deletes = keys.into_iter().map(|key| (space(), key)).collect();
         // Sent as an effect, so a failed delete comes back as an event and the run goes on.
         let delete = StorageEffect::BatchDelete {
@@ -180,7 +180,7 @@ impl DrainOutboxOperation {
         let reads = (realms.iter())
             .map(|realm_id| {
                 (
-                    REALM_CONFIG_KEYSPACE.to_string(),
+                    REALM_CONFIG_KEYSPACE,
                     Key::from(realm_id.as_bytes().to_vec()),
                 )
             })
@@ -393,7 +393,7 @@ impl DrainOutboxOperation {
 /// The check for rows appended during the run, sent as an effect.
 fn head_call() -> IoCall {
     IoCall::from(Effect::Storage(StorageEffect::Iter {
-        key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+        key_space: NOTIFICATION_OUTBOX_KEYSPACE,
         prefix: None,
         start: None,
         limit: 2,
@@ -521,7 +521,7 @@ impl Operation for RestoreOutboxOperation {
 
     fn first(&mut self) -> Result<Next<bool>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_OUTBOX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,
@@ -592,7 +592,7 @@ mod call_tests {
 
     fn scan(after: Option<Key>, limit: usize) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_OUTBOX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit,
@@ -605,7 +605,7 @@ mod call_tests {
 
     fn delete_call(key: Key) -> Turn {
         let delete = StorageEffect::BatchDelete {
-            deletes: vec![(NOTIFICATION_OUTBOX_KEYSPACE.to_string(), key)],
+            deletes: vec![(NOTIFICATION_OUTBOX_KEYSPACE, key)],
             txn_id: None,
         };
         Ok(Next::Call(IoCall::from(Effect::Storage(delete))))
@@ -641,7 +641,7 @@ mod call_tests {
         assert_eq!(
             operation.next(rows(vec![(key.clone(), value)])),
             Ok(Next::Call(IoCall::Read(vec![(
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 config_key
             )])))
         );
@@ -734,7 +734,7 @@ mod call_tests {
     }
 
     fn deletes(keys: Vec<Key>) -> Turn {
-        let space = || NOTIFICATION_OUTBOX_KEYSPACE.to_string();
+        let space = || NOTIFICATION_OUTBOX_KEYSPACE;
         let delete = StorageEffect::BatchDelete {
             deletes: keys.into_iter().map(|key| (space(), key)).collect(),
             txn_id: None,
@@ -835,7 +835,7 @@ mod call_tests {
         assert_eq!(
             operation.next(rows(vec![(key, value)])),
             Ok(Next::Call(IoCall::Read(vec![(
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 Key::from(realm_id.as_bytes().to_vec())
             )])))
         );

@@ -90,7 +90,7 @@ fn bytes(text: &str) -> ByteView {
 
 fn put(key: &str, value: &str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Write {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: bytes(key),
         value: bytes(value),
         txn_id,
@@ -99,7 +99,7 @@ fn put(key: &str, value: &str, txn_id: Option<Ulid>) -> StorageEffect {
 
 fn get(key: &str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Read {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: bytes(key),
         txn_id,
     }
@@ -107,7 +107,7 @@ fn get(key: &str, txn_id: Option<Ulid>) -> StorageEffect {
 
 fn remove(key: &str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Delete {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: bytes(key),
         txn_id,
     }
@@ -120,7 +120,7 @@ fn iter(
     txn_id: Option<Ulid>,
 ) -> StorageEffect {
     StorageEffect::Iter {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         prefix: (!prefix.is_empty()).then(|| bytes(prefix)),
         start,
         limit,
@@ -135,7 +135,7 @@ fn range(
     txn_id: Option<Ulid>,
 ) -> StorageEffect {
     StorageEffect::IterRange {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         start,
         end,
         limit,
@@ -146,7 +146,7 @@ fn range(
 
 fn last(prefix: &str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Last {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         prefix: (!prefix.is_empty()).then(|| bytes(prefix)),
         txn_id,
     }
@@ -188,9 +188,7 @@ async fn rows_and_batches(handle: &StorageHandle) -> Vec<String> {
     );
     assert_eq!(read_value(&session.send(get("missing", None)).await), None);
     let reads = [(SPACE, "a"), (SPACE, "missing"), (OTHER, "a"), (SPACE, "b")];
-    let reads = reads
-        .map(|(space, key)| (space.to_string(), bytes(key)))
-        .to_vec();
+    let reads = reads.map(|(space, key)| (space, bytes(key))).to_vec();
     session
         .send(StorageEffect::BatchRead {
             reads,
@@ -200,8 +198,8 @@ async fn rows_and_batches(handle: &StorageHandle) -> Vec<String> {
     session.send(remove("a", None)).await;
     assert_eq!(read_value(&session.send(get("a", None)).await), None);
     let writes = vec![
-        (SPACE.to_string(), bytes("c"), bytes("3")),
-        (OTHER.to_string(), bytes("d"), bytes("4")),
+        (SPACE, bytes("c"), bytes("3")),
+        (OTHER, bytes("d"), bytes("4")),
     ];
     session
         .send(StorageEffect::BatchWrite {
@@ -209,10 +207,7 @@ async fn rows_and_batches(handle: &StorageHandle) -> Vec<String> {
             txn_id: None,
         })
         .await;
-    let deletes = vec![
-        (SPACE.to_string(), bytes("b")),
-        (SPACE.to_string(), bytes("zz")),
-    ];
+    let deletes = vec![(SPACE, bytes("b")), (SPACE, bytes("zz"))];
     session
         .send(StorageEffect::BatchDelete {
             deletes,
@@ -240,7 +235,7 @@ async fn pages_and_cursors(handle: &StorageHandle) -> Vec<String> {
             .await;
     }
     let edge = StorageEffect::Write {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         key: ByteView::from(&[0xff, 0xff][..]),
         value: bytes("edge"),
         txn_id: None,
@@ -259,7 +254,7 @@ async fn pages_and_cursors(handle: &StorageHandle) -> Vec<String> {
     session.send(iter("", None, 0, None)).await;
     session.send(iter("zz", None, 10, None)).await;
     let top = StorageEffect::Iter {
-        key_space: SPACE.to_string(),
+        key_space: SPACE,
         prefix: Some(ByteView::from(&[0xff][..])),
         start: None,
         limit: 10,
@@ -355,10 +350,7 @@ async fn own_writes(handle: &StorageHandle) -> Vec<String> {
         [b"p/3"]
     );
     assert_eq!(read_value(&session.send(get("p/2", Some(txn))).await), None);
-    let reads = vec![
-        (SPACE.to_string(), bytes("p/1")),
-        (SPACE.to_string(), bytes("p/2")),
-    ];
+    let reads = vec![(SPACE, bytes("p/1")), (SPACE, bytes("p/2"))];
     let txn_id = Some(txn);
     session
         .send(StorageEffect::BatchRead { reads, txn_id })
@@ -466,7 +458,7 @@ async fn read_conflicts(handle: &StorageHandle) -> Vec<String> {
         race(&mut session, last("l/", None), put("l/9", "w", None)).await
     ));
     let batch = StorageEffect::BatchRead {
-        reads: vec![(SPACE.to_string(), bytes("z"))],
+        reads: vec![(SPACE, bytes("z"))],
         txn_id: None,
     };
     assert!(conflict(
@@ -566,7 +558,7 @@ fn objects(objects: i128) -> UsageDelta {
 
 fn add_usage(key: &str, delta: UsageDelta, txn_id: Ulid) -> StorageEffect {
     StorageEffect::AddUsage {
-        key_space: USAGE.to_string(),
+        key_space: USAGE,
         deltas: vec![(bytes(key), delta)],
         buckets: vec![(bytes("bucket/a"), BucketDelta::default())],
         txn_id,
@@ -580,15 +572,15 @@ fn add_counters(objects: i128, epoch: u64, txn_id: Ulid) -> StorageEffect {
         ..RangeCounters::default()
     };
     StorageEffect::AddCounters {
-        key_space: COUNTERS.to_string(),
+        key_space: COUNTERS,
         deltas: vec![(bytes("row"), delta)],
         txn_id,
     }
 }
 
-fn read_in(key_space: &str, key: &[u8], txn_id: Option<Ulid>) -> StorageEffect {
+fn read_in(key_space: &'static str, key: &[u8], txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: ByteView::from(key),
         txn_id,
     }
@@ -632,7 +624,7 @@ async fn counters_match_fjall() {
 
 fn source_put(key: &str, value: &str, txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: bytes(key),
         value: bytes(value),
         txn_id,
@@ -645,9 +637,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
     session.send(add_usage("group/a", objects(4), setup)).await;
     session.send(commit(setup)).await;
     session.send(source_put("s/1", "a", None)).await;
-    let rebuild = || StorageEffect::BeginUsageRebuild {
-        key_space: USAGE.to_string(),
-    };
+    let rebuild = || StorageEffect::BeginUsageRebuild { key_space: USAGE };
     let view = match session.send(rebuild()).await {
         StorageEvent::TransactionStarted { txn_id } => txn_id,
         other => panic!("rebuild did not begin: {other:?}"),
@@ -668,7 +658,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
         Some(&b"a"[..])
     );
     assert_eq!(read_value(&session.send(source("s/2")).await), None);
-    let reads = ["s/1", "s/2", "s/3"].map(|key| (S3_BUCKET_KEYSPACE.to_string(), bytes(key)));
+    let reads = ["s/1", "s/2", "s/3"].map(|key| (S3_BUCKET_KEYSPACE, bytes(key)));
     let txn_id = Some(view);
     session
         .send(StorageEffect::BatchRead {
@@ -677,7 +667,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
         })
         .await;
     let walk = |start: Option<IterStart>, limit| StorageEffect::Iter {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         prefix: Some(bytes("s/")),
         start,
         limit,
@@ -691,7 +681,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
         .await;
     session.send(read_in(USAGE, b"group/a", txn_id)).await;
     let range = StorageEffect::IterRange {
-        key_space: USAGE.to_string(),
+        key_space: USAGE,
         start: IterStart::At(bytes("a")),
         end: IterEnd::Through(bytes("z")),
         limit: 10,
@@ -701,7 +691,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
     session.send(range).await;
     let mut tail = last("", txn_id);
     if let StorageEffect::Last { key_space, .. } = &mut tail {
-        *key_space = USAGE.to_string();
+        *key_space = USAGE;
     }
     session.send(tail).await;
     session
@@ -710,9 +700,7 @@ async fn usage_rebuild(handle: &StorageHandle) -> Vec<String> {
     session.send(read_in(USAGE, USAGE_REBUILD_KEY, None)).await;
     session.send(commit(view)).await;
 
-    let finish = || StorageEffect::FinishUsageRebuild {
-        key_space: USAGE.to_string(),
-    };
+    let finish = || StorageEffect::FinishUsageRebuild { key_space: USAGE };
     session.send(finish()).await;
     session.send(read_in(USAGE, b"group/a", None)).await;
     session.send(read_in(USAGE, USAGE_COMPLETE_KEY, None)).await;
@@ -734,9 +722,7 @@ async fn rebuild_matches_fjall() {
 async fn resumed_view(handle: &StorageHandle) -> Vec<String> {
     let mut session = Session::new(handle);
     session.send(source_put("s/1", "a", None)).await;
-    let rebuild = || StorageEffect::BeginUsageRebuild {
-        key_space: USAGE.to_string(),
-    };
+    let rebuild = || StorageEffect::BeginUsageRebuild { key_space: USAGE };
     let mut views = Vec::new();
     for value in ["b", "c"] {
         match session.send(rebuild()).await {
@@ -748,9 +734,7 @@ async fn resumed_view(handle: &StorageHandle) -> Vec<String> {
     session.send(commit(views[0])).await;
     let source = || read_in(S3_BUCKET_KEYSPACE, b"s/1", Some(views[1]));
     assert_eq!(read_value(&session.send(source()).await), Some(&b"a"[..]));
-    let finish = StorageEffect::FinishUsageRebuild {
-        key_space: USAGE.to_string(),
-    };
+    let finish = StorageEffect::FinishUsageRebuild { key_space: USAGE };
     session.send(finish).await;
     assert_eq!(read_value(&session.send(source()).await), Some(&b"a"[..]));
     session.send(commit(views[1])).await;
@@ -766,9 +750,7 @@ async fn resumed_view_matches() {
 async fn clear_no_conflict(handle: &StorageHandle) -> Vec<String> {
     let mut session = Session::new(handle);
     session.send(source_put("s/1", "a", None)).await;
-    let rebuild = StorageEffect::BeginUsageRebuild {
-        key_space: USAGE.to_string(),
-    };
+    let rebuild = StorageEffect::BeginUsageRebuild { key_space: USAGE };
     let view = match session.send(rebuild).await {
         StorageEvent::TransactionStarted { txn_id } => txn_id,
         other => panic!("rebuild did not begin: {other:?}"),
@@ -782,9 +764,7 @@ async fn clear_no_conflict(handle: &StorageHandle) -> Vec<String> {
     assert!(read_value(&seen).is_some(), "the kept preimage row is live");
     session.send(commit(view)).await;
     session
-        .send(StorageEffect::FinishUsageRebuild {
-            key_space: USAGE.to_string(),
-        })
+        .send(StorageEffect::FinishUsageRebuild { key_space: USAGE })
         .await;
     session.send(put("unrelated", "1", Some(writer))).await;
     let committed = session.send(commit(writer)).await;
@@ -802,7 +782,7 @@ async fn clear_conflict_matches() {
 
 fn config_put(txn_id: Option<Ulid>) -> StorageEffect {
     StorageEffect::Write {
-        key_space: REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: REALM_CONFIG_KEYSPACE,
         key: bytes("realm"),
         value: bytes("config"),
         txn_id,
@@ -828,7 +808,7 @@ async fn config_counts(handle: &StorageHandle) -> Vec<String> {
     session.send(put("other", "1", Some(unrelated))).await;
     session.send(commit(unrelated)).await;
     let delete = StorageEffect::Delete {
-        key_space: REALM_CONFIG_KEYSPACE.to_string(),
+        key_space: REALM_CONFIG_KEYSPACE,
         key: bytes("realm"),
         txn_id: None,
     };
@@ -844,7 +824,7 @@ async fn config_matches_fjall() {
 }
 
 fn auth(key: &str, value: Option<&str>, txn_id: Option<Ulid>) -> StorageEffect {
-    let (key_space, key) = (AUTH_KEYSPACE.to_string(), bytes(key));
+    let (key_space, key) = (AUTH_KEYSPACE, bytes(key));
     match value {
         Some(value) => StorageEffect::Write {
             key_space,
@@ -900,14 +880,14 @@ async fn cached_reads(handle: &StorageHandle) -> Vec<String> {
     );
     plant(handle, "token", "planted");
     let delete = StorageEffect::Delete {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         key: bytes("token"),
         txn_id: None,
     };
     session.send(delete).await;
     session.send(auth("token", None, None)).await;
     plant(handle, "other", "planted");
-    let reads = ["token", "other"].map(|key| (AUTH_KEYSPACE.to_string(), bytes(key)));
+    let reads = ["token", "other"].map(|key| (AUTH_KEYSPACE, bytes(key)));
     session
         .send(StorageEffect::BatchRead {
             reads: reads.to_vec(),
@@ -959,7 +939,7 @@ async fn sealed_rows(handle: &StorageHandle) -> Vec<String> {
     handle.seal_secrets(CredentialEncryptionKey::derive(&[3; 32]));
     let row = |value: Option<&[u8]>| match value {
         Some(value) => StorageEffect::Write {
-            key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+            key_space: CONNECTOR_SECRET_KEYSPACE,
             key: bytes("row-a"),
             value: ByteView::from(value),
             txn_id,
@@ -985,7 +965,7 @@ async fn memory_rows_sealed() {
     let handle = MemoryStorage::open();
     handle.seal_secrets(CredentialEncryptionKey::derive(&[3; 32]));
     let write = StorageEffect::Write {
-        key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+        key_space: CONNECTOR_SECRET_KEYSPACE,
         key: bytes("row-a"),
         value: ByteView::from(CANARY),
         txn_id: None,

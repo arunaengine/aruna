@@ -190,7 +190,7 @@ pub(crate) async fn start_storage_transaction(storage: &dyn StoragePort) -> Resu
 
 pub(crate) async fn transaction_read(
     storage: &dyn StoragePort,
-    key_space: String,
+    key_space: &'static str,
     key: ByteView,
     txn_id: Option<TxnId>,
 ) -> Result<Option<Value>> {
@@ -212,8 +212,8 @@ pub(crate) async fn transaction_read(
 pub(crate) async fn replace_batch_in(
     storage: &dyn StoragePort,
     txn_id: TxnId,
-    deletes: Vec<(String, ByteView)>,
-    writes: Vec<(String, ByteView, Value)>,
+    deletes: Vec<(&'static str, ByteView)>,
+    writes: Vec<(&'static str, ByteView, Value)>,
 ) -> Result<()> {
     assert!(deletes.is_empty(), "tests only write here");
     let wrote = storage
@@ -238,7 +238,7 @@ pub(crate) async fn replace_batch_in(
 
 pub(crate) async fn batch_delete_to(
     storage: &dyn StoragePort,
-    deletes: Vec<(String, ByteView)>,
+    deletes: Vec<(&'static str, ByteView)>,
 ) -> Result<()> {
     match storage
         .send_storage_effect(StorageEffect::BatchDelete {
@@ -358,12 +358,8 @@ where
 pub(crate) fn target_write_entry(
     target: DocumentTarget,
     value: Value,
-) -> (String, ByteView, Value) {
-    (
-        target.storage_keyspace().to_string(),
-        target.storage_key(),
-        value,
-    )
+) -> (&'static str, ByteView, Value) {
+    (target.storage_keyspace(), target.storage_key(), value)
 }
 
 pub(crate) async fn apply_admin_operation(
@@ -411,7 +407,10 @@ pub(crate) struct ConfigValidationCache {
     snapshot: Option<Arc<ConfigSnapshot>>,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each field of the validation plan it runs"
+)]
 pub(crate) async fn validate_admin_event(
     storage: &dyn StoragePort,
     topic_id: ::irokle::TopicId,
@@ -546,15 +545,14 @@ impl DocumentSyncService {
     ) -> Result<()> {
         let key = overflow_key(topic_id);
         if self
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), key.clone())
+            .storage_read(APPLIED_OPS_KEYSPACE, key.clone())
             .await?
             .is_some()
         {
             return Ok(());
         }
         let value = applied_cursor_value(self.node.storage(), topic_id, genesis, start)?;
-        self.storage_write(APPLIED_OPS_KEYSPACE.to_string(), key, value)
-            .await
+        self.storage_write(APPLIED_OPS_KEYSPACE, key, value).await
     }
 
     pub(crate) async fn replay_overflow(&self) -> Result<()> {
@@ -569,7 +567,7 @@ impl DocumentSyncService {
 
     pub(crate) async fn storage_write(
         &self,
-        key_space: String,
+        key_space: &'static str,
         key: ByteView,
         value: Value,
     ) -> Result<()> {

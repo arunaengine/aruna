@@ -63,18 +63,14 @@ pub async fn advertise(
     )
     .await
     .map_err(ServerError::from)?;
-    serve(
-        state,
-        auth,
-        token,
-        repository,
-        "GET",
-        "info/refs".into(),
-        format!("service={}", query.service),
+    let request = TransportRequest {
+        method: "GET",
+        action: "info/refs".into(),
+        query: format!("service={}", query.service),
         headers,
-        Bytes::new(),
-    )
-    .await
+        body: Bytes::new(),
+    };
+    serve(state, auth, token, repository, request).await
 }
 
 #[utoipa::path(post, path = "/git/{repository}/{service}", tag = "metadata/git",
@@ -115,32 +111,39 @@ pub async fn rpc(
     let body = to_bytes(body, MAX_GIT_BYTES)
         .await
         .map_err(|_| ServerError::PayloadTooLarge("Git request exceeds limit".into()))?;
-    serve(
-        state,
-        auth,
-        token,
-        repository,
-        "POST",
-        service,
-        String::new(),
+    let request = TransportRequest {
+        method: "POST",
+        action: service,
+        query: String::new(),
         headers,
         body,
-    )
-    .await
+    };
+    serve(state, auth, token, repository, request).await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The smart HTTP request a Git route passes on.
+struct TransportRequest {
+    method: &'static str,
+    action: String,
+    query: String,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
 async fn serve(
     state: Arc<ServerState>,
     auth: AuthContext,
     token: Option<ValidatedBearer>,
     repository: String,
-    method: &str,
-    action: String,
-    query: String,
-    headers: HeaderMap,
-    body: Bytes,
+    request: TransportRequest,
 ) -> ServerResult<Response> {
+    let TransportRequest {
+        method,
+        action,
+        query,
+        headers,
+        body,
+    } = request;
     let id = repository_id(&repository)?;
     let permission = if action == "git-receive-pack" || query == "service=git-receive-pack" {
         Permission::WRITE

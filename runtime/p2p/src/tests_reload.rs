@@ -29,7 +29,7 @@ async fn store_config(handle: &NetHandle, bytes: Vec<u8>) {
         .inner
         .storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: bytes.into(),
             txn_id: None,
@@ -147,7 +147,7 @@ async fn stale_read_repaired() -> Result<()> {
             {
                 let gated = matches!(
                     &effect,
-                    StorageEffect::Read { key_space, .. } if key_space == REALM_CONFIG_KEYSPACE
+                    StorageEffect::Read { key_space, .. } if *key_space == REALM_CONFIG_KEYSPACE
                 ) && armed.swap(false, Ordering::AcqRel);
                 let Event::Storage(event) = runtime.block_on(real.send_storage_effect(effect))
                 else {

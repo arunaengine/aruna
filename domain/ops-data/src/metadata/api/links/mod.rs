@@ -421,10 +421,7 @@ impl Operation for ResolvePartOperation {
                 Ok(Next::Call(IoCall::child(read)))
             }
             LinkScope::Set { realm_id, set_id } => {
-                let row = (
-                    DISTRIBUTION_KEYSPACE.to_string(),
-                    set_id.to_bytes().to_vec().into(),
-                );
+                let row = (DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec().into());
                 self.stage = ResolveStage::Set { realm_id, set_id };
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }

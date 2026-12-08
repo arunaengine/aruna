@@ -623,7 +623,7 @@ impl Operation for ReleaseRowsOperation {
 }
 
 /// A version row a write must still read as given: keyspace, key and row.
-type Guard = (String, Key, Option<Row>);
+type Guard = (&'static str, Key, Option<Row>);
 
 #[derive(Debug, PartialEq)]
 enum PutStep {
@@ -861,7 +861,7 @@ impl PublishReleaseOperation {
                 let key = VersionKey::new(&self.scope.bucket, file.key.as_str(), arn.version)
                     .to_bytes()
                     .map_err(unavailable)?;
-                reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(key)));
+                reads.push((BLOB_VERSIONS_KEYSPACE, Key::from(key)));
             }
         }
         if reads.is_empty() {
@@ -963,7 +963,7 @@ impl Operation for PublishReleaseOperation {
                 }
                 let keys = std::mem::take(&mut self.guard_keys);
                 self.guards = (keys.into_iter().zip(values))
-                    .map(|(key, value)| (BLOB_VERSIONS_KEYSPACE.to_string(), key, value))
+                    .map(|(key, value)| (BLOB_VERSIONS_KEYSPACE, key, value))
                     .collect();
                 self.read_head()
             }

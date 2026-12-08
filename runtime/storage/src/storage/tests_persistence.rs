@@ -45,7 +45,7 @@ fn persistence_restart_child() {
                 assert_write_result(
                     handle
                         .send_storage_effect(StorageEffect::Write {
-                            key_space: "restart_write".to_string(),
+                            key_space: "restart_write",
                             key: b"key".to_vec().into(),
                             value: b"value".to_vec().into(),
                             txn_id: None,
@@ -59,7 +59,7 @@ fn persistence_restart_child() {
                 assert_write_result(
                     handle
                         .send_storage_effect(StorageEffect::Write {
-                            key_space: "restart_transaction".to_string(),
+                            key_space: "restart_transaction",
                             key: b"key".to_vec().into(),
                             value: b"transaction".to_vec().into(),
                             txn_id: Some(txn_id),
@@ -89,7 +89,7 @@ async fn buffered_write_survives() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "restart_write".to_string(),
+                key_space: "restart_write",
                 key: b"key".to_vec().into(),
                 txn_id: None,
             })
@@ -111,7 +111,7 @@ async fn buffered_commit_survives() {
     assert_read_result(
         handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: "restart_transaction".to_string(),
+                key_space: "restart_transaction",
                 key: b"key".to_vec().into(),
                 txn_id: None,
             })

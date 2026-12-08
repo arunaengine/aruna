@@ -31,7 +31,7 @@ async fn add_bucket(test: &TestState) {
         distribution: None,
     };
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: BUCKET.as_bytes().to_vec().into(),
         value: info.to_bytes().unwrap().into(),
         txn_id: None,
@@ -237,7 +237,7 @@ async fn concurrent_describe_clean() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+            key_space: DOCUMENT_LIFECYCLE_KEYSPACE,
             prefix: None,
             start: None,
             limit: 64,

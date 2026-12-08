@@ -148,10 +148,7 @@ impl ResolveOidcOperation {
         match subject {
             Some(user_id) => {
                 self.stage = Stage::Existing;
-                Ok(Next::Call(IoCall::Read(vec![(
-                    USER_KEYSPACE.to_string(),
-                    user_id,
-                )])))
+                Ok(Next::Call(IoCall::Read(vec![(USER_KEYSPACE, user_id)])))
             }
             None if self.input.email_hash.is_some() && !self.input.create_new => {
                 self.stage = Stage::Scan;
@@ -222,7 +219,7 @@ impl ResolveOidcOperation {
         )?;
         let mut writes = vec![
             (
-                USER_KEYSPACE.to_string(),
+                USER_KEYSPACE,
                 ByteView::from(self.input.user_id.to_bytes()),
                 ByteView::from(user.to_bytes(&self.input.actor)?),
             ),
@@ -247,7 +244,7 @@ impl ResolveOidcOperation {
             ResolveOidcError::ConversionError(ConversionError::FromStrError(error.to_string()))
         })?;
         writes.push((
-            SUBJECT_CLAIMS_KEYSPACE.to_string(),
+            SUBJECT_CLAIMS_KEYSPACE,
             ByteView::from(self.subject_key()?.into_bytes()),
             ByteView::from(claims),
         ));
@@ -298,9 +295,9 @@ impl Operation for ResolveOidcOperation {
     fn first(&mut self) -> ResolveTurn {
         let subject_key = ByteView::from(self.subject_key()?.into_bytes());
         Ok(Next::Call(IoCall::Read(vec![
-            (SUBJECT_INDEX_KEYSPACE.to_string(), subject_key),
+            (SUBJECT_INDEX_KEYSPACE, subject_key),
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*self.input.actor.realm_id.as_bytes()),
             ),
         ])))
@@ -508,18 +505,18 @@ mod tests {
         assert_eq!(writes.len(), 7);
         let user_write = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::USER_KEYSPACE)
             .expect("user write is included");
         let stored_user = User::from_bytes(user_write.2.as_ref()).unwrap();
         assert_eq!(stored_user, expected_user);
         assert!(
             writes
                 .iter()
-                .any(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::SYNC_REVISION_KEYSPACE)
+                .any(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::SYNC_REVISION_KEYSPACE)
         );
         let reducer_state_write = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
             .expect("reducer state write is included");
         assert_eq!(reducer_state_write.1, reducer_state_key(&admin_target));
         let reducer_state: AdminDocumentState =
@@ -540,7 +537,7 @@ mod tests {
 
         let outbox_records: Vec<DocumentOutboxRecord> = writes
             .iter()
-            .filter(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE)
+            .filter(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE)
             .map(|(_, _, value)| postcard::from_bytes(value).unwrap())
             .collect();
         assert_eq!(outbox_records.len(), 2);
@@ -575,12 +572,12 @@ mod tests {
         assert!(saw_name);
         assert!(saw_subject);
         assert!(writes.iter().any(|(keyspace, _, value)| {
-            keyspace == SUBJECT_INDEX_KEYSPACE
+            *keyspace == SUBJECT_INDEX_KEYSPACE
                 && value.as_ref() == user_id.to_storage_key().as_slice()
         }));
         let claims = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == SUBJECT_CLAIMS_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == SUBJECT_CLAIMS_KEYSPACE)
             .map(|(_, _, value)| value)
             .expect("subject claims write exists");
         assert_eq!(
@@ -624,12 +621,12 @@ mod tests {
         assert!(
             writes
                 .iter()
-                .any(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+                .any(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::USER_KEYSPACE)
         );
 
         let (revision_key, revision): (_, DocumentChange) = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::SYNC_REVISION_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::SYNC_REVISION_KEYSPACE)
             .map(|(_, key, value)| {
                 (
                     key,
@@ -790,7 +787,7 @@ mod tests {
         let writes = write_call(answer_subject(&mut operation, None));
         let user_write = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::USER_KEYSPACE)
             .unwrap();
         let stored_user = User::from_bytes(user_write.2.as_ref()).unwrap();
         assert_eq!(
@@ -809,7 +806,7 @@ mod tests {
         );
         let state_write = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::DOCUMENT_STATE_KEYSPACE)
             .unwrap();
         let state: AdminDocumentState = postcard::from_bytes(state_write.2.as_ref()).unwrap();
         assert_eq!(state.applied_event_ids.len(), 4);
@@ -828,7 +825,7 @@ mod tests {
         let writes = write_call(answer_subject(&mut bad, None));
         let user_write = writes
             .iter()
-            .find(|(keyspace, _, _)| keyspace == aruna_core::keyspaces::USER_KEYSPACE)
+            .find(|(keyspace, _, _)| *keyspace == aruna_core::keyspaces::USER_KEYSPACE)
             .unwrap();
         let stored_user = User::from_bytes(user_write.2.as_ref()).unwrap();
         assert!(!stored_user.attributes.contains_key(super::EMAIL_ATTRIBUTE));

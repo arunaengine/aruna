@@ -209,10 +209,7 @@ mod tests {
         let (read, replaced) = (b"read".to_vec(), b"replaced".to_vec());
         let digest = Some(*blake3::hash(b"read").as_bytes());
         let row = |key: &[u8], value: &[u8]| {
-            let at = (
-                SYNC_OUTBOX_KEYSPACE.to_string(),
-                ByteView::from(key.to_vec()),
-            );
+            let at = (SYNC_OUTBOX_KEYSPACE, ByteView::from(key.to_vec()));
             (at, Some(ByteView::from(value.to_vec())))
         };
         let known = [row(b"upsert/one", &read), row(b"upsert/two", &replaced)];

@@ -52,17 +52,14 @@ fn bucket(group_id: Ulid) -> BucketInfo {
 }
 
 fn operation(kind: RepositoryConnectorKind, group_id: Ulid) -> WriteRepositoryReference {
-    WriteRepositoryReference::new(
-        kind,
-        scope(),
-        job_scope(),
-        spec(None),
-        bucket(group_id),
-        "key".into(),
-        Ulid::from_bytes([7; 16]),
-        json!({"record_id": "7", "file": {"key": "a.txt", "size": 4}}),
-        Ulid::from_bytes([8; 16]),
-    )
+    let target = ReferenceTarget {
+        bucket: bucket(group_id),
+        key: "key".into(),
+        version_id: Ulid::from_bytes([7; 16]),
+        descriptor: json!({"record_id": "7", "file": {"key": "a.txt", "size": 4}}),
+        operation_id: Ulid::from_bytes([8; 16]),
+    };
+    WriteRepositoryReference::new(kind, scope(), job_scope(), spec(None), target)
 }
 
 fn metadata(size: u64) -> SourceMetadata {

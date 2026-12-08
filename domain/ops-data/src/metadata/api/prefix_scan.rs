@@ -6,7 +6,7 @@ use aruna_core::calls::{IoCall, IoError, IoResult, Next};
 use aruna_core::effects::{Effect, IterStart, StorageEffect};
 use aruna_core::errors::StorageError;
 use aruna_core::operation::Operation;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use thiserror::Error;
 
 /// Storage rows read per scan page.
@@ -37,7 +37,7 @@ impl From<IoError> for PrefixScanError {
 /// `limit` rows are seen: the result keeps `limit` rows and marks the scan as cut.
 #[derive(Debug, PartialEq)]
 pub struct PrefixScanOperation {
-    key_space: String,
+    key_space: KeySpace,
     prefix: Key,
     from: Option<Key>,
     limit: usize,
@@ -45,9 +45,13 @@ pub struct PrefixScanOperation {
 }
 
 impl PrefixScanOperation {
-    pub(super) fn new(key_space: &str, (prefix, from): (Key, Option<Key>), limit: usize) -> Self {
+    pub(super) fn new(
+        key_space: KeySpace,
+        (prefix, from): (Key, Option<Key>),
+        limit: usize,
+    ) -> Self {
         Self {
-            key_space: key_space.to_string(),
+            key_space,
             prefix,
             from,
             limit,
@@ -61,7 +65,7 @@ impl PrefixScanOperation {
 
     fn page(&self, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: self.key_space.clone(),
+            space: self.key_space,
             prefix: self.prefix.clone(),
             after,
             limit: self.page_limit(),
@@ -80,7 +84,7 @@ impl Operation for PrefixScanOperation {
         // A page call only continues after a key; starting at one needs the iteration effect.
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
             StorageEffect::Iter {
-                key_space: self.key_space.clone(),
+                key_space: self.key_space,
                 prefix: Some(self.prefix.clone()),
                 start: Some(IterStart::At(from)),
                 limit: self.page_limit(),
@@ -125,7 +129,7 @@ mod call_tests {
 
     fn page_call(after: Option<Key>, limit: usize) -> Result<Next<ScannedRows>, PrefixScanError> {
         Ok(Next::Call(IoCall::Page {
-            space: SPACE.to_string(),
+            space: SPACE,
             prefix: prefix(),
             after,
             limit,
@@ -147,7 +151,7 @@ mod call_tests {
         // The scan starts at `from`, follows the cursor and asks only for what the limit allows.
         let mut operation = PrefixScanOperation::new(SPACE, (prefix(), Some(key(1))), 5);
         let start = StorageEffect::Iter {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             prefix: Some(prefix()),
             start: Some(IterStart::At(key(1))),
             limit: 6,

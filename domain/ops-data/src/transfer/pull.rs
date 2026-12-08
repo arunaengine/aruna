@@ -875,7 +875,7 @@ impl Operation for ReleaseClaimOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let key = Key::from(self.claim.clone());
-        let row = (FILL_CLAIM_KEYSPACE.to_string(), key);
+        let row = (FILL_CLAIM_KEYSPACE, key);
         Ok(Next::Call(outside_call(IoCall::Delete(vec![row]))))
     }
 

@@ -70,7 +70,7 @@ pub fn create_record_matches(
 
 fn pending_scan(document_id: Ulid) -> IoCall {
     IoCall::Page {
-        space: PENDING_PROJECTION_KEYSPACE.to_string(),
+        space: PENDING_PROJECTION_KEYSPACE,
         prefix: Key::from(document_id.to_bytes().to_vec()),
         after: None,
         limit: 1,
@@ -103,11 +103,11 @@ impl Operation for CreateRowsOperation {
     fn first(&mut self) -> Result<Next<Option<CreateRows>>, IoError> {
         Ok(Next::Call(IoCall::Read(vec![
             (
-                DOCUMENT_INDEX_KEYSPACE.to_string(),
+                DOCUMENT_INDEX_KEYSPACE,
                 metadata_document_key(self.document_id),
             ),
             (
-                CREATE_ACCEPTANCE_KEYSPACE.to_string(),
+                CREATE_ACCEPTANCE_KEYSPACE,
                 create_acceptance_key(self.document_id),
             ),
         ])))

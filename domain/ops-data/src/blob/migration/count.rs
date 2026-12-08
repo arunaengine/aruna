@@ -224,8 +224,8 @@ impl Operation for StartCountOperation {
         self.record.run = Some(self.record.run.unwrap_or_else(|| self.ids.mint(started)));
         let key = count_key(&self.bucket);
         Ok(Next::Call(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (COVERAGE_COUNT_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (COVERAGE_COUNT_KEYSPACE, key),
         ])))
     }
 
@@ -260,16 +260,8 @@ impl Operation for StartCountOperation {
         let value = self.record.to_bytes()?;
         self.written = true;
         Ok(Next::Call(IoCall::Write(vec![
-            (
-                COVERAGE_COUNT_KEYSPACE.to_string(),
-                key.clone(),
-                value.into(),
-            ),
-            (
-                COUNT_QUEUE_KEYSPACE.to_string(),
-                key,
-                Vec::<u8>::new().into(),
-            ),
+            (COVERAGE_COUNT_KEYSPACE, key.clone(), value.into()),
+            (COUNT_QUEUE_KEYSPACE, key, Vec::<u8>::new().into()),
         ])))
     }
 }
@@ -384,7 +376,7 @@ impl Operation for ProcessCountsOperation {
 
     fn first(&mut self) -> CountsTurn {
         Ok(Next::Call(IoCall::Page {
-            space: COUNT_QUEUE_KEYSPACE.to_string(),
+            space: COUNT_QUEUE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: BUCKET_PAGE,
@@ -544,7 +536,7 @@ impl Operation for StoreCountOperation {
                 }
                 self.step = StoreStep::Written;
                 let value = self.record.to_bytes()?.into();
-                let row = (COVERAGE_COUNT_KEYSPACE.to_string(), self.key.clone(), value);
+                let row = (COVERAGE_COUNT_KEYSPACE, self.key.clone(), value);
                 Ok(Next::Call(IoCall::Write(vec![row])))
             }
             StoreStep::Written => {
@@ -553,7 +545,7 @@ impl Operation for StoreCountOperation {
                     return Ok(Next::Done(()));
                 }
                 self.step = StoreStep::Left;
-                let row = (COUNT_QUEUE_KEYSPACE.to_string(), self.key.clone());
+                let row = (COUNT_QUEUE_KEYSPACE, self.key.clone());
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
             StoreStep::Left => {

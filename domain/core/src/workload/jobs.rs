@@ -871,7 +871,10 @@ impl ProgressReporter {
 }
 
 /// Most outcomes are small; boxing the result payload would touch every job, so it stays inline.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "most outcomes are small; boxing the result payload would touch every job"
+)]
 #[derive(Debug, PartialEq)]
 pub enum JobRunOutcome {
     Succeeded(JobResultPayload),

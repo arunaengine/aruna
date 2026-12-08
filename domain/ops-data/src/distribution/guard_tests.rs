@@ -291,7 +291,7 @@ async fn fenced_coordinator_refuses() {
         uploads_open: false,
     });
     let write = StorageEffect::Write {
-        key_space: DISTRIBUTION_FENCE_KEYSPACE.to_string(),
+        key_space: DISTRIBUTION_FENCE_KEYSPACE,
         key: LocalFence::key(snapshot.set_id()).into(),
         value: fence.to_bytes().unwrap().into(),
         txn_id: None,

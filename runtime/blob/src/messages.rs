@@ -11,7 +11,10 @@ use aruna_p2p::streams::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a wire message; boxing its large variant would allocate for every message"
+)]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum MessageType {
     BaoTreeInfo {

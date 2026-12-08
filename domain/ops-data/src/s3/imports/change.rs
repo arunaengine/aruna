@@ -95,29 +95,20 @@ impl ChangeImportOperation {
         }
         let mut reads = vec![
             (
-                COMPRESSION_MIGRATION_KEYSPACE.to_string(),
+                COMPRESSION_MIGRATION_KEYSPACE,
                 record.bucket.as_bytes().to_vec().into(),
             ),
+            (IMPORT_PATTERN_KEYSPACE, object_prefix(record.import_id)),
+            (STORAGE_BACKEND_KEYSPACE, backend_key(record.backend_id)),
+            (S3_BUCKET_KEYSPACE, record.bucket.as_bytes().to_vec().into()),
             (
-                IMPORT_PATTERN_KEYSPACE.to_string(),
-                object_prefix(record.import_id),
-            ),
-            (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(record.backend_id),
-            ),
-            (
-                S3_BUCKET_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 record.bucket.as_bytes().to_vec().into(),
             ),
-            (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
-                record.bucket.as_bytes().to_vec().into(),
-            ),
-            (IMPORT_DISCOVERY_KEYSPACE.to_string(), record.key()),
+            (IMPORT_DISCOVERY_KEYSPACE, record.key()),
         ];
         if let Some(last_job) = record.last_job {
-            reads.push((JOB_KEYSPACE.to_string(), job_record_key(last_job)));
+            reads.push((JOB_KEYSPACE, job_record_key(last_job)));
         }
         self.changed = Some((record, before.write_pattern));
         self.state = ChangeState::Run;
@@ -190,9 +181,9 @@ impl ChangeImportOperation {
     fn write(&mut self, record: BackendImport, earlier: Option<(Key, Value)>) -> Step {
         let value = record.to_bytes()?.into();
         self.state = ChangeState::Write;
-        let mut writes = vec![(BACKEND_IMPORT_KEYSPACE.to_string(), record.key(), value)];
+        let mut writes = vec![(BACKEND_IMPORT_KEYSPACE, record.key(), value)];
         if let Some((patterns, earlier)) = earlier {
-            writes.push((IMPORT_PATTERN_KEYSPACE.to_string(), patterns, earlier));
+            writes.push((IMPORT_PATTERN_KEYSPACE, patterns, earlier));
         }
         self.output = Some(record);
         Ok(Next::Call(IoCall::Write(writes)))
@@ -216,7 +207,7 @@ impl Operation for ChangeImportOperation {
         }
         let key = import_key(self.group_id, self.import_id);
         let reads = vec![
-            (BACKEND_IMPORT_KEYSPACE.to_string(), key),
+            (BACKEND_IMPORT_KEYSPACE, key),
             group_fence_key(self.group_id),
         ];
         Ok(Next::Call(IoCall::Read(reads)))
@@ -320,7 +311,7 @@ mod tests {
         (operation, turn)
     }
 
-    fn writes(turn: &Step) -> &[(String, Key, Value)] {
+    fn writes(turn: &Step) -> &[(&'static str, Key, Value)] {
         match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes,
             other => panic!("expected the rule write, got {other:?}"),
@@ -340,7 +331,7 @@ mod tests {
             panic!("expected two writes, got {writes:?}")
         };
         assert_eq!(
-            (space.as_str(), key),
+            (*space, key),
             (
                 IMPORT_PATTERN_KEYSPACE,
                 &object_prefix(Ulid::from_parts(2, 2))
@@ -403,7 +394,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Read(reads))) = turn else {
             panic!("expected the checks, got {turn:?}")
         };
-        let spaces: Vec<&str> = reads.iter().map(|(space, _)| space.as_str()).collect();
+        let spaces: Vec<&str> = reads.iter().map(|(space, _)| *space).collect();
         let mut expected = vec![
             COMPRESSION_MIGRATION_KEYSPACE,
             IMPORT_PATTERN_KEYSPACE,

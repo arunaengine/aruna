@@ -265,7 +265,10 @@ struct ResolvedObject {
     answered_by: Option<aruna_core::id::NodeId>,
 }
 
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the found object would allocate on every resolve"
+)]
 enum ResolveOutcome {
     Found(ResolvedObject),
     Denied,

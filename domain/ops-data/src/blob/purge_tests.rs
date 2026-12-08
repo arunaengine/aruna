@@ -261,10 +261,7 @@ async fn plans_until_ended() {
     assert_eq!(works().await.len(), 1);
     let claim = aruna_core::structs::storage::backend_import::claim_key(&versioned, "p1").unwrap();
     let claimed = |context: &DriverContext| {
-        let read = vec![(
-            aruna_core::keyspaces::DELETE_CLAIM_KEYSPACE.to_string(),
-            claim.clone(),
-        )];
+        let read = vec![(aruna_core::keyspaces::DELETE_CLAIM_KEYSPACE, claim.clone())];
         let context = context.clone();
         async move {
             let read = aruna_core::effects::StorageEffect::BatchRead {
@@ -283,7 +280,7 @@ async fn plans_until_ended() {
     };
     assert!(!claimed(&context).await);
     let delete = aruna_core::effects::StorageEffect::Delete {
-        key_space: aruna_core::keyspaces::JOB_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::JOB_KEYSPACE,
         key: aruna_core::structs::execution::job::local::job_record_key(record.job_id),
         txn_id: None,
     };

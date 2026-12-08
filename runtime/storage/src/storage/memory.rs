@@ -68,7 +68,7 @@ type Versions = Vec<Version>;
 /// Changed rows of one keyspace; `None` deletes the row.
 type Rows = BTreeMap<ByteView, Option<ByteView>>;
 /// Changed rows per keyspace, applied as one commit.
-type Changes = BTreeMap<String, Rows>;
+type Changes = BTreeMap<&'static str, Rows>;
 type Bounds = (Bound<ByteView>, Bound<ByteView>);
 type PageResult = (Vec<(ByteView, ByteView)>, Option<ByteView>);
 type RowResult = Result<(ByteView, ByteView), StorageError>;
@@ -126,7 +126,7 @@ struct WriteTxn {
     snapshot: u64,
     changes: Changes,
     /// Keys and ranges read, which conflict with any later commit that changed them.
-    reads: Vec<(String, Bounds)>,
+    reads: Vec<(&'static str, Bounds)>,
 }
 
 impl Txn {
@@ -147,11 +147,11 @@ struct State {
     /// Open write transactions that wrote or deleted realm config rows.
     config_txns: HashSet<Ulid>,
     /// Keyspaces whose committed usage deltas also go to their rebuild rows.
-    usage_shadow: HashSet<String>,
+    usage_shadow: HashSet<&'static str>,
     /// Snapshots of usage rebuilds, which read source rows as the rebuild began.
     usage_views: HashSet<Ulid>,
     /// Source rows each open write transaction changed, for their kept values at commit.
-    txn_rows: HashMap<Ulid, Vec<(String, ByteView)>>,
+    txn_rows: HashMap<Ulid, Vec<(&'static str, ByteView)>>,
     cache: CacheWriter,
     cleanup: Arc<Mutex<BTreeMap<Ulid, CleanupEntry>>>,
     metrics: Arc<StorageMetrics>,
@@ -193,7 +193,7 @@ impl State {
                 key,
                 txn_id,
             } => self
-                .read(txn_id, &key_space, &key)
+                .read(txn_id, key_space, &key)
                 .map(|value| StorageEvent::ReadResult { key, value }),
             StorageEffect::BatchRead { reads, txn_id } => self.batch_read(reads, txn_id),
             StorageEffect::Write {
@@ -242,7 +242,7 @@ impl State {
                 start,
                 limit,
                 txn_id,
-            } => return page_event(self.iterate(&key_space, prefix, start, limit, txn_id)),
+            } => return page_event(self.iterate(key_space, prefix, start, limit, txn_id)),
             StorageEffect::IterRange {
                 key_space,
                 start,
@@ -252,14 +252,14 @@ impl State {
                 txn_id,
             } => {
                 let range = (&start, &end);
-                let page = self.iterate_range(&key_space, range, (limit, max_bytes), txn_id);
+                let page = self.iterate_range(key_space, range, (limit, max_bytes), txn_id);
                 return page_event(page);
             }
             StorageEffect::Last {
                 key_space,
                 prefix,
                 txn_id,
-            } => self.last(&key_space, prefix, txn_id),
+            } => self.last(key_space, prefix, txn_id),
             // The handle runs vault and realm key effects before anything is dispatched.
             StorageEffect::VaultWrite { .. }
             | StorageEffect::VaultRead { .. }
@@ -270,7 +270,7 @@ impl State {
                 return self.begin_rebuild(key_space);
             }
             StorageEffect::FinishUsageRebuild { key_space } => self
-                .finish_rebuild(&key_space)
+                .finish_rebuild(key_space)
                 .map(|entries| StorageEvent::BatchWriteResult { entries }),
         };
         result.unwrap_or_else(|error| StorageEvent::Error { error })
@@ -319,7 +319,7 @@ impl State {
     fn mark(
         &mut self,
         txn_id: Option<Ulid>,
-        key_space: &str,
+        key_space: &'static str,
         bounds: &Bounds,
     ) -> Result<u64, StorageError> {
         match txn_id.map(|txn_id| self.txns.get_mut(&txn_id)) {
@@ -327,7 +327,7 @@ impl State {
             Some(None) => Err(StorageError::TransactionNotFound),
             Some(Some(Txn::Read(snapshot))) => Ok(*snapshot),
             Some(Some(Txn::Write(txn))) => {
-                txn.reads.push((key_space.to_string(), bounds.clone()));
+                txn.reads.push((key_space, bounds.clone()));
                 Ok(txn.snapshot)
             }
         }
@@ -356,7 +356,7 @@ impl State {
     fn read(
         &mut self,
         txn_id: Option<Ulid>,
-        key_space: &str,
+        key_space: &'static str,
         key: &ByteView,
     ) -> Result<Option<ByteView>, StorageError> {
         if let Some(snapshot) = self.view(txn_id) {
@@ -372,13 +372,13 @@ impl State {
 
     fn batch_read(
         &mut self,
-        reads: Vec<(String, ByteView)>,
+        reads: Vec<(&'static str, ByteView)>,
         txn_id: Option<Ulid>,
     ) -> Result<StorageEvent, StorageError> {
         self.find(txn_id)?;
         let mut values = Vec::with_capacity(reads.len());
         for (key_space, key) in reads {
-            let value = self.read(txn_id, &key_space, &key)?;
+            let value = self.read(txn_id, key_space, &key)?;
             values.push((key, value));
         }
         Ok(StorageEvent::BatchReadResult { values })
@@ -387,11 +387,11 @@ impl State {
     /// Writes or deletes rows in `txn_id`, or commits them at once without one.
     fn change(
         &mut self,
-        rows: Vec<(String, ByteView, Option<ByteView>)>,
+        rows: Vec<(&'static str, ByteView, Option<ByteView>)>,
         txn_id: Option<Ulid>,
-    ) -> Result<Vec<(String, ByteView)>, StorageError> {
+    ) -> Result<Vec<(&'static str, ByteView)>, StorageError> {
         let entries: Vec<_> = (rows.iter())
-            .map(|(key_space, key, _)| (key_space.clone(), key.clone()))
+            .map(|(key_space, key, _)| (*key_space, key.clone()))
             .collect();
         let changes = match txn_id {
             Some(txn_id) => match self.txns.get_mut(&txn_id) {
@@ -403,9 +403,7 @@ impl State {
         for (key_space, key, value) in rows {
             changes.entry(key_space).or_default().insert(key, value);
         }
-        let noted = entries
-            .iter()
-            .map(|(key_space, key)| (key_space.as_str(), key));
+        let noted = entries.iter().map(|(key_space, key)| (*key_space, key));
         match txn_id {
             Some(txn_id) => self.note_rows(txn_id, noted),
             None => {
@@ -419,7 +417,7 @@ impl State {
 
     fn pend(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         changes: Vec<(ByteView, super::transactions::CounterChange)>,
         txn_id: Ulid,
     ) -> StorageEvent {
@@ -432,7 +430,7 @@ impl State {
 
     fn iterate(
         &mut self,
-        key_space: &str,
+        key_space: &'static str,
         prefix: Option<ByteView>,
         start: Option<IterStart>,
         limit: usize,
@@ -462,7 +460,7 @@ impl State {
 
     fn iterate_range(
         &mut self,
-        key_space: &str,
+        key_space: &'static str,
         (start, end): (&IterStart, &IterEnd),
         budget: (usize, usize),
         txn_id: Option<Ulid>,
@@ -485,7 +483,7 @@ impl State {
 
     fn last(
         &mut self,
-        key_space: &str,
+        key_space: &'static str,
         prefix: Option<ByteView>,
         txn_id: Option<Ulid>,
     ) -> Result<StorageEvent, StorageError> {
@@ -561,9 +559,7 @@ impl State {
                 return StorageEvent::Error { error };
             }
         };
-        let rows = rows
-            .iter()
-            .map(|(key_space, key)| (key_space.as_str(), key));
+        let rows = rows.iter().map(|(key_space, key)| (*key_space, key));
         self.keep_preimages(&mut txn.changes, rows);
         if let Err(error) = self.stage_usage(txn_id, &mut txn.changes) {
             // Unlike an unknown commit, a confirmed rollback lets the caller undo work.
@@ -599,7 +595,7 @@ impl State {
         shadow_copies(&self.usage_shadow, &mut pending)?;
         let latest = self.rows.sequence;
         for ((key_space, key), change) in pending {
-            let stored = self.rows.get(&key_space, &key, latest);
+            let stored = self.rows.get(key_space, &key, latest);
             let value = counter_row(&key, stored.as_deref(), change)?;
             let rows = changes.entry(key_space).or_default();
             rows.insert(key, Some(ByteView::from(value)));
@@ -611,7 +607,7 @@ impl State {
     fn keep_preimages<'a>(
         &self,
         changes: &mut Changes,
-        rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
+        rows: impl IntoIterator<Item = (&'static str, &'a ByteView)>,
     ) {
         if self.usage_shadow.is_empty() {
             return;
@@ -623,7 +619,7 @@ impl State {
                 continue;
             }
             let value = self.rows.get(key_space, key, latest);
-            let kept = changes.entry(USAGE_PREIMAGE_KEYSPACE.to_string());
+            let kept = changes.entry(USAGE_PREIMAGE_KEYSPACE);
             kept.or_default()
                 .insert(row, Some(kept_row(value.as_deref())));
         }
@@ -632,12 +628,10 @@ impl State {
     fn note_rows<'a>(
         &mut self,
         txn_id: Ulid,
-        rows: impl IntoIterator<Item = (&'a str, &'a ByteView)>,
+        rows: impl IntoIterator<Item = (&'static str, &'a ByteView)>,
     ) {
         let rows = rows.into_iter().filter(|(space, _)| is_source(space));
-        let mut noted = rows
-            .map(|(space, key)| (space.to_string(), key.clone()))
-            .peekable();
+        let mut noted = rows.map(|(space, key)| (space, key.clone())).peekable();
         if noted.peek().is_some() {
             self.txn_rows.entry(txn_id).or_default().extend(noted);
         }
@@ -692,11 +686,11 @@ impl State {
         merge_kept(key_space, page, kept, limit)
     }
 
-    fn begin_rebuild(&mut self, key_space: String) -> StorageEvent {
+    fn begin_rebuild(&mut self, key_space: &'static str) -> StorageEvent {
         if !self.usage_shadow.contains(&key_space) {
             let floor = self.floor();
             self.rows.clear(USAGE_PREIMAGE_KEYSPACE, floor);
-            if let Err(error) = self.clear_rebuild(&key_space) {
+            if let Err(error) = self.clear_rebuild(key_space) {
                 return StorageEvent::Error { error };
             }
             self.usage_shadow.insert(key_space);
@@ -709,7 +703,7 @@ impl State {
     }
 
     /// Deletes old rebuild rows and writes the seed rows of a new generation in one commit.
-    fn clear_rebuild(&mut self, key_space: &str) -> Result<(), StorageError> {
+    fn clear_rebuild(&mut self, key_space: &'static str) -> Result<(), StorageError> {
         let prefix = ByteView::from(USAGE_SHADOW_PREFIX);
         let latest = self.rows.sequence;
         let mut rows = Rows::new();
@@ -722,11 +716,14 @@ impl State {
         for (row, value) in rebuild_seed()? {
             rows.insert(row, Some(value));
         }
-        self.commit_rows(Changes::from([(key_space.to_string(), rows)]));
+        self.commit_rows(Changes::from([(key_space, rows)]));
         Ok(())
     }
 
-    fn finish_rebuild(&mut self, key_space: &str) -> Result<Vec<(String, ByteView)>, StorageError> {
+    fn finish_rebuild(
+        &mut self,
+        key_space: &'static str,
+    ) -> Result<Vec<(&'static str, ByteView)>, StorageError> {
         if !self.usage_shadow.contains(key_space) {
             let message = "no usage rebuild is running".to_string();
             return Err(StorageError::WriteError(message));
@@ -742,11 +739,11 @@ impl State {
     /// Replaces every live counter row by its rebuild row in one commit.
     fn replace_counters(
         &mut self,
-        key_space: &str,
-    ) -> Result<Vec<(String, ByteView)>, StorageError> {
+        key_space: &'static str,
+    ) -> Result<Vec<(&'static str, ByteView)>, StorageError> {
         let latest = self.rows.sequence;
         let (mut changes, mut entries, mut groups) = (Changes::new(), Vec::new(), BTreeSet::new());
-        let swapped = changes.entry(key_space.to_string()).or_default();
+        let swapped = changes.entry(key_space).or_default();
         for row in (self.rows).scan(key_space, latest, None, &(Unbounded, Unbounded), false) {
             let (key, value) = row?;
             let shadow = usage_shadow_key(key.as_ref());
@@ -755,7 +752,7 @@ impl State {
             groups.extend(swap.group);
             if let Some((live, live_value)) = swap.live {
                 swapped.insert(live.clone(), Some(live_value));
-                entries.push((key_space.to_string(), live));
+                entries.push((key_space, live));
             }
             if swap.remove {
                 swapped.insert(key, None);
@@ -763,7 +760,7 @@ impl State {
         }
         // Corrected group counters may undercut replica shares published from the old ones.
         let generation = ByteView::from(Ulid::generate().to_bytes().to_vec());
-        let stats = changes.entry(NODE_STATS_KEYSPACE.to_string()).or_default();
+        let stats = changes.entry(NODE_STATS_KEYSPACE).or_default();
         for group in groups {
             stats.insert(
                 ByteView::from(dirty_share_key(group)),
@@ -774,10 +771,7 @@ impl State {
             ByteView::from(USAGE_COMPLETE_KEY),
             Some(ByteView::from(&[][..])),
         );
-        changes
-            .entry(key_space.to_string())
-            .or_default()
-            .extend([complete]);
+        changes.entry(key_space).or_default().extend([complete]);
         changes.retain(|_, rows| !rows.is_empty());
         self.commit_rows(changes);
         Ok(entries)
@@ -845,7 +839,7 @@ impl State {
 /// Committed rows with their versions; a snapshot reads the newest version up to its sequence.
 #[derive(Default)]
 struct Committed {
-    spaces: HashMap<String, BTreeMap<ByteView, Versions>>,
+    spaces: HashMap<&'static str, BTreeMap<ByteView, Versions>>,
     /// The sequence of the last commit.
     sequence: u64,
 }
@@ -1069,9 +1063,8 @@ mod tests {
     fn clear_prunes_closed() {
         let key = |text: &str| ByteView::from(text.as_bytes());
         let mut rows = Committed::default();
-        let write = |k: &str, v: &str| {
-            Changes::from([(SPACE.to_string(), Rows::from([(key(k), Some(key(v)))]))])
-        };
+        let write =
+            |k: &str, v: &str| Changes::from([(SPACE, Rows::from([(key(k), Some(key(v)))]))]);
         rows.apply(write("a", "1"), 1);
         rows.clear(SPACE, 1);
         let all = (Unbounded, Unbounded);
@@ -1100,8 +1093,7 @@ mod tests {
         assert!(!ordered(&(Included(key("c")), Excluded(key("b")))));
         assert!(ordered(&(Included(key("b")), Included(key("b")))));
         let mut rows = Committed::default();
-        let changes =
-            Changes::from([(SPACE.to_string(), Rows::from([(key("b"), Some(key("v")))]))]);
+        let changes = Changes::from([(SPACE, Rows::from([(key("b"), Some(key("v")))]))]);
         rows.apply(changes, u64::MAX);
         let bounds = (Excluded(key("b")), Excluded(key("b")));
         assert_eq!(rows.scan(SPACE, 1, None, &bounds, false).count(), 0);

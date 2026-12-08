@@ -120,20 +120,20 @@ impl RevokeTokensOperation {
                     TokenKind::S3Credential => USER_ACCESS_KEYSPACE,
                     _ => S3_SESSION_KEYSPACE,
                 };
-                IoCall::Read(vec![(key_space.to_string(), id.as_bytes().into())])
+                IoCall::Read(vec![(key_space, id.as_bytes().into())])
             }
             RevokeTarget::Member { user, .. } => IoCall::Read(vec![
-                (USER_KEYSPACE.to_string(), user.to_bytes().into()),
+                (USER_KEYSPACE, user.to_bytes().into()),
                 (
-                    ACCESS_OWNER_KEYSPACE.to_string(),
+                    ACCESS_OWNER_KEYSPACE,
                     crate::s3::access::index::owner_key(*user),
                 ),
                 (
-                    SESSION_OWNER_KEYSPACE.to_string(),
+                    SESSION_OWNER_KEYSPACE,
                     crate::s3::session::owner_key(*user, group_id),
                 ),
                 (
-                    USER_OWNER_KEYSPACE.to_string(),
+                    USER_OWNER_KEYSPACE,
                     aruna_ops_identity::session::index::owner_key(*user),
                 ),
             ]),
@@ -166,7 +166,7 @@ impl RevokeTokensOperation {
             }
             false => Default::default(),
         };
-        let mut reads: Vec<(String, Key)> = Vec::new();
+        let mut reads: Vec<(&'static str, Key)> = Vec::new();
         let records = [
             (TokenKind::S3Credential, USER_ACCESS_KEYSPACE, credentials),
             (TokenKind::S3Session, S3_SESSION_KEYSPACE, s3_sessions),
@@ -174,7 +174,7 @@ impl RevokeTokensOperation {
         ];
         for (kind, key_space, ids) in records {
             for id in ids {
-                reads.push((key_space.to_string(), id.as_bytes().into()));
+                reads.push((key_space, id.as_bytes().into()));
                 self.kinds.push((kind, id));
             }
         }

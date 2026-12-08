@@ -41,7 +41,7 @@ pub fn provenance_prefix(group_id: GroupId, namespace: &str) -> Key {
 
 pub fn read_source_effect(group_id: GroupId, source_id: Ulid, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: HARVEST_SOURCE_KEYSPACE.to_string(),
+        key_space: HARVEST_SOURCE_KEYSPACE,
         key: source_key(group_id, source_id),
         txn_id,
     })
@@ -52,7 +52,7 @@ pub fn write_source_effect(
     txn_id: Option<TxnId>,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: HARVEST_SOURCE_KEYSPACE.to_string(),
+        key_space: HARVEST_SOURCE_KEYSPACE,
         key: source_key(record.group_id, record.source_id),
         value: record.to_bytes()?.into(),
         txn_id,
@@ -66,7 +66,7 @@ pub fn read_provenance_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: HARVEST_PROVENANCE_KEYSPACE.to_string(),
+        key_space: HARVEST_PROVENANCE_KEYSPACE,
         key: provenance_key(group_id, namespace, source_record_id),
         txn_id,
     })
@@ -77,7 +77,7 @@ pub fn write_provenance_effect(
     txn_id: Option<TxnId>,
 ) -> Result<Effect, ConversionError> {
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: HARVEST_PROVENANCE_KEYSPACE.to_string(),
+        key_space: HARVEST_PROVENANCE_KEYSPACE,
         key: provenance_key(record.group_id, &record.namespace, &record.source_record_id),
         value: record.to_bytes()?.into(),
         txn_id,

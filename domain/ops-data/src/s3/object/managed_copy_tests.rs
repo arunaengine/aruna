@@ -113,7 +113,7 @@ async fn read_copy(context: &DriverContext, version_id: Ulid) -> Option<ManagedC
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: MANAGED_COPY_KEYSPACE.to_string(),
+            key_space: MANAGED_COPY_KEYSPACE,
             key: key.to_bytes().expect("key encodes").into(),
             txn_id: None,
         })
@@ -143,7 +143,7 @@ async fn read_version(context: &DriverContext, version_id: Ulid) -> Option<BlobV
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: version_key(version_id)
                 .to_bytes()
                 .expect("key encodes")
@@ -295,7 +295,7 @@ async fn seed_subject(context: &DriverContext, node_id: NodeId, blocked: bool) {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_SUBJECT_KEYSPACE.to_string(),
+            key_space: NODE_SUBJECT_KEYSPACE,
             key: NODE_SUBJECT_KEY.to_vec().into(),
             value: record.to_bytes().expect("record encodes").into(),
             txn_id: None,
@@ -316,7 +316,7 @@ async fn govern_version(context: &DriverContext, version_id: Ulid) {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: version_key(version_id)
                 .to_bytes()
                 .expect("key encodes")
@@ -333,7 +333,7 @@ async fn govern_version(context: &DriverContext, version_id: Ulid) {
         let _ = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: MANAGED_COPY_KEYSPACE.to_string(),
+                key_space: MANAGED_COPY_KEYSPACE,
                 key: record.key().to_bytes().expect("key encodes").into(),
                 value: record.to_bytes().expect("record encodes").into(),
                 txn_id: None,
@@ -347,7 +347,7 @@ async fn delete_copy(context: &DriverContext, version_id: Ulid) {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: MANAGED_COPY_KEYSPACE.to_string(),
+            key_space: MANAGED_COPY_KEYSPACE,
             key: key.to_bytes().expect("key encodes").into(),
             txn_id: None,
         })
@@ -521,7 +521,7 @@ async fn quarantine_blocks_read() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: MANAGED_COPY_KEYSPACE.to_string(),
+            key_space: MANAGED_COPY_KEYSPACE,
             key: record.key().to_bytes().expect("key encodes").into(),
             value: record.to_bytes().expect("record encodes").into(),
             txn_id: None,

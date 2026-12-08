@@ -22,6 +22,7 @@ use aruna_ops_data::metadata::api::read_types::{
 use aruna_ops_data::metadata::api::realm_search::search_metadata;
 use aruna_ops_data::metadata::api::references::ReferencesOperation;
 use aruna_ops_data::metadata::api::search_types::MetadataSearchRequest;
+use aruna_ops_data::metadata::forward::authorized_create::DocumentCreate;
 use aruna_ops_data::metadata::forward::routed::export::RoutedExportOperation;
 use aruna_ops_data::metadata::forward::routed::update::{DocumentUpdate, RouteUpdateOperation};
 use aruna_ops_data::metadata::forward::routed::write::RouteDeleteOperation;
@@ -648,11 +649,13 @@ impl McpServer {
             &auth,
             extras,
             request_bearer(parts),
-            group_id,
-            input.path,
-            input.public.unwrap_or(false),
-            CreateDocumentPayload::RoCrate { jsonld },
-            None,
+            DocumentCreate {
+                group_id,
+                path: input.path,
+                public: input.public.unwrap_or(false),
+                payload: CreateDocumentPayload::RoCrate { jsonld },
+                commit_message: None,
+            },
         )
         .await
         .map_err(|error| match error {
@@ -1588,13 +1591,16 @@ mod authorization_tests {
             &fixture.auth,
             crate::mcp::empty_extras("seed"),
             None,
-            fixture.group_id,
-            path.to_string(),
-            public,
-            CreateDocumentPayload::RoCrate {
-                jsonld: serde_json::to_string(&draft_crate("MCP authorization fixture")).unwrap(),
+            DocumentCreate {
+                group_id: fixture.group_id,
+                path: path.to_string(),
+                public,
+                payload: CreateDocumentPayload::RoCrate {
+                    jsonld: serde_json::to_string(&draft_crate("MCP authorization fixture"))
+                        .unwrap(),
+                },
+                commit_message: None,
             },
-            None,
         )
         .await
         .expect("owner can seed a private document");

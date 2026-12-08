@@ -45,7 +45,7 @@ async fn tombstone_blocks_apply() {
     let bytes = postcard::to_allocvec(&tombstone).expect("tombstone serializes");
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+            key_space: GRAPH_LIFECYCLE_KEYSPACE,
             key: graph_lifecycle_key(&record.graph_iri),
             value: ByteView::from(bytes),
             txn_id: None,

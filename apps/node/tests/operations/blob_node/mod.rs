@@ -168,12 +168,12 @@ pub async fn put(context: &TestContext, key: &str, bytes: &[u8]) -> Ulid {
     drive(operation, &context.driver).await.unwrap().version_id
 }
 
-pub async fn read(context: &TestContext, keyspace: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+pub async fn read(context: &TestContext, keyspace: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let event = context
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: key.into(),
             txn_id: None,
         })
@@ -184,12 +184,12 @@ pub async fn read(context: &TestContext, keyspace: &str, key: Vec<u8>) -> Option
     value.map(|value| value.to_vec())
 }
 
-pub async fn write(context: &TestContext, keyspace: &str, key: &str, value: &[u8]) {
+pub async fn write(context: &TestContext, keyspace: &'static str, key: &str, value: &[u8]) {
     let event = context
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: key.as_bytes().to_vec().into(),
             value: value.to_vec().into(),
             txn_id: None,
@@ -266,13 +266,13 @@ pub async fn seed_config(storage: &StorageHandle, actor: &Actor) -> TestResult<(
 /// Writes one row and fails on any answer other than a write result.
 pub async fn write_value(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: Vec<u8>,
     value: Vec<u8>,
 ) -> TestResult<()> {
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,

@@ -62,7 +62,7 @@ impl Operation for PruneCommitOperation {
     fn first(&mut self) -> Result<Next<bool>, IoError> {
         match self.guard {
             Some((family, _)) => {
-                let slot = (FAMILY_PRUNE_KEYSPACE.to_string(), prune_slot_key(&family));
+                let slot = (FAMILY_PRUNE_KEYSPACE, prune_slot_key(&family));
                 Ok(Next::Call(IoCall::Read(vec![slot])))
             }
             None => Ok(self.apply()),

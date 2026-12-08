@@ -463,11 +463,11 @@ impl Operation for FiringCommitOperation {
     fn first(&mut self) -> Result<Next<FiringCommitResult>, AutomationError> {
         self.step = TxStep::Read;
         let mut reads = vec![(
-            AUTOMATION_RUNS_KEYSPACE.to_string(),
+            AUTOMATION_RUNS_KEYSPACE,
             firing_key(self.auto_id, self.firing_id),
         )];
         if matches!(self.delta, FiringDelta::Resume) {
-            reads.push((AUTOMATIONS_KEYSPACE.to_string(), record_key(self.auto_id)));
+            reads.push((AUTOMATIONS_KEYSPACE, record_key(self.auto_id)));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -571,17 +571,14 @@ impl FiringCommitOperation {
             writes.push(firing_row(&out.firing)?);
             if !terminal {
                 writes.push((
-                    AUTOMATION_RUNS_KEYSPACE.to_string(),
+                    AUTOMATION_RUNS_KEYSPACE,
                     active_key(out.firing.firing_id),
                     ByteView::from(out.firing.automation_id.to_bytes().to_vec()),
                 ));
             }
         }
         if terminal {
-            deletes.push((
-                AUTOMATION_RUNS_KEYSPACE.to_string(),
-                active_key(out.firing.firing_id),
-            ));
+            deletes.push((AUTOMATION_RUNS_KEYSPACE, active_key(out.firing.firing_id)));
         }
         if !writes.is_empty() {
             self.step = TxStep::Write {

@@ -147,18 +147,15 @@ impl AdmitOperation {
     fn read(&self) -> IoCall {
         let bucket: Key = self.config.bucket.as_bytes().into();
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.clone()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), bucket),
+            (S3_BUCKET_KEYSPACE, bucket.clone()),
+            (BUCKET_CREATION_KEYSPACE, bucket),
         ];
         reads.extend(self.config.ranges.iter().map(|range| {
             let key = account_key(self.config.set_id, range.range_id);
-            (RANGE_ACCOUNT_KEYSPACE.to_string(), Key::from(key))
+            (RANGE_ACCOUNT_KEYSPACE, Key::from(key))
         }));
         // Incomplete usage counters never count as free capacity.
-        reads.push((
-            USAGE_STATS_KEYSPACE.to_string(),
-            Key::from(USAGE_REBUILD_KEY.to_vec()),
-        ));
+        reads.push((USAGE_STATS_KEYSPACE, Key::from(USAGE_REBUILD_KEY.to_vec())));
         IoCall::Read(reads)
     }
 
@@ -236,7 +233,7 @@ impl AdmitOperation {
     /// that both fit alone cannot both commit.
     fn reservations(&mut self, after: Option<Key>) -> AdmitNext {
         let page = IoCall::Page {
-            space: CAPACITY_RESERVATION_KEYSPACE.to_string(),
+            space: CAPACITY_RESERVATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: RESERVATION_PAGE,
@@ -271,13 +268,13 @@ impl AdmitOperation {
         }
         // Usage rows change with every write; read outside the transaction, they never
         // conflict it.
-        let mut reads: Vec<(String, Key)> = global_shard_keys()
+        let mut reads: Vec<(&'static str, Key)> = global_shard_keys()
             .into_iter()
-            .map(|key| (USAGE_STATS_KEYSPACE.to_string(), Key::from(key)))
+            .map(|key| (USAGE_STATS_KEYSPACE, Key::from(key)))
             .collect();
         reads.extend(self.member_buckets().map(|bucket| {
             let key = Key::from(usage_bucket_key(bucket));
-            (USAGE_STATS_KEYSPACE.to_string(), key)
+            (USAGE_STATS_KEYSPACE, key)
         }));
         let usage = outside_call(IoCall::Read(reads));
         self.call(AdmitState::Usage, usage)
@@ -327,7 +324,7 @@ impl AdmitOperation {
             cache_bytes: self.need.cache_bytes,
         };
         let row = |key: Vec<u8>, value: Vec<u8>| {
-            let key_space = CAPACITY_RESERVATION_KEYSPACE.to_string();
+            let key_space = CAPACITY_RESERVATION_KEYSPACE;
             (key_space, Key::from(key), Value::from(value))
         };
         if !self.missing.is_empty() {

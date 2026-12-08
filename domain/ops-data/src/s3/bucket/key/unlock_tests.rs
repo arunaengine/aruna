@@ -402,7 +402,7 @@ fn copyless_holder_refused() {
     let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
         panic!("expected the copy read, got {turn:?}");
     };
-    assert_eq!(space, KEY_COPY_KEYSPACE);
+    assert_eq!(*space, KEY_COPY_KEYSPACE);
     let key = BucketKeyRef::new(BUCKET_ID, 2);
     assert_eq!(prefix.as_ref(), &SealedCopy::user_prefix(key, user(1))[..]);
     let empty = IoResult::Page {

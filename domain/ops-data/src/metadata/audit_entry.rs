@@ -124,18 +124,16 @@ impl AuditListOperation {
                 }
             })
             .collect();
-        let operation = ListAuditOperation::new(
-            self.realm_id,
-            local_node,
-            include_local,
-            request.group_id,
-            request.document_id,
-            peer_nodes,
+        let page = AuditPageRequest {
+            auth_token: self.auth_token.clone(),
+            config_digest,
+            realm_id: self.realm_id,
+            group_id: request.group_id,
+            document_id: request.document_id,
             start_after,
             limit,
-            self.auth_token.clone(),
-            config_digest,
-        );
+        };
+        let operation = ListAuditOperation::new(page, local_node, include_local, peer_nodes);
         self.stage = ListStage::Gather {
             partial: partial || invalid_peer,
         };

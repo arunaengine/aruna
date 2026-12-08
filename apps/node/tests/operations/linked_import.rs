@@ -89,9 +89,9 @@ fn variable(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("{name} is required"))
 }
 
-async fn write_value(driver: &DriverContext, keyspace: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write_value(driver: &DriverContext, keyspace: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let write = StorageEffect::Write {
-        key_space: keyspace.to_string(),
+        key_space: keyspace,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -370,7 +370,7 @@ async fn claimed(context: &TestContext, tag: u8, payload: JobPayload) -> JobCont
 
 async fn has_key(context: &TestContext, key: &str) -> bool {
     let read = StorageEffect::Read {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         key: BlobHeadKey::new(BUCKET, key).to_bytes().unwrap().into(),
         txn_id: None,
     };
@@ -466,7 +466,7 @@ async fn s3_skips_reservations() {
     let path = format!("{}/raw/a.txt", context.folder);
     let row = intent_key(context.rule.import_id, &path, id);
     let write = StorageEffect::Write {
-        key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: IMPORT_INTENT_KEYSPACE,
         key: row.clone(),
         value: intent.to_bytes().unwrap().into(),
         txn_id: None,
@@ -476,7 +476,7 @@ async fn s3_skips_reservations() {
     assert_eq!(run_import(&context, 0xE1).await, (0, 1, 0));
     assert!(!has_key(&context, "a.txt").await);
     let delete = StorageEffect::Delete {
-        key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+        key_space: IMPORT_INTENT_KEYSPACE,
         key: row,
         txn_id: None,
     };
@@ -487,7 +487,7 @@ async fn s3_skips_reservations() {
 
 async fn current(context: &TestContext, key: &str) -> Option<Ulid> {
     let read = StorageEffect::Read {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         key: BlobHeadKey::new(BUCKET, key).to_bytes().unwrap().into(),
         txn_id: None,
     };
@@ -625,8 +625,8 @@ async fn exists(context: &TestContext, name: &str) -> bool {
 /// The bytes version `id` of `key` reads.
 async fn content(context: &TestContext, key: &str, id: Ulid) -> Vec<u8> {
     let storage = &context.driver.storage_handle;
-    let read = |space: &str, key: Vec<u8>| StorageEffect::Read {
-        key_space: space.to_string(),
+    let read = |space: &'static str, key: Vec<u8>| StorageEffect::Read {
+        key_space: space,
         key: key.into(),
         txn_id: None,
     };

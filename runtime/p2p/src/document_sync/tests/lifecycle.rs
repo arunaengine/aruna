@@ -4,10 +4,10 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::APPLIED_OPS_KEYSPACE;
-use aruna_core::persistence::FjallPersistPolicy;
 use std::collections::BTreeSet;
 
 #[tokio::test]
@@ -114,9 +114,7 @@ async fn registry_replay_repairs() {
     batch_write_to(
         &storage,
         vec![(
-            DocumentTarget::RealmConfig { realm_id }
-                .storage_keyspace()
-                .to_string(),
+            DocumentTarget::RealmConfig { realm_id }.storage_keyspace(),
             DocumentTarget::RealmConfig { realm_id }.storage_key(),
             config
                 .to_bytes(&actor)
@@ -210,7 +208,7 @@ async fn registry_strategy_fenced() {
     batch_write_to(
         &storage,
         vec![(
-            config_target.storage_keyspace().to_string(),
+            config_target.storage_keyspace(),
             config_target.storage_key(),
             config
                 .to_bytes(&test_actor(
@@ -280,7 +278,7 @@ async fn upsert_keeps_config() {
     batch_write_to(
         &storage,
         vec![(
-            config_target.storage_keyspace().to_string(),
+            config_target.storage_keyspace(),
             config_target.storage_key(),
             config
                 .to_bytes(&actor)
@@ -324,9 +322,7 @@ async fn capacity_retains_cursors() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -512,7 +508,7 @@ async fn capacity_retains_cursors() {
     );
     service
         .storage_write(
-            APPLIED_OPS_KEYSPACE.to_string(),
+            APPLIED_OPS_KEYSPACE,
             deferred_topics_key(),
             postcard::to_allocvec(&deferred_topics)
                 .expect("deferred topics serialize")
@@ -578,9 +574,7 @@ async fn metadata_placement_defers() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -1579,7 +1573,7 @@ fn delete_entries_prune() {
 
     let prune_jobs = entries
         .iter()
-        .filter(|(keyspace, _, _)| keyspace == PRUNE_JOB_KEYSPACE)
+        .filter(|(keyspace, _, _)| *keyspace == PRUNE_JOB_KEYSPACE)
         .map(|(_, _, value)| {
             postcard::from_bytes::<GraphPruneRecord>(value.as_ref()).expect("prune job decodes")
         })

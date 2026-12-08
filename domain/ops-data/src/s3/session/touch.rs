@@ -68,7 +68,7 @@ impl Operation for TouchS3Operation {
         if !S3Session::valid_access_key(&self.config.access_key) {
             return Err(S3SessionError::InvalidAccessKey);
         }
-        let read = vec![(S3_SESSION_KEYSPACE.to_string(), self.key())];
+        let read = vec![(S3_SESSION_KEYSPACE, self.key())];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -78,11 +78,7 @@ impl Operation for TouchS3Operation {
             return Ok(Next::Done(session));
         }
         let session = self.touched(result.value()?)?;
-        let row = (
-            S3_SESSION_KEYSPACE.to_string(),
-            self.key(),
-            session.to_bytes()?.into(),
-        );
+        let row = (S3_SESSION_KEYSPACE, self.key(), session.to_bytes()?.into());
         self.pending = Some(session);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -113,7 +109,7 @@ mod pure_tests {
     #[test]
     fn reads_in_transaction() {
         let mut operation = TouchS3Operation::new(config());
-        let read = vec![(S3_SESSION_KEYSPACE.to_string(), operation.key())];
+        let read = vec![(S3_SESSION_KEYSPACE, operation.key())];
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
         assert_eq!(
             operation.transaction(),

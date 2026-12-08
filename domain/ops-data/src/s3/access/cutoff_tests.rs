@@ -84,7 +84,7 @@ fn deletes_cut_off() {
     let value = Some(config.to_bytes(&actor).unwrap().into());
     let next = operation.next(IoResult::Values(vec![value]));
     let first_page = Next::Call(IoCall::Page {
-        space: USER_ACCESS_KEYSPACE.to_string(),
+        space: USER_ACCESS_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after: None,
         limit: PAGE,

@@ -202,7 +202,7 @@ fn stop_built(intent: Option<AttemptIntent>, stop: JobWrites) -> TerminalCleanup
 
 fn stop_rows() -> JobWrites {
     let key = aruna_core::types::Key::from(b"stop".to_vec());
-    let row = |space: &str| (space.to_string(), key.clone(), b"row".to_vec().into());
+    let row = |space: &'static str| (space, key.clone(), b"row".to_vec().into());
     vec![row("record"), row("outbox")]
 }
 

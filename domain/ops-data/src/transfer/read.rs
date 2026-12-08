@@ -603,7 +603,7 @@ impl TokenObjectOperation {
         let key = envelope.context.parameters.key;
         let user = self.input()?.user_identity.to_storage_key();
         let page = IoCall::Page {
-            space: ABE_GRANT_KEYSPACE.to_string(),
+            space: ABE_GRANT_KEYSPACE,
             prefix: [&key.bucket_id.to_bytes()[..], &user].concat().into(),
             after: None,
             limit: MAX_REQUESTS + 1,
@@ -1627,7 +1627,7 @@ mod tests {
                 "foreign".to_string(),
             );
             let read = StorageEffect::Read {
-                key_space: PATHS_INDEX_KEYSPACE.to_string(),
+                key_space: PATHS_INDEX_KEYSPACE,
                 key: alias.to_bytes().unwrap().into(),
                 txn_id: None,
             };

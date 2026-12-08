@@ -46,16 +46,16 @@ pub fn context() -> DriverContext {
 }
 
 /// Writes one row outside a transaction.
-pub async fn write(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+pub async fn write(context: &DriverContext, space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     aruna_runner::testing::write_value(&context.storage_handle, space, key, value).await;
 }
 
 /// The stored row of `key` in `space`.
-pub async fn read(context: &DriverContext, space: &str, key: Vec<u8>) -> Option<Value> {
+pub async fn read(context: &DriverContext, space: &'static str, key: Vec<u8>) -> Option<Value> {
     let event = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: space.into(),
+            key_space: space,
             key: key.into(),
             txn_id: None,
         })

@@ -443,12 +443,12 @@ impl RoleAddition {
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 auth_doc.group_id.to_bytes().into(),
                 auth_doc.to_bytes(&self.input.actor)?.into(),
             ),
             (
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group.group_id.to_bytes().into(),
                 group.to_bytes(&self.input.actor)?.into(),
             ),
@@ -960,7 +960,7 @@ pub mod test {
             },
         );
         let conflict_delete_keys = vec![(
-            DOCUMENT_CONFLICT_KEYSPACE.to_string(),
+            DOCUMENT_CONFLICT_KEYSPACE,
             reducer_conflict_key(&target, &conflict_path)
                 .as_ref()
                 .to_vec(),
@@ -979,7 +979,7 @@ pub mod test {
         assert_eq!(
             add_role_operation.first(),
             Ok(Next::Call(IoCall::Read(vec![(
-                GROUP_KEYSPACE.to_string(),
+                GROUP_KEYSPACE,
                 group_id.to_bytes().to_vec().into(),
             )])))
         );
@@ -989,15 +989,9 @@ pub mod test {
         assert_eq!(
             documents,
             Ok(Next::Call(IoCall::Read(vec![
-                (AUTH_KEYSPACE.to_string(), group_id.to_bytes().into()),
-                (
-                    DOCUMENT_STATE_KEYSPACE.to_string(),
-                    reducer_state_key(&target),
-                ),
-                (
-                    REALM_CONFIG_KEYSPACE.to_string(),
-                    realm_id.as_bytes().to_vec().into(),
-                ),
+                (AUTH_KEYSPACE, group_id.to_bytes().into()),
+                (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target),),
+                (REALM_CONFIG_KEYSPACE, realm_id.as_bytes().to_vec().into(),),
             ])))
         );
 
@@ -1017,19 +1011,19 @@ pub mod test {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 let auth_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == AUTH_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == AUTH_KEYSPACE)
                     .expect("auth doc write is included");
                 let group_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == GROUP_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == GROUP_KEYSPACE)
                     .expect("group doc write is included");
                 let reducer_state_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == DOCUMENT_STATE_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == DOCUMENT_STATE_KEYSPACE)
                     .expect("reducer state write is included");
                 let outbox_records: Vec<DocumentOutboxRecord> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value.as_ref()).unwrap())
                     .collect();
 

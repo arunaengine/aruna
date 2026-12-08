@@ -5,9 +5,9 @@
 
 use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::document::{DocumentNetEvent, DocumentSyncPublish};
 use aruna_core::keyspaces::{APPLIED_OPS_KEYSPACE, DISTRIBUTION_KEYSPACE, PARKED_INDEX_KEYSPACE};
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::structs::storage::distribution::presets::replica_layout;
 use aruna_core::structs::storage::distribution::publisher_key;
 use aruna_core::structs::storage::distribution::request::{DistributionRequest, next_snapshot};
@@ -128,7 +128,7 @@ async fn receive(storage: &StorageHandle, event: AdminDocumentEvent) -> AdminEve
 async fn stored(storage: &StorageHandle) -> Option<DistributionView> {
     storage_read_from(
         storage,
-        DISTRIBUTION_KEYSPACE.to_string(),
+        DISTRIBUTION_KEYSPACE,
         root().set_id().to_bytes().to_vec().into(),
     )
     .await
@@ -156,7 +156,7 @@ async fn realm_nodes(storage: &StorageHandle) {
 /// The revision number parked for the test set's publisher, if any.
 async fn parked(storage: &StorageHandle) -> Option<u64> {
     let key = publisher_key(&node(PUBLISHER), root().set_id());
-    storage_read_from(storage, PARKED_INDEX_KEYSPACE.to_string(), key.into())
+    storage_read_from(storage, PARKED_INDEX_KEYSPACE, key.into())
         .await
         .unwrap()
         .map(|value| u64::from_be_bytes(<[u8; 8]>::try_from(value.as_ref()).unwrap()))
@@ -381,9 +381,7 @@ async fn parked_cursor_recovers() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -560,9 +558,7 @@ async fn local_membership_retries() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -624,9 +620,7 @@ async fn overflow_replays_snapshot() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -643,7 +637,7 @@ async fn overflow_replays_snapshot() {
         let mut key = vec![0u8; 48];
         key[..4].copy_from_slice(&index.to_be_bytes());
         rows.push((
-            PARKED_INDEX_KEYSPACE.to_string(),
+            PARKED_INDEX_KEYSPACE,
             key.into(),
             1u64.to_be_bytes().to_vec().into(),
         ));
@@ -676,7 +670,7 @@ async fn overflow_replays_snapshot() {
     assert_eq!(parked(&storage).await, Some(1));
     let mut overflow = b"overflow-cursor/".to_vec();
     overflow.extend_from_slice(topic_id.as_bytes());
-    let checkpoint = storage_read_from(&storage, APPLIED_OPS_KEYSPACE.to_string(), overflow.into())
+    let checkpoint = storage_read_from(&storage, APPLIED_OPS_KEYSPACE, overflow.into())
         .await
         .unwrap();
     assert_eq!(
@@ -697,9 +691,7 @@ async fn overflow_keeps_forks() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm(),
     )
     .expect("document sync service opens");
@@ -775,7 +767,7 @@ async fn record_marks_share() {
     let group = Ulid::from_parts(845, 1);
     let marker = || {
         let key = dirty_share_key(group).into();
-        storage_read_from(&storage, NODE_STATS_KEYSPACE.to_string(), key)
+        storage_read_from(&storage, NODE_STATS_KEYSPACE, key)
     };
     let first = created();
     let accepted = receive(&storage, published(PUBLISHER, first.clone(), PUBLISHER)).await;
@@ -802,7 +794,7 @@ async fn record_marks_share() {
         }),
     };
     let row = (
-        S3_BUCKET_KEYSPACE.to_string(),
+        S3_BUCKET_KEYSPACE,
         b"spire".to_vec().into(),
         info.to_bytes().unwrap().into(),
     );

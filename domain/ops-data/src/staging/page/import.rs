@@ -108,7 +108,7 @@ impl PageImportOperation {
     /// relationship created before the page commits.
     fn read_relationships(&mut self) -> PageNext {
         let read = IoCall::Page {
-            space: RELATIONSHIP_OUT_KEYSPACE.to_string(),
+            space: RELATIONSHIP_OUT_KEYSPACE,
             prefix: sync_relationship_prefix(&self.input.bucket).into(),
             after: None,
             limit: 1,

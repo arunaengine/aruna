@@ -64,10 +64,7 @@ impl Operation for ReadTableOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
         let key = bucket_key(&self.bucket).into();
-        Ok(Next::Call(IoCall::Read(vec![(
-            TABLE_BUCKET_KEYSPACE.to_string(),
-            key,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(TABLE_BUCKET_KEYSPACE, key)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, ReadTableError> {
@@ -138,7 +135,7 @@ impl Operation for ListTablesOperation {
             None => (TABLE_BUCKET_KEYSPACE, Vec::new()),
         };
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: Key::from(prefix),
             after: self.after.clone(),
             limit: PAGE_ROWS,
@@ -165,7 +162,7 @@ impl Operation for ListTablesOperation {
             if !self.names.is_empty() {
                 self.step = ListStep::Registrations;
                 let reads = (self.names.iter())
-                    .map(|name| (TABLE_BUCKET_KEYSPACE.to_string(), bucket_key(name).into()));
+                    .map(|name| (TABLE_BUCKET_KEYSPACE, bucket_key(name).into()));
                 return Ok(Next::Call(IoCall::Read(reads.collect())));
             }
             let next = self.next.take();
@@ -213,7 +210,7 @@ impl Operation for ReadMarkerOperation {
     type Error = ReadTableError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
-        let space = TABLE_MARKER_KEYSPACE.to_string();
+        let space = TABLE_MARKER_KEYSPACE;
         Ok(Next::Call(IoCall::Read(vec![(space, self.key.clone())])))
     }
 
@@ -282,7 +279,7 @@ impl Operation for LiveTablesOperation {
 
     fn first(&mut self) -> LiveTurn {
         let key = bucket_key(&self.bucket).into();
-        let space = TABLE_BUCKET_KEYSPACE.to_string();
+        let space = TABLE_BUCKET_KEYSPACE;
         Ok(Next::Call(IoCall::Read(vec![(space, key)])))
     }
 
@@ -336,7 +333,7 @@ impl Operation for HeadRowOperation {
     type Error = ReadTableError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
-        let space = BLOB_HEAD_KEYSPACE.to_string();
+        let space = BLOB_HEAD_KEYSPACE;
         Ok(Next::Call(IoCall::Read(vec![(space, self.key.clone())])))
     }
 
@@ -371,7 +368,7 @@ impl Operation for RetirementsOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
         Ok(Next::Call(IoCall::Page {
-            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
+            space: TABLE_RETIREMENT_KEYSPACE,
             prefix: self.prefix.clone(),
             after: self.after.clone(),
             limit: PAGE_ROWS,
@@ -414,7 +411,7 @@ impl Operation for LedgerTablesOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, ReadTableError> {
         Ok(Next::Call(IoCall::Page {
-            space: TABLE_RETIREMENT_KEYSPACE.to_string(),
+            space: TABLE_RETIREMENT_KEYSPACE,
             prefix: bucket_prefix(&self.bucket).into(),
             after: self.after.clone(),
             limit: PAGE_ROWS,
@@ -456,8 +453,8 @@ impl Operation for DropRetirementsOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, ReadTableError> {
-        let space = TABLE_RETIREMENT_KEYSPACE.to_string();
-        let rows = self.keys.iter().map(|key| (space.clone(), key.clone()));
+        let space = TABLE_RETIREMENT_KEYSPACE;
+        let rows = self.keys.iter().map(|key| (space, key.clone()));
         Ok(Next::Call(IoCall::Delete(rows.collect())))
     }
 

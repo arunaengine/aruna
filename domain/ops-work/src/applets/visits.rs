@@ -56,7 +56,7 @@ impl Operation for CountVisitOperation {
             usage_key(id, day, None),
         ];
         let reads = (self.rows.iter())
-            .map(|row| (APPLETS_KEYSPACE.to_string(), row.clone()))
+            .map(|row| (APPLETS_KEYSPACE, row.clone()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -85,7 +85,7 @@ impl Operation for CountVisitOperation {
             .zip(counts)
             .map(|(row, count)| {
                 let value = Value::from((count + 1).to_be_bytes().to_vec());
-                (APPLETS_KEYSPACE.to_string(), row, value)
+                (APPLETS_KEYSPACE, row, value)
             })
             .collect();
         Ok(Next::Call(IoCall::Write(writes)))

@@ -48,7 +48,7 @@ impl ClaimGuard {
         };
         let value = ByteView::from(guard.to_bytes()?);
         Ok(Some((
-            JOB_CLAIM_KEYSPACE.to_string(),
+            JOB_CLAIM_KEYSPACE,
             job_record_key(record.job_id),
             value,
         )))
@@ -116,17 +116,17 @@ fn empty_value() -> Value {
 /// Writes creating a fresh job (<=5 keys); composable into a producer transaction.
 pub fn job_insert_entries(record: &JobRecord) -> Result<JobWrites, ConversionError> {
     let mut writes = vec![(
-        JOB_KEYSPACE.to_string(),
+        JOB_KEYSPACE,
         job_record_key(record.job_id),
         ByteView::from(record.to_bytes()?),
     )];
     writes.extend(ClaimGuard::write(record)?);
     if let Some(schedule) = job_schedule_key(record) {
-        writes.push((SCHEDULE_INDEX_KEYSPACE.to_string(), schedule, empty_value()));
+        writes.push((SCHEDULE_INDEX_KEYSPACE, schedule, empty_value()));
     }
     if !record.payload.is_internal() {
         writes.push((
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(record.created_by, record.created_at_ms, record.job_id),
             empty_value(),
         ));
@@ -137,14 +137,14 @@ pub fn job_insert_entries(record: &JobRecord) -> Result<JobWrites, ConversionErr
         && !record.state.is_terminal()
     {
         writes.push((
-            ACTIVE_USER_KEYSPACE.to_string(),
+            ACTIVE_USER_KEYSPACE,
             job_active_key(record.created_by, kind, record.job_id),
             empty_value(),
         ));
     }
     if let Some(dedup_key) = &record.dedup_key {
         writes.push((
-            DEDUP_INDEX_KEYSPACE.to_string(),
+            DEDUP_INDEX_KEYSPACE,
             dedup_index_key(record.created_by, dedup_key),
             ByteView::from(encode_dedup_value(
                 record.job_id,
@@ -158,40 +158,31 @@ pub fn job_insert_entries(record: &JobRecord) -> Result<JobWrites, ConversionErr
 /// Deletes for a pruned terminal job.
 pub fn prune_delete_entries(record: &JobRecord) -> JobDeletes {
     let mut deletes = vec![
-        (JOB_KEYSPACE.to_string(), job_record_key(record.job_id)),
-        (
-            JOB_CLAIM_KEYSPACE.to_string(),
-            job_record_key(record.job_id),
-        ),
+        (JOB_KEYSPACE, job_record_key(record.job_id)),
+        (JOB_CLAIM_KEYSPACE, job_record_key(record.job_id)),
         // Without its job row no table commit can happen again, so its receipt goes too.
+        (JOB_COMMIT_KEYSPACE, job_record_key(record.job_id)),
+        (RUN_CRATE_KEYSPACE, run_crate_key(record.job_id)),
         (
-            JOB_COMMIT_KEYSPACE.to_string(),
-            job_record_key(record.job_id),
-        ),
-        (RUN_CRATE_KEYSPACE.to_string(), run_crate_key(record.job_id)),
-        (
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(record.created_by, record.created_at_ms, record.job_id),
         ),
         (
-            STAGING_STATE_KEYSPACE.to_string(),
+            STAGING_STATE_KEYSPACE,
             ByteView::from(record.job_id.to_bytes().to_vec()),
         ),
         (
-            JOB_STATE_KEYSPACE.to_string(),
+            JOB_STATE_KEYSPACE,
             ByteView::from(record.job_id.to_bytes().to_vec()),
         ),
-        (
-            JOB_STATE_KEYSPACE.to_string(),
-            rocrate_plan_key(record.job_id),
-        ),
+        (JOB_STATE_KEYSPACE, rocrate_plan_key(record.job_id)),
     ];
     if let Some(schedule) = job_schedule_key(record) {
-        deletes.push((SCHEDULE_INDEX_KEYSPACE.to_string(), schedule));
+        deletes.push((SCHEDULE_INDEX_KEYSPACE, schedule));
     }
     if let Some(kind) = ActiveJobKind::of(&record.payload) {
         deletes.push((
-            ACTIVE_USER_KEYSPACE.to_string(),
+            ACTIVE_USER_KEYSPACE,
             job_active_key(record.created_by, kind, record.job_id),
         ));
     }
@@ -199,7 +190,7 @@ pub fn prune_delete_entries(record: &JobRecord) -> JobDeletes {
         && let Some(dedup_key) = &record.dedup_key
     {
         deletes.push((
-            DEDUP_INDEX_KEYSPACE.to_string(),
+            DEDUP_INDEX_KEYSPACE,
             dedup_index_key(record.created_by, dedup_key),
         ));
     }
@@ -207,15 +198,15 @@ pub fn prune_delete_entries(record: &JobRecord) -> JobDeletes {
     // a terminal success, the output record stored under the same key.
     for epoch in 1..record.next_attempt_epoch {
         deletes.push((
-            ATTEMPT_CONTROL_KEYSPACE.to_string(),
+            ATTEMPT_CONTROL_KEYSPACE,
             ByteView::from(attempt_control_key(record.job_id, epoch)),
         ));
         deletes.push((
-            OUTPUT_RECORD_KEYSPACE.to_string(),
+            OUTPUT_RECORD_KEYSPACE,
             ByteView::from(attempt_control_key(record.job_id, epoch)),
         ));
         deletes.push((
-            LAUNCH_RECORD_KEYSPACE.to_string(),
+            LAUNCH_RECORD_KEYSPACE,
             ByteView::from(attempt_control_key(record.job_id, epoch)),
         ));
     }
@@ -229,7 +220,7 @@ pub fn index_deltas(
     new: &JobRecord,
 ) -> Result<(JobWrites, JobDeletes), ConversionError> {
     let mut writes = vec![(
-        JOB_KEYSPACE.to_string(),
+        JOB_KEYSPACE,
         job_record_key(new.job_id),
         ByteView::from(new.to_bytes()?),
     )];
@@ -237,7 +228,7 @@ pub fn index_deltas(
     if ClaimGuard::of(old) != ClaimGuard::of(new) {
         match ClaimGuard::write(new)? {
             Some(write) => writes.push(write),
-            None => deletes.push((JOB_CLAIM_KEYSPACE.to_string(), job_record_key(new.job_id))),
+            None => deletes.push((JOB_CLAIM_KEYSPACE, job_record_key(new.job_id))),
         }
     }
 
@@ -246,25 +237,21 @@ pub fn index_deltas(
     if let Some(old_schedule) = old_schedule
         && Some(&old_schedule) != new_schedule.as_ref()
     {
-        deletes.push((SCHEDULE_INDEX_KEYSPACE.to_string(), old_schedule));
+        deletes.push((SCHEDULE_INDEX_KEYSPACE, old_schedule));
     }
     if let Some(new_schedule) = new_schedule {
-        writes.push((
-            SCHEDULE_INDEX_KEYSPACE.to_string(),
-            new_schedule,
-            empty_value(),
-        ));
+        writes.push((SCHEDULE_INDEX_KEYSPACE, new_schedule, empty_value()));
     }
     // Leaving the parked state drops its wait list; stale wake rows are skipped on wake.
     if old.state == JobState::AwaitingKey && new.state != JobState::AwaitingKey {
-        deletes.push((KEY_WAIT_KEYSPACE.to_string(), job_wait_key(new.job_id)));
+        deletes.push((KEY_WAIT_KEYSPACE, job_wait_key(new.job_id)));
     }
     if let Some(kind) = ActiveJobKind::of(&old.payload)
         && !old.is_settled()
         && new.is_settled()
     {
         deletes.push((
-            ACTIVE_USER_KEYSPACE.to_string(),
+            ACTIVE_USER_KEYSPACE,
             job_active_key(new.created_by, kind, new.job_id),
         ));
     }

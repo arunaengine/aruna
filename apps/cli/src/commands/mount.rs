@@ -202,18 +202,16 @@ async fn run_smb(
     let share = display_url(local_addr.port(), &spec.bucket, &spec.prefix);
     let mounted_at = active_mount.as_ref().map(|mount| mount.display_target());
     let credentials_path = credentials_file.as_ref().map(|file| file.path());
-    let output_result = print_smb_status(
-        context,
-        os,
-        &spec,
-        &placement.node_id,
+    let status = SmbStatus {
+        node_id: &placement.node_id,
         local_addr,
         share,
         mounted_at,
         credentials_path,
-        args.read_only,
-        credential.ephemeral,
-    );
+        read_only: args.read_only,
+        ephemeral: credential.ephemeral,
+    };
+    let output_result = print_smb_status(context, os, &spec, status);
     let exit_result = match output_result {
         Ok(()) => {
             let _ = context.out.out.flush();
@@ -428,19 +426,32 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What an SMB mount reports: the serving node, the tunnel, the share and how it is mounted.
+struct SmbStatus<'a> {
+    node_id: &'a str,
+    local_addr: std::net::SocketAddr,
+    share: String,
+    mounted_at: Option<String>,
+    credentials_path: Option<&'a std::path::Path>,
+    read_only: bool,
+    ephemeral: bool,
+}
+
 fn print_smb_status(
     context: &mut Context<'_>,
     os: TargetOs,
     spec: &MountSpec,
-    node_id: &str,
-    local_addr: std::net::SocketAddr,
-    share: String,
-    mounted_at: Option<String>,
-    credentials_path: Option<&std::path::Path>,
-    read_only: bool,
-    ephemeral: bool,
+    status: SmbStatus<'_>,
 ) -> Result<(), CliError> {
+    let SmbStatus {
+        node_id,
+        local_addr,
+        share,
+        mounted_at,
+        credentials_path,
+        read_only,
+        ephemeral,
+    } = status;
     if context.out.json {
         context.out.json(&MountStatus {
             driver: ResolvedDriver::Smb.label(),

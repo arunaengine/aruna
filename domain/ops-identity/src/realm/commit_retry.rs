@@ -33,7 +33,7 @@ pub(super) fn write_once<O: Operation>(
             Ok(Next::Call(IoCall::Write(rows))) => {
                 let (_, _, value) = rows
                     .iter()
-                    .find(|(space, _, _)| space == REALM_CONFIG_KEYSPACE)
+                    .find(|(space, _, _)| *space == REALM_CONFIG_KEYSPACE)
                     .expect("the write stores the realm config");
                 written = Some(RealmConfigDocument::from_bytes(value).unwrap());
                 write.next(IoResult::Done)

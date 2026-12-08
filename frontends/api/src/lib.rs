@@ -5,7 +5,6 @@
 
 // Fresh builds overflow the default query depth in nested async layouts.
 #![recursion_limit = "512"]
-#![allow(clippy::result_large_err)]
 
 pub use aruna_api_core::{
     auth, cors, csp, error, forwarded, https, jobs, metadata, monitoring, rate_limit, telemetry,

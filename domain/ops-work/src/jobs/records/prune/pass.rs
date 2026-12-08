@@ -52,7 +52,7 @@ impl PruneFamiliesOperation {
         };
         self.dropping = parsed.is_none();
         let Some((due_ms, family)) = parsed else {
-            let malformed = vec![(FAMILY_PRUNE_KEYSPACE.to_string(), key)];
+            let malformed = vec![(FAMILY_PRUNE_KEYSPACE, key)];
             let commit = PruneCommitOperation::new(None, malformed, Vec::new());
             return Ok(Next::Call(IoCall::child(commit)));
         };
@@ -76,7 +76,7 @@ impl Operation for PruneFamiliesOperation {
 
     fn first(&mut self) -> PassNext {
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PRUNE_KEYSPACE.to_string(),
+            space: FAMILY_PRUNE_KEYSPACE,
             prefix: Key::from([PRUNE_DUE_PREFIX].as_slice()),
             after: None,
             limit: FAMILY_PRUNE_PAGE,
@@ -133,7 +133,7 @@ impl Operation for ArmFamiliesOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_PRUNE_KEYSPACE.to_string(),
+            space: FAMILY_PRUNE_KEYSPACE,
             prefix: Key::from([PRUNE_DUE_PREFIX].as_slice()),
             after: None,
             limit: 1,

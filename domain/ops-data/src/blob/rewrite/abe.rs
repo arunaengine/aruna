@@ -55,8 +55,8 @@ impl RewriteVersionOperation {
             return Err(RewriteError::NotFinished);
         };
         let mut reads = vec![
-            (ABE_VERSION_KEYSPACE.to_string(), version.into()),
-            (ABE_COPY_KEYSPACE.to_string(), row),
+            (ABE_VERSION_KEYSPACE, version.into()),
+            (ABE_COPY_KEYSPACE, row),
         ];
         if let Some(plan) = self.transition.target.plan {
             reads.extend(abe_reads(plan.key));
@@ -184,22 +184,19 @@ impl RewriteVersionOperation {
     }
 
     /// Transaction reads that recheck the envelope rows and anchor the new envelope.
-    pub(super) fn envelope_reads(&self) -> Result<Vec<(String, Key)>, RewriteError> {
+    pub(super) fn envelope_reads(&self) -> Result<Vec<(&'static str, Key)>, RewriteError> {
         let Some(rows) = self.envelope_rows.as_ref() else {
             return Ok(Vec::new());
         };
         let bucket = self.version_key.bucket.as_bytes().to_vec().into();
         let mut reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket),
-            (
-                ABE_VERSION_KEYSPACE.to_string(),
-                self.version_key.to_bytes()?.into(),
-            ),
-            (ABE_COPY_KEYSPACE.to_string(), self.copy_key()?),
+            (S3_BUCKET_KEYSPACE, bucket),
+            (ABE_VERSION_KEYSPACE, self.version_key.to_bytes()?.into()),
+            (ABE_COPY_KEYSPACE, self.copy_key()?),
         ];
         if let Some(id) = rows.id.clone() {
-            reads.push((ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()));
-            reads.push((ABE_ARCHIVE_KEYSPACE.to_string(), id));
+            reads.push((ABE_ENVELOPE_KEYSPACE, id.clone()));
+            reads.push((ABE_ARCHIVE_KEYSPACE, id));
         }
         if let Some(envelope) = self.fresh_envelope() {
             reads.extend(abe_reads(envelope.context.parameters.key));
@@ -260,20 +257,19 @@ impl RewriteVersionOperation {
             let row = pending.to_bytes().map_err(abe_error)?;
             let added = row.len() as i128 - i128::from(old_charge);
             return Ok((
-                vec![(ABE_COPY_KEYSPACE.to_string(), self.copy_key()?, row.into())],
+                vec![(ABE_COPY_KEYSPACE, self.copy_key()?, row.into())],
                 added,
             ));
         }
         if copy {
-            self.deletes
-                .push((ABE_COPY_KEYSPACE.to_string(), self.copy_key()?));
+            self.deletes.push((ABE_COPY_KEYSPACE, self.copy_key()?));
         }
         let Some(envelope) = self.envelope.as_ref() else {
             if let Some(id) = id {
                 self.deletes.extend([
-                    (ABE_VERSION_KEYSPACE.to_string(), version),
-                    (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()),
-                    (ABE_ARCHIVE_KEYSPACE.to_string(), id),
+                    (ABE_VERSION_KEYSPACE, version),
+                    (ABE_ENVELOPE_KEYSPACE, id.clone()),
+                    (ABE_ARCHIVE_KEYSPACE, id),
                 ]);
             }
             return Ok((Vec::new(), -i128::from(old_charge)));

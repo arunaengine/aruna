@@ -245,7 +245,7 @@ fn serves_peer_secret() {
     let target = DocumentTarget::RealmConfig {
         realm_id: config.realm_id,
     };
-    let read = (target.storage_keyspace().to_string(), target.storage_key());
+    let read = (target.storage_keyspace(), target.storage_key());
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![read]))));
     let record = current_record(&config, reference).unwrap();
     let open = Effect::Storage(StorageEffect::RealmOpen(Box::new(record_sealed(

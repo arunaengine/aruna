@@ -158,10 +158,7 @@ fn log_counts_use() {
     stored.record(&log_event());
     let mut operation = LogShareOperation::new(share, entry, log_event());
     assert_eq!(operation.transaction(), TransactionMode::Write);
-    let row = (
-        SHARE_USE_KEYSPACE.to_string(),
-        share.to_bytes().to_vec().into(),
-    );
+    let row = (SHARE_USE_KEYSPACE, share.to_bytes().to_vec().into());
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
     let answer = IoResult::Values(vec![Some(stored.to_bytes().unwrap().into())]);
     let Ok(Next::Call(IoCall::Write(writes))) = operation.next(answer) else {

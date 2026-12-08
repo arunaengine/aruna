@@ -180,7 +180,7 @@ impl RefreshApply {
         };
         self.state = ApplyState::WriteVersion;
         Ok(Next::Call(IoCall::Write(vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             self.version_key.clone().into(),
             value.into(),
         )])))
@@ -348,7 +348,7 @@ impl Operation for RefreshReferenceOperation {
 
 fn due_page(limit: usize) -> IoCall {
     IoCall::Page {
-        space: REFRESH_DUE_KEYSPACE.to_string(),
+        space: REFRESH_DUE_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after: None,
         limit,
@@ -439,10 +439,10 @@ impl SettleJob {
             return Ok(Next::Done(()));
         }
         let due = due_key(self.job.due_at_ms, &self.key);
-        let mut deletes = vec![(REFRESH_DUE_KEYSPACE.to_string(), due)];
+        let mut deletes = vec![(REFRESH_DUE_KEYSPACE, due)];
         if self.next.is_none() {
             let key = ByteView::from(self.key.clone());
-            deletes.push((REFRESH_JOB_KEYSPACE.to_string(), key));
+            deletes.push((REFRESH_JOB_KEYSPACE, key));
         }
         self.state = SettleState::DeleteRows;
         Ok(Next::Call(IoCall::Delete(deletes)))
@@ -559,7 +559,7 @@ impl DrainRefreshOperation {
             return self.start_jobs();
         };
         let Some((due_at_ms, key)) = split_due(&row) else {
-            let delete = vec![(REFRESH_DUE_KEYSPACE.to_string(), row)];
+            let delete = vec![(REFRESH_DUE_KEYSPACE, row)];
             return self.call(DrainState::DeleteStale, IoCall::Delete(delete));
         };
         if due_at_ms > self.now_ms {
@@ -579,7 +579,7 @@ impl DrainRefreshOperation {
             return self.walk_rows();
         };
         let key = key.to_vec();
-        let mut stale = vec![(REFRESH_DUE_KEYSPACE.to_string(), row.clone())];
+        let mut stale = vec![(REFRESH_DUE_KEYSPACE, row.clone())];
         match value.map(|value| postcard::from_bytes::<ReferenceRefreshRecord>(&value)) {
             Some(Ok(job)) if job.due_at_ms == due_at_ms => {
                 self.jobs.push_back((key, job));
@@ -588,7 +588,7 @@ impl DrainRefreshOperation {
             Some(Ok(_)) | None => {}
             Some(Err(error)) => {
                 warn!(error = %error, key = ?key, "Deleting malformed reference metadata refresh job");
-                stale.push((REFRESH_JOB_KEYSPACE.to_string(), ByteView::from(key)));
+                stale.push((REFRESH_JOB_KEYSPACE, ByteView::from(key)));
             }
         }
         self.call(DrainState::DeleteStale, IoCall::Delete(stale))

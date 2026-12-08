@@ -402,7 +402,7 @@ async fn linked_logins_replicate() {
     let claims = || async {
         let bytes = storage_read_from(
             &storage,
-            FEDERATION_KEYSPACE.to_string(),
+            FEDERATION_KEYSPACE,
             alias_claims_key(&foreign).into(),
         )
         .await
@@ -499,7 +499,7 @@ async fn local_change_kept() {
         .await
         .unwrap();
     let key = target.storage_key();
-    let stored = storage_read_from(&storage, target.storage_keyspace().to_string(), key);
+    let stored = storage_read_from(&storage, target.storage_keyspace(), key);
     let stored = User::from_bytes(&stored.await.unwrap().unwrap()).unwrap();
     assert_eq!(stored.name, "Renamed");
     assert!(!stored.alias_user_ids.contains(&foreign));
@@ -533,14 +533,14 @@ async fn two_origin_links() {
     let stored = || async {
         let target = DocumentTarget::User { user_id: owner };
         let key = target.storage_key();
-        let row = storage_read_from(&storage, target.storage_keyspace().to_string(), key).await;
+        let row = storage_read_from(&storage, target.storage_keyspace(), key).await;
         User::from_bytes(&row.unwrap().unwrap()).unwrap()
     };
     let linked = stored().await;
     assert!(!linked.linked_login(&first) && !linked.linked_login(&second));
     for login in [first, second] {
         let key = alias_claims_key(&login).into();
-        let row = storage_read_from(&storage, FEDERATION_KEYSPACE.to_string(), key).await;
+        let row = storage_read_from(&storage, FEDERATION_KEYSPACE, key).await;
         let claims = postcard::from_bytes::<BTreeSet<UserId>>(&row.unwrap().unwrap()).unwrap();
         assert_eq!(alias_owner(&claims), Some(owner));
     }

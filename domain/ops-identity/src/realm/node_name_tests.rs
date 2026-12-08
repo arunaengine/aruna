@@ -101,7 +101,7 @@ fn written_state(turn: &NameTurn) -> AdminDocumentState {
     };
     writes
         .iter()
-        .find(|(key_space, _, _)| key_space == DOCUMENT_STATE_KEYSPACE)
+        .find(|(key_space, _, _)| *key_space == DOCUMENT_STATE_KEYSPACE)
         .map(|(_, _, value)| decode_reducer_state(value).unwrap())
         .expect("reducer state is written")
 }

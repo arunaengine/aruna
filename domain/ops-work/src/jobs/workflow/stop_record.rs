@@ -134,8 +134,8 @@ impl StopRecordOperation {
         let record = Value::from(to_bytes(envelope).map_err(retryable)?.as_slice());
         let outbox = Value::from(to_bytes(&entry).map_err(retryable)?.as_slice());
         let mut rows = vec![
-            (FAMILY_RECORD_KEYSPACE.to_string(), key.clone(), record),
-            (FAMILY_OUTBOX_KEYSPACE.to_string(), key, outbox),
+            (FAMILY_RECORD_KEYSPACE, key.clone(), record),
+            (FAMILY_OUTBOX_KEYSPACE, key, outbox),
         ];
         rows.extend(prune_rows(&envelope.family(), self.now_ms));
         Ok(Next::Done(rows))

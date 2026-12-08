@@ -43,14 +43,14 @@ pub async fn drain_metadata_background(state: &ServerState) {
 
 pub async fn write_doc(
     driver_ctx: &Arc<DriverContext>,
-    key_space: &str,
+    key_space: &'static str,
     key: byteview::ByteView,
     value: byteview::ByteView,
 ) {
     let event = driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value,
             txn_id: None,

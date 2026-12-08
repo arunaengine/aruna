@@ -131,10 +131,7 @@ impl AdmitSubmissionOperation {
     /// A family still being deleted here answers before its old claims could be replayed.
     fn read_tombstone(&mut self) -> Step {
         self.state = AdmitState::ReadTombstone;
-        let row = (
-            FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-            family_prefix(&self.family()),
-        );
+        let row = (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(&self.family()));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -143,7 +140,7 @@ impl AdmitSubmissionOperation {
     fn scan(&mut self, after: Option<Key>) -> Step {
         self.state = AdmitState::Scan;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: submission_prefix(self.config.submission_id),
             after,
             limit: RECORD_PAGE_SIZE,
@@ -191,7 +188,7 @@ impl AdmitSubmissionOperation {
         if self.tagged() {
             self.state = AdmitState::ReadClosure;
             let closure = closure_key(self.config.submission_id);
-            let read = (SUBMISSION_CLOSURE_KEYSPACE.to_string(), closure);
+            let read = (SUBMISSION_CLOSURE_KEYSPACE, closure);
             return Ok(Next::Call(IoCall::Read(vec![read])));
         }
         self.quota()
@@ -224,7 +221,7 @@ impl AdmitSubmissionOperation {
             return Err(LifecycleError::NotHolder);
         };
         let quota = (
-            ADMISSION_QUOTA_KEYSPACE.to_string(),
+            ADMISSION_QUOTA_KEYSPACE,
             Key::from(spec.group_id.to_bytes().as_slice()),
         );
         let fence = aruna_ops_identity::groups::fence::group_fence_key(spec.group_id);
@@ -252,15 +249,12 @@ impl AdmitSubmissionOperation {
         let config = DocumentTarget::RealmConfig {
             realm_id: self.config.realm_id,
         };
-        let cache = (
-            FAMILY_PROJECTION_KEYSPACE.to_string(),
-            family_prefix(&self.family()),
-        );
-        let fence = (config.storage_keyspace().to_string(), config.storage_key());
+        let cache = (FAMILY_PROJECTION_KEYSPACE, family_prefix(&self.family()));
+        let fence = (config.storage_keyspace(), config.storage_key());
         Ok(Next::Call(IoCall::Read(vec![cache, fence])))
     }
 
-    fn batch_writes(&self) -> Result<Vec<(String, Key, Value)>, LifecycleError> {
+    fn batch_writes(&self) -> Result<Vec<(&'static str, Key, Value)>, LifecycleError> {
         let Some(view) = self.view.as_ref() else {
             return Err(LifecycleError::NotHolder);
         };
@@ -275,16 +269,16 @@ impl AdmitSubmissionOperation {
         authentic(spec.verify(&view.context(Evidence::default(), None))?)?;
         authentic(claim.verify(&view.context(spec_evidence(stored), None))?)?;
 
-        let mut writes: Vec<(String, Key, Value)> = Vec::new();
+        let mut writes: Vec<(&'static str, Key, Value)> = Vec::new();
         for envelope in [spec, claim] {
             let key = record_key(&envelope.key());
             writes.push((
-                FAMILY_RECORD_KEYSPACE.to_string(),
+                FAMILY_RECORD_KEYSPACE,
                 key.clone(),
                 Value::from(to_bytes(envelope)?.as_slice()),
             ));
             writes.push((
-                FAMILY_OUTBOX_KEYSPACE.to_string(),
+                FAMILY_OUTBOX_KEYSPACE,
                 key,
                 Value::from(
                     to_bytes(&OutboxEntry {
@@ -299,28 +293,28 @@ impl AdmitSubmissionOperation {
         }
         writes.extend(prune_rows(&self.family(), self.config.now_ms));
         writes.push((
-            FAMILY_ALIAS_KEYSPACE.to_string(),
+            FAMILY_ALIAS_KEYSPACE,
             alias_key(self.config.candidate.job_id, &self.family()),
             Value::from(claim.key().to_bytes().as_slice()),
         ));
         writes.push((
-            FAMILY_PROJECTION_KEYSPACE.to_string(),
+            FAMILY_PROJECTION_KEYSPACE,
             family_prefix(&self.family()),
             Value::from(to_bytes(&ProjectionCache::invalidated(self.cache.as_ref()))?.as_slice()),
         ));
         let record = logical_record(stored);
         writes.push((
-            JOB_KEYSPACE.to_string(),
+            JOB_KEYSPACE,
             job_record_key(record.job_id),
             Value::from(record.to_bytes()?.as_slice()),
         ));
         writes.push((
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(record.created_by, record.created_at_ms, record.job_id),
             Value::from(Vec::<u8>::new().as_slice()),
         ));
         writes.push((
-            ADMISSION_QUOTA_KEYSPACE.to_string(),
+            ADMISSION_QUOTA_KEYSPACE,
             Key::from(stored.group_id.to_bytes().as_slice()),
             Value::from(to_bytes(&self.quota_revision.saturating_add(1))?.as_slice()),
         ));
@@ -386,7 +380,7 @@ impl Operation for AdmitSubmissionOperation {
             realm_id: self.config.realm_id,
         };
         Ok(Next::Call(OutsideRead::call(StorageEffect::Read {
-            key_space: config.storage_keyspace().to_string(),
+            key_space: config.storage_keyspace(),
             key: config.storage_key(),
             txn_id: None,
         })))
@@ -559,8 +553,8 @@ mod pure_tests {
         let failed = loop {
             let result = match turn {
                 Ok(Next::Call(IoCall::Read(reads))) => {
-                    let fence = |(space, _): &(String, Key)| {
-                        (space == REALM_CONFIG_KEYSPACE)
+                    let fence = |(space, _): &(&'static str, Key)| {
+                        (*space == REALM_CONFIG_KEYSPACE)
                             .then(|| changed.clone())
                             .flatten()
                     };

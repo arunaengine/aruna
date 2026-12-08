@@ -412,7 +412,7 @@ impl BlobHandler {
         let marker_exists = match self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                key_space: HIDDEN_RESERVATION_KEYSPACE,
                 key: marker.clone(),
                 txn_id: Some(txn_id),
             }))
@@ -446,7 +446,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BUCKET_STATS_DB.to_string(),
+                key_space: BUCKET_STATS_DB,
                 key: stats_key,
                 value: adjusted.to_le_bytes().to_vec().into(),
                 txn_id: Some(txn_id),
@@ -470,7 +470,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                key_space: HIDDEN_RESERVATION_KEYSPACE,
                 key: marker.clone(),
                 value: ByteView::from(vec![1]),
                 txn_id: Some(txn_id),
@@ -543,7 +543,7 @@ impl BlobHandler {
         let marker_exists = match self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                key_space: HIDDEN_RESERVATION_KEYSPACE,
                 key: marker.clone(),
                 txn_id: Some(txn_id),
             }))
@@ -574,7 +574,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BUCKET_STATS_DB.to_string(),
+                key_space: BUCKET_STATS_DB,
                 key: stats_key(&key.backend, &key.storage_bucket).into(),
                 value: load.saturating_sub(1).to_le_bytes().to_vec().into(),
                 txn_id: Some(txn_id),
@@ -603,7 +603,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Delete {
-                key_space: HIDDEN_RESERVATION_KEYSPACE.to_string(),
+                key_space: HIDDEN_RESERVATION_KEYSPACE,
                 key: marker.clone(),
                 txn_id: Some(txn_id),
             }))
@@ -658,7 +658,7 @@ impl BlobHandler {
     /// The first bucket name under `prefix` that `skip` does not hold, read with one seek.
     async fn first_bucket(
         &self,
-        key_space: &str,
+        key_space: &'static str,
         prefix: Vec<u8>,
         name_at: usize,
         skip: &[String],
@@ -666,7 +666,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: Some(prefix.into()),
                 start: None,
                 limit: skip.len().saturating_add(1),
@@ -718,7 +718,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Delete {
-                key_space: BUCKET_FREE_INDEX.to_string(),
+                key_space: BUCKET_FREE_INDEX,
                 key: free_key(backend, old, bucket).into(),
                 txn_id: Some(txn_id),
             }))
@@ -732,7 +732,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BUCKET_FREE_INDEX.to_string(),
+                key_space: BUCKET_FREE_INDEX,
                 key: free_key(backend, new, bucket).into(),
                 value: ByteView::from(Vec::new()),
                 txn_id: Some(txn_id),
@@ -748,7 +748,7 @@ impl BlobHandler {
         load: u64,
     ) -> Result<(), BlobError> {
         let mut writes = vec![(
-            BUCKET_STATS_DB.to_string(),
+            BUCKET_STATS_DB,
             stats_key(backend, bucket).into(),
             load.to_le_bytes().to_vec().into(),
         )];
@@ -757,11 +757,7 @@ impl BlobHandler {
             .is_some_and(|limit| load < limit)
         {
             let key = free_key(backend, load, bucket).into();
-            writes.push((
-                BUCKET_FREE_INDEX.to_string(),
-                key,
-                ByteView::from(Vec::new()),
-            ));
+            writes.push((BUCKET_FREE_INDEX, key, ByteView::from(Vec::new())));
         }
         let event = self
             .storage
@@ -798,7 +794,7 @@ impl BlobHandler {
                 let event = self
                     .storage
                     .send_effect(Effect::Storage(StorageEffect::Iter {
-                        key_space: BUCKET_STATS_DB.to_string(),
+                        key_space: BUCKET_STATS_DB,
                         prefix: Some(prefix.clone().into()),
                         start: start.take().map(IterStart::After),
                         limit: BACKFILL_PAGE,
@@ -825,11 +821,7 @@ impl BlobHandler {
                         .is_some_and(|limit| load < limit)
                     {
                         let key = free_key(&backend, load, &bucket).into();
-                        writes.push((
-                            BUCKET_FREE_INDEX.to_string(),
-                            key,
-                            ByteView::from(Vec::new()),
-                        ));
+                        writes.push((BUCKET_FREE_INDEX, key, ByteView::from(Vec::new())));
                     }
                 }
                 if !writes.is_empty() {
@@ -944,7 +936,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Delete {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 txn_id: Some(txn_id),
             }))
@@ -1022,7 +1014,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BUCKET_STATS_DB.to_string(),
+                key_space: BUCKET_STATS_DB,
                 key: stats_key(&location.backend, &location.storage_bucket).into(),
                 value: load.saturating_sub(1).to_le_bytes().to_vec().into(),
                 txn_id: Some(txn_id),
@@ -1051,7 +1043,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Delete {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 txn_id: Some(txn_id),
             }))
@@ -1108,7 +1100,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 txn_id: Some(txn_id),
             }))
@@ -1129,7 +1121,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key: intent_key(location),
                 txn_id: None,
             }))
@@ -1244,7 +1236,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: BUCKET_STATS_DB.to_string(),
+                key_space: BUCKET_STATS_DB,
                 key: stats_key(backend, bucket).into(),
                 value: adjusted.to_le_bytes().to_vec().into(),
                 txn_id: Some(txn_id),
@@ -1277,7 +1269,7 @@ impl BlobHandler {
             let event = self
                 .storage
                 .send_effect(Effect::Storage(StorageEffect::Write {
-                    key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                    key_space: BLOB_CLEANUP_KEYSPACE,
                     key: intent_key(location),
                     value,
                     txn_id: Some(txn_id),
@@ -1341,7 +1333,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: BUCKET_STATS_DB.to_string(),
+                key_space: BUCKET_STATS_DB,
                 key: stats_key(backend, bucket).into(),
                 txn_id: Some(txn_id),
             }))
@@ -1421,7 +1413,7 @@ impl BlobHandler {
             self.io_timeout(),
             self.storage
                 .send_effect(Effect::Storage(StorageEffect::Iter {
-                    key_space: BUCKET_STATS_DB.to_string(),
+                    key_space: BUCKET_STATS_DB,
                     prefix: Some(prefix.clone().into()),
                     start,
                     limit: 1,

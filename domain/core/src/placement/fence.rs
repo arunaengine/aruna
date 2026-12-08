@@ -22,9 +22,9 @@ pub fn write_generation(config: &RealmConfigDocument, placement: &PlacementRef) 
 }
 
 /// The bucket's fence read, addressed for a batch read inside a transaction.
-pub fn fence_read(realm_id: &RealmId, placement: &PlacementRef) -> (String, Key) {
+pub fn fence_read(realm_id: &RealmId, placement: &PlacementRef) -> (&'static str, Key) {
     (
-        WRITE_FENCE_KEYSPACE.to_string(),
+        WRITE_FENCE_KEYSPACE,
         placement_fence_key(realm_id, placement),
     )
 }
@@ -89,7 +89,7 @@ impl WriteFence {
     }
 
     /// Fence reads to append to a batch read inside the write transaction.
-    pub fn reads(&self) -> Vec<(String, Key)> {
+    pub fn reads(&self) -> Vec<(&'static str, Key)> {
         self.buckets
             .iter()
             .map(|(realm_id, placement, _)| fence_read(realm_id, placement))

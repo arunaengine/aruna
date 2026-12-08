@@ -96,10 +96,10 @@ fn written_grant(turn: &Step) -> (BucketHolder, usize) {
         panic!("expected the grant write, got {turn:?}");
     };
     let (space, _, value) = writes.last().unwrap();
-    assert_eq!(space, BUCKET_HOLDER_KEYSPACE);
+    assert_eq!(*space, BUCKET_HOLDER_KEYSPACE);
     // The audit record of the grant commits in the same batch.
     let (audit_space, _, audit) = &writes[writes.len() - 2];
-    assert_eq!(audit_space, aruna_core::keyspaces::BUCKET_AUDIT_KEYSPACE);
+    assert_eq!(*audit_space, aruna_core::keyspaces::BUCKET_AUDIT_KEYSPACE);
     let record = BucketAuditRecord::from_bytes(audit).unwrap();
     assert_eq!(
         (record.action, record.actor, record.outcome),

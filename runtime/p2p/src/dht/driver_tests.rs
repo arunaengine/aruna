@@ -136,16 +136,15 @@ async fn make_driver(seed: u8) -> (DhtDriver, ConnectionPool, TempDir) {
     );
     let (_cmd_tx, cmd_rx) = mpsc::bounded_blocking_async(CMD_CHANNEL_CAPACITY);
     let (_inbound_tx, inbound_rx) = mpsc::bounded_blocking_async(1);
-    let driver = DhtDriver::with_clock(
-        state,
-        DhtClock::new(),
+    let parts = DriverParts {
         endpoint,
-        storage,
-        pool.clone(),
+        storage: storage.into(),
+        connection_pool: pool.clone(),
         cmd_rx,
         inbound_rx,
-        CancellationToken::new(),
-    );
+        shutdown: CancellationToken::new(),
+    };
+    let driver = DhtDriver::with_clock(state, DhtClock::new(), parts);
     (driver, pool, directory)
 }
 
@@ -176,7 +175,7 @@ fn spawn_revision_worker(
 async fn read_entries(storage: &StorageHandle, key: DhtKeyId) -> Vec<StoredEntry> {
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))
@@ -199,7 +198,7 @@ async fn index_entries(storage: &StorageHandle, index: DeadlineIndex) -> Vec<Dea
 async fn read_count(storage: &StorageHandle) -> u64 {
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             key: ByteView::from(KEY_COUNT_KEY),
             txn_id: None,
         }))
@@ -216,7 +215,7 @@ async fn read_count(storage: &StorageHandle) -> u64 {
 async fn write_count(storage: &StorageHandle, count: u64) {
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             key: ByteView::from(KEY_COUNT_KEY),
             value: ByteView::from(count.to_le_bytes().as_slice()),
             txn_id: None,
@@ -231,7 +230,7 @@ async fn write_count(storage: &StorageHandle, count: u64) {
 async fn row_exists(storage: &StorageHandle, key: DhtKeyId) -> bool {
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))
@@ -252,12 +251,12 @@ async fn write_indexed_row(
         .send_effect(Effect::Storage(StorageEffect::BatchWrite {
             writes: vec![
                 (
-                    DHT_KEYSPACE.to_string(),
+                    DHT_KEYSPACE,
                     ByteView::from(entry.key.as_bytes().as_slice()),
                     ByteView::from(value),
                 ),
                 (
-                    DHT_META_KEYSPACE.to_string(),
+                    DHT_META_KEYSPACE,
                     ByteView::from(deadline_key(index, entry)),
                     ByteView::from(Vec::new()),
                 ),
@@ -570,7 +569,7 @@ async fn key_limit_enforced() {
     let (_directory, storage) = open_storage();
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             key: ByteView::from(KEY_COUNT_KEY),
             value: ByteView::from(MAX_STORED_KEYS.to_le_bytes().as_slice()),
             txn_id: None,
@@ -596,7 +595,7 @@ async fn key_limit_enforced() {
 
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))
@@ -960,7 +959,7 @@ async fn cleanup_deletes_floor() {
     assert_eq!(read_count(&storage).await, 0);
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))
@@ -979,7 +978,7 @@ async fn cleanup_clears_orphan() {
     let raw_key = deadline_key(DeadlineIndex::Floor, entry);
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             key: ByteView::from(raw_key),
             value: ByteView::from(Vec::new()),
             txn_id: None,
@@ -1017,7 +1016,7 @@ async fn cleanup_skips_bad() {
     for raw_key in [invalid.clone(), deadline_key(DeadlineIndex::Active, entry)] {
         let event = storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: DHT_META_KEYSPACE.to_string(),
+                key_space: DHT_META_KEYSPACE,
                 key: ByteView::from(raw_key),
                 value: ByteView::from(Vec::new()),
                 txn_id: None,
@@ -1035,7 +1034,7 @@ async fn cleanup_skips_bad() {
     );
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_META_KEYSPACE.to_string(),
+            key_space: DHT_META_KEYSPACE,
             key: ByteView::from(invalid),
             txn_id: None,
         }))
@@ -1064,17 +1063,17 @@ async fn cleanup_preserves_corrupt() {
         let entry = DeadlineEntry { deadline: 10, key };
         let writes = vec![
             (
-                DHT_KEYSPACE.to_string(),
+                DHT_KEYSPACE,
                 ByteView::from(key.as_bytes().as_slice()),
                 ByteView::from(value.as_slice()),
             ),
             (
-                DHT_META_KEYSPACE.to_string(),
+                DHT_META_KEYSPACE,
                 ByteView::from(deadline_key(DeadlineIndex::Active, entry)),
                 ByteView::from(Vec::new()),
             ),
             (
-                DHT_META_KEYSPACE.to_string(),
+                DHT_META_KEYSPACE,
                 ByteView::from(KEY_COUNT_KEY),
                 ByteView::from(1u64.to_le_bytes().as_slice()),
             ),
@@ -1107,7 +1106,7 @@ async fn cleanup_preserves_corrupt() {
         assert_eq!(read_count(&storage).await, 1);
         let event = storage
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: DHT_KEYSPACE.to_string(),
+                key_space: DHT_KEYSPACE,
                 key: ByteView::from(key.as_bytes().as_slice()),
                 txn_id: None,
             }))
@@ -1263,7 +1262,7 @@ async fn corrupt_row_preserved() {
     let corrupt = ByteView::from(b"not-postcard".as_slice());
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             value: corrupt.clone(),
             txn_id: None,
@@ -1289,7 +1288,7 @@ async fn corrupt_row_preserved() {
 
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))
@@ -1315,7 +1314,7 @@ async fn stale_merge_rejected() {
 
     let event = storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: DHT_KEYSPACE.to_string(),
+            key_space: DHT_KEYSPACE,
             key: ByteView::from(key.as_bytes().as_slice()),
             txn_id: None,
         }))

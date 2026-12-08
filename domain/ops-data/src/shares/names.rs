@@ -67,7 +67,7 @@ impl Operation for ClaimNameOperation {
         }
         self.writing = true;
         Ok(Next::Call(IoCall::Write(vec![(
-            SHARE_NAME_KEYSPACE.to_string(),
+            SHARE_NAME_KEYSPACE,
             self.row.clone(),
             self.until.to_be_bytes().to_vec().into(),
         )])))
@@ -97,7 +97,7 @@ impl Operation for ReleaseNameOperation {
     type Error = ShareError;
 
     fn first(&mut self) -> Result<Next<()>, ShareError> {
-        let row = (SHARE_NAME_KEYSPACE.to_string(), self.row.clone());
+        let row = (SHARE_NAME_KEYSPACE, self.row.clone());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -120,10 +120,7 @@ mod tests {
     fn answered(stored: Option<u64>) -> (ClaimNameOperation, Result<Next<bool>, ShareError>) {
         let mut operation = ClaimNameOperation::new("data", "in/a.txt", 100, 200);
         assert_eq!(operation.transaction(), TransactionMode::Write);
-        let row = (
-            SHARE_NAME_KEYSPACE.to_string(),
-            name_key("data", "in/a.txt"),
-        );
+        let row = (SHARE_NAME_KEYSPACE, name_key("data", "in/a.txt"));
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         let value = stored.map(|until| until.to_be_bytes().to_vec().into());
         let turn = operation.next(IoResult::Values(vec![value]));
@@ -136,7 +133,7 @@ mod tests {
         for stored in [None, Some(100), Some(50)] {
             let (mut operation, turn) = answered(stored);
             let row = (
-                SHARE_NAME_KEYSPACE.to_string(),
+                SHARE_NAME_KEYSPACE,
                 name_key("data", "in/a.txt"),
                 200u64.to_be_bytes().to_vec().into(),
             );
@@ -163,10 +160,7 @@ mod tests {
     #[test]
     fn release_deletes_row() {
         let mut operation = ReleaseNameOperation::new("data", "in/a.txt");
-        let row = (
-            SHARE_NAME_KEYSPACE.to_string(),
-            name_key("data", "in/a.txt"),
-        );
+        let row = (SHARE_NAME_KEYSPACE, name_key("data", "in/a.txt"));
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Delete(vec![row]))));
         assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
     }

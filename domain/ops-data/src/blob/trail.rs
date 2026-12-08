@@ -53,7 +53,7 @@ impl DropTrailOperation {
     fn read_page(&mut self) -> Next<()> {
         self.last = None;
         Next::Call(IoCall::Page {
-            space: DELETE_TRAIL_KEYSPACE.to_string(),
+            space: DELETE_TRAIL_KEYSPACE,
             prefix: self.prefix.clone(),
             after: None,
             limit: TRAIL_PAGE,
@@ -80,7 +80,7 @@ impl Operation for DropTrailOperation {
         let (rows, next) = result.page()?;
         self.last = Some(next.is_none());
         let deletes = (rows.into_iter())
-            .map(|(key, _)| (DELETE_TRAIL_KEYSPACE.to_string(), key))
+            .map(|(key, _)| (DELETE_TRAIL_KEYSPACE, key))
             .collect();
         Ok(Next::Call(IoCall::Delete(deletes)))
     }
@@ -97,7 +97,7 @@ mod tests {
 
     fn read() -> Next<()> {
         Next::Call(IoCall::Page {
-            space: DELETE_TRAIL_KEYSPACE.to_string(),
+            space: DELETE_TRAIL_KEYSPACE,
             prefix: bucket_prefix(group(), "b", 1).into(),
             after: None,
             limit: TRAIL_PAGE,
@@ -115,7 +115,7 @@ mod tests {
     fn delete(keys: &[&[u8]]) -> Next<()> {
         Next::Call(IoCall::Delete(
             (keys.iter())
-                .map(|key| (DELETE_TRAIL_KEYSPACE.to_string(), key.to_vec().into()))
+                .map(|key| (DELETE_TRAIL_KEYSPACE, key.to_vec().into()))
                 .collect(),
         ))
     }

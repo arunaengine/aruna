@@ -147,7 +147,7 @@ impl SearchBucketsOperation {
         }
         self.state = SearchBucketsState::ScanBuckets;
         Ok(Next::Call(IoCall::Page {
-            space: S3_BUCKET_KEYSPACE.to_string(),
+            space: S3_BUCKET_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.next_start_after.clone(),
             limit: Self::SCAN_LIMIT.min(remaining),
@@ -252,13 +252,10 @@ impl SearchBucketsOperation {
         self.state = SearchBucketsState::ReadMetadata;
         let key: Key = hit.bucket.as_bytes().to_vec().into();
         let reads = match set_id {
-            Some(set_id) => vec![(
-                DISTRIBUTION_KEYSPACE.to_string(),
-                set_id.to_bytes().to_vec().into(),
-            )],
+            Some(set_id) => vec![(DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec().into())],
             None => vec![
-                (BUCKET_METADATA_KEYSPACE.to_string(), key.clone()),
-                (BUCKET_CREATION_KEYSPACE.to_string(), key),
+                (BUCKET_METADATA_KEYSPACE, key.clone()),
+                (BUCKET_CREATION_KEYSPACE, key),
             ],
         };
         self.pending = Some(hit);
@@ -582,7 +579,12 @@ mod tests {
         assert_eq!(sets, [("shared", Some(set_id)), ("single", None)]);
     }
 
-    async fn write_value(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn write_value(
+        context: &DriverContext,
+        key_space: &'static str,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) {
         aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 

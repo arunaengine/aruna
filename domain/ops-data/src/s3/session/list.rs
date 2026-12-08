@@ -37,7 +37,7 @@ impl ListSessionsOperation {
 
     fn owners(&self, after: Option<Key>) -> Next<Vec<S3Session>> {
         Next::Call(IoCall::Page {
-            space: SESSION_OWNER_KEYSPACE.to_string(),
+            space: SESSION_OWNER_KEYSPACE,
             prefix: self.user_identity.to_storage_key().into(),
             after,
             limit: OWNER_SCAN_BATCH,
@@ -57,7 +57,7 @@ impl ListSessionsOperation {
         }
         self.phase = ListPhase::Sessions;
         let reads = (self.access_keys.iter())
-            .map(|key| (S3_SESSION_KEYSPACE.to_string(), key.as_bytes().into()))
+            .map(|key| (S3_SESSION_KEYSPACE, key.as_bytes().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -116,7 +116,7 @@ mod tests {
 
     fn page(after: Option<Key>) -> Next<Vec<S3Session>> {
         Next::Call(IoCall::Page {
-            space: SESSION_OWNER_KEYSPACE.to_string(),
+            space: SESSION_OWNER_KEYSPACE,
             prefix: user().to_storage_key().into(),
             after,
             limit: OWNER_SCAN_BATCH,

@@ -31,7 +31,7 @@ pub(super) fn record_outbox(effect: &StorageEffect) {
         _ => return,
     };
     let lines: String = (rows.into_iter())
-        .filter(|(key_space, _, _)| key_space.as_str() == SYNC_OUTBOX_KEYSPACE)
+        .filter(|(key_space, _, _)| **key_space == SYNC_OUTBOX_KEYSPACE)
         .map(|(_, key, value)| {
             let target = postcard::from_bytes::<DocumentOutboxRecord>(value)
                 .map(|record| format!("{:?}", record.target))

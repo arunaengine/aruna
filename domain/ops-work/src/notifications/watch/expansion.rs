@@ -267,13 +267,10 @@ impl WatchExpandOperation {
         let mut reads: Vec<(KeySpace, Key)> = (guarded.iter())
             .map(|subscription| {
                 let key = watch_subscription_key(subscription.owner, subscription.watch_id);
-                (WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(), key)
+                (WATCH_SUBSCRIPTIONS_KEYSPACE, key)
             })
             .collect();
-        reads.push((
-            AUTH_KEYSPACE.to_string(),
-            self.realm_id.as_bytes().to_vec().into(),
-        ));
+        reads.push((AUTH_KEYSPACE, self.realm_id.as_bytes().to_vec().into()));
         for candidate in candidates {
             let group_id = match &candidate.event.detail {
                 WatchEventDetail::MetadataCreated { group_id, .. }
@@ -283,9 +280,9 @@ impl WatchExpandOperation {
             };
             let key: Key = group_id.to_bytes().to_vec().into();
             let known =
-                (reads.iter()).any(|(space, current)| space == AUTH_KEYSPACE && *current == key);
+                (reads.iter()).any(|(space, current)| *space == AUTH_KEYSPACE && *current == key);
             if !known {
-                reads.push((AUTH_KEYSPACE.to_string(), key));
+                reads.push((AUTH_KEYSPACE, key));
             }
         }
         self.guarded = guarded;
@@ -423,7 +420,7 @@ impl WatchExpandOperation {
         let Some(key) = self.retry_key.clone() else {
             return self.mark();
         };
-        let space = WATCH_INTEREST_KEYSPACE.to_string();
+        let space = WATCH_INTEREST_KEYSPACE;
         if self.retry_value.is_none() {
             self.state = ExpandState::RetryRead;
             return Ok(Next::Call(IoCall::Read(vec![(space, key.into())])));
@@ -478,11 +475,7 @@ impl WatchExpandOperation {
             return Err(full_queue("watch retry byte cap reached"));
         }
         self.state = ExpandState::RetryWrite;
-        let row = (
-            WATCH_INTEREST_KEYSPACE.to_string(),
-            key.into(),
-            value.into(),
-        );
+        let row = (WATCH_INTEREST_KEYSPACE, key.into(), value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 
@@ -586,7 +579,7 @@ impl Operation for WatchExpandOperation {
                 Some(_) => {
                     let key = self.retry_key.clone().ok_or(IoError::Unfinished)?;
                     self.state = ExpandState::RetryDelete;
-                    let row = (WATCH_INTEREST_KEYSPACE.to_string(), key.into());
+                    let row = (WATCH_INTEREST_KEYSPACE, key.into());
                     Ok(Next::Call(IoCall::Delete(vec![row])))
                 }
                 // Another run drained the row meanwhile.
@@ -733,7 +726,7 @@ impl Operation for RetryDrainOperation {
     fn first(&mut self) -> DrainTurn {
         // Sent as an effect, so a failed scan comes back as an event and still keeps the marker.
         let scan = StorageEffect::Iter {
-            key_space: WATCH_INTEREST_KEYSPACE.to_string(),
+            key_space: WATCH_INTEREST_KEYSPACE,
             prefix: Some(watch_retry_prefix(self.realm_id).into()),
             start: None,
             limit: RETRY_BATCH_CAP.saturating_add(1),

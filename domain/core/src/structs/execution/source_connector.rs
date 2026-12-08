@@ -122,7 +122,6 @@ impl SourceConnector {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         connector_id: Ulid,
         group_id: GroupId,
@@ -130,7 +129,6 @@ impl SourceConnector {
         kind: SourceConnectorKind,
         public_config: HashMap<String, String>,
         created_at: SystemTime,
-        updated_at: SystemTime,
         created_by: UserId,
     ) -> Self {
         Self {
@@ -140,7 +138,7 @@ impl SourceConnector {
             kind,
             public_config,
             created_at,
-            updated_at,
+            updated_at: created_at,
             created_by,
             namespace: None,
         }
@@ -249,7 +247,6 @@ mod tests {
                 kind,
                 config,
                 time,
-                time,
                 test_user_id(1),
             )
         };
@@ -303,7 +300,6 @@ mod tests {
             SourceConnectorKind::Http,
             config,
             at,
-            at,
             user,
         );
         let base = http.base_url();
@@ -330,7 +326,6 @@ mod tests {
                 ("endpoint".to_string(), "https://s3.example.com".to_string()),
                 ("region".to_string(), "eu-central-1".to_string()),
             ]),
-            SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
             test_user_id(3),
         );
@@ -363,7 +358,6 @@ mod tests {
                 "endpoint".to_string(),
                 "https://webdav.example.com".to_string(),
             )]),
-            SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
             test_user_id(7),
         );

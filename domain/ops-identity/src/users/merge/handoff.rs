@@ -154,7 +154,7 @@ impl HandoffWrite {
         let document = DocumentTarget::RealmConfig { realm_id };
         let placement = target_placement_ref(&config, &document, Default::default());
         self.batch.writes.push((
-            document.storage_keyspace().to_string(),
+            document.storage_keyspace(),
             document.storage_key(),
             config.to_bytes(&self.config.actor)?.into(),
         ));
@@ -194,14 +194,8 @@ impl Operation for HandoffWrite {
         let document = DocumentTarget::RealmConfig { realm_id };
         let target = AdminDocumentTarget::RealmConfig { realm_id };
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
         ])))
     }
 

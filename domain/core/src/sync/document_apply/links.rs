@@ -52,10 +52,7 @@ impl RowPlan for LinkPlan {
         if !newer {
             return Ok(Planned::output(PlacementOutcome::Accepted(false)));
         }
-        let row = (
-            self.target.storage_keyspace().to_string(),
-            self.target.storage_key(),
-        );
+        let row = (self.target.storage_keyspace(), self.target.storage_key());
         let mut writes = revision_entries(&self.target, change)?;
         let deletes = match &self.bytes {
             Some(bytes) => {

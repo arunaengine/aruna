@@ -116,14 +116,8 @@ impl Operation for InspectSecretOperation {
     fn first(&mut self) -> Result<Next<OnboardingSecretRecord>, InspectSecretError> {
         let enrollment_id = self.input.enrollment_id;
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                ONBOARDING_KEYSPACE.to_string(),
-                secret_record_key(enrollment_id),
-            ),
-            (
-                ONBOARDING_KEYSPACE.to_string(),
-                secret_state_key(enrollment_id),
-            ),
+            (ONBOARDING_KEYSPACE, secret_record_key(enrollment_id)),
+            (ONBOARDING_KEYSPACE, secret_state_key(enrollment_id)),
         ])))
     }
 

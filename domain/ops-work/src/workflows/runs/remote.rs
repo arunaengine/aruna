@@ -736,7 +736,7 @@ impl Operation for RemoteReadOperation {
                         let key = Key::from(pin.bucket.as_bytes().to_vec());
                         self.step = RemoteStep::PinCheck(PinPhase::LocalEncrypt(pin));
                         Ok(Next::Call(IoCall::Read(vec![(
-                            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                            BUCKET_ENCRYPTION_KEYSPACE,
                             key,
                         )])))
                     }
@@ -855,7 +855,7 @@ impl Operation for RemoteReadOperation {
                             });
                             self.step = RemoteStep::AuthList(state);
                             Ok(Next::Call(IoCall::Read(vec![(
-                                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                                BUCKET_ENCRYPTION_KEYSPACE,
                                 key,
                             )])))
                         }

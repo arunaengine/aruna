@@ -191,7 +191,7 @@ async fn link_routes_authorize() {
         }) = context
             .storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: key_space.into(),
+                key_space,
                 key: key.into(),
                 txn_id: None,
             })
@@ -303,7 +303,7 @@ async fn link_routes_authorize() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: LINK_SECRET_KEYSPACE.into(),
+            key_space: LINK_SECRET_KEYSPACE,
             key: link_id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -383,7 +383,7 @@ async fn holder_copy_refuses() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REPOSITORY_LINK_KEYSPACE.into(),
+            key_space: REPOSITORY_LINK_KEYSPACE,
             key: copy.target().storage_key(),
             value: copy.to_bytes().unwrap().into(),
             txn_id: None,
@@ -648,7 +648,7 @@ async fn admin_rights_limited() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REPOSITORY_LINK_KEYSPACE.into(),
+            key_space: REPOSITORY_LINK_KEYSPACE,
             key: aruna_core::repository::link::link_key(document_id, link_id).into(),
             value: stored.to_bytes().unwrap().into(),
             txn_id: None,
@@ -873,7 +873,7 @@ async fn viewer(linked: &Linked) -> AuthContext {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.into(),
+            key_space: AUTH_KEYSPACE,
             key: key.clone().into(),
             txn_id: None,
         })
@@ -898,7 +898,7 @@ async fn viewer(linked: &Linked) -> AuthContext {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: AUTH_KEYSPACE.into(),
+            key_space: AUTH_KEYSPACE,
             key: key.into(),
             value: group.to_bytes(&actor).unwrap().into(),
             txn_id: None,

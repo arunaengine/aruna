@@ -107,7 +107,7 @@ fn raises_and_reads() {
         let Ok(Next::Call(IoCall::Write(rows))) = next else {
             return false;
         };
-        let row = (rows[0].0.as_str(), rows[0].1.as_ref());
+        let row = (rows[0].0, rows[0].1.as_ref());
         assert_eq!(row, (COMPUTE_DEPARTURE_KEYSPACE, START_FENCE_KEY));
         assert_eq!(raise.next(IoResult::Done), Ok(Next::Done(())));
         true

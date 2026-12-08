@@ -719,7 +719,7 @@ async fn token_reads_old(seed: &SeedNode) -> TestResult<()> {
         put("new.txt").await?;
         // A removal synced from another node left this bucket due; issuing the token raises first.
         let due = aruna_core::effects::StorageEffect::Write {
-            key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::ABE_DUE_KEYSPACE,
             key: bucket_id.to_bytes().to_vec().into(),
             value: vec![1].into(),
             txn_id: None,
@@ -782,7 +782,7 @@ async fn token_grants(
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
     let scan = StorageEffect::Iter {
-        key_space: aruna_core::keyspaces::ABE_GRANT_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::ABE_GRANT_KEYSPACE,
         prefix: None,
         start: None,
         limit: usize::MAX,
@@ -1029,7 +1029,7 @@ async fn token_requests(
     use aruna_core::effects::StorageEffect;
     use aruna_core::events::{Event, StorageEvent};
     let scan = StorageEffect::Iter {
-        key_space: aruna_core::keyspaces::ABE_REQUEST_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::ABE_REQUEST_KEYSPACE,
         prefix: None,
         start: None,
         limit: usize::MAX,
@@ -1162,7 +1162,7 @@ async fn token_needs_credential(seed: &SeedNode) -> TestResult<()> {
                 panic!("unexpected effect {effect:?}");
             };
             if let aruna_core::effects::StorageEffect::Iter { key_space, .. } = &effect {
-                assert_ne!(key_space, aruna_core::keyspaces::USER_KEY_KEYSPACE);
+                assert_ne!(*key_space, aruna_core::keyspaces::USER_KEY_KEYSPACE);
             }
             let event = seed
                 .context
@@ -1272,7 +1272,7 @@ async fn token_limit_revokes() -> TestResult<()> {
                     prefix.clone(),
                     ulid::Ulid::from_parts(id, 0).to_bytes().to_vec(),
                 ];
-                let space = aruna_core::keyspaces::ABE_GRANT_KEYSPACE.to_string();
+                let space = aruna_core::keyspaces::ABE_GRANT_KEYSPACE;
                 (space, key.concat().into(), value.clone().into())
             })
             .collect();

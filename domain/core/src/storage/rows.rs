@@ -10,8 +10,8 @@ use crate::operation::{Operation, TransactionMode};
 use crate::types::{Key, KeySpace, Value};
 
 /// The call that reads one row.
-pub fn read_row(space: &str, key: impl Into<Key>) -> IoCall {
-    IoCall::Read(vec![(space.to_string(), key.into())])
+pub fn read_row(space: KeySpace, key: impl Into<Key>) -> IoCall {
+    IoCall::Read(vec![(space, key.into())])
 }
 
 /// One call outside any transaction, run as a child of a host in a transaction.
@@ -91,11 +91,11 @@ pub fn encode<T: Serialize>(value: &T) -> Result<Value, IoError> {
 
 /// One row to write with its value encoded, for an `IoCall::Write`.
 pub fn encoded_row<T: Serialize>(
-    space: &str,
+    space: KeySpace,
     key: impl Into<Key>,
     value: &T,
 ) -> Result<(KeySpace, Key, Value), IoError> {
-    Ok((space.to_string(), key.into(), encode(value)?))
+    Ok((space, key.into(), encode(value)?))
 }
 
 /// Reads every row below a prefix one page at a time, so an operation handles each page before
@@ -111,9 +111,9 @@ pub struct PrefixPages {
 
 impl PrefixPages {
     /// Pages of at most `limit` rows below `prefix`.
-    pub fn new(space: &str, prefix: impl Into<Key>, limit: usize) -> Self {
+    pub fn new(space: KeySpace, prefix: impl Into<Key>, limit: usize) -> Self {
         Self {
-            space: space.to_string(),
+            space,
             prefix: prefix.into(),
             after: None,
             limit,
@@ -124,7 +124,7 @@ impl PrefixPages {
     /// The call for the next page.
     pub fn call(&self) -> IoCall {
         IoCall::Page {
-            space: self.space.clone(),
+            space: self.space,
             prefix: self.prefix.clone(),
             after: self.after.clone(),
             limit: self.limit,
@@ -149,24 +149,24 @@ impl PrefixPages {
 /// pass read it wrote a newer revision, and its work is looked at again.
 #[derive(Debug, PartialEq)]
 pub struct SettleMarkerOperation {
-    key_space: String,
+    key_space: KeySpace,
     key: Vec<u8>,
     seen: Vec<u8>,
     deleting: bool,
 }
 
 impl SettleMarkerOperation {
-    pub fn new(key_space: &str, key: Vec<u8>, seen: Vec<u8>) -> Self {
+    pub fn new(key_space: KeySpace, key: Vec<u8>, seen: Vec<u8>) -> Self {
         Self {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             seen,
             deleting: false,
         }
     }
 
-    fn row(&self) -> (String, Key) {
-        (self.key_space.clone(), self.key.clone().into())
+    fn row(&self) -> (&'static str, Key) {
+        (self.key_space, self.key.clone().into())
     }
 }
 
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn decodes_written_row() {
         let (space, row_key, value) = encoded_row("rows", key("a"), &(7u32, "x")).unwrap();
-        assert_eq!((space.as_str(), row_key), ("rows", key("a")));
+        assert_eq!((space, row_key), ("rows", key("a")));
         let read = IoResult::Values(vec![Some(value)]);
         assert_eq!(
             decoded::<(u32, String)>(read),
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(
             pages.call(),
             IoCall::Page {
-                space: "rows".to_string(),
+                space: "rows",
                 prefix: key("p/"),
                 after: Some(key("p/2")),
                 limit: 2,

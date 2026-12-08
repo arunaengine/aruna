@@ -224,7 +224,7 @@ impl Operation for RootsCheckOperation {
 
     fn first(&mut self) -> RootsNext {
         Ok(Next::Call(IoCall::Page {
-            space: SOURCE_ROOT_KEYSPACE.to_string(),
+            space: SOURCE_ROOT_KEYSPACE,
             prefix: self.set_id.to_bytes().to_vec().into(),
             after: self.after.clone().map(Key::from),
             limit: ROOT_PAGE,
@@ -254,7 +254,7 @@ impl Operation for RootsCheckOperation {
                 Ok(StagingSourceEvent::CheckResult) => {
                     let (digest, _) = self.probing.as_ref().ok_or(RootsError::NotFinished)?;
                     let row = (
-                        SOURCE_ROOT_KEYSPACE.to_string(),
+                        SOURCE_ROOT_KEYSPACE,
                         checked_key(self.set_id, digest).into(),
                         Vec::new().into(),
                     );
@@ -304,7 +304,7 @@ mod tests {
         value: Vec<u8>,
     ) {
         let write = StorageEffect::Write {
-            key_space: SOURCE_ROOT_KEYSPACE.to_string(),
+            key_space: SOURCE_ROOT_KEYSPACE,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -388,7 +388,7 @@ mod tests {
 
     fn page_read(after: Option<Vec<u8>>) -> Next<RootsOutcome> {
         Next::Call(IoCall::Page {
-            space: SOURCE_ROOT_KEYSPACE.to_string(),
+            space: SOURCE_ROOT_KEYSPACE,
             prefix: SET.to_bytes().to_vec().into(),
             after: after.map(Key::from),
             limit: ROOT_PAGE,
@@ -451,7 +451,7 @@ mod tests {
             Ok(Next::Call(check))
         );
         let mark = (
-            SOURCE_ROOT_KEYSPACE.to_string(),
+            SOURCE_ROOT_KEYSPACE,
             checked_key(SET, &digest).into(),
             Vec::new().into(),
         );

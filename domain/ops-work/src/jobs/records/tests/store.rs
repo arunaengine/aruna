@@ -137,7 +137,7 @@ async fn keeps_attempt_state() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: JOB_KEYSPACE.to_string(),
+            key_space: JOB_KEYSPACE,
             key: job_record_key(logical.job_id),
             value: logical.to_bytes().expect("logical row encodes").into(),
             txn_id: None,

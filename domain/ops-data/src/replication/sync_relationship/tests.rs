@@ -240,7 +240,7 @@ pub(super) fn page_call(
     after: Option<Key>,
 ) -> IoCall {
     IoCall::Page {
-        space: direction.keyspace().to_string(),
+        space: direction.keyspace(),
         prefix: ByteView::from(bucket.map(sync_relationship_prefix).unwrap_or_default()),
         after,
         limit: RELATIONSHIP_PAGE_SIZE,

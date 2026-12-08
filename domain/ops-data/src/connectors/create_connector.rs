@@ -153,7 +153,7 @@ impl SourceConnectorOperation {
     fn scan_ids(&mut self, start_after: Option<Key>) -> Next<SourceConnectorResult> {
         self.stage = Stage::Scan;
         let iter = StorageEffect::Iter {
-            key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+            key_space: SOURCE_INDEX_KEYSPACE,
             prefix: None,
             start: start_after.map(IterStart::After),
             limit: LIST_CONNECTOR_SIZE,
@@ -198,24 +198,20 @@ impl SourceConnectorOperation {
             self.input.kind,
             self.input.public_config.clone(),
             now,
-            now,
             self.input.created_by,
         )
         .with_namespace(&self.input.secret_config);
         let secret =
             SourceConnectorSecret::new(connector_id, self.input.secret_config.clone(), now);
-        let id_row = (
-            SOURCE_ID_KEYSPACE.to_string(),
-            connector_id_key(connector_id),
-        );
+        let id_row = (SOURCE_ID_KEYSPACE, connector_id_key(connector_id));
         let writes = vec![
             (
-                SOURCE_INDEX_KEYSPACE.to_string(),
+                SOURCE_INDEX_KEYSPACE,
                 source_connector_key(connector.group_id, connector.connector_id),
                 connector.to_bytes()?.into(),
             ),
             (
-                id_row.0.clone(),
+                id_row.0,
                 id_row.1.clone(),
                 self.input.group_id.to_bytes().to_vec().into(),
             ),

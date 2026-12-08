@@ -174,7 +174,7 @@ async fn read_realm_config(driver_ctx: &DriverContext, realm_id: &RealmId) -> Re
     match driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             txn_id: None,
         }))
@@ -287,7 +287,7 @@ async fn spawn_node(
     match driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: ByteView::from(
                 config
@@ -1101,7 +1101,7 @@ async fn claim_failure_reported() {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Delete {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: node.realm_id.as_bytes().to_vec().into(),
             txn_id: None,
         }))
@@ -1387,7 +1387,7 @@ async fn install_deny_policy(node: &TestNode, expression: &str) {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(node.realm_id.as_bytes().to_vec()),
             value: ByteView::from(bytes),
             txn_id: None,
@@ -1515,7 +1515,7 @@ async fn foreign_realm_unimplemented() {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             key: ByteView::from(foreign_user_id.to_bytes()),
             value: ByteView::from(
                 User {
@@ -1545,7 +1545,7 @@ async fn foreign_realm_unimplemented() {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(foreign_realm_id.as_bytes().to_vec()),
             value: ByteView::from(
                 RealmConfigDocument::default_for_realm(foreign_realm_id, Vec::new())
@@ -1909,7 +1909,7 @@ async fn alias_token_rejected() {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             key: ByteView::from(alias_user_id.to_bytes()),
             value: ByteView::from(
                 User {
@@ -1974,7 +1974,7 @@ async fn deactivation_cuts_tokens() {
     node.context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             key: ByteView::from(node.realm_admin_id.to_bytes()),
             value: ByteView::from(admin_record.to_bytes(&actor).unwrap()),
             txn_id: None,

@@ -126,8 +126,8 @@ enum State {
 }
 #[derive(Debug, PartialEq)]
 pub struct KeyOperation {
-    deletes: Vec<(String, Key)>,
-    writes: Vec<(String, Key, Value)>,
+    deletes: Vec<(&'static str, Key)>,
+    writes: Vec<(&'static str, Key, Value)>,
     bucket: String,
     auth: AuthContext,
     node: NodeId,
@@ -214,11 +214,8 @@ impl KeyOperation {
     fn fail(&mut self, error: impl Into<KeyError>) -> KeyTurn {
         Err(error.into())
     }
-    fn read(&self, space: &str, key: Vec<u8>) -> KeyTurn {
-        Ok(Next::Call(IoCall::Read(vec![(
-            space.to_string(),
-            key.into(),
-        )])))
+    fn read(&self, space: &'static str, key: Vec<u8>) -> KeyTurn {
+        Ok(Next::Call(IoCall::Read(vec![(space, key.into())])))
     }
     fn newest(&self) -> Option<&UserKeyRecord> {
         self.recipient_keys
@@ -254,26 +251,17 @@ impl KeyOperation {
             self.action,
             KeyAction::Open(_) | KeyAction::Grants(_) | KeyAction::Publish(_)
         );
-        let due = reads_due.then(|| (ABE_DUE_KEYSPACE.to_string(), bucket_id.into()));
+        let due = reads_due.then(|| (ABE_DUE_KEYSPACE, bucket_id.into()));
         Ok(Next::Call(IoCall::Read(
             vec![
-                (AUTH_KEYSPACE.to_string(), realm.clone().into()),
-                (
-                    AUTH_KEYSPACE.to_string(),
-                    info.group_id.to_bytes().to_vec().into(),
-                ),
-                (REALM_CONFIG_KEYSPACE.to_string(), realm.into()),
-                (ABE_PARAMETERS_KEYSPACE.to_string(), key.key().into()),
-                (
-                    ABE_EPOCH_KEYSPACE.to_string(),
-                    key.bucket_id.to_bytes().to_vec().into(),
-                ),
-                (BUCKET_KEY_KEYSPACE.to_string(), key.key().into()),
-                (BUCKET_HOLDER_KEYSPACE.to_string(), holder.concat().into()),
-                (
-                    USER_KEYSPACE.to_string(),
-                    self.recipient().to_bytes().into(),
-                ),
+                (AUTH_KEYSPACE, realm.clone().into()),
+                (AUTH_KEYSPACE, info.group_id.to_bytes().to_vec().into()),
+                (REALM_CONFIG_KEYSPACE, realm.into()),
+                (ABE_PARAMETERS_KEYSPACE, key.key().into()),
+                (ABE_EPOCH_KEYSPACE, key.bucket_id.to_bytes().to_vec().into()),
+                (BUCKET_KEY_KEYSPACE, key.key().into()),
+                (BUCKET_HOLDER_KEYSPACE, holder.concat().into()),
+                (USER_KEYSPACE, self.recipient().to_bytes().into()),
             ]
             .into_iter()
             .chain(due)
@@ -362,7 +350,7 @@ impl KeyOperation {
         };
         self.state = State::Records;
         Ok(Next::Call(IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: prefix.into(),
             after: cursor.map(Key::from),
             limit: MAX_REQUESTS + 1,
@@ -1070,11 +1058,11 @@ mod tests {
         };
         let grants: Vec<&Key> = deletes
             .iter()
-            .filter(|(space, _)| space == ABE_GRANT_KEYSPACE)
+            .filter(|(space, _)| *space == ABE_GRANT_KEYSPACE)
             .map(|(_, key)| key)
             .collect();
         assert_eq!(grants, vec![&values[0].0, &values[1].0]);
-        let rows = deletes.iter().filter(|(s, _)| s == TOKEN_GRANT_KEYSPACE);
+        let rows = deletes.iter().filter(|(s, _)| *s == TOKEN_GRANT_KEYSPACE);
         assert_eq!(rows.count(), 2);
     }
 

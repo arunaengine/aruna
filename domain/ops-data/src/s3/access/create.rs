@@ -258,10 +258,7 @@ impl CreateUserOperation {
         self.pending_secret = Some(drawn);
         self.access = Some(access);
         let reads = vec![
-            (
-                ACCESS_OWNER_KEYSPACE.to_string(),
-                owner_key(self.config.user_identity),
-            ),
+            (ACCESS_OWNER_KEYSPACE, owner_key(self.config.user_identity)),
             group_fence_key(self.config.group_id),
         ];
         self.call(CreateStep::OwnerIndex, IoCall::Read(reads))
@@ -274,10 +271,10 @@ impl CreateUserOperation {
         let new_key = self.new_access()?.access_key.clone();
         self.replace = self.index.contains(&new_key);
         let mut reads: Vec<_> = (self.index.iter())
-            .map(|key| (USER_ACCESS_KEYSPACE.to_string(), key.as_bytes().into()))
+            .map(|key| (USER_ACCESS_KEYSPACE, key.as_bytes().into()))
             .collect();
         if !self.replace {
-            reads.push((USER_ACCESS_KEYSPACE.to_string(), new_key.as_bytes().into()));
+            reads.push((USER_ACCESS_KEYSPACE, new_key.as_bytes().into()));
         }
         self.call(CreateStep::Credentials, IoCall::Read(reads))
     }
@@ -324,7 +321,7 @@ impl CreateUserOperation {
             return self.read_token_buckets();
         }
         let deletes = (stale.iter())
-            .map(|key| (USER_ACCESS_KEYSPACE.to_string(), key.as_bytes().into()))
+            .map(|key| (USER_ACCESS_KEYSPACE, key.as_bytes().into()))
             .collect();
         self.stale = stale;
         self.call(CreateStep::DeleteStale, IoCall::Delete(deletes))
@@ -382,8 +379,8 @@ impl CreateUserOperation {
             .flat_map(|bucket| {
                 let key: Key = bucket.as_bytes().to_vec().into();
                 [
-                    (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-                    (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key),
+                    (S3_BUCKET_KEYSPACE, key.clone()),
+                    (BUCKET_ENCRYPTION_KEYSPACE, key),
                 ]
             })
             .collect();
@@ -408,12 +405,12 @@ impl CreateUserOperation {
         let access = self.new_access()?;
         let mut writes = vec![
             (
-                USER_ACCESS_KEYSPACE.to_string(),
+                USER_ACCESS_KEYSPACE,
                 access.access_key.as_bytes().into(),
                 access.to_bytes()?.into(),
             ),
             (
-                ACCESS_OWNER_KEYSPACE.to_string(),
+                ACCESS_OWNER_KEYSPACE,
                 owner_key(self.config.user_identity),
                 encode_index(&self.index)?,
             ),
@@ -569,7 +566,7 @@ mod pure_tests {
         op
     }
 
-    fn writes_of(turn: CreateTurn) -> Vec<(String, Key, Value)> {
+    fn writes_of(turn: CreateTurn) -> Vec<(&'static str, Key, Value)> {
         match turn {
             Ok(Next::Call(IoCall::Write(writes))) => writes,
             other => panic!("expected the credential writes, got {:?}", other.is_ok()),
@@ -650,7 +647,7 @@ mod pure_tests {
         assert!(
             writes
                 .iter()
-                .all(|(space, _, _)| space != ADMIN_AUDIT_KEYSPACE)
+                .all(|(space, _, _)| *space != ADMIN_AUDIT_KEYSPACE)
         );
 
         let issued =
@@ -658,7 +655,7 @@ mod pure_tests {
         let (access_key, writes) = written(issued);
         let audit: Vec<_> = writes
             .iter()
-            .filter(|(space, _, _)| space == ADMIN_AUDIT_KEYSPACE)
+            .filter(|(space, _, _)| *space == ADMIN_AUDIT_KEYSPACE)
             .collect();
         assert_eq!(audit.len(), 2, "one realm row and one group row");
         let record = AdminAuditRecord::from_bytes(&audit[1].2).unwrap();
@@ -706,10 +703,10 @@ mod pure_tests {
         };
         let deleted: Vec<_> = deletes
             .iter()
-            .map(|(space, key)| (space.as_str(), key.to_vec()))
+            .map(|(space, key)| (*space, key.to_vec()))
             .collect();
         assert_eq!(
-            deleted,
+            *deleted,
             [
                 (ABE_REQUEST_KEYSPACE, request(1)),
                 (ABE_GRANT_KEYSPACE, request(1)),
@@ -854,7 +851,7 @@ mod pure_tests {
             let Ok(Next::Call(IoCall::Read(reads))) = turn else {
                 panic!("expected the bucket read");
             };
-            let spaces: Vec<_> = reads.iter().map(|(space, _)| space.as_str()).collect();
+            let spaces: Vec<_> = reads.iter().map(|(space, _)| *space).collect();
             assert_eq!(spaces, [S3_BUCKET_KEYSPACE, BUCKET_ENCRYPTION_KEYSPACE]);
             operation
         }
@@ -867,7 +864,7 @@ mod pure_tests {
                 Some(info().to_bytes().unwrap()),
                 Some(sealed().to_bytes().unwrap()),
             ])));
-            let spaces: Vec<_> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+            let spaces: Vec<_> = writes.iter().map(|(space, _, _)| *space).collect();
             assert_eq!(
                 spaces,
                 [

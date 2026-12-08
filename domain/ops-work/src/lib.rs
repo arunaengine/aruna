@@ -4,7 +4,11 @@
 
 // Large operation types and trait bounds exceed the default recursion limit on fresh builds.
 #![recursion_limit = "512"]
-#![allow(clippy::large_enum_variant, clippy::result_large_err)]
+#![expect(
+    clippy::large_enum_variant,
+    clippy::result_large_err,
+    reason = "enums and errors keep their payload inline; boxing it would allocate for each value"
+)]
 
 pub mod applets;
 pub mod assistant;
@@ -43,7 +47,7 @@ pub(crate) fn automation_row(
     automation: &Automation,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        AUTOMATIONS_KEYSPACE.to_string(),
+        AUTOMATIONS_KEYSPACE,
         automation_record_key(automation.automation_id),
         ByteView::from(automation.to_bytes()?),
     ))

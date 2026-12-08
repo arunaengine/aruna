@@ -737,7 +737,7 @@ impl ApplyRecordOperation {
         // An empty registry read is only evidence of absence once nothing committed for the
         // document is still queued for projection here.
         IoCall::Page {
-            space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            space: PENDING_PROJECTION_KEYSPACE,
             prefix: ByteView::from(document_id.to_bytes().to_vec()),
             after: None,
             limit: 1,

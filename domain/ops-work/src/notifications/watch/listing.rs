@@ -74,7 +74,7 @@ impl ListWatchesOperation {
             } => (UserId::storage_prefix(*realm_id), limit.saturating_add(1)),
         };
         IoCall::Page {
-            space: WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(),
+            space: WATCH_SUBSCRIPTIONS_KEYSPACE,
             prefix,
             after,
             limit,
@@ -180,7 +180,7 @@ mod call_tests {
 
     fn page(prefix: Key, after: Option<Key>, limit: usize) -> Next<WatchPage> {
         Next::Call(IoCall::Page {
-            space: WATCH_SUBSCRIPTIONS_KEYSPACE.to_string(),
+            space: WATCH_SUBSCRIPTIONS_KEYSPACE,
             prefix,
             after,
             limit,

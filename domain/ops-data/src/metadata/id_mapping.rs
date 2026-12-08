@@ -59,7 +59,7 @@ impl From<IoError> for PersistentIdError {
 
 pub fn read_mapping_effect(document_id: Ulid, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: ID_MAPPING_KEYSPACE.to_string(),
+        key_space: ID_MAPPING_KEYSPACE,
         key: ByteView::from(persistent_id_key(document_id)),
         txn_id,
     })
@@ -199,7 +199,7 @@ pub fn tombstone_transition(
     Ok(Some((mapping, writes)))
 }
 
-pub type TransitionEntry = (String, ByteView, ByteView);
+pub type TransitionEntry = (&'static str, ByteView, ByteView);
 
 /// Row, identifier index, sync sidecar, shard-manifest entry and outbox publish under
 /// `outbox_id`, so an accepted transition is either fully durable and replicated or not taken.
@@ -210,7 +210,7 @@ pub fn transition_entries(
 ) -> Result<Vec<TransitionEntry>, PersistentIdError> {
     let target = persistent_id_target(mapping.target);
     let mut writes = vec![(
-        ID_MAPPING_KEYSPACE.to_string(),
+        ID_MAPPING_KEYSPACE,
         ByteView::from(persistent_id_key(mapping.target)),
         ByteView::from(mapping.to_bytes().map_err(PersistentIdError::Conversion)?),
     )];

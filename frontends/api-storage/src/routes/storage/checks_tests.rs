@@ -21,10 +21,10 @@ use axum::extract::{Path, Query, State};
 use std::time::SystemTime;
 use ulid::Ulid;
 
-async fn write(test: &TestState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write(test: &TestState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let event = (test.state.get_ctx().storage_handle)
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -39,7 +39,7 @@ async fn write(test: &TestState, key_space: &str, key: Vec<u8>, value: Vec<u8>) 
 async fn read(test: &TestState, key: &VersionKey) -> Option<BlobVersion> {
     let event = (test.state.get_ctx().storage_handle)
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: key.to_bytes().unwrap().into(),
             txn_id: None,
         })
@@ -206,7 +206,7 @@ async fn cleanup_clears_vanished() {
     let gone = broken(&test, "a/gone.gz", 1, None).await;
     let event = (test.state.get_ctx().storage_handle)
         .send_storage_effect(StorageEffect::Delete {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: gone.to_bytes().unwrap().into(),
             txn_id: None,
         })

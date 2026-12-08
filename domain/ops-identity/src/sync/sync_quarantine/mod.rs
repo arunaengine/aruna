@@ -72,7 +72,7 @@ fn page_call(request: &QuarantinePageRequest) -> IoCall {
         .unwrap_or(QUARANTINE_PAGE_DEFAULT)
         .clamp(1, QUARANTINE_PAGE_MAX);
     IoCall::Page {
-        space: SYNC_QUARANTINE_KEYSPACE.to_string(),
+        space: SYNC_QUARANTINE_KEYSPACE,
         prefix: ByteView::from(request.topic.clone().unwrap_or_default()),
         after: request.start_after.as_deref().map(ByteView::from),
         limit,

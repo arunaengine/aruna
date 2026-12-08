@@ -89,12 +89,12 @@ impl RegisterTwinOperation {
         };
         let mut guards = shared_guards(&run, &object.key);
         guards.push(rule_guard(rule)?);
-        guards.push((BLOB_VERSIONS_KEYSPACE.to_string(), stored, Some(value)));
+        guards.push((BLOB_VERSIONS_KEYSPACE, stored, Some(value)));
         // A file a release is deleting is no copy to keep.
         let deleting = version.as_deref().unwrap_or_default();
         let claim =
             claim_key(&location, deleting).map_err(|error| ItemError::System(error.to_string()))?;
-        guards.push((DELETE_CLAIM_KEYSPACE.to_string(), claim, None));
+        guards.push((DELETE_CLAIM_KEYSPACE, claim, None));
         // The copy is found by its key like a renamed row, and keeps its file and version there.
         let prefix = VersionKey::object_prefix(&rule.bucket, &self.key)
             .map_err(|error| item(error.to_string()))?;
@@ -107,10 +107,10 @@ impl RegisterTwinOperation {
         let file = location
             .to_bytes()
             .map_err(|error| ItemError::System(error.to_string()))?;
-        let mut writes = vec![(RENAMED_ROW_KEYSPACE.to_string(), index.into(), file.into())];
+        let mut writes = vec![(RENAMED_ROW_KEYSPACE, index.into(), file.into())];
         if let Some(version) = version {
             writes.push((
-                BACKEND_VERSION_KEYSPACE.to_string(),
+                BACKEND_VERSION_KEYSPACE,
                 version_key(location.ulid),
                 version.into_bytes().into(),
             ));

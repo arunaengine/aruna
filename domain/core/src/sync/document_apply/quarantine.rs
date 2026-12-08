@@ -142,7 +142,7 @@ fn superseded_info(rows: &mut PlanRows, plan: &SupersededInfoPlan) -> Step<RowCh
             continue;
         };
         if superseded_by(&record, plan) {
-            deletes.push((SYNC_QUARANTINE_KEYSPACE.to_string(), key));
+            deletes.push((SYNC_QUARANTINE_KEYSPACE, key));
             (records, bytes) = (records + 1, bytes + value.len() as u64);
         }
     }

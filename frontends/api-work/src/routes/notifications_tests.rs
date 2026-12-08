@@ -150,7 +150,7 @@ async fn install_holder_policies(
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: ByteView::from(bytes),
             txn_id: None,

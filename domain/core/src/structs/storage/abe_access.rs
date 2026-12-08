@@ -39,7 +39,7 @@ pub fn due_rows(
     buckets: &[String],
     settings: Vec<(Key, Option<Value>)>,
     now: u64,
-) -> (Vec<(String, Key, Value)>, Vec<String>) {
+) -> (Vec<(&'static str, Key, Value)>, Vec<String>) {
     let mut writes = Vec::new();
     let mut managed = Vec::new();
     for (bucket, (_, value)) in buckets.iter().zip(settings) {
@@ -51,7 +51,7 @@ pub fn due_rows(
         };
         let id = key.bucket_id.to_bytes().to_vec().into();
         let at = now.to_be_bytes().to_vec().into();
-        writes.push((ABE_DUE_KEYSPACE.to_string(), id, at));
+        writes.push((ABE_DUE_KEYSPACE, id, at));
         if settings.mode == EncryptionMode::NodeManaged {
             managed.push(bucket.clone());
         }

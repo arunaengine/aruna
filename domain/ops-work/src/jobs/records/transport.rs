@@ -430,7 +430,7 @@ impl ServeRecordOperation {
         };
         self.step = ServeStep::BoundLaunch;
         let key = id_key(&family, JobRecordKind::Launch, launch_id.to_bytes(), 0);
-        let row = (FAMILY_RECORD_KEYSPACE.to_string(), record_key(&key));
+        let row = (FAMILY_RECORD_KEYSPACE, record_key(&key));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 

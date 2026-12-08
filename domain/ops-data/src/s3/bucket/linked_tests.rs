@@ -280,9 +280,7 @@ fn reads_bucket_job() {
         COMPRESSION_MIGRATION_KEYSPACE,
         RENAME_MOVE_KEYSPACE,
     ];
-    let reads = reads
-        .map(|space| (space.to_string(), bucket_key()))
-        .to_vec();
+    let reads = reads.map(|space| (space, bucket_key())).to_vec();
     let mut operation = ShownJobOperation::new(BUCKET);
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(reads))));
     let running = linked_job(LinkedState::Running, 3);
@@ -347,7 +345,7 @@ fn reads_rename_total() {
         IoResult::Values(vec![value.map(|row| row.to_bytes().unwrap().into())])
     };
     let mut operation = RenameTotalOperation::new(BUCKET, 7);
-    let read = vec![(RENAME_TOTAL_KEYSPACE.to_string(), bucket_key())];
+    let read = vec![(RENAME_TOTAL_KEYSPACE, bucket_key())];
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(read))));
     assert_eq!(
         operation.next(stored(Some(row(7)))),

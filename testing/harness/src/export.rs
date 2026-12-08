@@ -172,37 +172,37 @@ pub async fn seed_bao(
     let version_key = VersionKey::new("remote", "payload", version_id);
     let writes = vec![
         (
-            REALM_CONFIG_KEYSPACE.to_string(),
+            REALM_CONFIG_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             config.to_bytes(&actor).unwrap().into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             realm_id.as_bytes().to_vec().into(),
             realm_auth.to_bytes(&actor).unwrap().into(),
         ),
         (
-            AUTH_KEYSPACE.to_string(),
+            AUTH_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group_auth.to_bytes(&actor).unwrap().into(),
         ),
         (
-            GROUP_KEYSPACE.to_string(),
+            GROUP_KEYSPACE,
             group_id.to_bytes().to_vec().into(),
             group.to_bytes(&actor).unwrap().into(),
         ),
         (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             b"remote".to_vec().into(),
             bucket.to_bytes().unwrap().into(),
         ),
         (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes().unwrap().into(),
             version.to_bytes().unwrap().into(),
         ),
         (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             BlobLocationKey::new(hash, location.format.encoding(), location.backend.clone())
                 .to_bytes()
                 .into(),
@@ -240,7 +240,7 @@ pub async fn encrypting_bucket(node: &BaoNode, bucket: &str, bucket_id: Ulid) {
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            key_space: BUCKET_ENCRYPTION_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             value: settings.to_bytes().unwrap().into(),
             txn_id: None,

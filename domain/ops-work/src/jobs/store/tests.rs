@@ -55,12 +55,12 @@ use tempfile::tempdir;
 /// The stored value of one row.
 async fn read_raw(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     txn_id: Option<TxnId>,
 ) -> Result<Option<Value>, String> {
     let read = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key,
         txn_id,
     };
@@ -270,7 +270,7 @@ fn prune_covers_controls() {
 
     let controls: Vec<_> = deletes
         .iter()
-        .filter(|(space, _)| space == ATTEMPT_CONTROL_KEYSPACE)
+        .filter(|(space, _)| *space == ATTEMPT_CONTROL_KEYSPACE)
         .map(|(_, key)| key.as_ref().to_vec())
         .collect();
     assert_eq!(
@@ -287,7 +287,7 @@ fn prune_covers_receipt() {
     // A pruned job takes its table commit receipt with it.
     let record = queued_record(JobId::from_bytes([0x56; 16]));
     let deletes = prune_delete_entries(&record);
-    let space = aruna_core::keyspaces::JOB_COMMIT_KEYSPACE.to_string();
+    let space = aruna_core::keyspaces::JOB_COMMIT_KEYSPACE;
     let key = aruna_core::structs::storage::table_job::TableReceipt::key(record.job_id);
     assert!(deletes.contains(&(space, key)));
 }
@@ -300,7 +300,7 @@ fn prune_covers_dedup() {
     let deletes = prune_delete_entries(&record);
 
     assert!(deletes.contains(&(
-        DEDUP_INDEX_KEYSPACE.to_string(),
+        DEDUP_INDEX_KEYSPACE,
         dedup_index_key(record.created_by, b"import"),
     )));
 }
@@ -350,7 +350,7 @@ fn prune_reclaims_pid() {
     let deletes = prune_delete_entries(&record);
 
     assert!(deletes.contains(&(
-        DEDUP_INDEX_KEYSPACE.to_string(),
+        DEDUP_INDEX_KEYSPACE,
         dedup_index_key(record.created_by, &dedup_key),
     )));
     assert!(record.payload.dedup_until_prune());
@@ -463,10 +463,10 @@ fn claim_rows(old: &JobRecord, new: &JobRecord) -> (usize, usize) {
     let (writes, deletes) = index_deltas(old, new).unwrap();
     let written = writes
         .iter()
-        .filter(|(space, ..)| space == JOB_CLAIM_KEYSPACE);
+        .filter(|(space, ..)| *space == JOB_CLAIM_KEYSPACE);
     let deleted = deletes
         .iter()
-        .filter(|(space, _)| space == JOB_CLAIM_KEYSPACE);
+        .filter(|(space, _)| *space == JOB_CLAIM_KEYSPACE);
     (written.count(), deleted.count())
 }
 
@@ -604,7 +604,7 @@ async fn other_write_untouched() {
     let (_dir, storage) = temp_storage();
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: "unrelated".to_string(),
+            key_space: "unrelated",
             key: ByteView::from(vec![1]),
             value: ByteView::from(vec![2]),
             txn_id: None,
@@ -1303,7 +1303,7 @@ async fn malformed_retained() {
     batch_write(
         &context,
         vec![(
-            JOB_KEYSPACE.to_string(),
+            JOB_KEYSPACE,
             job_record_key(job_id),
             ByteView::from(vec![1, 2, 3]),
         )],
@@ -1543,7 +1543,7 @@ async fn filter_scans_pages() {
     batch_write(
         &context,
         vec![(
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(owner, 2_000, job_id(2)),
             aruna_core::types::Value::from(Vec::<u8>::new()),
         )],
@@ -1602,7 +1602,7 @@ async fn internal_jobs_hidden() {
     batch_write(
         &context,
         vec![(
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(owner, record.created_at_ms, job_id),
             aruna_core::types::Value::from(Vec::<u8>::new()),
         )],
@@ -1656,7 +1656,7 @@ async fn cleanup_jobs_hidden() {
     batch_write(
         &context,
         vec![(
-            JOB_INDEX_KEYSPACE.to_string(),
+            JOB_INDEX_KEYSPACE,
             owner_index_key(owner, record.created_at_ms, job_id),
             aruna_core::types::Value::from(Vec::<u8>::new()),
         )],
@@ -1828,7 +1828,7 @@ async fn run_delete_rules() {
     batch_write(
         &context,
         vec![(
-            JOB_ENTRY_KEYSPACE.to_string(),
+            JOB_ENTRY_KEYSPACE,
             job_entry_key(finished.job_id, b"row"),
             aruna_core::types::Value::from(Vec::<u8>::new()),
         )],
@@ -2012,7 +2012,7 @@ async fn dedup_delete_guarded() {
     batch_write(
         &context,
         vec![(
-            DEDUP_INDEX_KEYSPACE.to_string(),
+            DEDUP_INDEX_KEYSPACE,
             dedup_index_key(record.created_by, b"k"),
             ByteView::from(encode_dedup_value(job_b, [3u8; 32])),
         )],
@@ -2925,7 +2925,7 @@ fn marks_launch_once() {
         env: Default::default(),
         started_at_ms: None,
     };
-    let row = (LAUNCH_RECORD_KEYSPACE.to_string(), key.to_vec());
+    let row = (LAUNCH_RECORD_KEYSPACE, key.to_vec());
     rows.insert(row.clone(), launch.to_bytes().unwrap());
     let mut touch = |record: &mut JobRecord| {
         record.updated_at_ms = 2_500;
@@ -2958,7 +2958,7 @@ fn draft() -> AttemptIntent {
 }
 
 fn has_row(rows: &mutation::Rows, space: &str, key: &[u8]) -> bool {
-    rows.contains_key(&(space.to_string(), key.to_vec()))
+    rows.contains_key(&(space, key.to_vec()))
 }
 
 // A settled job other than a run leaves the list; an unfinished or foreign one stays.
@@ -3001,7 +3001,7 @@ fn delete_removes_run() {
     let (owner, id) = (record.created_by, record.job_id);
     let mut rows = seeded_rows(&record);
     let entry = job_entry_key(id, b"a");
-    rows.insert((JOB_ENTRY_KEYSPACE.to_string(), entry.to_vec()), vec![1]);
+    rows.insert((JOB_ENTRY_KEYSPACE, entry.to_vec()), vec![1]);
 
     let unrecorded = run_in_memory(DeleteRunOperation::new(owner, id, false), &mut rows);
     assert!(matches!(unrecorded, Ok(RunDelete::Unrecorded(_))));
@@ -3025,11 +3025,7 @@ fn claim_fences_rows() {
     let record = running_record(job_id(1_000), token, 10_000);
     let mut rows = seeded_rows(&record);
     let key = ByteView::from(b"state".to_vec());
-    let write = vec![(
-        STAGING_STATE_KEYSPACE.to_string(),
-        key.clone(),
-        ByteView::from(vec![1]),
-    )];
+    let write = vec![(STAGING_STATE_KEYSPACE, key.clone(), ByteView::from(vec![1]))];
     let before = rows.clone();
     let stranger = PutRowsOperation::new(
         record.job_id,
@@ -3047,7 +3043,7 @@ fn claim_fences_rows() {
     assert_eq!(put.transaction(), TransactionMode::Write);
     assert_eq!(run_in_memory(put, &mut rows), Ok(()));
     assert!(has_row(&rows, STAGING_STATE_KEYSPACE, &key));
-    let gone = vec![(STAGING_STATE_KEYSPACE.to_string(), key.clone())];
+    let gone = vec![(STAGING_STATE_KEYSPACE, key.clone())];
     let delete = PutRowsOperation::new(record.job_id, token, Vec::new(), gone);
     assert_eq!(run_in_memory(delete, &mut rows), Ok(()));
     assert!(!has_row(&rows, STAGING_STATE_KEYSPACE, &key));
@@ -3162,7 +3158,7 @@ fn control_follows_job() {
     );
     let commit = run_in_memory(intent, &mut rows).expect("intent recorded");
     let extra = (
-        STAGING_STATE_KEYSPACE.to_string(),
+        STAGING_STATE_KEYSPACE,
         ByteView::from(b"x".to_vec()),
         ByteView::from(vec![1]),
     );
@@ -3178,7 +3174,7 @@ fn control_follows_job() {
         commit.control.controller_generation + 1
     );
     let key = attempt_control_key(id, control.attempt_epoch);
-    let stored = &rows[&(ATTEMPT_CONTROL_KEYSPACE.to_string(), key)];
+    let stored = &rows[&(ATTEMPT_CONTROL_KEYSPACE, key)];
     assert_eq!(AttemptControl::from_bytes(stored).unwrap(), control);
     assert!(has_row(&rows, STAGING_STATE_KEYSPACE, b"x"));
 }

@@ -53,19 +53,30 @@ pub(crate) struct WriteRepositoryReference {
     step: ReferenceStep,
 }
 
+/// The object a repository reference is written as and the repository file it names.
+pub(crate) struct ReferenceTarget {
+    pub(crate) bucket: BucketInfo,
+    pub(crate) key: String,
+    pub(crate) version_id: Ulid,
+    pub(crate) descriptor: Value,
+    pub(crate) operation_id: Ulid,
+}
+
 impl WriteRepositoryReference {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         kind: RepositoryConnectorKind,
         scope: NodeScope,
         job: JobScope,
         spec: ImportRoCrateSpec,
-        bucket: BucketInfo,
-        key: String,
-        version_id: Ulid,
-        descriptor: Value,
-        operation_id: Ulid,
+        target: ReferenceTarget,
     ) -> Self {
+        let ReferenceTarget {
+            bucket,
+            key,
+            version_id,
+            descriptor,
+            operation_id,
+        } = target;
         Self {
             kind,
             scope,
@@ -119,7 +130,6 @@ impl WriteRepositoryReference {
                 (REFERENCE_RECORD.to_string(), id.to_string()),
                 (REFERENCE_FILE.to_string(), name.to_string()),
             ]),
-            SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
             self.spec.auth_context.user_id,
         );

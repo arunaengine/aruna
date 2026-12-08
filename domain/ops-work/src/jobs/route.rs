@@ -131,7 +131,7 @@ impl Operation for JobRouteOperation {
             realm_id: self.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            config.storage_keyspace().to_string(),
+            config.storage_keyspace(),
             config.storage_key(),
         )])))
     }

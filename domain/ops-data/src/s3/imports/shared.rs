@@ -72,13 +72,10 @@ impl ReadSharedOperation {
         };
         let reads = vec![
             (
-                IMPORT_DISCOVERY_KEYSPACE.to_string(),
+                IMPORT_DISCOVERY_KEYSPACE,
                 import_key(other.group_id, other.import_id),
             ),
-            (
-                IMPORT_PATTERN_KEYSPACE.to_string(),
-                object_prefix(other.import_id),
-            ),
+            (IMPORT_PATTERN_KEYSPACE, object_prefix(other.import_id)),
         ];
         self.reading = Some(other);
         Ok(Next::Call(IoCall::Read(reads)))
@@ -128,9 +125,9 @@ impl Operation for ReadSharedOperation {
 
 /// The page of a rule's rows in `space` from `start`. The first page starts at a row itself,
 /// which only a storage scan can do.
-fn range_page(space: &str, import_id: Ulid, start: IterStart) -> IoCall {
+fn range_page(space: &'static str, import_id: Ulid, start: IterStart) -> IoCall {
     Effect::Storage(StorageEffect::Iter {
-        key_space: space.to_string(),
+        key_space: space,
         prefix: Some(object_prefix(import_id)),
         start: Some(start),
         limit: RANGE_PAGE,
@@ -407,9 +404,9 @@ mod tests {
         vec![DiscoveryRule { pattern, folder }]
     }
 
-    async fn put(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn put(context: &DriverContext, space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         let effect = StorageEffect::Write {
-            key_space: space.to_string(),
+            key_space: space,
             key: key.into(),
             value: value.into(),
             txn_id: None,

@@ -226,7 +226,7 @@ impl JobStatsOperation {
 
     fn read_page(after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: REPLICATION_JOB_KEYSPACE.to_string(),
+            space: REPLICATION_JOB_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: STATS_PAGE_SIZE,

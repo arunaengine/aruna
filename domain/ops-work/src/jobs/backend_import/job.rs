@@ -154,11 +154,7 @@ impl BackendImportOperation {
             Ok(value) => ByteView::from(value),
             Err(error) => return Next::Done(retryable(error)),
         };
-        let row = (
-            JOB_STATE_KEYSPACE.to_string(),
-            checkpoint_key(self.job.job_id),
-            value,
-        );
+        let row = (JOB_STATE_KEYSPACE, checkpoint_key(self.job.job_id), value);
         self.step = Step::Persist(after);
         let (job_id, token) = (self.job.job_id, self.job.claim_token);
         let rows = SettledRowsOperation::new(job_id, token, vec![row], Vec::new());

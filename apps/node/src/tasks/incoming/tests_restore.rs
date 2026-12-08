@@ -432,7 +432,7 @@ async fn refused_cleanup_kept() {
     assert!(read_graph_jobs(&storage).await.is_empty());
     let rows = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: APPLIED_SYNC_KEYSPACE.to_string(),
+            key_space: APPLIED_SYNC_KEYSPACE,
             prefix: None,
             start: None,
             limit: 16,
@@ -817,13 +817,13 @@ async fn drain_reconcile_summary() {
 
     async fn write_stat(
         storage: &aruna_storage::storage::handle::StorageHandle,
-        key_space: &str,
+        key_space: &'static str,
         key: Vec<u8>,
         value: Vec<u8>,
     ) {
         match storage
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -919,7 +919,7 @@ async fn drain_reconcile_summary() {
     assert!(!outcome.retry_needed);
     let summary = match storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: SUMMARY_GLOBAL_KEY.to_vec().into(),
             txn_id: None,
         }))
@@ -961,7 +961,7 @@ async fn drain_reconcile_config() {
     .expect("net handle");
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: SUMMARY_GLOBAL_KEY.to_vec().into(),
             value: UsageCounters {
                 logical_bytes: 99,
@@ -1011,7 +1011,7 @@ async fn drain_reconcile_config() {
     assert!(!outcome.retry_needed);
     match storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: SUMMARY_GLOBAL_KEY.to_vec().into(),
             txn_id: None,
         }))
@@ -1049,7 +1049,7 @@ async fn placement_storage_rearms() {
         FjallStorage::open(temp_dir.path().to_str().expect("temp path")).expect("storage opens");
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: ByteView::from(b"malformed config".to_vec()),
             txn_id: None,
@@ -1082,7 +1082,7 @@ async fn placement_storage_rearms() {
 
     let persisted = match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             prefix: None,
             start: None,
             limit: 2,

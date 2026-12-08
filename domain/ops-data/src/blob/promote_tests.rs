@@ -191,7 +191,7 @@ async fn retirement_fences_promotion() {
     record.state = KeyState::Retiring;
     storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_KEY_KEYSPACE.to_string(),
+            key_space: BUCKET_KEY_KEYSPACE,
             key: key.key().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -216,7 +216,7 @@ async fn retirement_fences_promotion() {
     record.state = KeyState::Retired;
     storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_KEY_KEYSPACE.to_string(),
+            key_space: BUCKET_KEY_KEYSPACE,
             key: key.key().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -364,7 +364,7 @@ fn promotes_pending_alias() {
 /// The verification scan: every owner, from the first, inside the open transaction.
 fn verify_scan() -> [Effect; 1] {
     [Effect::Storage(StorageEffect::Iter {
-        key_space: COPY_OWNER_KEYSPACE.to_string(),
+        key_space: COPY_OWNER_KEYSPACE,
         prefix: Some(CopyOwner::prefix(&ArchiveKey::of(&sealed())).into()),
         start: None,
         limit: PROMOTE_PAGE,
@@ -559,7 +559,7 @@ fn envelope_mapping_rebound() {
     let [Effect::Storage(StorageEffect::BatchRead { reads, .. })] = effects.as_slice() else {
         panic!("the page reads its registrations and envelope ids")
     };
-    assert_eq!(reads[1], (ABE_VERSION_KEYSPACE.to_string(), row));
+    assert_eq!(reads[1], (ABE_VERSION_KEYSPACE, row));
     let id = Key::from(vec![2; 16]);
     let effects = operation.step(Event::Storage(StorageEvent::BatchReadResult {
         values: vec![
@@ -572,7 +572,7 @@ fn envelope_mapping_rebound() {
     };
     let (_, key, value) = writes
         .iter()
-        .find(|(key_space, ..)| key_space == ABE_ARCHIVE_KEYSPACE)
+        .find(|(key_space, ..)| *key_space == ABE_ARCHIVE_KEYSPACE)
         .expect("the envelope mapping is rewritten in the promotion transaction");
     assert_eq!(key, &id);
     let mut archive: EnvelopeArchive = postcard::from_bytes(value).unwrap();
@@ -650,7 +650,7 @@ fn governed_alias_registration() {
     };
     let (_, _, value) = writes
         .iter()
-        .find(|(key_space, ..)| key_space == MANAGED_COPY_KEYSPACE)
+        .find(|(key_space, ..)| *key_space == MANAGED_COPY_KEYSPACE)
         .expect("the registration is rewritten in the promotion transaction");
     // A read of the promoted version asks for its hash; the registration now matches it.
     let request = CopyRequest {
@@ -705,7 +705,7 @@ pub(crate) mod received {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    async fn put(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn put(context: &DriverContext, space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         aruna_runner::testing::write_value(&context.storage_handle, space, key, value).await;
     }
 
@@ -847,11 +847,11 @@ pub(crate) mod received {
 
     async fn read_value(
         storage: &aruna_storage::storage::handle::StorageHandle,
-        key_space: &str,
+        key_space: &'static str,
         key: Vec<u8>,
     ) -> Result<Option<aruna_core::types::Value>, PromoteError> {
         let read = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         };
@@ -1276,7 +1276,7 @@ fn distributed_learns_identity() {
         matches!(
             effects.as_slice(),
             [Effect::Storage(StorageEffect::Iter { key_space, .. })]
-                if key_space == aruna_core::keyspaces::RANGE_INDEX_KEYSPACE
+                if *key_space == aruna_core::keyspaces::RANGE_INDEX_KEYSPACE
         ),
         "the inventory update starts: {effects:?}"
     );

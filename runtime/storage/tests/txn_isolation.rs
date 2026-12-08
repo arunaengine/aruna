@@ -26,7 +26,7 @@ async fn write(storage: &StorageHandle, key: &str, value: &str, txn_id: Option<T
     let event = storage
         .send_storage_effect(StorageEffect::BatchWrite {
             writes: vec![(
-                KEYSPACE.to_string(),
+                KEYSPACE,
                 Key::from(key.as_bytes().to_vec()),
                 value.as_bytes().to_vec().into(),
             )],
@@ -42,7 +42,7 @@ async fn write(storage: &StorageHandle, key: &str, value: &str, txn_id: Option<T
 async fn read(storage: &StorageHandle, key: &str, txn_id: Option<TxnId>) -> Option<Vec<u8>> {
     match storage
         .send_storage_effect(StorageEffect::BatchRead {
-            reads: vec![(KEYSPACE.to_string(), Key::from(key.as_bytes().to_vec()))],
+            reads: vec![(KEYSPACE, Key::from(key.as_bytes().to_vec()))],
             txn_id,
         })
         .await

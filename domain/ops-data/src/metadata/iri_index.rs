@@ -156,7 +156,7 @@ type BacklinkTurn = Result<Next<(BacklinkPage, LinkBudget)>, BacklinkError>;
 
 fn index_iter(prefix: Vec<u8>, start: IterStart, limit: usize) -> IoCall {
     IoCall::Effect(Box::new(Effect::Storage(StorageEffect::Iter {
-        key_space: IRI_INDEX_KEYSPACE.to_string(),
+        key_space: IRI_INDEX_KEYSPACE,
         prefix: Some(ByteView::from(prefix)),
         start: Some(start),
         limit,
@@ -305,11 +305,11 @@ pub struct IriFreshness {
 
 /// The status rows of the given documents; callers pass the documents a lookup returned, never
 /// the whole registry.
-pub fn status_rows(registry_records: &[MetadataRegistryRecord]) -> Vec<(String, ByteView)> {
+pub fn status_rows(registry_records: &[MetadataRegistryRecord]) -> Vec<(&'static str, ByteView)> {
     (registry_records.iter())
         .map(|record| {
             let key = materialization_status_key(record.document_id);
-            (MATERIALIZATION_STATUS_KEYSPACE.to_string(), key)
+            (MATERIALIZATION_STATUS_KEYSPACE, key)
         })
         .collect()
 }
@@ -435,7 +435,7 @@ impl Operation for IriRowsOperation {
         for record in &self.records {
             let (key_space, key, value) = iri_reference_entry(record)?;
             rows.writes.push((
-                DOCUMENT_IRI_KEYSPACE.to_string(),
+                DOCUMENT_IRI_KEYSPACE,
                 document_key(document_id, &key).into(),
                 ByteView::from(Vec::new()),
             ));
@@ -445,10 +445,8 @@ impl Operation for IriRowsOperation {
         for key in existing {
             if !written.contains(&key) {
                 let document_row = document_key(document_id, &key).into();
-                rows.deletes
-                    .push((IRI_INDEX_KEYSPACE.to_string(), key.into()));
-                rows.deletes
-                    .push((DOCUMENT_IRI_KEYSPACE.to_string(), document_row));
+                rows.deletes.push((IRI_INDEX_KEYSPACE, key.into()));
+                rows.deletes.push((DOCUMENT_IRI_KEYSPACE, document_row));
             }
         }
         Ok(Next::Done(rows))
@@ -544,7 +542,7 @@ impl Operation for ProjectRowsOperation {
 #[derive(Debug, PartialEq)]
 enum ReplaceStage {
     Status,
-    Written(Vec<(String, ByteView)>),
+    Written(Vec<(&'static str, ByteView)>),
     Deleted,
 }
 
@@ -642,7 +640,7 @@ impl RebuildIrisOperation {
     fn page(&mut self, after: Option<Key>) -> Result<Next<usize>, MetadataIriError> {
         self.stage = Some(RebuildStage::Page);
         Ok(Next::Call(IoCall::Page {
-            space: METADATA_INDEX_KEYSPACE.to_string(),
+            space: METADATA_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: INDEX_PAGE_SIZE,
@@ -972,10 +970,10 @@ mod tests {
         apply_rows(storage, rows).await.unwrap();
     }
 
-    async fn row_exists(storage: &StorageHandle, key_space: &str, key: Vec<u8>) -> bool {
+    async fn row_exists(storage: &StorageHandle, key_space: &'static str, key: Vec<u8>) -> bool {
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: key_space.to_string(),
+                key_space,
                 key: ByteView::from(key),
                 txn_id: None,
             })
@@ -1118,7 +1116,7 @@ mod tests {
             write_document(&storage, doc, &[record(doc, posted, "p", OBJECT)]).await;
             let registry = registry_record(doc, cursor);
             let write = StorageEffect::Write {
-                key_space: aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::DOCUMENT_INDEX_KEYSPACE,
                 key: aruna_core::storage_entries::metadata_document_key(doc),
                 value: postcard::to_allocvec(&registry).unwrap().into(),
                 txn_id: None,
@@ -1287,11 +1285,7 @@ mod tests {
         let storage = MemoryStorage::open();
         let key = iri_reference_key("p", OBJECT, Ulid::from_parts(1, 1));
         let rows = LinkRows {
-            writes: vec![(
-                IRI_INDEX_KEYSPACE.to_string(),
-                key,
-                ByteView::from(vec![1u8]),
-            )],
+            writes: vec![(IRI_INDEX_KEYSPACE, key, ByteView::from(vec![1u8]))],
             deletes: Vec::new(),
         };
         apply_rows(&storage, rows).await.unwrap();
@@ -1456,13 +1450,10 @@ mod tests {
         };
         let (key_space, key, value) = iri_reference_entry(&fresh).unwrap();
         assert!(planned.writes.contains(&(key_space, key, value)));
-        let stale_row = (
-            IRI_INDEX_KEYSPACE.to_string(),
-            ByteView::from(stale.clone()),
-        );
+        let stale_row = (IRI_INDEX_KEYSPACE, ByteView::from(stale.clone()));
         assert!(planned.deletes.contains(&stale_row));
         let document_row = document_key(document_id, &stale).into();
-        assert!((planned.deletes).contains(&(DOCUMENT_IRI_KEYSPACE.to_string(), document_row)));
+        assert!((planned.deletes).contains(&(DOCUMENT_IRI_KEYSPACE, document_row)));
     }
 
     #[test]
@@ -1523,11 +1514,11 @@ mod tests {
     fn replace_writes_first() {
         let record = registry_record(Ulid::from_parts(1, 1), Ulid::from_parts(2, 1));
         let write = (
-            IRI_INDEX_KEYSPACE.to_string(),
+            IRI_INDEX_KEYSPACE,
             ByteView::from(vec![1]),
             ByteView::from(vec![2]),
         );
-        let delete = (IRI_INDEX_KEYSPACE.to_string(), ByteView::from(vec![3]));
+        let delete = (IRI_INDEX_KEYSPACE, ByteView::from(vec![3]));
         let rows = LinkRows {
             writes: vec![write.clone()],
             deletes: vec![delete.clone()],
@@ -1550,7 +1541,7 @@ mod tests {
     fn rebuild_empty_registry() {
         let mut rebuild = RebuildIrisOperation::new();
         let page = IoCall::Page {
-            space: METADATA_INDEX_KEYSPACE.to_string(),
+            space: METADATA_INDEX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: INDEX_PAGE_SIZE,

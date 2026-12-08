@@ -421,7 +421,7 @@ impl Operation for LeasePageOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: SCHEDULE_INDEX_KEYSPACE.to_string(),
+            space: SCHEDULE_INDEX_KEYSPACE,
             prefix: Key::from(LEASE_INDEX_PREFIX.to_vec()),
             after: self.after.take(),
             limit: DRAIN_BATCH_SIZE,

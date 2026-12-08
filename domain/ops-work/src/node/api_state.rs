@@ -49,7 +49,7 @@ impl<T: DeserializeOwned + std::fmt::Debug + Send> Operation for LoadStateOperat
     type Error = StateError;
 
     fn first(&mut self) -> Result<Next<Option<T>>, StateError> {
-        let read = (API_STATE_KEYSPACE.to_string(), self.key.clone().into());
+        let read = (API_STATE_KEYSPACE, self.key.clone().into());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -94,11 +94,7 @@ impl Operation for SaveStateOperation {
 
     fn first(&mut self) -> Result<Next<()>, StateError> {
         let key = self.key.clone().into();
-        let write = (
-            API_STATE_KEYSPACE.to_string(),
-            key,
-            mem::take(&mut self.bytes).into(),
-        );
+        let write = (API_STATE_KEYSPACE, key, mem::take(&mut self.bytes).into());
         Ok(Next::Call(IoCall::Write(vec![write])))
     }
 
@@ -122,7 +118,7 @@ mod tests {
     const KEY: &[u8] = b"flag";
 
     fn read() -> IoCall {
-        IoCall::Read(vec![(API_STATE_KEYSPACE.to_string(), KEY.to_vec().into())])
+        IoCall::Read(vec![(API_STATE_KEYSPACE, KEY.to_vec().into())])
     }
 
     fn row(bytes: Vec<u8>) -> IoResult {
@@ -156,11 +152,7 @@ mod tests {
     fn saves_encoded_value() {
         let mut operation = SaveStateOperation::new(KEY, &true).unwrap();
         let bytes = postcard::to_allocvec(&true).unwrap();
-        let write = (
-            API_STATE_KEYSPACE.to_string(),
-            KEY.to_vec().into(),
-            bytes.into(),
-        );
+        let write = (API_STATE_KEYSPACE, KEY.to_vec().into(), bytes.into());
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Write(vec![write])))

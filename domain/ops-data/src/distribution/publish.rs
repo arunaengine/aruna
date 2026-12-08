@@ -205,22 +205,13 @@ impl PublishOperation {
         let set_id = self.config.set_id;
         let document = self.config_target();
         IoCall::Read(vec![
+            (DISTRIBUTION_KEYSPACE, set_id.to_bytes().to_vec().into()),
             (
-                DISTRIBUTION_KEYSPACE.to_string(),
-                set_id.to_bytes().to_vec().into(),
-            ),
-            (
-                DISTRIBUTION_ACCEPT_KEYSPACE.to_string(),
+                DISTRIBUTION_ACCEPT_KEYSPACE,
                 accept_key(set_id, self.config.request_id).into(),
             ),
-            (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&self.target()),
-            ),
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&self.target())),
         ])
     }
 
@@ -388,19 +379,19 @@ impl PublishOperation {
         let catch_up = view.snapshot().bootstrap_open();
         let mut writes = vec![
             (
-                DISTRIBUTION_KEYSPACE.to_string(),
+                DISTRIBUTION_KEYSPACE,
                 set_id.to_bytes().to_vec().into(),
                 view.to_bytes()?.into(),
             ),
             reducer_state_entry(&reducer)?,
             (
-                DISTRIBUTION_ACCEPT_KEYSPACE.to_string(),
+                DISTRIBUTION_ACCEPT_KEYSPACE,
                 accept_key(set_id, self.config.request_id).into(),
                 accepted.into(),
             ),
             outbox_write_entry(&record).map_err(ConversionError::from)?,
             (
-                DISTRIBUTION_PUBLISHER_KEYSPACE.to_string(),
+                DISTRIBUTION_PUBLISHER_KEYSPACE,
                 publisher_key(&self.config.node_id, set_id).into(),
                 postcard::to_allocvec(&revision)
                     .map_err(ConversionError::from)?
@@ -412,17 +403,17 @@ impl PublishOperation {
         // The publisher may coordinate ranges too; it finds the members it walks like any node.
         if catch_up {
             let key = set_id.to_bytes().to_vec().into();
-            writes.push((CATCH_UP_KEYSPACE.to_string(), key, tag.clone().into()));
+            writes.push((CATCH_UP_KEYSPACE, key, tag.clone().into()));
         }
         // Nodes find the sets whose transfers, deletion or departures they act on through it.
         if view.snapshot().lifecycle_open() {
             let key = set_id.to_bytes().to_vec().into();
-            writes.push((DISTRIBUTION_LIFECYCLE_KEYSPACE.to_string(), key, tag.into()));
+            writes.push((DISTRIBUTION_LIFECYCLE_KEYSPACE, key, tag.into()));
         }
         // This node's replica share may shrink with the record: its quota gate stops deducting it.
         let share = dirty_share_key(view.snapshot().config.owner_group).into();
         let generation = self.mint.mint(self.now_ms).to_bytes().to_vec().into();
-        writes.push((NODE_STATS_KEYSPACE.to_string(), share, generation));
+        writes.push((NODE_STATS_KEYSPACE, share, generation));
         self.revision = Some(revision);
         self.call(PublishState::Write, IoCall::Write(writes))
     }

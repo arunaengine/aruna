@@ -360,7 +360,7 @@ pub fn build_quarantine_entries(
 
     Ok(SyncQuarantineWrite {
         row: (
-            SYNC_QUARANTINE_KEYSPACE.to_string(),
+            SYNC_QUARANTINE_KEYSPACE,
             ByteView::from(record.storage_key()),
             ByteView::from(value),
         ),
@@ -388,7 +388,7 @@ pub fn quarantine_usage_entry(
     usage: SyncQuarantineUsage,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        QUARANTINE_USAGE_KEYSPACE.to_string(),
+        QUARANTINE_USAGE_KEYSPACE,
         ByteView::from(QUARANTINE_USAGE_KEY),
         ByteView::from(usage.to_bytes()?),
     ))
@@ -398,7 +398,7 @@ pub fn quarantine_row_entry(
     record: &SyncQuarantineRecord,
 ) -> Result<(KeySpace, Key, Value), ConversionError> {
     Ok((
-        SYNC_QUARANTINE_KEYSPACE.to_string(),
+        SYNC_QUARANTINE_KEYSPACE,
         ByteView::from(record.storage_key()),
         ByteView::from(record.to_bytes()?),
     ))

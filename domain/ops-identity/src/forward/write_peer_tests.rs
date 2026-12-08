@@ -33,10 +33,7 @@ fn vouched_peer_accepted() {
         check.first(),
         Ok(Next::Call(net_call(NetEffect::LocalRealm)))
     );
-    let read = vec![(
-        REALM_CONFIG_KEYSPACE.to_string(),
-        Key::from(REALM.as_bytes().to_vec()),
-    )];
+    let read = vec![(REALM_CONFIG_KEYSPACE, Key::from(REALM.as_bytes().to_vec()))];
     let config = check.next(realm_answer(Some(REALM)));
     assert_eq!(config, Ok(Next::Call(IoCall::Read(read))));
     assert_eq!(check.next(config_row(node(1))), contact(node(1)));
@@ -173,7 +170,7 @@ fn mirror_checks_foreign() {
     };
     let claims = child(Ok::<_, ArunaBearerError>(claims));
     let read = vec![(
-        REALM_CONFIG_KEYSPACE.to_string(),
+        REALM_CONFIG_KEYSPACE,
         Key::from(foreign.as_bytes().to_vec()),
     )];
     assert_eq!(check.next(claims), Ok(Next::Call(IoCall::Read(read))));

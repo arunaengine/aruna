@@ -212,7 +212,7 @@ mod tests {
     ) -> Option<PersistedTaskTimer> {
         let event = storage
             .send_storage_effect(aruna_core::effects::StorageEffect::Read {
-                key_space: TASK_TIMER_KEYSPACE.to_string(),
+                key_space: TASK_TIMER_KEYSPACE,
                 key: postcard::to_allocvec(key).unwrap().into(),
                 txn_id: None,
             })

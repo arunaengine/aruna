@@ -28,7 +28,7 @@ fn row(value: Option<Vec<u8>>) -> IoResult {
 
 fn read() -> Next<()> {
     Next::Call(IoCall::Read(vec![(
-        PURGE_FENCE_KEYSPACE.to_string(),
+        PURGE_FENCE_KEYSPACE,
         fence_key("bucket"),
     )]))
 }
@@ -59,7 +59,7 @@ fn acquires_free_fence() {
         aruna_core::operation::TransactionMode::Write
     );
     let write = IoCall::Write(vec![(
-        PURGE_FENCE_KEYSPACE.to_string(),
+        PURGE_FENCE_KEYSPACE,
         fence_key("bucket"),
         fence(job(1), scope()).into(),
     )]);
@@ -100,10 +100,7 @@ fn owned_terminal_delete() {
     let owned = fence(job(1), scope());
     assert_eq!(
         owned_fence_delete(Some(&owned), job(1), &scope()),
-        Ok(Some((
-            PURGE_FENCE_KEYSPACE.to_string(),
-            fence_key("bucket")
-        )))
+        Ok(Some((PURGE_FENCE_KEYSPACE, fence_key("bucket"))))
     );
     let other = fence(job(2), scope());
     assert_eq!(owned_fence_delete(Some(&other), job(1), &scope()), Ok(None));

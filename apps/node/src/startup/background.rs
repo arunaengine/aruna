@@ -397,7 +397,7 @@ mod tests {
         let readiness = background.readiness.clone();
         let written = (background.driver_ctx.storage_handle)
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::JOB_RESERVATION_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::JOB_RESERVATION_KEYSPACE,
                 key: byteview::ByteView::from(&b"unreadable"[..]),
                 value: byteview::ByteView::from(&b"not a reservation"[..]),
                 txn_id: None,

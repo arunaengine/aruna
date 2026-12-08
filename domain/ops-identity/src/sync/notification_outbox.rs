@@ -186,7 +186,7 @@ mod tests {
         match context
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_OUTBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1024,

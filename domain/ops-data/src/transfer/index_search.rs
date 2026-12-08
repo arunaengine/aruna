@@ -183,7 +183,7 @@ impl RangeSearchOperation {
         let reads = (chunk.iter())
             .map(|range_id| {
                 let key = Key::from(state_key(set_id, *range_id));
-                (SEARCH_INDEX_KEYSPACE.to_string(), key)
+                (SEARCH_INDEX_KEYSPACE, key)
             })
             .collect();
         self.step = RangeStep::States(chunk, self.query()?);
@@ -553,7 +553,7 @@ impl Operation for ResolveKeysOperation {
         for key in &self.keys {
             let head = BlobHeadKey::new(self.bucket.as_str(), key.as_str());
             let bytes = head.to_bytes()?;
-            reads.push((BLOB_HEAD_KEYSPACE.to_string(), Key::from(bytes.clone())));
+            reads.push((BLOB_HEAD_KEYSPACE, Key::from(bytes.clone())));
             self.heads.push((head, bytes));
         }
         Ok(Next::Call(IoCall::Read(reads)))

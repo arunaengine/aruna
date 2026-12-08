@@ -156,7 +156,7 @@ async fn manifest_read_authorized() {
         .map(|path| {
             let key = manifest_key(job_id, path);
             (
-                STAGING_MANIFEST_KEYSPACE.to_string(),
+                STAGING_MANIFEST_KEYSPACE,
                 key,
                 ByteView::from(digest.clone()),
             )
@@ -270,7 +270,7 @@ fn chunk_needs_newline() {
     let (algorithm, digest, _) = parse_manifest_line(&complete).unwrap();
     let turn = chunk.collected(format!("{complete}\nrest").into_bytes());
     let row = (
-        STAGING_MANIFEST_KEYSPACE.to_string(),
+        STAGING_MANIFEST_KEYSPACE,
         manifest_key(chunk.run.job_id, "data/a.txt"),
         ByteView::from(postcard::to_allocvec(&(algorithm, digest)).unwrap()),
     );

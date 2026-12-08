@@ -102,7 +102,7 @@ async fn device_edit_owner() {
     config.ensure_node(node_id, RealmNodeKind::User { owner });
     storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: realm_id.as_bytes().to_vec().into(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,

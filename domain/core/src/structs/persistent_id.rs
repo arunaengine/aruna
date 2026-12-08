@@ -117,7 +117,6 @@ impl PersistentIdMapping {
 
     /// The create-transaction intent. The identity is already fixed here; the
     /// asynchronous job only activates this exact record.
-    #[allow(clippy::too_many_arguments)]
     pub fn requested(
         document_id: Ulid,
         profile: bool,
@@ -378,7 +377,9 @@ fn revision_key(revision: PersistentIdRevision) -> (u64, Ulid) {
 
 /// Reverse index rows of a live mapping, pointing at its document. Writing them again is
 /// idempotent, so each writer of the row writes all of them. Retired rows keep none.
-pub fn secondary_index_entries(mapping: &PersistentIdMapping) -> Vec<(String, ByteView, ByteView)> {
+pub fn secondary_index_entries(
+    mapping: &PersistentIdMapping,
+) -> Vec<(&'static str, ByteView, ByteView)> {
     if mapping.is_retired() {
         return Vec::new();
     }
@@ -394,7 +395,7 @@ pub fn secondary_index_entries(mapping: &PersistentIdMapping) -> Vec<(String, By
 }
 
 /// Reverse index rows a retired mapping removes; empty while the mapping is live.
-pub fn secondary_index_deletes(mapping: &PersistentIdMapping) -> Vec<(String, ByteView)> {
+pub fn secondary_index_deletes(mapping: &PersistentIdMapping) -> Vec<(&'static str, ByteView)> {
     if !mapping.is_retired() {
         return Vec::new();
     }
@@ -403,10 +404,10 @@ pub fn secondary_index_deletes(mapping: &PersistentIdMapping) -> Vec<(String, By
 
 fn secondary_index_keys(
     mapping: &PersistentIdMapping,
-) -> impl Iterator<Item = (String, ByteView)> + '_ {
+) -> impl Iterator<Item = (&'static str, ByteView)> + '_ {
     mapping.secondary_identifiers.iter().map(|identifier| {
         (
-            SECONDARY_ID_KEYSPACE.to_string(),
+            SECONDARY_ID_KEYSPACE,
             ByteView::from(identifier.index_key(mapping.target)),
         )
     })
@@ -603,7 +604,7 @@ mod tests {
         let entries = secondary_index_entries(&forward);
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|(keyspace, key, value)| {
-            keyspace == SECONDARY_ID_KEYSPACE
+            *keyspace == SECONDARY_ID_KEYSPACE
                 && key.ends_with(&id.to_bytes())
                 && value.as_ref() == id.to_bytes()
         }));

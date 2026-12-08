@@ -96,7 +96,7 @@ impl ListPartsOperation {
         self.upload = Some(record);
         let prefix = MultipartPartKey::prefix(self.input.upload_id)?;
         Ok(Next::Call(IoCall::Page {
-            space: UPLOAD_PART_KEYSPACE.to_string(),
+            space: UPLOAD_PART_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: PART_SCAN_LIMIT,
@@ -221,7 +221,7 @@ mod test {
         };
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: UPLOAD_PART_KEYSPACE.to_string(),
+                key_space: UPLOAD_PART_KEYSPACE,
                 key: MultipartPartKey::new(upload_id, part_number)
                     .to_bytes()
                     .unwrap()

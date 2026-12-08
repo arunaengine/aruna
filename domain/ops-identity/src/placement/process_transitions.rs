@@ -27,7 +27,7 @@ use aruna_core::structs::placement::record::PlacementRef;
 use aruna_core::structs::placement::transition::{
     PlacementTransition, ProofClaim, TransitionLimits, TransitionStatus,
 };
-use aruna_core::types::Key;
+use aruna_core::types::{Key, KeySpace};
 use aruna_core::user::id::UserId;
 use tracing::{debug, warn};
 
@@ -1160,7 +1160,7 @@ fn map_publisher(config: &RealmConfigDocument) -> Option<&str> {
 /// One close attempt in its own write transaction.
 #[derive(Debug, PartialEq)]
 struct FenceAttemptOperation {
-    key_space: String,
+    key_space: KeySpace,
     key: Key,
     placement: PlacementRef,
     generation: u64,
@@ -1176,7 +1176,7 @@ impl Operation for FenceAttemptOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
-        Ok(Next::Call(read_row(&self.key_space, self.key.clone())))
+        Ok(Next::Call(read_row(self.key_space, self.key.clone())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<()>, IoError> {
@@ -1195,7 +1195,7 @@ impl Operation for FenceAttemptOperation {
         }
         self.writing = true;
         Ok(Next::Call(IoCall::Write(vec![(
-            self.key_space.clone(),
+            self.key_space,
             self.key.clone(),
             self.generation.to_be_bytes().to_vec().into(),
         )])))
@@ -1415,7 +1415,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: document
                     .to_bytes(&actor(document.realm_id, node(1)))
@@ -2036,7 +2036,7 @@ mod tests {
         };
         let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: aruna_core::keyspaces::WRITE_FENCE_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::WRITE_FENCE_KEYSPACE,
                 key: aruna_core::storage_entries::placement_fence_key(&realm_id, &placement),
                 txn_id: Some(txn_id),
             })
@@ -2055,7 +2055,7 @@ mod tests {
 
         let write = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
                 key: ByteView::from(b"paused-row".to_vec()),
                 value: ByteView::from(vec![1u8]),
                 txn_id: Some(txn_id),
@@ -2087,7 +2087,7 @@ mod tests {
         let stored = || async {
             match storage
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: aruna_core::keyspaces::WRITE_FENCE_KEYSPACE.to_string(),
+                    key_space: aruna_core::keyspaces::WRITE_FENCE_KEYSPACE,
                     key: aruna_core::storage_entries::placement_fence_key(&realm_id, &placement),
                     txn_id: None,
                 })
@@ -2158,7 +2158,7 @@ mod tests {
         let (key_space, key) = fence_read(&realm_id, &placement);
         let write = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.clone(),
+                key_space,
                 key: key.clone(),
                 value: ByteView::from(vec![9u8; 3]),
                 txn_id: None,

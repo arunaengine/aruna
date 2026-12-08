@@ -1029,11 +1029,13 @@ async fn s3_stack(
         "127.0.0.1:0",
         "s3.test",
         driver_ctx,
-        RealmId([6u8; 32]),
-        iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
-        CredentialEncryptionKey::random(),
-        Default::default(),
-        crate::cors::CorsConfig::default(),
+        crate::s3::server::S3Settings {
+            realm_id: RealmId([6u8; 32]),
+            node_id: iroh::SecretKey::from_bytes(&[8u8; 32]).public(),
+            encryption_key: CredentialEncryptionKey::random(),
+            rocrate_limits: Default::default(),
+            cors: crate::cors::CorsConfig::default(),
+        },
         Arc::new(aruna_core::metrics::NodeMetrics::new()),
     )
     .await

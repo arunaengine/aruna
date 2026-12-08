@@ -437,7 +437,7 @@ impl Operation for PlacementPageOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: SYNC_PLACEMENT_KEYSPACE.to_string(),
+            space: SYNC_PLACEMENT_KEYSPACE,
             prefix: placement_prefix(self.realm_id),
             after: self.after.take(),
             limit: PLACEMENT_PAGE_SIZE,
@@ -474,10 +474,7 @@ struct PlacementRecordOperation {
 
 impl PlacementRecordOperation {
     fn delete(&self) -> IoCall {
-        IoCall::Delete(vec![(
-            SYNC_PLACEMENT_KEYSPACE.to_string(),
-            self.key.clone(),
-        )])
+        IoCall::Delete(vec![(SYNC_PLACEMENT_KEYSPACE, self.key.clone())])
     }
 
     /// Keeps the record for another pass, with a fresh timestamp.
@@ -627,14 +624,8 @@ impl Operation for PruneReleasedOperation {
         let document = DocumentTarget::RealmConfig { realm_id };
         let target = AdminDocumentTarget::RealmConfig { realm_id };
         Ok(Next::Call(IoCall::Read(vec![
-            (
-                document.storage_keyspace().to_string(),
-                document.storage_key(),
-            ),
-            (
-                DOCUMENT_STATE_KEYSPACE.to_string(),
-                reducer_state_key(&target),
-            ),
+            (document.storage_keyspace(), document.storage_key()),
+            (DOCUMENT_STATE_KEYSPACE, reducer_state_key(&target)),
         ])))
     }
 
@@ -671,7 +662,7 @@ impl Operation for PruneReleasedOperation {
         self.written = true;
         let document = DocumentTarget::RealmConfig { realm_id };
         Ok(Next::Call(IoCall::Write(vec![(
-            document.storage_keyspace().to_string(),
+            document.storage_keyspace(),
             document.storage_key(),
             bytes.into(),
         )])))

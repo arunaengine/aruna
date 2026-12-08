@@ -49,7 +49,7 @@ pub const PUBLISH_CONTINUE_AFTER: Duration = Duration::from_millis(250);
 
 fn queue_page(after: Option<Key>, limit: usize) -> IoCall {
     outside_call(IoCall::Page {
-        space: DEVICE_INTAKE_KEYSPACE.to_string(),
+        space: DEVICE_INTAKE_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after,
         limit,
@@ -625,7 +625,7 @@ mod tests {
 
     async fn store(context: &Arc<DriverContext>, entry: &PublishEntry) {
         let (key_space, key, value) = publish_entry(entry).unwrap();
-        aruna_runner::testing::write_value(&context.storage_handle, &key_space, key, value).await;
+        aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
     }
 
     async fn claim_state(

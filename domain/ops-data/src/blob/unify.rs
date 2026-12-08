@@ -156,7 +156,7 @@ impl KeyWalk {
                     return Ok(self.emit());
                 }
                 return Ok(WalkStep::Read(IoCall::Page {
-                    space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                    space: BLOB_VERSIONS_KEYSPACE,
                     prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
                     after: self.start.take(),
                     limit: VERSION_PAGE,
@@ -257,10 +257,7 @@ impl DuplicatesOperation {
                 let Some(location_key) = version.location_key() else {
                     continue;
                 };
-                reads.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
-                    location_key.to_bytes().into(),
-                ));
+                reads.push((BLOB_LOCATIONS_KEYSPACE, location_key.to_bytes().into()));
                 readers.push((*id, value.clone()));
             }
             if reads.is_empty() {

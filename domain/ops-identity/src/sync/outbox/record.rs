@@ -55,9 +55,9 @@ pub fn outbox_key(record: &DocumentOutboxRecord) -> Key {
     ByteView::from(bytes)
 }
 
-pub fn revocation_index_entry(record: &DocumentOutboxRecord) -> (String, Key, Value) {
+pub fn revocation_index_entry(record: &DocumentOutboxRecord) -> (&'static str, Key, Value) {
     (
-        OUTBOX_INDEX_KEYSPACE.to_string(),
+        OUTBOX_INDEX_KEYSPACE,
         outbox_key(record),
         Value::from(vec![1u8]),
     )
@@ -111,10 +111,10 @@ pub fn write_outbox_effect(record: &DocumentOutboxRecord) -> Result<Effect, post
 
 pub fn outbox_write_entry(
     record: &DocumentOutboxRecord,
-) -> Result<(String, ByteView, ByteView), postcard::Error> {
+) -> Result<(&'static str, ByteView, ByteView), postcard::Error> {
     let key = outbox_key(record);
     let value = ByteView::from(postcard::to_allocvec(record)?);
-    Ok((SYNC_OUTBOX_KEYSPACE.to_string(), key, value))
+    Ok((SYNC_OUTBOX_KEYSPACE, key, value))
 }
 
 pub fn write_transaction_effect(

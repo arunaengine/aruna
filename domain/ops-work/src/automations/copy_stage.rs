@@ -234,9 +234,9 @@ impl CopyStageOp {
     fn drop_intent(&mut self, intent: &CallIntent, msg: String) -> Next<StageOutcome> {
         let (space, key) = row_key_in(AUTOMATION_INTENTS_KEYSPACE, self.stage_id, intent);
         let drops = vec![
-            (space.to_string(), key.into()),
+            (space, key.into()),
             (
-                AUTOMATION_RUNS_KEYSPACE.to_string(),
+                AUTOMATION_RUNS_KEYSPACE,
                 copy_plan_key(self.stage_id, intent.ordinal),
             ),
         ];
@@ -304,7 +304,7 @@ impl Operation for CopyStageOp {
                 Begun::Unknown(reason) => {
                     self.step = CopyStep::ReadPlan(reason);
                     Ok(Next::Call(IoCall::Read(vec![(
-                        AUTOMATION_RUNS_KEYSPACE.to_string(),
+                        AUTOMATION_RUNS_KEYSPACE,
                         copy_plan_key(self.stage_id, item.ordinal),
                     )])))
                 }
@@ -453,7 +453,7 @@ impl Operation for CopyStageOp {
                 let encoded = postcard::to_allocvec(&planned)
                     .map_err(|err| AutomationError::Storage(err.to_string()))?;
                 let plan_row = (
-                    AUTOMATION_RUNS_KEYSPACE.to_string(),
+                    AUTOMATION_RUNS_KEYSPACE,
                     copy_plan_key(self.stage_id, item.ordinal),
                     ByteView::from(encoded),
                 );

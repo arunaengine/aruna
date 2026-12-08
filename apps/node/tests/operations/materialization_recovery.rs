@@ -544,7 +544,11 @@ fn materialization_effect(event: &MetadataEventRecord) -> MetadataEffect {
 
 async fn write_entries(
     storage: &StorageHandle,
-    writes: Vec<(String, aruna_core::types::Key, aruna_core::types::Value)>,
+    writes: Vec<(
+        &'static str,
+        aruna_core::types::Key,
+        aruna_core::types::Value,
+    )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match storage
         .send_storage_effect(StorageEffect::BatchWrite {
@@ -565,7 +569,7 @@ async fn read_status(
 ) -> Result<Option<MaterializationStatusRecord>, Box<dyn std::error::Error>> {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::MATERIALIZATION_STATUS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::MATERIALIZATION_STATUS_KEYSPACE,
             key: materialization_status_key(document_id),
             txn_id: None,
         })
@@ -583,7 +587,7 @@ async fn read_status(
 async fn job_count(storage: &StorageHandle) -> Result<usize, Box<dyn std::error::Error>> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: MATERIALIZATION_JOB_KEYSPACE.to_string(),
+            key_space: MATERIALIZATION_JOB_KEYSPACE,
             prefix: None,
             start: None,
             limit: 10,

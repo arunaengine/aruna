@@ -271,7 +271,7 @@ async fn reads_recorded_version() {
     assert_eq!(handler.read_version(&location).await, Ok(None));
 
     let write = StorageEffect::Write {
-        key_space: BACKEND_VERSION_KEYSPACE.to_string(),
+        key_space: BACKEND_VERSION_KEYSPACE,
         key: version_key(location.ulid),
         value: b"v1".to_vec().into(),
         txn_id: None,
@@ -283,7 +283,7 @@ async fn reads_recorded_version() {
     assert_eq!(handler.read_version(&location).await, Ok(Some("v1".into())));
     // An unversioned "null" version reads the newest bytes, like no version.
     let write = StorageEffect::Write {
-        key_space: BACKEND_VERSION_KEYSPACE.to_string(),
+        key_space: BACKEND_VERSION_KEYSPACE,
         key: version_key(location.ulid),
         value: b"null".to_vec().into(),
         txn_id: None,

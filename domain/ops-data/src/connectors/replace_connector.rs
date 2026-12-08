@@ -130,19 +130,17 @@ impl ReplaceSourceOperation {
 
     fn prepare_replacement(&mut self, existing: SourceConnector) {
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        self.replacement = Some(
-            SourceConnector::new(
-                existing.connector_id,
-                existing.group_id,
-                self.input.name.clone(),
-                self.input.kind,
-                self.input.public_config.clone(),
-                existing.created_at,
-                now,
-                existing.created_by,
-            )
-            .with_namespace(&self.input.secret_config),
+        let mut replacement = SourceConnector::new(
+            existing.connector_id,
+            existing.group_id,
+            self.input.name.clone(),
+            self.input.kind,
+            self.input.public_config.clone(),
+            existing.created_at,
+            existing.created_by,
         );
+        replacement.updated_at = now;
+        self.replacement = Some(replacement.with_namespace(&self.input.secret_config));
         self.replacement_secret = SourceConnectorSecret::new(
             existing.connector_id,
             self.input.secret_config.clone(),
@@ -154,7 +152,7 @@ impl ReplaceSourceOperation {
         let replacement =
             (self.replacement.as_ref()).ok_or(ReplaceSourceError::ReplaceConnectorFailed)?;
         let row = (
-            SOURCE_INDEX_KEYSPACE.to_string(),
+            SOURCE_INDEX_KEYSPACE,
             source_connector_key(replacement.group_id, replacement.connector_id),
             replacement.to_bytes()?.into(),
         );
@@ -305,7 +303,6 @@ mod tests {
                 "endpoint".to_string(),
                 "https://dav.example.org".to_string(),
             )]),
-            SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH,
             Default::default(),
         )

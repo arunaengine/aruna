@@ -53,12 +53,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{TempDir, tempdir};
 use ulid::Ulid;
 
-async fn store_bytes(state: &ServerState, keyspace: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn store_bytes(state: &ServerState, keyspace: &'static str, key: Vec<u8>, value: Vec<u8>) {
     match state
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,
@@ -1448,7 +1448,7 @@ async fn policy_denies_role() {
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: ByteView::from(group_id.to_bytes().to_vec()),
             txn_id: None,
         }))
@@ -1522,7 +1522,7 @@ mod distributed {
         use aruna_core::structs::identity::group::GroupAuthorizationDocument;
         let state = &node.state;
         let read = aruna_core::effects::StorageEffect::Read {
-            key_space: aruna_core::keyspaces::AUTH_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::AUTH_KEYSPACE,
             key: node.group_id.to_bytes().to_vec().into(),
             txn_id: None,
         };

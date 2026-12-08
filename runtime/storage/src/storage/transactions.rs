@@ -28,7 +28,7 @@ use super::persistence::persist_mode;
 use super::worker::{FjallStorage, Txn};
 
 /// A transaction's pending counter changes, keyed by key space and key in sorted order.
-pub(super) type PendingChanges = BTreeMap<(String, ByteView), CounterChange>;
+pub(super) type PendingChanges = BTreeMap<(&'static str, ByteView), CounterChange>;
 
 /// A transaction's pending change of one counter row.
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +62,7 @@ impl FjallStorage {
     )]
     pub(super) fn add_usage(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         deltas: Vec<(ByteView, UsageDelta)>,
         buckets: Vec<(ByteView, BucketDelta)>,
         txn_id: Ulid,
@@ -78,7 +78,7 @@ impl FjallStorage {
     )]
     pub(super) fn add_counters(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         deltas: Vec<(ByteView, RangeCounters)>,
         txn_id: Ulid,
     ) -> StorageEvent {
@@ -88,11 +88,11 @@ impl FjallStorage {
     /// Queues counter changes of an open write transaction for its commit.
     fn pend_changes(
         &mut self,
-        key_space: String,
+        key_space: &'static str,
         changes: Vec<(ByteView, CounterChange)>,
         txn_id: Ulid,
     ) -> StorageEvent {
-        if let Err(error) = self.store.resolve_keyspace(&key_space) {
+        if let Err(error) = self.store.resolve_keyspace(key_space) {
             return StorageEvent::Error { error };
         }
         if !matches!(self.txns.get(&txn_id), Some(Txn::Write(_))) {
@@ -120,7 +120,7 @@ impl FjallStorage {
         shadow_copies(&self.usage_shadow, &mut pending)?;
         let snapshot = self.store.db.read_tx();
         for ((key_space, key), change) in pending {
-            let keyspace = self.store.resolve_keyspace(&key_space)?;
+            let keyspace = self.store.resolve_keyspace(key_space)?;
             let stored = snapshot
                 .get(&keyspace, &key)
                 .map_err(|error| StorageError::ReadError(error.to_string()))?;
@@ -209,7 +209,7 @@ impl FjallStorage {
                         error: StorageError::TransactionConflict,
                     };
                 };
-                let rows = rows.iter().map(|(space, key)| (space.as_str(), key));
+                let rows = rows.iter().map(|(space, key)| (*space, key));
                 let staged = self.keep_preimages(&mut txn, rows);
                 if let Err(error) = staged.and_then(|()| self.stage_usage(txn_id, &mut txn)) {
                     self.take_txn_deletes(txn_id, false);
@@ -265,12 +265,12 @@ impl FjallStorage {
         }
     }
 
-    pub(super) fn note_deletes(&mut self, key_space: &str, count: u64) {
+    pub(super) fn note_deletes(&mut self, key_space: &'static str, count: u64) {
         if count == 0 {
             return;
         }
         self.compactor.note_deleted(key_space);
-        let total = self.deletes.entry(key_space.to_string()).or_default();
+        let total = self.deletes.entry(key_space).or_default();
         *total += count;
         if *total < DELETE_THRESHOLD {
             return;
@@ -313,12 +313,12 @@ impl FjallStorage {
         }
     }
 
-    pub(super) fn hold_txn_delete(&mut self, txn_id: Ulid, key_space: &str) {
+    pub(super) fn hold_txn_delete(&mut self, txn_id: Ulid, key_space: &'static str) {
         *self
             .txn_deletes
             .entry(txn_id)
             .or_default()
-            .entry(key_space.to_string())
+            .entry(key_space)
             .or_default() += 1;
     }
 
@@ -328,7 +328,7 @@ impl FjallStorage {
         };
         if committed {
             for (key_space, count) in deletes {
-                self.note_deletes(&key_space, count);
+                self.note_deletes(key_space, count);
             }
         }
     }
@@ -361,13 +361,13 @@ pub(super) fn range_changes(
 /// Folds counter changes into a transaction's pending changes; answers the rows changed.
 pub(super) fn pend_into(
     pending: &mut PendingChanges,
-    key_space: String,
+    key_space: &'static str,
     changes: Vec<(ByteView, CounterChange)>,
 ) -> StorageEvent {
     let mut entries = Vec::with_capacity(changes.len());
     for (key, change) in changes {
-        entries.push((key_space.clone(), key.clone()));
-        match pending.entry((key_space.clone(), key)) {
+        entries.push((key_space, key.clone()));
+        match pending.entry((key_space, key)) {
             Entry::Occupied(mut existing) => match existing.get().merge(change) {
                 Ok(merged) => *existing.get_mut() = merged,
                 Err(error) => return StorageEvent::Error { error },

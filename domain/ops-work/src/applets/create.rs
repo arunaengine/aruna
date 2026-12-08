@@ -194,10 +194,7 @@ impl Operation for StoreAppletOperation {
 
     fn first(&mut self) -> Result<Next<Applet>, AppletError> {
         let row = host_key(&self.record.host);
-        Ok(Next::Call(IoCall::Read(vec![(
-            APPLET_HOSTS_KEYSPACE.to_string(),
-            row,
-        )])))
+        Ok(Next::Call(IoCall::Read(vec![(APPLET_HOSTS_KEYSPACE, row)])))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Applet>, AppletError> {

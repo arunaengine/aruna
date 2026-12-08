@@ -519,7 +519,7 @@ impl Operation for ConvergeOperation {
 /// shard's holder set), so a later re-entry re-verifies from scratch.
 pub fn forget_verification(realm_id: RealmId, placement: &PlacementRef) -> IoCall {
     IoCall::Delete(vec![(
-        SHARD_VERIFICATION_KEYSPACE.to_string(),
+        SHARD_VERIFICATION_KEYSPACE,
         verification_key(realm_id, placement),
     )])
 }

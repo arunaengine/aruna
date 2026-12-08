@@ -6,9 +6,9 @@ use super::super::{DocumentSyncService, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_clock;
 use crate::document_sync::cursor::applied_cursor_value;
+use crate::test_support::sync_options;
 use aruna_core::document::DocumentEvent;
 use aruna_core::document_apply::cursor::AppliedCursor;
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::types::Value;
 use std::collections::BTreeSet;
 
@@ -26,9 +26,7 @@ async fn applied_cursor_lineage() {
         storage,
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -132,9 +130,7 @@ async fn whole_admin_skipped() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -857,9 +853,7 @@ async fn rejection_advances_cursor() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -1074,9 +1068,7 @@ async fn unknown_report_quarantined() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -1201,9 +1193,7 @@ async fn plan_report_coalesce() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

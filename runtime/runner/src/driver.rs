@@ -133,7 +133,7 @@ impl DriverContext {
     pub async fn probe_storage(&self) -> Event {
         self.storage_handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: NODE_STATE_KEYSPACE.to_string(),
+                key_space: NODE_STATE_KEYSPACE,
                 key: NODE_STATE_KEY.into(),
                 txn_id: None,
             })
@@ -144,7 +144,7 @@ impl DriverContext {
     pub async fn probe_outbox(&self) -> Event {
         self.storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+                key_space: SYNC_OUTBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1,
@@ -424,7 +424,7 @@ pub(crate) fn managed_effect(effect: &Effect) -> bool {
             key_space,
             txn_id: None,
             ..
-        }) => key_space == REALM_CONFIG_KEYSPACE,
+        }) => *key_space == REALM_CONFIG_KEYSPACE,
         _ => false,
     }
 }

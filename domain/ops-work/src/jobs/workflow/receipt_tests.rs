@@ -170,8 +170,8 @@ fn rows_read_together() {
     let mut rows = ReceiptRowsOperation::new(record.job_id);
     let key = job_record_key(record.job_id);
     let call = IoCall::Read(vec![
-        (JOB_KEYSPACE.to_string(), key.clone()),
-        (JOB_COMMIT_KEYSPACE.to_string(), key),
+        (JOB_KEYSPACE, key.clone()),
+        (JOB_COMMIT_KEYSPACE, key),
     ]);
     assert_eq!(rows.first(), Ok(Next::Call(call)));
     let job = Some(Value::from(record.to_bytes().unwrap()));

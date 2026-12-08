@@ -33,8 +33,8 @@ impl DeleteObjectOperation {
         let key = self.envelope_key()?;
         let bucket = self.input.bucket.as_bytes().to_vec();
         let reads = vec![
-            (ABE_VERSION_KEYSPACE.to_string(), key.into()),
-            (BUCKET_ENCRYPTION_KEYSPACE.to_string(), bucket.into()),
+            (ABE_VERSION_KEYSPACE, key.into()),
+            (BUCKET_ENCRYPTION_KEYSPACE, bucket.into()),
         ];
         self.call(DeleteObjectState::ReadEnvelopeVersion, IoCall::Read(reads))
     }
@@ -44,8 +44,8 @@ impl DeleteObjectOperation {
             <[_; 2]>::try_from(values).map_err(|_| DeleteObjectError::InvalidOperationState)?;
         let reads = match value {
             Some(id) => vec![
-                (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()),
-                (ABE_ARCHIVE_KEYSPACE.to_string(), id),
+                (ABE_ENVELOPE_KEYSPACE, id.clone()),
+                (ABE_ARCHIVE_KEYSPACE, id),
             ],
             // A pending copy has no envelope yet, only its pending row under the stable bucket id.
             None => {
@@ -54,7 +54,7 @@ impl DeleteObjectOperation {
                     return self.remove_managed_copies();
                 };
                 let key = copy_row(bucket_id, &self.target_key()?)?;
-                vec![(ABE_COPY_KEYSPACE.to_string(), key.into())]
+                vec![(ABE_COPY_KEYSPACE, key.into())]
             }
         };
         self.envelope_keys = reads.iter().map(|(_, key)| key.clone()).collect();
@@ -67,7 +67,7 @@ impl DeleteObjectOperation {
         let deletes = match (keys.as_slice(), values.as_slice()) {
             ([row], [pending]) => {
                 self.envelope_bytes = pending.as_ref().map_or(0, |value| value.len() as u64);
-                vec![(ABE_COPY_KEYSPACE.to_string(), row.clone())]
+                vec![(ABE_COPY_KEYSPACE, row.clone())]
             }
             ([id, _], [envelope, archive]) => {
                 self.envelope_bytes = envelope_charge(
@@ -75,9 +75,9 @@ impl DeleteObjectOperation {
                     archive.as_deref().unwrap_or_default(),
                 );
                 vec![
-                    (ABE_VERSION_KEYSPACE.to_string(), key.into()),
-                    (ABE_ENVELOPE_KEYSPACE.to_string(), id.clone()),
-                    (ABE_ARCHIVE_KEYSPACE.to_string(), id.clone()),
+                    (ABE_VERSION_KEYSPACE, key.into()),
+                    (ABE_ENVELOPE_KEYSPACE, id.clone()),
+                    (ABE_ARCHIVE_KEYSPACE, id.clone()),
                 ]
             }
             _ => return Err(DeleteObjectError::InvalidOperationState),

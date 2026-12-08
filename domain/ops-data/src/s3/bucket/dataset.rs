@@ -58,13 +58,13 @@ impl Operation for BucketMetadataOperation {
         let reads = match self.set_id {
             Some(set_id) => {
                 let key = Key::from(set_id.to_bytes().to_vec());
-                vec![(DISTRIBUTION_KEYSPACE.to_string(), key)]
+                vec![(DISTRIBUTION_KEYSPACE, key)]
             }
             None => {
                 let key = Key::from(self.bucket.as_bytes().to_vec());
                 vec![
-                    (BUCKET_METADATA_KEYSPACE.to_string(), key.clone()),
-                    (BUCKET_CREATION_KEYSPACE.to_string(), key),
+                    (BUCKET_METADATA_KEYSPACE, key.clone()),
+                    (BUCKET_CREATION_KEYSPACE, key),
                 ]
             }
         };
@@ -126,7 +126,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Read(reads))) = local().first() else {
             panic!("expected one read");
         };
-        let spaces: Vec<_> = reads.iter().map(|(space, _)| space.as_str()).collect();
+        let spaces: Vec<_> = reads.iter().map(|(space, _)| *space).collect();
         assert_eq!(spaces, [BUCKET_METADATA_KEYSPACE, BUCKET_CREATION_KEYSPACE]);
     }
 
@@ -150,10 +150,7 @@ mod tests {
             bucket: "db".to_string(),
             set_id: Some(set_id),
         };
-        let row = (
-            DISTRIBUTION_KEYSPACE.to_string(),
-            Key::from(set_id.to_bytes().to_vec()),
-        );
+        let row = (DISTRIBUTION_KEYSPACE, Key::from(set_id.to_bytes().to_vec()));
         assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![row]))));
         assert_eq!(
             operation.next(IoResult::Values(vec![None])),

@@ -87,8 +87,12 @@ impl PlanRows {
     }
 
     /// The row, or a stop that asks for it and for every row wanted before.
-    pub fn read(&mut self, space: &str, key: impl Into<Key>) -> Result<Option<Value>, NeedsRows> {
-        let row = (space.to_string(), key.into());
+    pub fn read(
+        &mut self,
+        space: KeySpace,
+        key: impl Into<Key>,
+    ) -> Result<Option<Value>, NeedsRows> {
+        let row = (space, key.into());
         match self.known.get(&row) {
             Some(value) => Ok(value.clone()),
             None => {
@@ -99,8 +103,8 @@ impl PlanRows {
     }
 
     /// Asks for a row in the same read as the next stop, so a loop does not read one by one.
-    pub fn want(&mut self, space: &str, key: impl Into<Key>) {
-        let row = (space.to_string(), key.into());
+    pub fn want(&mut self, space: KeySpace, key: impl Into<Key>) {
+        let row = (space, key.into());
         if !self.known.contains_key(&row) {
             self.wanted.insert(row);
         }
@@ -109,7 +113,7 @@ impl PlanRows {
     /// The rows below `prefix`, or the whole key space without one.
     pub fn scan(
         &mut self,
-        space: &str,
+        space: KeySpace,
         prefix: Option<Key>,
     ) -> Result<Vec<(Key, Value)>, NeedsRows> {
         self.scan_limited(space, prefix, usize::MAX)
@@ -118,7 +122,7 @@ impl PlanRows {
     /// At most `limit` rows below `prefix`.
     pub fn scan_limited(
         &mut self,
-        space: &str,
+        space: KeySpace,
         prefix: Option<Key>,
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, NeedsRows> {
@@ -128,13 +132,13 @@ impl PlanRows {
     /// At most `limit` rows below `prefix` that sort after `after`.
     pub fn scan_after(
         &mut self,
-        space: &str,
+        space: KeySpace,
         prefix: Option<Key>,
         after: Option<Key>,
         limit: usize,
     ) -> Result<Vec<(Key, Value)>, NeedsRows> {
         let request = ScanRequest {
-            space: space.to_string(),
+            space,
             prefix,
             after,
             limit,
@@ -367,9 +371,9 @@ mod tests {
                 return Ok(Planned::output(false));
             };
             let second = rows.read("rows", key("b"))?;
-            let deletes = vec![("rows".to_string(), key("a"))];
+            let deletes = vec![("rows", key("a"))];
             let value = second.unwrap_or(first);
-            let writes = vec![("rows".to_string(), key("c"), value)];
+            let writes = vec![("rows", key("c"), value)];
             Ok(Planned::changes(true, deletes, writes))
         }
     }
@@ -379,10 +383,7 @@ mod tests {
     }
 
     fn reads() -> Vec<(KeySpace, Key)> {
-        vec![
-            ("rows".to_string(), key("a")),
-            ("rows".to_string(), key("b")),
-        ]
+        vec![("rows", key("a")), ("rows", key("b"))]
     }
 
     #[test]
@@ -393,15 +394,12 @@ mod tests {
         let values = IoResult::Values(vec![Some(key("1")), None]);
         assert_eq!(
             operation.next(values),
-            Ok(Next::Call(IoCall::Delete(vec![(
-                "rows".to_string(),
-                key("a")
-            )])))
+            Ok(Next::Call(IoCall::Delete(vec![("rows", key("a"))])))
         );
         assert_eq!(
             operation.next(IoResult::Done),
             Ok(Next::Call(IoCall::Write(vec![(
-                "rows".to_string(),
+                "rows",
                 key("c"),
                 key("1")
             )])))

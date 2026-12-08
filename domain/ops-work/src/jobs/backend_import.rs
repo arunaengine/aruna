@@ -415,10 +415,10 @@ fn row_covers(row: Option<&ImportedObject>, claims: &[Claim]) -> bool {
 }
 
 /// The rule must still be defined as this run read it.
-fn rule_guard(rule: &BackendImport) -> Result<(String, Key, Option<Value>), ItemError> {
+fn rule_guard(rule: &BackendImport) -> Result<(&'static str, Key, Option<Value>), ItemError> {
     let bytes = rule.to_bytes();
     let value = bytes.map_err(|error| ItemError::System(error.to_string()))?;
-    let space = BACKEND_IMPORT_KEYSPACE.to_string();
+    let space = BACKEND_IMPORT_KEYSPACE;
     Ok((space, rule.key(), Some(value.into())))
 }
 
@@ -443,13 +443,13 @@ fn claimed(run: &ImportRun, path: &str) -> Result<Option<Outcome>, ItemError> {
 
 /// The rows other rules of a shared folder would record for `path`, which the commit must
 /// still find absent; a rule importing the file at the same time then conflicts.
-fn shared_guards(run: &ImportRun, path: &str) -> Vec<(String, Key, Option<Value>)> {
+fn shared_guards(run: &ImportRun, path: &str) -> Vec<(&'static str, Key, Option<Value>)> {
     let readers = run.shared.iter().map(|other| &other.rule);
     readers
         .filter(|other| path.starts_with(&other.backend_prefix))
         .map(|other| {
             let key = object_key(other.import_id, path);
-            (IMPORTED_OBJECT_KEYSPACE.to_string(), key, None)
+            (IMPORTED_OBJECT_KEYSPACE, key, None)
         })
         .collect()
 }
@@ -575,7 +575,7 @@ struct Fence {
     keep_head: bool,
     /// Original conditional write guard enforced inside the import transaction, if any.
     condition: WritePrecondition,
-    guards: Vec<(String, Key, Option<Value>)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
     /// The write intents the version makes obsolete, deleted in its transaction.
     retired: Vec<Key>,
     /// The version the delete trail must not show as removed.
@@ -594,20 +594,16 @@ fn import_rows(
     version: Option<String>,
     row: &ImportedObject,
     keep_row: bool,
-) -> Result<Vec<(String, Key, Value)>, aruna_core::errors::ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, aruna_core::errors::ConversionError> {
     let mut rows = Vec::new();
     if !keep_row {
         let row_key = object_key(rule.import_id, &location.backend_path);
-        rows.push((
-            IMPORTED_OBJECT_KEYSPACE.to_string(),
-            row_key,
-            row.to_bytes()?.into(),
-        ));
+        rows.push((IMPORTED_OBJECT_KEYSPACE, row_key, row.to_bytes()?.into()));
     }
     if let Some(version) = version {
         let value = version.into_bytes().into();
         let key = version_key(location.ulid);
-        rows.push((BACKEND_VERSION_KEYSPACE.to_string(), key, value));
+        rows.push((BACKEND_VERSION_KEYSPACE, key, value));
     }
     Ok(rows)
 }
@@ -672,15 +668,11 @@ fn put_operation(
     // again.
     let deleting = version.as_deref().unwrap_or_default();
     let claim = aruna_core::structs::storage::backend_import::claim_key(&location, deleting)?;
-    guards.push((DELETE_CLAIM_KEYSPACE.to_string(), claim, None));
+    guards.push((DELETE_CLAIM_KEYSPACE, claim, None));
     let mut rows = import_rows(&run.rule, &location, version, &row, fence.keep_row)?;
     // The file is the new version's own now: its index row names no second copy any more.
     if let Some(index) = fence.copy_index {
-        rows.push((
-            RENAMED_ROW_KEYSPACE.to_string(),
-            index,
-            Value::from(Vec::new()),
-        ));
+        rows.push((RENAMED_ROW_KEYSPACE, index, Value::from(Vec::new())));
     }
     let mut operation = PutObjectOperation::new(PutObjectConfig {
         user_id: spec.auth_context.user_id,

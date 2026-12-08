@@ -94,7 +94,7 @@ fn pending_holders_sealed() {
     let Ok(Next::Call(IoCall::Write(writes))) = &next else {
         panic!("expected the copy writes, got {next:?}");
     };
-    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| *space).collect();
     assert_eq!(
         spaces,
         [KEY_COPY_KEYSPACE, KEY_COPY_KEYSPACE, BUCKET_HOLDER_KEYSPACE]

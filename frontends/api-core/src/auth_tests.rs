@@ -306,7 +306,7 @@ async fn read_auth_doc(
     match driver_ctx
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))

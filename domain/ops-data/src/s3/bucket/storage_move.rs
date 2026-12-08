@@ -84,30 +84,26 @@ pub fn move_record(
 pub fn move_rows(
     bucket: &str,
     record: &CompressionMigration,
-) -> Result<Vec<(String, Key, Value)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, Value)>, ConversionError> {
     let key: Key = bucket.as_bytes().to_vec().into();
     Ok(vec![
         (
-            COMPRESSION_MIGRATION_KEYSPACE.to_string(),
+            COMPRESSION_MIGRATION_KEYSPACE,
             key.clone(),
             record.to_bytes()?.into(),
         ),
-        (
-            COMPRESSION_QUEUE_KEYSPACE.to_string(),
-            key,
-            Vec::<u8>::new().into(),
-        ),
+        (COMPRESSION_QUEUE_KEYSPACE, key, Vec::<u8>::new().into()),
     ])
 }
 
 /// The rows a move start reads in its transaction; the bucket record comes first.
-pub fn move_reads(bucket: &str) -> Vec<(String, Key)> {
+pub fn move_reads(bucket: &str) -> Vec<(&'static str, Key)> {
     let key: Key = bucket.as_bytes().to_vec().into();
     vec![
-        (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-        (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key.clone()),
-        (TRANSITION_KEYSPACE.to_string(), key.clone()),
-        (COMPRESSION_MIGRATION_KEYSPACE.to_string(), key),
+        (S3_BUCKET_KEYSPACE, key.clone()),
+        (BUCKET_ENCRYPTION_KEYSPACE, key.clone()),
+        (TRANSITION_KEYSPACE, key.clone()),
+        (COMPRESSION_MIGRATION_KEYSPACE, key),
     ]
 }
 
@@ -142,7 +138,7 @@ pub struct StartMoveOperation {
     renaming: Option<(AuthContext, NodeId, TokenGrant, u64)>,
     /// Values read when the caller's access to the renamed files was checked; the move
     /// starts only while they are unchanged.
-    guards: Vec<(String, Key, Option<Value>)>,
+    guards: Vec<(&'static str, Key, Option<Value>)>,
     /// The record written; the write answer follows.
     output: Option<CompressionMigration>,
 }
@@ -174,7 +170,7 @@ impl StartMoveOperation {
     }
 
     /// Starts only while `guards` are stored as they were read.
-    pub fn with_guards(mut self, guards: Vec<(String, Key, Option<Value>)>) -> Self {
+    pub fn with_guards(mut self, guards: Vec<(&'static str, Key, Option<Value>)>) -> Self {
         self.guards = guards;
         self
     }
@@ -203,7 +199,7 @@ impl StartMoveOperation {
         &mut self,
         values: Vec<Option<Value>>,
         planned: Option<RenameTotal>,
-    ) -> Result<Vec<(String, Key, Value)>, StartMoveError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, StartMoveError> {
         let Ok([info, settings, transition, stored]) = <[_; 4]>::try_from(values) else {
             return Err(StartMoveError::NotFinished);
         };
@@ -231,18 +227,14 @@ impl StartMoveOperation {
             };
             let key: Key = self.bucket.as_bytes().to_vec().into();
             let value = request.to_bytes()?.into();
-            writes.push((RENAME_MOVE_KEYSPACE.to_string(), key.clone(), value));
+            writes.push((RENAME_MOVE_KEYSPACE, key.clone(), value));
             // A start repeated for the same move keeps the total its first start planned.
             let kept = planned.filter(|planned| planned.started_at_ms == started_at_ms);
             let total = kept.unwrap_or(RenameTotal {
                 started_at_ms,
                 total,
             });
-            writes.push((
-                RENAME_TOTAL_KEYSPACE.to_string(),
-                key,
-                total.to_bytes()?.into(),
-            ));
+            writes.push((RENAME_TOTAL_KEYSPACE, key, total.to_bytes()?.into()));
         }
         self.output = Some(record);
         Ok(writes)
@@ -254,11 +246,11 @@ impl Operation for StartMoveOperation {
     type Error = StartMoveError;
 
     fn first(&mut self) -> Step {
-        let guards = (self.guards.iter()).map(|(space, key, _)| (space.clone(), key.clone()));
+        let guards = (self.guards.iter()).map(|(space, key, _)| (*space, key.clone()));
         let mut reads = move_reads(&self.bucket);
         let key: Key = self.bucket.as_bytes().to_vec().into();
-        reads.push((LINKED_JOB_KEYSPACE.to_string(), key.clone()));
-        reads.push((RENAME_TOTAL_KEYSPACE.to_string(), key));
+        reads.push((LINKED_JOB_KEYSPACE, key.clone()));
+        reads.push((RENAME_TOTAL_KEYSPACE, key));
         reads.extend(guards);
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -370,7 +362,7 @@ mod tests {
             let writes = operation.rows(values, None).unwrap();
             let asked = writes
                 .iter()
-                .find(|(space, ..)| space == RENAME_MOVE_KEYSPACE);
+                .find(|(space, ..)| *space == RENAME_MOVE_KEYSPACE);
             // The request names the caller, whose access the move checks for each file.
             let asked = asked.map(|(_, _, value)| RenameRequest::from_bytes(value).unwrap());
             let expected = RenameRequest {
@@ -385,7 +377,7 @@ mod tests {
             // The planned total belongs to the same move.
             let total = writes
                 .iter()
-                .find(|(space, ..)| space == RENAME_TOTAL_KEYSPACE)
+                .find(|(space, ..)| *space == RENAME_TOTAL_KEYSPACE)
                 .map(|(_, _, value)| RenameTotal::from_bytes(value).unwrap());
             let planned = RenameTotal {
                 started_at_ms: 7,
@@ -409,7 +401,7 @@ mod tests {
             let writes = operation.rows(values, Some(total)).unwrap();
             let total = writes
                 .iter()
-                .find(|(space, ..)| space == RENAME_TOTAL_KEYSPACE)
+                .find(|(space, ..)| *space == RENAME_TOTAL_KEYSPACE)
                 .map(|(_, _, value)| RenameTotal::from_bytes(value).unwrap().total);
             assert_eq!(total, Some(kept));
         }
@@ -419,11 +411,7 @@ mod tests {
     fn refuses_changed_rule() {
         // The rename starts only while the rule reads as it did when its files were checked.
         let group_id = ulid::Ulid::from_parts(1, 1);
-        let guard = (
-            "rules".to_string(),
-            Key::from(vec![1]),
-            Some(Value::from(vec![2])),
-        );
+        let guard = ("rules", Key::from(vec![1]), Some(Value::from(vec![2])));
         let mut operation = StartMoveOperation::new("b".into(), group_id, "in/".into(), 7)
             .renaming((asker(), node()), grant(), 0)
             .with_guards(vec![guard]);
@@ -432,7 +420,7 @@ mod tests {
         let Ok(Next::Call(IoCall::Read(reads))) = &first else {
             panic!("expected the reads, got {first:?}")
         };
-        assert_eq!(reads.last().map(|(space, _)| space.as_str()), Some("rules"));
+        assert_eq!(reads.last().map(|(space, _)| *space), Some("rules"));
         let mut values: Vec<Option<Value>> = vec![None; 6];
         values.push(Some(vec![3].into()));
         let refused = operation.next(IoResult::Values(values));

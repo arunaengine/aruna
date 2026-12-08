@@ -36,7 +36,7 @@ pub async fn restore_task_timers(
     loop {
         let event = storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: TASK_TIMER_KEYSPACE.to_string(),
+                key_space: TASK_TIMER_KEYSPACE,
                 prefix: None,
                 start: accepted.clone().map(IterStart::After),
                 limit: RESTORE_PAGE_SIZE,
@@ -247,7 +247,7 @@ mod tests {
             admission: 5,
         };
         let row = StorageEffect::Write {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: key.storage_key().expect("key encodes"),
             value: ByteView::from(postcard::to_allocvec(&fired).expect("row encodes")),
             txn_id: None,
@@ -742,7 +742,7 @@ mod tests {
             .expect("checked");
         assert!(read_timer(&storage, &key).await.expect("reads").is_some());
         let garbage = StorageEffect::Write {
-            key_space: TASK_TIMER_KEYSPACE.to_string(),
+            key_space: TASK_TIMER_KEYSPACE,
             key: row_key.clone(),
             value: ByteView::from(vec![0xff, 0xff]),
             txn_id: None,

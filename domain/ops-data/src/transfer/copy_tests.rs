@@ -320,7 +320,7 @@ async fn read_dest_version(
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(bucket, key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -808,7 +808,7 @@ async fn locked_reference_refused() {
     context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            key_space: BUCKET_ENCRYPTION_KEYSPACE,
             key: b"locked".to_vec().into(),
             value: settings.to_bytes().unwrap().into(),
             txn_id: None,
@@ -880,7 +880,7 @@ async fn locked_reference_refused() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: head.into(),
             txn_id: None,
         })
@@ -943,7 +943,7 @@ pub(crate) async fn seed_authority(
         ),
     ] {
         let write = StorageEffect::Write {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -1028,7 +1028,7 @@ async fn copy_keeps_encodings() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
             key: b"packed".to_vec().into(),
             value: packed.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1175,7 +1175,7 @@ async fn delete_marker_errors() {
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("bucket", "gone.txt", version_id)
                 .to_bytes()
                 .unwrap()
@@ -1391,7 +1391,7 @@ async fn precondition_preserves_versions() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("bucket", "dest.txt")
                 .to_bytes()
                 .unwrap()

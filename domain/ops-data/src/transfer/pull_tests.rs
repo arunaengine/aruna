@@ -206,7 +206,7 @@ async fn asks_range_holders() {
         distribution: Some(binding(&snapshot, 1, 5)),
     };
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"spire".to_vec().into(),
         value: bucket.to_bytes().unwrap().into(),
         txn_id: None,

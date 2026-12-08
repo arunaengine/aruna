@@ -70,13 +70,10 @@ impl PutObjectOperation {
 }
 
 /// Reads the parameters of `key` and its bucket's epoch.
-pub fn abe_reads(key: BucketKeyRef) -> Vec<(String, Key)> {
+pub fn abe_reads(key: BucketKeyRef) -> Vec<(&'static str, Key)> {
     vec![
-        (ABE_PARAMETERS_KEYSPACE.to_string(), key.key().into()),
-        (
-            ABE_EPOCH_KEYSPACE.to_string(),
-            key.bucket_id.to_bytes().to_vec().into(),
-        ),
+        (ABE_PARAMETERS_KEYSPACE, key.key().into()),
+        (ABE_EPOCH_KEYSPACE, key.bucket_id.to_bytes().to_vec().into()),
     ]
 }
 
@@ -140,21 +137,9 @@ pub fn envelope_rows(
         return Err(AbeError::Limit);
     }
     let writes = vec![
-        (
-            ABE_ENVELOPE_KEYSPACE.to_string(),
-            id.clone().into(),
-            bytes.into(),
-        ),
-        (
-            ABE_VERSION_KEYSPACE.to_string(),
-            version.into(),
-            id.clone().into(),
-        ),
-        (
-            ABE_ARCHIVE_KEYSPACE.to_string(),
-            id.into(),
-            archive_bytes.into(),
-        ),
+        (ABE_ENVELOPE_KEYSPACE, id.clone().into(), bytes.into()),
+        (ABE_VERSION_KEYSPACE, version.into(), id.clone().into()),
+        (ABE_ARCHIVE_KEYSPACE, id.into(), archive_bytes.into()),
     ];
     Ok((writes, charge))
 }

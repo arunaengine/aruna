@@ -7,8 +7,8 @@ use super::super::{DocumentSyncService, PublishedOps, node_to_peer};
 use super::*;
 use crate::document_sync::cursor::applied_cursor_clock;
 use crate::error::NetError;
+use crate::test_support::sync_options;
 use aruna_core::document_apply::cursor::AppliedCursor;
-use aruna_core::persistence::FjallPersistPolicy;
 
 #[tokio::test]
 async fn missing_requires_genesis() {
@@ -20,9 +20,7 @@ async fn missing_requires_genesis() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -99,9 +97,7 @@ async fn blocked_allows_ready() {
         storage,
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -232,9 +228,7 @@ async fn moved_lineage_held() {
         storage,
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -297,9 +291,7 @@ async fn later_event_held() {
         storage,
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -371,9 +363,7 @@ async fn held_topic_origin() {
         storage,
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -446,9 +436,7 @@ async fn lost_eviction_replays() {
         storage_a,
         doc_a.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service a opens");
@@ -457,9 +445,7 @@ async fn lost_eviction_replays() {
         storage_b.clone(),
         doc_b.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service b opens");
@@ -546,7 +532,7 @@ async fn lost_eviction_replays() {
         topic_id,
         genesis(loser_node),
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id))
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
             .await
             .expect("cursor read"),
     )
@@ -590,7 +576,7 @@ async fn lost_eviction_replays() {
     );
     assert!(
         loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id),)
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id),)
             .await
             .expect("cursor read")
             .is_some(),
@@ -603,7 +589,7 @@ async fn lost_eviction_replays() {
         .expect("the winning chain reconciles");
     let stored: AppliedCursor = postcard::from_bytes(
         &loser
-            .storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id))
+            .storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id))
             .await
             .expect("cursor read")
             .expect("reconcile rewrites the cursor"),
@@ -629,8 +615,7 @@ async fn lost_eviction_replays() {
 
     // The loser's own advance runs only now, after the reset and the winner's progress: first
     // with its old position empty on the winner, then with other ops of the loser in it.
-    let read_cursor =
-        || loser.storage_read(APPLIED_OPS_KEYSPACE.to_string(), topic_cursor_key(topic_id));
+    let read_cursor = || loser.storage_read(APPLIED_OPS_KEYSPACE, topic_cursor_key(topic_id));
     let winning = read_cursor().await.expect("cursor read");
     let own_seq = own.signed.body.actor_seq;
     for fill in [false, true] {
@@ -672,9 +657,7 @@ async fn open_at(
         storage,
         doc_dir.join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("service opens");

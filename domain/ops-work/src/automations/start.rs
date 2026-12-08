@@ -209,7 +209,7 @@ impl StartEventsOperation {
             ReplayItem::Replayed(firing_id) => {
                 self.step = ReplayStep::LoadReplayed;
                 Ok(Next::Call(IoCall::Read(vec![(
-                    AUTOMATION_RUNS_KEYSPACE.to_string(),
+                    AUTOMATION_RUNS_KEYSPACE,
                     firing_key(self.id, firing_id),
                 )])))
             }
@@ -271,11 +271,11 @@ impl Operation for StartEventsOperation {
                 let mut reads = Vec::with_capacity(self.event_ids.len() * 2);
                 for event_id in &self.event_ids {
                     reads.push((
-                        AUTOMATIONS_KEYSPACE.to_string(),
+                        AUTOMATIONS_KEYSPACE,
                         kept_key(auto.automation_id, *event_id),
                     ));
                     reads.push((
-                        AUTOMATIONS_KEYSPACE.to_string(),
+                        AUTOMATIONS_KEYSPACE,
                         replay_key(auto.automation_id, *event_id),
                     ));
                 }

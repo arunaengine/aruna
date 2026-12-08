@@ -3208,7 +3208,7 @@ fn preserves_task_command() {
     };
     let merged = merged_writes
         .iter()
-        .find(|(space, _, _)| space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
+        .find(|(space, _, _)| *space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
         .map(|(_, _, val)| WorkflowTaskRecord::from_bytes(val).unwrap())
         .expect("merged task row");
     assert_eq!(merged.command, stored.command);
@@ -3233,7 +3233,7 @@ fn preserves_task_command() {
     };
     let updated = updated_writes
         .iter()
-        .find(|(space, _, _)| space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
+        .find(|(space, _, _)| *space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
         .map(|(_, _, val)| WorkflowTaskRecord::from_bytes(val).unwrap())
         .expect("updated task row");
     assert_eq!(
@@ -3259,7 +3259,7 @@ fn preserves_task_command() {
     };
     let retried = retry_writes
         .iter()
-        .find(|(space, _, _)| space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
+        .find(|(space, _, _)| *space == aruna_core::keyspaces::WORKFLOW_TASK_KEYSPACE)
         .map(|(_, _, val)| WorkflowTaskRecord::from_bytes(val).unwrap())
         .expect("retried task row");
     assert!(retried.command.is_empty());

@@ -213,7 +213,7 @@ pub fn index_key(install_id: Ulid, work_id: Ulid) -> Vec<u8> {
 
 /// A read of one row of the work keyspace.
 fn work_read(key: Vec<u8>) -> IoCall {
-    IoCall::Read(vec![(PLUGIN_WORK_KEYSPACE.to_string(), Key::from(key))])
+    IoCall::Read(vec![(PLUGIN_WORK_KEYSPACE, Key::from(key))])
 }
 
 /// A sub-plan that reads the row of work `work_id` of an install and its key, through the index.
@@ -227,7 +227,10 @@ pub struct WorkLookup {
 
 /// What a lookup needs next, or the row it found.
 #[derive(Debug, PartialEq)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "boxing the call would allocate on every lookup step"
+)]
 pub enum Found {
     Ask(IoCall),
     Row(Option<(Vec<u8>, WorkRow)>),

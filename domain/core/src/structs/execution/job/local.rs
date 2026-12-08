@@ -173,7 +173,10 @@ pub struct OutputObject {
 }
 
 /// Closed result enum parallel to `JobPayload`.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a stored result; boxing its large variant would allocate on every decode"
+)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobResultPayload {
     Probe {
@@ -695,7 +698,6 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         job_id: JobId,
         payload: JobPayload,

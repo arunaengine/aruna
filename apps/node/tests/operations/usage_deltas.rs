@@ -295,7 +295,7 @@ async fn usage_rows(ctx: &DriverContext) -> Vec<(Vec<u8>, Vec<u8>)> {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             prefix: None,
             start: None,
             limit: 4096,
@@ -710,7 +710,10 @@ async fn uploads_count_records() {
 }
 
 // Positive logical byte deltas cannot exceed the resolved group quota.
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "test helper returning the operation's own error type"
+)]
 async fn try_put_object(
     h: &Harness,
     bucket: &str,
@@ -764,7 +767,7 @@ async fn inject_group_snapshot(h: &Harness, group_id: Ulid, node_id: NodeId, log
         .driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: usage_snapshot_key(group_id, node_id).into(),
             value: snapshot.to_bytes().unwrap().into(),
             txn_id: None,
@@ -951,7 +954,10 @@ async fn delete_bypasses_quota() {
     assert_matches_rebuild(&h.driver).await;
 }
 
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "test helper returning the operation's own error type"
+)]
 async fn try_complete_multipart(
     h: &Harness,
     bucket: &str,
@@ -1112,11 +1118,11 @@ async fn copy_keeps_object() {
     assert_matches_rebuild(&h.driver).await;
 }
 
-async fn read_key(ctx: &DriverContext, key_space: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+async fn read_key(ctx: &DriverContext, key_space: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         })
@@ -1142,7 +1148,7 @@ async fn seed_subject(h: &Harness) -> PlacementSubject {
     h.driver
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_SUBJECT_KEYSPACE.to_string(),
+            key_space: NODE_SUBJECT_KEYSPACE,
             key: NODE_SUBJECT_KEY.to_vec().into(),
             value: record.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1476,11 +1482,11 @@ async fn assert_settled(h: &Harness, group_id: Ulid, expected: (u64, u64), appli
     assert_eq!(marker.is_some(), applied);
 }
 
-async fn delete_key(ctx: &DriverContext, key_space: &str, key: Vec<u8>) {
+async fn delete_key(ctx: &DriverContext, key_space: &'static str, key: Vec<u8>) {
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id: None,
         })

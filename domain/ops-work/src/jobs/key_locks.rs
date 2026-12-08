@@ -84,7 +84,7 @@ impl Operation for AliasPageOperation {
     fn first(&mut self) -> Result<Next<AliasPage>, KeyCheckError> {
         let prefix = HashIndex::hash_prefix(&self.content).map_err(check_error)?;
         Ok(Next::Call(IoCall::Page {
-            space: PATHS_INDEX_KEYSPACE.to_string(),
+            space: PATHS_INDEX_KEYSPACE,
             prefix: prefix.into(),
             after: self.after.take(),
             limit: ALIAS_PAGE,

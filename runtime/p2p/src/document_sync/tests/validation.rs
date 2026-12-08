@@ -4,8 +4,8 @@
 
 use super::super::DocumentSyncService;
 use super::*;
+use crate::test_support::sync_options;
 use aruna_core::id::NodeId;
-use aruna_core::persistence::FjallPersistPolicy;
 use aruna_core::types::Value;
 
 #[tokio::test]
@@ -195,7 +195,7 @@ async fn defers_unknown_authority() {
     batch_write_to(
         &storage,
         vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             Value::from(config.to_bytes(&actor).expect("config encodes")),
         )],
@@ -282,9 +282,7 @@ async fn forged_upsert_skipped() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -423,9 +421,7 @@ async fn forged_watch_skipped() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");
@@ -581,9 +577,7 @@ async fn forged_usage_skipped() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         RealmId::from_bytes([53u8; 32]),
     )
     .expect("document sync service opens");
@@ -821,9 +815,7 @@ async fn foreign_actor_rejected() {
         storage.clone(),
         doc_dir.path().join("document-sync"),
         &[],
-        vec![Alpn::DocumentSync.as_bytes().to_vec()],
-        ::irokle::net::IrohRuntimeConfig::default(),
-        FjallPersistPolicy::Buffer,
+        sync_options(),
         realm_id,
     )
     .expect("document sync service opens");

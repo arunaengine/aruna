@@ -128,10 +128,10 @@ impl Operation for ListAutosOperation {
             }
             ListStep::Index => {
                 let (rows, more) = result.page()?;
-                let reads: Vec<(String, Key)> = rows
+                let reads: Vec<(&'static str, Key)> = rows
                     .into_iter()
                     .filter_map(|(key, _)| parse_group_key(&key))
-                    .map(|id| (AUTOMATIONS_KEYSPACE.to_string(), record_key(id)))
+                    .map(|id| (AUTOMATIONS_KEYSPACE, record_key(id)))
                     .collect();
                 if reads.is_empty() {
                     if let Some(after) = more {

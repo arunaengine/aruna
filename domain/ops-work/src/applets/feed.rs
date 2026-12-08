@@ -45,7 +45,7 @@ impl FeedOperation {
 
     fn page(&self) -> IoCall {
         IoCall::Page {
-            space: APPLETS_KEYSPACE.to_string(),
+            space: APPLETS_KEYSPACE,
             prefix: notice_prefix(),
             after: Some(self.after.clone()),
             limit: self.limit,

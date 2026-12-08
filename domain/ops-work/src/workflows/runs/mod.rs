@@ -109,7 +109,7 @@ pub(crate) fn access_of(result: IoResult) -> Result<(WorkflowRunRecord, Access),
 }
 
 pub(crate) fn read_run(run_id: Ulid) -> IoCall {
-    IoCall::Read(vec![(WORKFLOW_RUN_KEYSPACE.to_string(), run_key(run_id))])
+    IoCall::Read(vec![(WORKFLOW_RUN_KEYSPACE, run_key(run_id))])
 }
 
 pub(crate) fn run_answer(result: IoResult) -> Result<Option<WorkflowRunRecord>, CatalogError> {
@@ -121,7 +121,7 @@ pub(crate) fn run_answer(result: IoResult) -> Result<Option<WorkflowRunRecord>, 
 
 pub(crate) fn run_row(record: &WorkflowRunRecord) -> Result<(KeySpace, Key, Value), CatalogError> {
     Ok((
-        WORKFLOW_RUN_KEYSPACE.to_string(),
+        WORKFLOW_RUN_KEYSPACE,
         run_key(record.run_id),
         ByteView::from(record.to_bytes()?),
     ))
@@ -129,7 +129,7 @@ pub(crate) fn run_row(record: &WorkflowRunRecord) -> Result<(KeySpace, Key, Valu
 
 pub(crate) fn task_row(task: &WorkflowTaskRecord) -> Result<(KeySpace, Key, Value), CatalogError> {
     Ok((
-        WORKFLOW_TASK_KEYSPACE.to_string(),
+        WORKFLOW_TASK_KEYSPACE,
         task_key(task.run_id, task.task_id),
         ByteView::from(task.to_bytes()?),
     ))
@@ -240,12 +240,9 @@ impl Operation for ChangeRunOperation {
     }
 
     fn first(&mut self) -> Result<Next<WorkflowRunRecord>, CatalogError> {
-        let mut reads = vec![(WORKFLOW_RUN_KEYSPACE.to_string(), run_key(self.run_id))];
+        let mut reads = vec![(WORKFLOW_RUN_KEYSPACE, run_key(self.run_id))];
         for task_id in self.task_ids() {
-            reads.push((
-                WORKFLOW_TASK_KEYSPACE.to_string(),
-                task_key(self.run_id, task_id),
-            ));
+            reads.push((WORKFLOW_TASK_KEYSPACE, task_key(self.run_id, task_id)));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -471,7 +468,7 @@ impl RunTasksOperation {
 
     fn page(&self, after: Option<Key>) -> Next<Vec<WorkflowTaskRecord>> {
         Next::Call(IoCall::Page {
-            space: WORKFLOW_TASK_KEYSPACE.to_string(),
+            space: WORKFLOW_TASK_KEYSPACE,
             prefix: run_key(self.run_id),
             after,
             limit: SCAN_ROWS,

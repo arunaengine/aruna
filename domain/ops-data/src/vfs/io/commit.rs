@@ -566,7 +566,7 @@ impl Operation for StageWriteOperation {
     type Error = VfsError;
 
     fn first(&mut self) -> Result<Next<()>, VfsError> {
-        let space = NFS_STATE_KEYSPACE.to_string();
+        let space = NFS_STATE_KEYSPACE;
         Ok(Next::Call(IoCall::Read(vec![(
             space,
             state_key(&self.key())?,

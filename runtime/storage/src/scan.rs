@@ -12,14 +12,14 @@ use crate::storage::handle::StorageHandle;
 /// starts after.
 pub async fn iter_prefix_page(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     prefix: Option<Key>,
     start_after: Option<Key>,
     limit: usize,
     txn_id: Option<TxnId>,
 ) -> Result<(Vec<(Key, Value)>, Option<Key>), String> {
     let iter = StorageEffect::Iter {
-        key_space: key_space.to_string(),
+        key_space,
         prefix,
         start: start_after.map(IterStart::After),
         limit,

@@ -121,7 +121,7 @@ impl Operation for NotifyStageOp {
                 Begun::Fresh => {
                     self.step = NotifyStep::AuthDoc;
                     Ok(Next::Call(IoCall::Read(vec![(
-                        AUTH_KEYSPACE.to_string(),
+                        AUTH_KEYSPACE,
                         ByteView::from(self.auto.group_id.to_bytes()),
                     )])))
                 }
@@ -177,7 +177,7 @@ impl Operation for NotifyStageOp {
                     let encoded = postcard::to_allocvec(&outbox)
                         .map_err(|e| AutomationError::Storage(e.to_string()))?;
                     writes.push((
-                        NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+                        NOTIFICATION_OUTBOX_KEYSPACE,
                         notification_outbox_key(outbox_id),
                         ByteView::from(encoded),
                     ));

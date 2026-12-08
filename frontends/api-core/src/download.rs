@@ -266,7 +266,7 @@ impl ArchiveLinks {
 }
 
 /// The byte range a `Range` header asks for; `Err` for one this API does not serve.
-#[allow(
+#[expect(
     clippy::result_unit_err,
     reason = "each caller answers a refused range in its own way"
 )]

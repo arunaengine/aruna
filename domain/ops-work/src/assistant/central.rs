@@ -40,12 +40,12 @@ fn usage_key(user_id: UserId) -> Key {
     ByteView::from(user_id.to_storage_key())
 }
 
-fn central_row() -> (String, Key) {
-    (CENTRAL_ASSISTANT_KEYSPACE.to_string(), central_key())
+fn central_row() -> (&'static str, Key) {
+    (CENTRAL_ASSISTANT_KEYSPACE, central_key())
 }
 
-fn usage_row(user_id: UserId) -> (String, Key) {
-    (ASSISTANT_USAGE_KEYSPACE.to_string(), usage_key(user_id))
+fn usage_row(user_id: UserId) -> (&'static str, Key) {
+    (ASSISTANT_USAGE_KEYSPACE, usage_key(user_id))
 }
 
 fn decode_central(value: Option<&Value>) -> Result<Option<CentralAssistant>, ConversionError> {

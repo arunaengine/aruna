@@ -17,6 +17,6 @@ pub type Key = ByteView;
 pub type Value = ByteView;
 /// The rows of one page and the key to continue after.
 pub type PageRows = (Vec<(Key, Value)>, Option<Key>);
-pub type KeySpace = String;
+pub type KeySpace = &'static str;
 pub type GroupId = Ulid;
 pub type RoleId = Ulid;

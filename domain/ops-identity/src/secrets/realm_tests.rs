@@ -35,7 +35,7 @@ async fn seed(ctx: &DriverContext, kind: RealmNodeKind) {
         realm_id: actor.realm_id,
     };
     let write = StorageEffect::Write {
-        key_space: target.storage_keyspace().to_string(),
+        key_space: target.storage_keyspace(),
         key: target.storage_key(),
         value: config.to_bytes(&actor).unwrap().into(),
         txn_id: None,
@@ -207,7 +207,7 @@ async fn early_value_kept() {
     }
     run(&ctx, unrelated, 10).await.unwrap();
     let read = StorageEffect::Read {
-        key_space: DOCUMENT_STATE_KEYSPACE.to_string(),
+        key_space: DOCUMENT_STATE_KEYSPACE,
         key: reducer_state_key(&target),
         txn_id: None,
     };
@@ -245,7 +245,7 @@ async fn widening_notifies_admins() {
         role.assigned_users.insert(actor().user_id);
     }
     let write = StorageEffect::Write {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         key: actor().realm_id.as_bytes().to_vec().into(),
         value: postcard::to_allocvec(&auth).unwrap().into(),
         txn_id: None,
@@ -253,7 +253,7 @@ async fn widening_notifies_admins() {
     ctx.storage_handle.send_storage_effect(write).await;
     let notices = || async {
         let iter = StorageEffect::Iter {
-            key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+            key_space: NOTIFICATION_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 10,

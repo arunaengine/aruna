@@ -1465,7 +1465,7 @@ fn storage_proxy(
                     if fenced == 2 {
                         thread_conflict.store(false, Ordering::Release);
                         let marker = StorageEffect::Write {
-                            key_space: BUCKET_RELEASE_KEYSPACE.to_string(),
+                            key_space: BUCKET_RELEASE_KEYSPACE,
                             key: ByteView::from(release_marker(BUCKET)),
                             value: ByteView::from(Ulid::generate().to_bytes().to_vec()),
                             txn_id: None,
@@ -1527,10 +1527,10 @@ fn storage_proxy(
 
 fn bucket_read(effect: &StorageEffect) -> bool {
     match effect {
-        StorageEffect::Read { key_space, .. } => key_space == S3_BUCKET_KEYSPACE,
+        StorageEffect::Read { key_space, .. } => *key_space == S3_BUCKET_KEYSPACE,
         StorageEffect::BatchRead { reads, .. } => reads
             .iter()
-            .any(|(key_space, _)| key_space == S3_BUCKET_KEYSPACE),
+            .any(|(key_space, _)| *key_space == S3_BUCKET_KEYSPACE),
         _ => false,
     }
 }
@@ -1539,7 +1539,7 @@ fn fenced_release(effect: &StorageEffect) -> bool {
     matches!(
         effect,
         StorageEffect::BatchRead { reads, txn_id: Some(_) }
-            if reads.iter().any(|(key_space, _)| key_space == BUCKET_RELEASE_KEYSPACE)
+            if reads.iter().any(|(key_space, _)| *key_space == BUCKET_RELEASE_KEYSPACE)
     )
 }
 
@@ -1549,13 +1549,13 @@ fn version_txn(effect: &StorageEffect) -> Option<Ulid> {
             key_space,
             txn_id: Some(txn_id),
             ..
-        } if key_space == BLOB_VERSIONS_KEYSPACE => Some(*txn_id),
+        } if *key_space == BLOB_VERSIONS_KEYSPACE => Some(*txn_id),
         StorageEffect::BatchWrite {
             writes,
             txn_id: Some(txn_id),
         } if writes
             .iter()
-            .any(|(key_space, _, _)| key_space == BLOB_VERSIONS_KEYSPACE) =>
+            .any(|(key_space, _, _)| *key_space == BLOB_VERSIONS_KEYSPACE) =>
         {
             Some(*txn_id)
         }
@@ -1899,7 +1899,7 @@ async fn object_versions(
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             prefix: Some(ByteView::from(VersionKey::object_prefix(BUCKET, key)?)),
             start: None,
             limit: 10,

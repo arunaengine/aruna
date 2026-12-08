@@ -87,13 +87,8 @@ impl WaitCheck {
     }
 
     fn start(&self) -> IoCall {
-        let mut reads = vec![(
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
-            self.bucket.as_bytes().into(),
-        )];
-        reads.extend(
-            (self.keys.iter()).map(|key| (BUCKET_KEY_KEYSPACE.to_string(), key.key().into())),
-        );
+        let mut reads = vec![(BUCKET_ENCRYPTION_KEYSPACE, self.bucket.as_bytes().into())];
+        reads.extend((self.keys.iter()).map(|key| (BUCKET_KEY_KEYSPACE, key.key().into())));
         IoCall::Read(reads)
     }
 
@@ -148,7 +143,7 @@ impl WaitCheck {
     fn read_versions(&mut self, after: Option<Key>) -> CheckStep {
         self.phase = CheckPhase::Versions;
         CheckStep::Read(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: self.prefix.clone().into(),
             after,
             limit: WAIT_PAGE,
@@ -170,14 +165,12 @@ impl WaitCheck {
             }
             let version = BlobVersion::from_bytes(&value)?;
             match (version.location_key(), version.state.pending_archive()) {
-                (Some(location), _) => reads.push((
-                    BLOB_LOCATIONS_KEYSPACE.to_string(),
-                    location.to_bytes().into(),
-                )),
-                (_, Some(archive)) => reads.push((
-                    PENDING_LOCATION_KEYSPACE.to_string(),
-                    archive.to_bytes().into(),
-                )),
+                (Some(location), _) => {
+                    reads.push((BLOB_LOCATIONS_KEYSPACE, location.to_bytes().into()))
+                }
+                (_, Some(archive)) => {
+                    reads.push((PENDING_LOCATION_KEYSPACE, archive.to_bytes().into()))
+                }
                 _ => {}
             }
         }
@@ -240,14 +233,14 @@ impl ParkRowsOperation {
         };
         let relationship =
             postcard::to_allocvec(&self.job.relationship_id).map_err(ConversionError::from)?;
-        let mut writes: Vec<(String, Key, Value)> = vec![(
-            REPLICATION_JOB_KEYSPACE.to_string(),
+        let mut writes: Vec<(&'static str, Key, Value)> = vec![(
+            REPLICATION_JOB_KEYSPACE,
             self.job_key.clone().into(),
             parked.to_bytes()?.into(),
         )];
         for key in self.keys.iter().filter(|_| current) {
             writes.push((
-                COPY_WAIT_KEYSPACE.to_string(),
+                COPY_WAIT_KEYSPACE,
                 wait_row(*key, &self.job_key).into(),
                 relationship.clone().into(),
             ));
@@ -451,7 +444,7 @@ impl WakeJobOperation {
         self.woke = Some(true);
         job.due_at_ms = self.now_ms;
         let row = (
-            REPLICATION_JOB_KEYSPACE.to_string(),
+            REPLICATION_JOB_KEYSPACE,
             self.job_key.clone().into(),
             job.to_bytes()?.into(),
         );
@@ -460,7 +453,7 @@ impl WakeJobOperation {
 
     fn delete_wait(&mut self) -> Next<bool> {
         self.deleting = true;
-        let row = (COPY_WAIT_KEYSPACE.to_string(), self.wait.clone().into());
+        let row = (COPY_WAIT_KEYSPACE, self.wait.clone().into());
         Next::Call(IoCall::Delete(vec![row]))
     }
 }
@@ -473,10 +466,7 @@ impl Operation for WakeJobOperation {
         if self.job_key.is_empty() {
             return Ok(Next::Done(false));
         }
-        let read = (
-            REPLICATION_JOB_KEYSPACE.to_string(),
-            self.job_key.clone().into(),
-        );
+        let read = (REPLICATION_JOB_KEYSPACE, self.job_key.clone().into());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -569,7 +559,7 @@ impl WakeParkedOperation {
     fn read_waits(&mut self, after: Option<Key>) -> Next<usize> {
         self.waking = None;
         Next::Call(IoCall::Page {
-            space: COPY_WAIT_KEYSPACE.to_string(),
+            space: COPY_WAIT_KEYSPACE,
             prefix: self.key.key().into(),
             after,
             limit: WAIT_PAGE,
@@ -650,7 +640,7 @@ impl AwaitingJobsOperation {
 
     fn read_waits(&self, after: Option<Key>) -> Next<usize> {
         Next::Call(IoCall::Page {
-            space: COPY_WAIT_KEYSPACE.to_string(),
+            space: COPY_WAIT_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: WAIT_PAGE,
@@ -676,7 +666,7 @@ impl AwaitingJobsOperation {
         // All jobs of the relationship are read in one batch instead of one read each.
         self.reading_jobs = true;
         let reads = (self.jobs.iter())
-            .map(|job_key| (REPLICATION_JOB_KEYSPACE.to_string(), job_key.clone().into()))
+            .map(|job_key| (REPLICATION_JOB_KEYSPACE, job_key.clone().into()))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }

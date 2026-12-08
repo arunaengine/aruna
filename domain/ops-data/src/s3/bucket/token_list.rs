@@ -88,7 +88,7 @@ impl ListTokensOperation {
         let reads = (access_keys.iter())
             .map(|access_key| {
                 let key = access_key.as_bytes().to_vec().into();
-                (USER_ACCESS_KEYSPACE.to_string(), key)
+                (USER_ACCESS_KEYSPACE, key)
             })
             .collect();
         self.reads = Some(access_keys);
@@ -219,7 +219,7 @@ mod tests {
             }))
         {
             let write = StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,

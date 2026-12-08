@@ -89,7 +89,7 @@ impl AppliedDrainOperation {
     fn read_page(&mut self) -> Turn {
         self.step = DrainStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: APPLIED_SYNC_KEYSPACE.to_string(),
+            space: APPLIED_SYNC_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: APPLIED_DRAIN_PAGE,
@@ -171,7 +171,7 @@ impl AppliedDrainOperation {
         self.step = DrainStep::Order;
         let counter = order_counter_key(document_id);
         Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE.to_string(),
+            space: APPLIED_ORDER_KEYSPACE,
             prefix: counter.clone(),
             after: Some(counter),
             limit: 1,
@@ -186,7 +186,7 @@ impl AppliedDrainOperation {
         if let Some((entry, owner)) = rows.into_iter().next() {
             if owner.as_ref() != id.to_bytes().as_slice() {
                 self.step = DrainStep::Owner(entry);
-                let row = (APPLIED_SYNC_KEYSPACE.to_string(), Key::from(owner.to_vec()));
+                let row = (APPLIED_SYNC_KEYSPACE, Key::from(owner.to_vec()));
                 return Ok(Next::Call(IoCall::Read(vec![row])));
             }
             self.entries.push(entry);
@@ -203,7 +203,7 @@ impl AppliedDrainOperation {
         let owner = result.values()?.into_iter().next().flatten();
         if owner.is_none() {
             self.step = DrainStep::Stale;
-            let row = (APPLIED_ORDER_KEYSPACE.to_string(), entry);
+            let row = (APPLIED_ORDER_KEYSPACE, entry);
             return Ok(Next::Call(IoCall::Delete(vec![row])));
         }
         debug!("A queued follow-up waits for an earlier batch of its document");
@@ -232,9 +232,9 @@ impl AppliedDrainOperation {
         self.applied = None;
         self.settled = true;
         self.step = DrainStep::Delete;
-        let mut rows = vec![(APPLIED_SYNC_KEYSPACE.to_string(), key)];
+        let mut rows = vec![(APPLIED_SYNC_KEYSPACE, key)];
         let entries = std::mem::take(&mut self.entries).into_iter();
-        rows.extend(entries.map(|entry| (APPLIED_ORDER_KEYSPACE.to_string(), entry)));
+        rows.extend(entries.map(|entry| (APPLIED_ORDER_KEYSPACE, entry)));
         Ok(Next::Call(IoCall::Delete(rows)))
     }
 }
@@ -591,7 +591,7 @@ mod tests {
         let document_id = batch.result.metadata_create_events[0].record.document_id;
         let counter = order_counter_key(document_id);
         Ok(Next::Call(IoCall::Page {
-            space: APPLIED_ORDER_KEYSPACE.to_string(),
+            space: APPLIED_ORDER_KEYSPACE,
             prefix: counter.clone(),
             after: Some(counter),
             limit: 1,
@@ -635,7 +635,7 @@ mod tests {
                 panic!("the settled batch goes, got {settled:?}");
             };
             let (key, _) = entry(0, &first);
-            assert!(deleted.contains(&(APPLIED_ORDER_KEYSPACE.to_string(), key)));
+            assert!(deleted.contains(&(APPLIED_ORDER_KEYSPACE, key)));
         }
         let mut drain = AppliedDrainOperation::new();
         drain.first().unwrap();

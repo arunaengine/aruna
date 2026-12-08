@@ -494,9 +494,9 @@ impl ReplicateLogOperation {
         let ver_key = version_key(run.workflow_id, run.version);
         self.step = SendStep::Workflow(holders, load_log);
         Ok(Next::Call(IoCall::Read(vec![
-            (WORKFLOW_KEYSPACE.to_string(), wf_key),
-            (WORKFLOW_VERSION_KEYSPACE.to_string(), ver_key.clone()),
-            (WORKFLOW_SOURCE_KEYSPACE.to_string(), ver_key),
+            (WORKFLOW_KEYSPACE, wf_key),
+            (WORKFLOW_VERSION_KEYSPACE, ver_key.clone()),
+            (WORKFLOW_SOURCE_KEYSPACE, ver_key),
         ])))
     }
 

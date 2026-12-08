@@ -134,7 +134,7 @@ mod call_tests {
         assert_eq!(
             read.first(),
             Ok(Next::Call(IoCall::Read(vec![(
-                DOCUMENT_INDEX_KEYSPACE.to_string(),
+                DOCUMENT_INDEX_KEYSPACE,
                 metadata_document_key(stored.document_id),
             )])))
         );
@@ -168,7 +168,7 @@ mod call_tests {
         assert_eq!(
             read.first(),
             Ok(Next::Call(IoCall::Read(vec![(
-                MATERIALIZATION_STATUS_KEYSPACE.to_string(),
+                MATERIALIZATION_STATUS_KEYSPACE,
                 materialization_status_key(current.document_id),
             )])))
         );

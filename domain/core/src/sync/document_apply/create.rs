@@ -54,7 +54,7 @@ impl RowPlan for CreateEventPlan {
             return Ok(Planned::output(()));
         }
         let writes = vec![(
-            self.target.storage_keyspace().to_string(),
+            self.target.storage_keyspace(),
             self.target.storage_key(),
             ByteView::from(self.bytes.clone()),
         )];

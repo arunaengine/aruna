@@ -136,7 +136,7 @@ pub struct ArmFamilyOperation {
     holders: Vec<NodeId>,
     base_delay_ms: u64,
     deadline: Option<WitnessDeadline>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     state: ArmState,
 }
 
@@ -171,10 +171,7 @@ impl ArmFamilyOperation {
         };
         self.deadline = Some(WitnessDeadline { due_at_ms, rank });
         self.state = ArmState::Index;
-        let row = (
-            DEADLINE_INDEX_KEYSPACE.to_string(),
-            deadline_index_key(&family),
-        );
+        let row = (DEADLINE_INDEX_KEYSPACE, deadline_index_key(&family));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
@@ -190,22 +187,13 @@ impl ArmFamilyOperation {
         let key = deadline_key(family, next.due_at_ms);
         let value = Value::from(to_bytes(&next)?.as_slice());
         let writes = vec![
-            (
-                WITNESS_DEADLINE_KEYSPACE.to_string(),
-                key.clone(),
-                value.clone(),
-            ),
-            (
-                DEADLINE_INDEX_KEYSPACE.to_string(),
-                deadline_index_key(family),
-                value,
-            ),
+            (WITNESS_DEADLINE_KEYSPACE, key.clone(), value.clone()),
+            (DEADLINE_INDEX_KEYSPACE, deadline_index_key(family), value),
         ];
         if let Some(previous) = existing.map(|previous| deadline_key(family, previous.due_at_ms))
             && previous != key
         {
-            self.deletes
-                .push((WITNESS_DEADLINE_KEYSPACE.to_string(), previous));
+            self.deletes.push((WITNESS_DEADLINE_KEYSPACE, previous));
         }
         self.state = ArmState::Write;
         Ok(Next::Call(IoCall::Write(writes)))
@@ -325,7 +313,7 @@ enum ChangeState {
 pub(in crate::jobs::lifecycle) struct ChangeDeadlineOperation {
     family: JobFamilyId,
     change: DeadlineChange,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     state: ChangeState,
 }
 
@@ -343,11 +331,8 @@ impl ChangeDeadlineOperation {
 
     fn apply(&mut self, current: Option<WitnessDeadline>) -> ChangeStep {
         let family = &self.family;
-        let index = (
-            DEADLINE_INDEX_KEYSPACE.to_string(),
-            deadline_index_key(family),
-        );
-        let row = |key: &Key| (WITNESS_DEADLINE_KEYSPACE.to_string(), key.clone());
+        let index = (DEADLINE_INDEX_KEYSPACE, deadline_index_key(family));
+        let row = |key: &Key| (WITNESS_DEADLINE_KEYSPACE, key.clone());
         match &self.change {
             DeadlineChange::Clear { key, expected } => {
                 if current != Some(*expected) || deadline_key(family, expected.due_at_ms) != *key {
@@ -371,11 +356,7 @@ impl ChangeDeadlineOperation {
                 let key = deadline_key(family, next.due_at_ms);
                 let value = Value::from(to_bytes(next)?.as_slice());
                 let writes = vec![
-                    (
-                        WITNESS_DEADLINE_KEYSPACE.to_string(),
-                        key.clone(),
-                        value.clone(),
-                    ),
+                    (WITNESS_DEADLINE_KEYSPACE, key.clone(), value.clone()),
                     (index.0, index.1, value),
                 ];
                 let previous = expected.map(|previous| deadline_key(family, previous.due_at_ms));
@@ -398,10 +379,7 @@ impl Operation for ChangeDeadlineOperation {
     }
 
     fn first(&mut self) -> ChangeStep {
-        let index = (
-            DEADLINE_INDEX_KEYSPACE.to_string(),
-            deadline_index_key(&self.family),
-        );
+        let index = (DEADLINE_INDEX_KEYSPACE, deadline_index_key(&self.family));
         Ok(Next::Call(IoCall::Read(vec![index])))
     }
 
@@ -515,8 +493,8 @@ mod tests {
         };
         let operation = ChangeDeadlineOperation::new(family, moved);
         assert_eq!(run_in_memory(operation, &mut rows), Ok(true));
-        let space = WITNESS_DEADLINE_KEYSPACE.to_string();
-        assert!(!rows.contains_key(&(space.clone(), deadline_key(&family, 20).to_vec())));
+        let space = WITNESS_DEADLINE_KEYSPACE;
+        assert!(!rows.contains_key(&(space, deadline_key(&family, 20).to_vec())));
         assert!(rows.contains_key(&(space, deadline_key(&family, 10).to_vec())));
 
         let before = rows.clone();

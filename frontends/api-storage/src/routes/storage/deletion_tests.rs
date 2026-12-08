@@ -66,7 +66,7 @@ async fn preflight_discloses_cleanup() {
     assert!(matches!(
         storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: RELATIONSHIP_OUT_KEYSPACE.to_string(),
+                key_space: RELATIONSHIP_OUT_KEYSPACE,
                 key: sync_relationship_key("bucket", relationship.id).into(),
                 value: relationship.to_bytes().unwrap().into(),
                 txn_id: None,

@@ -87,10 +87,10 @@ pub(super) fn order_rows(rows: &mut PlanRows, documents: &[Ulid], id: Ulid) -> S
         };
         let entry = order_entry_key(*document_id, next);
         let id = ByteView::from(id.to_bytes().to_vec());
-        writes.push((APPLIED_ORDER_KEYSPACE.to_string(), entry, id));
+        writes.push((APPLIED_ORDER_KEYSPACE, entry, id));
         let counted = ByteView::from(next.saturating_add(1).to_be_bytes().to_vec());
         let counter = order_counter_key(*document_id);
-        writes.push((APPLIED_ORDER_KEYSPACE.to_string(), counter, counted));
+        writes.push((APPLIED_ORDER_KEYSPACE, counter, counted));
     }
     Ok(writes)
 }

@@ -68,11 +68,11 @@ impl GetDocumentOperation {
             decoded(result)?.ok_or(GetDocumentError::DocumentNotFound)?;
         let reads = vec![
             (
-                GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+                GRAPH_LIFECYCLE_KEYSPACE,
                 graph_lifecycle_key(&record.graph_iri),
             ),
             (
-                MATERIALIZATION_STATUS_KEYSPACE.to_string(),
+                MATERIALIZATION_STATUS_KEYSPACE,
                 materialization_status_key(record.document_id),
             ),
         ];
@@ -307,11 +307,11 @@ mod tests {
             );
             let reads = vec![
                 (
-                    GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+                    GRAPH_LIFECYCLE_KEYSPACE,
                     graph_lifecycle_key(&record.graph_iri),
                 ),
                 (
-                    MATERIALIZATION_STATUS_KEYSPACE.to_string(),
+                    MATERIALIZATION_STATUS_KEYSPACE,
                     materialization_status_key(record.document_id),
                 ),
             ];

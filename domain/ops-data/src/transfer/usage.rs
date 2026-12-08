@@ -68,7 +68,7 @@ mod tests {
         type Error = UsageError;
 
         fn first(&mut self) -> Result<Next<Self::Output>, UsageError> {
-            let row = (S3_BUCKET_KEYSPACE.to_string(), b"opens".to_vec().into());
+            let row = (S3_BUCKET_KEYSPACE, b"opens".to_vec().into());
             Ok(Next::Call(IoCall::Read(vec![row])))
         }
 
@@ -183,17 +183,17 @@ mod tests {
         };
         let writes = vec![
             (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 b"spire".to_vec().into(),
                 info.to_bytes().unwrap().into(),
             ),
             (
-                RANGE_ACCOUNT_KEYSPACE.to_string(),
+                RANGE_ACCOUNT_KEYSPACE,
                 account_key(set_id, range_id).into(),
                 account(Charge::Active(3)).to_bytes().unwrap().into(),
             ),
             (
-                RANGE_COUNTER_KEYSPACE.to_string(),
+                RANGE_COUNTER_KEYSPACE,
                 generation_key(set_id, range_id, 3).into(),
                 counted.to_bytes().unwrap().into(),
             ),
@@ -241,9 +241,8 @@ mod tests {
             compression: Default::default(),
             distribution: Some(binding(&snapshot, 1, 5)),
         };
-        let row = |space: &str, key: Vec<u8>, value: Vec<u8>| {
-            (space.to_string(), key.into(), value.into())
-        };
+        let row =
+            |space: &'static str, key: Vec<u8>, value: Vec<u8>| (space, key.into(), value.into());
         let mut writes = vec![row(
             S3_BUCKET_KEYSPACE,
             b"spire".to_vec(),
@@ -307,7 +306,7 @@ mod tests {
         );
         // A purge after the snapshot opened does not reach the shares read in it.
         let purge = IoCall::Delete(vec![(
-            RANGE_ACCOUNT_KEYSPACE.to_string(),
+            RANGE_ACCOUNT_KEYSPACE,
             account_key(set_id, purged).into(),
         )]);
         let read = PurgedShares {

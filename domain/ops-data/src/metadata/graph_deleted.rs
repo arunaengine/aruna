@@ -70,7 +70,7 @@ impl Operation for GraphDeletedOperation {
 
     fn first(&mut self) -> Result<Next<bool>, GraphDeletedError> {
         let key = graph_lifecycle_key(&self.graph_iri);
-        let read = vec![(GRAPH_LIFECYCLE_KEYSPACE.to_string(), key)];
+        let read = vec![(GRAPH_LIFECYCLE_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -106,10 +106,7 @@ mod call_tests {
     }
 
     fn read_call() -> Next<bool> {
-        let read = vec![(
-            GRAPH_LIFECYCLE_KEYSPACE.to_string(),
-            graph_lifecycle_key(GRAPH),
-        )];
+        let read = vec![(GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(GRAPH))];
         Next::Call(IoCall::Read(read))
     }
 

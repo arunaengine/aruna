@@ -36,7 +36,7 @@ fn no_transport() -> PublishRefusal {
 /// The first row of the catch-up keyspace, read outside any transaction.
 fn waiting_read() -> IoCall {
     let page = IoCall::Page {
-        space: CATCH_UP_KEYSPACE.to_string(),
+        space: CATCH_UP_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after: None,
         limit: 1,

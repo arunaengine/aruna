@@ -40,7 +40,7 @@ impl ListOffersOperation {
 
     fn page(after: Option<Key>) -> Next<Vec<OfferedDirectory>> {
         Next::Call(IoCall::Page {
-            space: OFFERED_DIRECTORY_KEYSPACE.to_string(),
+            space: OFFERED_DIRECTORY_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: OFFER_PAGE,

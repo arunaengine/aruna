@@ -41,7 +41,7 @@ async fn drain_projection_queue(
 
 async fn transactional_projection_write(
     context: &DriverContext,
-    writes: Vec<(String, ByteView, ByteView)>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
     graph_iris: BTreeSet<String>,
     fence: &WriteFence,
 ) -> Result<(), MetadataProjectionError> {
@@ -178,7 +178,7 @@ fn activated_config(realm_id: RealmId, nodes: &[NodeId]) -> RealmConfigDocument 
 async fn outbox_rows(storage: &StorageHandle) -> Vec<DocumentOutboxRecord> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 64,
@@ -317,7 +317,7 @@ async fn deferred_mint_retries() {
 async fn pending_marker_exists(storage: &StorageHandle, key: Vec<u8>) -> bool {
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            key_space: PENDING_PROJECTION_KEYSPACE,
             key: ByteView::from(key),
             txn_id: None,
         })
@@ -377,7 +377,7 @@ async fn tombstone_blocks_projection() {
     assert!(matches!(
         storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE,
                 key: aruna_core::storage_entries::metadata_registry_key(
                     event.record.group_id,
                     event.record.document_id,
@@ -396,7 +396,7 @@ async fn malformed_marker_deleted() {
     write_entries(
         &storage,
         vec![(
-            PENDING_PROJECTION_KEYSPACE.to_string(),
+            PENDING_PROJECTION_KEYSPACE,
             ByteView::from(corrupt_key.clone()),
             ByteView::from(Vec::new()),
         )],
@@ -435,13 +435,13 @@ async fn malformed_before_valid() {
         &storage,
         vec![
             (
-                PENDING_PROJECTION_KEYSPACE.to_string(),
+                PENDING_PROJECTION_KEYSPACE,
                 ByteView::from(corrupt_key.clone()),
                 ByteView::from(Vec::new()),
             ),
             create_event_entry(&event).expect("event log entry"),
             (
-                PENDING_PROJECTION_KEYSPACE.to_string(),
+                PENDING_PROJECTION_KEYSPACE,
                 valid_key.clone(),
                 ByteView::from(Vec::new()),
             ),
@@ -480,7 +480,7 @@ async fn orphan_pending_marker() {
     write_entries(
         &storage,
         vec![(
-            PENDING_PROJECTION_KEYSPACE.to_string(),
+            PENDING_PROJECTION_KEYSPACE,
             marker_key.clone(),
             ByteView::from(Vec::new()),
         )],
@@ -517,7 +517,7 @@ async fn timer_for_marker() {
         vec![
             create_event_entry(&event).expect("event log entry"),
             (
-                PENDING_PROJECTION_KEYSPACE.to_string(),
+                PENDING_PROJECTION_KEYSPACE,
                 pending_projection_key(event.record.document_id, event.event_id),
                 ByteView::from(Vec::new()),
             ),
@@ -569,7 +569,7 @@ async fn outbox_rides_stored() {
     write_entries(
         &storage,
         vec![(
-            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             ByteView::from(*event.record.realm_id.as_bytes()),
             ByteView::from(postcard::to_allocvec(&config).expect("config serializes")),
         )],
@@ -598,7 +598,7 @@ async fn outbox_rides_stored() {
     // bucket, the registry row onto the everywhere-bound registry class.
     let records = match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 4,
@@ -654,7 +654,7 @@ enum Before {
 fn arrived_before(
     event: &MetadataEventRecord,
     before: Before,
-) -> Vec<(String, ByteView, ByteView)> {
+) -> Vec<(&'static str, ByteView, ByteView)> {
     let mut record = event.record.clone();
     if before == Before::Update {
         record.last_event_id = Ulid::from_parts(event.event_id.timestamp_ms() + 1, 1);
@@ -784,7 +784,7 @@ async fn journaled_aged(
     let mut config = realm_config(event.record.realm_id, &[]);
     config.ensure_node(local, kind);
     let config_row = (
-        aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+        aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
         ByteView::from(*event.record.realm_id.as_bytes()),
         ByteView::from(postcard::to_allocvec(&config).expect("config")),
     );
@@ -812,7 +812,7 @@ async fn journaled_aged(
     }
     let rows = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::EVENT_JOURNAL_KEYSPACE,
             prefix: Some(ByteView::from(vec![aruna_core::plugin_runs::JOURNAL_ROW])),
             start: None,
             limit: 10,
@@ -858,7 +858,7 @@ async fn projected_audit_message() {
             .expect("projection succeeds");
         let rows = storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: aruna_core::keyspaces::METADATA_AUDIT_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::METADATA_AUDIT_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 10,
@@ -889,7 +889,7 @@ async fn holderless_projection_defers() {
     write_entries(
         &storage,
         vec![(
-            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             ByteView::from(*event.record.realm_id.as_bytes()),
             ByteView::from(postcard::to_allocvec(&config).expect("config serializes")),
         )],
@@ -914,7 +914,7 @@ async fn holderless_projection_defers() {
 
     let outboxes = storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1,
@@ -1167,7 +1167,7 @@ async fn skewed_queue_keeps() {
         vec![
             create_event_entry(&event).expect("event log entry"),
             (
-                PENDING_PROJECTION_KEYSPACE.to_string(),
+                PENDING_PROJECTION_KEYSPACE,
                 marker_key.clone(),
                 ByteView::from(Vec::new()),
             ),
@@ -1502,13 +1502,13 @@ async fn owned_recovery_waits() {
         vec![
             create_event_entry(&event).expect("event log entry"),
             (
-                PENDING_PROJECTION_KEYSPACE.to_string(),
+                PENDING_PROJECTION_KEYSPACE,
                 marker.clone(),
                 ByteView::from(Vec::new()),
             ),
             applied_sync_entry(&batch).expect("batch row"),
             (
-                APPLIED_ORDER_KEYSPACE.to_string(),
+                APPLIED_ORDER_KEYSPACE,
                 entry.clone(),
                 ByteView::from(batch.id.to_bytes().to_vec()),
             ),
@@ -1541,7 +1541,7 @@ async fn owned_recovery_waits() {
     ] {
         let deleted = storage
             .send_storage_effect(StorageEffect::Delete {
-                key_space: space.to_string(),
+                key_space: space,
                 key,
                 txn_id: None,
             })

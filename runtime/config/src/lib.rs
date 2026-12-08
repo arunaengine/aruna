@@ -577,7 +577,7 @@ async fn load_realm_config(
 ) -> Result<Option<RealmConfigDocument>, SetupError> {
     match storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(*realm_id.as_bytes()),
             txn_id: None,
         }))

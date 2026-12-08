@@ -168,7 +168,7 @@ fn head_outbox_atomic() {
     let Ok(Next::Call(IoCall::Write(writes))) = operation.next(signed_reply(sign)) else {
         panic!("expected one transactional batch");
     };
-    let spaces: Vec<&str> = writes.iter().map(|(space, ..)| space.as_str()).collect();
+    let spaces: Vec<&str> = writes.iter().map(|(space, ..)| *space).collect();
     assert_eq!(
         spaces,
         vec![

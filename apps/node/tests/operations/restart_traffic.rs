@@ -963,7 +963,7 @@ async fn write_registry(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE,
             key: aruna_core::storage_entries::metadata_registry_key(
                 registry.group_id,
                 registry.document_id,
@@ -1094,12 +1094,12 @@ async fn wait_drained(
 
 /// Reads only raw queue endpoints so the watchdog does not decode the full outbox.
 async fn outbox_snapshot(node: &TestNode) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), BoxError> {
-    let key_space = aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE.to_string();
+    let key_space = aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE;
     let first = match node
         .context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.clone(),
+            key_space,
             prefix: None,
             start: None,
             limit: 1,
@@ -1174,7 +1174,7 @@ async fn read_registry(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::METADATA_INDEX_KEYSPACE,
             key: aruna_core::storage_entries::metadata_registry_key(group_id, document_id),
             txn_id: None,
         }))

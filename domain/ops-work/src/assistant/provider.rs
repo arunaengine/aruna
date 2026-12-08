@@ -22,15 +22,12 @@ fn owner_key(user_id: UserId) -> Key {
     ByteView::from(user_id.to_storage_key())
 }
 
-fn owner_row(user_id: UserId) -> (String, Key) {
-    (PROVIDER_OWNER_KEYSPACE.to_string(), owner_key(user_id))
+fn owner_row(user_id: UserId) -> (&'static str, Key) {
+    (PROVIDER_OWNER_KEYSPACE, owner_key(user_id))
 }
 
-fn provider_row(provider_id: &str) -> (String, Key) {
-    (
-        ASSISTANT_PROVIDER_KEYSPACE.to_string(),
-        provider_id.as_bytes().into(),
-    )
+fn provider_row(provider_id: &str) -> (&'static str, Key) {
+    (ASSISTANT_PROVIDER_KEYSPACE, provider_id.as_bytes().into())
 }
 
 fn decode_index(value: Option<&ByteView>) -> Result<BTreeSet<String>, ConversionError> {

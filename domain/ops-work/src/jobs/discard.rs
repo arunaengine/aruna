@@ -98,7 +98,7 @@ pub fn discard_reason(
 }
 
 fn node_row(key: &[u8]) -> (KeySpace, Key) {
-    (COMPUTE_DEPARTURE_KEYSPACE.to_string(), Key::from(key))
+    (COMPUTE_DEPARTURE_KEYSPACE, Key::from(key))
 }
 
 #[derive(Debug, PartialEq)]
@@ -198,7 +198,7 @@ impl DiscardOperation {
         self.call(
             DiscardStep::Witness(space),
             IoCall::Page {
-                space: name.to_string(),
+                space: name,
                 prefix: Key::from(Vec::new()),
                 after: None,
                 limit: DELETE_PAGE,
@@ -272,7 +272,7 @@ impl Operation for DiscardOperation {
                     return self.witness(space + 1);
                 }
                 let name = WITNESS_SPACES[space];
-                let deletes = (rows.into_iter()).map(|(key, _)| (name.to_string(), key));
+                let deletes = (rows.into_iter()).map(|(key, _)| (name, key));
                 self.call(
                     DiscardStep::Deleted(space),
                     IoCall::Delete(deletes.collect()),

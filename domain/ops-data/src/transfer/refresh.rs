@@ -292,7 +292,7 @@ impl RefreshRangesOperation {
         let (prefix, start) = page.map_err(|error| error.to_string())?;
         walk.walked = round;
         let iter = StorageEffect::Iter {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             prefix: Some(prefix.into()),
             start: Some(start),
             limit: PAGE,
@@ -341,11 +341,7 @@ impl RefreshRangesOperation {
             return Err("no range is walked".to_string());
         };
         let value = postcard::to_allocvec(&walk.walked).map_err(|error| error.to_string())?;
-        let row = (
-            NODE_STATE_KEYSPACE.to_string(),
-            walk.key.clone().into(),
-            value.into(),
-        );
+        let row = (NODE_STATE_KEYSPACE, walk.key.clone().into(), value.into());
         self.call(State::WriteRound, IoCall::Write(vec![row]))
     }
 
@@ -461,7 +457,7 @@ impl Operation for RefreshRangesOperation {
 
     fn first(&mut self) -> Result<Next<RefreshPass>, RefreshError> {
         Ok(Next::Call(IoCall::Page {
-            space: DISTRIBUTION_KEYSPACE.to_string(),
+            space: DISTRIBUTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone().map(Key::from),
             limit: SETS_PER_PASS,
@@ -584,7 +580,7 @@ mod tests {
             sweep: None,
         });
         let page = IoCall::Page {
-            space: DISTRIBUTION_KEYSPACE.to_string(),
+            space: DISTRIBUTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: Some(Key::from(vec![1])),
             limit: SETS_PER_PASS,

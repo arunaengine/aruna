@@ -160,7 +160,7 @@ async fn denial_stops_reads() {
     assert_eq!(admitted, Err(GrantError::Denied));
 }
 
-async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     aruna_runner::testing::write_value(&context.storage_handle, key_space, key, value).await;
 }
 

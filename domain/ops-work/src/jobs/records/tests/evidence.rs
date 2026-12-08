@@ -52,11 +52,11 @@ async fn append(
 /// Writes authentic rows directly, so a family large enough to overflow one
 /// bounded scan does not need one append per record.
 async fn seed(context: &DriverContext, records: &[JobRecordEnvelope]) {
-    let writes: Vec<(String, Key, Value)> = records
+    let writes: Vec<(&'static str, Key, Value)> = records
         .iter()
         .map(|envelope| {
             (
-                FAMILY_RECORD_KEYSPACE.to_string(),
+                FAMILY_RECORD_KEYSPACE,
                 record_key(&envelope.key()),
                 Value::from(to_bytes(envelope).expect("record encodes").as_slice()),
             )
@@ -412,8 +412,8 @@ fn refuses_partial_scan() {
     let mut turn = operation.next(config_read(Some(config.as_slice())));
     let more = Key::from([1u8].as_slice());
     let mut pages = 0;
-    let fence = |(space, _): &(String, Key)| {
-        (space == REALM_CONFIG_KEYSPACE).then(|| Value::from(config.as_slice()))
+    let fence = |(space, _): &(&'static str, Key)| {
+        (*space == REALM_CONFIG_KEYSPACE).then(|| Value::from(config.as_slice()))
     };
     let failed = loop {
         let result = match turn {
@@ -438,7 +438,7 @@ fn refuses_partial_scan() {
 
 type CallsRun = (
     Result<AppendOutcome, RecordStoreError>,
-    Vec<(String, Key, Value)>,
+    Vec<(&'static str, Key, Value)>,
 );
 
 /// Answers every call of `operation` as an empty store would, after the realm config read,
@@ -461,7 +461,7 @@ fn run_calls(mut operation: AppendRecordOperation, config: Vec<u8>) -> CallsRun 
             // The transaction reads the realm config again as its membership fence.
             Ok(Next::Call(IoCall::Read(reads))) => IoResult::Values(
                 (reads.iter())
-                    .map(|(space, _)| (space == REALM_CONFIG_KEYSPACE).then(|| config_row.clone()))
+                    .map(|(space, _)| (*space == REALM_CONFIG_KEYSPACE).then(|| config_row.clone()))
                     .collect(),
             ),
             Ok(Next::Call(IoCall::Page { .. })) => IoResult::Page {
@@ -509,7 +509,7 @@ fn admits_first_spec() {
     assert!(
         written
             .iter()
-            .any(|(space, _, _)| space == FAMILY_RECORD_KEYSPACE)
+            .any(|(space, _, _)| *space == FAMILY_RECORD_KEYSPACE)
     );
 }
 
@@ -552,7 +552,7 @@ fn fences_realm_config() {
         panic!("the family rows are read in the transaction");
     };
     assert_eq!(
-        reads.last().map(|(space, _)| space.as_str()),
+        reads.last().map(|(space, _)| *space),
         Some(REALM_CONFIG_KEYSPACE)
     );
     let mut values = vec![None; reads.len()];

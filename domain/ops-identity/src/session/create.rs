@@ -222,15 +222,12 @@ impl CreateSessionOperation {
         }
         let mut reads = index
             .iter()
-            .map(|sid| (USER_SESSION_KEYSPACE.to_string(), sid.as_bytes().into()))
+            .map(|sid| (USER_SESSION_KEYSPACE, sid.as_bytes().into()))
             .collect::<Vec<_>>();
-        reads.push((
-            USER_SESSION_KEYSPACE.to_string(),
-            self.sid.as_bytes().into(),
-        ));
+        reads.push((USER_SESSION_KEYSPACE, self.sid.as_bytes().into()));
         if self.reads_owner() {
             let key = self.config.user_id.to_bytes().into();
-            reads.push((USER_KEYSPACE.to_string(), key));
+            reads.push((USER_KEYSPACE, key));
         }
         self.index = index;
         self.state = Stage::Sessions;
@@ -284,7 +281,7 @@ impl CreateSessionOperation {
         Ok(Next::Call(IoCall::Delete(
             stale
                 .into_iter()
-                .map(|sid| (USER_SESSION_KEYSPACE.to_string(), sid.as_bytes().into()))
+                .map(|sid| (USER_SESSION_KEYSPACE, sid.as_bytes().into()))
                 .collect(),
         )))
     }
@@ -298,12 +295,12 @@ impl CreateSessionOperation {
         let index_bytes = encode_index(&self.index)?;
         let mut writes = vec![
             (
-                USER_SESSION_KEYSPACE.to_string(),
+                USER_SESSION_KEYSPACE,
                 self.sid.as_bytes().into(),
                 session_bytes.into(),
             ),
             (
-                USER_OWNER_KEYSPACE.to_string(),
+                USER_OWNER_KEYSPACE,
                 owner_key(self.config.user_id),
                 index_bytes,
             ),
@@ -344,7 +341,7 @@ impl Operation for CreateSessionOperation {
         self.prepare_session()?;
         self.state = Stage::Index;
         Ok(Next::Call(IoCall::Read(vec![(
-            USER_OWNER_KEYSPACE.to_string(),
+            USER_OWNER_KEYSPACE,
             owner_key(self.config.user_id),
         )])))
     }
@@ -487,7 +484,7 @@ pub(super) mod pure_tests {
         };
         let stored_index = writes
             .iter()
-            .find(|(key_space, _, _)| key_space == USER_OWNER_KEYSPACE)
+            .find(|(key_space, _, _)| *key_space == USER_OWNER_KEYSPACE)
             .map(|(_, _, value)| value)
             .unwrap();
         assert_eq!(
@@ -500,7 +497,7 @@ pub(super) mod pure_tests {
         ));
     }
 
-    fn written_rows(mut operation: CreateSessionOperation) -> Vec<(String, Key, Value)> {
+    fn written_rows(mut operation: CreateSessionOperation) -> Vec<(&'static str, Key, Value)> {
         begin_read(&mut operation, &BTreeSet::new());
         let Ok(Next::Call(IoCall::Write(writes))) = operation.next(rows(vec![None])) else {
             panic!("the session must be written");

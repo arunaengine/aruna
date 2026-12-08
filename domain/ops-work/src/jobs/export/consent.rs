@@ -126,7 +126,7 @@ impl UnheldBucketOperation {
             return self.check_holder();
         }
         let read = StorageEffect::Read {
-            key_space: BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            key_space: BUCKET_ENCRYPTION_KEYSPACE,
             key: copy.bucket.as_bytes().to_vec().into(),
             txn_id: None,
         };

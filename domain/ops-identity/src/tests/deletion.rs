@@ -34,12 +34,21 @@ pub(crate) fn context(path: &std::path::Path) -> DriverContext {
 }
 
 /// Writes one row outside a transaction.
-pub(crate) async fn write(context: &DriverContext, space: &str, key: Vec<u8>, value: Vec<u8>) {
+pub(crate) async fn write(
+    context: &DriverContext,
+    space: &'static str,
+    key: Vec<u8>,
+    value: Vec<u8>,
+) {
     aruna_runner::testing::write_value(&context.storage_handle, space, key, value).await;
 }
 
 /// The stored row of `key` in `space`.
-pub(crate) async fn read(context: &DriverContext, space: &str, key: Vec<u8>) -> Option<Value> {
+pub(crate) async fn read(
+    context: &DriverContext,
+    space: &'static str,
+    key: Vec<u8>,
+) -> Option<Value> {
     aruna_runner::testing::read_value(&context.storage_handle, space, key).await
 }
 

@@ -68,7 +68,10 @@ const REMOTE_BUCKET: &str = "lab-data";
 
 /// Binds a folder as the device API does: reserves it, then confirms its realm bucket under the
 /// folder's pass scope.
-#[allow(clippy::result_large_err)]
+#[expect(
+    clippy::result_large_err,
+    reason = "test helper returning the operation's own error type"
+)]
 async fn bind_folder(
     context: &std::sync::Arc<DriverContext>,
     input: BindFolderInput,
@@ -104,7 +107,7 @@ async fn await_drained(context: &DriverContext) -> TestResult<()> {
         "a committed pull never woke the replication drain",
         || async {
             let scan = StorageEffect::Iter {
-                key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+                key_space: REPLICATION_OBLIGATION_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1,

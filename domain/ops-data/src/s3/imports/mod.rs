@@ -129,11 +129,8 @@ impl Operation for LastRunOperation {
             return Ok(Next::Done(None));
         };
         Ok(Next::Call(IoCall::Read(vec![
-            (JOB_KEYSPACE.to_string(), job_record_key(job_id)),
-            (
-                JOB_STATE_KEYSPACE.to_string(),
-                job_id.to_bytes().to_vec().into(),
-            ),
+            (JOB_KEYSPACE, job_record_key(job_id)),
+            (JOB_STATE_KEYSPACE, job_id.to_bytes().to_vec().into()),
         ])))
     }
 
@@ -209,7 +206,7 @@ impl LinkScan {
 
     pub fn page(&self, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: BACKEND_IMPORT_KEYSPACE.to_string(),
+            space: BACKEND_IMPORT_KEYSPACE,
             prefix: self.group_id.to_bytes().to_vec().into(),
             after,
             limit: RULE_PAGE,

@@ -47,10 +47,10 @@ impl PruneSecretOperation {
     fn deletes(&self, record: &OnboardingSecretRecord) -> IoCall {
         let id = self.enrollment_id;
         IoCall::Delete(vec![
-            (ONBOARDING_KEYSPACE.to_string(), secret_record_key(id)),
-            (ONBOARDING_KEYSPACE.to_string(), secret_state_key(id)),
+            (ONBOARDING_KEYSPACE, secret_record_key(id)),
+            (ONBOARDING_KEYSPACE, secret_state_key(id)),
             (
-                ONBOARDING_KEYSPACE.to_string(),
+                ONBOARDING_KEYSPACE,
                 secret_expiry_key(record.expires_at, id),
             ),
         ])

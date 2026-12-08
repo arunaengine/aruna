@@ -131,9 +131,9 @@ impl OpenManagedOperation {
         Ok(Next::Call(call))
     }
 
-    fn scan_from(key_space: &str, prefix: Option<Ulid>, after: Option<Key>) -> IoCall {
+    fn scan_from(key_space: &'static str, prefix: Option<Ulid>, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: key_space.to_string(),
+            space: key_space,
             prefix: prefix
                 .map_or_else(Vec::new, |id| id.to_bytes().to_vec())
                 .into(),

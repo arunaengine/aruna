@@ -229,7 +229,7 @@ impl DropReceivedOperation {
         let reason = std::mem::take(&mut self.reason);
         let record = BlobQuarantineRecord::new(claimed, backend, reason, self.now_ms);
         let row = (
-            BLOB_QUARANTINE_KEYSPACE.to_string(),
+            BLOB_QUARANTINE_KEYSPACE,
             record.key().into(),
             record.to_bytes()?.into(),
         );
@@ -279,12 +279,9 @@ impl DropReceivedOperation {
             return self.list_owners();
         };
         let reads = vec![
+            (BLOB_VERSIONS_KEYSPACE, version.to_bytes()?.into()),
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
-                version.to_bytes()?.into(),
-            ),
-            (
-                S3_BUCKET_KEYSPACE.to_string(),
+                S3_BUCKET_KEYSPACE,
                 version.bucket.as_bytes().to_vec().into(),
             ),
         ];

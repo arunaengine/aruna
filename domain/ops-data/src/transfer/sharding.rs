@@ -172,7 +172,7 @@ impl MaintainRangesOperation {
 
     fn read_accounts(&mut self) -> Maintaining {
         let page = IoCall::Page {
-            space: RANGE_ACCOUNT_KEYSPACE.to_string(),
+            space: RANGE_ACCOUNT_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.cursors.accounts.clone().map(Key::from),
             limit: ACCOUNT_PAGE,
@@ -672,7 +672,7 @@ impl Operation for RangeSampleOperation {
 
     fn first(&mut self) -> Result<Next<Option<Vec<String>>>, IoError> {
         let page = IoCall::Page {
-            space: KEY_SAMPLE_KEYSPACE.to_string(),
+            space: KEY_SAMPLE_KEYSPACE,
             prefix: sample_prefix(self.set_id, self.range_id).into(),
             after: None,
             limit: usize::from(SAMPLE_SIZE) * 2,

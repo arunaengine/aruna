@@ -66,11 +66,7 @@ pub fn consent_row(
 ) -> Result<(KeySpace, Key, Value), PlaintextError> {
     let value = postcard::to_allocvec(&requester)
         .map_err(|error| PlaintextError::Request(error.to_string()))?;
-    Ok((
-        PLAINTEXT_COPY_KEYSPACE.to_string(),
-        Key::from(row),
-        value.into(),
-    ))
+    Ok((PLAINTEXT_COPY_KEYSPACE, Key::from(row), value.into()))
 }
 
 /// The write of a plaintext request by `requester`.
@@ -79,7 +75,7 @@ pub fn consent_write(row: Vec<u8>, requester: UserId) -> Result<IoCall, Plaintex
 }
 
 pub fn consent_delete(row: Vec<u8>) -> IoCall {
-    IoCall::Delete(vec![(PLAINTEXT_COPY_KEYSPACE.to_string(), Key::from(row))])
+    IoCall::Delete(vec![(PLAINTEXT_COPY_KEYSPACE, Key::from(row))])
 }
 
 /// Writes or deletes one plaintext request row, from [`consent_write`] or [`consent_delete`].
@@ -273,7 +269,7 @@ impl EncryptionCheckOperation {
         };
         self.reading_keys = true;
         Ok(Next::Call(IoCall::Page {
-            space: BUCKET_KEY_KEYSPACE.to_string(),
+            space: BUCKET_KEY_KEYSPACE,
             prefix: bucket_id.to_bytes().to_vec().into(),
             after,
             limit: KEY_PAGE,
@@ -415,7 +411,7 @@ pub(crate) mod tests {
         ];
         for (key_space, key, value) in rows {
             let write = StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -523,7 +519,7 @@ pub(crate) mod tests {
             granted_at_ms: 0,
         };
         let write = StorageEffect::Write {
-            key_space: BUCKET_HOLDER_KEYSPACE.to_string(),
+            key_space: BUCKET_HOLDER_KEYSPACE,
             key: grant.key().into(),
             value: grant.to_bytes().unwrap().into(),
             txn_id: None,
@@ -677,7 +673,7 @@ pub(crate) mod tests {
         assert_eq!(
             delete.first(),
             Ok(Next::Call(IoCall::Delete(vec![(
-                PLAINTEXT_COPY_KEYSPACE.to_string(),
+                PLAINTEXT_COPY_KEYSPACE,
                 row.into()
             )])))
         );

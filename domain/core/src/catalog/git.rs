@@ -790,7 +790,7 @@ pub fn git_record_key(document_id: Ulid, event_id: Ulid) -> Key {
 
 pub fn git_record_entry(record: &GitRecord) -> Result<(KeySpace, Key, Value), postcard::Error> {
     Ok((
-        GIT_RECORD_KEYSPACE.to_string(),
+        GIT_RECORD_KEYSPACE,
         git_record_key(record.document_id, record.event_id),
         postcard::to_allocvec(record)?.into(),
     ))
@@ -1055,7 +1055,7 @@ mod tests {
         assert!(target.uses_shard_topic());
         let (keyspace, key, _) = git_record_entry(&record).expect("entry");
         assert_eq!(
-            (keyspace.as_str(), key.clone()),
+            (keyspace, key.clone()),
             (GIT_RECORD_KEYSPACE, target.storage_key())
         );
         assert!(key.starts_with(git_record_prefix(record.document_id)));

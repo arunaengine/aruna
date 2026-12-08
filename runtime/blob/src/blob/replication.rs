@@ -105,7 +105,7 @@ impl BlobHandler {
         let event = self
             .storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_QUARANTINE_KEYSPACE.to_string(),
+                key_space: BLOB_QUARANTINE_KEYSPACE,
                 key: record.key().into(),
                 value: value.into(),
                 txn_id: None,

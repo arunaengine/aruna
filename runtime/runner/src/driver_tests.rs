@@ -62,7 +62,7 @@ impl Operation for TestOperation {
         }
         result.done()?;
         self.read = true;
-        let key = ("default".to_string(), ByteView::from(*b"key1"));
+        let key = ("default", ByteView::from(*b"key1"));
         Ok(Next::Call(IoCall::Read(vec![key])))
     }
 }
@@ -137,7 +137,7 @@ async fn marker_absent(context: &DriverContext) -> bool {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"abort-marker"),
             txn_id: None,
         })
@@ -152,7 +152,7 @@ async fn staged_value(context: &DriverContext) -> Option<ByteView> {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"staged-marker"),
             txn_id: None,
         })
@@ -554,7 +554,7 @@ async fn deadline_after_commit() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"committed"),
             txn_id: None,
         })
@@ -586,12 +586,8 @@ impl Operation for NestedTransactionOperation {
 }
 
 /// One row of the test keyspace.
-fn row(key: &'static [u8], value: &'static [u8]) -> (String, ByteView, ByteView) {
-    (
-        "default".to_string(),
-        ByteView::from(key),
-        ByteView::from(value),
-    )
+fn row(key: &'static [u8], value: &'static [u8]) -> (&'static str, ByteView, ByteView) {
+    ("default", ByteView::from(key), ByteView::from(value))
 }
 
 /// The error a test operation fails with on purpose.
@@ -669,7 +665,7 @@ async fn all_closed(context: &DriverContext, ids: &[TxnId]) -> bool {
 const STALL_KEY: &[u8] = b"wait-stall";
 
 fn parked_read() -> IoCall {
-    IoCall::Read(vec![("default".to_string(), ByteView::from(STALL_KEY))])
+    IoCall::Read(vec![("default", ByteView::from(STALL_KEY))])
 }
 
 /// A storage proxy that stalls reads of [`STALL_KEY`] after notifying `ready`, while
@@ -811,7 +807,7 @@ async fn subop_error_cleanup() {
 /// The row the cleanup of `PendingTxn` writes.
 async fn cleanup_row(context: &DriverContext) -> Option<ByteView> {
     let read = StorageEffect::Read {
-        key_space: "default".to_string(),
+        key_space: "default",
         key: ByteView::from(*b"nested-cleanup"),
         txn_id: None,
     };
@@ -971,7 +967,7 @@ async fn nested_commit_survives() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"nested-staged"),
             txn_id: None,
         })
@@ -994,7 +990,7 @@ struct StallingOperation {
 }
 
 fn stall_read() -> IoCall {
-    IoCall::Read(vec![("default".to_string(), ByteView::from(*b"stall"))])
+    IoCall::Read(vec![("default", ByteView::from(*b"stall"))])
 }
 
 impl Operation for StallingOperation {
@@ -1050,7 +1046,7 @@ async fn deadline_runs_abort() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"cleanup"),
             txn_id: None,
         })
@@ -1128,7 +1124,7 @@ async fn driver_preserves_fifo() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: "default".to_string(),
+            key_space: "default",
             key: ByteView::from(*b"order"),
             txn_id: None,
         })
@@ -1293,7 +1289,7 @@ async fn bulk_skips_foreground() {
     }
     .bulk();
     let read = StorageEffect::Read {
-        key_space: "bulk".to_string(),
+        key_space: "bulk",
         key: ByteView::from(*b"k"),
         txn_id: None,
     };
@@ -1349,7 +1345,7 @@ fn slow_dispatch<'a>(
 
 fn slow_read(seconds: u8) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: "default".to_string(),
+        key_space: "default",
         key: ByteView::from([seconds]),
         txn_id: None,
     })
@@ -1525,7 +1521,7 @@ impl Operation for OneGroup {
 async fn group_refuses_transaction() {
     let (_directory, context) = test_context();
     let read = StorageEffect::Read {
-        key_space: "default".to_string(),
+        key_space: "default",
         key: ByteView::from(*b"absent"),
         txn_id: None,
     };
@@ -2195,7 +2191,7 @@ async fn hang_limit_answers() {
         ..HangLimits::DEFAULT
     };
     let read = Effect::Storage(StorageEffect::Read {
-        key_space: "default".to_string(),
+        key_space: "default",
         key: ByteView::from(*b"hung"),
         txn_id: None,
     });

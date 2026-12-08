@@ -339,7 +339,7 @@ impl SettleTask {
     fn claims(&mut self, after: Option<Key>) -> SettleNext {
         self.phase = SettlePhase::Claims;
         Ok(Next::Call(IoCall::Page {
-            space: FAMILY_RECORD_KEYSPACE.to_string(),
+            space: FAMILY_RECORD_KEYSPACE,
             prefix: submission_prefix(self.submission),
             after,
             limit: CLAIM_PAGE,

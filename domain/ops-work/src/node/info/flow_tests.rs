@@ -212,7 +212,7 @@ async fn write_realm_config(ctx: &DriverContext, config: &RealmConfigDocument) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -226,7 +226,7 @@ async fn write_realm_config(ctx: &DriverContext, config: &RealmConfigDocument) {
 
 async fn owed_row(ctx: &DriverContext) -> Option<Vec<u8>> {
     let read = StorageEffect::Read {
-        key_space: COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+        key_space: COMPUTE_DEPARTURE_KEYSPACE,
         key: Key::from(PUBLISH_OWED_KEY.to_vec()),
         txn_id: None,
     };
@@ -240,7 +240,7 @@ async fn read_outbox(ctx: &DriverContext) -> Vec<DocumentOutboxRecord> {
     match ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: SYNC_OUTBOX_KEYSPACE.to_string(),
+            key_space: SYNC_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 256,
@@ -567,7 +567,7 @@ async fn write_registry(ctx: &DriverContext, record: &MetadataRegistryRecord) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: METADATA_INDEX_KEYSPACE.to_string(),
+            key_space: METADATA_INDEX_KEYSPACE,
             key: metadata_registry_key(record.group_id, record.document_id),
             value: postcard::to_allocvec(record).unwrap().into(),
             txn_id: None,
@@ -763,11 +763,11 @@ async fn write_reservation(ctx: &DriverContext, execution_id: Ulid, cpu: u32) {
     .await;
 }
 
-async fn write_row(ctx: &DriverContext, key_space: &str, key: Key, value: Vec<u8>) {
+async fn write_row(ctx: &DriverContext, key_space: &'static str, key: Key, value: Vec<u8>) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             value: value.into(),
             txn_id: None,
@@ -1343,7 +1343,7 @@ async fn unchanged_skips_publish() {
     let owed = seeded.epoch.publisher_generation.to_be_bytes().to_vec();
     ctx.storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: COMPUTE_DEPARTURE_KEYSPACE.to_string(),
+            key_space: COMPUTE_DEPARTURE_KEYSPACE,
             key: Key::from(PUBLISH_OWED_KEY.to_vec()),
             value: Value::from(owed),
             txn_id: None,

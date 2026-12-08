@@ -455,7 +455,7 @@ mod call_tests {
         assert!(
             written
                 .iter()
-                .any(|(key_space, _, _)| key_space == METADATA_AUDIT_KEYSPACE)
+                .any(|(key_space, _, _)| *key_space == METADATA_AUDIT_KEYSPACE)
         );
         let retired = loop {
             match operation.next(IoResult::Done) {

@@ -382,9 +382,7 @@ impl LookupPathOperation {
             self.realm_id,
             self.request.group_id,
             &self.normalized,
-            strategy.strategy_id,
-            strategy.shard_count,
-            strategy.replica_count,
+            strategy,
             local_node,
         )?;
         let timeout = self.remaining();

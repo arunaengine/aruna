@@ -80,7 +80,7 @@ fn stores_handed_key() {
     let read = read_row(&DocumentTarget::RealmConfig { realm_id });
     assert_eq!(operation.first(), Ok(Next::Call(IoCall::Read(vec![read]))));
     let row = (
-        NODE_STATE_KEYSPACE.to_string(),
+        NODE_STATE_KEYSPACE,
         ByteView::from(PROMOTED_KEY_ROW),
         ByteView::from(handed.0.as_bytes()),
     );
@@ -100,10 +100,7 @@ fn check_reports_ready() {
         operation
     };
     let mut held = check(node(1), node(1));
-    let read = (
-        NODE_STATE_KEYSPACE.to_string(),
-        ByteView::from(PROMOTED_KEY_ROW),
-    );
+    let read = (NODE_STATE_KEYSPACE, ByteView::from(PROMOTED_KEY_ROW));
     let key_read = Ok(Next::Call(IoCall::Read(vec![read])));
     assert_eq!(held.next(config_row(&document)), key_read);
     let answer = held.next(stored(Some(Value::from(b"key".to_vec()))));

@@ -18,13 +18,13 @@ pub fn secret_state_key(enrollment_id: Ulid) -> ByteView {
 pub fn secret_state_entry(
     enrollment_id: Ulid,
     state: OnboardingSecretState,
-) -> Result<(String, Key, Value), ConversionError> {
+) -> Result<(&'static str, Key, Value), ConversionError> {
     let record = OnboardingStateRecord {
         enrollment_id,
         state,
     };
     Ok((
-        ONBOARDING_KEYSPACE.to_string(),
+        ONBOARDING_KEYSPACE,
         secret_state_key(enrollment_id),
         ByteView::from(postcard::to_allocvec(&record)?),
     ))

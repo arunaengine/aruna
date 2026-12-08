@@ -83,7 +83,7 @@ impl SettleReconcileOperation {
         };
         let value = ByteView::from(claimed.to_bytes()?);
         self.phase = Phase::Claiming;
-        let row = (MIRROR_REPAIR_KEYSPACE.to_string(), self.key.clone(), value);
+        let row = (MIRROR_REPAIR_KEYSPACE, self.key.clone(), value);
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -161,7 +161,7 @@ mod tests {
             ..SyncMirrorRecord::new(relationship(), SyncMirrorIntent::Delete, NOW)
         };
         let row = (
-            MIRROR_REPAIR_KEYSPACE.to_string(),
+            MIRROR_REPAIR_KEYSPACE,
             repair_key(&relationship()),
             ByteView::from(claimed.to_bytes().unwrap()),
         );

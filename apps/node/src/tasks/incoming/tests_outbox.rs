@@ -750,7 +750,7 @@ async fn draining_a_topics() {
     };
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: config.to_bytes(&actor).expect("config bytes").into(),
             txn_id: None,
@@ -1035,7 +1035,7 @@ async fn pull_reaches_holder() {
     };
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: config.to_bytes(&actor).expect("config bytes").into(),
             txn_id: None,

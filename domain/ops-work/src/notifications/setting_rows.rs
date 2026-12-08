@@ -58,7 +58,7 @@ struct SettingScan {
 impl SettingScan {
     fn page(channel: SettingChannel, owner: UserId, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: channel.keyspace().to_string(),
+            space: channel.keyspace(),
             prefix: owner.to_bytes().into(),
             after,
             limit: SETTING_PAGE,
@@ -275,7 +275,7 @@ impl SettingWrite {
         );
         let outbox = outbox_write_entry(&outbox).map_err(|e| storage(e.to_string()))?;
         let row = (
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             bytes.to_vec().into(),
         );

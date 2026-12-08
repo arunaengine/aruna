@@ -151,7 +151,7 @@ impl BucketStorageOperation {
         let reads = (self.names.iter())
             .map(|(bucket, _)| {
                 let key = bucket.as_bytes().to_vec().into();
-                (BUCKET_ENCRYPTION_KEYSPACE.to_string(), key)
+                (BUCKET_ENCRYPTION_KEYSPACE, key)
             })
             .collect();
         self.call(StorageStep::Encryption, IoCall::Read(reads))

@@ -96,7 +96,7 @@ pub(super) fn asked(turn: &Turn) -> &Effect {
 }
 
 /// The rows of a write call.
-fn written(turn: &Turn) -> &Vec<(String, Key, Value)> {
+fn written(turn: &Turn) -> &Vec<(&'static str, Key, Value)> {
     match turn {
         Ok(Next::Call(IoCall::Write(rows))) => rows,
         other => panic!("expected a write call, got {other:?}"),
@@ -169,13 +169,13 @@ fn tail(calls: &[IoCall]) -> Vec<Tail> {
 }
 
 /// The envelope rows among the version rows of one write call.
-fn envelope_rows(turn: &Turn) -> Vec<&(String, Key, Value)> {
+fn envelope_rows(turn: &Turn) -> Vec<&(&'static str, Key, Value)> {
     let spaces = [
         ABE_ENVELOPE_KEYSPACE,
         ABE_VERSION_KEYSPACE,
         ABE_ARCHIVE_KEYSPACE,
     ];
-    let is_envelope = |row: &&(String, Key, Value)| spaces.contains(&row.0.as_str());
+    let is_envelope = |row: &&(&'static str, Key, Value)| spaces.contains(&row.0);
     written(turn).iter().filter(is_envelope).collect()
 }
 
@@ -276,7 +276,7 @@ async fn refused_copy_absent() {
         assert!(matches!(
             storage
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: space.to_string(),
+                    key_space: space,
                     key: row.into(),
                     value: value.into(),
                     txn_id: None,
@@ -371,7 +371,7 @@ async fn refused_copy_absent() {
     ] {
         let Event::Storage(StorageEvent::IterResult { values, .. }) = target_storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: space.to_string(),
+                key_space: space,
                 prefix: None,
                 start: None,
                 limit: 2,
@@ -1009,7 +1009,7 @@ fn valid_advance() {
 
     let effects = op.next(row(Some(previous.to_bytes().unwrap().into())));
     let (key_space, _, value) = &written(&effects)[0];
-    assert_eq!(key_space, BLOB_HEAD_KEYSPACE);
+    assert_eq!(*key_space, BLOB_HEAD_KEYSPACE);
     assert_eq!(
         CurrentVersionPointer::from_bytes(value.as_ref()).unwrap(),
         CurrentVersionPointer::new_with_generation(version_id, advance.generation)
@@ -1018,7 +1018,7 @@ fn valid_advance() {
 
     let effects = op.next(IoResult::Done);
     let (key_space, ..) = &written(&effects)[0];
-    assert_eq!(key_space, BLOB_VERSIONS_KEYSPACE);
+    assert_eq!(*key_space, BLOB_VERSIONS_KEYSPACE);
 }
 
 #[test]
@@ -1279,7 +1279,7 @@ fn later_head_noop() {
         .into(),
     )));
     let (key_space, _, value) = &written(&effects)[0];
-    assert_eq!(key_space, REPLICATION_OBLIGATION_KEYSPACE);
+    assert_eq!(*key_space, REPLICATION_OBLIGATION_KEYSPACE);
     let obligation = LiveObligationRecord::from_bytes(value).unwrap();
     assert_eq!(obligation.reference_advance, Some(advance));
     assert_eq!(op.usage_delta().unwrap(), UsageDelta::default());
@@ -1311,7 +1311,7 @@ fn replacement_cleans_metadata() {
     let effects = op.read_replaced_metadata();
     assert!(matches!(
         &effects,
-        Ok(Next::Call(IoCall::Page { space, .. })) if space == OBJECT_METADATA_KEYSPACE
+        Ok(Next::Call(IoCall::Page { space, .. })) if *space == OBJECT_METADATA_KEYSPACE
     ));
 
     let part_key = MultipartObjectKey::part(version_id, 3).to_bytes().unwrap();
@@ -1324,13 +1324,13 @@ fn replacement_cleans_metadata() {
     };
     let summary_key = MultipartObjectKey::summary(version_id).to_bytes().unwrap();
     assert!(deletes.iter().any(|(key_space, key)| {
-        key_space == OBJECT_METADATA_KEYSPACE && key.as_ref() == summary_key
+        *key_space == OBJECT_METADATA_KEYSPACE && key.as_ref() == summary_key
     }));
     assert!(deletes.iter().any(|(key_space, key)| {
-        key_space == OBJECT_METADATA_KEYSPACE && key.as_ref() == part_key
+        *key_space == OBJECT_METADATA_KEYSPACE && key.as_ref() == part_key
     }));
     assert!(deletes.iter().any(|(key_space, key)| {
-        key_space == PATHS_INDEX_KEYSPACE
+        *key_space == PATHS_INDEX_KEYSPACE
             && HashIndex::from_bytes(key.as_ref()).is_ok_and(|index| index.blake3_hash == [9u8; 32])
     }));
 
@@ -2118,7 +2118,7 @@ fn newer_generation_rollback() {
     )));
 
     let (key_space, _, value) = &written(&effects)[0];
-    assert_eq!(key_space, BLOB_HEAD_KEYSPACE);
+    assert_eq!(*key_space, BLOB_HEAD_KEYSPACE);
     assert_eq!(
         CurrentVersionPointer::from_bytes(value.as_ref()).unwrap(),
         CurrentVersionPointer::new_with_generation(
@@ -3490,7 +3490,7 @@ fn reclaim_uses_enqueue() {
     let effects = op.next(IoResult::Done);
     assert_eq!(op.state, IncomingVersionState::WriteReclaimCandidate);
     let (key_space, _, value) = &written(&effects)[0];
-    assert_eq!(key_space, BLOB_RECLAIM_KEYSPACE);
+    assert_eq!(*key_space, BLOB_RECLAIM_KEYSPACE);
     let candidate =
         aruna_core::structs::storage::cleanup::ReclaimCandidate::from_bytes(value.as_ref())
             .unwrap();
@@ -3792,7 +3792,7 @@ fn received_archive_pends() {
     let Ok(Next::Call(IoCall::Write(writes))) = &effects else {
         panic!("the archive rows are written together: {effects:?}")
     };
-    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| *space).collect();
     assert_eq!(
         spaces,
         [
@@ -3811,10 +3811,10 @@ fn received_archive_pends() {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 for (space, _, value) in writes {
                     assert_ne!(
-                        space, PATHS_INDEX_KEYSPACE,
+                        *space, PATHS_INDEX_KEYSPACE,
                         "no hash alias for a pending replica"
                     );
-                    if space == BLOB_VERSIONS_KEYSPACE {
+                    if *space == BLOB_VERSIONS_KEYSPACE {
                         version = Some(BlobVersion::from_bytes(value).unwrap());
                     }
                 }
@@ -3905,7 +3905,7 @@ fn replica_publishes_envelope() {
 
     let effects = op.write_blob_version();
     let writes = envelope_rows(&effects);
-    let spaces: Vec<_> = writes.iter().map(|row| row.0.as_str()).collect();
+    let spaces: Vec<_> = writes.iter().map(|row| row.0).collect();
     assert_eq!(
         spaces,
         [
@@ -3970,15 +3970,15 @@ fn replacement_drops_envelope() {
     assert!(matches!(
         &effects,
         Ok(Next::Call(IoCall::Read(reads)))
-            if reads[0] == (ABE_VERSION_KEYSPACE.to_string(), version.clone().into())
+            if reads[0] == (ABE_VERSION_KEYSPACE, version.clone().into())
     ));
     let old_id = vec![7u8; 16];
     let effects = op.next(rows(vec![Some(old_id.clone().into()), None]));
     assert!(matches!(
         &effects,
         Ok(Next::Call(IoCall::Read(reads))) if reads == &vec![
-            (ABE_ENVELOPE_KEYSPACE.to_string(), old_id.clone().into()),
-            (ABE_ARCHIVE_KEYSPACE.to_string(), old_id.clone().into()),
+            (ABE_ENVELOPE_KEYSPACE, old_id.clone().into()),
+            (ABE_ARCHIVE_KEYSPACE, old_id.clone().into()),
         ]
     ));
     op.next(rows(vec![
@@ -3992,9 +3992,9 @@ fn replacement_drops_envelope() {
         panic!("the replaced rows are deleted together: {effects:?}")
     };
     for row in [
-        (ABE_VERSION_KEYSPACE.to_string(), version.clone().into()),
-        (ABE_ENVELOPE_KEYSPACE.to_string(), old_id.clone().into()),
-        (ABE_ARCHIVE_KEYSPACE.to_string(), old_id.into()),
+        (ABE_VERSION_KEYSPACE, version.clone().into()),
+        (ABE_ENVELOPE_KEYSPACE, old_id.clone().into()),
+        (ABE_ARCHIVE_KEYSPACE, old_id.into()),
     ] {
         assert!(deletes.contains(&row), "missing delete {row:?}");
     }
@@ -4141,7 +4141,7 @@ fn keeps_pull_receipt() {
     assert_eq!(
         operation.pull_receipt(),
         Some((
-            SYNC_RECEIPT_KEYSPACE.to_string(),
+            SYNC_RECEIPT_KEYSPACE,
             key.unwrap().into(),
             version_id.to_bytes().to_vec().into(),
         ))

@@ -145,7 +145,7 @@ impl NodeSecretOperation {
             self.notices = !notices.is_empty();
             audit.extend(notices);
         }
-        let keyspace = NODE_SECRETS_KEYSPACE.to_string();
+        let keyspace = NODE_SECRETS_KEYSPACE;
         match &applied.info {
             Some(info) => {
                 let row = postcard::to_allocvec(info).map_err(ConversionError::from)?;
@@ -200,13 +200,10 @@ impl Operation for NodeSecretOperation {
         let input = self.input.as_ref().ok_or(IoError::Unfinished)?;
         Ok(Next::Call(IoCall::Read(vec![
             (
-                NODE_SECRETS_KEYSPACE.to_string(),
+                NODE_SECRETS_KEYSPACE,
                 record_key(input.change.name()).into(),
             ),
-            (
-                AUTH_KEYSPACE.to_string(),
-                input.realm_id.as_bytes().to_vec().into(),
-            ),
+            (AUTH_KEYSPACE, input.realm_id.as_bytes().to_vec().into()),
         ])))
     }
 
@@ -259,7 +256,7 @@ impl Operation for NodeSecretsOperation {
     fn first(&mut self) -> Result<Next<Self::Output>, NodeSecretError> {
         Ok(Next::Call(IoCall::Effect(Box::new(Effect::Storage(
             StorageEffect::Iter {
-                key_space: NODE_SECRETS_KEYSPACE.to_string(),
+                key_space: NODE_SECRETS_KEYSPACE,
                 prefix: None,
                 start: self.start.clone(),
                 limit: self.limit + 1,

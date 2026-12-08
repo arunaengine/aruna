@@ -103,12 +103,12 @@ async fn bound_bucket(
     let key: Key = name.as_bytes().into();
     let writes = vec![
         (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             key.clone(),
             info.to_bytes().unwrap().into(),
         ),
         (
-            BUCKET_CREATION_KEYSPACE.to_string(),
+            BUCKET_CREATION_KEYSPACE,
             key,
             created.to_be_bytes().to_vec().into(),
         ),
@@ -271,7 +271,7 @@ async fn rebuilding_usage_refused() {
     let (_dir, handle) = open();
     bucket(&handle, member_id(), 42, 42).await;
     let marker = Effect::Storage(StorageEffect::Write {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         key: USAGE_REBUILD_KEY.to_vec().into(),
         value: Vec::new().into(),
         txn_id: None,
@@ -305,9 +305,9 @@ async fn reserved(handle: &StorageHandle, key: Vec<u8>) -> Option<Vec<u8>> {
     get(handle, CAPACITY_RESERVATION_KEYSPACE, key).await
 }
 
-async fn put(handle: &StorageHandle, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn put(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let effect = Effect::Storage(StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,

@@ -93,7 +93,7 @@ impl QuotaCheckOperation {
     fn revision(&mut self, step: QuotaStep) -> QuotaNext {
         self.step = step;
         let row = (
-            ADMISSION_QUOTA_KEYSPACE.to_string(),
+            ADMISSION_QUOTA_KEYSPACE,
             Key::from(self.group_id.to_bytes().as_slice()),
         );
         Ok(Next::Call(IoCall::Read(vec![row])))

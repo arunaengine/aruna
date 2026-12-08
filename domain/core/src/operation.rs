@@ -682,7 +682,7 @@ mod tests {
 
         fn first(&mut self) -> Result<Next<()>, CollapsedError> {
             Ok(Next::Call(IoCall::Write(vec![(
-                "rows".to_string(),
+                "rows",
                 b"k".as_slice().into(),
                 b"v".as_slice().into(),
             )])))

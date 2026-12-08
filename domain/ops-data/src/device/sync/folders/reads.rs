@@ -54,7 +54,7 @@ pub struct FolderRowsOperation<T> {
 }
 
 impl<T> FolderRowsOperation<T> {
-    fn new(space: &str, prefix: Key, limit: usize) -> Self {
+    fn new(space: &'static str, prefix: Key, limit: usize) -> Self {
         Self {
             pages: PrefixPages::new(space, prefix, limit),
             rows: Vec::new(),
@@ -139,9 +139,9 @@ impl<T: FolderRow> Operation for FolderRowOperation<T> {
     }
 }
 
-fn folder_page(space: &str, folder_id: Ulid, cursor: Option<Key>) -> IoCall {
+fn folder_page(space: &'static str, folder_id: Ulid, cursor: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: folder_prefix(folder_id),
         after: cursor,
         limit: SYNC_PAGE_SIZE,

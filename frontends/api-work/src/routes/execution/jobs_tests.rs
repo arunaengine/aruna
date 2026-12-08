@@ -817,7 +817,7 @@ async fn remote_owner_url() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: NODE_INFO_KEYSPACE.to_string(),
+            key_space: NODE_INFO_KEYSPACE,
             key: node_info_key(other).into(),
             value: document.to_bytes().unwrap().into(),
             txn_id: None,
@@ -1103,7 +1103,7 @@ async fn enroll_device(state: &ServerState, owner: UserId) {
         .get_ctx()
         .storage_handle
         .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
             key: realm().as_bytes().to_vec().into(),
             value: bytes.into(),
             txn_id: None,

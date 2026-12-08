@@ -60,20 +60,14 @@ impl<E> WriteCleanup<E> {
 pub(crate) fn record_rows(
     upload_id: Ulid,
     parts: &[MultipartPart],
-) -> Result<Vec<(String, Key)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key)>, ConversionError> {
     let mut deletes = Vec::with_capacity(parts.len() + 2);
     for part in parts {
         let key = MultipartPartKey::new(upload_id, part.part_number).to_bytes()?;
-        deletes.push((UPLOAD_PART_KEYSPACE.to_string(), key.into()));
+        deletes.push((UPLOAD_PART_KEYSPACE, key.into()));
     }
-    deletes.push((
-        UPLOAD_KEYSPACE.to_string(),
-        upload_id.to_bytes().to_vec().into(),
-    ));
-    deletes.push((
-        ABE_PENDING_KEYSPACE.to_string(),
-        upload_id.to_bytes().to_vec().into(),
-    ));
+    deletes.push((UPLOAD_KEYSPACE, upload_id.to_bytes().to_vec().into()));
+    deletes.push((ABE_PENDING_KEYSPACE, upload_id.to_bytes().to_vec().into()));
     Ok(deletes)
 }
 
@@ -122,7 +116,7 @@ impl Operation for RollbackWrite {
         let key = self.ids.mint(self.now_ms).to_bytes().to_vec().into();
         let value = work.to_bytes();
         let value = value.map_err(|error| IoError::Codec(error.to_string()))?;
-        let row = (BLOB_CLEANUP_KEYSPACE.to_string(), key, value.into());
+        let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
         self.queued = true;
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -193,7 +187,7 @@ impl Operation for ReleaseWrite {
         let value = work.to_bytes();
         let value = value.map_err(|error| IoError::Codec(error.to_string()))?;
         let key = key.to_bytes().to_vec().into();
-        let row = (BLOB_CLEANUP_KEYSPACE.to_string(), key, value.into());
+        let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
         self.queued = true;
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -291,7 +285,7 @@ mod tests {
         let [(space, key, value)] = rows.as_slice() else {
             panic!("expected one row, got {rows:?}")
         };
-        assert_eq!(space, BLOB_CLEANUP_KEYSPACE);
+        assert_eq!(*space, BLOB_CLEANUP_KEYSPACE);
         assert_eq!(key.as_ref(), id.to_bytes());
         assert_eq!(BlobCleanupWork::from_bytes(value.as_ref()).unwrap(), work);
         assert_eq!(release.next(IoResult::Done), Ok(Next::Done(())));

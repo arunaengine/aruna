@@ -494,7 +494,7 @@ mod tests {
             .unwrap();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: key.into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -505,7 +505,7 @@ mod tests {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("mybucket", "hello.txt", version_id)
                     .to_bytes()
                     .unwrap()
@@ -526,7 +526,7 @@ mod tests {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::from_blake3(
                     location.get_blake3().unwrap(),
                     EncodingClass::Raw,
@@ -621,7 +621,7 @@ mod tests {
             .unwrap();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: key.into(),
                 value: metadata.to_bytes().unwrap().into(),
                 txn_id: Some(txn_id),
@@ -629,7 +629,7 @@ mod tests {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::from_blake3(
                     location.get_blake3().unwrap(),
                     EncodingClass::Raw,
@@ -823,7 +823,7 @@ mod tests {
             .unwrap();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: key.into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -834,7 +834,7 @@ mod tests {
             .await;
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new("mybucket", "hello.txt", version_id)
                     .to_bytes()
                     .unwrap()
@@ -887,7 +887,7 @@ mod tests {
         let gone = BlobVersion::deleted(when, by);
         let strong = ObjectIfMatch::Strong(hex::encode([1u8; 16]));
         let reads = |answer: HeadMatch| match answer {
-            HeadMatch::Read(IoCall::Read(reads)) => Some(reads[0].0.clone()),
+            HeadMatch::Read(IoCall::Read(reads)) => Some(reads[0].0),
             _ => None,
         };
 
@@ -918,9 +918,9 @@ mod tests {
             ));
         }
         let live_read = reads(match_head(Some(&live), &strong));
-        assert_eq!(live_read.as_deref(), Some(BLOB_LOCATIONS_KEYSPACE));
+        assert_eq!(live_read, Some(BLOB_LOCATIONS_KEYSPACE));
         let pending_read = reads(match_head(Some(&pending), &strong));
-        assert_eq!(pending_read.as_deref(), Some(PENDING_LOCATION_KEYSPACE));
+        assert_eq!(pending_read, Some(PENDING_LOCATION_KEYSPACE));
 
         let stored = Some(Value::from(location_with_hash().to_bytes().unwrap()));
         assert!(match_location(&strong, stored.clone()));

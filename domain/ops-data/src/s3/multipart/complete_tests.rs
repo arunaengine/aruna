@@ -158,7 +158,7 @@ fn finalize_answer(result: Result<CompleteUploadResult, CompleteUploadError>) ->
     IoResult::Child(ChildOutcome::new(result))
 }
 
-fn written(turn: &Turn) -> &[(String, Key, Value)] {
+fn written(turn: &Turn) -> &[(&'static str, Key, Value)] {
     match turn {
         Ok(Next::Call(IoCall::Write(rows))) => rows,
         other => panic!("expected a write, got {other:?}"),
@@ -1068,7 +1068,7 @@ fn cleanup_covers_omitted() {
     let works: Vec<_> = writes
         .iter()
         .map(|(space, _, value)| {
-            assert_eq!(space, BLOB_CLEANUP_KEYSPACE);
+            assert_eq!(*space, BLOB_CLEANUP_KEYSPACE);
             BlobCleanupWork::from_bytes(value.as_ref()).unwrap()
         })
         .collect();
@@ -1205,7 +1205,7 @@ fn committed_mark_continues() {
 
     assert!(matches!(
         turn,
-        Ok(Next::Call(IoCall::Page { ref space, .. })) if space == UPLOAD_PART_KEYSPACE
+        Ok(Next::Call(IoCall::Page { space, .. })) if space == UPLOAD_PART_KEYSPACE
     ));
     assert_eq!(operation.state, CompleteUploadState::ReadUploadParts);
     assert_eq!(
@@ -1326,7 +1326,7 @@ fn sealed_reserves_first() {
     let turn = operation.next(event(Event::blob(reserved)));
     assert!(matches!(
         turn,
-        Ok(Next::Call(IoCall::Page { ref space, .. })) if space == UPLOAD_PART_KEYSPACE
+        Ok(Next::Call(IoCall::Page { space, .. })) if space == UPLOAD_PART_KEYSPACE
     ));
     let turn = operation.compose_blob();
     let Some(BlobEffect::ComposePieces { share: kept, .. }) = asked(&turn).as_blob() else {
@@ -1395,7 +1395,7 @@ fn pending_publishes_owner() {
     let [(space, key, _)] = written(&turn) else {
         panic!("expected the pending location, got {turn:?}")
     };
-    assert_eq!(space, PENDING_LOCATION_KEYSPACE);
+    assert_eq!(*space, PENDING_LOCATION_KEYSPACE);
     assert_eq!(key.as_ref(), archive.to_bytes());
     assert!(child.new_blob);
 
@@ -1407,7 +1407,7 @@ fn pending_publishes_owner() {
     assert!(
         writes[1..]
             .iter()
-            .all(|(space, ..)| space == "event_journal")
+            .all(|(space, ..)| *space == "event_journal")
     );
     assert_eq!(version.state.pending_archive(), Some(&archive));
 
@@ -1417,7 +1417,7 @@ fn pending_publishes_owner() {
     let [(space, key, _)] = written(&turn) else {
         panic!("expected the owner row, got {turn:?}")
     };
-    assert_eq!(space, COPY_OWNER_KEYSPACE);
+    assert_eq!(*space, COPY_OWNER_KEYSPACE);
     assert_eq!(key.as_ref(), owner.key().unwrap());
     // The stored credit is the new archive's, booked by its archive id.
     let credit = StoredDelta::for_location(&location, true).unwrap();
@@ -1620,10 +1620,7 @@ fn publish_envelope(metadata_bytes: u64) -> (CompleteUploadOperation, Turn) {
 fn envelope_publishes_charged() {
     // A current envelope is published with the version and charged to the group.
     let (mut child, turn) = publish_envelope(u64::MAX);
-    let spaces: Vec<_> = written(&turn)
-        .iter()
-        .map(|(space, ..)| space.as_str())
-        .collect();
+    let spaces: Vec<_> = written(&turn).iter().map(|(space, ..)| *space).collect();
     assert_eq!(
         spaces,
         [
@@ -2258,7 +2255,7 @@ fn replaces_delete_marker() {
     let [(space, _, _)] = written(&turn) else {
         panic!("expected the head write, got {turn:?}")
     };
-    assert_eq!(space, BLOB_HEAD_KEYSPACE);
+    assert_eq!(*space, BLOB_HEAD_KEYSPACE);
 }
 
 #[test]
@@ -2276,8 +2273,8 @@ fn finalize_commits_receipt() {
     let [(space, key, value), (index, _, _)] = written(&turn) else {
         panic!("expected the receipt and its index row, got {turn:?}")
     };
-    assert_eq!(space, UPLOAD_RECEIPT_KEYSPACE);
-    assert_eq!(index, aruna_core::keyspaces::RECEIPT_EXPIRY_KEYSPACE);
+    assert_eq!(*space, UPLOAD_RECEIPT_KEYSPACE);
+    assert_eq!(*index, aruna_core::keyspaces::RECEIPT_EXPIRY_KEYSPACE);
     assert_eq!(key, &child.receipt_key().unwrap());
     let receipt = UploadReceipt::from_bytes(value).unwrap();
     assert_eq!(
@@ -2354,7 +2351,7 @@ fn fresh_key_refused() {
 fn taken_fence_refused() {
     // The intent closed since the worker started, so the completion may not publish.
     let guard = (
-        "intents".to_string(),
+        "intents",
         Key::from(b"intent".to_vec()),
         Some(Value::from(vec![1])),
     );

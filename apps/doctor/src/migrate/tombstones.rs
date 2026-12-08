@@ -52,7 +52,7 @@ impl Remains {
         &self,
         family: &JobFamilyId,
         now_ms: u64,
-    ) -> Result<[(String, Key, Value); 3], ExplorerError> {
+    ) -> Result<[(&'static str, Key, Value); 3], ExplorerError> {
         let tombstone = FamilyTombstone {
             pruned_at_ms: now_ms,
             last_record_ms: self.last_record_ms,
@@ -64,11 +64,7 @@ impl Remains {
             to_bytes(&tombstone).map_err(|error| ExplorerError::Decode(error.to_string()))?;
         let [due, slot] = prune_rows_at(family, tombstone.expires_at_ms());
         let value = Value::from(bytes.as_slice());
-        let row = (
-            FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-            family_prefix(family),
-            value,
-        );
+        let row = (FAMILY_TOMBSTONE_KEYSPACE, family_prefix(family), value);
         Ok([due, slot, row])
     }
 }

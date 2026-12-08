@@ -916,19 +916,20 @@ pub async fn run_unified(
         .unwrap_or(DEFAULT_SEARCH_LIMIT)
         .clamp(1, MAX_SEARCH_LIMIT);
     let group_id = params.group_id.as_deref().map(parse_group_id).transpose()?;
+    let documents = MetadataSearchRequest {
+        auth: Some(auth.clone()),
+        bearer_token: bearer.clone(),
+        graph_iris: None,
+        query: q.clone(),
+        conforms_to: params.conforms_to.clone(),
+        group_id,
+        limit: Some(limit),
+        cursor: params.cursor.clone(),
+        mode: map_query_mode(params.mode.clone()),
+        target_nodes: None,
+    };
     let (documents, buckets, groups, users) = tokio::join!(
-        run_documents(
-            state,
-            auth,
-            types.documents,
-            &q,
-            bearer.clone(),
-            params.conforms_to.clone(),
-            group_id,
-            limit,
-            params.cursor.clone(),
-            params.mode.clone(),
-        ),
+        run_documents(state, types.documents, documents),
         run_buckets(
             state,
             auth,
@@ -1057,44 +1058,19 @@ fn map_bucket_section(result: BucketSearchExecution) -> BucketsSection {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_documents(
     state: &ServerState,
-    auth: &AuthContext,
     requested: bool,
-    query: &str,
-    bearer_token: Option<String>,
-    conforms_to: Option<String>,
-    group_id: Option<Ulid>,
-    limit: usize,
-    cursor: Option<String>,
-    mode: Option<MetadataQueryMode>,
+    request: MetadataSearchRequest,
 ) -> ServerResult<Option<DocumentsSection>> {
     if !requested {
         return Ok(None);
     }
     let ctx = state.get_ctx();
-    let result = drive(
-        run_search_metadata(
-            state.get_realm_id(),
-            state.get_node_id(),
-            MetadataSearchRequest {
-                auth: Some(auth.clone()),
-                bearer_token,
-                graph_iris: None,
-                query: query.to_string(),
-                conforms_to,
-                group_id,
-                limit: Some(limit),
-                cursor,
-                mode: map_query_mode(mode),
-                target_nodes: None,
-            },
-        ),
-        ctx.as_ref(),
-    )
-    .await
-    .map_err(ServerError::from)?;
+    let search = run_search_metadata(state.get_realm_id(), state.get_node_id(), request);
+    let result = drive(search, ctx.as_ref())
+        .await
+        .map_err(ServerError::from)?;
     Ok(Some(map_documents_section(result)))
 }
 

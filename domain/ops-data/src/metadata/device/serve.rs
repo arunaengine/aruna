@@ -292,7 +292,7 @@ impl ReadDocumentsOperation {
     fn read_rows(&mut self, user_id: UserId) -> DocumentsTurn {
         let realm_id = node_ids(self.ids)?.1;
         let row = |target: DocumentTarget| {
-            let space = target.storage_keyspace().to_string();
+            let space = target.storage_keyspace();
             (space, target.storage_key())
         };
         self.user_id = Some(user_id);
@@ -1019,7 +1019,7 @@ mod tests {
                 ),
             ] {
                 writes.push((
-                    target.storage_keyspace().to_string(),
+                    target.storage_keyspace(),
                     target.storage_key(),
                     aruna_core::types::Value::from(bytes),
                 ));

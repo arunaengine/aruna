@@ -48,16 +48,26 @@ fn plant(handle: &StorageHandle, key_space: &str, key: &[u8], value: &[u8]) {
     cache.fill(cache.generation(), [(row(key_space, key), bytes(value))]);
 }
 
-fn write_effect(key_space: &str, key: &[u8], value: &[u8], txn_id: Option<Ulid>) -> StorageEffect {
+fn write_effect(
+    key_space: &'static str,
+    key: &[u8],
+    value: &[u8],
+    txn_id: Option<Ulid>,
+) -> StorageEffect {
     StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: ByteView::from(key),
         value: ByteView::from(value),
         txn_id,
     }
 }
 
-async fn write(handle: &StorageHandle, key_space: &str, value: &[u8], txn_id: Option<Ulid>) {
+async fn write(
+    handle: &StorageHandle,
+    key_space: &'static str,
+    value: &[u8],
+    txn_id: Option<Ulid>,
+) {
     let event = handle
         .send_storage_effect(write_effect(key_space, TOKEN, value, txn_id))
         .await;
@@ -67,9 +77,13 @@ async fn write(handle: &StorageHandle, key_space: &str, value: &[u8], txn_id: Op
     );
 }
 
-async fn read(handle: &StorageHandle, key_space: &str, txn_id: Option<Ulid>) -> Option<ByteView> {
+async fn read(
+    handle: &StorageHandle,
+    key_space: &'static str,
+    txn_id: Option<Ulid>,
+) -> Option<ByteView> {
     let effect = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: ByteView::from(TOKEN),
         txn_id,
     };
@@ -81,12 +95,12 @@ async fn read(handle: &StorageHandle, key_space: &str, txn_id: Option<Ulid>) -> 
 
 async fn batch(
     handle: &StorageHandle,
-    reads: &[(&str, &[u8])],
+    reads: &[(&'static str, &[u8])],
     txn_id: Option<Ulid>,
 ) -> Vec<Option<ByteView>> {
     let reads = reads
         .iter()
-        .map(|(key_space, key)| (key_space.to_string(), ByteView::from(*key)))
+        .map(|(key_space, key)| (*key_space, ByteView::from(*key)))
         .collect();
     match handle
         .send_storage_effect(StorageEffect::BatchRead { reads, txn_id })
@@ -151,7 +165,7 @@ async fn transactions_bypass_cache() {
 #[tokio::test]
 async fn writes_invalidate_cache() {
     let (_dir, handle) = open();
-    let delete = |key_space: &str| (key_space.to_string(), ByteView::from(TOKEN));
+    let delete = |key_space: &'static str| (key_space, ByteView::from(TOKEN));
     let effects = [
         (
             write_effect(AUTH_KEYSPACE, TOKEN, b"one", None),
@@ -160,16 +174,8 @@ async fn writes_invalidate_cache() {
         (
             StorageEffect::BatchWrite {
                 writes: vec![
-                    (
-                        OTHER.to_string(),
-                        ByteView::from(TOKEN),
-                        ByteView::from("x"),
-                    ),
-                    (
-                        AUTH_KEYSPACE.to_string(),
-                        ByteView::from(TOKEN),
-                        "two".into(),
-                    ),
+                    (OTHER, ByteView::from(TOKEN), ByteView::from("x")),
+                    (AUTH_KEYSPACE, ByteView::from(TOKEN), "two".into()),
                 ],
                 txn_id: None,
             },
@@ -177,7 +183,7 @@ async fn writes_invalidate_cache() {
         ),
         (
             StorageEffect::Delete {
-                key_space: AUTH_KEYSPACE.to_string(),
+                key_space: AUTH_KEYSPACE,
                 key: ByteView::from(TOKEN),
                 txn_id: None,
             },
@@ -226,8 +232,8 @@ async fn group_commit_invalidates() {
     poll_queued(&mut written).await;
     let effect = StorageEffect::BatchDelete {
         deletes: vec![
-            (S3_BUCKET_KEYSPACE.to_string(), ByteView::from(TOKEN)),
-            (OTHER.to_string(), ByteView::from(TOKEN)),
+            (S3_BUCKET_KEYSPACE, ByteView::from(TOKEN)),
+            (OTHER, ByteView::from(TOKEN)),
         ],
         txn_id: None,
     };
@@ -341,19 +347,19 @@ async fn closed_bypasses_cache() {
         )
     };
     let cold = StorageEffect::Read {
-        key_space: OTHER.to_string(),
+        key_space: OTHER,
         key: ByteView::from(TOKEN),
         txn_id: None,
     };
     assert!(closed(handle.send_storage_effect(cold).await));
 
     let point = StorageEffect::Read {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         key: ByteView::from(TOKEN),
         txn_id: None,
     };
     assert!(closed(handle.send_storage_effect(point).await));
-    let reads = vec![(AUTH_KEYSPACE.to_string(), ByteView::from(TOKEN))];
+    let reads = vec![(AUTH_KEYSPACE, ByteView::from(TOKEN))];
     let batch = StorageEffect::BatchRead {
         reads,
         txn_id: None,
@@ -366,15 +372,15 @@ fn counters_drop_rows() {
     // Counter deltas on a cached keyspace drop its rows, as every other write does.
     let writer = CacheWriter::new(Some(Arc::new(HotCache::default())));
     let usage = StorageEffect::AddUsage {
-        key_space: AUTH_KEYSPACE.to_string(),
+        key_space: AUTH_KEYSPACE,
         deltas: vec![(ByteView::from(TOKEN), UsageDelta::default())],
         buckets: vec![(ByteView::from("bucket"), BucketDelta::default())],
         txn_id: Ulid::default(),
     };
     let expected = vec![row(AUTH_KEYSPACE, TOKEN), row(AUTH_KEYSPACE, b"bucket")];
     assert_eq!(writer.rows(&usage), expected);
-    let counters = |key_space: &str| StorageEffect::AddCounters {
-        key_space: key_space.to_string(),
+    let counters = |key_space: &'static str| StorageEffect::AddCounters {
+        key_space,
         deltas: vec![(ByteView::from(TOKEN), RangeCounters::default())],
         txn_id: Ulid::default(),
     };
@@ -411,7 +417,7 @@ async fn group_keyspace_cached() {
         assert_eq!(read(&handle, space, None).await, bytes(b"txn"));
 
         let delete = StorageEffect::Delete {
-            key_space: space.to_string(),
+            key_space: space,
             key: ByteView::from(TOKEN),
             txn_id: None,
         };

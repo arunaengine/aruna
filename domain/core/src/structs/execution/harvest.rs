@@ -51,31 +51,6 @@ pub struct RepositoryConnector {
 }
 
 impl RepositoryConnector {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        connector_id: Ulid,
-        group_id: GroupId,
-        name: String,
-        kind: RepositoryConnectorKind,
-        endpoint: String,
-        public_config: HashMap<String, String>,
-        created_at: SystemTime,
-        updated_at: SystemTime,
-        created_by: UserId,
-    ) -> Self {
-        Self {
-            connector_id,
-            group_id,
-            name,
-            kind,
-            endpoint,
-            public_config,
-            created_at,
-            updated_at,
-            created_by,
-        }
-    }
-
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
         Ok(postcard::to_allocvec(self)?)
     }
@@ -163,35 +138,6 @@ pub struct HarvestSource {
 }
 
 impl HarvestSource {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        source_id: Ulid,
-        group_id: GroupId,
-        connector_id: Ulid,
-        namespace: String,
-        target_prefix: String,
-        selector: HarvestSelector,
-        schedule_interval_ms: Option<u64>,
-        created_at: SystemTime,
-        created_by: UserId,
-    ) -> Self {
-        Self {
-            source_id,
-            group_id,
-            connector_id,
-            namespace,
-            target_prefix,
-            selector,
-            schedule_interval_ms,
-            granularity: None,
-            cursor: None,
-            created_at,
-            updated_at: created_at,
-            created_by,
-            last_job: None,
-        }
-    }
-
     pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
         Ok(postcard::to_allocvec(self)?)
     }
@@ -358,17 +304,17 @@ mod tests {
 
     #[test]
     fn secret_stays_redacted() {
-        let connector = RepositoryConnector::new(
-            Ulid::from_bytes([1u8; 16]),
-            Ulid::from_bytes([2u8; 16]),
-            "zenodo".to_string(),
-            RepositoryConnectorKind::OaiPmh,
-            "https://example.org/oai".to_string(),
-            HashMap::new(),
-            SystemTime::UNIX_EPOCH,
-            SystemTime::UNIX_EPOCH,
-            user(3),
-        );
+        let connector = RepositoryConnector {
+            connector_id: Ulid::from_bytes([1u8; 16]),
+            group_id: Ulid::from_bytes([2u8; 16]),
+            name: "zenodo".to_string(),
+            kind: RepositoryConnectorKind::OaiPmh,
+            endpoint: "https://example.org/oai".to_string(),
+            public_config: HashMap::new(),
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: user(3),
+        };
         let secret = SourceConnectorSecret::new(
             connector.connector_id,
             HashMap::from([("token".to_string(), "super-secret".to_string())]),
@@ -393,20 +339,24 @@ mod tests {
 
     #[test]
     fn roundtrip_preserves_cursor() {
-        let mut source = HarvestSource::new(
-            Ulid::from_bytes([5u8; 16]),
-            Ulid::from_bytes([6u8; 16]),
-            Ulid::from_bytes([7u8; 16]),
-            "ns".to_string(),
-            "imported/zenodo".to_string(),
-            HarvestSelector {
+        let mut source = HarvestSource {
+            source_id: Ulid::from_bytes([5u8; 16]),
+            group_id: Ulid::from_bytes([6u8; 16]),
+            connector_id: Ulid::from_bytes([7u8; 16]),
+            namespace: "ns".to_string(),
+            target_prefix: "imported/zenodo".to_string(),
+            selector: HarvestSelector {
                 set: Some("openaire".to_string()),
                 metadata_prefix: Some("oai_dc".to_string()),
             },
-            Some(3_600_000),
-            SystemTime::UNIX_EPOCH,
-            user(8),
-        );
+            schedule_interval_ms: Some(3_600_000),
+            granularity: None,
+            cursor: None,
+            created_at: SystemTime::UNIX_EPOCH,
+            updated_at: SystemTime::UNIX_EPOCH,
+            created_by: user(8),
+            last_job: None,
+        };
         source.cursor = Some(HarvestCursor {
             last_datestamp_ms: 42,
             resumption_token: Some("tok".to_string()),

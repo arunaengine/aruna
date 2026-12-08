@@ -150,9 +150,9 @@ pub enum PublishError {
 }
 
 /// The realm config row of `realm_id`.
-fn config_read(realm_id: RealmId) -> (String, Key) {
+fn config_read(realm_id: RealmId) -> (&'static str, Key) {
     let config = DocumentTarget::RealmConfig { realm_id };
-    (config.storage_keyspace().to_string(), config.storage_key())
+    (config.storage_keyspace(), config.storage_key())
 }
 
 /// Decides the publication and records the attempt before any request is sent, so a crash
@@ -201,7 +201,7 @@ impl Operation for PublishOperation {
     type Error = PublishError;
 
     fn first(&mut self) -> PublishTurn {
-        let state = (FEDERATION_KEYSPACE.to_string(), STATE_KEY.into());
+        let state = (FEDERATION_KEYSPACE, STATE_KEY.into());
         Ok(Next::Call(IoCall::Read(vec![
             config_read(self.realm_id),
             state,
@@ -268,7 +268,7 @@ impl Operation for PublishSoonOperation {
 
     fn first(&mut self) -> Result<Next<bool>, PublishError> {
         let (space, key) = config_read(self.realm_id);
-        Ok(Next::Call(read_row(&space, key)))
+        Ok(Next::Call(read_row(space, key)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<bool>, PublishError> {
@@ -496,7 +496,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -576,7 +576,7 @@ mod tests {
         };
         storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,

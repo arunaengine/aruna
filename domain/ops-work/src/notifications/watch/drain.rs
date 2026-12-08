@@ -69,7 +69,7 @@ impl WatchDrainOperation {
     fn read_page(&mut self) -> Turn {
         self.step = DrainStep::Page;
         Ok(Next::Call(IoCall::Page {
-            space: WATCH_OUTBOX_KEYSPACE.to_string(),
+            space: WATCH_OUTBOX_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: WATCH_DRAIN_PAGE,
@@ -134,7 +134,7 @@ impl WatchDrainOperation {
 
     fn delete(&mut self, key: Key) -> Turn {
         self.step = DrainStep::Delete;
-        let row = (WATCH_OUTBOX_KEYSPACE.to_string(), key);
+        let row = (WATCH_OUTBOX_KEYSPACE, key);
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -243,7 +243,7 @@ mod tests {
         let mut drain = drain();
         let emit = drain.next(page(vec![(key.clone(), value)], None));
         assert!(matches!(emit, Ok(Next::Call(IoCall::Child(_)))));
-        let row = (WATCH_OUTBOX_KEYSPACE.to_string(), key);
+        let row = (WATCH_OUTBOX_KEYSPACE, key);
         let delete = Ok(Next::Call(IoCall::Delete(vec![row])));
         assert_eq!(drain.next(emitted(Ok(Vec::new()))), delete);
         assert_eq!(drain.next(IoResult::Done), Ok(Next::Done(None)));
@@ -262,7 +262,7 @@ mod tests {
         };
         let (_, key, value) = queued(1, Some(retry)).entry().unwrap();
         let stored = Ok(Next::Call(IoCall::Write(vec![(
-            WATCH_OUTBOX_KEYSPACE.to_string(),
+            WATCH_OUTBOX_KEYSPACE,
             key,
             value,
         )])));
@@ -334,7 +334,7 @@ mod tests {
         };
         let (_, key, value) = queued(2, Some(retry)).entry().unwrap();
         let stored = Ok(Next::Call(IoCall::Write(vec![(
-            WATCH_OUTBOX_KEYSPACE.to_string(),
+            WATCH_OUTBOX_KEYSPACE,
             key,
             value,
         )])));

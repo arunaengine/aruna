@@ -254,7 +254,7 @@ impl Operation for TaskWhyOperation {
                 access_of(result)?;
                 self.step = WhyStep::Task;
                 Ok(Next::Call(IoCall::Read(vec![(
-                    WORKFLOW_TASK_KEYSPACE.to_string(),
+                    WORKFLOW_TASK_KEYSPACE,
                     task_key(self.run_id, self.task_id),
                 )])))
             }

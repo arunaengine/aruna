@@ -133,7 +133,7 @@ pub struct VfsPublishOperation {
     step: PublishStep,
     grant: Option<VfsGrant>,
     held: Held,
-    guards: Vec<(String, aruna_core::types::Key, Option<Value>)>,
+    guards: Vec<(&'static str, aruna_core::types::Key, Option<Value>)>,
     /// The nfs rows as read, which a new name's publication rebinds in its transaction.
     rows: Vec<(VfsKey, Option<Value>)>,
     version_id: Option<Ulid>,
@@ -188,7 +188,7 @@ impl VfsPublishOperation {
 
     /// The handle and witness rows that bind a new name to its first life, written with the
     /// version; the open witnesses learn the same advance after the commit.
-    fn bound_rows(&mut self, life_id: Ulid) -> Result<Vec<(String, Key, Value)>, VfsError> {
+    fn bound_rows(&mut self, life_id: Ulid) -> Result<Vec<(&'static str, Key, Value)>, VfsError> {
         let key = self.input.key.clone();
         let replacement = DirectoryWitness::Descendant {
             key: key.clone(),
@@ -200,7 +200,7 @@ impl VfsPublishOperation {
                 (row_key, value, self.input.handle_id)
             {
                 let name = Value::from(encode_handle_id(handle_id).to_vec());
-                writes.push((NFS_STATE_KEYSPACE.to_string(), state_key(row_key)?, name));
+                writes.push((NFS_STATE_KEYSPACE, state_key(row_key)?, name));
                 continue;
             }
             let VfsKey::Handle(_, handle_id) = row_key else {
@@ -316,18 +316,17 @@ impl VfsPublishOperation {
         if values.first().is_some_and(Option::is_some) {
             return Err(VfsError::Conflict);
         }
-        let space = NFS_STATE_KEYSPACE.to_string();
+        let space = NFS_STATE_KEYSPACE;
         self.guards = keys
             .iter()
             .zip(&values)
-            .map(|(key, value)| Ok((space.clone(), state_key(key)?, value.clone())))
+            .map(|(key, value)| Ok((space, state_key(key)?, value.clone())))
             .collect::<Result<_, VfsError>>()?;
         self.rows = keys.into_iter().zip(values).collect();
         if let StageBase::Unpublished { token, .. } = self.input.base {
             let watch = watch_key(&scope.bucket, &self.input.key)?;
             let value = Value::from(encode_token(token).to_vec());
-            self.guards
-                .push((VFS_WATCH_KEYSPACE.to_string(), watch, Some(value)));
+            self.guards.push((VFS_WATCH_KEYSPACE, watch, Some(value)));
         }
         let effect = VfsEffect::BeginAttempt {
             scope,

@@ -86,7 +86,7 @@ mod tests {
         };
         let mut operation = ListQuarantineOperation::new(request());
         let scan = IoCall::Page {
-            space: aruna_core::keyspaces::SYNC_QUARANTINE_KEYSPACE.to_string(),
+            space: aruna_core::keyspaces::SYNC_QUARANTINE_KEYSPACE,
             prefix: vec![2].into(),
             after: Some(vec![1].into()),
             limit: super::super::QUARANTINE_PAGE_MAX,

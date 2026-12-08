@@ -81,12 +81,9 @@ impl Operation for WriteLinkOperation {
 
     fn first(&mut self) -> Result<Next<Applet>, AutomationError> {
         let mut reads = Vec::with_capacity(self.automation_ids.len() + 1);
-        reads.push((
-            APPLETS_KEYSPACE.to_string(),
-            applet_key(self.target.applet_id),
-        ));
+        reads.push((APPLETS_KEYSPACE, applet_key(self.target.applet_id)));
         for automation_id in &self.automation_ids {
-            reads.push((AUTOMATIONS_KEYSPACE.to_string(), record_key(*automation_id)));
+            reads.push((AUTOMATIONS_KEYSPACE, record_key(*automation_id)));
         }
         Ok(Next::Call(IoCall::Read(reads)))
     }

@@ -100,7 +100,7 @@ fn asked<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &
 /// The key space of the first row a step reads in the read snapshot.
 fn read_space<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>) -> &str {
     match turn {
-        Ok(Next::Call(IoCall::Read(reads))) => &reads[0].0,
+        Ok(Next::Call(IoCall::Read(reads))) => reads[0].0,
         other => panic!("expected a read, got {other:?}"),
     }
 }
@@ -108,7 +108,11 @@ fn read_space<T: std::fmt::Debug, E: std::fmt::Debug>(turn: &Result<Next<T>, E>)
 /// The rows a step writes.
 fn written_rows<T: std::fmt::Debug, E: std::fmt::Debug>(
     turn: &Result<Next<T>, E>,
-) -> &[(String, aruna_core::types::Key, aruna_core::types::Value)] {
+) -> &[(
+    &'static str,
+    aruna_core::types::Key,
+    aruna_core::types::Value,
+)] {
     match turn {
         Ok(Next::Call(IoCall::Write(writes))) => writes,
         other => panic!("expected a write, got {other:?}"),
@@ -460,7 +464,7 @@ pub async fn test_get_object() {
     {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new(
                     blake3_hash,
                     EncodingClass::Raw,
@@ -476,7 +480,7 @@ pub async fn test_get_object() {
         let version_id = Ulid::generate();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(&bucket, &key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -488,7 +492,7 @@ pub async fn test_get_object() {
 
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&bucket, &key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -579,7 +583,7 @@ async fn routed_missing_blob() {
     {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(&bucket, &key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -591,7 +595,7 @@ async fn routed_missing_blob() {
 
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&bucket, &key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -735,7 +739,7 @@ pub async fn hash_mismatch_rejected() {
     {
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new(
                     blake3_hash,
                     EncodingClass::Raw,
@@ -751,7 +755,7 @@ pub async fn hash_mismatch_rejected() {
         let version_id = Ulid::generate();
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_HEAD_KEYSPACE.to_string(),
+                key_space: BLOB_HEAD_KEYSPACE,
                 key: BlobHeadKey::new(&bucket, &key).to_bytes().unwrap().into(),
                 value: CurrentVersionPointer::new(version_id)
                     .to_bytes()
@@ -763,7 +767,7 @@ pub async fn hash_mismatch_rejected() {
 
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: VersionKey::new(&bucket, &key, version_id)
                     .to_bytes()
                     .unwrap()
@@ -909,7 +913,7 @@ async fn bound_connector_used() {
 
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new(&bucket, &key).to_bytes().unwrap().into(),
             value: CurrentVersionPointer::new(version_id)
                 .to_bytes()
@@ -921,7 +925,7 @@ async fn bound_connector_used() {
 
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new(&bucket, &key, version_id)
                 .to_bytes()
                 .unwrap()
@@ -991,7 +995,7 @@ async fn bound_connector_used() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = driver_ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("s3test", "test.txt", version_id)
                 .to_bytes()
                 .unwrap()
@@ -1083,7 +1087,7 @@ async fn drift_creates_successor() {
 
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("s3test", "refresh.txt")
                 .to_bytes()
                 .unwrap()
@@ -1097,7 +1101,7 @@ async fn drift_creates_successor() {
         .await;
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("s3test", "refresh.txt", version_id)
                 .to_bytes()
                 .unwrap()
@@ -1165,7 +1169,7 @@ async fn drift_creates_successor() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = driver_ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_HEAD_KEYSPACE.to_string(),
+            key_space: BLOB_HEAD_KEYSPACE,
             key: BlobHeadKey::new("s3test", "refresh.txt")
                 .to_bytes()
                 .unwrap()
@@ -1198,7 +1202,7 @@ async fn drift_creates_successor() {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = driver_ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE,
             key: usage_group_key(group_id).into(),
             txn_id: None,
         })
@@ -1216,7 +1220,7 @@ async fn drift_creates_successor() {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = driver_ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            key_space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: None,
             start: None,
             limit: 16,
@@ -1471,13 +1475,13 @@ fn advance_writes_obligation() {
     else {
         panic!("expected version, head, obligation and reference writes, got {writes:?}")
     };
-    assert_eq!(reference_space, CONNECTOR_REFERENCE_KEYSPACE);
+    assert_eq!(*reference_space, CONNECTOR_REFERENCE_KEYSPACE);
     let successor = BlobVersion::from_bytes(version_value.as_ref()).unwrap();
     assert_eq!(successor.created_by, creator);
     assert_ne!(successor.created_by, operation.input.user_identity);
     assert_eq!(successor.metadata, operation.metadata);
     let next_pointer = CurrentVersionPointer::from_bytes(head_value.as_ref()).unwrap();
-    assert_eq!(key_space, REPLICATION_OBLIGATION_KEYSPACE);
+    assert_eq!(*key_space, REPLICATION_OBLIGATION_KEYSPACE);
     let record = LiveObligationRecord::from_bytes(obligation_value.as_ref()).unwrap();
     assert_eq!(Some(record.version_id), advance.advanced.map(|(id, _)| id));
     assert_ne!(record.version_id, headed);
@@ -1988,7 +1992,7 @@ async fn read_reference_version(ctx: &DriverContext, version_id: Ulid) -> Source
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("s3test", "refresh.txt", version_id)
                 .to_bytes()
                 .unwrap()
@@ -2052,7 +2056,7 @@ async fn offered_drift_replaces() {
 
     let usage = || async {
         let read = StorageEffect::Read {
-            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::USAGE_STATS_KEYSPACE,
             key: usage_group_key(offer.group_id).into(),
             txn_id: None,
         };
@@ -2142,7 +2146,7 @@ async fn historical_drift_fails() {
     };
     let _ = storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            key_space: BLOB_VERSIONS_KEYSPACE,
             key: VersionKey::new("s3test", "refresh.txt", version_id)
                 .to_bytes()
                 .unwrap()
@@ -3142,7 +3146,6 @@ fn connector_weight_counts() {
         "mirror".to_string(),
         SourceConnectorKind::Http,
         config,
-        SystemTime::UNIX_EPOCH,
         SystemTime::UNIX_EPOCH,
         UserId::default(),
     );

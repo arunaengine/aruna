@@ -85,7 +85,7 @@ impl SearchUsersOperation {
 
     fn page(&self, after: Option<Key>) -> IoCall {
         IoCall::Page {
-            space: USER_KEYSPACE.to_string(),
+            space: USER_KEYSPACE,
             prefix: UserId::storage_prefix(self.input.realm_id),
             after,
             limit: self.input.limit.saturating_add(1).max(64),
@@ -212,7 +212,7 @@ mod pure_tests {
         let mut operation = SearchUsersOperation::new(input(realm_id, "ALi", 10));
 
         let scan = IoCall::Page {
-            space: aruna_core::keyspaces::USER_KEYSPACE.to_string(),
+            space: aruna_core::keyspaces::USER_KEYSPACE,
             prefix: UserId::storage_prefix(realm_id),
             after: None,
             limit: 64,

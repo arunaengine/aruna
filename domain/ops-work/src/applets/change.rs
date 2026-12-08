@@ -308,7 +308,7 @@ fn notice_row(
         hosts,
     };
     Ok((
-        APPLETS_KEYSPACE.to_string(),
+        APPLETS_KEYSPACE,
         notice_key(now_ms, applet.applet_id, applet.revision),
         Value::from(notice.to_bytes()?),
     ))
@@ -524,7 +524,7 @@ impl Operation for WriteChangeOperation {
             }
             // Only host rows owned by this applet are deleted, in the same transaction.
             let deletes = (std::mem::take(&mut self.deletes).iter())
-                .map(|host| (APPLET_HOSTS_KEYSPACE.to_string(), host_key(host)))
+                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
                 .collect();
             self.record = Some(record);
             return Ok(Next::Call(IoCall::Delete(deletes)));
@@ -557,7 +557,7 @@ impl Operation for WriteChangeOperation {
             let reads = self
                 .deletes
                 .iter()
-                .map(|host| (APPLET_HOSTS_KEYSPACE.to_string(), host_key(host)))
+                .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
                 .collect();
             self.writes = writes;
             self.checking = true;

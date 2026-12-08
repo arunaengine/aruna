@@ -162,7 +162,10 @@ pub(super) enum DecodedField {
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(tag = "type")]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "each decoded value is printed once and dropped; boxing would only add an allocation"
+)]
 pub(super) enum DecodedValue {
     Group {
         data: JsonGroup,

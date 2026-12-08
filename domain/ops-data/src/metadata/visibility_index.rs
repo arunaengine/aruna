@@ -211,7 +211,7 @@ type Evaluators = std::collections::HashMap<(RealmId, GroupId), PolicyEvaluator>
 
 fn scan_effect(start: IterStart, limit: usize) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: VISIBILITY_INDEX_KEYSPACE.to_string(),
+        key_space: VISIBILITY_INDEX_KEYSPACE,
         prefix: None,
         start: Some(start),
         limit,
@@ -233,7 +233,7 @@ impl From<IoError> for VisibilityError {
 }
 
 fn state_read() -> IoCall {
-    IoCall::Read(vec![(VISIBILITY_STATE_KEYSPACE.to_string(), state_key())])
+    IoCall::Read(vec![(VISIBILITY_STATE_KEYSPACE, state_key())])
 }
 
 /// The visibility state a [`state_read`] answered; an unreadable row reads as none.
@@ -246,13 +246,13 @@ fn state_write(state: &VisibilityState) -> Result<IoCall, VisibilityError> {
     let value: Value = postcard::to_allocvec(state)
         .map_err(|error| StorageReadError::Conversion(ConversionError::PostcardError(error)))?
         .into();
-    let row = (VISIBILITY_STATE_KEYSPACE.to_string(), state_key(), value);
+    let row = (VISIBILITY_STATE_KEYSPACE, state_key(), value);
     Ok(IoCall::Write(vec![row]))
 }
 
-fn index_row(generation: u64, updated_at_ms: u64, document_id: Ulid) -> (String, Key) {
+fn index_row(generation: u64, updated_at_ms: u64, document_id: Ulid) -> (&'static str, Key) {
     let key = index_key(generation, updated_at_ms, document_id);
-    (VISIBILITY_INDEX_KEYSPACE.to_string(), key)
+    (VISIBILITY_INDEX_KEYSPACE, key)
 }
 
 fn datestamp_value(value: Option<Value>) -> Result<Option<u64>, VisibilityError> {
@@ -864,7 +864,7 @@ impl VisibilityPassOperation {
             let (generation, _, _) =
                 parse_index_key(key.as_ref()).map_err(StorageReadError::Conversion)?;
             if generation != self.state.generation {
-                stale.push((VISIBILITY_INDEX_KEYSPACE.to_string(), key));
+                stale.push((VISIBILITY_INDEX_KEYSPACE, key));
             }
         }
         self.stage = PassStage::Pruned(next);
@@ -1040,7 +1040,7 @@ mod tests {
         context: &DriverContext,
     ) -> Result<Option<VisibilityState>, StorageReadError> {
         let read = StorageEffect::Read {
-            key_space: VISIBILITY_STATE_KEYSPACE.to_string(),
+            key_space: VISIBILITY_STATE_KEYSPACE,
             key: state_key(),
             txn_id: None,
         };
@@ -1148,7 +1148,7 @@ mod tests {
         (context, dir)
     }
 
-    async fn write(context: &DriverContext, writes: Vec<(String, Key, Value)>) {
+    async fn write(context: &DriverContext, writes: Vec<(&'static str, Key, Value)>) {
         let event = context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::BatchWrite {
@@ -1169,7 +1169,7 @@ mod tests {
         write(
             context,
             vec![(
-                target.storage_keyspace().to_string(),
+                target.storage_keyspace(),
                 target.storage_key(),
                 config.to_bytes(&actor()).unwrap().into(),
             )],
@@ -1194,12 +1194,12 @@ mod tests {
             context,
             vec![
                 (
-                    GROUP_KEYSPACE.to_string(),
+                    GROUP_KEYSPACE,
                     ByteView::from(group_id.to_bytes().to_vec()),
                     group.to_bytes(&actor()).unwrap().into(),
                 ),
                 (
-                    AUTH_KEYSPACE.to_string(),
+                    AUTH_KEYSPACE,
                     ByteView::from(group_id.to_bytes().to_vec()),
                     postcard::to_allocvec(&auth).unwrap().into(),
                 ),
@@ -1399,7 +1399,7 @@ mod tests {
         let event = context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Delete {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 txn_id: None,
             }))
@@ -1728,7 +1728,7 @@ mod call_tests {
             next_start_after: None,
         });
         let deleted = pass.next(IoResult::Event(Box::new(scan)));
-        let row = (VISIBILITY_INDEX_KEYSPACE.to_string(), stale);
+        let row = (VISIBILITY_INDEX_KEYSPACE, stale);
         assert_eq!(deleted, Ok(Next::Call(IoCall::Delete(vec![row]))));
         assert!(matches!(
             pass.next(IoResult::Done),

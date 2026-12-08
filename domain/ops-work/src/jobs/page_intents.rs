@@ -55,7 +55,7 @@ impl PageIntentsOperation {
 
     fn page(&self, start: IterStart) -> Next<PathIntents> {
         let iter = StorageEffect::Iter {
-            key_space: IMPORT_INTENT_KEYSPACE.to_string(),
+            key_space: IMPORT_INTENT_KEYSPACE,
             prefix: Some(object_prefix(self.import_id)),
             start: Some(start),
             limit: INTENT_PAGE,

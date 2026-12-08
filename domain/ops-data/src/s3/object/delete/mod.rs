@@ -357,7 +357,7 @@ impl DeleteObjectOperation {
     }
 
     /// Writes `rows` in the delete transaction too, each value followed by the version id.
-    pub fn with_rows(mut self, rows: Vec<(String, Key, Value)>) -> Self {
+    pub fn with_rows(mut self, rows: Vec<(&'static str, Key, Value)>) -> Self {
         let fence = self.row_fence.take();
         let fence = fence.unwrap_or_else(|| RowFence::new(Vec::new(), Vec::new()));
         self.row_fence = Some(fence.with_rows(rows));
@@ -368,8 +368,8 @@ impl DeleteObjectOperation {
     /// given; each receipt key then records the delete marker's id in that transaction.
     pub fn with_fence(
         mut self,
-        guards: Vec<(String, Key, Option<Value>)>,
-        receipts: Vec<(String, Key)>,
+        guards: Vec<(&'static str, Key, Option<Value>)>,
+        receipts: Vec<(&'static str, Key)>,
     ) -> Self {
         let rows = self.row_fence.take().map(RowFence::into_rows);
         let fence = RowFence::new(guards, receipts).with_rows(rows.unwrap_or_default());
@@ -442,27 +442,19 @@ impl DeleteObjectOperation {
         self.head_mutated = true;
         let hash = self.pending_hash.take();
         let Some(pointer) = self.pending_new_pointer.take() else {
-            let mut delete = vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())];
+            let mut delete = vec![(BLOB_HEAD_KEYSPACE, head.into())];
             if self.watch_present {
                 delete.push(crate::s3::watch_entry(&self.input.bucket, &self.input.key)?);
                 self.watch_present = false;
             }
             return self.call(DeleteObjectState::WriteHead, IoCall::Delete(delete));
         };
-        let mut writes = vec![(
-            BLOB_HEAD_KEYSPACE.to_string(),
-            head.into(),
-            pointer.to_bytes()?.into(),
-        )];
+        let mut writes = vec![(BLOB_HEAD_KEYSPACE, head.into(), pointer.to_bytes()?.into())];
         if let Some(hash) = hash {
             let index = context
                 .path_index_key(hash, pointer.version_id)
                 .to_bytes()?;
-            writes.push((
-                PATHS_INDEX_KEYSPACE.to_string(),
-                index.into(),
-                Value::from(Vec::new()),
-            ));
+            writes.push((PATHS_INDEX_KEYSPACE, index.into(), Value::from(Vec::new())));
         }
         self.call(DeleteObjectState::WriteHead, IoCall::Write(writes))
     }
@@ -626,7 +618,7 @@ impl DeleteObjectOperation {
     fn scan_versions(&mut self, after: Option<Key>) -> Turn {
         let prefix = VersionKey::object_prefix(&self.input.bucket, &self.input.key)?;
         let page = IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit: VERSION_PAGE,
@@ -667,7 +659,7 @@ impl DeleteObjectOperation {
         self.pending_version_id = Some(version_id);
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            (BLOB_HEAD_KEYSPACE, key.into()),
             crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
         ];
         self.call(DeleteObjectState::ReadCurrentLookup, IoCall::Read(reads))
@@ -818,7 +810,7 @@ impl DeleteObjectOperation {
             let index = context
                 .path_index_key(materialized_hash, version_id)
                 .to_bytes()?;
-            let delete = vec![(PATHS_INDEX_KEYSPACE.to_string(), index.into())];
+            let delete = vec![(PATHS_INDEX_KEYSPACE, index.into())];
             return self.call(DeleteObjectState::DeletePathIndex, IoCall::Delete(delete));
         }
         self.delete_version_record()
@@ -826,7 +818,7 @@ impl DeleteObjectOperation {
 
     fn delete_version_record(&mut self) -> Turn {
         let key = self.version_key(self.target_id()?).to_bytes()?;
-        let delete = vec![(BLOB_VERSIONS_KEYSPACE.to_string(), key.into())];
+        let delete = vec![(BLOB_VERSIONS_KEYSPACE, key.into())];
         self.call(
             DeleteObjectState::DeleteTargetVersion,
             IoCall::Delete(delete),
@@ -852,7 +844,7 @@ impl DeleteObjectOperation {
             return self.delete_multipart_summary();
         }
         let deletes = rows.into_iter();
-        let deletes = deletes.map(|(key, _)| (MANAGED_COPY_KEYSPACE.to_string(), key));
+        let deletes = deletes.map(|(key, _)| (MANAGED_COPY_KEYSPACE, key));
         self.call(
             DeleteObjectState::DeleteManagedCopies,
             IoCall::Delete(deletes.collect()),
@@ -873,7 +865,7 @@ impl DeleteObjectOperation {
 
     fn delete_multipart_summary(&mut self) -> Turn {
         let key = MultipartObjectKey::summary(self.target_id()?).to_bytes()?;
-        let delete = vec![(OBJECT_METADATA_KEYSPACE.to_string(), key.into())];
+        let delete = vec![(OBJECT_METADATA_KEYSPACE, key.into())];
         self.call(
             DeleteObjectState::DeleteMultipartSummary,
             IoCall::Delete(delete),
@@ -883,7 +875,7 @@ impl DeleteObjectOperation {
     fn summary_deleted(&mut self) -> Turn {
         let prefix = MultipartObjectKey::part_prefix(self.target_id()?)?;
         let page = IoCall::Page {
-            space: OBJECT_METADATA_KEYSPACE.to_string(),
+            space: OBJECT_METADATA_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: 10_000,
@@ -896,7 +888,7 @@ impl DeleteObjectOperation {
             return self.write_reclaim_candidate();
         }
         let deletes = values.into_iter();
-        let deletes = deletes.map(|(key, _)| (OBJECT_METADATA_KEYSPACE.to_string(), key));
+        let deletes = deletes.map(|(key, _)| (OBJECT_METADATA_KEYSPACE, key));
         self.call(
             DeleteObjectState::DeleteMultipartParts,
             IoCall::Delete(deletes.collect()),
@@ -912,7 +904,7 @@ impl DeleteObjectOperation {
         // The deleted version no longer uses its archive. A known copy is then freed by the
         // reclaim sweep; a pending archive is freed here once no other owner remains.
         let owner = CopyOwner::new(archive.clone(), self.version_key(self.target_id()?));
-        let delete = vec![(COPY_OWNER_KEYSPACE.to_string(), owner.key()?.into())];
+        let delete = vec![(COPY_OWNER_KEYSPACE, owner.key()?.into())];
         self.call(DeleteObjectState::ReleaseOwner, IoCall::Delete(delete))
     }
 
@@ -920,7 +912,7 @@ impl DeleteObjectOperation {
         match (&self.target_location, &self.target_archive) {
             (None, Some((archive, _))) => {
                 let page = IoCall::Page {
-                    space: COPY_OWNER_KEYSPACE.to_string(),
+                    space: COPY_OWNER_KEYSPACE,
                     prefix: CopyOwner::prefix(archive).into(),
                     after: None,
                     limit: 2,
@@ -951,7 +943,7 @@ impl DeleteObjectOperation {
         let key =
             ReclaimCandidateKey::new(location.backend, location.encoding, location.blake3_hash);
         let row = (
-            BLOB_RECLAIM_KEYSPACE.to_string(),
+            BLOB_RECLAIM_KEYSPACE,
             key.to_bytes().into(),
             candidate.to_bytes()?.into(),
         );
@@ -1105,11 +1097,11 @@ impl DeleteObjectOperation {
         let trail = trail_key(&record, incarnation, audit_id).into();
         let writes = vec![
             (
-                DELETE_AUDIT_KEYSPACE.to_string(),
+                DELETE_AUDIT_KEYSPACE,
                 delete_audit_key(self.input.group_id, audit_id).into(),
                 value.clone(),
             ),
-            (DELETE_TRAIL_KEYSPACE.to_string(), trail, value),
+            (DELETE_TRAIL_KEYSPACE, trail, value),
         ];
         self.call(DeleteObjectState::WriteDeleteAudit, IoCall::Write(writes))
     }
@@ -1188,7 +1180,7 @@ impl DeleteObjectOperation {
         );
         self.marker_epoch = version.original_epoch;
         let row = (
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             self.version_key(version_id).to_bytes()?.into(),
             version.to_bytes()?.into(),
         );

@@ -82,7 +82,7 @@ impl Operation for StoreSkewOperation {
 
     fn first(&mut self) -> Result<Next<()>, IoError> {
         let row = (
-            NODE_STATE_KEYSPACE.to_string(),
+            NODE_STATE_KEYSPACE,
             CLOCK_SKEW_KEY.to_vec().into(),
             self.0.to_be_bytes().to_vec().into(),
         );
@@ -299,8 +299,8 @@ pub struct ProjectEventsOperation {
     lifecycle_cache: BTreeMap<String, bool>,
     registry_cache: BTreeMap<Ulid, Option<MetadataRegistryRecord>>,
     status_cache: BTreeMap<Ulid, Option<MaterializationStatusRecord>>,
-    writes: Vec<(String, ByteView, ByteView)>,
-    repair_deletes: Vec<(String, ByteView)>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
+    repair_deletes: Vec<(&'static str, ByteView)>,
     repaired: Vec<Ulid>,
     has_outboxes: bool,
     pending_deletes: BTreeSet<(Ulid, Ulid)>,
@@ -952,7 +952,7 @@ impl ProjectEventsOperation {
                 let rows = (targets.iter())
                     .map(|(document_id, event_id)| {
                         (
-                            PENDING_PROJECTION_KEYSPACE.to_string(),
+                            PENDING_PROJECTION_KEYSPACE,
                             pending_projection_key(*document_id, *event_id),
                             ByteView::from(Vec::new()),
                         )
@@ -1077,7 +1077,7 @@ impl Operation for ProjectEventsOperation {
 /// conflicts the write instead of resurrecting a document.
 #[derive(Debug, PartialEq)]
 pub struct ProjectionCommitOperation {
-    writes: Vec<(String, ByteView, ByteView)>,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
     graph_iris: BTreeSet<String>,
     fence: WriteFence,
 }
@@ -1096,13 +1096,8 @@ impl Operation for ProjectionCommitOperation {
                 "metadata projection write missing lifecycle fence".to_string(),
             ));
         }
-        let mut reads: Vec<(String, Key)> = (self.graph_iris.iter())
-            .map(|graph_iri| {
-                (
-                    GRAPH_LIFECYCLE_KEYSPACE.to_string(),
-                    graph_lifecycle_key(graph_iri),
-                )
-            })
+        let mut reads: Vec<(&'static str, Key)> = (self.graph_iris.iter())
+            .map(|graph_iri| (GRAPH_LIFECYCLE_KEYSPACE, graph_lifecycle_key(graph_iri)))
             .collect();
         reads.extend(self.fence.reads());
         Ok(Next::Call(IoCall::Read(reads)))
@@ -1236,10 +1231,7 @@ impl Operation for ProjectLoggedOperation {
         }
         let reads = (self.targets.iter())
             .map(|(document_id, event_id)| {
-                (
-                    EVENT_LOG_KEYSPACE.to_string(),
-                    event_log_key(*document_id, *event_id),
-                )
+                (EVENT_LOG_KEYSPACE, event_log_key(*document_id, *event_id))
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
@@ -1312,7 +1304,7 @@ impl DrainProjectionOperation {
     fn page(&mut self) -> DrainTurn {
         self.stage = DrainStage::Page;
         Ok(Next::Call(IoCall::Page {
-            space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            space: PENDING_PROJECTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: PROJECTION_PAGE_SIZE,
@@ -1356,7 +1348,7 @@ impl Operation for DrainProjectionOperation {
                         Some(target) => targets.push(target),
                         None => {
                             warn!(key = ?key.to_vec(), "Deleting malformed metadata pending projection marker");
-                            malformed.push((PENDING_PROJECTION_KEYSPACE.to_string(), key));
+                            malformed.push((PENDING_PROJECTION_KEYSPACE, key));
                         }
                     }
                 }
@@ -1423,7 +1415,7 @@ impl Operation for ReplayPageOperation {
 
     fn first(&mut self) -> Result<Next<Self::Output>, MetadataProjectionError> {
         Ok(Next::Call(IoCall::Page {
-            space: EVENT_LOG_KEYSPACE.to_string(),
+            space: EVENT_LOG_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: REPLAY_PAGE_SIZE,
@@ -1544,7 +1536,7 @@ impl Operation for ProjectionTimerOperation {
 
     fn first(&mut self) -> Result<Next<()>, MetadataProjectionError> {
         Ok(Next::Call(IoCall::Page {
-            space: PENDING_PROJECTION_KEYSPACE.to_string(),
+            space: PENDING_PROJECTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,

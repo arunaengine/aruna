@@ -19,12 +19,12 @@ use aruna_core::storage_read::parse_storage_read;
 pub fn root_write(root: &SourceRoot) -> Result<(KeySpace, Key, Value), ConversionError> {
     let key = ByteView::from(root.digest()?.to_vec());
     let value = ByteView::from(root.to_bytes()?);
-    Ok((ROOT_RECORD_KEYSPACE.to_string(), key, value))
+    Ok((ROOT_RECORD_KEYSPACE, key, value))
 }
 
 pub fn read_root(digest: [u8; 32], txn_id: Option<TxnId>) -> StorageEffect {
     StorageEffect::Read {
-        key_space: ROOT_RECORD_KEYSPACE.to_string(),
+        key_space: ROOT_RECORD_KEYSPACE,
         key: ByteView::from(digest.to_vec()),
         txn_id,
     }

@@ -372,10 +372,7 @@ fn user_pending_dropped() {
         panic!("the pending, kept and source rows go");
     };
     assert_eq!(keys.len(), 3);
-    assert_eq!(
-        keys[0],
-        (EVENT_JOURNAL_KEYSPACE.to_string(), pending.into())
-    );
+    assert_eq!(keys[0], (EVENT_JOURNAL_KEYSPACE, pending.into()));
     assert_eq!(plan.next(IoResult::Done).unwrap(), Next::Done(1));
     // Keys that are all gone read nothing more.
     let mut empty = match_page((&[], true), 9, 2, vec![vec![PENDING_ROW, 1]]);

@@ -447,8 +447,8 @@ impl Operation for BucketScopeOperation {
     fn first(&mut self) -> Result<Next<BucketScope>, VfsError> {
         let key = Key::from(self.bucket.as_bytes());
         Ok(Next::Call(IoCall::Read(vec![
-            (S3_BUCKET_KEYSPACE.to_string(), key.clone()),
-            (BUCKET_CREATION_KEYSPACE.to_string(), key),
+            (S3_BUCKET_KEYSPACE, key.clone()),
+            (BUCKET_CREATION_KEYSPACE, key),
         ])))
     }
 

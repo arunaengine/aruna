@@ -184,7 +184,7 @@ impl Operation for SweepTablesOperation {
 
     fn first(&mut self) -> Turn {
         let page = IoCall::Page {
-            space: TABLE_BUCKET_KEYSPACE.to_string(),
+            space: TABLE_BUCKET_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: 1,

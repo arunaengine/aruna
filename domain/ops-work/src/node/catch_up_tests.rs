@@ -58,10 +58,7 @@ fn contact() -> CatchUpNext {
 }
 
 fn marker_read() -> CatchUpNext {
-    let marker = (
-        COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-        Key::from(DISCARD_KEY),
-    );
+    let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
     Ok(Next::Call(IoCall::Read(vec![marker])))
 }
 
@@ -236,10 +233,7 @@ fn refresh_clears_marker() {
     let mut refresh = RefreshContactOperation::new(7_000, true);
     assert_eq!(refresh.transaction(), TransactionMode::Write);
     assert!(matches!(refresh.first(), Ok(Next::Call(IoCall::Write(_)))));
-    let marker = (
-        COMPUTE_DEPARTURE_KEYSPACE.to_string(),
-        Key::from(DISCARD_KEY),
-    );
+    let marker = (COMPUTE_DEPARTURE_KEYSPACE, Key::from(DISCARD_KEY));
     assert_eq!(
         refresh.next(IoResult::Done),
         Ok(Next::Call(IoCall::Delete(vec![marker])))

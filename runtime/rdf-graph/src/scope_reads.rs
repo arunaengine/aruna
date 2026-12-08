@@ -61,7 +61,10 @@ impl GraphHandle {
     }
 
     /// Answers a scoped read, or hands any other effect back unchanged, which is no failure.
-    #[allow(clippy::result_large_err)]
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error hands an unhandled effect back by value"
+    )]
     pub(crate) async fn run_scoped(
         &self,
         effect: MetadataEffect,

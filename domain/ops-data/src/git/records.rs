@@ -11,7 +11,7 @@ use aruna_core::keyspaces::GIT_RECORD_KEYSPACE;
 use aruna_core::operation::{Operation, TransactionMode};
 use aruna_core::placement::fence::WriteFence;
 use aruna_core::rows::read_row;
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use serde::{Serialize, de::DeserializeOwned};
 use ulid::Ulid;
 
@@ -22,7 +22,7 @@ pub(super) trait Row: DeserializeOwned + Send + Debug + PartialEq + 'static {}
 impl<T: DeserializeOwned + Send + Debug + PartialEq + 'static> Row for T {}
 
 /// Rows written together: keyspace, key and value.
-pub(super) type Writes = Vec<(String, Key, Value)>;
+pub(super) type Writes = Vec<(&'static str, Key, Value)>;
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GitError> {
     postcard::from_bytes(bytes).map_err(|_| GitError::Unavailable)
@@ -32,9 +32,9 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, GitError> {
     postcard::to_allocvec(value).map_err(|_| GitError::Invalid)
 }
 
-fn page(space: &str, prefix: &Key, after: Option<Key>, limit: usize) -> IoCall {
+fn page(space: KeySpace, prefix: &Key, after: Option<Key>, limit: usize) -> IoCall {
     IoCall::Page {
-        space: space.to_string(),
+        space,
         prefix: prefix.clone(),
         after,
         limit,
@@ -43,15 +43,15 @@ fn page(space: &str, prefix: &Key, after: Option<Key>, limit: usize) -> IoCall {
 
 /// Writes one rebuildable row without a disk sync: a sync on the shared storage worker
 /// stalls every read of the node while it runs.
-pub(super) fn save<T: Serialize>(space: &str, key: Vec<u8>, value: &T) -> SaveRowOperation {
+pub(super) fn save<T: Serialize>(space: KeySpace, key: Vec<u8>, value: &T) -> SaveRowOperation {
     SaveRowOperation {
-        row: encode(value).map(|bytes| (space.to_string(), key.into(), bytes.into())),
+        row: encode(value).map(|bytes| (space, key.into(), bytes.into())),
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) struct SaveRowOperation {
-    row: Result<(String, Key, Value), GitError>,
+    row: Result<(&'static str, Key, Value), GitError>,
 }
 
 impl Operation for SaveRowOperation {
@@ -70,9 +70,9 @@ impl Operation for SaveRowOperation {
 }
 
 /// One stored row, if it exists.
-pub(super) fn load<T: Row>(space: &str, key: Vec<u8>) -> LoadRowOperation<T> {
+pub(super) fn load<T: Row>(space: KeySpace, key: Vec<u8>) -> LoadRowOperation<T> {
     LoadRowOperation {
-        space: space.to_string(),
+        space,
         key,
         row: PhantomData,
     }
@@ -80,7 +80,7 @@ pub(super) fn load<T: Row>(space: &str, key: Vec<u8>) -> LoadRowOperation<T> {
 
 #[derive(Debug, PartialEq)]
 pub(super) struct LoadRowOperation<T> {
-    space: String,
+    space: KeySpace,
     key: Vec<u8>,
     row: PhantomData<fn() -> T>,
 }
@@ -90,7 +90,7 @@ impl<T: Row> Operation for LoadRowOperation<T> {
     type Error = GitError;
 
     fn first(&mut self) -> Result<Next<Option<T>>, GitError> {
-        Ok(Next::Call(read_row(&self.space, self.key.clone())))
+        Ok(Next::Call(read_row(self.space, self.key.clone())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<T>>, GitError> {
@@ -140,12 +140,12 @@ where
 
 /// Stores `value` unless the row exists and answers what the row holds, synced to disk.
 pub(super) fn insert<T: Row + Serialize>(
-    space: &str,
+    space: KeySpace,
     key: Vec<u8>,
     value: &T,
 ) -> SyncedOperation<InsertRowOperation<T>> {
     SyncedOperation::new(InsertRowOperation {
-        space: space.to_string(),
+        space,
         key,
         bytes: encode(value),
         kept: None,
@@ -155,7 +155,7 @@ pub(super) fn insert<T: Row + Serialize>(
 
 #[derive(Debug, PartialEq)]
 pub(super) struct InsertRowOperation<T> {
-    space: String,
+    space: KeySpace,
     key: Vec<u8>,
     bytes: Result<Vec<u8>, GitError>,
     kept: Option<Vec<u8>>,
@@ -171,7 +171,7 @@ impl<T: Row> Operation for InsertRowOperation<T> {
     }
 
     fn first(&mut self) -> Result<Next<T>, GitError> {
-        Ok(Next::Call(read_row(&self.space, self.key.clone())))
+        Ok(Next::Call(read_row(self.space, self.key.clone())))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<T>, GitError> {
@@ -184,7 +184,7 @@ impl<T: Row> Operation for InsertRowOperation<T> {
         }
         let bytes = std::mem::replace(&mut self.bytes, Err(GitError::Unavailable))?;
         self.kept = Some(bytes.clone());
-        let row = (self.space.clone(), self.key.clone().into(), bytes.into());
+        let row = (self.space, self.key.clone().into(), bytes.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -288,9 +288,9 @@ impl Operation for CommitRowsOperation {
 }
 
 /// Every row in `space` whose key starts with `prefix`, in key order.
-pub(super) fn prefixed<T: Row>(space: &str, prefix: Vec<u8>) -> PrefixRowsOperation<T> {
+pub(super) fn prefixed<T: Row>(space: KeySpace, prefix: Vec<u8>) -> PrefixRowsOperation<T> {
     PrefixRowsOperation {
-        space: space.to_string(),
+        space,
         prefix: prefix.into(),
         rows: Vec::new(),
     }
@@ -298,7 +298,7 @@ pub(super) fn prefixed<T: Row>(space: &str, prefix: Vec<u8>) -> PrefixRowsOperat
 
 #[derive(Debug, PartialEq)]
 pub(super) struct PrefixRowsOperation<T> {
-    space: String,
+    space: KeySpace,
     prefix: Key,
     rows: Vec<(Vec<u8>, T)>,
 }
@@ -308,7 +308,7 @@ impl<T: Row> Operation for PrefixRowsOperation<T> {
     type Error = GitError;
 
     fn first(&mut self) -> Result<Next<Self::Output>, GitError> {
-        Ok(Next::Call(page(&self.space, &self.prefix, None, 1024)))
+        Ok(Next::Call(page(self.space, &self.prefix, None, 1024)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, GitError> {
@@ -317,22 +317,22 @@ impl<T: Row> Operation for PrefixRowsOperation<T> {
             self.rows.push((key.to_vec(), decode(&row)?));
         }
         match next {
-            Some(_) => Ok(Next::Call(page(&self.space, &self.prefix, next, 1024))),
+            Some(_) => Ok(Next::Call(page(self.space, &self.prefix, next, 1024))),
             None => Ok(Next::Done(std::mem::take(&mut self.rows))),
         }
     }
 }
 
 /// Deletes one row.
-pub(super) fn remove(space: &str, key: Vec<u8>) -> RemoveRowOperation {
+pub(super) fn remove(space: KeySpace, key: Vec<u8>) -> RemoveRowOperation {
     RemoveRowOperation {
-        row: (space.to_string(), key.into()),
+        row: (space, key.into()),
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) struct RemoveRowOperation {
-    row: (String, Key),
+    row: (&'static str, Key),
 }
 
 impl Operation for RemoveRowOperation {
@@ -388,13 +388,7 @@ mod tests {
         config.snapshot_candidate_map();
         let mut fence = WriteFence::default();
         fence.add(realm_id, &config, [placement]);
-        let row = |key: &[u8]| {
-            (
-                "git_test".to_string(),
-                key.to_vec().into(),
-                vec![1u8].into(),
-            )
-        };
+        let row = |key: &[u8]| ("git_test", key.to_vec().into(), vec![1u8].into());
 
         drive(commit(vec![row(b"open")], &fence), &context)
             .await

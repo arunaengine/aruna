@@ -68,9 +68,9 @@ struct Fixture {
     descriptor: Signed<RealmDescriptor>,
 }
 
-async fn write(state: &ServerState, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write(state: &ServerState, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let effect = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -783,7 +783,7 @@ async fn push_replaces_expired() {
     // The sweep removes the second upload unused as well.
     let swept = storage
         .send_storage_effect(StorageEffect::Delete {
-            key_space: ROCRATE_UPLOAD_KEYSPACE.to_string(),
+            key_space: ROCRATE_UPLOAD_KEYSPACE,
             key: second_id.to_bytes().to_vec().into(),
             txn_id: None,
         })

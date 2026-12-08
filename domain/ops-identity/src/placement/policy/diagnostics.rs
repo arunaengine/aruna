@@ -160,7 +160,7 @@ impl PolicyDiagnosticsOperation {
         }
         self.stage = Stage::Copies;
         Ok(IoCall::Page {
-            space: MANAGED_COPY_KEYSPACE.to_string(),
+            space: MANAGED_COPY_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.input.start_after.clone(),
             limit: self.input.limit.clamp(1, DIAGNOSTICS_PAGE_LIMIT),
@@ -193,7 +193,7 @@ impl PolicyDiagnosticsOperation {
         }
         self.stage = Stage::Cache;
         Ok(IoCall::Page {
-            space: POLICY_CACHE_KEYSPACE.to_string(),
+            space: POLICY_CACHE_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: MAX_CACHE_ENTRIES + 1,

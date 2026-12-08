@@ -220,8 +220,8 @@ fn row(bytes: Vec<u8>) -> Row {
     Row::from(bytes)
 }
 
-fn spool_key(key: Vec<u8>) -> (String, Key) {
-    (PROVENANCE_SPOOL_KEYSPACE.to_string(), Key::from(key))
+fn spool_key(key: Vec<u8>) -> (&'static str, Key) {
+    (PROVENANCE_SPOOL_KEYSPACE, Key::from(key))
 }
 
 #[derive(Debug, PartialEq)]
@@ -286,7 +286,7 @@ impl ExportStepOperation {
             self.rows.reset();
             self.stage = StepStage::Queue;
             return Ok(Next::Call(IoCall::Page {
-                space: PROVENANCE_SPOOL_KEYSPACE.to_string(),
+                space: PROVENANCE_SPOOL_KEYSPACE,
                 prefix: Key::from(prefix(self.rows.export(), Some(super::workspace::QUEUE))),
                 after,
                 limit: 1,
@@ -389,7 +389,7 @@ impl RootPageOperation {
 
     fn page(&self, kind: u8, after: &Option<Vec<u8>>) -> IoCall {
         IoCall::Page {
-            space: PROVENANCE_SPOOL_KEYSPACE.to_string(),
+            space: PROVENANCE_SPOOL_KEYSPACE,
             prefix: Key::from(prefix(self.state.export, Some(kind))),
             after: after.clone().map(Key::from),
             limit: 1,
@@ -481,7 +481,7 @@ impl ForgetSpoolOperation {
     fn page(&mut self) -> Result<Next<()>, IoError> {
         self.deleting = false;
         Ok(Next::Call(IoCall::Page {
-            space: PROVENANCE_SPOOL_KEYSPACE.to_string(),
+            space: PROVENANCE_SPOOL_KEYSPACE,
             prefix: Key::from(self.prefix.clone()),
             after: None,
             limit: FORGET_PAGE,
@@ -509,7 +509,7 @@ impl Operation for ForgetSpoolOperation {
         self.deleting = true;
         let keys = rows
             .into_iter()
-            .map(|(key, _)| (PROVENANCE_SPOOL_KEYSPACE.to_string(), key));
+            .map(|(key, _)| (PROVENANCE_SPOOL_KEYSPACE, key));
         Ok(Next::Call(IoCall::Delete(keys.collect())))
     }
 }

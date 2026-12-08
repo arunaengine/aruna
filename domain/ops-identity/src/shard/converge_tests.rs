@@ -437,7 +437,7 @@ fn forgetting_names_marker() {
     assert_eq!(
         rows,
         vec![(
-            SHARD_VERIFICATION_KEYSPACE.to_string(),
+            SHARD_VERIFICATION_KEYSPACE,
             verification_key(realm(), &placement()),
         )]
     );

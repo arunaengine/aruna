@@ -159,7 +159,7 @@ impl Operation for VerifyDomainOperation {
                     return self.record();
                 }
                 self.step = CheckStep::Claim;
-                let row = (APPLET_HOSTS_KEYSPACE.to_string(), host_key(&self.host));
+                let row = (APPLET_HOSTS_KEYSPACE, host_key(&self.host));
                 Ok(Next::Call(IoCall::Read(vec![row])))
             }
             CheckStep::Claim => {

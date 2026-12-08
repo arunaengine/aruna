@@ -41,7 +41,7 @@ fn page(rows: Vec<(Key, Value)>, next: Option<Key>) -> IoResult {
 
 fn call(after: Option<Key>) -> Next<Vec<ShardManifestEntry>> {
     Next::Call(IoCall::Page {
-        space: SHARD_MANIFEST_KEYSPACE.to_string(),
+        space: SHARD_MANIFEST_KEYSPACE,
         prefix: ByteView::from(shard_manifest_prefix(&placement())),
         after,
         limit: MANIFEST_SCAN_PAGE,

@@ -412,7 +412,7 @@ impl ReadOriginOperation {
         for (slot, place) in places.enumerate() {
             if let Some(connector_id) = place.connector_id {
                 let key = source_connector_key(group_id, connector_id).to_vec();
-                reads.push((SOURCE_INDEX_KEYSPACE.to_string(), Key::from(key)));
+                reads.push((SOURCE_INDEX_KEYSPACE, Key::from(key)));
                 slots.push(slot);
             }
         }
@@ -625,7 +625,7 @@ impl<R: KeyRule> BucketRunsOperation<R> {
     fn page(&mut self) -> OriginTurn<BucketRuns> {
         self.reading = false;
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_HEAD_KEYSPACE.to_string(),
+            space: BLOB_HEAD_KEYSPACE,
             prefix: Key::from(self.scope.clone()),
             after: self.after.take(),
             limit: RUN_SCAN_LIMIT.saturating_sub(self.scanned).min(500),
@@ -681,7 +681,7 @@ impl<R: KeyRule> Operation for BucketRunsOperation<R> {
             let row = VersionKey::new(&self.bucket, &key.key, pointer.version_id)
                 .to_bytes()
                 .map_err(storage)?;
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), Key::from(row)));
+            reads.push((BLOB_VERSIONS_KEYSPACE, Key::from(row)));
         }
         if reads.is_empty() {
             return self.page_done();

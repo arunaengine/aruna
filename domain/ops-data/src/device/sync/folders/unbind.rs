@@ -18,7 +18,7 @@ use aruna_core::structs::storage::blob::BucketInfo;
 use aruna_core::structs::storage::multipart::{MultipartUpload, MultipartUploadStatus};
 use aruna_core::structs::synced_folder::{FolderState, SyncedFolder};
 use aruna_core::task::TaskKey;
-use aruna_core::types::Key;
+use aruna_core::types::{Key, KeySpace};
 use ulid::Ulid;
 
 use crate::device::sync_status::ArmTimerOperation;
@@ -193,7 +193,7 @@ impl Operation for FinishUnbindOperation {
                 }
                 self.step = UnbindStep::Drop;
                 let key = folder_key(self.folder_id);
-                let row = (SYNCED_FOLDER_KEYSPACE.to_string(), key);
+                let row = (SYNCED_FOLDER_KEYSPACE, key);
                 Ok(Next::Call(IoCall::Delete(vec![row])))
             }
             UnbindStep::Drop => {
@@ -208,16 +208,16 @@ impl Operation for FinishUnbindOperation {
 /// this pass, so the folder row and its offer stay for the next pass.
 #[derive(Debug, PartialEq)]
 pub(super) struct ClearRowsOperation {
-    space: String,
+    space: KeySpace,
     prefix: Key,
     left: usize,
     deleting: bool,
 }
 
 impl ClearRowsOperation {
-    pub(super) fn new(space: &str, folder_id: Ulid, limit: usize) -> Self {
+    pub(super) fn new(space: KeySpace, folder_id: Ulid, limit: usize) -> Self {
         Self {
-            space: space.to_string(),
+            space,
             prefix: folder_prefix(folder_id),
             left: limit,
             deleting: false,
@@ -227,7 +227,7 @@ impl ClearRowsOperation {
     fn page(&mut self) -> Next<()> {
         self.deleting = false;
         Next::Call(IoCall::Page {
-            space: self.space.clone(),
+            space: self.space,
             prefix: self.prefix.clone(),
             after: None,
             limit: SYNC_PAGE_SIZE,
@@ -256,7 +256,7 @@ impl Operation for ClearRowsOperation {
             return Err(FolderError::Unavailable);
         }
         let deletes: Vec<_> = (rows.into_iter().take(self.left))
-            .map(|(key, _)| (self.space.clone(), key))
+            .map(|(key, _)| (self.space, key))
             .collect();
         self.left -= deletes.len();
         self.deleting = true;

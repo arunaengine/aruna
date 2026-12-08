@@ -193,7 +193,7 @@ fn managed_enable_writes() {
     let Ok(Next::Call(IoCall::Write(writes))) = &effects else {
         panic!("expected the settings write, got {effects:?}");
     };
-    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<_> = writes.iter().map(|(space, _, _)| *space).collect();
     // The same batch starts the encrypt transition of copies stored in plain form.
     assert_eq!(
         spaces,
@@ -299,7 +299,7 @@ fn locked_refuses_stages() {
         let Ok(Next::Call(IoCall::Page { space, prefix, .. })) = &turn else {
             panic!("expected the stage page, got {turn:?}");
         };
-        assert_eq!(space, NFS_STATE_KEYSPACE);
+        assert_eq!(*space, NFS_STATE_KEYSPACE);
         let scope = BucketScope::new("bucket", 7);
         let expected = VfsKey::scope_prefix(STAGE_TAG, &scope).unwrap();
         assert_eq!(prefix.as_ref(), expected.as_slice());
@@ -476,7 +476,7 @@ fn decryption_blocks_enable() {
     let effects = read(&mut operation, &decrypt);
     assert!(matches!(
         &effects,
-        Ok(Next::Call(IoCall::Page { space, .. })) if space == BUCKET_HOLDER_KEYSPACE
+        Ok(Next::Call(IoCall::Page { space, .. })) if *space == BUCKET_HOLDER_KEYSPACE
     ));
 }
 

@@ -11,8 +11,8 @@ use aruna_core::effects::{BlobEffect, Effect};
 use aruna_core::events::{BlobEvent, DhtEvent, Event, NetEvent};
 use aruna_core::keyspaces::{
     BLOB_CLEANUP_KEYSPACE, BLOB_LOCATIONS_KEYSPACE, CLEANUP_CURSOR_KEYSPACE, COPY_OWNER_KEYSPACE,
-    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, STORAGE_BACKEND_KEYSPACE,
-    UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
+    JOB_KEYSPACE, PENDING_LOCATION_KEYSPACE, RECEIPT_EXPIRY_KEYSPACE, RENAMED_ROW_KEYSPACE,
+    STORAGE_BACKEND_KEYSPACE, UPLOAD_KEYSPACE, UPLOAD_PART_KEYSPACE, UPLOAD_RECEIPT_KEYSPACE,
 };
 use aruna_core::operation::Operation;
 use aruna_core::rows::{PrefixPages, outside_call, read_row};
@@ -28,7 +28,7 @@ use aruna_core::structs::storage::multipart::{
     COMPLETION_DEADLINE_MS, MultipartPart, MultipartPartKey, MultipartUpload,
     MultipartUploadStatus, receipt_expiry_parts,
 };
-use aruna_core::types::{Key, Value};
+use aruna_core::types::{Key, KeySpace, Value};
 use tracing::{error, warn};
 use ulid::Ulid;
 
@@ -118,7 +118,7 @@ pub struct ProcessCleanupOperation {
     step: DrainStep,
     outcome: BlobCleanupOutcome,
     rows: VecDeque<(Key, Value)>,
-    done: Vec<(String, Key)>,
+    done: Vec<(&'static str, Key)>,
     last: Option<Key>,
     more: Option<Key>,
     seen: usize,
@@ -147,7 +147,7 @@ impl ProcessCleanupOperation {
 
     fn read_page(&mut self, after: Option<Key>) -> DrainTurn {
         let page = IoCall::Page {
-            space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            space: BLOB_CLEANUP_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after,
             limit: CLEANUP_PAGE_SIZE,
@@ -156,7 +156,7 @@ impl ProcessCleanupOperation {
     }
 
     fn row_done(&mut self, key: Key) {
-        self.done.push((BLOB_CLEANUP_KEYSPACE.to_string(), key));
+        self.done.push((BLOB_CLEANUP_KEYSPACE, key));
     }
 
     fn row_dropped(&mut self, key: Key) {
@@ -227,7 +227,7 @@ impl ProcessCleanupOperation {
 
     fn store_cursor(&mut self, cursor: Option<Key>) -> DrainTurn {
         let key: Key = CURSOR_KEY.to_vec().into();
-        let space = CLEANUP_CURSOR_KEYSPACE.to_string();
+        let space = CLEANUP_CURSOR_KEYSPACE;
         let call = match cursor {
             Some(value) => IoCall::Write(vec![(space, key, value)]),
             None => IoCall::Delete(vec![(space, key)]),
@@ -393,17 +393,17 @@ impl SweepUploadsOperation {
                 }
                 Some((_, receipt)) => {
                     let receipt = Key::from(receipt.to_vec());
-                    expired.push((UPLOAD_RECEIPT_KEYSPACE.to_string(), receipt));
+                    expired.push((UPLOAD_RECEIPT_KEYSPACE, receipt));
                 }
                 None => warn!("Dropping a malformed receipt expiry row"),
             }
-            expired.push((RECEIPT_EXPIRY_KEYSPACE.to_string(), key));
+            expired.push((RECEIPT_EXPIRY_KEYSPACE, key));
         }
         if expired.is_empty() {
             return self.next_receipts();
         }
         let receipts = expired.iter();
-        let receipts = receipts.filter(|(space, _)| space == UPLOAD_RECEIPT_KEYSPACE);
+        let receipts = receipts.filter(|(space, _)| *space == UPLOAD_RECEIPT_KEYSPACE);
         self.dropping = Some(receipts.count());
         Ok(Next::Call(IoCall::Delete(expired)))
     }
@@ -491,7 +491,7 @@ fn work_backend(work: &BlobCleanupWork) -> Option<&BackendRef> {
 /// Drops a page of `key_space` rows under `prefix`. Outputs `true` once none is left.
 #[derive(Debug, PartialEq)]
 struct DropRowsOperation {
-    key_space: String,
+    key_space: KeySpace,
     prefix: Vec<u8>,
     deleting: bool,
 }
@@ -502,7 +502,7 @@ impl Operation for DropRowsOperation {
 
     fn first(&mut self) -> Turn<bool> {
         Ok(Next::Call(IoCall::Page {
-            space: self.key_space.clone(),
+            space: self.key_space,
             prefix: self.prefix.clone().into(),
             after: None,
             limit: CLEANUP_PAGE_SIZE,
@@ -520,9 +520,20 @@ impl Operation for DropRowsOperation {
         }
         self.deleting = true;
         let deletes = (rows.into_iter())
-            .map(|(key, _)| (self.key_space.clone(), key))
+            .map(|(key, _)| (self.key_space, key))
             .collect();
         Ok(Next::Call(IoCall::Delete(deletes)))
+    }
+}
+
+/// The key space a stored `DropRows` row names. Only a removed import rule queues one, for
+/// its renamed rows; any other name fails the row.
+fn drop_rows_space(stored: &str) -> Result<KeySpace, MigrationError> {
+    match stored {
+        RENAMED_ROW_KEYSPACE => Ok(RENAMED_ROW_KEYSPACE),
+        other => Err(MigrationError::Failed(format!(
+            "unknown key space {other} in a cleanup row"
+        ))),
     }
 }
 
@@ -697,7 +708,7 @@ impl CleanupWorkOperation {
             }
             BlobCleanupWork::DropRows { key_space, prefix } => {
                 let drop = DropRowsOperation {
-                    key_space,
+                    key_space: drop_rows_space(&key_space)?,
                     prefix,
                     deleting: false,
                 };
@@ -1141,7 +1152,7 @@ impl Operation for OwnsWriteOperation {
         }
         self.scanning = true;
         Ok(Next::Call(IoCall::Page {
-            space: COPY_OWNER_KEYSPACE.to_string(),
+            space: COPY_OWNER_KEYSPACE,
             prefix: CopyOwner::prefix(&ArchiveKey::of(&self.location)).into(),
             after: None,
             limit: 1,
@@ -1274,7 +1285,7 @@ mod tests {
             .into_iter()
             .map(|value| {
                 (
-                    BLOB_CLEANUP_KEYSPACE.to_string(),
+                    BLOB_CLEANUP_KEYSPACE,
                     Ulid::generate().to_bytes().to_vec().into(),
                     value.into(),
                 )
@@ -1333,15 +1344,11 @@ mod tests {
             let due = receipt_expiry_key(expires_at_ms, &key);
             [
                 (
-                    UPLOAD_RECEIPT_KEYSPACE.to_string(),
+                    UPLOAD_RECEIPT_KEYSPACE,
                     key.into(),
                     receipt(expires_at_ms).to_bytes().unwrap().into(),
                 ),
-                (
-                    RECEIPT_EXPIRY_KEYSPACE.to_string(),
-                    due.into(),
-                    Vec::new().into(),
-                ),
+                (RECEIPT_EXPIRY_KEYSPACE, due.into(), Vec::new().into()),
             ]
         })
         .collect();
@@ -1394,7 +1401,7 @@ mod tests {
         let row = ImportedObject::written(version_id, "in/a".to_string(), 0, None);
         let event = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: IMPORTED_OBJECT_KEYSPACE.to_string(),
+                key_space: IMPORTED_OBJECT_KEYSPACE,
                 key: object_key(import_id, "raw/a"),
                 value: row.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1415,7 +1422,7 @@ mod tests {
         let (_dir, storage, context) = setup_context();
         let event = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: IMPORTED_OBJECT_KEYSPACE.to_string(),
+                key_space: IMPORTED_OBJECT_KEYSPACE,
                 key: object_key(import_id, "raw/a"),
                 value: row.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1496,7 +1503,7 @@ mod tests {
         };
         let event = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: BlobLocationKey::new([7u8; 32], EncodingClass::Raw, location.backend.clone())
                     .to_bytes()
                     .into(),
@@ -1555,7 +1562,7 @@ mod tests {
             };
             let event = storage
                 .send_storage_effect(StorageEffect::Write {
-                    key_space: UPLOAD_KEYSPACE.to_string(),
+                    key_space: UPLOAD_KEYSPACE,
                     key: upload_id.to_bytes().to_vec().into(),
                     value: record.to_bytes().unwrap().into(),
                     txn_id: None,
@@ -1588,7 +1595,7 @@ mod tests {
         let writes = (0..super::PASS_ROWS + 10)
             .map(|index| {
                 let key = (index as u32).to_be_bytes().to_vec().into();
-                (BLOB_CLEANUP_KEYSPACE.to_string(), key, vec![0xff].into())
+                (BLOB_CLEANUP_KEYSPACE, key, vec![0xff].into())
             })
             .collect();
         let write = StorageEffect::BatchWrite {
@@ -1639,7 +1646,7 @@ mod tests {
             b"rule-b/1".to_vec(),
         ] {
             let write = StorageEffect::Write {
-                key_space: RENAMED_ROW_KEYSPACE.to_string(),
+                key_space: RENAMED_ROW_KEYSPACE,
                 key: key.into(),
                 value: Vec::new().into(),
                 txn_id: None,
@@ -1664,6 +1671,26 @@ mod tests {
         assert_eq!(left.len(), 1);
     }
 
+    #[test]
+    fn checks_stored_space() {
+        // A stored row names its key space as text: the renamed rows resolve, others fail.
+        use aruna_core::calls::{IoCall, Next};
+        use aruna_core::keyspaces::RENAMED_ROW_KEYSPACE;
+        use aruna_core::operation::Operation;
+        let node = || CleanupNode {
+            routing: Default::default(),
+            has_blob: false,
+        };
+        let drop = |key_space: &str| BlobCleanupWork::DropRows {
+            key_space: key_space.to_string(),
+            prefix: b"rule-a/".to_vec(),
+        };
+        let mut known = CleanupWorkOperation::new(drop(RENAMED_ROW_KEYSPACE), node());
+        assert!(matches!(known.first(), Ok(Next::Call(IoCall::Child(_)))));
+        let mut unknown = CleanupWorkOperation::new(drop("unknown"), node());
+        assert!(matches!(unknown.first(), Err(MigrationError::Failed(_))));
+    }
+
     #[tokio::test]
     async fn replaced_target_kept() {
         // A completion removed the upload and replaced its target row after this row was
@@ -1677,7 +1704,7 @@ mod tests {
         location.ulid = Ulid::from_parts(1, 3);
         let event = storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+                key_space: BLOB_CLEANUP_KEYSPACE,
                 key: location.ulid.to_bytes().to_vec().into(),
                 value: reconcile_work(&location, true).into(),
                 txn_id: None,
@@ -1735,7 +1762,7 @@ mod tests {
                 let owner = CopyOwner::new(ArchiveKey::of(&location), version);
                 let event = storage
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: COPY_OWNER_KEYSPACE.to_string(),
+                        key_space: COPY_OWNER_KEYSPACE,
                         key: owner.key().unwrap().into(),
                         value: Vec::new().into(),
                         txn_id: None,
@@ -1748,7 +1775,7 @@ mod tests {
             } else if owned {
                 let event = storage
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+                        key_space: PENDING_LOCATION_KEYSPACE,
                         key: ArchiveKey::of(&location).to_bytes().into(),
                         value: location.to_bytes().unwrap().into(),
                         txn_id: None,
@@ -1815,12 +1842,9 @@ mod tests {
         let rows = [due.clone(), vec![1], receipt_expiry_key(150, b"r2")];
         let rows = rows.map(|key| (Key::from(key), Value::from(Vec::new())));
         let expected = vec![
-            (
-                UPLOAD_RECEIPT_KEYSPACE.to_string(),
-                Key::from(b"r1".to_vec()),
-            ),
-            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(due)),
-            (RECEIPT_EXPIRY_KEYSPACE.to_string(), Key::from(vec![1])),
+            (UPLOAD_RECEIPT_KEYSPACE, Key::from(b"r1".to_vec())),
+            (RECEIPT_EXPIRY_KEYSPACE, Key::from(due)),
+            (RECEIPT_EXPIRY_KEYSPACE, Key::from(vec![1])),
         ];
         let page = IoResult::Page {
             rows: rows.to_vec(),

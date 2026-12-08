@@ -101,7 +101,7 @@ mod tests {
                 context
                     .storage_handle
                     .send_storage_effect(StorageEffect::Write {
-                        key_space: key_space.to_string(),
+                        key_space,
                         key: key.into(),
                         value: value.into(),
                         txn_id: None,
@@ -137,7 +137,7 @@ mod tests {
         };
         storage
             .send_storage_effect(StorageEffect::Write {
-                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: aruna_core::keyspaces::REALM_CONFIG_KEYSPACE,
                 key: realm.as_bytes().to_vec().into(),
                 value: realm_config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -162,7 +162,7 @@ mod tests {
         match ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Iter {
-                key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_INBOX_KEYSPACE,
                 prefix: None,
                 start: None,
                 limit: 1024,

@@ -4,7 +4,7 @@
 
 use super::list::{auth_for, user_role, write_policy_docs};
 use super::*;
-use crate::metadata::api::search_types::RangeLayout;
+use crate::metadata::api::search_types::{ObjectProgress, RangeLayout};
 
 // Fan-out follows the live holders of the stored bucket; the event-time
 // holder stamp on the record is ignored, and no config means local only.
@@ -114,21 +114,20 @@ fn keeps_bucket_continuation() {
         cursor: Some("bucket-cursor".to_string()),
     }];
     let signed = |pending: &[PendingBucket]| {
-        ObjectCursor::new_signed(
-            fingerprint,
-            SystemTime::UNIX_EPOCH,
-            &exhausted,
-            &[],
-            false,
-            0,
+        let progress = ObjectProgress {
+            as_of: SystemTime::UNIX_EPOCH,
+            partitions: &exhausted,
+            failed_partitions: &[],
+            discovery_failed: false,
+            omitted_partitions: 0,
             pending,
-            (Some(0), RangeLayout::default()),
-            signer,
-            |bytes| secret.sign(bytes),
-        )
-        .unwrap()
-        .encode()
-        .unwrap()
+            changed_keys: Some(0),
+            layout: RangeLayout::default(),
+        };
+        ObjectCursor::new_signed(fingerprint, progress, signer, |bytes| secret.sign(bytes))
+            .unwrap()
+            .encode()
+            .unwrap()
     };
 
     let decoded = ObjectCursor::decode(&signed(&pending), fingerprint, &[signer]).unwrap();
@@ -145,24 +144,25 @@ fn rejects_cursor_tampering() {
     let signer = secret.public();
     let receiver = iroh::SecretKey::from_bytes(&[36u8; 32]).public();
     let fingerprint = [35u8; 32];
-    let mut cursor = ObjectCursor::new_signed(
-        fingerprint,
-        SystemTime::UNIX_EPOCH,
-        &[ObjectPartitionState {
-            node_id: signer,
-            start_after: None,
-            exhausted: false,
-            observed_at: Some(SystemTime::UNIX_EPOCH),
-        }],
-        &[],
-        false,
-        0,
-        &[],
-        (Some(0), RangeLayout::default()),
-        signer,
-        |bytes| secret.sign(bytes),
-    )
-    .expect("object search cursor signs");
+    let partitions = [ObjectPartitionState {
+        node_id: signer,
+        start_after: None,
+        exhausted: false,
+        observed_at: Some(SystemTime::UNIX_EPOCH),
+    }];
+    let progress = ObjectProgress {
+        as_of: SystemTime::UNIX_EPOCH,
+        partitions: &partitions,
+        failed_partitions: &[],
+        discovery_failed: false,
+        omitted_partitions: 0,
+        pending: &[],
+        changed_keys: Some(0),
+        layout: RangeLayout::default(),
+    };
+    let mut cursor =
+        ObjectCursor::new_signed(fingerprint, progress, signer, |bytes| secret.sign(bytes))
+            .expect("object search cursor signs");
 
     assert!(
         ObjectCursor::decode(&cursor.encode().unwrap(), fingerprint, &[receiver, signer]).is_ok()

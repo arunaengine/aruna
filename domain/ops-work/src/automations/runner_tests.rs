@@ -151,7 +151,7 @@ async fn stages_and_edges() {
     firing.stages[1].receipt.notified = Some(3);
     firing.state = FiringState::NeedsAttention;
     for (ks, k, v) in new_firing_rows(&firing).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     assert!(matches!(
         drive(
@@ -246,7 +246,7 @@ async fn stages_and_edges() {
     cf.stages[0].state = StageState::Running;
     cf.stages[0].receipt.workflow_run_id = Some(child_id);
     for (ks, k, v) in new_firing_rows(&cf).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     let cancelling = drive(
         CancelFiringOperation::new(&env.owner, cf.firing_id, (env.node, env.realm)),
@@ -428,7 +428,7 @@ async fn pinned_spec_cancel() {
     expired.stages[0].receipt.expires_at_ms = Some(1);
     expired.state = FiringState::WaitingForApproval;
     for (ks, k, v) in new_firing_rows(&expired).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     let late = drive(
         DecideStageOperation::new(
@@ -514,7 +514,7 @@ async fn pinned_spec_cancel() {
     cf.stages[0].state = StageState::Running;
     cf.stages[0].receipt.copied.push(file("a.dat", 1));
     for (ks, k, v) in new_firing_rows(&cf).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     drive(
         CancelFiringOperation::new(&env.owner, cf.firing_id, (env.node, env.realm)),
@@ -597,7 +597,7 @@ async fn pinned_spec_cancel() {
     rf.stages[0].receipt.workflow_run_id = Some(race_child_id);
     rf.stages[0].receipt.cancel_sent = true;
     for (ks, k, v) in new_firing_rows(&rf).unwrap() {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     drive(StepFiringsOperation::new((env.node, env.realm)), &env.ctx)
         .await
@@ -651,7 +651,7 @@ async fn pinned_spec_cancel() {
         .into_iter()
         .chain(new_firing_rows(&active_f).unwrap())
     {
-        env.write_row(&ks, k, v).await;
+        env.write_row(ks, k, v).await;
     }
     let capped_resume = drive(
         ResumeFiringOperation::new(&env.owner, failed_f.firing_id, env.node),

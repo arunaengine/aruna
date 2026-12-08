@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::{
-    MAX_GROUP_SESSIONS, S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN, build_session,
-    decode_index, encode_index, expiry_key, owner_key, session_age,
+    MAX_GROUP_SESSIONS, NewSession, S3SessionCredentials, S3SessionError, SESSION_SECRETS_LEN,
+    build_session, decode_index, encode_index, expiry_key, owner_key, session_age,
 };
 use aruna_core::calls::{IoCall, IoResult, Next};
 use aruna_core::compute::{Secret, draw_secret, drawn_secret};
@@ -88,21 +88,20 @@ impl CreateS3Operation {
         drawn: Secret,
     ) -> Result<Next<S3SessionCredentials>, S3SessionError> {
         let access_key = S3Session::build_access_key(&self.key_id)?;
-        self.pending = Some(build_session(
+        let session = NewSession {
             access_key,
-            self.config.user_identity,
-            self.config.group_id,
-            self.config.expiry,
-            self.config.path_restrictions.clone(),
-            self.config.issued_by,
-            &self.encryption_key,
-            drawn,
-            aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms)),
-        )?);
+            user_identity: self.config.user_identity,
+            group_id: self.config.group_id,
+            expiry: self.config.expiry,
+            path_restrictions: self.config.path_restrictions.clone(),
+            issued_by: self.config.issued_by,
+        };
+        let nonce = aruna_core::id_mint::id_nonce(self.ids.mint(self.now_ms));
+        self.pending = Some(build_session(session, &self.encryption_key, drawn, nonce)?);
         let owner = owner_key(self.config.user_identity, self.config.group_id);
         self.phase = CreatePhase::Index;
         Ok(Next::Call(IoCall::Read(vec![
-            (SESSION_OWNER_KEYSPACE.to_string(), owner),
+            (SESSION_OWNER_KEYSPACE, owner),
             group_fence_key(self.config.group_id),
         ])))
     }
@@ -126,13 +125,10 @@ impl CreateS3Operation {
         if self.index.contains(&pending_key) {
             return Err(S3SessionError::IndexInconsistent);
         }
-        let mut reads: Vec<(String, Key)> = (self.index.iter())
-            .map(|key| (S3_SESSION_KEYSPACE.to_string(), key.as_bytes().into()))
+        let mut reads: Vec<(&'static str, Key)> = (self.index.iter())
+            .map(|key| (S3_SESSION_KEYSPACE, key.as_bytes().into()))
             .collect();
-        reads.push((
-            S3_SESSION_KEYSPACE.to_string(),
-            pending_key.as_bytes().into(),
-        ));
+        reads.push((S3_SESSION_KEYSPACE, pending_key.as_bytes().into()));
         self.phase = CreatePhase::Sessions;
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -187,11 +183,8 @@ impl CreateS3Operation {
         let mut deletes = Vec::with_capacity(removed.len() * 2);
         for session in removed {
             let expiry = expiry_key(session.expiry, &session.access_key)?;
-            deletes.push((
-                S3_SESSION_KEYSPACE.to_string(),
-                session.access_key.as_bytes().into(),
-            ));
-            deletes.push((SESSION_EXPIRY_KEYSPACE.to_string(), expiry));
+            deletes.push((S3_SESSION_KEYSPACE, session.access_key.as_bytes().into()));
+            deletes.push((SESSION_EXPIRY_KEYSPACE, expiry));
         }
         self.phase = CreatePhase::Delete;
         Ok(Next::Call(IoCall::Delete(deletes)))
@@ -207,16 +200,12 @@ impl CreateS3Operation {
         self.phase = CreatePhase::Write;
         Ok(Next::Call(IoCall::Write(vec![
             (
-                S3_SESSION_KEYSPACE.to_string(),
+                S3_SESSION_KEYSPACE,
                 pending.access_key_id.as_bytes().into(),
                 session_bytes.into(),
             ),
-            (
-                SESSION_OWNER_KEYSPACE.to_string(),
-                owner.clone(),
-                index_bytes,
-            ),
-            (SESSION_EXPIRY_KEYSPACE.to_string(), expiry, owner),
+            (SESSION_OWNER_KEYSPACE, owner.clone(), index_bytes),
+            (SESSION_EXPIRY_KEYSPACE, expiry, owner),
         ])))
     }
 }

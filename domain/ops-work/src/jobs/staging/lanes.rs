@@ -186,14 +186,11 @@ impl LanesOperation {
         let job_id = self.run.job_id;
         let mut deletes = Vec::new();
         for slot in self.finished.drain(..) {
-            deletes.push((
-                STAGING_STATE_KEYSPACE.to_string(),
-                checkpoint_key(job_id, Some(slot)),
-            ));
-            deletes.push((STAGING_STATE_KEYSPACE.to_string(), bound_key(job_id, slot)));
+            deletes.push((STAGING_STATE_KEYSPACE, checkpoint_key(job_id, Some(slot))));
+            deletes.push((STAGING_STATE_KEYSPACE, bound_key(job_id, slot)));
         }
         let (key, value) = state_row(job_id, None, &self.main)?;
-        let writes = vec![(STAGING_STATE_KEYSPACE.to_string(), key, value)];
+        let writes = vec![(STAGING_STATE_KEYSPACE, key, value)];
         let token = self.run.claim_token;
         Ok(member(SettledRowsOperation::new(
             job_id, token, writes, deletes,
@@ -667,9 +664,9 @@ impl OpenPrefixOperation {
                 ..walk.clone()
             });
             let (key, value) = state_row(job_id, Some(slot), &part_lane)?;
-            rows.push((STAGING_STATE_KEYSPACE.to_string(), key, value));
+            rows.push((STAGING_STATE_KEYSPACE, key, value));
             let bound = (bound_key(job_id, slot), encode(&upper)?);
-            rows.push((STAGING_STATE_KEYSPACE.to_string(), bound.0, bound.1));
+            rows.push((STAGING_STATE_KEYSPACE, bound.0, bound.1));
             opened.push((slot, part_lane, upper));
         }
         self.main.prefixes_done += 1;

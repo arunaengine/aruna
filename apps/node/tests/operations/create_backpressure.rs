@@ -197,7 +197,7 @@ async fn run_phase(label: &str, with_drains: bool) -> Result<(), BoxError> {
     node.context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*realm_id.as_bytes()).into(),
             value: config.to_bytes(&seed_actor)?.into(),
             txn_id: None,

@@ -200,7 +200,7 @@ impl Operation for DrainClosesOperation {
                     let deletes = self
                         .corrupt
                         .drain(..)
-                        .map(|key| (NFS_STATE_KEYSPACE.to_string(), key))
+                        .map(|key| (NFS_STATE_KEYSPACE, key))
                         .collect();
                     self.step = DrainClosesStep::DeleteCorrupt;
                     return Ok(Next::Call(IoCall::Delete(deletes)));

@@ -128,7 +128,7 @@ impl UpsertInboxOperation {
             match cutoff_key(&self.records[at]) {
                 Some(key) => {
                     checked.push(at);
-                    reads.push((NOTIFICATION_CUTOFF_KEYSPACE.to_string(), key));
+                    reads.push((NOTIFICATION_CUTOFF_KEYSPACE, key));
                 }
                 None => self.keep(at, None),
             }
@@ -151,7 +151,7 @@ impl UpsertInboxOperation {
 
     fn scan(&self, scan: &InboxScan, limit: usize) -> Turn {
         Ok(Next::Call(IoCall::Page {
-            space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+            space: NOTIFICATION_INBOX_KEYSPACE,
             prefix: notification_inbox_prefix(scan.recipient),
             after: scan.next.clone(),
             limit,
@@ -213,7 +213,7 @@ impl UpsertInboxOperation {
         if times.is_empty() {
             return self.delete_rows();
         }
-        let space = || NOTIFICATION_CUTOFF_KEYSPACE.to_string();
+        let space = || NOTIFICATION_CUTOFF_KEYSPACE;
         let reads = times
             .iter()
             .map(|(key, _)| (space(), key.clone()))
@@ -227,7 +227,7 @@ impl UpsertInboxOperation {
         for ((key, time), stored) in times.into_iter().zip(values) {
             if stored_time(stored.as_ref()).is_none_or(|stored| stored < time) {
                 let time = Value::from(time.to_be_bytes().to_vec());
-                writes.push((NOTIFICATION_CUTOFF_KEYSPACE.to_string(), key, time));
+                writes.push((NOTIFICATION_CUTOFF_KEYSPACE, key, time));
                 self.outcome.cutoffs += 1;
             }
         }
@@ -259,7 +259,7 @@ impl UpsertInboxOperation {
                     record.created_at_ms,
                     record.notification_id,
                 );
-                (NOTIFICATION_INBOX_KEYSPACE.to_string(), key)
+                (NOTIFICATION_INBOX_KEYSPACE, key)
             })
             .collect();
         self.state = UpsertState::ReadExisting;
@@ -458,7 +458,7 @@ mod tests {
     async fn read_primary(storage: &StorageHandle, record: &NotificationRecord) -> Option<Vec<u8>> {
         match storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: NOTIFICATION_INBOX_KEYSPACE.to_string(),
+                key_space: NOTIFICATION_INBOX_KEYSPACE,
                 key: notification_inbox_key(
                     record.recipient,
                     record.created_at_ms,
@@ -473,10 +473,10 @@ mod tests {
         }
     }
 
-    async fn count_keyspace(storage: &StorageHandle, key_space: &str) -> usize {
+    async fn count_keyspace(storage: &StorageHandle, key_space: KeySpace) -> usize {
         match storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: key_space.to_string(),
+                key_space,
                 prefix: None,
                 start: None,
                 limit: 1024,
@@ -793,7 +793,7 @@ mod call_tests {
             upsert.transaction(),
             aruna_core::operation::TransactionMode::Write
         );
-        let space = NOTIFICATION_INBOX_KEYSPACE.to_string();
+        let space = NOTIFICATION_INBOX_KEYSPACE;
         assert_eq!(
             upsert.first(),
             Ok(Next::Call(IoCall::Read(vec![(space, inbox_key(&record))])))

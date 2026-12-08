@@ -68,7 +68,7 @@ impl Operation for CheckpointWindowOperation {
 
     fn first(&mut self) -> Result<Next<(u64, u64)>, IoError> {
         Self::storage(StorageEffect::Last {
-            key_space: METADATA_CHECKPOINT_KEYSPACE.to_string(),
+            key_space: METADATA_CHECKPOINT_KEYSPACE,
             prefix: Some(event_log_prefix(self.document_id)),
             txn_id: None,
         })
@@ -81,7 +81,7 @@ impl Operation for CheckpointWindowOperation {
         }
         self.sizes = true;
         Self::storage(StorageEffect::Iter {
-            key_space: EVENT_SIZE_KEYSPACE.to_string(),
+            key_space: EVENT_SIZE_KEYSPACE,
             prefix: Some(event_log_prefix(self.document_id)),
             start: values.first().map(|(key, _)| IterStart::At(key.clone())),
             limit: EVENT_LIMIT as usize,
@@ -118,7 +118,7 @@ mod call_tests {
 
     fn last_call() -> Result<Next<(u64, u64)>, IoError> {
         CheckpointWindowOperation::storage(StorageEffect::Last {
-            key_space: METADATA_CHECKPOINT_KEYSPACE.to_string(),
+            key_space: METADATA_CHECKPOINT_KEYSPACE,
             prefix: Some(event_log_prefix(document())),
             txn_id: None,
         })
@@ -126,7 +126,7 @@ mod call_tests {
 
     fn sizes_call(start: Option<IterStart>) -> Result<Next<(u64, u64)>, IoError> {
         CheckpointWindowOperation::storage(StorageEffect::Iter {
-            key_space: EVENT_SIZE_KEYSPACE.to_string(),
+            key_space: EVENT_SIZE_KEYSPACE,
             prefix: Some(event_log_prefix(document())),
             start,
             limit: EVENT_LIMIT as usize,

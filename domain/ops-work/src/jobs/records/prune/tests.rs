@@ -70,7 +70,7 @@ fn commit_call(
 // A commit refuses when the slot moved, and otherwise deletes, then writes.
 #[test]
 fn commit_checks_slot() {
-    let rows = vec![(FAMILY_PRUNE_KEYSPACE.to_string(), prune_slot_key(&family()))];
+    let rows = vec![(FAMILY_PRUNE_KEYSPACE, prune_slot_key(&family()))];
     let mut moved = PruneCommitOperation::new(Some((family(), 7)), rows.clone(), Vec::new());
     assert!(matches!(moved.first(), Ok(Next::Call(IoCall::Read(_)))));
     assert_eq!(
@@ -94,10 +94,7 @@ fn commit_checks_slot() {
 fn stale_row_dropped() {
     let mut prune = PruneFamilyOperation::new(family(), 7, None);
     assert!(matches!(prune.first(), Ok(Next::Call(IoCall::Read(_)))));
-    let stale = vec![(
-        FAMILY_PRUNE_KEYSPACE.to_string(),
-        prune_due_key(7, &family()),
-    )];
+    let stale = vec![(FAMILY_PRUNE_KEYSPACE, prune_due_key(7, &family()))];
     let expected = commit_call(false, stale, Vec::new());
     assert_eq!(prune.next(IoResult::Values(vec![slot(9), None])), expected);
     let stored = child(Ok::<_, IoError>(true));
@@ -135,7 +132,7 @@ fn tombstone_pages_bodies() {
     for _ in 2..BODY_SPACES.len() {
         prune.next(empty_page()).unwrap();
     }
-    let body = vec![(FAMILY_RECORD_KEYSPACE.to_string(), key)];
+    let body = vec![(FAMILY_RECORD_KEYSPACE, key)];
     assert_eq!(
         prune.next(empty_page()),
         commit_call(true, body, Vec::new())
@@ -193,21 +190,12 @@ fn tombstone_expires_late() {
         aliases: vec![job_id],
     };
     let expiry = tombstone.expires_at_ms();
-    let due = vec![(
-        FAMILY_PRUNE_KEYSPACE.to_string(),
-        prune_due_key(7, &family()),
-    )];
+    let due = vec![(FAMILY_PRUNE_KEYSPACE, prune_due_key(7, &family()))];
     let waits = commit_call(true, due, prune_rows_at(&family(), expiry).to_vec());
     assert_eq!(after_tombstone(&tombstone, expiry - 1), waits);
     let mut gone = index_rows(&family(), 7);
-    gone.push((
-        FAMILY_ALIAS_KEYSPACE.to_string(),
-        alias_key(job_id, &family()),
-    ));
-    gone.push((
-        FAMILY_TOMBSTONE_KEYSPACE.to_string(),
-        family_prefix(&family()),
-    ));
+    gone.push((FAMILY_ALIAS_KEYSPACE, alias_key(job_id, &family())));
+    gone.push((FAMILY_TOMBSTONE_KEYSPACE, family_prefix(&family())));
     let expired = commit_call(true, gone, Vec::new());
     assert_eq!(after_tombstone(&tombstone, expiry), expired);
 }
@@ -231,10 +219,7 @@ fn undecided_family_expires() {
     assert!(matches!(closures, Next::Call(IoCall::Child(_))));
     let closed = child(Ok::<_, LifecycleError>(BTreeSet::<Ulid>::new()));
     prune.next(closed).unwrap();
-    let due = vec![(
-        FAMILY_PRUNE_KEYSPACE.to_string(),
-        prune_due_key(7, &fixture.family()),
-    )];
+    let due = vec![(FAMILY_PRUNE_KEYSPACE, prune_due_key(7, &fixture.family()))];
     let later = prune_rows_at(&fixture.family(), now + RETENTION_MS).to_vec();
     let moved = PruneCommitOperation::new(Some((fixture.family(), 7)), due, later);
     assert_eq!(

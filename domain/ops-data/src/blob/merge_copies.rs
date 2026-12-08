@@ -40,7 +40,7 @@ use aruna_core::structs::storage::cleanup::schedule_cleanup_effect;
 const RULE_PAGE: usize = 128;
 
 type Turn<T> = Result<Next<T>, MigrationError>;
-type Row = (String, Key, Value);
+type Row = (&'static str, Key, Value);
 
 /// What unifying did with one key's copies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,7 +222,7 @@ struct UnifyStageOperation {
     listing: Option<KeptListing>,
     step: StageStep,
     writes: Vec<Row>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     values: VecDeque<Option<Value>>,
     /// The version whose row must still name a kept second copy.
     adopting: Option<Ulid>,
@@ -265,11 +265,11 @@ impl UnifyStageOperation {
         Ok(Next::Call(call))
     }
 
-    fn rule_rows(&self, path: &str) -> Vec<(String, Key)> {
+    fn rule_rows(&self, path: &str) -> Vec<(&'static str, Key)> {
         (self.rules.iter())
             .map(|rule| {
                 let row = object_key(rule.import_id, path);
-                (IMPORTED_OBJECT_KEYSPACE.to_string(), row)
+                (IMPORTED_OBJECT_KEYSPACE, row)
             })
             .collect()
     }
@@ -282,11 +282,7 @@ impl UnifyStageOperation {
             return Ok(Next::Done(Unified::Stopped));
         }
         let name: Key = self.bucket.as_bytes().to_vec().into();
-        let row = (
-            LINKED_JOB_KEYSPACE.to_string(),
-            name,
-            next.to_bytes()?.into(),
-        );
+        let row = (LINKED_JOB_KEYSPACE, name, next.to_bytes()?.into());
         self.writes.push(row);
         self.read_rows()
     }
@@ -294,16 +290,13 @@ impl UnifyStageOperation {
     fn read_rows(&mut self) -> Turn<Unified> {
         let found = &self.found;
         let keep_key = found.keep.location_key()?;
-        let mut reads = vec![(
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
-            Key::from(keep_key.to_bytes()),
-        )];
+        let mut reads = vec![(BLOB_LOCATIONS_KEYSPACE, Key::from(keep_key.to_bytes()))];
         for (id, _) in &found.versions {
             let version = VersionKey::new(&self.bucket, &found.key, *id).to_bytes()?;
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), version.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, version.into()));
         }
         for copy in &found.copies {
-            reads.push((BACKEND_VERSION_KEYSPACE.to_string(), version_key(copy.ulid)));
+            reads.push((BACKEND_VERSION_KEYSPACE, version_key(copy.ulid)));
             reads.extend(self.rule_rows(&copy.backend_path));
         }
         self.call(StageStep::Rows, IoCall::Read(reads))
@@ -327,7 +320,7 @@ impl UnifyStageOperation {
             // A kept second copy becomes the versions' own file with a location row.
             (None, Some((_, index, version))) => {
                 let (index, version) = (index.clone(), *version);
-                let mut reads = vec![(RENAMED_ROW_KEYSPACE.to_string(), index.clone())];
+                let mut reads = vec![(RENAMED_ROW_KEYSPACE, index.clone())];
                 reads.extend(self.rule_rows(&self.found.keep.backend_path));
                 self.adopting = Some(version);
                 self.call(StageStep::Adopt(index), IoCall::Read(reads))
@@ -360,12 +353,12 @@ impl UnifyStageOperation {
         }
         let location = Key::from(found.keep.location_key()?.to_bytes());
         let row = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             location,
             found.keep.to_bytes()?.into(),
         );
         self.writes.push(row);
-        self.deletes.push((RENAMED_ROW_KEYSPACE.to_string(), index));
+        self.deletes.push((RENAMED_ROW_KEYSPACE, index));
         self.charge = true;
         self.read_provider()
     }
@@ -531,8 +524,7 @@ impl UnifyStageOperation {
             .iter()
             .find(|(ulid, ..)| *ulid == copy.ulid);
         if let Some((_, index, _)) = twin {
-            self.deletes
-                .push((RENAMED_ROW_KEYSPACE.to_string(), index.clone()));
+            self.deletes.push((RENAMED_ROW_KEYSPACE, index.clone()));
         }
         self.next_reader(work)
     }
@@ -572,14 +564,12 @@ impl UnifyStageOperation {
                     ..record
                 };
                 let value = record.to_bytes()?.into();
-                self.writes
-                    .push((MANAGED_COPY_KEYSPACE.to_string(), row, value));
+                self.writes.push((MANAGED_COPY_KEYSPACE, row, value));
             }
         }
         let value = version.to_bytes()?.into();
         let row = key.to_bytes()?.into();
-        self.writes
-            .push((BLOB_VERSIONS_KEYSPACE.to_string(), row, value));
+        self.writes.push((BLOB_VERSIONS_KEYSPACE, row, value));
         self.next_reader(work)
     }
 
@@ -712,11 +702,7 @@ fn release(
             enqueued_at: SystemTime::UNIX_EPOCH + Duration::from_millis(now_ms),
         };
         let key = candidate.to_bytes().into();
-        return Ok((
-            BLOB_RECLAIM_KEYSPACE.to_string(),
-            key,
-            value.to_bytes()?.into(),
-        ));
+        return Ok((BLOB_RECLAIM_KEYSPACE, key, value.to_bytes()?.into()));
     };
     let (import_id, version_id) = owner.unwrap_or((Ulid::nil(), Ulid::nil()));
     let work = BlobCleanupWork::ReleaseRenamed {
@@ -726,11 +712,7 @@ fn release(
         version: String::from_utf8(provider.to_vec()).map_err(MigrationError::failed)?,
     };
     let key = key.to_bytes().to_vec().into();
-    Ok((
-        BLOB_CLEANUP_KEYSPACE.to_string(),
-        key,
-        work.to_bytes()?.into(),
-    ))
+    Ok((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()))
 }
 
 #[cfg(test)]

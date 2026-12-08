@@ -214,20 +214,20 @@ enum EntryPlan {
 pub fn guard_reads(input: &PageImportInput) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
     let connector = &input.connector;
     let reads = vec![
-        (PURGE_FENCE_KEYSPACE.to_string(), fence_key(&input.bucket)),
+        (PURGE_FENCE_KEYSPACE, fence_key(&input.bucket)),
         (
-            S3_BUCKET_KEYSPACE.to_string(),
+            S3_BUCKET_KEYSPACE,
             ByteView::from(input.bucket.as_bytes().to_vec()),
         ),
         (
-            SOURCE_INDEX_KEYSPACE.to_string(),
+            SOURCE_INDEX_KEYSPACE,
             source_connector_key(connector.group_id, connector.connector_id),
         ),
-        (JOB_CLAIM_KEYSPACE.to_string(), job_record_key(input.job_id)),
+        (JOB_CLAIM_KEYSPACE, job_record_key(input.job_id)),
     ];
     let mirrors = (input.mirror_connectors.iter()).map(|connector| {
         let key = source_connector_key(connector.group_id, connector.connector_id);
-        (SOURCE_INDEX_KEYSPACE.to_string(), key)
+        (SOURCE_INDEX_KEYSPACE, key)
     });
     let mut reads: Vec<_> = reads.into_iter().chain(mirrors).collect();
     for entry in &input.entries {
@@ -250,7 +250,7 @@ pub fn head_range(input: &PageImportInput) -> Result<Option<StorageEffect>, Conv
         return Ok(None);
     };
     Ok(Some(StorageEffect::IterRange {
-        key_space: BLOB_HEAD_KEYSPACE.to_string(),
+        key_space: BLOB_HEAD_KEYSPACE,
         start: IterStart::At(first.clone().into()),
         end: IterEnd::Through(last.clone().into()),
         limit: keys.len() + HEAD_SLACK,
@@ -262,9 +262,7 @@ pub fn head_range(input: &PageImportInput) -> Result<Option<StorageEffect>, Conv
 /// Reads of the page's heads, one per entry in entry order.
 pub fn head_reads(input: &PageImportInput) -> Result<Vec<(KeySpace, Key)>, ConversionError> {
     let keys = head_keys(input)?.into_iter();
-    Ok(keys
-        .map(|key| (BLOB_HEAD_KEYSPACE.to_string(), key.into()))
-        .collect())
+    Ok(keys.map(|key| (BLOB_HEAD_KEYSPACE, key.into())).collect())
 }
 
 /// Each entry's head among the rows of the page's key interval.
@@ -374,7 +372,7 @@ pub fn version_reads(
     for (entry, head) in input.entries.iter().zip(heads) {
         if let Some(head) = head {
             let key = VersionKey::new(&input.bucket, &entry.target_key, head.version_id);
-            reads.push((BLOB_VERSIONS_KEYSPACE.to_string(), key.to_bytes()?.into()));
+            reads.push((BLOB_VERSIONS_KEYSPACE, key.to_bytes()?.into()));
         }
     }
     Ok(reads)
@@ -518,7 +516,7 @@ pub fn page_rows(
         .saturating_add(result.registered + result.unchanged);
     checkpoint.items_failed = checkpoint.items_failed.saturating_add(result.kept);
     writes.push((
-        STAGING_STATE_KEYSPACE.to_string(),
+        STAGING_STATE_KEYSPACE,
         input.checkpoint_key.clone(),
         ByteView::from(postcard::to_allocvec(checkpoint).map_err(ConversionError::from)?),
     ));
@@ -602,12 +600,12 @@ fn register_rows(
     let mut rows = Vec::with_capacity(4);
     rows.extend(connector_reference_write(&version, &version_key)?);
     rows.push((
-        BLOB_VERSIONS_KEYSPACE.to_string(),
+        BLOB_VERSIONS_KEYSPACE,
         version_key.to_bytes()?.into(),
         version.to_bytes()?.into(),
     ));
     rows.push((
-        BLOB_HEAD_KEYSPACE.to_string(),
+        BLOB_HEAD_KEYSPACE,
         head_key.to_bytes()?.into(),
         pointer.to_bytes()?.into(),
     ));

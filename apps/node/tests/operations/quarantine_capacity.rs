@@ -40,7 +40,7 @@ async fn reset_cursor(storage: &StorageHandle, topic: &[u8]) {
     write_entries(
         storage,
         vec![(
-            APPLIED_OPS_KEYSPACE.to_string(),
+            APPLIED_OPS_KEYSPACE,
             ByteView::from(key),
             ByteView::from(
                 postcard::to_allocvec(&irokle::ActorClock::default()).expect("clock serializes"),
@@ -275,7 +275,7 @@ async fn capacity_blocks_releases() {
         matches!(
             storage
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: SYNC_QUARANTINE_KEYSPACE.to_string(),
+                    key_space: SYNC_QUARANTINE_KEYSPACE,
                     key: ByteView::from(oldest.clone()),
                     txn_id: None,
                 })

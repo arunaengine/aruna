@@ -103,7 +103,7 @@ impl Operation for RemovalMarks {
 
     fn first(&mut self) -> Result<Next<(Vec<Key>, bool)>, IoError> {
         Ok(Next::Call(IoCall::Page {
-            space: IMPORT_REMOVAL_KEYSPACE.to_string(),
+            space: IMPORT_REMOVAL_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: REMOVAL_PAGE,

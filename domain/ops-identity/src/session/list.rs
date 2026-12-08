@@ -69,7 +69,7 @@ impl ListSessionOperation {
         let [index] = values::<1>(result)?;
         let session_ids: Vec<String> = decode_index(index.as_ref())?.into_iter().collect();
         let reads = (session_ids.iter())
-            .map(|sid| (USER_SESSION_KEYSPACE.to_string(), sid.as_bytes().into()))
+            .map(|sid| (USER_SESSION_KEYSPACE, sid.as_bytes().into()))
             .collect();
         self.session_ids = Some(session_ids);
         Ok(Next::Call(IoCall::Read(reads)))
@@ -148,7 +148,7 @@ mod pure_tests {
         operation.first().unwrap();
         let index = postcard::to_allocvec(&BTreeSet::from([sid.clone()])).unwrap();
         let read = operation.next(IoResult::Values(vec![Some(ByteView::from(index))]));
-        let reads = vec![(USER_SESSION_KEYSPACE.to_string(), sid.as_bytes().into())];
+        let reads = vec![(USER_SESSION_KEYSPACE, sid.as_bytes().into())];
         assert_eq!(read, Ok(Next::Call(IoCall::Read(reads))));
         let row = ByteView::from(record.to_bytes().unwrap());
         let Ok(Next::Done(sessions)) = operation.next(IoResult::Values(vec![Some(row)])) else {

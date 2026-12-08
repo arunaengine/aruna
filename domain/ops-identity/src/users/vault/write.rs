@@ -397,7 +397,7 @@ impl AppendVaultOperation {
                     // A delete chain keeps only its final marker as a head.
                     if index != last {
                         rows.retain(|(key_space, _, _)| {
-                            key_space != aruna_core::keyspaces::VAULT_REVISION_KEYSPACE
+                            *key_space != aruna_core::keyspaces::VAULT_REVISION_KEYSPACE
                         });
                     }
                     writes.extend(rows);
@@ -467,7 +467,7 @@ impl Operation for AppendVaultOperation {
             realm_id: self.config.realm_id,
         };
         Ok(Next::Call(IoCall::Read(vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
         )])))
     }
@@ -675,19 +675,19 @@ mod tests {
         let previous_row = user_record_key(user(), previous);
         assert_eq!(
             deleted(turn),
-            vec![(VAULT_REVISION_KEYSPACE.to_string(), previous_row.clone())]
+            vec![(VAULT_REVISION_KEYSPACE, previous_row.clone())]
         );
         let writes: Vec<_> = written(operation.next(IoResult::Done))
             .into_iter()
             .map(|(key_space, key, _)| (key_space, key))
             .collect();
         let own_row = user_record_key(user(), Ulid::from_bytes([9; 16]));
-        assert!(writes.contains(&(VAULT_REVISION_KEYSPACE.to_string(), own_row)));
-        assert!(writes.contains(&(VAULT_RETIRED_KEYSPACE.to_string(), previous_row)));
+        assert!(writes.contains(&(VAULT_REVISION_KEYSPACE, own_row)));
+        assert!(writes.contains(&(VAULT_RETIRED_KEYSPACE, previous_row)));
         assert!(
             writes
                 .iter()
-                .any(|(key_space, _)| key_space == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE),
+                .any(|(key_space, _)| *key_space == aruna_core::keyspaces::SYNC_OUTBOX_KEYSPACE),
             "the record is queued for the other holders in the same transaction"
         );
         let Ok(Next::Then {
@@ -796,13 +796,15 @@ mod tests {
                 }
             }
             let deletes = deleted(signed(&mut operation, turn));
-            assert!(original.iter().all(|(key, _)| {
-                deletes.contains(&(VAULT_REVISION_KEYSPACE.to_string(), key.clone()))
-            }));
+            assert!(
+                original
+                    .iter()
+                    .all(|(key, _)| { deletes.contains(&(VAULT_REVISION_KEYSPACE, key.clone())) })
+            );
             let writes = written(operation.next(IoResult::Done));
             let outbox: Vec<_> = writes
                 .iter()
-                .filter(|(space, _, _)| space == SYNC_OUTBOX_KEYSPACE)
+                .filter(|(space, _, _)| *space == SYNC_OUTBOX_KEYSPACE)
                 .map(|(_, _, bytes)| postcard::from_bytes::<DocumentOutboxRecord>(bytes).unwrap())
                 .collect();
             assert_eq!(outbox.len(), if count == 33 { 2 } else { 3 });
@@ -845,9 +847,10 @@ mod tests {
             for (key, value) in &original {
                 assert!(covered.contains(&VaultRevision::from_bytes(value).unwrap().revision_id));
                 assert!(
-                    writes.iter().any(
-                        |(space, retired, _)| space == VAULT_RETIRED_KEYSPACE && retired == key
-                    )
+                    writes
+                        .iter()
+                        .any(|(space, retired, _)| *space == VAULT_RETIRED_KEYSPACE
+                            && retired == key)
                 );
             }
             let concurrent = head(251, Some("later"));
@@ -857,7 +860,7 @@ mod tests {
                 live.remove(key);
             }
             for (space, key, value) in &writes {
-                if space == VAULT_REVISION_KEYSPACE {
+                if *space == VAULT_REVISION_KEYSPACE {
                     live.insert(key.clone(), value.clone());
                 }
             }

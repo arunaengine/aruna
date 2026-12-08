@@ -87,7 +87,7 @@ fn written(
     let admins = auth_doc.roles.into_values().next().unwrap().assigned_users;
     let ops = writes
         .iter()
-        .filter(|(key_space, _, _)| key_space == SYNC_OUTBOX_KEYSPACE)
+        .filter(|(key_space, _, _)| *key_space == SYNC_OUTBOX_KEYSPACE)
         .map(|(_, _, value)| {
             let record: DocumentOutboxRecord = postcard::from_bytes(value).unwrap();
             match record.event {

@@ -146,7 +146,7 @@ impl RunTrack {
         let end = (offset + 256).min(self.queue.len());
         let reads = self.queue[offset..end]
             .iter()
-            .map(|(fid, aid)| (AUTOMATION_RUNS_KEYSPACE.to_string(), firing_key(*aid, *fid)))
+            .map(|(fid, aid)| (AUTOMATION_RUNS_KEYSPACE, firing_key(*aid, *fid)))
             .collect();
         Some((end, IoCall::Read(reads)))
     }
@@ -329,13 +329,10 @@ pub(crate) fn claim_recovery_call(
                 &run_idempotency_key(firing.firing_id, stage, *attempt),
             );
             *idem_row = Some(key.clone());
-            Some(IoCall::Read(vec![(
-                RUN_IDEMPOTENCY_KEYSPACE.to_string(),
-                key,
-            )]))
+            Some(IoCall::Read(vec![(RUN_IDEMPOTENCY_KEYSPACE, key)]))
         }
         ClaimRecovery::StageIntent { stage_id, .. } => Some(IoCall::Read(vec![(
-            AUTOMATION_INTENTS_KEYSPACE.to_string(),
+            AUTOMATION_INTENTS_KEYSPACE,
             Key::from(intent_key(*stage_id, 0)),
         )])),
     }
@@ -566,18 +563,15 @@ pub(crate) fn build_stage_dispatch(
 
 pub(crate) fn load_pair_call(auto_id: Ulid, firing_id: Ulid) -> IoCall {
     IoCall::Read(vec![
-        (AUTOMATIONS_KEYSPACE.to_string(), record_key(auto_id)),
-        (
-            AUTOMATION_RUNS_KEYSPACE.to_string(),
-            firing_key(auto_id, firing_id),
-        ),
+        (AUTOMATIONS_KEYSPACE, record_key(auto_id)),
+        (AUTOMATION_RUNS_KEYSPACE, firing_key(auto_id, firing_id)),
     ])
 }
 
 pub(crate) fn poll_reads_call(polling: &[(usize, Ulid)]) -> IoCall {
     let reads = polling
         .iter()
-        .map(|(_, id)| (WORKFLOW_RUN_KEYSPACE.to_string(), run_key(*id)))
+        .map(|(_, id)| (WORKFLOW_RUN_KEYSPACE, run_key(*id)))
         .collect();
     IoCall::Read(reads)
 }
@@ -630,10 +624,7 @@ pub(crate) fn firing_commit_call(firing: &Firing, delta: FiringDelta) -> IoCall 
 }
 
 pub(crate) fn drop_active_call(firing_id: Ulid) -> IoCall {
-    IoCall::Delete(vec![(
-        AUTOMATION_RUNS_KEYSPACE.to_string(),
-        active_key(firing_id),
-    )])
+    IoCall::Delete(vec![(AUTOMATION_RUNS_KEYSPACE, active_key(firing_id))])
 }
 
 pub(crate) fn decode_pair(

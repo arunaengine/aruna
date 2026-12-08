@@ -336,8 +336,16 @@ impl std::fmt::Debug for DocumentSyncService {
     }
 }
 
+/// The protocols a document sync service accepts, its network runtime and how it persists its
+/// journal.
+#[derive(Debug)]
+pub struct SyncOptions {
+    pub alpns: Vec<Vec<u8>>,
+    pub runtime: ::irokle::net::IrohRuntimeConfig,
+    pub persist_policy: FjallPersistPolicy,
+}
+
 impl DocumentSyncService {
-    #[allow(clippy::too_many_arguments)]
     pub fn open(
         endpoint: iroh::Endpoint,
         storage: impl Into<Arc<dyn StoragePort>>,
@@ -347,29 +355,34 @@ impl DocumentSyncService {
         runtime: ::irokle::net::IrohRuntimeConfig,
         realm_id: RealmId,
     ) -> Result<Self> {
+        let options = SyncOptions {
+            alpns,
+            runtime,
+            persist_policy: FjallPersistPolicy::default(),
+        };
         Self::open_with_policy(
             endpoint,
             storage,
             storage_path,
             peer_nodes,
-            alpns,
-            runtime,
-            FjallPersistPolicy::default(),
+            options,
             realm_id,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn open_with_policy(
         endpoint: iroh::Endpoint,
         storage: impl Into<Arc<dyn StoragePort>>,
         storage_path: impl AsRef<Path>,
         peer_nodes: &[NodeId],
-        alpns: Vec<Vec<u8>>,
-        runtime: ::irokle::net::IrohRuntimeConfig,
-        persist_policy: FjallPersistPolicy,
+        options: SyncOptions,
         realm_id: RealmId,
     ) -> Result<Self> {
+        let SyncOptions {
+            alpns,
+            runtime,
+            persist_policy,
+        } = options;
         let storage: Arc<dyn StoragePort> = storage.into();
         let storage_path = storage_path.as_ref().to_path_buf();
         let default_peers: BTreeSet<PeerId> = peer_nodes.iter().map(node_to_peer).collect();

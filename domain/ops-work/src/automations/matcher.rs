@@ -240,17 +240,14 @@ impl MatchEventsOperation {
                 automation_index: pending.automation_index,
                 event: Box::new(pending.event),
             };
-            return Ok(Next::Call(IoCall::Read(vec![(
-                AUTOMATIONS_KEYSPACE.to_string(),
-                key,
-            )])));
+            return Ok(Next::Call(IoCall::Read(vec![(AUTOMATIONS_KEYSPACE, key)])));
         }
         if let Some((row_key, disposition)) = self.current_row.take() {
             match disposition {
                 RowDisposition::Drop => {
                     self.step = MatchStep::DropPending;
                     return Ok(Next::Call(IoCall::Delete(vec![(
-                        EVENT_JOURNAL_KEYSPACE.to_string(),
+                        EVENT_JOURNAL_KEYSPACE,
                         Key::from(row_key),
                     )])));
                 }
@@ -299,12 +296,12 @@ impl MatchEventsOperation {
         };
         let rows = vec![
             (
-                AUTOMATIONS_KEYSPACE.to_string(),
+                AUTOMATIONS_KEYSPACE,
                 kept_key(auto_id, event_id),
                 ByteView::from(kept.to_bytes()?),
             ),
             (
-                AUTOMATIONS_KEYSPACE.to_string(),
+                AUTOMATIONS_KEYSPACE,
                 seen,
                 ByteView::from(self.now_ms.to_be_bytes().to_vec()),
             ),
@@ -403,7 +400,7 @@ impl Operation for MatchEventsOperation {
         self.step = MatchStep::LastKey;
         Ok(Next::Call(IoCall::from(Effect::Storage(
             StorageEffect::Last {
-                key_space: EVENT_JOURNAL_KEYSPACE.to_string(),
+                key_space: EVENT_JOURNAL_KEYSPACE,
                 prefix: Some(Key::from(vec![AUTO_PENDING_ROW])),
                 txn_id: None,
             },
@@ -507,11 +504,8 @@ impl Operation for MatchEventsOperation {
                             event,
                         };
                         Ok(Next::Call(IoCall::Read(vec![
-                            (
-                                APPLETS_KEYSPACE.to_string(),
-                                submission_key(applet_id, version_id),
-                            ),
-                            (APPLETS_KEYSPACE.to_string(), applet_key(applet_id)),
+                            (APPLETS_KEYSPACE, submission_key(applet_id, version_id)),
+                            (APPLETS_KEYSPACE, applet_key(applet_id)),
                         ])))
                     }
                     SourceKind::RunFinished => {
@@ -523,7 +517,7 @@ impl Operation for MatchEventsOperation {
                             event,
                         };
                         Ok(Next::Call(IoCall::Read(vec![(
-                            WORKFLOW_RUN_KEYSPACE.to_string(),
+                            WORKFLOW_RUN_KEYSPACE,
                             run_key(run_id),
                         )])))
                     }

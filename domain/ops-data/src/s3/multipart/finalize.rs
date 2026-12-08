@@ -73,11 +73,8 @@ impl CompleteUploadOperation {
         let scope = (bucket.as_str(), key.as_str());
         check_published(values, scope, self.authority.as_ref(), self.table.as_ref())?;
         let reads = vec![
-            (S3_BUCKET_KEYSPACE.to_string(), bucket.as_bytes().into()),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (S3_BUCKET_KEYSPACE, bucket.as_bytes().into()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ];
         self.call(CompleteUploadState::ReadBucketDefault, IoCall::Read(reads))
     }
@@ -125,7 +122,7 @@ impl CompleteUploadOperation {
             return self.fence_composed(&location);
         };
         let mut reads = vec![(
-            ABE_PENDING_KEYSPACE.to_string(),
+            ABE_PENDING_KEYSPACE,
             self.input.upload_id.to_bytes().to_vec().into(),
         )];
         reads.extend(abe_reads(plan.key));
@@ -188,7 +185,7 @@ impl CompleteUploadOperation {
             return Err(CompleteUploadError::MissingExpectedChecksum("blake3"));
         }
         let row = (
-            PENDING_LOCATION_KEYSPACE.to_string(),
+            PENDING_LOCATION_KEYSPACE,
             ArchiveKey::of(&location).to_bytes().into(),
             location.to_bytes()?.into(),
         );
@@ -234,7 +231,7 @@ impl CompleteUploadOperation {
             location.backend.clone(),
         );
         let row = (
-            BLOB_LOCATIONS_KEYSPACE.to_string(),
+            BLOB_LOCATIONS_KEYSPACE,
             key.to_bytes().into(),
             location.to_bytes()?.into(),
         );
@@ -247,7 +244,7 @@ impl CompleteUploadOperation {
     pub(super) fn read_object_lookup(&mut self) -> Turn {
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            (BLOB_HEAD_KEYSPACE, key.into()),
             crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
         ];
         self.call(CompleteUploadState::ReadObjectLookup, IoCall::Read(reads))
@@ -350,7 +347,7 @@ impl CompleteUploadOperation {
         let pointer = stamp_head(pointer, self.binding.as_ref(), self.version_epoch);
         let alias_context = self.alias_context()?;
         let row = (
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             alias_context.head_key().to_bytes()?.into(),
             pointer.to_bytes()?.into(),
         );
@@ -382,7 +379,7 @@ impl CompleteUploadOperation {
         let alias_context = self.alias_context()?;
         let key = alias_context.path_index_key(blake3_hash, version_id);
         let row = (
-            PATHS_INDEX_KEYSPACE.to_string(),
+            PATHS_INDEX_KEYSPACE,
             key.to_bytes()?.into(),
             Value::from(Vec::new()),
         );
@@ -450,7 +447,7 @@ impl CompleteUploadOperation {
             self.now_ms,
         );
         let mut rows = vec![(
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             version_key.to_bytes()?.into(),
             version.to_bytes()?.into(),
         )];
@@ -489,7 +486,7 @@ impl CompleteUploadOperation {
         let version = VersionKey::new(&self.input.bucket, &self.input.key, version_id);
         let owner = CopyOwner::new(ArchiveKey::of(location), version);
         let row = (
-            COPY_OWNER_KEYSPACE.to_string(),
+            COPY_OWNER_KEYSPACE,
             owner.key()?.into(),
             Value::from(Vec::new()),
         );
@@ -531,7 +528,7 @@ impl CompleteUploadOperation {
         };
         let mut writes = Vec::with_capacity(self.resolved_parts.len() + 1);
         writes.push((
-            OBJECT_METADATA_KEYSPACE.to_string(),
+            OBJECT_METADATA_KEYSPACE,
             MultipartObjectKey::summary(version_id).to_bytes()?.into(),
             summary.to_bytes()?.into(),
         ));
@@ -543,7 +540,7 @@ impl CompleteUploadOperation {
             };
             let key = MultipartObjectKey::part(version_id, record.part_number).to_bytes()?;
             writes.push((
-                OBJECT_METADATA_KEYSPACE.to_string(),
+                OBJECT_METADATA_KEYSPACE,
                 key.into(),
                 object_part.to_bytes()?.into(),
             ));
@@ -638,11 +635,7 @@ impl CompleteUploadOperation {
         let mut writes = self.plain_records(rule_exists, release)?;
         for work in works {
             let key = cleanup_key(&work, self.ids.mint(self.now_ms));
-            writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
-                key,
-                work.to_bytes()?.into(),
-            ));
+            writes.push((BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into()));
         }
         self.call(
             CompleteUploadState::WriteCleanupRecords,

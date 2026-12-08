@@ -76,7 +76,7 @@ async fn member_two(policies: bool) -> Member {
             }];
     }
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"spire".to_vec().into(),
         value: bucket.to_bytes().unwrap().into(),
         txn_id: None,
@@ -181,9 +181,9 @@ async fn apply(member: &Member, page: ReferencePage, sender: u8) -> PageAnswer {
     page_answer(drive(PageApplyOperation::new(input), &context(&member.handle)).await)
 }
 
-async fn read(handle: &StorageHandle, key_space: &str, key: Vec<u8>) -> Option<Vec<u8>> {
+async fn read(handle: &StorageHandle, key_space: &'static str, key: Vec<u8>) -> Option<Vec<u8>> {
     let read = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         txn_id: None,
     };
@@ -291,7 +291,7 @@ async fn journaled(handle: &StorageHandle) -> Vec<String> {
 
 async fn feed_rows(handle: &StorageHandle) -> usize {
     let iter = StorageEffect::Iter {
-        key_space: SEARCH_FEED_KEYSPACE.to_string(),
+        key_space: SEARCH_FEED_KEYSPACE,
         prefix: None,
         start: None,
         limit: 100,
@@ -365,7 +365,7 @@ async fn missing_record_retries() {
     // Before the record arrives the same page passes later.
     let member = member_two(false).await;
     let delete = StorageEffect::Delete {
-        key_space: aruna_core::keyspaces::DISTRIBUTION_KEYSPACE.to_string(),
+        key_space: aruna_core::keyspaces::DISTRIBUTION_KEYSPACE,
         key: member.snapshot.set_id().to_bytes().to_vec().into(),
         txn_id: None,
     };

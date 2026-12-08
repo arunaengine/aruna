@@ -183,11 +183,7 @@ impl GrantHolderOperation {
         let mut writes = Vec::new();
         for copy in &copies {
             let value = copy.to_bytes()?;
-            writes.push((
-                KEY_COPY_KEYSPACE.to_string(),
-                copy.key().into(),
-                value.into(),
-            ));
+            writes.push((KEY_COPY_KEYSPACE, copy.key().into(), value.into()));
         }
         // The grant and its audit record commit together.
         let record = BucketAuditRecord {
@@ -207,11 +203,7 @@ impl GrantHolderOperation {
         };
         writes.push(audit_row(&record)?);
         let value = grant.to_bytes()?;
-        writes.push((
-            BUCKET_HOLDER_KEYSPACE.to_string(),
-            grant.key().into(),
-            value.into(),
-        ));
+        writes.push((BUCKET_HOLDER_KEYSPACE, grant.key().into(), value.into()));
         let state = match (&self.input.lookup, copies.is_empty()) {
             (_, false) => HolderState::Ready,
             (KeyLookup::Keys(_), true) => HolderState::Pending,

@@ -34,11 +34,11 @@ pub(crate) enum NoteError {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct ListingNote {
     /// Values that must still be stored as they were read.
-    pub guards: Vec<(String, Key, Option<Value>)>,
+    pub guards: Vec<(&'static str, Key, Option<Value>)>,
     /// The write intents the committed row makes obsolete.
     pub retired: Vec<Key>,
     /// Rows the committed row comes with.
-    pub writes: Vec<(String, Key, Value)>,
+    pub writes: Vec<(&'static str, Key, Value)>,
     /// The rules that must share the folder at commit, read again in the transaction.
     pub sharing: Option<BTreeSet<Ulid>>,
     /// The bucket key a permanent purge must not hold at commit.
@@ -124,17 +124,14 @@ impl NoteListingOperation {
             return self.write();
         }
         self.step = NoteStep::Fence;
-        let row = (
-            PURGE_FENCE_KEYSPACE.to_string(),
-            fence_key(&self.rule.bucket),
-        );
+        let row = (PURGE_FENCE_KEYSPACE, fence_key(&self.rule.bucket));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 
     fn write(&mut self) -> NoteNext {
         self.step = NoteStep::Write;
         let row = (
-            IMPORTED_OBJECT_KEYSPACE.to_string(),
+            IMPORTED_OBJECT_KEYSPACE,
             self.row_key.clone(),
             self.row.clone(),
         );
@@ -154,11 +151,11 @@ impl Operation for NoteListingOperation {
 
     fn first(&mut self) -> NoteNext {
         let mut reads = vec![
-            (BACKEND_IMPORT_KEYSPACE.to_string(), self.rule.key()),
-            (IMPORTED_OBJECT_KEYSPACE.to_string(), self.row_key.clone()),
+            (BACKEND_IMPORT_KEYSPACE, self.rule.key()),
+            (IMPORTED_OBJECT_KEYSPACE, self.row_key.clone()),
         ];
         let guards = self.note.guards.iter();
-        reads.extend(guards.map(|(space, key, _)| (space.clone(), key.clone())));
+        reads.extend(guards.map(|(space, key, _)| (*space, key.clone())));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -195,7 +192,7 @@ impl Operation for NoteListingOperation {
                 result.done()?;
                 self.step = NoteStep::Retire;
                 let retired = std::mem::take(&mut self.note.retired).into_iter();
-                let deletes = retired.map(|key| (IMPORT_INTENT_KEYSPACE.to_string(), key));
+                let deletes = retired.map(|key| (IMPORT_INTENT_KEYSPACE, key));
                 Ok(Next::Call(IoCall::Delete(deletes.collect())))
             }
             NoteStep::Retire => {
@@ -231,8 +228,8 @@ mod tests {
         }
     }
 
-    fn row(space: &str, key: &Key) -> (String, Vec<u8>) {
-        (space.to_string(), key.to_vec())
+    fn row(space: &'static str, key: &Key) -> (&'static str, Vec<u8>) {
+        (space, key.to_vec())
     }
 
     // A note writes the row and retires its intents while the rule and every guard still hold.
@@ -245,7 +242,7 @@ mod tests {
         );
         let (row_key, intent) = (Key::from(b"row".to_vec()), Key::from(b"intent".to_vec()));
         let guard = (
-            "guard".to_string(),
+            "guard",
             Key::from(b"g".to_vec()),
             Some(Value::from(vec![1])),
         );

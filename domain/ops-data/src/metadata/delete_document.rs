@@ -159,11 +159,11 @@ impl DeleteDocumentOperation {
             postcard::from_bytes(&bytes).map_err(ConversionError::from)?;
         let reads = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*record.realm_id.as_bytes()),
             ),
             (
-                ID_MAPPING_KEYSPACE.to_string(),
+                ID_MAPPING_KEYSPACE,
                 ByteView::from(persistent_id_key(self.document_id)),
             ),
         ];
@@ -445,7 +445,7 @@ impl Operation for DeleteDocumentOperation {
 
     fn first(&mut self) -> DeleteTurn {
         let key = metadata_registry_key(self.group_id, self.document_id);
-        let read = vec![(METADATA_INDEX_KEYSPACE.to_string(), key)];
+        let read = vec![(METADATA_INDEX_KEYSPACE, key)];
         Ok(Next::Call(IoCall::Read(read)))
     }
 
@@ -597,7 +597,7 @@ mod call_tests {
 
     fn rows_in<'a>(rows: &'a Rows, key_space: &str) -> Vec<&'a Value> {
         rows.iter()
-            .filter(|(space, _, _)| space == key_space)
+            .filter(|(space, _, _)| *space == key_space)
             .map(|(_, _, value)| value)
             .collect()
     }
@@ -621,17 +621,17 @@ mod call_tests {
         assert_eq!(
             operation.first(),
             Ok(Next::Call(IoCall::Read(vec![(
-                METADATA_INDEX_KEYSPACE.to_string(),
+                METADATA_INDEX_KEYSPACE,
                 key
             )])))
         );
         let reads = vec![
             (
-                REALM_CONFIG_KEYSPACE.to_string(),
+                REALM_CONFIG_KEYSPACE,
                 ByteView::from(*record.realm_id.as_bytes()),
             ),
             (
-                ID_MAPPING_KEYSPACE.to_string(),
+                ID_MAPPING_KEYSPACE,
                 ByteView::from(persistent_id_key(record.document_id)),
             ),
         ];

@@ -204,7 +204,7 @@ impl Operation for NextTimerOperation {
 
     fn first(&mut self) -> Turn<Option<Duration>> {
         Ok(Next::Call(IoCall::Page {
-            space: REPLICATION_OBLIGATION_KEYSPACE.to_string(),
+            space: REPLICATION_OBLIGATION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: None,
             limit: 1,
@@ -1335,7 +1335,7 @@ impl Operation for JobRelationshipsOperation {
         let reads = (self.keys.iter())
             .map(|(bucket, relationship_id)| {
                 let key = sync_relationship_key(bucket, *relationship_id).into();
-                (RELATIONSHIP_OUT_KEYSPACE.to_string(), key)
+                (RELATIONSHIP_OUT_KEYSPACE, key)
             })
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
@@ -1447,7 +1447,7 @@ impl Operation for AdvanceCursorOperation {
         }
         let value = postcard::to_allocvec(&merged).map_err(ConversionError::from)?;
         self.writing = true;
-        let row = (NODE_STATE_KEYSPACE.to_string(), cursor_key(), value.into());
+        let row = (NODE_STATE_KEYSPACE, cursor_key(), value.into());
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
 }
@@ -1516,7 +1516,7 @@ impl ScanJobsOperation {
     }
 
     fn delete_call(key: Vec<u8>) -> IoCall {
-        let row = (REPLICATION_JOB_KEYSPACE.to_string(), ByteView::from(key));
+        let row = (REPLICATION_JOB_KEYSPACE, ByteView::from(key));
         IoCall::Delete(vec![row])
     }
 
@@ -1643,7 +1643,7 @@ impl Operation for ScanJobsOperation {
                 let from_start = self.cursor.after.is_none();
                 self.next_due_ms = self.cursor.next_due_ms.filter(|_| !from_start);
                 let page = IoCall::Page {
-                    space: REPLICATION_JOB_KEYSPACE.to_string(),
+                    space: REPLICATION_JOB_KEYSPACE,
                     prefix: Key::from(Vec::new()),
                     after: self.cursor.after.clone().map(ByteView::from),
                     limit: PAGE_RECORDS,
@@ -1716,7 +1716,7 @@ pub(super) fn reschedule_call(
         job_id: job.job_id,
     };
     let row = (
-        REPLICATION_JOB_KEYSPACE.to_string(),
+        REPLICATION_JOB_KEYSPACE,
         ByteView::from(key),
         ByteView::from(next_job.to_bytes()?),
     );

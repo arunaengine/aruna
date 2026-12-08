@@ -82,7 +82,7 @@ async fn rejects_stale_quota() {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: ADMISSION_QUOTA_KEYSPACE.to_string(),
+            key_space: ADMISSION_QUOTA_KEYSPACE,
             key: spec.group_id.to_bytes().as_slice().into(),
             value: postcard::to_allocvec(&1u64)
                 .expect("revision encodes")
@@ -479,7 +479,7 @@ async fn waits_for_pruning() {
             aliases: Vec::new(),
         };
         StorageEffect::Write {
-            key_space: FAMILY_TOMBSTONE_KEYSPACE.to_string(),
+            key_space: FAMILY_TOMBSTONE_KEYSPACE,
             key: family_prefix(&family.family()),
             value: postcard::to_allocvec(&tombstone).unwrap().into(),
             txn_id: None,
@@ -518,7 +518,7 @@ async fn replay_waits_pruning() {
         aliases: Vec::new(),
     };
     let store = StorageEffect::Write {
-        key_space: FAMILY_TOMBSTONE_KEYSPACE.to_string(),
+        key_space: FAMILY_TOMBSTONE_KEYSPACE,
         key: family_prefix(&family.family()),
         value: postcard::to_allocvec(&deleting).unwrap().into(),
         txn_id: None,

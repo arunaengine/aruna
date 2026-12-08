@@ -146,12 +146,12 @@ pub(crate) fn allowed(result: IoResult) -> Result<bool, AutomationError> {
 }
 
 pub(crate) fn read_auto(id: Ulid) -> IoCall {
-    IoCall::Read(vec![(AUTOMATIONS_KEYSPACE.to_string(), record_key(id))])
+    IoCall::Read(vec![(AUTOMATIONS_KEYSPACE, record_key(id))])
 }
 
 pub(crate) fn autos_page(after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: AUTOMATIONS_KEYSPACE.to_string(),
+        space: AUTOMATIONS_KEYSPACE,
         prefix: record_prefix(),
         after,
         limit: 256,
@@ -160,7 +160,7 @@ pub(crate) fn autos_page(after: Option<Key>) -> IoCall {
 
 pub(crate) fn active_page(after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: AUTOMATION_RUNS_KEYSPACE.to_string(),
+        space: AUTOMATION_RUNS_KEYSPACE,
         prefix: active_prefix(),
         after,
         limit: 256,
@@ -185,7 +185,7 @@ pub(crate) fn auto_answer(result: IoResult) -> Result<Option<Automation>, Automa
 
 pub(crate) fn group_auto_row(auto: &Automation) -> (KeySpace, Key, Value) {
     (
-        AUTOMATIONS_KEYSPACE.to_string(),
+        AUTOMATIONS_KEYSPACE,
         group_auto_key(auto.group_id, auto.automation_id),
         ByteView::from(Vec::new()),
     )
@@ -201,7 +201,7 @@ pub(crate) fn auto_rows(auto: &Automation) -> Result<Vec<(KeySpace, Key, Value)>
 
 pub(crate) fn group_autos_page(group_id: GroupId, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: AUTOMATIONS_KEYSPACE.to_string(),
+        space: AUTOMATIONS_KEYSPACE,
         prefix: group_prefix(group_id),
         after,
         limit: 256,
@@ -210,7 +210,7 @@ pub(crate) fn group_autos_page(group_id: GroupId, after: Option<Key>) -> IoCall 
 
 pub(crate) fn schedule_due_page(after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: AUTOMATIONS_KEYSPACE.to_string(),
+        space: AUTOMATIONS_KEYSPACE,
         prefix: schedule_due_prefix(),
         after,
         limit: 256,
@@ -254,7 +254,7 @@ pub(crate) fn schedule_due_row(
     group_id: GroupId,
 ) -> (KeySpace, Key, Value) {
     (
-        AUTOMATIONS_KEYSPACE.to_string(),
+        AUTOMATIONS_KEYSPACE,
         schedule_due_key(due_ms, automation_id),
         ByteView::from(group_id.to_bytes().to_vec()),
     )
@@ -265,7 +265,7 @@ pub(crate) fn schedule_cursor_row(
     cursor: &ScheduleCursor,
 ) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
-        AUTOMATIONS_KEYSPACE.to_string(),
+        AUTOMATIONS_KEYSPACE,
         schedule_cursor_key(automation_id),
         ByteView::from(cursor.to_bytes()?),
     ))
@@ -298,13 +298,10 @@ pub(crate) fn clear_schedule_rows(automation_id: Ulid, previous: &ScheduleCursor
         writes: Vec::new(),
         deletes: vec![
             (
-                AUTOMATIONS_KEYSPACE.to_string(),
+                AUTOMATIONS_KEYSPACE,
                 schedule_due_key(previous.due_ms, automation_id),
             ),
-            (
-                AUTOMATIONS_KEYSPACE.to_string(),
-                schedule_cursor_key(automation_id),
-            ),
+            (AUTOMATIONS_KEYSPACE, schedule_cursor_key(automation_id)),
         ],
     }
 }
@@ -321,7 +318,7 @@ pub(crate) fn plan_cursor_transition(
         && next.map(|cursor| cursor.due_ms) != Some(old.due_ms)
     {
         sync.deletes.push((
-            AUTOMATIONS_KEYSPACE.to_string(),
+            AUTOMATIONS_KEYSPACE,
             schedule_due_key(old.due_ms, automation_id),
         ));
     }
@@ -338,10 +335,8 @@ pub(crate) fn plan_cursor_transition(
         }
         None => {
             if previous.is_some() {
-                sync.deletes.push((
-                    AUTOMATIONS_KEYSPACE.to_string(),
-                    schedule_cursor_key(automation_id),
-                ));
+                sync.deletes
+                    .push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(automation_id)));
             }
         }
     }
@@ -350,7 +345,7 @@ pub(crate) fn plan_cursor_transition(
 
 pub(crate) fn firing_row(firing: &Firing) -> Result<(KeySpace, Key, Value), AutomationError> {
     Ok((
-        AUTOMATION_RUNS_KEYSPACE.to_string(),
+        AUTOMATION_RUNS_KEYSPACE,
         firing_key(firing.automation_id, firing.firing_id),
         ByteView::from(firing.to_bytes()?),
     ))

@@ -558,7 +558,7 @@ async fn mirror_denies_create() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: test_group().to_bytes().to_vec().into(),
             value: group_auth.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -653,7 +653,7 @@ async fn delete_stages_repair() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+            key_space: MIRROR_REPAIR_KEYSPACE,
             key: relationship.id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -699,7 +699,7 @@ async fn delete_respects_policy() {
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: AUTH_KEYSPACE.to_string(),
+            key_space: AUTH_KEYSPACE,
             key: test_group().to_bytes().to_vec().into(),
             value: group_auth.to_bytes(&actor).unwrap().into(),
             txn_id: None,
@@ -791,7 +791,7 @@ async fn repair_record(
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: MIRROR_REPAIR_KEYSPACE.to_string(),
+            key_space: MIRROR_REPAIR_KEYSPACE,
             key: relationship.id.to_bytes().to_vec().into(),
             txn_id: None,
         })
@@ -802,12 +802,12 @@ async fn repair_record(
     value.map(|value| postcard::from_bytes(&value).unwrap())
 }
 
-async fn row_count(state: &ServerState, key_space: &str) -> usize {
+async fn row_count(state: &ServerState, key_space: &'static str) -> usize {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = state
         .get_ctx()
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 16,

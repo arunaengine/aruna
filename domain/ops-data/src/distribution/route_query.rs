@@ -65,7 +65,7 @@ where
 
 pub(super) fn record_read(set_id: Ulid) -> Vec<(KeySpace, Key)> {
     let key = set_id.to_bytes().to_vec().into();
-    vec![(DISTRIBUTION_KEYSPACE.to_string(), key)]
+    vec![(DISTRIBUTION_KEYSPACE, key)]
 }
 
 pub(super) fn row(values: &[Option<Value>], index: usize) -> Option<&[u8]> {

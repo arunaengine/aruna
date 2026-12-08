@@ -94,7 +94,7 @@ pub enum SnapshotWitness {
 
 impl SnapshotWitness {
     /// The head row, then the watch key when a token is checked.
-    fn reads(&self, bucket: &str) -> Option<Vec<(String, Key)>> {
+    fn reads(&self, bucket: &str) -> Option<Vec<(&'static str, Key)>> {
         let (key, token) = match self {
             Self::Head { key, .. } => (key, None),
             Self::StagedPredecessor {
@@ -102,10 +102,10 @@ impl SnapshotWitness {
             } => (key, *watch_token),
         };
         let head = BlobHeadKey::new(bucket, key.as_str()).to_bytes().ok()?;
-        let mut reads = vec![(BLOB_HEAD_KEYSPACE.to_string(), Key::from(head))];
+        let mut reads = vec![(BLOB_HEAD_KEYSPACE, Key::from(head))];
         if token.is_some() {
             let watch = VfsWatchKey::new(bucket, key.as_str()).to_bytes().ok()?;
-            reads.push((VFS_WATCH_KEYSPACE.to_string(), Key::from(watch)));
+            reads.push((VFS_WATCH_KEYSPACE, Key::from(watch)));
         }
         Some(reads)
     }
@@ -1143,7 +1143,7 @@ mod tests {
         let list = VisiblePageOperation::new(Pages, Keys, input(5), None);
         let mut list = list.with_witness(witness);
         let head = BlobHeadKey::new("b", "d/").to_bytes().unwrap();
-        let read = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE.to_string(), head.into())]);
+        let read = IoCall::Read(vec![(BLOB_HEAD_KEYSPACE, head.into())]);
         assert_eq!(list.first(), Ok(Next::Call(read)));
         let held = IoResult::Values(vec![head_row(Some(life), 1)]);
         assert_eq!(list.next(held), Ok(Next::Call(IoCall::Sync)));

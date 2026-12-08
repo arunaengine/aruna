@@ -752,7 +752,7 @@ mod tests {
         drop(receivers);
         let _ = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: NODE_STATE_KEYSPACE.to_string(),
+                key_space: NODE_STATE_KEYSPACE,
                 key: ByteView::from(NODE_STATE_KEY),
                 txn_id: None,
             })

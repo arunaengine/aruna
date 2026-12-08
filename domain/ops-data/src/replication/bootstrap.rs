@@ -141,7 +141,7 @@ impl BootstrapPage {
         }
         self.state = PageState::ReadPending;
         let reads = (self.cursor.pending.iter())
-            .map(|key| (REPLICATION_JOB_KEYSPACE.to_string(), Key::from(key.clone())))
+            .map(|key| (REPLICATION_JOB_KEYSPACE, Key::from(key.clone())))
             .collect();
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -172,7 +172,7 @@ impl BootstrapPage {
         };
         self.state = PageState::ReadPage;
         let page = StorageEffect::IterRange {
-            key_space: INVENTORY_KEYSPACE.to_string(),
+            key_space: INVENTORY_KEYSPACE,
             start,
             end: IterEnd::Before(upper.into()),
             limit: self.config.rows,
@@ -196,11 +196,7 @@ impl BootstrapPage {
             let job = self.job(position.key, version_id, entry.marker);
             let job_key = blob_job_key(&job)?;
             pending.push(job_key.to_vec());
-            writes.push((
-                REPLICATION_JOB_KEYSPACE.to_string(),
-                job_key,
-                job.to_bytes()?.into(),
-            ));
+            writes.push((REPLICATION_JOB_KEYSPACE, job_key, job.to_bytes()?.into()));
         }
         if let Some((last, _)) = values.last() {
             self.cursor.after = Some(last.to_vec());
@@ -228,10 +224,10 @@ impl BootstrapPage {
         })
     }
 
-    fn write(&mut self, mut writes: Vec<(String, Key, Value)>) -> Step {
+    fn write(&mut self, mut writes: Vec<(&'static str, Key, Value)>) -> Step {
         let cursor = self.cursor.to_bytes()?;
         let key: Key = self.key().into();
-        writes.push((BOOTSTRAP_KEYSPACE.to_string(), key.clone(), cursor.into()));
+        writes.push((BOOTSTRAP_KEYSPACE, key.clone(), cursor.into()));
         self.state = PageState::Write;
         let store = StorePageOperation {
             key,
@@ -264,7 +260,7 @@ impl Operation for BootstrapPage {
     }
 
     fn first(&mut self) -> Step {
-        let read = IoCall::Read(vec![(BOOTSTRAP_KEYSPACE.to_string(), self.key().into())]);
+        let read = IoCall::Read(vec![(BOOTSTRAP_KEYSPACE, self.key().into())]);
         Ok(Next::Call(read))
     }
 
@@ -294,7 +290,7 @@ impl Operation for BootstrapPage {
 struct StorePageOperation {
     key: Key,
     seen: Option<Value>,
-    writes: Vec<(String, Key, Value)>,
+    writes: Vec<(&'static str, Key, Value)>,
     written: bool,
 }
 
@@ -303,7 +299,7 @@ impl Operation for StorePageOperation {
     type Error = BootstrapError;
 
     fn first(&mut self) -> Result<Next<()>, BootstrapError> {
-        let read = (BOOTSTRAP_KEYSPACE.to_string(), self.key.clone());
+        let read = (BOOTSTRAP_KEYSPACE, self.key.clone());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -346,7 +342,7 @@ impl Operation for ReadCursorOperation {
     type Error = BootstrapError;
 
     fn first(&mut self) -> Result<Next<Option<BootstrapCursor>>, BootstrapError> {
-        let read = (BOOTSTRAP_KEYSPACE.to_string(), self.key.clone().into());
+        let read = (BOOTSTRAP_KEYSPACE, self.key.clone().into());
         Ok(Next::Call(IoCall::Read(vec![read])))
     }
 
@@ -394,7 +390,7 @@ impl Operation for ClearCursorsOperation {
 
     fn first(&mut self) -> Result<Next<bool>, BootstrapError> {
         Ok(Next::Call(IoCall::Page {
-            space: BOOTSTRAP_KEYSPACE.to_string(),
+            space: BOOTSTRAP_KEYSPACE,
             prefix: bootstrap_prefix(self.set_id).into(),
             after: None,
             limit: self.limit,
@@ -410,7 +406,7 @@ impl Operation for ClearCursorsOperation {
         self.all_read = Some(rows.len() < self.limit);
         let deletes = (rows.into_iter())
             .filter(|(key, _)| self.goes(key))
-            .map(|(key, _)| (BOOTSTRAP_KEYSPACE.to_string(), key))
+            .map(|(key, _)| (BOOTSTRAP_KEYSPACE, key))
             .collect();
         Ok(Next::Call(IoCall::Delete(deletes)))
     }

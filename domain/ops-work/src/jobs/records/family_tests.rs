@@ -46,7 +46,7 @@ fn next_key(records: &[JobRecordEnvelope]) -> Key {
 
 fn scan(prefix: Key, after: Option<Key>) -> Next<Vec<JobRecordEnvelope>> {
     Next::Call(IoCall::Page {
-        space: FAMILY_RECORD_KEYSPACE.to_string(),
+        space: FAMILY_RECORD_KEYSPACE,
         prefix,
         after,
         limit: RECORD_PAGE_SIZE,

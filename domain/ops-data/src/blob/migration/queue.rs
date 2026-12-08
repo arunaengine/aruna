@@ -181,7 +181,7 @@ impl Operation for ResumePageOperation {
 
     fn first(&mut self) -> Turn<(bool, Option<Key>)> {
         Ok(Next::Call(IoCall::Page {
-            space: TRANSITION_KEYSPACE.to_string(),
+            space: TRANSITION_KEYSPACE,
             prefix: empty_prefix(),
             after: self.after.take(),
             limit: BUCKET_PAGE,
@@ -201,11 +201,7 @@ impl Operation for ResumePageOperation {
                 continue;
             }
             record.retry_at_ms = None;
-            writes.push((
-                TRANSITION_KEYSPACE.to_string(),
-                row,
-                record.to_bytes()?.into(),
-            ));
+            writes.push((TRANSITION_KEYSPACE, row, record.to_bytes()?.into()));
         }
         if writes.is_empty() {
             return Ok(Next::Done((false, cursor)));
@@ -470,7 +466,7 @@ impl Operation for AdvanceTransitionOperation {
             record.state = TransitionState::Running;
         }
         Ok(Next::Call(IoCall::Page {
-            space: BLOB_VERSIONS_KEYSPACE.to_string(),
+            space: BLOB_VERSIONS_KEYSPACE,
             prefix: VersionKey::bucket_prefix(&self.bucket)?.into(),
             after: record.cursor.clone().map(Into::into),
             limit: PAGE,
@@ -880,7 +876,7 @@ impl ForgetRemovedOperation {
                 self.left += 1;
                 continue;
             }
-            reads.push((BLOB_LOCATIONS_KEYSPACE.to_string(), location.into()));
+            reads.push((BLOB_LOCATIONS_KEYSPACE, location.into()));
             checked.push(key);
         }
         if reads.is_empty() {
@@ -895,7 +891,7 @@ impl ForgetRemovedOperation {
         for (key, value) in keys.into_iter().zip(values) {
             match value {
                 Some(_) => self.left += 1,
-                None => deletes.push((TRANSITION_CLEANUP_KEYSPACE.to_string(), key)),
+                None => deletes.push((TRANSITION_CLEANUP_KEYSPACE, key)),
             }
         }
         if deletes.is_empty() {
@@ -992,7 +988,7 @@ impl SourceScan {
         })
     }
 
-    fn enter(&mut self, phase: ScanPhase, space: &str, prefix: Key) -> IoCall {
+    fn enter(&mut self, phase: ScanPhase, space: &'static str, prefix: Key) -> IoCall {
         self.phase = phase;
         self.pages = PrefixPages::new(space, prefix, PAGE);
         self.pages.call()
@@ -1062,7 +1058,7 @@ impl SourceScan {
                 let rows = self.pages.take(result)?;
                 let reads: Vec<_> = rows
                     .into_iter()
-                    .map(|(_, id)| (ABE_ENVELOPE_KEYSPACE.to_string(), id))
+                    .map(|(_, id)| (ABE_ENVELOPE_KEYSPACE, id))
                     .collect();
                 if reads.is_empty() {
                     return Ok(Some(self.envelopes_next()));
@@ -1095,7 +1091,7 @@ impl SourceScan {
                 for (_, value) in self.pages.take(result)? {
                     let version = BlobVersion::from_bytes(&value)?;
                     if let Some(key) = version.location_key() {
-                        reads.push((BLOB_LOCATIONS_KEYSPACE.to_string(), key.to_bytes().into()));
+                        reads.push((BLOB_LOCATIONS_KEYSPACE, key.to_bytes().into()));
                     }
                 }
                 if reads.is_empty() {
@@ -1165,9 +1161,9 @@ impl StoreTransitionOperation {
         Ok(Next::Done(StoredTransition { stored, record }))
     }
 
-    fn progress_row(&self) -> Result<(String, Key, Value), MigrationError> {
+    fn progress_row(&self) -> Result<(&'static str, Key, Value), MigrationError> {
         let value = self.record.to_bytes()?.into();
-        Ok((TRANSITION_KEYSPACE.to_string(), self.key.clone(), value))
+        Ok((TRANSITION_KEYSPACE, self.key.clone(), value))
     }
 
     fn current(&mut self, stored: Option<EncryptionTransition>) -> Turn<StoredTransition> {
@@ -1225,7 +1221,7 @@ impl StoreTransitionOperation {
         let vault = key.vault_entry.take().or(self.record.source_vault);
         key.state = KeyState::Retired;
         let row = (
-            BUCKET_KEY_KEYSPACE.to_string(),
+            BUCKET_KEY_KEYSPACE,
             source.key().into(),
             key.to_bytes()?.into(),
         );
@@ -1235,7 +1231,7 @@ impl StoreTransitionOperation {
 
     fn write(
         &mut self,
-        mut rows: Vec<(String, Key, Value)>,
+        mut rows: Vec<(&'static str, Key, Value)>,
         vault: Option<VaultEntry>,
     ) -> Turn<StoredTransition> {
         rows.insert(0, self.progress_row()?);
@@ -1246,7 +1242,7 @@ impl StoreTransitionOperation {
     fn written(&mut self, vault: Option<VaultEntry>) -> Turn<StoredTransition> {
         if self.record.finished_at_ms.is_some() {
             self.step = StoreStep::Left;
-            let row = (TRANSITION_QUEUE_KEYSPACE.to_string(), self.key.clone());
+            let row = (TRANSITION_QUEUE_KEYSPACE, self.key.clone());
             return Ok(Next::Call(IoCall::Delete(vec![row])));
         }
         match vault {
@@ -1358,7 +1354,7 @@ impl Operation for ReclaimUploadsOperation {
         let source = self.source;
         let deletes: Vec<_> = (self.pages.take(result)?.into_iter())
             .filter(|(_, value)| envelope_key(value) == source)
-            .map(|(upload, _)| (ABE_PENDING_KEYSPACE.to_string(), upload))
+            .map(|(upload, _)| (ABE_PENDING_KEYSPACE, upload))
             .collect();
         if deletes.is_empty() {
             return self.next_page();
@@ -1443,7 +1439,7 @@ mod tests {
         bucket: &str,
     ) -> Result<Option<EncryptionTransition>, String> {
         let read = StorageEffect::Read {
-            key_space: TRANSITION_KEYSPACE.to_string(),
+            key_space: TRANSITION_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             txn_id: None,
         };
@@ -1457,12 +1453,12 @@ mod tests {
 
     async fn exists(
         storage: &StorageHandle,
-        key_space: &str,
+        key_space: &'static str,
         key: Vec<u8>,
         txn_id: Option<aruna_core::types::TxnId>,
     ) -> Result<bool, String> {
         let read = StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             txn_id,
         };
@@ -1626,9 +1622,9 @@ mod tests {
         aruna_runner::testing::memory_context()
     }
 
-    async fn put(context: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+    async fn put(context: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -1747,7 +1743,7 @@ mod tests {
 
         // Only a finished delete removes the work row; then the transition may finish.
         let delete = StorageEffect::Delete {
-            key_space: BLOB_CLEANUP_KEYSPACE.to_string(),
+            key_space: BLOB_CLEANUP_KEYSPACE,
             key: work_key.into(),
             txn_id: None,
         };
@@ -1841,7 +1837,7 @@ mod tests {
             .unwrap()
         );
         let read = StorageEffect::Read {
-            key_space: BUCKET_KEY_KEYSPACE.to_string(),
+            key_space: BUCKET_KEY_KEYSPACE,
             key: source.key().into(),
             txn_id: None,
         };
@@ -1858,7 +1854,7 @@ mod tests {
         context
             .storage_handle
             .send_storage_effect(StorageEffect::Delete {
-                key_space: BLOB_VERSIONS_KEYSPACE.to_string(),
+                key_space: BLOB_VERSIONS_KEYSPACE,
                 key: version_key.into(),
                 txn_id: None,
             })
@@ -1974,7 +1970,7 @@ mod tests {
             context
                 .storage_handle
                 .send_storage_effect(StorageEffect::Delete {
-                    key_space: PENDING_LOCATION_KEYSPACE.to_string(),
+                    key_space: PENDING_LOCATION_KEYSPACE,
                     key: pending_key.into(),
                     txn_id: None,
                 })
@@ -2098,7 +2094,7 @@ mod tests {
         let row = old.to_bytes().unwrap();
         put(&context, BLOB_LOCATIONS_KEYSPACE, old_key.clone(), row).await;
         let delete = StorageEffect::Delete {
-            key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+            key_space: BLOB_LOCATIONS_KEYSPACE,
             key: old_key.into(),
             txn_id: None,
         };
@@ -2247,7 +2243,7 @@ mod tests {
         );
 
         let delete = StorageEffect::Delete {
-            key_space: ABE_COPY_KEYSPACE.to_string(),
+            key_space: ABE_COPY_KEYSPACE,
             key: copy_row.into(),
             txn_id: None,
         };
@@ -2256,7 +2252,7 @@ mod tests {
         let stored = read_record(storage, "b").await.unwrap().unwrap();
         assert_eq!(stored.reported_state(), TransitionState::Finished);
         let read = StorageEffect::Read {
-            key_space: BUCKET_KEY_KEYSPACE.to_string(),
+            key_space: BUCKET_KEY_KEYSPACE,
             key: source.key().into(),
             txn_id: None,
         };

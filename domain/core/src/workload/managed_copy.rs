@@ -74,7 +74,7 @@ pub fn register_effect(
 /// copy together with the version it belongs to.
 pub fn register_entry(
     registration: CopyRegistration<'_>,
-) -> Result<(String, Key, Value), ManagedCopyError> {
+) -> Result<(&'static str, Key, Value), ManagedCopyError> {
     if registration.location.staging || registration.location.partial {
         return Err(ManagedCopyError::UnstableCopy);
     }
@@ -89,7 +89,7 @@ pub fn register_entry(
     .stored_under(registration.subject_generation)
     .from_origin(registration.origin);
     Ok((
-        MANAGED_COPY_KEYSPACE.to_string(),
+        MANAGED_COPY_KEYSPACE,
         record.key().to_bytes()?.into(),
         record.to_bytes()?.into(),
     ))
@@ -100,7 +100,7 @@ pub fn read_effect(
     txn_id: Option<TxnId>,
 ) -> Result<Effect, ManagedCopyError> {
     Ok(Effect::Storage(StorageEffect::Read {
-        key_space: MANAGED_COPY_KEYSPACE.to_string(),
+        key_space: MANAGED_COPY_KEYSPACE,
         key: key.to_bytes()?.into(),
         txn_id,
     }))
@@ -116,7 +116,7 @@ pub fn transition_effect(
     let mut record = record.clone();
     record.state = state;
     Ok(Effect::Storage(StorageEffect::Write {
-        key_space: MANAGED_COPY_KEYSPACE.to_string(),
+        key_space: MANAGED_COPY_KEYSPACE,
         key: record.key().to_bytes()?.into(),
         value: record.to_bytes()?.into(),
         txn_id,
@@ -218,11 +218,8 @@ pub fn serve_reads(
 ) -> Result<Effect, ManagedCopyError> {
     Ok(Effect::Storage(StorageEffect::BatchRead {
         reads: vec![
-            (MANAGED_COPY_KEYSPACE.to_string(), key.to_bytes()?.into()),
-            (
-                NODE_SUBJECT_KEYSPACE.to_string(),
-                Key::from(NODE_SUBJECT_KEY.to_vec()),
-            ),
+            (MANAGED_COPY_KEYSPACE, key.to_bytes()?.into()),
+            (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
         ],
         txn_id,
     }))
@@ -267,7 +264,7 @@ pub fn scan_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Iter {
-        key_space: MANAGED_COPY_KEYSPACE.to_string(),
+        key_space: MANAGED_COPY_KEYSPACE,
         prefix: scope,
         start: start_after.map(IterStart::After),
         limit,
@@ -361,7 +358,7 @@ impl ManagedCopyRemoval {
                 self.phase = RemovalPhase::Deleting;
                 let deletes = values
                     .into_iter()
-                    .map(|(key, _)| (MANAGED_COPY_KEYSPACE.to_string(), key))
+                    .map(|(key, _)| (MANAGED_COPY_KEYSPACE, key))
                     .collect();
                 Ok(Some(smallvec![Effect::Storage(
                     StorageEffect::BatchDelete { deletes, txn_id }
@@ -748,7 +745,7 @@ mod pure_tests {
         else {
             panic!("expected one batch delete");
         };
-        assert_eq!(deletes, &vec![(MANAGED_COPY_KEYSPACE.to_string(), key)]);
+        assert_eq!(deletes, &vec![(MANAGED_COPY_KEYSPACE, key)]);
         assert_eq!(*id, Some(txn_id));
 
         assert_eq!(

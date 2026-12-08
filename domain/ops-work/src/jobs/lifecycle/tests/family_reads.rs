@@ -80,7 +80,7 @@ async fn poison(ctx: &DriverContext, family: &Family) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: FAMILY_RECORD_KEYSPACE.to_string(),
+            key_space: FAMILY_RECORD_KEYSPACE,
             key,
             value: Value::from([0xffu8; 16].as_slice()),
             txn_id: None,

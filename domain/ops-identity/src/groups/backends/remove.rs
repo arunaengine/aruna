@@ -126,9 +126,9 @@ impl Operation for HoldingScanOperation {
 }
 
 /// The next page of a whole keyspace; the empty prefix matches every row.
-fn scan_page<T>(key_space: &str, after: Option<Key>) -> Next<T> {
+fn scan_page<T>(key_space: &'static str, after: Option<Key>) -> Next<T> {
     Next::Call(IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: Key::from(Vec::new()),
         after,
         limit: SCAN_PAGE_SIZE,
@@ -211,12 +211,9 @@ impl RemoveBackendOperation {
 
         self.state = RemoveState::DeleteRecords;
         Ok(Next::Call(IoCall::Delete(vec![
+            (STORAGE_BACKEND_KEYSPACE, backend_key(record.backend_id)),
             (
-                STORAGE_BACKEND_KEYSPACE.to_string(),
-                backend_key(record.backend_id),
-            ),
-            (
-                BACKEND_INDEX_KEYSPACE.to_string(),
+                BACKEND_INDEX_KEYSPACE,
                 index_key(record.group_id, record.backend_id),
             ),
         ])))
@@ -232,10 +229,7 @@ impl Operation for RemoveBackendOperation {
     }
 
     fn first(&mut self) -> Result<Next<()>, RemoveBackendError> {
-        let row = (
-            STORAGE_BACKEND_KEYSPACE.to_string(),
-            backend_key(self.backend_id),
-        );
+        let row = (STORAGE_BACKEND_KEYSPACE, backend_key(self.backend_id));
         Ok(Next::Call(IoCall::Read(vec![row])))
     }
 

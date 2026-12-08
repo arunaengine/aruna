@@ -38,7 +38,7 @@ pub fn read_connector_effect(
     txn_id: Option<TxnId>,
 ) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: CONNECTOR_INDEX_KEYSPACE.to_string(),
+        key_space: CONNECTOR_INDEX_KEYSPACE,
         key: connector_key(group_id, connector_id),
         txn_id,
     })
@@ -46,7 +46,7 @@ pub fn read_connector_effect(
 
 pub fn read_secret_effect(connector_id: Ulid, txn_id: Option<TxnId>) -> Effect {
     Effect::Storage(StorageEffect::Read {
-        key_space: CONNECTOR_SECRET_KEYSPACE.to_string(),
+        key_space: CONNECTOR_SECRET_KEYSPACE,
         key: connector_secret_key(connector_id),
         txn_id,
     })
@@ -65,15 +65,15 @@ pub fn parse_secret_read(event: Event) -> Result<Option<SourceConnectorSecret>, 
 pub fn connector_writes(
     connector: &RepositoryConnector,
     secret: Option<&SourceConnectorSecret>,
-) -> Result<Vec<(String, Key, ByteView)>, ConversionError> {
+) -> Result<Vec<(&'static str, Key, ByteView)>, ConversionError> {
     let mut writes = vec![(
-        CONNECTOR_INDEX_KEYSPACE.to_string(),
+        CONNECTOR_INDEX_KEYSPACE,
         connector_key(connector.group_id, connector.connector_id),
         connector.to_bytes()?.into(),
     )];
     if let Some(secret) = secret {
         writes.push((
-            CONNECTOR_SECRET_KEYSPACE.to_string(),
+            CONNECTOR_SECRET_KEYSPACE,
             connector_secret_key(secret.connector_id),
             secret.to_bytes()?.into(),
         ));

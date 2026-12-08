@@ -83,7 +83,7 @@ fn signs_terminal_stop() {
     let Ok(Next::Done(rows)) = stop.next(event) else {
         panic!("the record and its outbox entry are written");
     };
-    let spaces: Vec<&str> = rows.iter().map(|(space, _, _)| space.as_str()).collect();
+    let spaces: Vec<&str> = rows.iter().map(|(space, _, _)| *space).collect();
     let prune = aruna_core::keyspaces::FAMILY_PRUNE_KEYSPACE;
     let expected = [FAMILY_RECORD_KEYSPACE, FAMILY_OUTBOX_KEYSPACE, prune, prune];
     assert_eq!(spaces, expected);

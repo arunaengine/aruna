@@ -36,17 +36,31 @@ pub(crate) const DHT_MAX_SKEW: u64 = 300;
 // lookup is released rather than left running when the caller stops waiting.
 pub(crate) const SIGNED_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[allow(clippy::too_many_arguments)]
+/// What the signed endpoint publisher announces, how long an announcement lives and how often
+/// it is renewed.
+pub(crate) struct SignedPublisher {
+    pub(crate) dht: Arc<DhtHandle>,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) realm_id: RealmId,
+    pub(crate) configured_relay_urls: Vec<String>,
+    pub(crate) ttl: Duration,
+    pub(crate) refresh_after: Duration,
+    pub(crate) diagnostics: Arc<Mutex<NetworkDiagnosticsState>>,
+}
+
 pub(crate) fn spawn_signed_publisher(
-    dht: Arc<DhtHandle>,
-    endpoint: Endpoint,
-    realm_id: RealmId,
-    configured_relay_urls: Vec<String>,
-    ttl: Duration,
-    refresh_after: Duration,
-    diagnostics: Arc<Mutex<NetworkDiagnosticsState>>,
+    publisher: SignedPublisher,
     shutdown: CancellationToken,
 ) -> JoinHandle<()> {
+    let SignedPublisher {
+        dht,
+        endpoint,
+        realm_id,
+        configured_relay_urls,
+        ttl,
+        refresh_after,
+        diagnostics,
+    } = publisher;
     tokio::spawn(async move {
         let (ttl, refresh_after) = normalize_signed_timing(ttl, refresh_after);
         let mut sequence = 0u64;
@@ -397,7 +411,7 @@ pub(crate) async fn read_persisted_peers(
     let target = DocumentTarget::RealmConfig { realm_id };
     match storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             txn_id: None,
         })

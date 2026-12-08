@@ -206,15 +206,12 @@ impl Operation for WriteCopyOperation {
         if self.applet.host_node != self.peer || self.applet.host_node == self.local {
             return Err(AppletError::Forbidden);
         }
-        let rows = std::iter::once((
-            APPLETS_KEYSPACE.to_string(),
-            applet_key(self.applet.applet_id),
-        ))
-        .chain(
-            (served_hosts(&self.applet).into_iter())
-                .map(|(host, _)| (APPLET_HOSTS_KEYSPACE.to_string(), host_key(&host))),
-        )
-        .collect();
+        let rows = std::iter::once((APPLETS_KEYSPACE, applet_key(self.applet.applet_id)))
+            .chain(
+                (served_hosts(&self.applet).into_iter())
+                    .map(|(host, _)| (APPLET_HOSTS_KEYSPACE, host_key(&host))),
+            )
+            .collect();
         Ok(Next::Call(IoCall::Read(rows)))
     }
 
@@ -232,7 +229,7 @@ impl Operation for WriteCopyOperation {
                     return Ok(Next::Done(revision));
                 }
                 let deletes = (stale.iter())
-                    .map(|host| (APPLET_HOSTS_KEYSPACE.to_string(), host_key(host)))
+                    .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
                     .collect();
                 self.step = CopyStep::Delete;
                 Ok(Next::Call(IoCall::Delete(deletes)))
@@ -287,7 +284,7 @@ impl Operation for WriteCopyOperation {
                     let reads = self
                         .stale
                         .iter()
-                        .map(|host| (APPLET_HOSTS_KEYSPACE.to_string(), host_key(host)))
+                        .map(|host| (APPLET_HOSTS_KEYSPACE, host_key(host)))
                         .collect();
                     self.writes = writes;
                     self.step = CopyStep::CheckStale;

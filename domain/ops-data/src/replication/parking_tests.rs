@@ -135,7 +135,7 @@ fn job(relationship_id: Ulid) -> BlobJobRecord {
 async fn store(storage: &StorageHandle, job: &BlobJobRecord) -> Vec<u8> {
     let key = blob_job_key(job).unwrap().to_vec();
     let write = StorageEffect::Write {
-        key_space: REPLICATION_JOB_KEYSPACE.to_string(),
+        key_space: REPLICATION_JOB_KEYSPACE,
         key: key.clone().into(),
         value: job.to_bytes().unwrap().into(),
         txn_id: None,
@@ -209,7 +209,7 @@ async fn source(context: &DriverContext, key: BucketKeyRef) -> BackendLocation {
         run(
             &context.storage_handle,
             StorageEffect::Write {
-                key_space: space.to_string(),
+                key_space: space,
                 key: row.into(),
                 value: value.into(),
                 txn_id: None,
@@ -233,7 +233,7 @@ async fn rotated_copy_retries() {
             ..
         }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: BLOB_LOCATIONS_KEYSPACE.to_string(),
+                key_space: BLOB_LOCATIONS_KEYSPACE,
                 key: location.location_key().unwrap().to_bytes().into(),
                 txn_id: None,
             })
@@ -248,7 +248,7 @@ async fn rotated_copy_retries() {
         run(
             storage,
             StorageEffect::Write {
-                key_space: BUCKET_KEY_KEYSPACE.to_string(),
+                key_space: BUCKET_KEY_KEYSPACE,
                 key: old.key().into(),
                 value: old_record.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -316,10 +316,10 @@ async fn parking_fences_rotation() {
     // The parking reads of the key rows join the transaction, so a rotation conflicts.
     let reads = vec![
         (
-            BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+            BUCKET_ENCRYPTION_KEYSPACE,
             record.input.bucket.as_bytes().into(),
         ),
-        (BUCKET_KEY_KEYSPACE.to_string(), old.key().into()),
+        (BUCKET_KEY_KEYSPACE, old.key().into()),
     ];
     let read = StorageEffect::BatchRead {
         reads,
@@ -335,7 +335,7 @@ async fn parking_fences_rotation() {
     run(
         &storage,
         StorageEffect::Write {
-            key_space: REPLICATION_JOB_KEYSPACE.to_string(),
+            key_space: REPLICATION_JOB_KEYSPACE,
             key: row.clone().into(),
             value: parked.to_bytes().unwrap().into(),
             txn_id: Some(txn_id),
@@ -450,7 +450,7 @@ async fn plain_archive_waits() {
         run(
             &storage,
             StorageEffect::Write {
-                key_space: space.to_string(),
+                key_space: space,
                 key: row.into(),
                 value: value.into(),
                 txn_id: None,
@@ -527,12 +527,12 @@ async fn retiring_wait(mode: EncryptionMode) {
         StorageEffect::BatchWrite {
             writes: vec![
                 (
-                    BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                    BUCKET_ENCRYPTION_KEYSPACE,
                     b"source".to_vec().into(),
                     settings.to_bytes().unwrap().into(),
                 ),
                 (
-                    BUCKET_KEY_KEYSPACE.to_string(),
+                    BUCKET_KEY_KEYSPACE,
                     old.key().into(),
                     retiring.to_bytes().unwrap().into(),
                 ),
@@ -577,7 +577,7 @@ async fn retiring_wait(mode: EncryptionMode) {
     assert_eq!(parked.last_error, record.last_error);
     let wait = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: COPY_WAIT_KEYSPACE.to_string(),
+            key_space: COPY_WAIT_KEYSPACE,
             key: wait_row(old, &row).into(),
             txn_id: None,
         })
@@ -675,7 +675,7 @@ async fn retirement_wakes_copy() {
             // transaction.
             let gated = read_tx.is_some()
                 && matches!(&effect, StorageEffect::BatchRead { reads, txn_id: None }
-                    if reads.iter().any(|(space, _)| space == BLOB_LOCATIONS_KEYSPACE));
+                    if reads.iter().any(|(space, _)| *space == BLOB_LOCATIONS_KEYSPACE));
             let Event::Storage(event) = runtime.block_on(direct.send_storage_effect(effect)) else {
                 panic!("expected a storage event");
             };
@@ -727,12 +727,12 @@ async fn retirement_wakes_copy() {
         StorageEffect::BatchWrite {
             writes: vec![
                 (
-                    TRANSITION_KEYSPACE.to_string(),
+                    TRANSITION_KEYSPACE,
                     b"source".to_vec().into(),
                     transition.to_bytes().unwrap().into(),
                 ),
                 (
-                    TRANSITION_QUEUE_KEYSPACE.to_string(),
+                    TRANSITION_QUEUE_KEYSPACE,
                     b"source".to_vec().into(),
                     Vec::new().into(),
                 ),
@@ -806,12 +806,12 @@ async fn retirement_wake_recovers() {
             record.last_error = Some("previous copy failure".to_string());
             let row = blob_job_key(&record).unwrap().to_vec();
             writes.push((
-                REPLICATION_JOB_KEYSPACE.to_string(),
+                REPLICATION_JOB_KEYSPACE,
                 row.clone().into(),
                 record.to_bytes().unwrap().into(),
             ));
             writes.push((
-                COPY_WAIT_KEYSPACE.to_string(),
+                COPY_WAIT_KEYSPACE,
                 wait_row(old, &row).into(),
                 postcard::to_allocvec(&record.relationship_id)
                     .unwrap()
@@ -836,12 +836,12 @@ async fn retirement_wake_recovers() {
         transition.state = TransitionState::Cleanup;
         writes.extend([
             (
-                TRANSITION_KEYSPACE.to_string(),
+                TRANSITION_KEYSPACE,
                 b"source".to_vec().into(),
                 transition.to_bytes().unwrap().into(),
             ),
             (
-                TRANSITION_QUEUE_KEYSPACE.to_string(),
+                TRANSITION_QUEUE_KEYSPACE,
                 b"source".to_vec().into(),
                 Vec::new().into(),
             ),
@@ -870,7 +870,7 @@ async fn retirement_wake_recovers() {
                 if let StorageEffect::Write {
                     key_space, value, ..
                 } = &effect
-                    && key_space == TRANSITION_KEYSPACE
+                    && *key_space == TRANSITION_KEYSPACE
                     && EncryptionTransition::from_bytes(value)
                         .unwrap()
                         .finished_at_ms
@@ -884,7 +884,7 @@ async fn retirement_wake_recovers() {
                     assert_eq!(drain, Some(TaskKey::DrainReplicationQueue));
                 }
                 let wake_scan = matches!(&effect, StorageEffect::Iter { key_space, .. }
-                    if key_space == COPY_WAIT_KEYSPACE);
+                    if *key_space == COPY_WAIT_KEYSPACE);
                 if wake_scan {
                     page += 1;
                 }
@@ -920,7 +920,7 @@ async fn retirement_wake_recovers() {
             value: Some(value), ..
         }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: BUCKET_KEY_KEYSPACE.to_string(),
+                key_space: BUCKET_KEY_KEYSPACE,
                 key: old.key().into(),
                 txn_id: None,
             })
@@ -936,7 +936,7 @@ async fn retirement_wake_recovers() {
             value: Some(value), ..
         }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: TRANSITION_KEYSPACE.to_string(),
+                key_space: TRANSITION_KEYSPACE,
                 key: b"source".to_vec().into(),
                 txn_id: None,
             })
@@ -949,7 +949,7 @@ async fn retirement_wake_recovers() {
         assert_eq!(pending.finished_at_ms, None);
         let queued = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: TRANSITION_QUEUE_KEYSPACE.to_string(),
+                key_space: TRANSITION_QUEUE_KEYSPACE,
                 key: b"source".to_vec().into(),
                 txn_id: None,
             })
@@ -975,7 +975,7 @@ async fn retirement_wake_recovers() {
         ] {
             let event = storage
                 .send_storage_effect(StorageEffect::Read {
-                    key_space: space.to_string(),
+                    key_space: space,
                     key: b"source".to_vec().into(),
                     txn_id: None,
                 })
@@ -1008,7 +1008,7 @@ async fn retirement_wake_recovers() {
         assert!(waits.is_empty());
         let queued = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: TRANSITION_QUEUE_KEYSPACE.to_string(),
+                key_space: TRANSITION_QUEUE_KEYSPACE,
                 key: b"source".to_vec().into(),
                 txn_id: None,
             })
@@ -1021,7 +1021,7 @@ async fn retirement_wake_recovers() {
             value: Some(value), ..
         }) = storage
             .send_storage_effect(StorageEffect::Read {
-                key_space: TRANSITION_KEYSPACE.to_string(),
+                key_space: TRANSITION_KEYSPACE,
                 key: b"source".to_vec().into(),
                 txn_id: None,
             })
@@ -1045,7 +1045,7 @@ async fn read_job(
     txn_id: Option<TxnId>,
 ) -> Result<Option<BlobJobRecord>, BlobQueueError> {
     let read = StorageEffect::Read {
-        key_space: REPLICATION_JOB_KEYSPACE.to_string(),
+        key_space: REPLICATION_JOB_KEYSPACE,
         key: job_key.to_vec().into(),
         txn_id,
     };
@@ -1082,7 +1082,7 @@ mod transitions {
     }
 
     fn delete_wait() -> Result<Next<bool>, BlobQueueError> {
-        let row = (COPY_WAIT_KEYSPACE.to_string(), wait().into());
+        let row = (COPY_WAIT_KEYSPACE, wait().into());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 
@@ -1093,13 +1093,10 @@ mod transitions {
         let parked = parked();
         let mut woken = parked.clone();
         woken.due_at_ms = 7;
-        let read = IoCall::Read(vec![(
-            REPLICATION_JOB_KEYSPACE.to_string(),
-            b"job".to_vec().into(),
-        )]);
+        let read = IoCall::Read(vec![(REPLICATION_JOB_KEYSPACE, b"job".to_vec().into())]);
         assert_eq!(operation.first(), Ok(Next::Call(read)));
         let write = IoCall::Write(vec![(
-            REPLICATION_JOB_KEYSPACE.to_string(),
+            REPLICATION_JOB_KEYSPACE,
             b"job".to_vec().into(),
             woken.to_bytes().unwrap().into(),
         )]);
@@ -1234,8 +1231,8 @@ mod transitions {
             next: None,
         };
         let batch = IoCall::Read(vec![
-            (REPLICATION_JOB_KEYSPACE.to_string(), b"one".to_vec().into()),
-            (REPLICATION_JOB_KEYSPACE.to_string(), b"two".to_vec().into()),
+            (REPLICATION_JOB_KEYSPACE, b"one".to_vec().into()),
+            (REPLICATION_JOB_KEYSPACE, b"two".to_vec().into()),
         ]);
         assert_eq!(operation.next(page), Ok(Next::Call(batch)));
         let jobs = IoResult::Values(vec![Some(parked().to_bytes().unwrap().into()), None]);

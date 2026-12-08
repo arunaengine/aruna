@@ -53,7 +53,7 @@ impl ScanRepairsOperation {
                 Ok(record) => record,
                 Err(error) => {
                     warn!(%error, "Dropping malformed sync mirror repair record");
-                    malformed.push((MIRROR_REPAIR_KEYSPACE.to_string(), key));
+                    malformed.push((MIRROR_REPAIR_KEYSPACE, key));
                     continue;
                 }
             };
@@ -135,7 +135,7 @@ mod tests {
 
     fn page(after: Option<Key>) -> Next<RepairScan> {
         Next::Call(IoCall::Page {
-            space: MIRROR_REPAIR_KEYSPACE.to_string(),
+            space: MIRROR_REPAIR_KEYSPACE,
             prefix: ByteView::from(Vec::new()),
             after,
             limit: REPAIR_PAGE_SIZE,
@@ -187,7 +187,7 @@ mod tests {
         assert_eq!(
             operation.next(page),
             Ok(Next::Call(IoCall::Delete(vec![(
-                MIRROR_REPAIR_KEYSPACE.to_string(),
+                MIRROR_REPAIR_KEYSPACE,
                 bad.0
             )])))
         );

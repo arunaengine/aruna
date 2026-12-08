@@ -33,7 +33,7 @@ use aruna_core::structs::storage::distribution::inventory::{
 use aruna_core::structs::storage::distribution::on_use::{
     Attachment, CACHE_TOTALS_KEY, CacheEntry, CacheTotals, attachment_key,
 };
-use aruna_core::types::{GroupId, Key, Value};
+use aruna_core::types::{GroupId, Key, KeySpace, Value};
 use aruna_core::user::id::UserId;
 use thiserror::Error;
 use tracing::warn;
@@ -108,20 +108,20 @@ fn fault(error: impl std::fmt::Display) -> PurgeError {
     PurgeError(error.to_string())
 }
 
-fn delete_call(rows: Vec<(String, Key)>) -> IoCall {
+fn delete_call(rows: Vec<(&'static str, Key)>) -> IoCall {
     IoCall::Delete(rows)
 }
 
-fn write_call(key_space: &str, key: Vec<u8>, value: Vec<u8>) -> IoCall {
-    IoCall::Write(vec![(key_space.to_string(), key.into(), value.into())])
+fn write_call(key_space: KeySpace, key: Vec<u8>, value: Vec<u8>) -> IoCall {
+    IoCall::Write(vec![(key_space, key.into(), value.into())])
 }
 
 /// The read of one page of the range's rows in `key_space`.
-fn range_page(target: &PurgeTarget, key_space: &str, after: Option<Vec<u8>>) -> IoCall {
+fn range_page(target: &PurgeTarget, key_space: KeySpace, after: Option<Vec<u8>>) -> IoCall {
     let set_id = target.binding.set_id;
     let (lower, upper) = range_interval(set_id, &target.lower, target.upper.as_deref());
     let read = StorageEffect::IterRange {
-        key_space: key_space.to_string(),
+        key_space,
         start: match after {
             Some(after) => IterStart::After(after.into()),
             None => IterStart::At(lower.into()),
@@ -209,7 +209,7 @@ fn index_pruned(result: IoResult) -> Result<(), PurgeError> {
 /// One row, or `None` when absent.
 #[derive(Debug, PartialEq)]
 pub(super) struct ReadRowOperation {
-    pub(super) key_space: String,
+    pub(super) key_space: KeySpace,
     pub(super) key: Vec<u8>,
 }
 
@@ -219,7 +219,7 @@ impl Operation for ReadRowOperation {
 
     fn first(&mut self) -> Result<Next<Option<Value>>, PurgeError> {
         let key = std::mem::take(&mut self.key);
-        Ok(Next::Call(read_row(&self.key_space, key)))
+        Ok(Next::Call(read_row(self.key_space, key)))
     }
 
     fn next(&mut self, result: IoResult) -> Result<Next<Option<Value>>, PurgeError> {
@@ -230,7 +230,7 @@ impl Operation for ReadRowOperation {
 /// Deletes the given rows together.
 #[derive(Debug, PartialEq)]
 pub(super) struct DeleteRowsOperation {
-    pub(super) deletes: Vec<(String, Key)>,
+    pub(super) deletes: Vec<(&'static str, Key)>,
 }
 
 impl Operation for DeleteRowsOperation {
@@ -250,15 +250,15 @@ impl Operation for DeleteRowsOperation {
 /// Deletes every row under `prefix` in bounded batches.
 #[derive(Debug, PartialEq)]
 pub(super) struct ClearPrefixOperation {
-    key_space: String,
+    key_space: KeySpace,
     prefix: Vec<u8>,
     deleting: bool,
 }
 
 impl ClearPrefixOperation {
-    pub(super) fn new(key_space: &str, prefix: Vec<u8>) -> Self {
+    pub(super) fn new(key_space: KeySpace, prefix: Vec<u8>) -> Self {
         Self {
-            key_space: key_space.to_string(),
+            key_space,
             prefix,
             deleting: false,
         }
@@ -267,7 +267,7 @@ impl ClearPrefixOperation {
     fn page(&mut self) -> Next<()> {
         self.deleting = false;
         Next::Call(IoCall::Page {
-            space: self.key_space.clone(),
+            space: self.key_space,
             prefix: self.prefix.clone().into(),
             after: None,
             limit: PAGE_ROWS * 16,
@@ -294,7 +294,7 @@ impl Operation for ClearPrefixOperation {
         }
         self.deleting = true;
         let deletes = (rows.into_iter())
-            .map(|(key, _)| (self.key_space.clone(), key))
+            .map(|(key, _)| (self.key_space, key))
             .collect();
         Ok(Next::Call(delete_call(deletes)))
     }
@@ -373,7 +373,7 @@ impl Operation for DropAttachmentOperation {
         };
         let attachment = Attachment::from_bytes(&stored).map_err(fault)?;
         self.location = Some(attachment.location);
-        let row = (ATTACHMENT_KEYSPACE.to_string(), self.key.clone().into());
+        let row = (ATTACHMENT_KEYSPACE, self.key.clone().into());
         Ok(Next::Call(delete_call(vec![row])))
     }
 }
@@ -401,9 +401,9 @@ impl DropCachedOperation {
         }
     }
 
-    fn entry_key(&self) -> (String, Key) {
+    fn entry_key(&self) -> (&'static str, Key) {
         let key = self.identity.to_vec().into();
-        (CACHE_ENTRY_KEYSPACE.to_string(), key)
+        (CACHE_ENTRY_KEYSPACE, key)
     }
 
     fn plan(&mut self, result: IoResult) -> Result<Next<()>, PurgeError> {
@@ -418,10 +418,7 @@ impl DropCachedOperation {
             .unwrap_or_default();
         totals.bytes = totals.bytes.saturating_sub(entry.size);
         totals.entries = totals.entries.saturating_sub(1);
-        let order = (
-            CACHE_ORDER_KEYSPACE.to_string(),
-            entry.order.to_bytes().to_vec().into(),
-        );
+        let order = (CACHE_ORDER_KEYSPACE, entry.order.to_bytes().to_vec().into());
         let deletes = vec![self.entry_key(), order];
         self.state = CachedState::Delete {
             totals: totals.to_bytes().map_err(fault)?,
@@ -436,10 +433,7 @@ impl Operation for DropCachedOperation {
     type Error = PurgeError;
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
-        let totals = (
-            CACHE_ENTRY_KEYSPACE.to_string(),
-            CACHE_TOTALS_KEY.to_vec().into(),
-        );
+        let totals = (CACHE_ENTRY_KEYSPACE, CACHE_TOTALS_KEY.to_vec().into());
         Ok(Next::Call(IoCall::Read(vec![self.entry_key(), totals])))
     }
 
@@ -476,7 +470,7 @@ struct DebitRowsOperation {
     set_id: Ulid,
     range_id: Ulid,
     group_id: GroupId,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     left: Vec<Vec<u8>>,
     deltas: Vec<(Key, RangeCounters)>,
     state: DebitState,
@@ -493,7 +487,7 @@ enum DebitState {
 }
 
 impl DebitRowsOperation {
-    fn new(target: &PurgeTarget, deletes: Vec<(String, Key)>, left: Vec<Vec<u8>>) -> Self {
+    fn new(target: &PurgeTarget, deletes: Vec<(&'static str, Key)>, left: Vec<Vec<u8>>) -> Self {
         Self {
             now_ms: 0,
             mint: IdMint::default(),
@@ -556,9 +550,9 @@ impl Operation for DebitRowsOperation {
 
     fn first(&mut self) -> Result<Next<()>, PurgeError> {
         let account = account_key(self.set_id, self.range_id).into();
-        let mut reads = vec![(RANGE_ACCOUNT_KEYSPACE.to_string(), account)];
+        let mut reads = vec![(RANGE_ACCOUNT_KEYSPACE, account)];
         let rows = self.left.iter().cloned().map(Key::from);
-        reads.extend(rows.map(|row| (INVENTORY_KEYSPACE.to_string(), row)));
+        reads.extend(rows.map(|row| (INVENTORY_KEYSPACE, row)));
         Ok(Next::Call(IoCall::Read(reads)))
     }
 
@@ -572,7 +566,7 @@ impl Operation for DebitRowsOperation {
                 }
                 self.state = DebitState::Count;
                 Ok(Next::Call(IoCall::AddCounters {
-                    space: RANGE_COUNTER_KEYSPACE.to_string(),
+                    space: RANGE_COUNTER_KEYSPACE,
                     deltas: std::mem::take(&mut self.deltas),
                 }))
             }
@@ -616,7 +610,7 @@ pub(super) struct PurgeKeysOperation {
     rows: Vec<(Vec<u8>, Value)>,
     steps: VecDeque<KeyStep>,
     current: Option<KeyStep>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     left: Vec<Vec<u8>>,
 }
 
@@ -638,7 +632,7 @@ impl PurgeKeysOperation {
             let position = Position::decode(&row).map_err(fault)?;
             if let Entry::Head = position.entry {
                 let feed = head_position(set_id, &position.key).into();
-                self.deletes.push((SEARCH_FEED_KEYSPACE.to_string(), feed));
+                self.deletes.push((SEARCH_FEED_KEYSPACE, feed));
             }
             if let Entry::Version { version_id, .. } = position.entry {
                 self.steps.push_back(KeyStep::Version {
@@ -650,16 +644,13 @@ impl PurgeKeysOperation {
                 if let Some(identity) = entry.identity {
                     self.steps.push_back(KeyStep::Cached(identity));
                     let content = content_key(set_id, &identity, version_id).into();
-                    self.deletes
-                        .push((CONTENT_INDEX_KEYSPACE.to_string(), content));
+                    self.deletes.push((CONTENT_INDEX_KEYSPACE, content));
                 }
                 let index = index_key(set_id, version_id).into();
-                self.deletes
-                    .push((VERSION_INDEX_KEYSPACE.to_string(), index));
+                self.deletes.push((VERSION_INDEX_KEYSPACE, index));
             }
             let inventory = Key::from(row.clone());
-            self.deletes
-                .push((INVENTORY_KEYSPACE.to_string(), inventory));
+            self.deletes.push((INVENTORY_KEYSPACE, inventory));
             self.left.push(row);
         }
         self.steps.push_back(KeyStep::Debit);
@@ -1213,7 +1204,7 @@ impl Operation for DropResumeOperation {
                 step_done(result)?;
                 self.state = ResumeState::Deleted;
                 let key = jobs_key(self.transfer_id).into();
-                let row = (NODE_STATE_KEYSPACE.to_string(), key);
+                let row = (NODE_STATE_KEYSPACE, key);
                 Ok(Next::Call(delete_call(vec![row])))
             }
             ResumeState::Deleted => {
@@ -1263,7 +1254,7 @@ pub(super) struct ClearSetOperation {
     space: &'static str,
     drops: VecDeque<PageDrop>,
     dropping: Option<PageDrop>,
-    deletes: Vec<(String, Key)>,
+    deletes: Vec<(&'static str, Key)>,
     transfers: VecDeque<Ulid>,
 }
 
@@ -1299,9 +1290,9 @@ impl ClearSetOperation {
         self.set_id.to_bytes().to_vec()
     }
 
-    fn cursor_row(&self) -> (String, Key) {
+    fn cursor_row(&self) -> (&'static str, Key) {
         let key = self.key.clone().into();
-        (DISTRIBUTION_PURGE_KEYSPACE.to_string(), key)
+        (DISTRIBUTION_PURGE_KEYSPACE, key)
     }
 
     fn turn(&mut self) -> ClearNext {
@@ -1347,7 +1338,7 @@ impl ClearSetOperation {
             false => PAGE_ROWS * 16,
         };
         let page = IoCall::Page {
-            space: self.space.to_string(),
+            space: self.space,
             prefix: self.prefix().into(),
             after: start.map(Key::from),
             limit,
@@ -1370,7 +1361,7 @@ impl ClearSetOperation {
                 let (_, range_id) = split_key(&row).map_err(fault)?;
                 self.drops.push_back(PageDrop::Index(range_id));
             }
-            self.deletes.push((self.space.to_string(), row));
+            self.deletes.push((self.space, row));
         }
         self.next_drop()
     }
@@ -1396,7 +1387,7 @@ impl ClearSetOperation {
         let mut deletes = vec![self.cursor_row()];
         if !self.keep_fence {
             let fence = self.prefix().into();
-            deletes.push((DISTRIBUTION_FENCE_KEYSPACE.to_string(), fence));
+            deletes.push((DISTRIBUTION_FENCE_KEYSPACE, fence));
         }
         self.call(ClearState::Finished, delete_call(deletes))
     }

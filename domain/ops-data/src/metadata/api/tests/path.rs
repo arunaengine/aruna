@@ -6,6 +6,7 @@ use super::*;
 use crate::metadata::api::path_types::{
     merge_path_views, reduce_path_candidates, select_path_holders,
 };
+use aruna_core::structs::placement::record::PlacementStrategy;
 use aruna_core::structured_id::StructuredId;
 
 #[test]
@@ -200,9 +201,9 @@ fn path_config(
     nodes: u8,
     shard_count: u32,
     replica_count: Option<u32>,
-) -> (RealmConfigDocument, Ulid) {
+) -> (RealmConfigDocument, PlacementStrategy) {
     let mut config = RealmConfigDocument::new(TEST_REALM_ID, Vec::new(), 3);
-    let strategy = aruna_core::structs::placement::record::PlacementStrategy {
+    let strategy = PlacementStrategy {
         strategy_id: Ulid::from_bytes([5u8; 16]),
         name: "metadata-registry".to_string(),
         replica_count,
@@ -218,14 +219,14 @@ fn path_config(
             RealmNodeKind::Server,
         );
     }
-    (config, strategy.strategy_id)
+    (config, strategy)
 }
 
 #[tokio::test]
 async fn shard_counts_match() {
     // The reported replica count per shard is what the merge waits for, so
     // it must equal the holders the selection actually dispatches to.
-    let (config, strategy_id) = path_config(6, 8, Some(2));
+    let (config, strategy) = path_config(6, 8, Some(2));
     let local = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
 
     let (selections, replica_counts) = select_path_holders(
@@ -233,9 +234,7 @@ async fn shard_counts_match() {
         TEST_REALM_ID,
         Ulid::from_parts(0, 1),
         "datasets/lookup",
-        strategy_id,
-        8,
-        Some(2),
+        &strategy,
         local,
     )
     .expect("holder selection succeeds");
@@ -256,7 +255,7 @@ async fn shard_counts_match() {
 async fn everywhere_covers_shards() {
     // An everywhere strategy places every holder on every shard, so each
     // selection must answer for all of them.
-    let (config, strategy_id) = path_config(4, 8, None);
+    let (config, strategy) = path_config(4, 8, None);
     let local = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
 
     let (selections, replica_counts) = select_path_holders(
@@ -264,9 +263,7 @@ async fn everywhere_covers_shards() {
         TEST_REALM_ID,
         Ulid::from_parts(0, 1),
         "datasets/lookup",
-        strategy_id,
-        8,
-        None,
+        &strategy,
         local,
     )
     .expect("holder selection succeeds");
@@ -282,7 +279,7 @@ async fn everywhere_covers_shards() {
 async fn capped_shard_rejected() {
     // More shard holders than the fan-out cap leaves shards with nobody to
     // ask; the lookup must fail instead of resolving from the rest.
-    let (config, strategy_id) = path_config(200, 64, Some(1));
+    let (config, strategy) = path_config(200, 64, Some(1));
     let local = iroh::SecretKey::from_bytes(&[1u8; 32]).public();
 
     let result = select_path_holders(
@@ -290,9 +287,7 @@ async fn capped_shard_rejected() {
         TEST_REALM_ID,
         Ulid::from_parts(0, 1),
         "datasets/lookup",
-        strategy_id,
-        64,
-        Some(1),
+        &strategy,
         local,
     );
 

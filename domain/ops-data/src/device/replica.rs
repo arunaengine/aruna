@@ -183,7 +183,7 @@ pub fn replica_key(document_id: Ulid) -> Key {
 
 pub fn replica_read(document_id: Ulid) -> StorageEffect {
     StorageEffect::Read {
-        key_space: DEVICE_REPLICA_KEYSPACE.to_string(),
+        key_space: DEVICE_REPLICA_KEYSPACE,
         key: replica_key(document_id),
         txn_id: None,
     }
@@ -199,9 +199,11 @@ pub fn read_answer(event: &Event) -> Option<ReplicaRecord> {
     }
 }
 
-pub fn replica_entry(replica: &ReplicaRecord) -> Result<(String, Key, Value), ConversionError> {
+pub fn replica_entry(
+    replica: &ReplicaRecord,
+) -> Result<(&'static str, Key, Value), ConversionError> {
     Ok((
-        DEVICE_REPLICA_KEYSPACE.to_string(),
+        DEVICE_REPLICA_KEYSPACE,
         replica_key(replica.document_id),
         ByteView::from(replica.to_bytes()?),
     ))
@@ -274,10 +276,7 @@ impl Operation for DeselectDocumentOperation {
             return Err(SelectionError::PendingEdits);
         }
         self.replica = Some(replica);
-        let row = (
-            DEVICE_REPLICA_KEYSPACE.to_string(),
-            replica_key(self.document_id),
-        );
+        let row = (DEVICE_REPLICA_KEYSPACE, replica_key(self.document_id));
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }
@@ -333,9 +332,9 @@ pub enum ReplicaScanError {
     Io(#[from] IoError),
 }
 
-fn scan_page(key_space: &str, after: Option<Key>) -> IoCall {
+fn scan_page(key_space: &'static str, after: Option<Key>) -> IoCall {
     IoCall::Page {
-        space: key_space.to_string(),
+        space: key_space,
         prefix: Key::from(Vec::new()),
         after,
         limit: REPLICA_PAGE_SIZE,
@@ -614,7 +613,7 @@ mod pure_tests {
         let id = held.document_id;
         let mut deselect = DeselectDocumentOperation::new(id);
         assert_eq!(deselect.first(), Ok(Next::Call(read_call(id))));
-        let delete = IoCall::Delete(vec![(DEVICE_REPLICA_KEYSPACE.to_string(), replica_key(id))]);
+        let delete = IoCall::Delete(vec![(DEVICE_REPLICA_KEYSPACE, replica_key(id))]);
         assert_eq!(deselect.next(stored(Some(&held))), Ok(Next::Call(delete)));
         let unselected = ReplicaRecord {
             selected: false,

@@ -188,7 +188,7 @@ pub(crate) async fn read_graph_jobs(
 ) -> Vec<GraphPruneRecord> {
     match storage
         .send_storage_effect(StorageEffect::Iter {
-            key_space: PRUNE_JOB_KEYSPACE.to_string(),
+            key_space: PRUNE_JOB_KEYSPACE,
             prefix: None,
             start: None,
             limit: 16,
@@ -248,7 +248,7 @@ pub(crate) async fn write_realm_config(
     let bytes = config.to_bytes(&actor).expect("config serializes");
     match storage
         .send_storage_effect(StorageEffect::Write {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: ByteView::from(realm_id.as_bytes().to_vec()),
             value: ByteView::from(bytes),
             txn_id: None,

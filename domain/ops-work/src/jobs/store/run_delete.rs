@@ -84,7 +84,7 @@ impl DeleteRunOperation {
                 self.step = DeleteStep::Listed;
                 let listed =
                     owner_index_key(record.created_by, record.created_at_ms, record.job_id);
-                IoCall::Read(vec![(JOB_INDEX_KEYSPACE.to_string(), listed)])
+                IoCall::Read(vec![(JOB_INDEX_KEYSPACE, listed)])
             }
         };
         self.record = Some(record);
@@ -108,9 +108,7 @@ impl DeleteRunOperation {
 
     fn entries(&mut self, result: IoResult) -> DeleteNext {
         let rows = self.entries.take(result)?;
-        let rows = rows
-            .into_iter()
-            .map(|(key, _)| (JOB_ENTRY_KEYSPACE.to_string(), key));
+        let rows = rows.into_iter().map(|(key, _)| (JOB_ENTRY_KEYSPACE, key));
         self.deletes.extend(rows);
         if !self.entries.done() {
             return Ok(Next::Call(self.entries.call()));
@@ -131,7 +129,7 @@ impl DeleteRunOperation {
         let (writes, mut deletes) = index_deltas(record, &hidden)
             .map_err(|error| JobMutationError::Storage(error.to_string()))?;
         let listed = owner_index_key(record.created_by, record.created_at_ms, record.job_id);
-        deletes.push((JOB_INDEX_KEYSPACE.to_string(), listed));
+        deletes.push((JOB_INDEX_KEYSPACE, listed));
         self.deletes = deletes;
         self.step = DeleteStep::Hide;
         Ok(Next::Call(IoCall::Write(writes)))

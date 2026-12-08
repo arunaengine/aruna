@@ -162,7 +162,7 @@ async fn scoped_state(
             .get_ctx()
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: key_space.to_string(),
+                key_space,
                 key: key.into(),
                 value: value.into(),
                 txn_id: None,
@@ -320,7 +320,7 @@ async fn access_rows(state: &ServerState) -> Vec<(byteview::ByteView, byteview::
         .get_ctx()
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: USER_ACCESS_KEYSPACE.to_string(),
+            key_space: USER_ACCESS_KEYSPACE,
             prefix: None,
             start: None,
             limit: 16,

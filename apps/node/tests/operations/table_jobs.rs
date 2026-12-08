@@ -102,7 +102,7 @@ async fn feed_rows(fixture: &Fixture) -> Vec<(aruna_core::types::Key, aruna_core
     use aruna_core::events::{Event, StorageEvent};
     use aruna_core::keyspaces::SEARCH_FEED_KEYSPACE;
     let read = StorageEffect::Iter {
-        key_space: SEARCH_FEED_KEYSPACE.to_string(),
+        key_space: SEARCH_FEED_KEYSPACE,
         prefix: None,
         start: None,
         limit: 1,
@@ -230,7 +230,7 @@ async fn record_pages_resume() {
 
     // One version per key: a page committed twice would add versions, not objects.
     let read = StorageEffect::Read {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         key: usage_bucket_key(&fixture.spec.bucket).into(),
         txn_id: None,
     };
@@ -503,18 +503,18 @@ async fn searched_set(ctx: &JobContext, spec: &StagingJobSpec) -> (Ulid, Ulid) {
     let txn_id = handle.begin_write().await;
     let effects = [
         StorageEffect::Write {
-            key_space: S3_BUCKET_KEYSPACE.to_string(),
+            key_space: S3_BUCKET_KEYSPACE,
             key: spec.bucket.as_bytes().to_vec().into(),
             value: bucket.to_bytes().unwrap().into(),
             txn_id: Some(txn_id),
         },
         StorageEffect::AddCounters {
-            key_space: RANGE_COUNTER_KEYSPACE.to_string(),
+            key_space: RANGE_COUNTER_KEYSPACE,
             deltas: vec![(sample_count_key(set_id, range_id).into(), full)],
             txn_id,
         },
         StorageEffect::Write {
-            key_space: KEY_SAMPLE_KEYSPACE.to_string(),
+            key_space: KEY_SAMPLE_KEYSPACE,
             key: largest.row_key(set_id, range_id).into(),
             value: Vec::new().into(),
             txn_id: Some(txn_id),

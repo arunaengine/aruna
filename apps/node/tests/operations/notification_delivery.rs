@@ -454,7 +454,7 @@ async fn outbox_records(node: &TestNode) -> Vec<NotificationOutboxRecord> {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: NOTIFICATION_OUTBOX_KEYSPACE.to_string(),
+            key_space: NOTIFICATION_OUTBOX_KEYSPACE,
             prefix: None,
             start: None,
             limit: 1024,

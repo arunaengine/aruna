@@ -178,7 +178,7 @@ impl AbortUploadOperation {
         };
         self.state = AbortUploadState::ReadUploadParts;
         Ok(Next::Call(IoCall::Page {
-            space: UPLOAD_PART_KEYSPACE.to_string(),
+            space: UPLOAD_PART_KEYSPACE,
             prefix: prefix.into(),
             after: None,
             limit: 10_000,
@@ -298,7 +298,7 @@ impl Operation for MarkAborting {
         validate_upload(&record, &self.input.bucket, &self.input.key, self.check)?;
         record.status = MultipartUploadStatus::Aborting;
         let row = (
-            UPLOAD_KEYSPACE.to_string(),
+            UPLOAD_KEYSPACE,
             self.input.upload_key().into(),
             record.to_bytes()?.into(),
         );
@@ -408,7 +408,7 @@ impl DeleteRecords {
                 location: part.location.clone(),
             };
             writes.push((
-                BLOB_CLEANUP_KEYSPACE.to_string(),
+                BLOB_CLEANUP_KEYSPACE,
                 self.ids.mint(self.now_ms).to_bytes().to_vec().into(),
                 work.to_bytes()?.into(),
             ));
@@ -491,7 +491,7 @@ impl Operation for ResetUpload {
         let mut record = MultipartUpload::from_bytes(value.as_ref())?;
         record.status = MultipartUploadStatus::Open;
         let row = (
-            UPLOAD_KEYSPACE.to_string(),
+            UPLOAD_KEYSPACE,
             self.input.upload_key().into(),
             record.to_bytes()?.into(),
         );
@@ -745,14 +745,14 @@ mod pure_tests {
         let upload_key = input().upload_key();
         for keyspace in [UPLOAD_KEYSPACE, aruna_core::keyspaces::ABE_PENDING_KEYSPACE] {
             assert!(deletes.iter().any(|(key_space, key)| {
-                key_space == keyspace && key.as_ref() == upload_key.as_slice()
+                *key_space == keyspace && key.as_ref() == upload_key.as_slice()
             }));
         }
         let part_key = MultipartPartKey::new(input().upload_id, 1)
             .to_bytes()
             .unwrap();
         assert!(deletes.iter().any(|(key_space, key)| {
-            key_space == UPLOAD_PART_KEYSPACE && key.as_ref() == part_key.as_slice()
+            *key_space == UPLOAD_PART_KEYSPACE && key.as_ref() == part_key.as_slice()
         }));
     }
 

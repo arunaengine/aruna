@@ -44,7 +44,6 @@ use tracing::{debug, error};
 use ulid::Ulid;
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn get_object(
     adapter: &ArunaS3Service,
     req: S3Request<GetObjectInput>,
@@ -264,7 +263,6 @@ pub(super) async fn get_object(
 }
 
 #[tracing::instrument(err, skip(adapter, req))]
-#[allow(clippy::blocks_in_conditions)]
 pub(super) async fn get_object_attributes(
     adapter: &ArunaS3Service,
     req: S3Request<GetObjectAttributesInput>,

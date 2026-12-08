@@ -1394,7 +1394,7 @@ mod tests {
             .driver_ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: access.access_key.as_bytes().into(),
                 value: access.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1409,7 +1409,7 @@ mod tests {
             .driver_ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: S3_SESSION_KEYSPACE.to_string(),
+                key_space: S3_SESSION_KEYSPACE,
                 key: session.access_key.as_bytes().into(),
                 value: session.to_bytes().unwrap().into(),
                 txn_id: None,
@@ -1439,7 +1439,7 @@ mod tests {
             .driver_ctx
             .storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: target.storage_keyspace().to_string(),
+                key_space: target.storage_keyspace(),
                 key: target.storage_key(),
                 value: config.to_bytes(&actor).unwrap().into(),
                 txn_id: None,
@@ -1557,7 +1557,7 @@ mod tests {
             attributes: [(DEACTIVATED_ATTRIBUTE.to_string(), "admin".to_string())].into(),
         };
         let write = StorageEffect::Write {
-            key_space: USER_KEYSPACE.to_string(),
+            key_space: USER_KEYSPACE,
             key: owner.to_bytes().into(),
             value: postcard::to_allocvec(&user).unwrap().into(),
             txn_id: None,

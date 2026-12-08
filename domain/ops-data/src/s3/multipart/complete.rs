@@ -519,8 +519,8 @@ impl CompleteUploadOperation {
     /// guard as given; each receipt key then records the version id in that transaction.
     pub fn with_fence(
         mut self,
-        guards: Vec<(String, Key, Option<Value>)>,
-        receipts: Vec<(String, Key)>,
+        guards: Vec<(&'static str, Key, Option<Value>)>,
+        receipts: Vec<(&'static str, Key)>,
     ) -> Self {
         self.row_fence = Some(RowFence::new(guards, receipts));
         self
@@ -759,7 +759,7 @@ impl CompleteUploadOperation {
     pub(super) fn receipt_rows(
         &self,
         result: &CompleteUploadResult,
-    ) -> Result<Vec<(String, Key, Value)>, CompleteUploadError> {
+    ) -> Result<Vec<(&'static str, Key, Value)>, CompleteUploadError> {
         let digest = self
             .digest
             .ok_or(CompleteUploadError::CompleteUploadFailed)?;
@@ -776,12 +776,8 @@ impl CompleteUploadOperation {
         let key = self.receipt_key()?;
         let due = receipt_expiry_key(receipt.expires_at_ms, &key);
         Ok(vec![
-            (UPLOAD_RECEIPT_KEYSPACE.to_string(), key, value),
-            (
-                RECEIPT_EXPIRY_KEYSPACE.to_string(),
-                due.into(),
-                Vec::new().into(),
-            ),
+            (UPLOAD_RECEIPT_KEYSPACE, key, value),
+            (RECEIPT_EXPIRY_KEYSPACE, due.into(), Vec::new().into()),
         ])
     }
 
@@ -833,7 +829,7 @@ impl CompleteUploadOperation {
     fn read_parts(&mut self, after: Option<Key>) -> Turn {
         let prefix = MultipartPartKey::prefix(self.input.upload_id)?;
         let page = IoCall::Page {
-            space: UPLOAD_PART_KEYSPACE.to_string(),
+            space: UPLOAD_PART_KEYSPACE,
             prefix: prefix.into(),
             after,
             limit: PART_PAGE,
@@ -1484,7 +1480,7 @@ impl Operation for CompleteUploadOperation {
             match work.to_bytes() {
                 Ok(value) => {
                     let key = cleanup_key(&work, self.ids.mint(self.now_ms));
-                    let row = (BLOB_CLEANUP_KEYSPACE.to_string(), key, value.into());
+                    let row = (BLOB_CLEANUP_KEYSPACE, key, value.into());
                     calls.push(IoCall::Write(vec![row]));
                 }
                 Err(error) => warn!(%error, "A multipart cleanup row could not be encoded"),
@@ -1585,7 +1581,7 @@ impl MarkCompleting {
         record.status = MultipartUploadStatus::Completing;
         record.completing_since_ms = Some(self.input.now_ms);
         let row = (
-            UPLOAD_KEYSPACE.to_string(),
+            UPLOAD_KEYSPACE,
             self.upload_key(),
             record.to_bytes()?.into(),
         );
@@ -1600,11 +1596,8 @@ impl Operation for MarkCompleting {
 
     fn first(&mut self) -> Result<Next<Marked>, CompleteUploadError> {
         let reads = vec![
-            (
-                PURGE_FENCE_KEYSPACE.to_string(),
-                fence_key(&self.input.bucket),
-            ),
-            (UPLOAD_KEYSPACE.to_string(), self.upload_key()),
+            (PURGE_FENCE_KEYSPACE, fence_key(&self.input.bucket)),
+            (UPLOAD_KEYSPACE, self.upload_key()),
         ];
         Ok(Next::Call(IoCall::Read(reads)))
     }
@@ -1642,8 +1635,8 @@ impl Operation for KeepUploadTarget {
         let upload = self.upload_id.to_bytes().to_vec().into();
         let cleanup = self.location.ulid.to_bytes().to_vec().into();
         Ok(Next::Call(IoCall::Read(vec![
-            (UPLOAD_KEYSPACE.to_string(), upload),
-            (BLOB_CLEANUP_KEYSPACE.to_string(), cleanup),
+            (UPLOAD_KEYSPACE, upload),
+            (BLOB_CLEANUP_KEYSPACE, cleanup),
         ])))
     }
 
@@ -1681,11 +1674,7 @@ impl Operation for KeepUploadTarget {
             },
         };
         let key = cleanup_key(&work, self.location.ulid);
-        let row = (
-            BLOB_CLEANUP_KEYSPACE.to_string(),
-            key,
-            work.to_bytes()?.into(),
-        );
+        let row = (BLOB_CLEANUP_KEYSPACE, key, work.to_bytes()?.into());
         self.written = true;
         Ok(Next::Call(IoCall::Write(vec![row])))
     }
@@ -1734,7 +1723,7 @@ impl ReopenUpload {
         record.status = MultipartUploadStatus::Open;
         record.completing_since_ms = None;
         let row = (
-            UPLOAD_KEYSPACE.to_string(),
+            UPLOAD_KEYSPACE,
             self.upload_key(),
             record.to_bytes()?.into(),
         );
@@ -1751,10 +1740,10 @@ impl ReopenUpload {
         };
         let mut reads = vec![
             (
-                BUCKET_ENCRYPTION_KEYSPACE.to_string(),
+                BUCKET_ENCRYPTION_KEYSPACE,
                 self.input.bucket.as_bytes().to_vec().into(),
             ),
-            (ABE_PENDING_KEYSPACE.to_string(), self.upload_key()),
+            (ABE_PENDING_KEYSPACE, self.upload_key()),
         ];
         reads.extend(abe_reads(plan.key));
         self.step = ReopenStep::RecheckPending;
@@ -1777,7 +1766,7 @@ impl ReopenUpload {
 
     fn delete_pending(&mut self) -> Reopened {
         self.step = ReopenStep::DeletePending;
-        let row = (ABE_PENDING_KEYSPACE.to_string(), self.upload_key());
+        let row = (ABE_PENDING_KEYSPACE, self.upload_key());
         Ok(Next::Call(IoCall::Delete(vec![row])))
     }
 }

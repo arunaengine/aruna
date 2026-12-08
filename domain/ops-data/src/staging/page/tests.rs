@@ -56,7 +56,6 @@ fn connector() -> SourceConnector {
         SourceConnectorKind::S3,
         HashMap::from([("bucket".to_string(), "public".to_string())]),
         SystemTime::UNIX_EPOCH,
-        SystemTime::UNIX_EPOCH,
         Default::default(),
     )
 }
@@ -316,7 +315,7 @@ fn after_usage(operation: &mut PageImportOperation) -> (PageImportResult, Vec<Io
 fn rows_in(writes: &[(KeySpace, Key, Value)], key_space: &str) -> usize {
     writes
         .iter()
-        .filter(|(space, ..)| space == key_space)
+        .filter(|(space, ..)| *space == key_space)
         .count()
 }
 
@@ -399,7 +398,7 @@ fn origin_marks_source() {
     let writes = run_to_writes(&mut operation, vec![None], None);
 
     let (_, _, value) = (writes.iter())
-        .find(|(space, ..)| space == BLOB_VERSIONS_KEYSPACE)
+        .find(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE)
         .unwrap();
     let version = BlobVersion::from_bytes(value).unwrap();
     assert_eq!(version.origin, Some(VersionOrigin::Source { job_id }));
@@ -471,7 +470,7 @@ fn prepared_rows_checked() {
     let versions = |writes: &[(KeySpace, Key, Value)]| -> Vec<Key> {
         let rows = writes
             .iter()
-            .filter(|(space, ..)| space == BLOB_VERSIONS_KEYSPACE);
+            .filter(|(space, ..)| *space == BLOB_VERSIONS_KEYSPACE);
         rows.map(|(_, key, _)| key.clone()).collect()
     };
     // Every version is minted anew, none taken from the stale preparation.
@@ -772,7 +771,7 @@ async fn bare_size_unchanged() {
     let kept = run(later_page(&connector)).await.unwrap();
     assert_eq!((kept.registered, kept.unchanged), (0, 1));
     let write = StorageEffect::Write {
-        key_space: SOURCE_INDEX_KEYSPACE.to_string(),
+        key_space: SOURCE_INDEX_KEYSPACE,
         key: source_connector_key(group_id, moved.connector_id),
         value: moved.to_bytes().unwrap().into(),
         txn_id: None,
@@ -828,7 +827,7 @@ async fn replay_charges_once() {
     }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: usage_group_key(group_id).into(),
             txn_id: None,
         })
@@ -841,7 +840,7 @@ async fn replay_charges_once() {
     let Event::Storage(StorageEvent::IterResult { values, .. }) = context
         .storage_handle
         .send_storage_effect(StorageEffect::Iter {
-            key_space: CONNECTOR_REFERENCE_KEYSPACE.to_string(),
+            key_space: CONNECTOR_REFERENCE_KEYSPACE,
             prefix: Some(ByteView::from(connector.connector_id.to_bytes().to_vec())),
             start: None::<IterStart>,
             limit: 10,
@@ -912,7 +911,7 @@ async fn page_maintains_inventory() {
     .await;
     bound.distribution = Some(crate::distribution::test_record::binding(&snapshot, 1, 5));
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"shared".to_vec().into(),
         value: bound.to_bytes().unwrap().into(),
         txn_id: None,
@@ -991,7 +990,7 @@ async fn page_needs_coordinator() {
     .await;
     bound.distribution = Some(binding(&snapshot, 1, 5));
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"shared".to_vec().into(),
         value: bound.to_bytes().unwrap().into(),
         txn_id: None,
@@ -1027,7 +1026,7 @@ async fn keyspace_bytes(
     let mut sizes = HashMap::new();
     for key_space in aruna_core::keyspaces::KEYSPACE_CATALOG {
         let iter = StorageEffect::Iter {
-            key_space: key_space.to_string(),
+            key_space,
             prefix: None,
             start: None,
             limit: 1_000_000,
@@ -1133,7 +1132,7 @@ async fn distributed_sizes_measured() {
     .await;
     bound.distribution = Some(crate::distribution::test_record::binding(&snapshot, 1, 5));
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"shared".to_vec().into(),
         value: bound.to_bytes().unwrap().into(),
         txn_id: None,
@@ -1270,7 +1269,7 @@ async fn page_exchanges_measured() {
     .await;
     bound.distribution = Some(crate::distribution::test_record::binding(&snapshot, 1, 5));
     let write = StorageEffect::Write {
-        key_space: S3_BUCKET_KEYSPACE.to_string(),
+        key_space: S3_BUCKET_KEYSPACE,
         key: b"shared".to_vec().into(),
         value: bound.to_bytes().unwrap().into(),
         txn_id: None,
@@ -1324,7 +1323,6 @@ fn mirror_connector_rechecked() {
         "mirror".to_string(),
         SourceConnectorKind::S3,
         HashMap::from([("bucket".to_string(), "mirror".to_string())]),
-        SystemTime::UNIX_EPOCH,
         SystemTime::UNIX_EPOCH,
         Default::default(),
     );

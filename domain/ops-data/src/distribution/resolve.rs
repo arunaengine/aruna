@@ -230,7 +230,7 @@ impl ScanSetsOperation {
 
     fn page(&self) -> IoCall {
         IoCall::Page {
-            space: DISTRIBUTION_KEYSPACE.to_string(),
+            space: DISTRIBUTION_KEYSPACE,
             prefix: Key::from(Vec::new()),
             after: self.after.clone(),
             limit: SET_PAGE,
@@ -714,7 +714,7 @@ impl Operation for ContentVersionsOperation {
 
     fn first(&mut self) -> Result<Next<ContentPage>, ResolveError> {
         Ok(Next::Call(IoCall::Page {
-            space: CONTENT_INDEX_KEYSPACE.to_string(),
+            space: CONTENT_INDEX_KEYSPACE,
             prefix: content_prefix(self.set_id, &self.identity).into(),
             after: None,
             limit: self.limit.saturating_add(1),

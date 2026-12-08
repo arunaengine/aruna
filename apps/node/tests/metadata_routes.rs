@@ -362,7 +362,7 @@ async fn missing_config_fails() {
     let deleted = context
         .storage_handle
         .send_storage_effect(StorageEffect::Delete {
-            key_space: REALM_CONFIG_KEYSPACE.to_string(),
+            key_space: REALM_CONFIG_KEYSPACE,
             key: (*test.coordinator.state.get_realm_id().as_bytes()).into(),
             txn_id: None,
         })

@@ -93,12 +93,12 @@ impl CreateRelationshipOperation {
             return Err(SyncRelationshipError::RolledBack);
         }
         let outgoing = (
-            RELATIONSHIP_OUT_KEYSPACE.to_string(),
+            RELATIONSHIP_OUT_KEYSPACE,
             storage_key(SyncRelationshipDirection::Outgoing, &self.relationship)?,
             ByteView::from(self.relationship.to_bytes()?),
         );
         self.phase = Phase::Writing;
-        let claim = (MIRROR_REPAIR_KEYSPACE.to_string(), key, value);
+        let claim = (MIRROR_REPAIR_KEYSPACE, key, value);
         Ok(Next::Call(IoCall::Write(vec![claim, outgoing])))
     }
 }
@@ -215,11 +215,11 @@ mod tests {
         let (key, value) = row(&subject());
         let writes = vec![
             (
-                MIRROR_REPAIR_KEYSPACE.to_string(),
+                MIRROR_REPAIR_KEYSPACE,
                 repair_key(&subject()),
                 staged(SyncMirrorIntent::Reconcile),
             ),
-            (RELATIONSHIP_OUT_KEYSPACE.to_string(), key, value),
+            (RELATIONSHIP_OUT_KEYSPACE, key, value),
         ];
         assert_eq!(
             operation.next(values(Some(staged(SyncMirrorIntent::Reconcile)))),

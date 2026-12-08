@@ -229,7 +229,7 @@ async fn rejects_foreign_peer() {
     let target = DocumentTarget::RealmConfig { realm_id };
     storage
         .send_storage_effect(aruna_core::effects::StorageEffect::Write {
-            key_space: target.storage_keyspace().to_string(),
+            key_space: target.storage_keyspace(),
             key: target.storage_key(),
             value: config.to_bytes(&actor).unwrap().into(),
             txn_id: None,

@@ -38,7 +38,7 @@ async fn commit_delta(handle: &StorageHandle, key: &[u8], delta: UsageDelta) {
     let txn_id = start_write_transaction(handle).await;
     let event = handle
         .send_storage_effect(StorageEffect::AddUsage {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             deltas: vec![(ByteView::from(key), delta)],
             buckets: vec![(ByteView::from(BUCKET), BucketDelta::default())],
             txn_id,
@@ -54,7 +54,7 @@ async fn commit_delta(handle: &StorageHandle, key: &[u8], delta: UsageDelta) {
 async fn read(handle: &StorageHandle, key: &[u8], txn_id: Option<TxnId>) -> Option<ByteView> {
     let event = handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             key: ByteView::from(key),
             txn_id,
         })
@@ -66,9 +66,7 @@ async fn read(handle: &StorageHandle, key: &[u8], txn_id: Option<TxnId>) -> Opti
 }
 
 async fn begin(handle: &StorageHandle) -> TxnId {
-    let effect = StorageEffect::BeginUsageRebuild {
-        key_space: SPACE.to_string(),
-    };
+    let effect = StorageEffect::BeginUsageRebuild { key_space: SPACE };
     match handle.send_storage_effect(effect).await {
         Event::Storage(StorageEvent::TransactionStarted { txn_id }) => txn_id,
         other => panic!("rebuild did not begin: {other:?}"),
@@ -76,9 +74,7 @@ async fn begin(handle: &StorageHandle) -> TxnId {
 }
 
 async fn finish(handle: &StorageHandle) -> Event {
-    let effect = StorageEffect::FinishUsageRebuild {
-        key_space: SPACE.to_string(),
-    };
+    let effect = StorageEffect::FinishUsageRebuild { key_space: SPACE };
     handle.send_storage_effect(effect).await
 }
 
@@ -136,7 +132,7 @@ async fn finish_replaces_rows() {
     let page = start_write_transaction(&handle).await;
     handle
         .send_storage_effect(StorageEffect::AddUsage {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             deltas: vec![(ByteView::from(usage_shadow_key(GROUP)), objects(2))],
             buckets: vec![(
                 ByteView::from(usage_shadow_key(BUCKET)),
@@ -216,7 +212,7 @@ async fn finish_marks_shares() {
     let rebuilt = ByteView::from(usage_shadow_key(&usage_group_key(kept)));
     handle
         .send_storage_effect(StorageEffect::AddUsage {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             deltas: vec![(rebuilt, objects(1))],
             buckets: Vec::new(),
             txn_id: page,
@@ -234,7 +230,7 @@ async fn finish_marks_shares() {
     for group in [kept, gone] {
         let marker = handle
             .send_storage_effect(StorageEffect::Read {
-                key_space: NODE_STATS_KEYSPACE.to_string(),
+                key_space: NODE_STATS_KEYSPACE,
                 key: ByteView::from(dirty_share_key(group)),
                 txn_id: None,
             })
@@ -262,7 +258,7 @@ async fn begin_clears_leftovers() {
         (USAGE_REBUILD_KEY.to_vec(), Vec::new()),
     ] {
         let write = StorageEffect::Write {
-            key_space: SPACE.to_string(),
+            key_space: SPACE,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,
@@ -286,7 +282,7 @@ async fn begin_clears_leftovers() {
 
 async fn write_row(handle: &StorageHandle, key: &[u8], value: &[u8], txn_id: Option<TxnId>) {
     let write = StorageEffect::Write {
-        key_space: SOURCE.to_string(),
+        key_space: SOURCE,
         key: ByteView::from(key),
         value: ByteView::from(value),
         txn_id,
@@ -304,7 +300,7 @@ async fn source_page(handle: &StorageHandle, view: TxnId) -> Vec<(Vec<u8>, Vec<u
     loop {
         // One row per page, so pages end inside the rows the view lays over the snapshot.
         let iter = StorageEffect::Iter {
-            key_space: SOURCE.to_string(),
+            key_space: SOURCE,
             prefix: None,
             start: start.take(),
             limit: 1,
@@ -346,7 +342,7 @@ async fn resume_reads_start() {
     let txn_id = start_write_transaction(&handle).await;
     write_row(&handle, b"c", b"c1", Some(txn_id)).await;
     let delete = StorageEffect::Delete {
-        key_space: SOURCE.to_string(),
+        key_space: SOURCE,
         key: ByteView::from(&b"b"[..]),
         txn_id: Some(txn_id),
     };
@@ -374,8 +370,8 @@ async fn resume_reads_start() {
     );
     assert_eq!(source_page(&handle, view).await, start);
     let reads = vec![
-        (SOURCE.to_string(), ByteView::from(&b"b"[..])),
-        (SOURCE.to_string(), ByteView::from(&b"c"[..])),
+        (SOURCE, ByteView::from(&b"b"[..])),
+        (SOURCE, ByteView::from(&b"c"[..])),
     ];
     let event = handle
         .send_storage_effect(StorageEffect::BatchRead {

@@ -444,15 +444,9 @@ impl PermissionRulesOperation {
 /// group document when the path names a group.
 pub fn rule_reads(path: &str) -> Result<Vec<(KeySpace, Key)>, AuthorizationError> {
     let (realm, group) = PermissionRulesOperation::parse_path(path)?;
-    let mut reads = vec![(
-        AUTH_KEYSPACE.to_string(),
-        Key::from(realm.as_bytes().to_vec()),
-    )];
+    let mut reads = vec![(AUTH_KEYSPACE, Key::from(realm.as_bytes().to_vec()))];
     if let Some(group) = group {
-        reads.push((
-            AUTH_KEYSPACE.to_string(),
-            Key::from(group.to_bytes().to_vec()),
-        ));
+        reads.push((AUTH_KEYSPACE, Key::from(group.to_bytes().to_vec())));
     }
     Ok(reads)
 }
@@ -973,7 +967,7 @@ mod pure_tests {
         assert!(matches!(
             operation.first(),
             Ok(Next::Call(IoCall::Read(reads)))
-                if reads.len() == 2 && reads.iter().all(|(space, _)| space == AUTH_KEYSPACE)
+                if reads.len() == 2 && reads.iter().all(|(space, _)| *space == AUTH_KEYSPACE)
         ));
         let realm = RealmAuthorizationDocument::default_realm_doc(realm_id);
         let group = GroupAuthorizationDocument::default_group_doc(

@@ -52,14 +52,8 @@ pub enum ExpectedNode {
 /// The registration and subject rows of a copy check, in this order.
 pub fn copy_check_call(copy_key: &ManagedCopyKey) -> Result<IoCall, ManagedCopyError> {
     Ok(IoCall::Read(vec![
-        (
-            MANAGED_COPY_KEYSPACE.to_string(),
-            copy_key.to_bytes()?.into(),
-        ),
-        (
-            NODE_SUBJECT_KEYSPACE.to_string(),
-            Key::from(NODE_SUBJECT_KEY.to_vec()),
-        ),
+        (MANAGED_COPY_KEYSPACE, copy_key.to_bytes()?.into()),
+        (NODE_SUBJECT_KEYSPACE, Key::from(NODE_SUBJECT_KEY.to_vec())),
     ]))
 }
 
@@ -391,7 +385,7 @@ impl VersionLookup {
             return self.finish();
         };
         let scan = IoCall::Page {
-            space: OBJECT_METADATA_KEYSPACE.to_string(),
+            space: OBJECT_METADATA_KEYSPACE,
             prefix: MultipartObjectKey::part_prefix(version_id)?.into(),
             after: None,
             limit: PART_SCAN_LIMIT,

@@ -131,7 +131,7 @@ impl<H: Handle> IdentityStore<H> {
             PersistedNodeIdentity::Management { .. } | PersistedNodeIdentity::User { .. } => state,
         };
         let delete = StorageEffect::Delete {
-            key_space: NODE_STATE_KEYSPACE.to_string(),
+            key_space: NODE_STATE_KEYSPACE,
             key: ByteView::from(PROMOTED_KEY_ROW),
             txn_id: None,
         };
@@ -145,11 +145,11 @@ impl<H: Handle> IdentityStore<H> {
 
 async fn read_row(
     storage: &impl Handle,
-    key_space: &str,
+    key_space: &'static str,
     key: &[u8],
 ) -> Result<Option<ByteView>, IdentityError> {
     let read = StorageEffect::Read {
-        key_space: key_space.to_string(),
+        key_space,
         key: ByteView::from(key),
         txn_id: None,
     };
@@ -254,7 +254,7 @@ pub(crate) async fn load_node_state(
 ) -> Result<Option<PersistedNodeState>, IdentityError> {
     match storage
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: NODE_STATE_KEYSPACE.to_string(),
+            key_space: NODE_STATE_KEYSPACE,
             key: ByteView::from(NODE_STATE_KEY),
             txn_id: None,
         }))
@@ -278,7 +278,7 @@ pub(crate) async fn persist_node_state(
     let value = postcard::to_allocvec(node_state).map_err(ConversionError::from)?;
     match storage
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: NODE_STATE_KEYSPACE.to_string(),
+            key_space: NODE_STATE_KEYSPACE,
             key: ByteView::from(NODE_STATE_KEY),
             value: ByteView::from(value),
             txn_id: None,
@@ -424,7 +424,7 @@ mod tests {
         let storage = MemoryStorage::open();
         storage
             .send_effect(Effect::Storage(aruna_core::effects::StorageEffect::Write {
-                key_space: NODE_STATE_KEYSPACE.to_string(),
+                key_space: NODE_STATE_KEYSPACE,
                 key: b"node_state".to_vec().into(),
                 value: b"not-postcard".to_vec().into(),
                 txn_id: None,
@@ -453,9 +453,14 @@ mod tests {
         );
     }
 
-    async fn write_row(storage: &StorageHandle, key_space: &str, key: &[u8], value: Vec<u8>) {
+    async fn write_row(
+        storage: &StorageHandle,
+        key_space: &'static str,
+        key: &[u8],
+        value: Vec<u8>,
+    ) {
         let write = StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: ByteView::from(key),
             value: ByteView::from(value),
             txn_id: None,

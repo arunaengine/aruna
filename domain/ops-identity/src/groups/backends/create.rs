@@ -300,7 +300,7 @@ mod pure_tests {
         assert_eq!(
             writes
                 .iter()
-                .map(|(key_space, ..)| key_space.as_str())
+                .map(|(key_space, ..)| *key_space)
                 .collect::<Vec<_>>(),
             [STORAGE_BACKEND_KEYSPACE, BACKEND_INDEX_KEYSPACE]
         );

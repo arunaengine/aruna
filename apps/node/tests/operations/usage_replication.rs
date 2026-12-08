@@ -277,7 +277,7 @@ async fn write_usage_stat(node: &TestNode, key: Vec<u8>, counters: UsageCounters
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: key.into(),
             value: counters.to_bytes().unwrap().into(),
             txn_id: None,
@@ -306,7 +306,7 @@ async fn bootstrap_usage_genesis(
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Write {
-            key_space: NODE_STATS_KEYSPACE.to_string(),
+            key_space: NODE_STATS_KEYSPACE,
             key: snapshot_key.clone().into(),
             value: snapshot.to_bytes()?.into(),
             txn_id: None,
@@ -350,7 +350,7 @@ async fn read_node_stats(node: &TestNode, key: Vec<u8>) -> Option<Vec<u8>> {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Read {
-            key_space: aruna_core::keyspaces::NODE_STATS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::NODE_STATS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         }))
@@ -366,7 +366,7 @@ async fn iter_usage_stats(node: &TestNode) -> Vec<UsageCounters> {
         .context
         .storage_handle
         .send_effect(Effect::Storage(StorageEffect::Iter {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             prefix: None,
             start: None,
             limit: 4096,

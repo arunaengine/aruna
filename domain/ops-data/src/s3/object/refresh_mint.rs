@@ -129,12 +129,9 @@ impl MintSuccessorOperation {
     fn read_rows(&mut self) -> MintTurn {
         let bucket = ByteView::from(self.refresh.bucket.as_bytes().to_vec());
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), self.head_key()?.into()),
-            (S3_BUCKET_KEYSPACE.to_string(), bucket),
-            (
-                PURGE_FENCE_KEYSPACE.to_string(),
-                fence_key(&self.refresh.bucket),
-            ),
+            (BLOB_HEAD_KEYSPACE, self.head_key()?.into()),
+            (S3_BUCKET_KEYSPACE, bucket),
+            (PURGE_FENCE_KEYSPACE, fence_key(&self.refresh.bucket)),
             crate::s3::watch_entry(&self.refresh.bucket, &self.refresh.key)?,
         ];
         self.state = MintState::ReadRows;
@@ -216,12 +213,12 @@ impl MintSuccessorOperation {
         });
         let mut writes = vec![
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 version_key.to_bytes()?.into(),
                 successor.to_bytes()?.into(),
             ),
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 self.head_key()?.into(),
                 next.to_bytes()?.into(),
             ),

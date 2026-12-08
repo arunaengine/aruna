@@ -144,12 +144,12 @@ pub fn memory_context() -> DriverContext {
 /// Writes one value outside a transaction; panics on any other answer.
 pub async fn write_value(
     storage: &StorageHandle,
-    key_space: &str,
+    key_space: &'static str,
     key: impl Into<ByteView>,
     value: impl Into<ByteView>,
 ) {
     let write = StorageEffect::Write {
-        key_space: key_space.to_string(),
+        key_space,
         key: key.into(),
         value: value.into(),
         txn_id: None,
@@ -161,7 +161,10 @@ pub async fn write_value(
 }
 
 /// Writes `writes` in one batch outside a transaction; panics on any other answer.
-pub async fn write_entries(storage: &StorageHandle, writes: Vec<(String, ByteView, ByteView)>) {
+pub async fn write_entries(
+    storage: &StorageHandle,
+    writes: Vec<(&'static str, ByteView, ByteView)>,
+) {
     match storage
         .send_storage_effect(StorageEffect::BatchWrite {
             writes,
@@ -175,10 +178,14 @@ pub async fn write_entries(storage: &StorageHandle, writes: Vec<(String, ByteVie
 }
 
 /// The stored value of `key`; panics on any answer but a read result.
-pub async fn read_value(storage: &StorageHandle, keyspace: &str, key: Vec<u8>) -> Option<ByteView> {
+pub async fn read_value(
+    storage: &StorageHandle,
+    keyspace: &'static str,
+    key: Vec<u8>,
+) -> Option<ByteView> {
     let Event::Storage(StorageEvent::ReadResult { value, .. }) = storage
         .send_storage_effect(StorageEffect::Read {
-            key_space: keyspace.to_string(),
+            key_space: keyspace,
             key: key.into(),
             txn_id: None,
         })
@@ -192,7 +199,7 @@ pub async fn read_value(storage: &StorageHandle, keyspace: &str, key: Vec<u8>) -
 /// All stored rows under `prefix` in `keyspace`; panics on any answer but an iter result.
 pub async fn scan_prefix(
     storage: &StorageHandle,
-    keyspace: &str,
+    keyspace: &'static str,
     prefix: &[u8],
 ) -> Vec<(ByteView, ByteView)> {
     let mut rows = Vec::new();
@@ -203,7 +210,7 @@ pub async fn scan_prefix(
             next_start_after,
         }) = storage
             .send_storage_effect(StorageEffect::Iter {
-                key_space: keyspace.to_string(),
+                key_space: keyspace,
                 prefix: (!prefix.is_empty()).then(|| prefix.to_vec().into()),
                 start: after.map(aruna_core::effects::IterStart::After),
                 limit: 256,
@@ -317,7 +324,7 @@ pub async fn seed_bucket(
     let _ = context
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::S3_BUCKET_KEYSPACE,
             key: bucket.as_bytes().to_vec().into(),
             value: info.to_bytes().unwrap().into(),
             txn_id: None,
@@ -391,7 +398,7 @@ pub async fn seed_open_access(
     ];
     let writes = rows
         .into_iter()
-        .map(|(space, key, value)| (space.to_string(), key.into(), value.unwrap().into()))
+        .map(|(space, key, value)| (space, key.into(), value.unwrap().into()))
         .collect();
     let effect = StorageEffect::BatchWrite {
         writes,

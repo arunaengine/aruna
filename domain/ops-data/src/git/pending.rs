@@ -36,11 +36,11 @@ pub fn entry(
     document_id: Ulid,
     sequence: Ulid,
     merge: &PendingMerge,
-) -> Result<(String, byteview::ByteView, byteview::ByteView), GitError> {
+) -> Result<(&'static str, byteview::ByteView, byteview::ByteView), GitError> {
     let mut key = document_id.to_bytes().to_vec();
     key.extend_from_slice(&sequence.to_bytes());
     let value = postcard::to_allocvec(merge).map_err(|_| GitError::Invalid)?;
-    Ok((PENDING.into(), key.into(), value.into()))
+    Ok((PENDING, key.into(), value.into()))
 }
 
 /// What the pending call of applying a document's merges answers.

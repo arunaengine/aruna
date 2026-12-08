@@ -589,7 +589,7 @@ async fn restore_usage_timer(
 ) {
     let has_markers = match storage
         .send_storage_effect(aruna_core::effects::StorageEffect::Iter {
-            key_space: aruna_core::keyspaces::NODE_STATS_KEYSPACE.to_string(),
+            key_space: aruna_core::keyspaces::NODE_STATS_KEYSPACE,
             prefix: Some(Key::from(
                 aruna_core::structs::storage::usage::DIRTY_PREFIX.to_vec(),
             )),
@@ -771,7 +771,7 @@ mod stop_tests {
             .expect("timer persists");
         let before = read_timer(&storage, &key).await.expect("reads");
         let reads_timers = |effect: &StorageEffect| match effect {
-            StorageEffect::Read { key_space, .. } => key_space == TASK_TIMER_KEYSPACE,
+            StorageEffect::Read { key_space, .. } => *key_space == TASK_TIMER_KEYSPACE,
             _ => false,
         };
         let unreadable = aruna_test_harness::metadata::refusing_when(storage.clone(), reads_timers);

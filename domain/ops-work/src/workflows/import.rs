@@ -956,20 +956,16 @@ pub(crate) fn version_write_rows(
     };
     let rows = vec![
         (
-            WORKFLOW_KEYSPACE.into(),
+            WORKFLOW_KEYSPACE,
             workflow_key(workflow_id),
             record.to_bytes()?.into(),
         ),
         (
-            WORKFLOW_VERSION_KEYSPACE.into(),
+            WORKFLOW_VERSION_KEYSPACE,
             key.clone(),
             row.to_bytes()?.into(),
         ),
-        (
-            WORKFLOW_SOURCE_KEYSPACE.into(),
-            key,
-            files.to_bytes()?.into(),
-        ),
+        (WORKFLOW_SOURCE_KEYSPACE, key, files.to_bytes()?.into()),
     ];
     Ok((created, rows))
 }

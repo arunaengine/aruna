@@ -97,7 +97,7 @@ mod test {
 
         let _ = storage_handle
             .send_storage_effect(StorageEffect::Write {
-                key_space: USER_ACCESS_KEYSPACE.to_string(),
+                key_space: USER_ACCESS_KEYSPACE,
                 key: access_key_id.as_bytes().into(),
                 value: user_access.to_bytes().unwrap().into(),
                 txn_id: None,

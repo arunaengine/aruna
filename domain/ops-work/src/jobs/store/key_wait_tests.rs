@@ -64,7 +64,7 @@ async fn claimed_job(context: &DriverContext, seed: u8) -> (JobId, Ulid) {
     (job_id, claimed.claim.unwrap().claim_token)
 }
 
-async fn rows(context: &DriverContext, key_space: &str) -> Vec<Key> {
+async fn rows(context: &DriverContext, key_space: &'static str) -> Vec<Key> {
     let (values, _) = iter_prefix_page(&context.storage_handle, key_space, None, None, 64, None)
         .await
         .unwrap();
@@ -312,7 +312,7 @@ fn parks_then_wakes() {
         panic!("a claimed job parks");
     };
     assert_eq!(parked.state, JobState::AwaitingKey);
-    let list = (KEY_WAIT_KEYSPACE.to_string(), job_wait_key(job_id).to_vec());
+    let list = (KEY_WAIT_KEYSPACE, job_wait_key(job_id).to_vec());
     assert!(rows.contains_key(&list));
 
     let one = SatisfyWaitOperation::new(job_id, first.key, 4_000);
@@ -320,7 +320,7 @@ fn parks_then_wakes() {
     let last = SatisfyWaitOperation::new(job_id, second.key, 5_000);
     assert_eq!(run_in_memory(last, &mut rows), Ok(true));
     assert!(!rows.contains_key(&list));
-    let job = (JOB_KEYSPACE.to_string(), job_record_key(job_id).to_vec());
+    let job = (JOB_KEYSPACE, job_record_key(job_id).to_vec());
     let woken = JobRecord::from_bytes(&rows[&job]).expect("job row");
     assert_eq!((woken.state, woken.due_at_ms), (JobState::Queued, 5_000));
 }

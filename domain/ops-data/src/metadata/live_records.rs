@@ -170,17 +170,17 @@ impl Operation for LiveRecordOperation {
 }
 
 /// The graph and the document lifecycle key of every record, in record order.
-fn lifecycle_reads(records: &[MetadataRegistryRecord]) -> Vec<(String, Key)> {
+fn lifecycle_reads(records: &[MetadataRegistryRecord]) -> Vec<(&'static str, Key)> {
     records
         .iter()
         .flat_map(|record| {
             [
                 (
-                    GRAPH_LIFECYCLE_KEYSPACE.to_string(),
+                    GRAPH_LIFECYCLE_KEYSPACE,
                     graph_lifecycle_key(&record.graph_iri),
                 ),
                 (
-                    DOCUMENT_LIFECYCLE_KEYSPACE.to_string(),
+                    DOCUMENT_LIFECYCLE_KEYSPACE,
                     document_lifecycle_key(record.document_id),
                 ),
             ]

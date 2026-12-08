@@ -64,11 +64,11 @@ fn location(blob_size: u64) -> BackendLocation {
     }
 }
 
-async fn write(ctx: &DriverContext, key_space: &str, key: Vec<u8>, value: Vec<u8>) {
+async fn write(ctx: &DriverContext, key_space: &'static str, key: Vec<u8>, value: Vec<u8>) {
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Write {
-            key_space: key_space.to_string(),
+            key_space,
             key: key.into(),
             value: value.into(),
             txn_id: None,
@@ -84,7 +84,7 @@ async fn read<T>(ctx: &DriverContext, key: Vec<u8>, decode: fn(&[u8]) -> T) -> O
     let event = ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: USAGE_STATS_KEYSPACE.to_string(),
+            key_space: USAGE_STATS_KEYSPACE,
             key: key.into(),
             txn_id: None,
         })
@@ -271,11 +271,10 @@ fn note(watch: &mut Watch, effect: &StorageEffect) {
         }
         | StorageEffect::Iter {
             key_space, txn_id, ..
-        } if *txn_id == watch.view => vec![key_space.as_str()],
-        StorageEffect::BatchRead { reads, txn_id } if *txn_id == watch.view => reads
-            .iter()
-            .map(|(key_space, _)| key_space.as_str())
-            .collect(),
+        } if *txn_id == watch.view => vec![key_space],
+        StorageEffect::BatchRead { reads, txn_id } if *txn_id == watch.view => {
+            reads.iter().map(|(key_space, _)| *key_space).collect()
+        }
         _ => Vec::new(),
     };
     let kept =
@@ -288,7 +287,7 @@ fn note(watch: &mut Watch, effect: &StorageEffect) {
         start,
         ..
     } = effect
-        && key_space == BLOB_VERSIONS_KEYSPACE
+        && *key_space == BLOB_VERSIONS_KEYSPACE
     {
         watch.prefixes.push(prefix.clone());
         watch.starts.push(start.is_some());
@@ -335,7 +334,7 @@ async fn commit_live(
         panic!("no write transaction");
     };
     let add = StorageEffect::AddUsage {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         deltas,
         buckets,
         txn_id,
@@ -539,12 +538,12 @@ async fn commit_versions(
         let pointer = CurrentVersionPointer::new(version_key.version_id);
         let head = BlobHeadKey::new(bucket, key).to_bytes().unwrap();
         writes.push((
-            BLOB_VERSIONS_KEYSPACE.to_string(),
+            BLOB_VERSIONS_KEYSPACE,
             Key::from(version_key.to_bytes().unwrap()),
             Key::from(version.to_bytes().unwrap()),
         ));
         writes.push((
-            BLOB_HEAD_KEYSPACE.to_string(),
+            BLOB_HEAD_KEYSPACE,
             Key::from(head),
             Key::from(pointer.to_bytes().unwrap()),
         ));
@@ -556,7 +555,7 @@ async fn commit_versions(
     storage.send_storage_effect(write).await;
     let (deltas, buckets) = live;
     let add = StorageEffect::AddUsage {
-        key_space: USAGE_STATS_KEYSPACE.to_string(),
+        key_space: USAGE_STATS_KEYSPACE,
         deltas,
         buckets,
         txn_id,

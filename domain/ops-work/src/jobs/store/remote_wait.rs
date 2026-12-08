@@ -88,10 +88,7 @@ impl WaitRowOperation {
     pub fn acknowledge(waiter: NodeId, job_id: JobId, key: BucketKeyRef) -> Self {
         let row = delivery_key(waiter, job_id, key);
         Self {
-            call: Some(Ok(IoCall::Delete(vec![(
-                KEY_WAIT_KEYSPACE.to_string(),
-                row,
-            )]))),
+            call: Some(Ok(IoCall::Delete(vec![(KEY_WAIT_KEYSPACE, row)]))),
         }
     }
 }
@@ -158,9 +155,9 @@ impl QueueWakesOperation {
             });
             if let Some((waiter, job_id)) = parsed {
                 let owed = delivery_key(waiter, job_id, self.key);
-                writes.push((KEY_WAIT_KEYSPACE.to_string(), owed, value.clone()));
+                writes.push((KEY_WAIT_KEYSPACE, owed, value.clone()));
             }
-            deletes.push((KEY_WAIT_KEYSPACE.to_string(), row.clone()));
+            deletes.push((KEY_WAIT_KEYSPACE, row.clone()));
         }
         (writes, deletes)
     }
@@ -172,7 +169,7 @@ impl Operation for QueueWakesOperation {
 
     fn first(&mut self) -> Result<Next<bool>, JobMutationError> {
         Ok(Next::Call(IoCall::Page {
-            space: KEY_WAIT_KEYSPACE.to_string(),
+            space: KEY_WAIT_KEYSPACE,
             prefix: self.prefix(),
             after: None,
             limit: WAKE_PAGE,
@@ -230,7 +227,7 @@ impl Operation for OwedWakesOperation {
 
     fn first(&mut self) -> Result<Next<OwedPage>, JobMutationError> {
         Ok(Next::Call(IoCall::Page {
-            space: KEY_WAIT_KEYSPACE.to_string(),
+            space: KEY_WAIT_KEYSPACE,
             prefix: ByteView::from(vec![DELIVERY_PREFIX]),
             after: self.start_after.take(),
             limit: WAKE_PAGE,

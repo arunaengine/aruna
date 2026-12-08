@@ -24,7 +24,7 @@ use super::worker::{FjallStorage, Store, iterate_page};
 const REBUILD_PAGE: usize = 1024;
 
 /// The usage keyspace whose rebuild was begun before the last stop and saved its progress.
-pub(super) fn running_rebuild(store: &Store) -> HashSet<String> {
+pub(super) fn running_rebuild(store: &Store) -> HashSet<&'static str> {
     let marker = store
         .existing_keyspace(USAGE_STATS_KEYSPACE)
         .ok()
@@ -33,7 +33,7 @@ pub(super) fn running_rebuild(store: &Store) -> HashSet<String> {
         .flatten();
     marker
         .filter(|value| RebuildProgress::from_bytes(value.as_ref()).is_ok())
-        .map(|_| USAGE_STATS_KEYSPACE.to_string())
+        .map(|_| USAGE_STATS_KEYSPACE)
         .into_iter()
         .collect()
 }
@@ -67,7 +67,7 @@ pub(super) fn shadow_row(
 /// Adds each usage change of a rebuilding keyspace in `shadow` to its rebuild row, so both
 /// land in the same commit.
 pub(super) fn shadow_copies(
-    shadow: &HashSet<String>,
+    shadow: &HashSet<&'static str>,
     pending: &mut PendingChanges,
 ) -> Result<(), StorageError> {
     if shadow.is_empty() {
@@ -82,7 +82,7 @@ pub(super) fn shadow_copies(
         })
         .map(|((key_space, key), change)| {
             let shadow = ByteView::from(usage_shadow_key(key));
-            ((key_space.clone(), shadow), *change)
+            ((*key_space, shadow), *change)
         })
         .collect();
     for (row, change) in copies {
@@ -160,14 +160,14 @@ impl FjallStorage {
     /// Answers a view that reads source rows as the rebuild began. A rebuild already running,
     /// also one begun before a restart, resumes with its rows and kept values.
     #[tracing::instrument(name = "storage.begin_usage_rebuild", level = "debug", skip(self))]
-    pub(super) fn begin_usage_rebuild(&mut self, key_space: String) -> StorageEvent {
+    pub(super) fn begin_usage_rebuild(&mut self, key_space: &'static str) -> StorageEvent {
         if !self.usage_shadow.contains(&key_space) {
             let cleared = self.clear_preimages();
-            if let Err(error) = cleared.and_then(|()| self.clear_rebuild_rows(&key_space)) {
+            if let Err(error) = cleared.and_then(|()| self.clear_rebuild_rows(key_space)) {
                 return StorageEvent::Error { error };
             }
             // No commit can land between turning shadowing on and taking the snapshot.
-            self.usage_shadow.insert(key_space.clone());
+            self.usage_shadow.insert(key_space);
         }
         let started = self.start_transaction(true);
         if let StorageEvent::TransactionStarted { txn_id } = &started {
@@ -208,13 +208,13 @@ impl FjallStorage {
     }
 
     #[tracing::instrument(name = "storage.finish_usage_rebuild", level = "debug", skip(self))]
-    pub(super) fn finish_usage_rebuild(&mut self, key_space: String) -> StorageEvent {
+    pub(super) fn finish_usage_rebuild(&mut self, key_space: &'static str) -> StorageEvent {
         if !self.usage_shadow.contains(&key_space) {
             return StorageEvent::Error {
                 error: StorageError::WriteError("no usage rebuild is running".to_string()),
             };
         }
-        match self.replace_counter_rows(&key_space) {
+        match self.replace_counter_rows(key_space) {
             Ok(entries) => {
                 self.usage_shadow.remove(&key_space);
                 // A fresh rebuild clears what is left.
@@ -230,8 +230,8 @@ impl FjallStorage {
     /// Replaces every live counter row by its rebuild row in one commit.
     fn replace_counter_rows(
         &mut self,
-        key_space: &str,
-    ) -> Result<Vec<(String, ByteView)>, StorageError> {
+        key_space: &'static str,
+    ) -> Result<Vec<(&'static str, ByteView)>, StorageError> {
         let keyspace = self.store.resolve_keyspace(key_space)?;
         let snapshot = self.store.db.read_tx();
         let mut tx = self.buffered_write_tx()?;
@@ -252,7 +252,7 @@ impl FjallStorage {
                 groups.extend(swap.group);
                 if let Some((live, live_value)) = swap.live {
                     tx.insert(keyspace.clone(), live.clone(), live_value);
-                    entries.push((key_space.to_string(), live));
+                    entries.push((key_space, live));
                 }
                 if swap.remove {
                     tx.remove(keyspace.clone(), key);

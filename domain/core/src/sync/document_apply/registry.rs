@@ -228,7 +228,7 @@ impl RowPlan for PidMappingPlan {
         let target = persistent_id_target(merged.target);
         let change = persistent_id_change(&merged, placement);
         let mut writes = vec![(
-            ID_MAPPING_KEYSPACE.to_string(),
+            ID_MAPPING_KEYSPACE,
             ByteView::from(persistent_id_key(merged.target)),
             Value::from(merged.to_bytes().map_err(invalid)?),
         )];
@@ -274,7 +274,7 @@ impl RowPlan for PolicyDocumentPlan {
         let target = placement_policy_target(merged.policy_id());
         let change = placement_policy_change(&merged, placement);
         let mut writes = vec![(
-            target.storage_keyspace().to_string(),
+            target.storage_keyspace(),
             target.storage_key(),
             Value::from(merged.to_bytes().map_err(invalid)?),
         )];
@@ -506,7 +506,7 @@ fn sidecar_repairs(rows: &mut PlanRows, record: &MetadataRegistryRecord) -> Step
     let entries = registry_write_entries(record).map_err(invalid)?;
     let mut repairs = Vec::new();
     for (space, key, value) in entries.into_iter().skip(1) {
-        if rows.read(&space, key.clone())?.as_ref() != Some(&value) {
+        if rows.read(space, key.clone())?.as_ref() != Some(&value) {
             repairs.push((space, key, value));
         }
     }

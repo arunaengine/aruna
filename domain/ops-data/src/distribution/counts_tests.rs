@@ -135,7 +135,7 @@ async fn reads_deleting_record() {
 
 fn page(after: Option<Key>) -> Next<SetCounts> {
     Next::Call(IoCall::Page {
-        space: DISTRIBUTION_KEYSPACE.to_string(),
+        space: DISTRIBUTION_KEYSPACE,
         prefix: Key::from(Vec::new()),
         after,
         limit: PAGE,

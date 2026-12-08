@@ -933,7 +933,7 @@ impl GetObjectOperation {
             .filter_map(|(slot, _)| binding?.source_at(*slot)?.connector_id)
             .map(|id| {
                 let key = source_connector_key(group_id, id);
-                (SOURCE_INDEX_KEYSPACE.to_string(), key)
+                (SOURCE_INDEX_KEYSPACE, key)
             })
             .collect();
         if reads.is_empty() {
@@ -1863,7 +1863,7 @@ impl AdvanceReference {
         }
         let key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
         let reads = vec![
-            (BLOB_HEAD_KEYSPACE.to_string(), key.into()),
+            (BLOB_HEAD_KEYSPACE, key.into()),
             crate::s3::watch_entry(&self.input.bucket, &self.input.key)?,
         ];
         self.read(AdvanceStep::ReadHead, IoCall::Read(reads))
@@ -1955,12 +1955,12 @@ impl AdvanceReference {
         let head_key = BlobHeadKey::new(&self.input.bucket, &self.input.key).to_bytes()?;
         let mut writes = vec![
             (
-                BLOB_VERSIONS_KEYSPACE.to_string(),
+                BLOB_VERSIONS_KEYSPACE,
                 successor_key.to_bytes()?.into(),
                 successor.to_bytes()?.into(),
             ),
             (
-                BLOB_HEAD_KEYSPACE.to_string(),
+                BLOB_HEAD_KEYSPACE,
                 head_key.into(),
                 next_pointer.to_bytes()?.into(),
             ),

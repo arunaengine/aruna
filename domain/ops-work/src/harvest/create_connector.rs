@@ -204,17 +204,17 @@ impl Operation for CreateConnectorOperation {
             &self.input.secret_config,
         )?;
         let now = SystemTime::UNIX_EPOCH + Duration::from_millis(self.now_ms);
-        let connector = RepositoryConnector::new(
-            self.ids.mint(self.now_ms),
-            self.input.group_id,
-            self.input.name.clone(),
-            self.input.kind,
-            self.input.endpoint.clone(),
-            self.input.public_config.clone(),
-            now,
-            now,
-            self.input.created_by,
-        );
+        let connector = RepositoryConnector {
+            connector_id: self.ids.mint(self.now_ms),
+            group_id: self.input.group_id,
+            name: self.input.name.clone(),
+            kind: self.input.kind,
+            endpoint: self.input.endpoint.clone(),
+            public_config: self.input.public_config.clone(),
+            created_at: now,
+            updated_at: now,
+            created_by: self.input.created_by,
+        };
         let secret = SourceConnectorSecret::new(
             connector.connector_id,
             self.input.secret_config.clone(),

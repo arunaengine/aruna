@@ -331,7 +331,7 @@ pub async fn put_state<T: Serialize>(
     context: &DriverContext,
     job_id: JobId,
     token: Ulid,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     row: &T,
 ) -> Result<(), JobMutationError> {
@@ -415,7 +415,7 @@ pub async fn read_run_link(
 
 pub async fn read_state<T: DeserializeOwned + Send + std::fmt::Debug + 'static>(
     context: &DriverContext,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     _label: &str,
 ) -> Result<Option<T>, String> {
@@ -588,7 +588,10 @@ pub async fn wake_key_waits(
 }
 
 /// Submits an execution job served by this context's node, at the current time.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper spelling out each field of the submission it builds"
+)]
 pub async fn submit_execution_job(
     context: &DriverContext,
     spec: aruna_core::structs::execution::job::input::ExecutionSpec,

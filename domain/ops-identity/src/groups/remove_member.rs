@@ -260,7 +260,7 @@ impl MemberRemoval {
             stale_conflict_deletes(previous_reducer_state.as_ref(), Some(&reducer_state));
         let mut writes = vec![
             (
-                AUTH_KEYSPACE.to_string(),
+                AUTH_KEYSPACE,
                 auth_doc.group_id.to_bytes().into(),
                 auth_doc.to_bytes(&self.input.actor)?.into(),
             ),
@@ -596,11 +596,11 @@ pub mod test {
             Ok(Next::Call(IoCall::Write(writes))) => {
                 let auth_write = writes
                     .iter()
-                    .find(|(keyspace, _, _)| keyspace == AUTH_KEYSPACE)
+                    .find(|(keyspace, _, _)| *keyspace == AUTH_KEYSPACE)
                     .expect("auth doc write is included");
                 let outbox_records: Vec<DocumentOutboxRecord> = writes
                     .iter()
-                    .filter(|(keyspace, _, _)| keyspace == SYNC_OUTBOX_KEYSPACE)
+                    .filter(|(keyspace, _, _)| *keyspace == SYNC_OUTBOX_KEYSPACE)
                     .map(|(_, _, value)| postcard::from_bytes(value.as_ref()).unwrap())
                     .collect();
                 (

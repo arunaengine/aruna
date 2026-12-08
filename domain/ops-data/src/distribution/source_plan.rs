@@ -103,7 +103,7 @@ impl KeepPlanOperation {
         }
     }
 
-    fn read(&mut self, state: PlanState, key_space: &str, key: Vec<u8>) -> PlanNext {
+    fn read(&mut self, state: PlanState, key_space: &'static str, key: Vec<u8>) -> PlanNext {
         self.state = state;
         Ok(Next::Call(read_row(key_space, key)))
     }

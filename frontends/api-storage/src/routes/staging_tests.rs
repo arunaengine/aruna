@@ -862,13 +862,13 @@ async fn setup_state() -> TestState {
 
 async fn read_doc(
     driver_ctx: &Arc<DriverContext>,
-    key_space: &str,
+    key_space: &'static str,
     key: byteview::ByteView,
 ) -> Option<byteview::ByteView> {
     let event = driver_ctx
         .storage_handle
         .send_storage_effect(StorageEffect::Read {
-            key_space: key_space.to_string(),
+            key_space,
             key,
             txn_id: None,
         })

@@ -731,7 +731,7 @@ mod tests {
         match context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Read {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: ByteView::from(realm_id.as_bytes().to_vec()),
                 txn_id: None,
             }))
@@ -835,7 +835,7 @@ mod tests {
         match context
             .storage_handle
             .send_effect(Effect::Storage(StorageEffect::Write {
-                key_space: REALM_CONFIG_KEYSPACE.to_string(),
+                key_space: REALM_CONFIG_KEYSPACE,
                 key: ByteView::from(realm_id.as_bytes().to_vec()),
                 value: ByteView::from(
                     config

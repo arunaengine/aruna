@@ -89,7 +89,7 @@ impl<Q: DrainQueue> DrainOperation<Q> {
     fn read_page(&mut self) -> Draining {
         let (space, limit) = self.queue.page();
         let page = IoCall::Page {
-            space: space.to_string(),
+            space,
             prefix: Key::from(Vec::new()),
             after: self.cursor.take(),
             limit,

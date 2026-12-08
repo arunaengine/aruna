@@ -985,7 +985,7 @@ pub fn persist_output_record(
     envelope: Vec<u8>,
 ) -> StoreCall<()> {
     let write = vec![(
-        OUTPUT_RECORD_KEYSPACE.to_string(),
+        OUTPUT_RECORD_KEYSPACE,
         ByteView::from(attempt_control_key(job_id, control.attempt_epoch)),
         ByteView::from(envelope),
     )];
@@ -1156,17 +1156,12 @@ fn encoded<T: Serialize>(row: &T) -> Result<Value, JobMutationError> {
 pub fn put_state<T: Serialize>(
     job_id: JobId,
     token: Ulid,
-    key_space: &str,
+    key_space: &'static str,
     key: Key,
     row: &T,
 ) -> StoreCall<()> {
     match encoded(row) {
-        Ok(value) => put_job_rows(
-            job_id,
-            token,
-            vec![(key_space.to_string(), key, value)],
-            Vec::new(),
-        ),
+        Ok(value) => put_job_rows(job_id, token, vec![(key_space, key, value)], Vec::new()),
         Err(error) => StoreCall::refused(error),
     }
 }
@@ -1181,11 +1176,7 @@ pub fn put_purge_checkpoint(
         Ok(value) => put_job_rows(
             job_id,
             token,
-            vec![(
-                PURGE_CHECKPOINT_KEYSPACE.to_string(),
-                key,
-                ByteView::from(value),
-            )],
+            vec![(PURGE_CHECKPOINT_KEYSPACE, key, ByteView::from(value))],
             Vec::new(),
         ),
         Err(error) => StoreCall::refused(JobMutationError::Storage(error.to_string())),
