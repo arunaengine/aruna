@@ -197,7 +197,7 @@ impl WriteReplicaOperation {
     /// frames of this transfer staged.
     fn stored_rows(&self, rows: &mut PlanRows) -> Result<StoredRows, CatalogError> {
         let (run_id, peer) = (self.run.run_id, self.peer);
-        let run = read_row(rows, WORKFLOW_RUN_KEYSPACE, run_key(run_id))?
+        let run = known_row(rows, WORKFLOW_RUN_KEYSPACE, run_key(run_id))?
             .map(|value| WorkflowRunRecord::from_bytes(&value))
             .transpose()?;
         if let Some(old) = &run
@@ -210,19 +210,20 @@ impl WriteReplicaOperation {
         let ver_key = version_key(self.run.workflow_id, self.run.version);
         let mut stored = StoredRows {
             run,
-            workflow: read_row(rows, WORKFLOW_KEYSPACE, workflow_key(self.run.workflow_id))?,
-            version: read_row(rows, WORKFLOW_VERSION_KEYSPACE, ver_key.clone())?,
-            source: read_row(rows, WORKFLOW_SOURCE_KEYSPACE, ver_key)?,
+            workflow: known_row(rows, WORKFLOW_KEYSPACE, workflow_key(self.run.workflow_id))?,
+            version: known_row(rows, WORKFLOW_VERSION_KEYSPACE, ver_key.clone())?,
+            source: known_row(rows, WORKFLOW_SOURCE_KEYSPACE, ver_key)?,
             ..StoredRows::default()
         };
         let transfer = self.workflow.as_ref().map_or(0, |wf| wf.transfer_id);
         if transfer != 0 {
             let staged = |kind| staged_key(run_id, peer, transfer, kind);
-            stored.staged_workflow = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Workflow))?;
-            stored.staged_version = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Version))?;
-            stored.staged_source = read_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Source))?;
+            stored.staged_workflow =
+                known_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Workflow))?;
+            stored.staged_version = known_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Version))?;
+            stored.staged_source = known_row(rows, RUN_LOG_KEYSPACE, staged(ChunkKind::Source))?;
             let meta = stage_meta_key(run_id, peer, transfer);
-            stored.meta = read_row(rows, RUN_LOG_KEYSPACE, meta)?;
+            stored.meta = known_row(rows, RUN_LOG_KEYSPACE, meta)?;
         }
         Ok(stored)
     }
@@ -231,7 +232,7 @@ impl WriteReplicaOperation {
     /// the transfer staged.
     fn open_frame(&self, rows: &mut PlanRows) -> Result<Frame, CatalogError> {
         let run_id = self.run.run_id;
-        let head = read_row(rows, RUN_LOG_KEYSPACE, head_key(run_id))?
+        let head = known_row(rows, RUN_LOG_KEYSPACE, head_key(run_id))?
             .map(|value| LogHead::from_bytes(&value))
             .transpose()?
             .unwrap_or_default();
@@ -240,7 +241,7 @@ impl WriteReplicaOperation {
             0 => None,
             _ => {
                 let key = staged_tools_key(run_id, self.peer, transfer);
-                read_row(rows, RUN_LOG_KEYSPACE, key)?
+                known_row(rows, RUN_LOG_KEYSPACE, key)?
             }
         };
         Ok(Frame {
@@ -314,7 +315,7 @@ impl WriteReplicaOperation {
         }
         let mut assembled = Vec::new();
         for prior in 0..chunk.index {
-            let part = read_row(rows, space, part_key(prior))?.ok_or(CatalogError::NotFound)?;
+            let part = known_row(rows, space, part_key(prior))?.ok_or(CatalogError::NotFound)?;
             assembled.extend_from_slice(&part);
             frame.deletes.push((space, part_key(prior)));
         }
@@ -373,7 +374,7 @@ impl WriteReplicaOperation {
                 if frame.more {
                     return Err(CatalogError::Forbidden);
                 }
-                let existing = read_row(rows, space, page_key(run_id, number))?;
+                let existing = known_row(rows, space, page_key(run_id, number))?;
                 if number > frame.head.pages {
                     return Err(CatalogError::NotFound);
                 }
@@ -392,7 +393,7 @@ impl WriteReplicaOperation {
         bytes: &[u8],
     ) -> Result<(), CatalogError> {
         let (space, row) = self.tool_row(frame.more, frame.transfer, &tool.0, &tool.1);
-        let existing = read_row(rows, space, row.clone())?;
+        let existing = known_row(rows, space, row.clone())?;
         let expected = tool_key(&tool.0, &tool.1, self.run.group_id);
         let Some((key, value)) = tool_update(existing.as_deref(), bytes, self.run.group_id)? else {
             return Ok(());
@@ -503,7 +504,7 @@ impl WriteReplicaOperation {
         let run_id = self.run.run_id;
         for (index, bytes) in self.pages.iter().enumerate() {
             let number = self.first_page + index as u32;
-            let existing = read_row(rows, RUN_LOG_KEYSPACE, page_key(run_id, number))?;
+            let existing = known_row(rows, RUN_LOG_KEYSPACE, page_key(run_id, number))?;
             frame.put_page(run_id, number, bytes.clone(), existing)?;
         }
         let head = ByteView::from(frame.head.to_bytes()?);
@@ -922,7 +923,7 @@ fn known_rows(
 }
 
 /// A row `first` read; any other row is a fault of this operation.
-fn read_row(rows: &mut PlanRows, space: KeySpace, key: Key) -> Result<Option<Value>, IoError> {
+fn known_row(rows: &mut PlanRows, space: KeySpace, key: Key) -> Result<Option<Value>, IoError> {
     rows.read(space, key).map_err(|_| IoError::Unexpected {
         expected: "a row the first read asked for",
         got: "a row it did not read",
