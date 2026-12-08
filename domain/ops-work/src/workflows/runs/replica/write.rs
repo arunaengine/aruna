@@ -1056,6 +1056,286 @@ impl WriteReplicaOperation {
         Ok(())
     }
 
+    /// Stages an intermediate frame: stamps the transfer and records its staged tools. A new
+    /// transfer first scans this peer's staged rows to reclaim stale transfers.
+    fn stage_frame(
+        &mut self,
+        stored: &StoredRows,
+        mut frame: Frame,
+    ) -> Result<Next<u32>, CatalogError> {
+        let space = RUN_LOG_KEYSPACE;
+        let (run_id, peer, transfer) = (self.run.run_id, self.peer, frame.transfer);
+        let stamp = self.now_ms.max(1);
+        frame.writes.push((
+            space,
+            stage_meta_key(run_id, peer, transfer),
+            ByteView::from(stamp.to_be_bytes().to_vec()),
+        ));
+        if frame.tools_dirty {
+            let encoded = postcard::to_allocvec(&frame.staged_tools)
+                .map_err(|error| CatalogError::Storage(error.to_string()))?;
+            frame.writes.push((
+                space,
+                staged_tools_key(run_id, peer, transfer),
+                ByteView::from(encoded),
+            ));
+        }
+        self.kept = frame.head.pages;
+        if stored.meta.is_none() {
+            let scan = StageScan {
+                transfer,
+                clear_all: false,
+                writes: frame.writes,
+                deletes: frame.deletes,
+                seen: Vec::new(),
+            };
+            return self.scan_stage(scan, None);
+        }
+        self.emit_writes(frame.writes, frame.deletes)
+    }
+
+    /// Publishes a final frame: the catalog rows, the run copy, its pages and the log head, then
+    /// the tools earlier frames staged; every staged row of this peer is reclaimed.
+    fn commit_frame(
+        &mut self,
+        stored: &StoredRows,
+        mut frame: Frame,
+        rows: &mut PlanRows,
+    ) -> Result<Next<u32>, CatalogError> {
+        self.publish_catalog(stored, &mut frame)?;
+        match &frame.run {
+            Some(full) => push_run(&mut frame.writes, stored.run.as_ref(), full)?,
+            None if !frame.stub => push_run(&mut frame.writes, stored.run.as_ref(), &self.run)?,
+            None if stored.run.is_none() => return Err(CatalogError::NotFound),
+            None => {}
+        }
+        let run_id = self.run.run_id;
+        for (index, bytes) in self.pages.iter().enumerate() {
+            let number = self.first_page + index as u32;
+            let existing = read_row(rows, RUN_LOG_KEYSPACE, page_key(run_id, number))?;
+            frame.put_page(run_id, number, bytes.clone(), existing)?;
+        }
+        let head = ByteView::from(frame.head.to_bytes()?);
+        frame
+            .writes
+            .push((RUN_LOG_KEYSPACE, head_key(run_id), head));
+        self.kept = frame.head.pages;
+        if !frame.staged_tools.is_empty() {
+            return Ok(self.read_staged(frame));
+        }
+        let scan = StageScan {
+            transfer: frame.transfer,
+            clear_all: true,
+            writes: frame.writes,
+            deletes: frame.deletes,
+            seen: Vec::new(),
+        };
+        self.scan_stage(scan, None)
+    }
+
+    /// Checks the workflow, version and source rows of a final frame, from chunks, inline payloads
+    /// or earlier frames, and writes the ones not stored yet. Each row has at most one source.
+    fn publish_catalog(&self, stored: &StoredRows, frame: &mut Frame) -> Result<(), CatalogError> {
+        if let Some(bytes) = &stored.staged_workflow {
+            hold_once(&mut frame.workflow, bytes.to_vec())?;
+        }
+        if let Some(bytes) = &stored.staged_version {
+            hold_once(&mut frame.version, bytes.to_vec())?;
+        }
+        if let Some(bytes) = &stored.staged_source {
+            hold_once(&mut frame.source, bytes.to_vec())?;
+        }
+        // Publish catalog rows and the run together only when every required row is available.
+        if (stored.workflow.is_none() && frame.workflow.is_none())
+            || (stored.version.is_none() && frame.version.is_none())
+            || (stored.source.is_none() && frame.source.is_none())
+        {
+            return Err(CatalogError::NotFound);
+        }
+        let effective_ver = match stored.version.as_deref() {
+            Some(bytes) => WorkflowVersionRecord::from_bytes(bytes)?,
+            None => {
+                let bytes = frame.version.as_deref().ok_or(CatalogError::NotFound)?;
+                self.run_version(bytes)?
+            }
+        };
+        if let Some(existing) = stored.workflow.as_deref() {
+            self.run_workflow(existing)?;
+        }
+        if let Some(bytes) = frame.workflow.take() {
+            self.store_workflow(&bytes, stored.workflow.as_deref(), &mut frame.writes)?;
+        }
+        let ver_key = version_key(self.run.workflow_id, self.run.version);
+        if let Some(bytes) = frame.version.take() {
+            self.run_version(&bytes)?;
+            if stored.version.is_none() {
+                frame.writes.push((
+                    WORKFLOW_VERSION_KEYSPACE,
+                    ver_key.clone(),
+                    ByteView::from(bytes),
+                ));
+            }
+        }
+        if let Some(bytes) = frame.source.take() {
+            let files = WorkflowFiles::from_bytes(&bytes).map_err(|_| CatalogError::Forbidden)?;
+            if source_digest(&files.source()) != effective_ver.digest {
+                return Err(CatalogError::Forbidden);
+            }
+            if stored.source.is_none() {
+                let row = (WORKFLOW_SOURCE_KEYSPACE, ver_key, ByteView::from(bytes));
+                frame.writes.push(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a final frame's workflow row, or raises the stored row's version count to cover this
+    /// run's version.
+    fn store_workflow(
+        &self,
+        bytes: &[u8],
+        stored: Option<&[u8]>,
+        writes: &mut Vec<(&'static str, Key, ByteView)>,
+    ) -> Result<(), CatalogError> {
+        let mut wf = self.run_workflow(bytes)?;
+        let min_count = wf.version_count.max(self.run.version);
+        let wf_key = workflow_key(self.run.workflow_id);
+        match stored {
+            Some(existing_bytes) => {
+                let mut existing = WorkflowRecord::from_bytes(existing_bytes)?;
+                if existing.workflow_id != self.run.workflow_id
+                    || existing.group_id != self.run.group_id
+                {
+                    return Err(CatalogError::Forbidden);
+                }
+                if existing.version_count < min_count {
+                    existing.version_count = min_count;
+                    let value = ByteView::from(existing.to_bytes()?);
+                    writes.push((WORKFLOW_KEYSPACE, wf_key, value));
+                }
+            }
+            None => {
+                wf.version_count = min_count;
+                writes.push((WORKFLOW_KEYSPACE, wf_key, ByteView::from(wf.to_bytes()?)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A workflow row this run may carry: it must decode and name the run's workflow and group.
+    fn run_workflow(&self, bytes: &[u8]) -> Result<WorkflowRecord, CatalogError> {
+        let wf = WorkflowRecord::from_bytes(bytes).map_err(|_| CatalogError::Forbidden)?;
+        if wf.workflow_id != self.run.workflow_id || wf.group_id != self.run.group_id {
+            return Err(CatalogError::Forbidden);
+        }
+        Ok(wf)
+    }
+
+    /// A version row this run may carry: it must decode and name the run's workflow and version.
+    fn run_version(&self, bytes: &[u8]) -> Result<WorkflowVersionRecord, CatalogError> {
+        let ver = WorkflowVersionRecord::from_bytes(bytes).map_err(|_| CatalogError::Forbidden)?;
+        if ver.workflow_id != self.run.workflow_id || ver.version != self.run.version {
+            return Err(CatalogError::Forbidden);
+        }
+        Ok(ver)
+    }
+
+    /// Reads every tool earlier frames staged beside its catalog row, to publish the newer copy.
+    fn read_staged(&mut self, frame: Frame) -> Next<u32> {
+        let (run_id, peer, transfer) = (self.run.run_id, self.peer, frame.transfer);
+        let mut tool_reads = Vec::with_capacity(frame.staged_tools.len() * 2);
+        for (id, version) in &frame.staged_tools {
+            let kind = ChunkKind::Tool(id.clone(), version.clone());
+            tool_reads.push((RUN_LOG_KEYSPACE, staged_key(run_id, peer, transfer, kind)));
+            tool_reads.push((
+                WORKFLOW_TOOL_KEYSPACE,
+                tool_key(id, version, self.run.group_id),
+            ));
+        }
+        self.step = WriteStep::ReadTools(Box::new(CommitState {
+            transfer,
+            tools: frame.staged_tools,
+            writes: frame.writes,
+            deletes: frame.deletes,
+        }));
+        Next::Call(IoCall::Read(tool_reads))
+    }
+
+    /// Publishes each staged tool unless the catalog or this frame holds a newer copy, then
+    /// reclaims every staged row of this peer.
+    fn merge_tools(
+        &mut self,
+        mut commit: CommitState,
+        values: Vec<Option<Value>>,
+    ) -> Result<Next<u32>, CatalogError> {
+        let mut values = values.into_iter();
+        for (id, version) in commit.tools {
+            let staged = values.next().flatten();
+            let existing = values.next().flatten();
+            let Some(bytes) = staged else {
+                continue;
+            };
+            let expected = tool_key(&id, &version, self.run.group_id);
+            let prior = commit
+                .writes
+                .iter()
+                .position(|(ks, k, _)| *ks == WORKFLOW_TOOL_KEYSPACE && *k == expected);
+            let base = prior
+                .map(|idx| commit.writes[idx].2.as_ref())
+                .or(existing.as_deref());
+            if let Some((key, value)) = tool_update(base, &bytes, self.run.group_id)? {
+                if key != expected {
+                    return Err(CatalogError::Forbidden);
+                }
+                match prior {
+                    Some(idx) => commit.writes[idx].2 = value,
+                    None => {
+                        commit.writes.push((WORKFLOW_TOOL_KEYSPACE, key, value));
+                    }
+                }
+            }
+        }
+        let scan = StageScan {
+            transfer: commit.transfer,
+            clear_all: true,
+            writes: commit.writes,
+            deletes: commit.deletes,
+            seen: Vec::new(),
+        };
+        self.scan_stage(scan, None)
+    }
+
+    /// Collects one page of this peer's staged rows: all of them once the transfer committed, else
+    /// the rows of other transfers with their stamps.
+    fn collect_stage(
+        &mut self,
+        mut scan: StageScan,
+        (rows, next): PageRows,
+    ) -> Result<Next<u32>, CatalogError> {
+        let space = RUN_LOG_KEYSPACE;
+        for (key, value) in rows {
+            if scan.clear_all {
+                scan.deletes.push((space, key));
+                continue;
+            }
+            let Some((row_transfer, tag)) =
+                parse_stage_key(self.run.run_id, self.peer, key.as_ref())
+            else {
+                continue;
+            };
+            if row_transfer == scan.transfer {
+                continue;
+            }
+            let stamp = (tag == b'm' && value.len() == 8)
+                .then(|| u64::from_be_bytes(value.as_ref().try_into().unwrap()));
+            scan.seen.push((row_transfer, tag, key, stamp));
+        }
+        if let Some(after) = next {
+            return self.scan_stage(scan, Some(after));
+        }
+        self.finish_stage(scan)
+    }
+
     fn scan_stage(
         &mut self,
         scan: StageScan,
@@ -1069,24 +1349,6 @@ impl WriteReplicaOperation {
             after,
             limit: CLEANUP_ROWS,
         }))
-    }
-
-    fn emit_writes(
-        &mut self,
-        writes: Vec<(&'static str, Key, ByteView)>,
-        mut deletes: Vec<(&'static str, Key)>,
-    ) -> Result<Next<u32>, CatalogError> {
-        deletes.sort();
-        deletes.dedup();
-        if writes.is_empty() {
-            if !deletes.is_empty() {
-                self.step = WriteStep::Delete;
-                return Ok(Next::Call(IoCall::Delete(deletes)));
-            }
-            return Ok(Next::Done(self.kept));
-        }
-        self.step = WriteStep::Write(deletes);
-        Ok(Next::Call(IoCall::Write(writes)))
     }
 
     fn finish_stage(&mut self, mut scan: StageScan) -> Result<Next<u32>, CatalogError> {
@@ -1124,6 +1386,31 @@ impl WriteReplicaOperation {
             }
         }
         self.emit_writes(scan.writes, scan.deletes)
+    }
+
+    fn emit_writes(
+        &mut self,
+        writes: Vec<(&'static str, Key, ByteView)>,
+        mut deletes: Vec<(&'static str, Key)>,
+    ) -> Result<Next<u32>, CatalogError> {
+        deletes.sort();
+        deletes.dedup();
+        if writes.is_empty() {
+            return self.delete_rows(deletes);
+        }
+        self.step = WriteStep::Write(deletes);
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn delete_rows(
+        &mut self,
+        deletes: Vec<(&'static str, Key)>,
+    ) -> Result<Next<u32>, CatalogError> {
+        if deletes.is_empty() {
+            return Ok(Next::Done(self.kept));
+        }
+        self.step = WriteStep::Delete;
+        Ok(Next::Call(IoCall::Delete(deletes)))
     }
 }
 
