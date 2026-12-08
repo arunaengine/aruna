@@ -795,10 +795,12 @@ jobs:
         shell: pwsh
         run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
 
+      # Windows reads the Windows node check's cache, which also holds these tests' crates.
       - name: Set up Rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: platform-tests
+          shared-key: ${{ runner.os == 'Windows' && 'windows-ci-platform' || 'platform-tests' }}
+          save: ${{ runner.os != 'Windows' }}
 
       # One invocation compiles the crates both test sets share only once.
       - name: Run the local folder and portal install tests
@@ -825,9 +827,10 @@ jobs:
         run: Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
 
       - name: Set up Rust
+        id: rust
         uses: ./.github/actions/rust-setup
         with:
-          shared-key: windows-node-check
+          shared-key: windows-ci-platform
 
       - name: Check the node build
         run: cargo check -p aruna --profile ci-platform --locked
@@ -835,6 +838,12 @@ jobs:
       - name: Check and test aruna-cli on Windows
         run: >-
           cargo test -p aruna-cli --profile ci-platform --lib --locked
+
+      # The node check only type-checks about 300 crates, such as the AWS SDK, that the Windows
+      # platform tests build, so main builds those tests before it saves the shared cache.
+      - name: Build the Windows platform tests
+        if: github.event_name == 'push' && steps.rust.outputs.cache-hit != 'true'
+        run: cargo test -p aruna-blob -p aruna-config --profile ci-platform --lib --no-run --locked
 
   # The native Git run, unsharded so only this job needs Python; its coverage is one report part.
   native-git:
