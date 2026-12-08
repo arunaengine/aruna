@@ -330,7 +330,166 @@ impl StartRunOperation {
         self.applet = Some(origin);
         self
     }
+}
 
+impl Operation for StartRunOperation {
+    type Output = AdmittedRun;
+    type Error = CatalogError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> AdmitNext {
+        if !self.request.values.is_object() {
+            return Err(CatalogError::Invalid("values must be a JSON object".into()));
+        }
+        if let Some(error) = self.bad_address.take() {
+            return Err(CatalogError::Invalid(error));
+        }
+        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
+        merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
+        if let Some(limits) = self.limits {
+            if limits.active_cap == Some(0) {
+                return Err(CatalogError::Capacity(
+                    "active workflow run limit reached".into(),
+                ));
+            }
+            if limits.cpu_cores == Some(0)
+                || limits.ram_bytes == Some(0)
+                || limits.walltime_ms == Some(0)
+            {
+                return Err(CatalogError::Invalid(
+                    "run compute limits must be greater than zero".into(),
+                ));
+            }
+        }
+        let Some(output) = &self.request.output else {
+            return Err(CatalogError::Invalid(
+                "a run needs an output bucket: its task files are kept below the output prefix"
+                    .into(),
+            ));
+        };
+        if output.node_id.is_some_and(|node| node != self.node.0) {
+            return Err(CatalogError::Invalid(
+                "output node must be the local node".into(),
+            ));
+        }
+        if !self.request.secrets.is_empty() {
+            if self.auth.path_restrictions.is_some() {
+                return Err(CatalogError::Forbidden);
+            }
+            for (name, binding) in &self.request.secrets {
+                if !valid_vault_env(name) {
+                    return Err(CatalogError::Invalid(format!(
+                        "secret name `{name}` is not an allowed environment variable name"
+                    )));
+                }
+                if let Some(field) = &binding.field {
+                    let valid = !field.is_empty()
+                        && field.len() <= 32
+                        && field
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+                    if !valid {
+                        return Err(CatalogError::Invalid(format!(
+                            "secret `{name}` names an invalid field `{field}`"
+                        )));
+                    }
+                }
+            }
+        }
+        self.pending.reverse();
+        self.step = AdmitStep::Group;
+        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
+        Ok(Next::Call(IoCall::child(check)))
+    }
+
+    fn next(&mut self, result: IoResult) -> AdmitNext {
+        match std::mem::replace(&mut self.step, AdmitStep::Record) {
+            AdmitStep::Group => self.check_group(result),
+            AdmitStep::Feature => {
+                feature_answer(result)?;
+                self.read_version()
+            }
+            AdmitStep::Version => {
+                let view = result.child::<VersionView, CatalogError>()??;
+                self.after_version(view)
+            }
+            AdmitStep::Key(view) => self.find_key(view, result),
+            AdmitStep::Existing { view, digest } => self.repeat_key(view, digest, result),
+            AdmitStep::Inputs(view) => {
+                require_bucket(result, "a pinned input's bucket does not exist")?;
+                self.next_input(*view)
+            }
+            AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
+            AdmitStep::DirVersion {
+                view,
+                bucket,
+                key,
+                version_id,
+            } => self.check_retained(view, bucket, key, version_id, result),
+            AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
+            AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
+            AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
+            AdmitStep::Output(view) => {
+                require_bucket(result, "the output bucket does not exist")?;
+                self.encryption(*view)
+            }
+            AdmitStep::Encryption(view) => {
+                let protected = self.protection(result)?;
+                self.read_config(view, protected)
+            }
+            AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
+            AdmitStep::Remote {
+                view,
+                protected,
+                local_only,
+            } => self.capture_remote(view, protected, local_only, result),
+            AdmitStep::Record => {
+                let admitted = result.child::<AdmittedRun, CatalogError>()??;
+                match admitted.created {
+                    true => self.submit(admitted.record),
+                    false => Ok(Next::Done(admitted)),
+                }
+            }
+            AdmitStep::Submit(record) => self.attach_job(record, result),
+            AdmitStep::Job(_) => {
+                let record = changed(result)?;
+                Ok(Next::Done(AdmittedRun {
+                    record,
+                    created: true,
+                }))
+            }
+            AdmitStep::Failed(error) => {
+                changed(result)?;
+                Err(error)
+            }
+            AdmitStep::Rollback(error) => {
+                result.done()?;
+                Err(error)
+            }
+        }
+    }
+
+    fn expected_error(error: &CatalogError) -> bool {
+        matches!(
+            error,
+            CatalogError::NotFound
+                | CatalogError::Forbidden
+                | CatalogError::FeatureOff(..)
+                | CatalogError::Invalid(_)
+                | CatalogError::Conflict(_)
+                | CatalogError::Capacity(_)
+        )
+    }
+}
+
+impl StartRunOperation {
     fn key_row(&self, key: &str) -> Key {
         run_key_row(self.request.group_id, self.auth.user_id, key)
     }
@@ -1307,163 +1466,6 @@ fn require_bucket(result: IoResult, missing: &str) -> Result<(), CatalogError> {
         other => other,
     })?;
     Ok(())
-}
-
-impl Operation for StartRunOperation {
-    type Output = AdmittedRun;
-    type Error = CatalogError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> AdmitNext {
-        if !self.request.values.is_object() {
-            return Err(CatalogError::Invalid("values must be a JSON object".into()));
-        }
-        if let Some(error) = self.bad_address.take() {
-            return Err(CatalogError::Invalid(error));
-        }
-        let (values, inputs) = (self.request.values.to_string(), &self.request.inputs_json);
-        merge_run_inputs(self.node.0, &values, inputs.as_deref())?;
-        if let Some(limits) = self.limits {
-            if limits.active_cap == Some(0) {
-                return Err(CatalogError::Capacity(
-                    "active workflow run limit reached".into(),
-                ));
-            }
-            if limits.cpu_cores == Some(0)
-                || limits.ram_bytes == Some(0)
-                || limits.walltime_ms == Some(0)
-            {
-                return Err(CatalogError::Invalid(
-                    "run compute limits must be greater than zero".into(),
-                ));
-            }
-        }
-        let Some(output) = &self.request.output else {
-            return Err(CatalogError::Invalid(
-                "a run needs an output bucket: its task files are kept below the output prefix"
-                    .into(),
-            ));
-        };
-        if output.node_id.is_some_and(|node| node != self.node.0) {
-            return Err(CatalogError::Invalid(
-                "output node must be the local node".into(),
-            ));
-        }
-        if !self.request.secrets.is_empty() {
-            if self.auth.path_restrictions.is_some() {
-                return Err(CatalogError::Forbidden);
-            }
-            for (name, binding) in &self.request.secrets {
-                if !valid_vault_env(name) {
-                    return Err(CatalogError::Invalid(format!(
-                        "secret name `{name}` is not an allowed environment variable name"
-                    )));
-                }
-                if let Some(field) = &binding.field {
-                    let valid = !field.is_empty()
-                        && field.len() <= 32
-                        && field
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-                    if !valid {
-                        return Err(CatalogError::Invalid(format!(
-                            "secret `{name}` names an invalid field `{field}`"
-                        )));
-                    }
-                }
-            }
-        }
-        self.pending.reverse();
-        self.step = AdmitStep::Group;
-        let check = GroupAccessOperation::new(&self.auth, [self.request.group_id]);
-        Ok(Next::Call(IoCall::child(check)))
-    }
-
-    fn next(&mut self, result: IoResult) -> AdmitNext {
-        match std::mem::replace(&mut self.step, AdmitStep::Record) {
-            AdmitStep::Group => self.check_group(result),
-            AdmitStep::Feature => {
-                feature_answer(result)?;
-                self.read_version()
-            }
-            AdmitStep::Version => {
-                let view = result.child::<VersionView, CatalogError>()??;
-                self.after_version(view)
-            }
-            AdmitStep::Key(view) => self.find_key(view, result),
-            AdmitStep::Existing { view, digest } => self.repeat_key(view, digest, result),
-            AdmitStep::Inputs(view) => {
-                require_bucket(result, "a pinned input's bucket does not exist")?;
-                self.next_input(*view)
-            }
-            AdmitStep::Head { view, bucket, key } => self.pin_head(view, bucket, key, result),
-            AdmitStep::DirVersion {
-                view,
-                bucket,
-                key,
-                version_id,
-            } => self.check_retained(view, bucket, key, version_id, result),
-            AdmitStep::DirBucket { view, bucket, key } => self.open_dir(view, bucket, key, result),
-            AdmitStep::DirList { view, scan } => self.queue_listed(view, *scan, result),
-            AdmitStep::DirAuth { view, scan } => self.check_entry(view, *scan, result),
-            AdmitStep::Output(view) => {
-                require_bucket(result, "the output bucket does not exist")?;
-                self.encryption(*view)
-            }
-            AdmitStep::Encryption(view) => {
-                let protected = self.protection(result)?;
-                self.read_config(view, protected)
-            }
-            AdmitStep::Config { view, protected } => self.check_node(view, protected, result),
-            AdmitStep::Remote {
-                view,
-                protected,
-                local_only,
-            } => self.capture_remote(view, protected, local_only, result),
-            AdmitStep::Record => {
-                let admitted = result.child::<AdmittedRun, CatalogError>()??;
-                match admitted.created {
-                    true => self.submit(admitted.record),
-                    false => Ok(Next::Done(admitted)),
-                }
-            }
-            AdmitStep::Submit(record) => self.attach_job(record, result),
-            AdmitStep::Job(_) => {
-                let record = changed(result)?;
-                Ok(Next::Done(AdmittedRun {
-                    record,
-                    created: true,
-                }))
-            }
-            AdmitStep::Failed(error) => {
-                changed(result)?;
-                Err(error)
-            }
-            AdmitStep::Rollback(error) => {
-                result.done()?;
-                Err(error)
-            }
-        }
-    }
-
-    fn expected_error(error: &CatalogError) -> bool {
-        matches!(
-            error,
-            CatalogError::NotFound
-                | CatalogError::Forbidden
-                | CatalogError::FeatureOff(..)
-                | CatalogError::Invalid(_)
-                | CatalogError::Conflict(_)
-                | CatalogError::Capacity(_)
-        )
-    }
 }
 
 /// Stores a new run with its first event and its idempotency row in one transaction; a key that
