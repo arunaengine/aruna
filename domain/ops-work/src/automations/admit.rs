@@ -65,6 +65,74 @@ pub(crate) struct AdmitFiringOp {
     step: AdmitStep,
 }
 
+impl Operation for AdmitFiringOp {
+    type Output = AdmitOutcome;
+    type Error = AutomationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutomationError> {
+        self.step = AdmitStep::Read;
+        let (hour_key, day_key) = self.rate_keys.clone();
+        let mut reads = vec![
+            (AUTOMATIONS_KEYSPACE, record_key(self.auto_id)),
+            (AUTOMATIONS_KEYSPACE, hour_key),
+            (AUTOMATIONS_KEYSPACE, day_key),
+        ];
+        match &self.source {
+            AdmitSource::Manual => {}
+            AdmitSource::Journal { source, .. } => {
+                reads.push((AUTOMATIONS_KEYSPACE, seen_key(self.auto_id, source)));
+                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
+                }
+            }
+            AdmitSource::Replay { event_id } => {
+                reads.push((AUTOMATIONS_KEYSPACE, replay_key(self.auto_id, *event_id)));
+                reads.push((AUTOMATIONS_KEYSPACE, kept_key(self.auto_id, *event_id)));
+                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
+                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
+                }
+            }
+            AdmitSource::Schedule => {
+                reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.auto_id)));
+            }
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
+        match std::mem::replace(&mut self.step, AdmitStep::Read) {
+            AdmitStep::Read => self.records_read(result),
+            AdmitStep::LoadExisting => {
+                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
+                let firing = Firing::from_bytes(&bytes)?;
+                Ok(Next::Done(AdmitOutcome::Existing(firing)))
+            }
+            AdmitStep::Active(scan) => self.active_counted(result, scan),
+            AdmitStep::Write {
+                firing,
+                outcome,
+                deletes,
+            } => self.rows_written(result, firing, outcome, deletes),
+            AdmitStep::DropRows { firing, outcome } => {
+                result.done()?;
+                Self::finish_write(firing, outcome)
+            }
+        }
+    }
+
+    fn expected_error(error: &AutomationError) -> bool {
+        error.is_expected()
+    }
+}
+
 impl AdmitFiringOp {
     pub(crate) fn manual(
         auto_id: Ulid,
@@ -300,160 +368,6 @@ impl AdmitFiringOp {
         self.evaluate_and_check(auto, values, None)
     }
 
-    fn finish_write(
-        firing: Option<Box<Firing>>,
-        outcome: WriteOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        match (outcome, firing) {
-            (WriteOutcome::Created, Some(record)) => Ok(Next::Done(AdmitOutcome::Created(*record))),
-            (WriteOutcome::Skipped, Some(record)) => Ok(Next::Done(AdmitOutcome::Skipped(*record))),
-            (WriteOutcome::Idle(IdleOutcome::AlreadySeen), None) => {
-                Ok(Next::Done(AdmitOutcome::AlreadySeen))
-            }
-            (WriteOutcome::Idle(IdleOutcome::Unmatched), None) => {
-                Ok(Next::Done(AdmitOutcome::Unmatched))
-            }
-            _ => Err(IoError::Unfinished.into()),
-        }
-    }
-
-    fn apply_idle_sync(
-        &mut self,
-        sync: ScheduleSync,
-        idle: IdleOutcome,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        if !sync.writes.is_empty() {
-            self.step = AdmitStep::Write {
-                firing: None,
-                outcome: WriteOutcome::Idle(idle),
-                deletes: sync.deletes,
-            };
-            return Ok(Next::Call(IoCall::Write(sync.writes)));
-        }
-        if !sync.deletes.is_empty() {
-            self.step = AdmitStep::DropRows {
-                firing: None,
-                outcome: WriteOutcome::Idle(idle),
-            };
-            return Ok(Next::Call(IoCall::Delete(sync.deletes)));
-        }
-        Self::finish_write(None, WriteOutcome::Idle(idle))
-    }
-
-    fn write_skipped(
-        &mut self,
-        auto: &Automation,
-        reason: String,
-        checks: Vec<ConditionCheck>,
-        schedule_sync: Option<ScheduleSync>,
-    ) -> Result<Next<AdmitOutcome>, AutomationError> {
-        let firing = Firing::skipped(SkippedFiring {
-            firing_id: self.firing_id,
-            automation_id: auto.automation_id,
-            group_id: auto.group_id,
-            revision: auto.revision,
-            spec: &auto.spec,
-            trigger: self.payload.clone(),
-            reason,
-            conditions_checked: checks,
-            now_ms: self.now_ms,
-        });
-        let mut writes = new_firing_rows(&firing)?;
-        let mut deletes = Vec::new();
-        match &self.source {
-            AdmitSource::Manual | AdmitSource::Replay { .. } => {}
-            AdmitSource::Journal { source, .. } => {
-                writes.push((
-                    AUTOMATIONS_KEYSPACE,
-                    seen_key(auto.automation_id, source),
-                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
-                ));
-            }
-            AdmitSource::Schedule => {
-                if let Some(sync) = schedule_sync {
-                    writes.extend(sync.writes);
-                    deletes.extend(sync.deletes);
-                }
-            }
-        }
-        self.step = AdmitStep::Write {
-            firing: Some(Box::new(firing)),
-            outcome: WriteOutcome::Skipped,
-            deletes,
-        };
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-}
-
-impl Operation for AdmitFiringOp {
-    type Output = AdmitOutcome;
-    type Error = AutomationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<AdmitOutcome>, AutomationError> {
-        self.step = AdmitStep::Read;
-        let (hour_key, day_key) = self.rate_keys.clone();
-        let mut reads = vec![
-            (AUTOMATIONS_KEYSPACE, record_key(self.auto_id)),
-            (AUTOMATIONS_KEYSPACE, hour_key),
-            (AUTOMATIONS_KEYSPACE, day_key),
-        ];
-        match &self.source {
-            AdmitSource::Manual => {}
-            AdmitSource::Journal { source, .. } => {
-                reads.push((AUTOMATIONS_KEYSPACE, seen_key(self.auto_id, source)));
-                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
-                }
-            }
-            AdmitSource::Replay { event_id } => {
-                reads.push((AUTOMATIONS_KEYSPACE, replay_key(self.auto_id, *event_id)));
-                reads.push((AUTOMATIONS_KEYSPACE, kept_key(self.auto_id, *event_id)));
-                if let TriggerPayload::AppletSubmission { applet_id, .. } = &self.payload {
-                    reads.push((APPLETS_KEYSPACE, applet_key(*applet_id)));
-                }
-            }
-            AdmitSource::Schedule => {
-                reads.push((AUTOMATIONS_KEYSPACE, schedule_cursor_key(self.auto_id)));
-            }
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AdmitOutcome>, AutomationError> {
-        match std::mem::replace(&mut self.step, AdmitStep::Read) {
-            AdmitStep::Read => self.records_read(result),
-            AdmitStep::LoadExisting => {
-                let bytes = result.value()?.ok_or(AutomationError::NotFound)?;
-                let firing = Firing::from_bytes(&bytes)?;
-                Ok(Next::Done(AdmitOutcome::Existing(firing)))
-            }
-            AdmitStep::Active(scan) => self.active_counted(result, scan),
-            AdmitStep::Write {
-                firing,
-                outcome,
-                deletes,
-            } => self.rows_written(result, firing, outcome, deletes),
-            AdmitStep::DropRows { firing, outcome } => {
-                result.done()?;
-                Self::finish_write(firing, outcome)
-            }
-        }
-    }
-
-    fn expected_error(error: &AutomationError) -> bool {
-        error.is_expected()
-    }
-}
-
-impl AdmitFiringOp {
     fn evaluate_and_check(
         &mut self,
         auto: Automation,
@@ -648,6 +562,90 @@ impl AdmitFiringOp {
             return Ok(Next::Call(IoCall::Delete(deletes)));
         }
         Self::finish_write(firing, outcome)
+    }
+
+    fn finish_write(
+        firing: Option<Box<Firing>>,
+        outcome: WriteOutcome,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        match (outcome, firing) {
+            (WriteOutcome::Created, Some(record)) => Ok(Next::Done(AdmitOutcome::Created(*record))),
+            (WriteOutcome::Skipped, Some(record)) => Ok(Next::Done(AdmitOutcome::Skipped(*record))),
+            (WriteOutcome::Idle(IdleOutcome::AlreadySeen), None) => {
+                Ok(Next::Done(AdmitOutcome::AlreadySeen))
+            }
+            (WriteOutcome::Idle(IdleOutcome::Unmatched), None) => {
+                Ok(Next::Done(AdmitOutcome::Unmatched))
+            }
+            _ => Err(IoError::Unfinished.into()),
+        }
+    }
+
+    fn apply_idle_sync(
+        &mut self,
+        sync: ScheduleSync,
+        idle: IdleOutcome,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        if !sync.writes.is_empty() {
+            self.step = AdmitStep::Write {
+                firing: None,
+                outcome: WriteOutcome::Idle(idle),
+                deletes: sync.deletes,
+            };
+            return Ok(Next::Call(IoCall::Write(sync.writes)));
+        }
+        if !sync.deletes.is_empty() {
+            self.step = AdmitStep::DropRows {
+                firing: None,
+                outcome: WriteOutcome::Idle(idle),
+            };
+            return Ok(Next::Call(IoCall::Delete(sync.deletes)));
+        }
+        Self::finish_write(None, WriteOutcome::Idle(idle))
+    }
+
+    fn write_skipped(
+        &mut self,
+        auto: &Automation,
+        reason: String,
+        checks: Vec<ConditionCheck>,
+        schedule_sync: Option<ScheduleSync>,
+    ) -> Result<Next<AdmitOutcome>, AutomationError> {
+        let firing = Firing::skipped(SkippedFiring {
+            firing_id: self.firing_id,
+            automation_id: auto.automation_id,
+            group_id: auto.group_id,
+            revision: auto.revision,
+            spec: &auto.spec,
+            trigger: self.payload.clone(),
+            reason,
+            conditions_checked: checks,
+            now_ms: self.now_ms,
+        });
+        let mut writes = new_firing_rows(&firing)?;
+        let mut deletes = Vec::new();
+        match &self.source {
+            AdmitSource::Manual | AdmitSource::Replay { .. } => {}
+            AdmitSource::Journal { source, .. } => {
+                writes.push((
+                    AUTOMATIONS_KEYSPACE,
+                    seen_key(auto.automation_id, source),
+                    ByteView::from(self.now_ms.to_be_bytes().to_vec()),
+                ));
+            }
+            AdmitSource::Schedule => {
+                if let Some(sync) = schedule_sync {
+                    writes.extend(sync.writes);
+                    deletes.extend(sync.deletes);
+                }
+            }
+        }
+        self.step = AdmitStep::Write {
+            firing: Some(Box::new(firing)),
+            outcome: WriteOutcome::Skipped,
+            deletes,
+        };
+        Ok(Next::Call(IoCall::Write(writes)))
     }
 }
 
