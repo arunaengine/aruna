@@ -292,146 +292,10 @@ impl Operation for RetryStageOperation {
             RetryStep::LookupInstance => self.find_mount(result),
             RetryStep::LookupMount => self.find_host(result),
             RetryStep::LookupHost => self.check_host(result),
-            RetryStep::Seal => match result.child::<[u8; 8], VfsError>()? {
-                Ok(_) => {
-                    debug!(
-                        bucket = %self.scope.bucket,
-                        handle_id = self.handle_id,
-                        "Sealed newer edits of a quota-blocked checkpoint for the next sweep"
-                    );
-                    Ok(Next::Done(RetryStageOutcome::Sealed))
-                }
-                Err(VfsError::Denied | VfsError::ReadOnly | VfsError::VaultLocked) => {
-                    let carried = self.instance.as_ref().map(|found| found.instance_id);
-                    self.retain(carried)
-                }
-                Err(error) => {
-                    warn!(
-                        bucket = %self.scope.bucket,
-                        error = %error,
-                        "Failed to seal newer edits of a quota-blocked checkpoint"
-                    );
-                    Ok(Next::Done(RetryStageOutcome::Deferred))
-                }
-            },
-            RetryStep::Prepare => {
-                let prepared = match result.child::<PreparedPut, PreparePutError>()? {
-                    Ok(prepared) => prepared,
-                    Err(PreparePutError::BucketNotFound) => {
-                        let carried = self.instance.as_ref().map(|found| found.instance_id);
-                        return self.retain(carried);
-                    }
-                    Err(PreparePutError::Unavailable(reason)) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            reason = %reason,
-                            "Quota-blocked checkpoint write preparation waits"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                let stage = self.stage.as_ref().ok_or(VfsError::Conflict)?;
-                self.prepared = Some(prepared);
-                let open = VfsEffect::OpenCheckpoint {
-                    stage_id: stage.stage_id,
-                    generation: stage.generation,
-                    expected_size: stage.logical_size,
-                };
-                self.call(RetryStep::Open, vfs_call(open))
-            }
-            RetryStep::Open => {
-                let body = match vfs_event(result) {
-                    Ok(VfsEvent::CheckpointStream(stream)) => stream,
-                    Ok(other) => return Err(unexpected(&other)),
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            error = %error,
-                            "Quota-blocked checkpoint could not be opened"
-                        );
-                        return Ok(Next::Done(RetryStageOutcome::Deferred));
-                    }
-                };
-                let stage = self.stage.clone().ok_or(VfsError::Conflict)?;
-                let instance = self.instance.as_ref().ok_or(VfsError::Conflict)?;
-                let access = self.access.take().ok_or(VfsError::Conflict)?;
-                let sealed_edit = self.sealed_edit.ok_or(VfsError::Conflict)?;
-                let put = self
-                    .prepared
-                    .take()
-                    .ok_or(VfsError::Conflict)?
-                    .into_config(Some(body));
-                let input = PublishInput {
-                    context: access,
-                    instance_id: instance.instance_id,
-                    key: stage.key.clone(),
-                    handle_id: Some(stage.handle_id),
-                    base: stage.base.clone(),
-                    replaces: false,
-                    stage: Some(stage),
-                    logical_size: put.request.content_length.unwrap_or(0),
-                    attempt_id: self.ids.mint(self.now_ms),
-                    updates: Vec::new(),
-                    expected_edit: Some(sealed_edit),
-                    require_writerless: true,
-                };
-                self.call(
-                    RetryStep::Publish,
-                    IoCall::child(VfsPublishOperation::new(input, put)),
-                )
-            }
-            RetryStep::Publish => {
-                let stage = self.stage.as_ref().ok_or(VfsError::Conflict)?;
-                match result.child::<Published, VfsError>()? {
-                    Ok(published) => {
-                        info!(
-                            bucket = %self.scope.bucket,
-                            key = %stage.key,
-                            version_id = %published.version_id,
-                            "Published a quota-blocked file server checkpoint"
-                        );
-                        Ok(Next::Done(RetryStageOutcome::Published))
-                    }
-                    Err(VfsError::QuotaExceeded) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            key = %stage.key,
-                            stage_id = %stage.stage_id,
-                            bytes = stage.logical_size,
-                            "Group quota refused an acknowledged file server checkpoint again"
-                        );
-                        self.reschedule()
-                    }
-                    Err(VfsError::Conflict) => {
-                        debug!(
-                            bucket = %self.scope.bucket,
-                            stage_id = %stage.stage_id,
-                            "A writer returned or edited the quota-blocked checkpoint before publication"
-                        );
-                        Ok(Next::Done(RetryStageOutcome::Held))
-                    }
-                    Err(error) if is_lasting_refusal(&error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            key = %stage.key,
-                            stage_id = %stage.stage_id,
-                            error = %error,
-                            "A quota-blocked checkpoint can no longer publish; it is retained"
-                        );
-                        let carried = self.instance.as_ref().map(|found| found.instance_id);
-                        self.retain(carried)
-                    }
-                    Err(error) => {
-                        warn!(
-                            bucket = %self.scope.bucket,
-                            stage_id = %stage.stage_id,
-                            error = %error,
-                            "Quota-blocked checkpoint publication failed; the next sweep retries"
-                        );
-                        Ok(Next::Done(RetryStageOutcome::Deferred))
-                    }
-                }
-            }
+            RetryStep::Seal => self.finish_seal(result),
+            RetryStep::Prepare => self.open_checkpoint(result),
+            RetryStep::Open => self.publish_stream(result),
+            RetryStep::Publish => self.finish_publish(result),
             RetryStep::Reschedule => {
                 if let Err(error) = result.child::<(), VfsError>()? {
                     warn!(
@@ -562,6 +426,156 @@ impl RetryStageOperation {
             self.binding = None;
         }
         self.after_admission()
+    }
+
+    /// Ends the retry once newer edits are sealed for the next sweep.
+    fn finish_seal(&mut self, result: IoResult) -> RetryTurn {
+        match result.child::<[u8; 8], VfsError>()? {
+            Ok(_) => {
+                debug!(
+                    bucket = %self.scope.bucket,
+                    handle_id = self.handle_id,
+                    "Sealed newer edits of a quota-blocked checkpoint for the next sweep"
+                );
+                Ok(Next::Done(RetryStageOutcome::Sealed))
+            }
+            Err(VfsError::Denied | VfsError::ReadOnly | VfsError::VaultLocked) => {
+                let carried = self.instance.as_ref().map(|found| found.instance_id);
+                self.retain(carried)
+            }
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    error = %error,
+                    "Failed to seal newer edits of a quota-blocked checkpoint"
+                );
+                Ok(Next::Done(RetryStageOutcome::Deferred))
+            }
+        }
+    }
+
+    /// Keeps the prepared write and opens the sealed checkpoint stream.
+    fn open_checkpoint(&mut self, result: IoResult) -> RetryTurn {
+        let prepared = match result.child::<PreparedPut, PreparePutError>()? {
+            Ok(prepared) => prepared,
+            Err(PreparePutError::BucketNotFound) => {
+                let carried = self.instance.as_ref().map(|found| found.instance_id);
+                return self.retain(carried);
+            }
+            Err(PreparePutError::Unavailable(reason)) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    reason = %reason,
+                    "Quota-blocked checkpoint write preparation waits"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        let stage = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+        self.prepared = Some(prepared);
+        let open = VfsEffect::OpenCheckpoint {
+            stage_id: stage.stage_id,
+            generation: stage.generation,
+            expected_size: stage.logical_size,
+        };
+        self.call(RetryStep::Open, vfs_call(open))
+    }
+
+    /// Publishes the opened checkpoint stream, fenced at the sealed edit.
+    fn publish_stream(&mut self, result: IoResult) -> RetryTurn {
+        let body = match vfs_event(result) {
+            Ok(VfsEvent::CheckpointStream(stream)) => stream,
+            Ok(other) => return Err(unexpected(&other)),
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    error = %error,
+                    "Quota-blocked checkpoint could not be opened"
+                );
+                return Ok(Next::Done(RetryStageOutcome::Deferred));
+            }
+        };
+        let stage = self.stage.clone().ok_or(VfsError::Conflict)?;
+        let instance = self.instance.as_ref().ok_or(VfsError::Conflict)?;
+        let access = self.access.take().ok_or(VfsError::Conflict)?;
+        let sealed_edit = self.sealed_edit.ok_or(VfsError::Conflict)?;
+        let put = self
+            .prepared
+            .take()
+            .ok_or(VfsError::Conflict)?
+            .into_config(Some(body));
+        let input = PublishInput {
+            context: access,
+            instance_id: instance.instance_id,
+            key: stage.key.clone(),
+            handle_id: Some(stage.handle_id),
+            base: stage.base.clone(),
+            replaces: false,
+            stage: Some(stage),
+            logical_size: put.request.content_length.unwrap_or(0),
+            attempt_id: self.ids.mint(self.now_ms),
+            updates: Vec::new(),
+            expected_edit: Some(sealed_edit),
+            require_writerless: true,
+        };
+        self.call(
+            RetryStep::Publish,
+            IoCall::child(VfsPublishOperation::new(input, put)),
+        )
+    }
+
+    /// Reports the publication, or reschedules, holds or retains the stage.
+    fn finish_publish(&mut self, result: IoResult) -> RetryTurn {
+        let stage = self.stage.as_ref().ok_or(VfsError::Conflict)?;
+        match result.child::<Published, VfsError>()? {
+            Ok(published) => {
+                info!(
+                    bucket = %self.scope.bucket,
+                    key = %stage.key,
+                    version_id = %published.version_id,
+                    "Published a quota-blocked file server checkpoint"
+                );
+                Ok(Next::Done(RetryStageOutcome::Published))
+            }
+            Err(VfsError::QuotaExceeded) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    key = %stage.key,
+                    stage_id = %stage.stage_id,
+                    bytes = stage.logical_size,
+                    "Group quota refused an acknowledged file server checkpoint again"
+                );
+                self.reschedule()
+            }
+            Err(VfsError::Conflict) => {
+                debug!(
+                    bucket = %self.scope.bucket,
+                    stage_id = %stage.stage_id,
+                    "A writer returned or edited the quota-blocked checkpoint before publication"
+                );
+                Ok(Next::Done(RetryStageOutcome::Held))
+            }
+            Err(error) if is_lasting_refusal(&error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    key = %stage.key,
+                    stage_id = %stage.stage_id,
+                    error = %error,
+                    "A quota-blocked checkpoint can no longer publish; it is retained"
+                );
+                let carried = self.instance.as_ref().map(|found| found.instance_id);
+                self.retain(carried)
+            }
+            Err(error) => {
+                warn!(
+                    bucket = %self.scope.bucket,
+                    stage_id = %stage.stage_id,
+                    error = %error,
+                    "Quota-blocked checkpoint publication failed; the next sweep retries"
+                );
+                Ok(Next::Done(RetryStageOutcome::Deferred))
+            }
+        }
     }
 }
 
