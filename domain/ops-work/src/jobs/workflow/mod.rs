@@ -271,8 +271,8 @@ enum RunStep {
     Ready(Box<PreparedTask>),
     Image(Box<PreparedTask>),
     Granted(String),
-    LaunchSite(Box<(TaskSpec, String, GrantedResources)>),
-    Intent(Box<(TaskSpec, String)>),
+    LaunchSite(Box<LaunchPlan>),
+    Intent(Box<TaskSpec>),
     IntentIntent,
     CancelWrite,
     Fence(Box<TaskSpec>),
@@ -282,6 +282,14 @@ enum RunStep {
     Recover,
     /// A child that ends the run.
     Last,
+}
+
+/// What an attempt is launched with, once the backend granted its resources.
+#[derive(Debug, PartialEq)]
+struct LaunchPlan {
+    task: TaskSpec,
+    image: String,
+    granted: GrantedResources,
 }
 
 type RunNext = Result<Next<()>, IoError>;
@@ -483,25 +491,18 @@ impl ExecutionRunOperation {
     }
 
     /// Where and with what this attempt is launched; planned until the backend accepts it.
-    fn launch_site(&mut self, task: TaskSpec, image: String, granted: GrantedResources) -> RunNext {
+    fn launch_site(&mut self, plan: LaunchPlan) -> RunNext {
         let facts = self.selected()?;
         if facts.local_site {
             let read = LocalSubjectOperation::new();
-            let held = Box::new((task, image, granted));
-            return self.call(RunStep::LaunchSite(held), IoCall::child(read));
+            return self.call(RunStep::LaunchSite(Box::new(plan)), IoCall::child(read));
         }
         let location = facts.worker_location.clone().unwrap_or_default();
-        self.write_intent(task, image, granted, location)
+        self.write_intent(plan, location)
     }
 
     /// Writes the attempt intent ahead of the submit, so a lost attempt is adoptable.
-    fn write_intent(
-        &mut self,
-        task: TaskSpec,
-        image: String,
-        resources: GrantedResources,
-        location: String,
-    ) -> RunNext {
+    fn write_intent(&mut self, plan: LaunchPlan, location: String) -> RunNext {
         let spec = self.execution()?;
         let (node_id, _) = self.serving()?;
         let facts = self.selected()?;
@@ -511,7 +512,7 @@ impl ExecutionRunOperation {
             backend: facts.name.clone(),
             executor_kind: kind.clone(),
             location,
-            resources,
+            resources: plan.granted,
             workdir: spec.workdir.clone(),
             env: recorded_env(&spec.env),
             started_at_ms: None,
@@ -521,7 +522,7 @@ impl ExecutionRunOperation {
             attempt_no: attempt.attempt,
             external_name: attempt.external_name(),
             executor_kind: kind,
-            pinned_image: image.clone(),
+            pinned_image: plan.image,
             attempt_epoch: 0,
             backend: facts.name.clone(),
             config_generation: self.receipted_generation,
@@ -535,10 +536,7 @@ impl ExecutionRunOperation {
             Some(launch),
             self.now_ms,
         );
-        self.call(
-            RunStep::Intent(Box::new((task, image))),
-            IoCall::child(write),
-        )
+        self.call(RunStep::Intent(Box::new(plan.task)), IoCall::child(write))
     }
 
     fn intent_written(&mut self, commit: AttemptCommit, task: TaskSpec) -> RunNext {
@@ -582,6 +580,223 @@ impl ExecutionRunOperation {
             PublishProgressOperation::new(self.job_id(), state, self.wiring.serving, self.now_ms);
         self.call(step, IoCall::child(publish))
     }
+
+    fn deferral_written(&mut self, result: IoResult) -> RunNext {
+        if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
+            warn!(job_id = %self.job_id(), error = %error, "Fenced first start was not deferred");
+        }
+        Ok(Next::Done(()))
+    }
+
+    fn admission_rechecked(&mut self, result: IoResult) -> RunNext {
+        match result.child::<(), JobError>()? {
+            Ok(()) => self.resolve(),
+            Err(error) => self.pre_submit(error, false),
+        }
+    }
+
+    fn backend_resolved(&mut self, result: IoResult) -> RunNext {
+        match result.child::<ResolvedBackend, JobError>()? {
+            Ok(resolved) => {
+                self.receipted = resolved.receipted;
+                self.receipted_generation = resolved.config_generation;
+                self.backend_ready(resolved.facts)
+            }
+            // A fenced refusal is retryable: the site may come back or another target may
+            // take the job.
+            Err(error) => self.pre_submit(error, false),
+        }
+    }
+
+    fn preparing_written(&mut self, result: IoResult) -> RunNext {
+        if result.child::<JobRecord, JobMutationError>()?.is_err() {
+            warn!(job_id = %self.job_id(), "Lost claim before preparing; aborting");
+            return Ok(Next::Done(()));
+        }
+        self.publish(PhysicalExecutionState::Preparing, RunStep::Published)
+    }
+
+    fn preparing_published(&mut self, result: IoResult) -> RunNext {
+        if let Err(error) = result.child::<(), LifecycleError>()? {
+            warn!(error = %error, "Execution publication failed");
+        }
+        // Staging reads input plaintext, so a locked input parks before any attempt intent.
+        let (node_id, _) = self.serving()?;
+        let node = (node_id, self.wiring.serving);
+        let park = ParkLockedOperation::new(&self.record, self.claim()?, node, self.now_ms);
+        self.call(RunStep::Parked, IoCall::child(park))
+    }
+
+    fn park_checked(&mut self, result: IoResult) -> RunNext {
+        match result.child::<bool, IoError>()? {
+            Ok(true) => Ok(Next::Done(())),
+            _ => self.prepare(),
+        }
+    }
+
+    fn attempt_prepared(&mut self, result: IoResult) -> RunNext {
+        match result.child::<PreparedTask, JobError>()? {
+            Ok(prepared) => {
+                let write = transition_to_ready(self.job_id(), self.claim()?, self.now_ms);
+                self.call(RunStep::Ready(Box::new(prepared)), IoCall::child(write))
+            }
+            Err(error) => {
+                let (node_id, _) = self.serving()?;
+                let node = (node_id, self.wiring.serving);
+                let park = ParkLockedOperation::on_error(
+                    &self.record,
+                    self.claim()?,
+                    node,
+                    &error,
+                    self.now_ms,
+                );
+                let step = RunStep::ParkedOnError(Box::new(error));
+                self.call(step, IoCall::child(park))
+            }
+        }
+    }
+
+    fn error_parked(&mut self, result: IoResult, error: JobError) -> RunNext {
+        match result.child::<bool, IoError>()? {
+            Ok(true) => Ok(Next::Done(())),
+            _ => self.pre_submit(error, false),
+        }
+    }
+
+    fn ready_written(&mut self, result: IoResult, prepared: PreparedTask) -> RunNext {
+        match result.child::<JobRecord, JobMutationError>()? {
+            Ok(_) => self.resolve_image(prepared),
+            Err(_) => Ok(Next::Done(())),
+        }
+    }
+
+    fn image_resolved(&mut self, result: IoResult, prepared: PreparedTask) -> RunNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Image(Ok(image)) => self.granted_call(prepared, image),
+            ComputeAnswer::Image(Err(error)) => self.image_failed(error),
+            _ => self.image_failed(BackendError::Unavailable("no backend".to_string())),
+        }
+    }
+
+    fn resources_granted(&mut self, result: IoResult, image: String) -> RunNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Granted { spec, resources } => match resources {
+                Ok(granted) => {
+                    let task = *spec;
+                    self.launch_site(LaunchPlan {
+                        task,
+                        image,
+                        granted,
+                    })
+                }
+                Err(error) => {
+                    let message = format!("submit failed: {error}");
+                    let job_error = match error.retryable() {
+                        true => JobError::retryable(message),
+                        false => JobError::permanent(message),
+                    };
+                    self.pre_submit(job_error, true)
+                }
+            },
+            _ => self.pre_submit(JobError::retryable("submit failed: no backend"), true),
+        }
+    }
+
+    fn site_read(&mut self, result: IoResult, plan: LaunchPlan) -> RunNext {
+        let subject = result.child::<Option<NodeSubjectRecord>, SubjectScanError>()?;
+        let location = subject
+            .ok()
+            .flatten()
+            .map(|record| record.subject.location)
+            .unwrap_or_default();
+        self.write_intent(plan, location)
+    }
+
+    fn intent_answered(&mut self, result: IoResult, task: TaskSpec) -> RunNext {
+        match result.child::<AttemptCommit, JobMutationError>()? {
+            Ok(commit) => self.intent_written(commit, task),
+            Err(JobMutationError::IntentConflict) => {
+                let read = read_job_record(self.job_id());
+                self.call(RunStep::IntentIntent, IoCall::child(read))
+            }
+            Err(_) => Ok(Next::Done(())),
+        }
+    }
+
+    fn conflict_record_read(&mut self, result: IoResult) -> RunNext {
+        let record = result.child::<Option<JobRecord>, JobMutationError>()?;
+        match record
+            .ok()
+            .flatten()
+            .is_some_and(|record| record.cancel_requested)
+        {
+            true => self.cancel_write(RunStep::CancelWrite),
+            false => Ok(Next::Done(())),
+        }
+    }
+
+    fn fence_answered(&mut self, result: IoResult, task: Box<TaskSpec>) -> RunNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Done(Ok(())) => {
+                let call = self.scope()?.backend(ComputeRequest::Submit(task));
+                self.call(RunStep::Submit, call)
+            }
+            _ => Ok(Next::Done(())),
+        }
+    }
+
+    fn submit_answered(&mut self, result: IoResult) -> RunNext {
+        match compute_answer(result)? {
+            ComputeAnswer::Submitted(Ok(status)) => self.submitted(status),
+            ComputeAnswer::Submitted(Err(BackendError::Cancelled)) => {
+                self.finalize(FinalizeGoal::Cancel)
+            }
+            // The submit outcome is unknown: reconciliation decides adoption.
+            ComputeAnswer::Submitted(Err(error)) => {
+                let recover = RecoverSubmitOperation::new(self.scope()?, error);
+                self.call(RunStep::Recover, IoCall::child(recover))
+            }
+            _ => {
+                let error = BackendError::Unavailable("no backend".to_string());
+                let recover = RecoverSubmitOperation::new(self.scope()?, error);
+                self.call(RunStep::Recover, IoCall::child(recover))
+            }
+        }
+    }
+
+    fn running_written(&mut self, result: IoResult) -> RunNext {
+        match result.child::<JobRecord, JobMutationError>()? {
+            Ok(running) => {
+                let step = RunStep::Progress(running.cancel_requested);
+                self.publish(PhysicalExecutionState::Running, step)
+            }
+            Err(_) => Ok(Next::Done(())),
+        }
+    }
+
+    fn running_published(&mut self, result: IoResult, cancel_requested: bool) -> RunNext {
+        if let Err(error) = result.child::<(), LifecycleError>()? {
+            warn!(error = %error, "Execution publication failed");
+        }
+        match cancel_requested {
+            true => self.finalize(FinalizeGoal::Cancel),
+            false => self.supervise(),
+        }
+    }
+
+    fn recovery_answered(&mut self, result: IoResult) -> RunNext {
+        match result.child::<bool, IoError>()? {
+            Ok(true) => self.supervise(),
+            _ => Ok(Next::Done(())),
+        }
+    }
+
+    fn run_settled(&mut self, result: IoResult) -> RunNext {
+        if let Err(error) = result.child::<(), IoError>()? {
+            warn!(job_id = %self.job_id(), %error, "Execution run failed to settle");
+        }
+        Ok(Next::Done(()))
+    }
 }
 
 impl Operation for ExecutionRunOperation {
@@ -622,179 +837,30 @@ impl Operation for ExecutionRunOperation {
     }
 
     fn next(&mut self, result: IoResult) -> RunNext {
-        let job_id = self.job_id();
         match std::mem::replace(&mut self.step, RunStep::Last) {
             RunStep::FreshCancel => self.cancelled(result, "Fresh cancellation write failed"),
             RunStep::StartFence => self.fenced(result),
-            RunStep::Deferred => {
-                if let Err(error) = result.child::<ReleaseOutcome, JobMutationError>()? {
-                    warn!(job_id = %job_id, error = %error, "Fenced first start was not deferred");
-                }
-                Ok(Next::Done(()))
-            }
-            RunStep::Recheck => match result.child::<(), JobError>()? {
-                Ok(()) => self.resolve(),
-                Err(error) => self.pre_submit(error, false),
-            },
-            // A fenced refusal is retryable: the site may come back or another target may
-            // take the job.
-            RunStep::Resolve => match result.child::<ResolvedBackend, JobError>()? {
-                Ok(resolved) => {
-                    self.receipted = resolved.receipted;
-                    self.receipted_generation = resolved.config_generation;
-                    self.backend_ready(resolved.facts)
-                }
-                Err(error) => self.pre_submit(error, false),
-            },
-            RunStep::Preparing => {
-                if result.child::<JobRecord, JobMutationError>()?.is_err() {
-                    warn!(job_id = %job_id, "Lost claim before preparing; aborting");
-                    return Ok(Next::Done(()));
-                }
-                self.publish(PhysicalExecutionState::Preparing, RunStep::Published)
-            }
-            // Staging reads input plaintext, so a locked input parks before any attempt intent.
-            RunStep::Published => {
-                if let Err(error) = result.child::<(), LifecycleError>()? {
-                    warn!(error = %error, "Execution publication failed");
-                }
-                let (node_id, _) = self.serving()?;
-                let node = (node_id, self.wiring.serving);
-                let park = ParkLockedOperation::new(&self.record, self.claim()?, node, self.now_ms);
-                self.call(RunStep::Parked, IoCall::child(park))
-            }
-            RunStep::Parked => match result.child::<bool, IoError>()? {
-                Ok(true) => Ok(Next::Done(())),
-                _ => self.prepare(),
-            },
-            RunStep::Prepare => match result.child::<PreparedTask, JobError>()? {
-                Ok(prepared) => {
-                    let write = transition_to_ready(job_id, self.claim()?, self.now_ms);
-                    self.call(RunStep::Ready(Box::new(prepared)), IoCall::child(write))
-                }
-                Err(error) => {
-                    let (node_id, _) = self.serving()?;
-                    let node = (node_id, self.wiring.serving);
-                    let park = ParkLockedOperation::on_error(
-                        &self.record,
-                        self.claim()?,
-                        node,
-                        &error,
-                        self.now_ms,
-                    );
-                    let step = RunStep::ParkedOnError(Box::new(error));
-                    self.call(step, IoCall::child(park))
-                }
-            },
-            RunStep::ParkedOnError(error) => match result.child::<bool, IoError>()? {
-                Ok(true) => Ok(Next::Done(())),
-                _ => self.pre_submit(*error, false),
-            },
-            RunStep::Ready(prepared) => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(_) => self.resolve_image(*prepared),
-                Err(_) => Ok(Next::Done(())),
-            },
-            RunStep::Image(prepared) => match compute_answer(result)? {
-                ComputeAnswer::Image(Ok(image)) => self.granted_call(*prepared, image),
-                ComputeAnswer::Image(Err(error)) => self.image_failed(error),
-                _ => self.image_failed(BackendError::Unavailable("no backend".to_string())),
-            },
-            RunStep::Granted(image) => match compute_answer(result)? {
-                ComputeAnswer::Granted { spec, resources } => match resources {
-                    Ok(granted) => self.launch_site(*spec, image, granted),
-                    Err(error) => {
-                        let message = format!("submit failed: {error}");
-                        let job_error = match error.retryable() {
-                            true => JobError::retryable(message),
-                            false => JobError::permanent(message),
-                        };
-                        self.pre_submit(job_error, true)
-                    }
-                },
-                _ => self.pre_submit(JobError::retryable("submit failed: no backend"), true),
-            },
-            RunStep::LaunchSite(held) => {
-                let (task, image, granted) = *held;
-                let subject = result.child::<Option<NodeSubjectRecord>, SubjectScanError>()?;
-                let location = subject
-                    .ok()
-                    .flatten()
-                    .map(|record| record.subject.location)
-                    .unwrap_or_default();
-                self.write_intent(task, image, granted, location)
-            }
-            RunStep::Intent(held) => {
-                let (task, _) = *held;
-                match result.child::<AttemptCommit, JobMutationError>()? {
-                    Ok(commit) => self.intent_written(commit, task),
-                    Err(JobMutationError::IntentConflict) => {
-                        let read = read_job_record(job_id);
-                        self.call(RunStep::IntentIntent, IoCall::child(read))
-                    }
-                    Err(_) => Ok(Next::Done(())),
-                }
-            }
-            RunStep::IntentIntent => {
-                let record = result.child::<Option<JobRecord>, JobMutationError>()?;
-                match record
-                    .ok()
-                    .flatten()
-                    .is_some_and(|record| record.cancel_requested)
-                {
-                    true => self.cancel_write(RunStep::CancelWrite),
-                    false => Ok(Next::Done(())),
-                }
-            }
+            RunStep::Deferred => self.deferral_written(result),
+            RunStep::Recheck => self.admission_rechecked(result),
+            RunStep::Resolve => self.backend_resolved(result),
+            RunStep::Preparing => self.preparing_written(result),
+            RunStep::Published => self.preparing_published(result),
+            RunStep::Parked => self.park_checked(result),
+            RunStep::Prepare => self.attempt_prepared(result),
+            RunStep::ParkedOnError(error) => self.error_parked(result, *error),
+            RunStep::Ready(prepared) => self.ready_written(result, *prepared),
+            RunStep::Image(prepared) => self.image_resolved(result, *prepared),
+            RunStep::Granted(image) => self.resources_granted(result, image),
+            RunStep::LaunchSite(plan) => self.site_read(result, *plan),
+            RunStep::Intent(task) => self.intent_answered(result, *task),
+            RunStep::IntentIntent => self.conflict_record_read(result),
             RunStep::CancelWrite => self.cancelled(result, "Pre-submit cancellation write failed"),
-            RunStep::Fence(task) => match compute_answer(result)? {
-                ComputeAnswer::Done(Ok(())) => {
-                    let call = self.scope()?.backend(ComputeRequest::Submit(task));
-                    self.call(RunStep::Submit, call)
-                }
-                _ => Ok(Next::Done(())),
-            },
-            RunStep::Submit => match compute_answer(result)? {
-                ComputeAnswer::Submitted(Ok(status)) => self.submitted(status),
-                ComputeAnswer::Submitted(Err(BackendError::Cancelled)) => {
-                    self.finalize(FinalizeGoal::Cancel)
-                }
-                // The submit outcome is unknown: reconciliation decides adoption.
-                ComputeAnswer::Submitted(Err(error)) => {
-                    let recover = RecoverSubmitOperation::new(self.scope()?, error);
-                    self.call(RunStep::Recover, IoCall::child(recover))
-                }
-                _ => {
-                    let error = BackendError::Unavailable("no backend".to_string());
-                    let recover = RecoverSubmitOperation::new(self.scope()?, error);
-                    self.call(RunStep::Recover, IoCall::child(recover))
-                }
-            },
-            RunStep::Running => match result.child::<JobRecord, JobMutationError>()? {
-                Ok(running) => {
-                    let step = RunStep::Progress(running.cancel_requested);
-                    self.publish(PhysicalExecutionState::Running, step)
-                }
-                Err(_) => Ok(Next::Done(())),
-            },
-            RunStep::Progress(cancel_requested) => {
-                if let Err(error) = result.child::<(), LifecycleError>()? {
-                    warn!(error = %error, "Execution publication failed");
-                }
-                match cancel_requested {
-                    true => self.finalize(FinalizeGoal::Cancel),
-                    false => self.supervise(),
-                }
-            }
-            RunStep::Recover => match result.child::<bool, IoError>()? {
-                Ok(true) => self.supervise(),
-                _ => Ok(Next::Done(())),
-            },
-            RunStep::Last => {
-                if let Err(error) = result.child::<(), IoError>()? {
-                    warn!(job_id = %job_id, %error, "Execution run failed to settle");
-                }
-                Ok(Next::Done(()))
-            }
+            RunStep::Fence(task) => self.fence_answered(result, task),
+            RunStep::Submit => self.submit_answered(result),
+            RunStep::Running => self.running_written(result),
+            RunStep::Progress(cancel_requested) => self.running_published(result, cancel_requested),
+            RunStep::Recover => self.recovery_answered(result),
+            RunStep::Last => self.run_settled(result),
         }
     }
 }
