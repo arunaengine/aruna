@@ -1097,3 +1097,52 @@ fn maps_storage_errors() {
         Err(IoError::Unexpected { .. })
     ));
 }
+
+// A net call runs as its effect, and its answer reads back as the net event.
+#[test]
+fn reads_net_events() {
+    let wake = NetEffect::WakeInbox(Vec::new());
+    let mut operation = run(script(vec![IoCall::net(wake.clone())]), false);
+    assert_eq!(operation.start().as_slice(), &[Effect::Net(wake)]);
+    assert!(operation.step(Event::Net(NetEvent::InboxWoken)).is_empty());
+    let mut seen = operation.finalize().expect("the net call finishes");
+    let answer = seen.pop().map(IoResult::net);
+    assert_eq!(answer, Some(Ok(NetEvent::InboxWoken)));
+    let refused = IoError::Unexpected {
+        expected: "a net event",
+        got: "TaskEvent::TimerCancelled",
+    };
+    assert_eq!(IoResult::Event(Box::new(cancelled())).net(), Err(refused));
+    let refused = IoError::Unexpected {
+        expected: "IoResult::Event",
+        got: "IoResult::Done",
+    };
+    assert_eq!(IoResult::Done.net(), Err(refused));
+}
+
+// A task call runs as its effect, and its answer reads back as the task event.
+#[test]
+fn reads_task_events() {
+    let cancel = TaskEffect::CancelTimer {
+        key: TaskKey::DrainSyncOutbox,
+    };
+    let mut operation = run(script(vec![IoCall::task(cancel.clone())]), false);
+    assert_eq!(operation.start().as_slice(), &[Effect::Task(cancel)]);
+    assert!(operation.step(cancelled()).is_empty());
+    let mut seen = operation.finalize().expect("the task call finishes");
+    let expected = TaskEvent::TimerCancelled {
+        key: TaskKey::DrainSyncOutbox,
+    };
+    assert_eq!(seen.pop().map(IoResult::task), Some(Ok(expected)));
+    let woken = IoResult::Event(Box::new(Event::Net(NetEvent::InboxWoken)));
+    let refused = IoError::Unexpected {
+        expected: "a task event",
+        got: "NetEvent::InboxWoken",
+    };
+    assert_eq!(woken.task(), Err(refused));
+    let refused = IoError::Unexpected {
+        expected: "IoResult::Event",
+        got: "IoResult::Woke",
+    };
+    assert_eq!(IoResult::Woke.task(), Err(refused));
+}
