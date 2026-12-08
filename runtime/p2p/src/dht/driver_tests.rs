@@ -2,10 +2,24 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use super::transactions::{
+    REVISION_BLOCK_SIZE, decode_counter, mutate_storage_entries, mutate_storage_with,
+};
 use super::*;
+use crate::dht::constants::{
+    DHT_META_KEYSPACE, ENTRIES_PER_KEY, INBOUND_STORAGE_BUDGET, KEY_COUNT_KEY, MAX_MESSAGE_SIZE,
+    MAX_STORED_KEYS,
+};
+use crate::dht::kbucket::K;
+use crate::dht::rpc::{encode_request_frame, validate_response};
+use crate::dht::storage::{deadline_key, encode_entries};
 use crate::test_support::make_node;
+use aruna_clock::unix_timestamp_secs;
+use aruna_core::alpn::Alpn;
+use aruna_core::errors::StorageError;
 use aruna_core::handle::Handle;
 use aruna_core::structs::identity::realm::RealmId;
+use aruna_core::types::TxnId;
 use aruna_storage::storage::handle::StorageHandle;
 use aruna_storage::storage::memory::MemoryStorage;
 use tempfile::{TempDir, tempdir};

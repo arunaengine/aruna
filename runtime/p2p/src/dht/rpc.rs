@@ -1,4 +1,5 @@
-//! Re-exports the DHT wire messages from core and names their kinds for telemetry.
+//! Re-exports the DHT wire messages from core, names their kinds and exchanges them over
+//! Iroh streams.
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
@@ -7,6 +8,21 @@ pub use aruna_core::dht_protocol::{
     decode_response, decode_traced_request, encode_request, encode_response, encode_traced_request,
     signed_record_bytes, verify_record, verify_stored_value,
 };
+
+use std::time::{Duration, Instant};
+
+use aruna_core::alpn::Alpn;
+use aruna_core::id::NodeId;
+use aruna_core::telemetry::{duration_ms, record_duration_ms};
+use aruna_core::trace_context::DistributedTraceContext;
+use iroh::endpoint::{RecvStream, SendStream};
+use tracing::{Span, debug, trace};
+
+use super::constants::{ENTRIES_PER_KEY, MAX_MESSAGE_SIZE, RPC_TIMEOUT};
+use super::kbucket::K;
+use super::protocol::{DhtIoError, OpId, RpcPhase};
+use crate::connection_pool::{ConnectionPool, PoolConnectError};
+use crate::telemetry::{record_selected_path, warn_iroh_phase, warn_iroh_request};
 
 pub(super) const fn request_kind(request: &DhtRequest) -> &'static str {
     match request {
@@ -25,6 +41,380 @@ pub(super) const fn response_kind(response: &DhtResponse) -> &'static str {
         DhtResponse::Stored => "stored",
         DhtResponse::Error { .. } => "error",
     }
+}
+
+fn pool_connect_error(error: PoolConnectError) -> DhtIoError {
+    match error {
+        PoolConnectError::Timeout => DhtIoError::Timeout,
+        PoolConnectError::Shutdown => DhtIoError::Shutdown,
+        other => DhtIoError::network(other),
+    }
+}
+
+pub(super) fn encode_request_frame(
+    request: &DhtRequest,
+    trace_context: Option<DistributedTraceContext>,
+) -> Result<Vec<u8>, DhtIoError> {
+    let bytes = encode_traced_request(request, trace_context)?;
+    if bytes.len() > MAX_MESSAGE_SIZE {
+        return Err(DhtIoError::invalid_request("request too large"));
+    }
+    Ok(bytes)
+}
+
+#[tracing::instrument(
+    name = "dht.rpc.request.io",
+    level = "debug",
+    skip(connection_pool, request, trace_context),
+    fields(op_id, phase = ?phase, peer = %peer, request = request_kind(&request))
+)]
+pub(super) async fn rpc_request(
+    connection_pool: ConnectionPool,
+    op_id: OpId,
+    phase: RpcPhase,
+    peer: NodeId,
+    request: DhtRequest,
+    trace_context: Option<DistributedTraceContext>,
+) -> Result<DhtResponse, DhtIoError> {
+    let span = Span::current();
+    let total_started = Instant::now();
+    let request_bytes = encode_request_frame(&request, trace_context)?;
+    span.record("iroh.request_bytes", request_bytes.len() as u64);
+
+    let connect_started = Instant::now();
+    let conn = match connection_pool.get_or_connect(peer, Alpn::Dht).await {
+        Ok(conn) => {
+            let elapsed = connect_started.elapsed();
+            record_duration_ms(&span, "iroh.connect_ms", elapsed);
+            warn_iroh_phase("dht.rpc", "connect", elapsed);
+            trace!(
+                event = "dht.rpc.iroh_phase",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                iroh_phase = "connect",
+                duration_ms = duration_ms(elapsed),
+                "Completed Iroh DHT RPC phase"
+            );
+            conn
+        }
+        Err(error) => {
+            let elapsed = connect_started.elapsed();
+            record_duration_ms(&span, "iroh.connect_ms", elapsed);
+            debug!(
+                event = "dht.rpc.iroh_connect_failed",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                error = %error,
+                "Iroh DHT RPC connect failed"
+            );
+            return Err(pool_connect_error(error));
+        }
+    };
+
+    record_selected_path(&span, &conn);
+
+    let open_started = Instant::now();
+    let (mut send, mut recv) = match tokio::time::timeout(RPC_TIMEOUT, conn.open_bi()).await {
+        Ok(Ok(streams)) => {
+            let elapsed = open_started.elapsed();
+            record_duration_ms(&span, "iroh.open_bi_ms", elapsed);
+            warn_iroh_phase("dht.rpc", "open_bi", elapsed);
+            trace!(
+                event = "dht.rpc.iroh_phase",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                iroh_phase = "open_bi",
+                duration_ms = duration_ms(elapsed),
+                "Completed Iroh DHT RPC phase"
+            );
+            streams
+        }
+        Ok(Err(error)) => {
+            let elapsed = open_started.elapsed();
+            record_duration_ms(&span, "iroh.open_bi_ms", elapsed);
+            debug!(
+                event = "dht.rpc.iroh_open_bi_failed",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                error = %error,
+                "Iroh DHT RPC bidirectional stream open failed"
+            );
+            return Err(DhtIoError::network(error));
+        }
+        Err(error) => {
+            let elapsed = open_started.elapsed();
+            record_duration_ms(&span, "iroh.open_bi_ms", elapsed);
+            debug!(
+                event = "dht.rpc.iroh_open_bi_timeout",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                timeout_ms = duration_ms(RPC_TIMEOUT),
+                error = %error,
+                "Iroh DHT RPC bidirectional stream open timed out"
+            );
+            return Err(error.into());
+        }
+    };
+
+    let len = (request_bytes.len() as u32).to_be_bytes();
+
+    let write_started = Instant::now();
+    match tokio::time::timeout(RPC_TIMEOUT, async {
+        send.write_all(&len).await.map_err(DhtIoError::network)?;
+        send.write_all(&request_bytes)
+            .await
+            .map_err(DhtIoError::network)?;
+        send.finish().map_err(DhtIoError::network)?;
+        Ok::<(), DhtIoError>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            let elapsed = write_started.elapsed();
+            record_duration_ms(&span, "iroh.write_request_ms", elapsed);
+            debug!(
+                event = "dht.rpc.write_request_failed",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                error = %error,
+                "Failed to write Iroh DHT RPC request"
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            let elapsed = write_started.elapsed();
+            record_duration_ms(&span, "iroh.write_request_ms", elapsed);
+            debug!(
+                event = "dht.rpc.write_request_timeout",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                timeout_ms = duration_ms(RPC_TIMEOUT),
+                error = %error,
+                "Timed out writing Iroh DHT RPC request"
+            );
+            return Err(error.into());
+        }
+    }
+    let elapsed = write_started.elapsed();
+    record_duration_ms(&span, "iroh.write_request_ms", elapsed);
+    warn_iroh_phase("dht.rpc", "write_request", elapsed);
+    trace!(
+        event = "dht.rpc.iroh_phase",
+        op_id,
+        phase = ?phase,
+        peer = %peer,
+        iroh_phase = "write_request",
+        duration_ms = duration_ms(elapsed),
+        request_bytes = request_bytes.len(),
+        "Completed Iroh DHT RPC phase"
+    );
+
+    let mut len_buf = [0u8; 4];
+    let wait_response_started = Instant::now();
+    match tokio::time::timeout(RPC_TIMEOUT, recv.read_exact(&mut len_buf)).await {
+        Ok(Ok(_)) => {
+            let elapsed = wait_response_started.elapsed();
+            record_duration_ms(&span, "iroh.wait_response_header_ms", elapsed);
+            warn_iroh_phase("dht.rpc", "wait_response_header", elapsed);
+            trace!(
+                event = "dht.rpc.iroh_phase",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                iroh_phase = "wait_response_header",
+                duration_ms = duration_ms(elapsed),
+                "Completed Iroh DHT RPC phase"
+            );
+        }
+        Ok(Err(error)) => {
+            let elapsed = wait_response_started.elapsed();
+            record_duration_ms(&span, "iroh.wait_response_header_ms", elapsed);
+            return Err(DhtIoError::network(error));
+        }
+        Err(error) => {
+            let elapsed = wait_response_started.elapsed();
+            record_duration_ms(&span, "iroh.wait_response_header_ms", elapsed);
+            debug!(
+                event = "dht.rpc.iroh_response_timeout",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                error = %error,
+                "Timed out waiting for Iroh DHT RPC response header"
+            );
+            return Err(error.into());
+        }
+    }
+
+    let response_len = u32::from_be_bytes(len_buf) as usize;
+    span.record("iroh.response_bytes", response_len as u64);
+    if response_len > MAX_MESSAGE_SIZE {
+        return Err(DhtIoError::invalid_response("response too large"));
+    }
+
+    let mut response_bytes = vec![0u8; response_len];
+    let read_body_started = Instant::now();
+    match tokio::time::timeout(RPC_TIMEOUT, recv.read_exact(&mut response_bytes)).await {
+        Ok(Ok(_)) => {
+            let elapsed = read_body_started.elapsed();
+            record_duration_ms(&span, "iroh.read_response_body_ms", elapsed);
+            warn_iroh_phase("dht.rpc", "read_response_body", elapsed);
+            trace!(
+                event = "dht.rpc.iroh_phase",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                iroh_phase = "read_response_body",
+                duration_ms = duration_ms(elapsed),
+                response_bytes = response_len,
+                "Completed Iroh DHT RPC phase"
+            );
+        }
+        Ok(Err(error)) => {
+            let elapsed = read_body_started.elapsed();
+            record_duration_ms(&span, "iroh.read_response_body_ms", elapsed);
+            return Err(DhtIoError::network(error));
+        }
+        Err(error) => {
+            let elapsed = read_body_started.elapsed();
+            record_duration_ms(&span, "iroh.read_response_body_ms", elapsed);
+            debug!(
+                event = "dht.rpc.iroh_response_timeout",
+                op_id,
+                phase = ?phase,
+                peer = %peer,
+                duration_ms = duration_ms(elapsed),
+                error = %error,
+                "Timed out reading Iroh DHT RPC response body"
+            );
+            return Err(error.into());
+        }
+    }
+
+    let total_elapsed = total_started.elapsed();
+    record_duration_ms(&span, "iroh.total_ms", total_elapsed);
+    warn_iroh_request("dht.rpc", total_elapsed);
+    trace!(
+        event = "dht.rpc.iroh_completed",
+        op_id,
+        phase = ?phase,
+        peer = %peer,
+        duration_ms = duration_ms(total_elapsed),
+        request_bytes = request_bytes.len(),
+        response_bytes = response_len,
+        "Completed Iroh DHT RPC"
+    );
+
+    let response = decode_response(&response_bytes)?;
+    validate_response(&response)?;
+    Ok(response)
+}
+
+pub(super) fn validate_response(response: &DhtResponse) -> Result<(), DhtIoError> {
+    match response {
+        DhtResponse::Nodes { nodes } if nodes.len() > K => {
+            Err(DhtIoError::invalid_response("too many DHT nodes"))
+        }
+        DhtResponse::Value {
+            entries,
+            closer_nodes,
+        } if entries.len() > ENTRIES_PER_KEY || closer_nodes.len() > K => {
+            Err(DhtIoError::invalid_response("too many DHT values or nodes"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) async fn read_stream_request(
+    recv: &mut RecvStream,
+) -> Result<(Option<DistributedTraceContext>, DhtRequest), DhtIoError> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf)
+        .await
+        .map_err(DhtIoError::network)?;
+
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(DhtIoError::invalid_response("request too large"));
+    }
+
+    let mut req_bytes = vec![0u8; len];
+    recv.read_exact(&mut req_bytes)
+        .await
+        .map_err(DhtIoError::network)?;
+
+    match recv.read_chunk(1).await {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return Err(DhtIoError::invalid_response("request framing mismatch"));
+        }
+        Err(err) => return Err(DhtIoError::network(err)),
+    }
+
+    Ok(decode_traced_request(&req_bytes)?)
+}
+
+pub(super) async fn write_stream_response(
+    send: &mut SendStream,
+    response: &DhtResponse,
+) -> Result<(), DhtIoError> {
+    let response_bytes = encode_response(response)?;
+
+    if response_bytes.len() > MAX_MESSAGE_SIZE {
+        return Err(DhtIoError::invalid_response("response too large"));
+    }
+
+    let len = (response_bytes.len() as u32).to_be_bytes();
+    let started = Instant::now();
+    match tokio::time::timeout(RPC_TIMEOUT, async {
+        send.write_all(&len).await.map_err(DhtIoError::network)?;
+        send.write_all(&response_bytes)
+            .await
+            .map_err(DhtIoError::network)?;
+        send.finish().map_err(DhtIoError::network)?;
+        Ok::<(), DhtIoError>(())
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            debug!(
+                event = "dht.rpc.write_response_failed",
+                duration_ms = duration_ms(started.elapsed()),
+                error = %error,
+                "Failed to write inbound DHT RPC response"
+            );
+            return Err(error);
+        }
+        Err(error) => {
+            debug!(
+                event = "dht.rpc.write_response_timeout",
+                duration_ms = duration_ms(started.elapsed()),
+                timeout_ms = duration_ms(RPC_TIMEOUT),
+                error = %error,
+                "Timed out writing inbound DHT RPC response"
+            );
+            return Err(error.into());
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_millis(100), send.stopped()).await;
+
+    Ok(())
 }
 
 #[cfg(test)]
