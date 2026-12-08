@@ -2,10 +2,14 @@
 // Copyright (c) 2026 The Aruna Contributors
 // SPDX-License-Identifier: MIT or Apache-2.0
 
+use crate::driver::groups::{GroupEnd, GroupRun, MemberStop, run_all, run_window};
+use crate::driver::transactions::{
+    MAX_TRACKED_TRANSACTIONS, TransactionEffect, TransactionState, TransactionTracker,
+    extend_unblocked,
+};
 use crate::driver::{
-    DriverContext, GroupEnd, GroupRun, HangLimits, Instant, MAX_TRACKED_TRANSACTIONS, MemberStop,
-    ParentRun, TransactionEffect, TransactionState, TransactionTracker, dispatch_bounded, drive,
-    drive_retry, drive_retry_until, drive_until, extend_unblocked, run_all, run_window,
+    DriverContext, HangLimits, Instant, ParentRun, dispatch_bounded, drive, drive_retry,
+    drive_retry_until, drive_until,
 };
 use crate::testing::freeze_clock;
 use aruna_core::calls::{CallRun, IoCall, IoError, IoResult, Next};
@@ -1954,8 +1958,9 @@ async fn child_hold_capped() {
 fn unused_holds_dropped() {
     // An install scope nobody holds leaves the table once another scope is taken.
     let first = HoldScope::PluginInstall(ulid::Ulid::from_bytes([41u8; 16]));
-    let released = std::sync::Arc::downgrade(&super::local_hold(first));
-    let other = super::local_hold(HoldScope::PluginInstall(ulid::Ulid::from_bytes([42u8; 16])));
+    let released = std::sync::Arc::downgrade(&super::holds::local_hold(first));
+    let other =
+        super::holds::local_hold(HoldScope::PluginInstall(ulid::Ulid::from_bytes([42u8; 16])));
     assert!(released.upgrade().is_none());
     drop(other);
 }

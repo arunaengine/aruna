@@ -9,9 +9,9 @@ use aruna_compute::registry::ExecutorRegistry;
 use aruna_core::backoff::conflict_backoff;
 use aruna_core::calls::CallRun;
 use aruna_core::compute::offer::BackendLimits;
-use aruna_core::effects::{BlobEffect, Effect, EffectGroup, GroupForm, StorageEffect};
+use aruna_core::effects::{BlobEffect, Effect, StorageEffect};
 use aruna_core::errors::StorageError;
-use aruna_core::events::{Event, GroupEvent, GroupResult, StorageEvent};
+use aruna_core::events::{Event, StorageEvent};
 use aruna_core::heartbeat::{Heard, HeldHeartbeat, Here, MAX_HEARTBEAT_AGE};
 use aruna_core::id::NodeId;
 use aruna_core::keyspaces::{
@@ -19,18 +19,16 @@ use aruna_core::keyspaces::{
 };
 use aruna_core::node::facts::{NodeFacts, class_labels, permille_of};
 use aruna_core::operation::SubOperation;
-use aruna_core::operation::{AfterConflict, HoldScope, Operation};
+use aruna_core::operation::{AfterConflict, Operation};
 use aruna_core::structs::info::{BlobState, NetState, RequestSummaryState, Status};
 use aruna_core::structs::storage::routing::NodeRouting;
-use aruna_core::types::{Effects, TxnId};
+use aruna_core::types::Effects;
 use aruna_p2p::NetHandle;
 use aruna_rdf_graph::GraphHandle;
 use aruna_scheduler::TaskHandle;
 use aruna_storage::storage;
 use aruna_vfs::VfsHold;
-use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
-use futures_util::stream::FuturesUnordered;
 use std::any::{type_name, type_name_of_val};
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -43,6 +41,179 @@ use tracing::{Instrument, debug, debug_span, error, trace, warn};
 use crate::clock;
 use crate::effect_adapters;
 use crate::recorder;
+
+#[path = "groups.rs"]
+mod groups;
+#[path = "holds.rs"]
+mod holds;
+#[path = "transactions.rs"]
+mod transactions;
+
+use groups::{GroupEnd, run_group};
+use holds::{holding, take_hold};
+use transactions::{
+    TransactionEffect, TransactionTracker, abort_leaked_transaction, commit_done, extend_unblocked,
+    transaction_effect,
+};
+
+/// Drives an operation under one wall-clock deadline. Cleanup after expiry is
+/// bounded and unresolved transaction ownership is handed to storage.
+#[tracing::instrument(
+    name = "operation",
+    level = "debug",
+    skip(operation, context),
+    fields(operation = type_name::<O>())
+)]
+pub async fn drive_until<O: Operation>(
+    operation: O,
+    context: &DriverContext,
+    deadline: tokio::time::Instant,
+) -> Result<O::Output, O::Error> {
+    run_machine(CallRun::new(operation), context, Some(deadline))
+        .await
+        .0
+}
+
+/// Drives an operation without a deadline. Transaction ownership and the effect
+/// loop are the same as [`drive_until`]; only the deadline and its logging differ.
+#[tracing::instrument(
+    name = "operation",
+    level = "debug",
+    skip(operation, context),
+    fields(operation = type_name::<O>())
+)]
+pub async fn drive<O: Operation>(
+    operation: O,
+    context: &DriverContext,
+) -> Result<O::Output, O::Error> {
+    run_machine(CallRun::new(operation), context, None).await.0
+}
+
+/// Drives one `CallRun`, returning its outcome and whether the runner saw a storage conflict.
+async fn run_machine<P: Operation>(
+    mut operation: CallRun<P>,
+    context: &DriverContext,
+    deadline: Option<tokio::time::Instant>,
+) -> (Result<P::Output, P::Error>, bool) {
+    let operation_name = type_name::<CallRun<P>>();
+    if deadline.is_none() {
+        trace!(
+            event = "operation.started",
+            operation = %operation_name,
+            "Starting operation"
+        );
+    }
+
+    let scope = operation.hold_scope();
+    let _hold = match deadline {
+        Some(limit) => match tokio::time::timeout_at(limit, take_hold(context, scope)).await {
+            Ok(hold) => hold,
+            Err(_) => {
+                warn!(
+                    operation = %operation_name,
+                    "Operation deadline expired while it waited for its backend hold"
+                );
+                let _ = operation.abort();
+                let conflicted = operation.lost_conflict();
+                return (operation.finalize(), conflicted);
+            }
+        },
+        None => take_hold(context, scope).await,
+    };
+    let mut run = ParentRun(&mut operation, None);
+    let label = deadline.map(|_| operation_name);
+    // Heap the effect loop: an adapter may drive another operation inline, and
+    // nested effect-loop futures otherwise stack up in one caller's future.
+    let mut state = Box::pin(holding(
+        scope,
+        drive_effects(&mut run, context, 0, deadline, label),
+    ))
+    .await;
+    let record = run.1;
+    if deadline.is_some() && !operation.is_complete() {
+        // Nonterminal operations cannot finalize. Drop late cleanup effects and let the
+        // tracker resolve any transaction they name.
+        let _ = operation.abort();
+    }
+    let cleanup_until = deadline.map(|limit| state.cleanup_deadline.unwrap_or(limit));
+    abort_leaked_transaction(&mut state.tracker, context, 0, cleanup_until).await;
+    let conflicted = operation.lost_conflict();
+    let result = operation.finalize();
+    record_end(record, &result);
+    match &result {
+        Ok(_) if deadline.is_none() => trace!(
+            event = "operation.completed",
+            operation = %operation_name,
+            "Completed operation"
+        ),
+        Ok(_) => {}
+        Err(error) if P::expected_error(error) => debug!(
+            event = "operation.rejected",
+            operation = %operation_name,
+            error = ?error,
+            "Operation rejected"
+        ),
+        Err(error) => error!(
+            event = "operation.failed",
+            operation = %operation_name,
+            error = ?error,
+            "Operation failed"
+        ),
+    }
+    (result, conflicted)
+}
+
+/// Drives a fresh operation from `build`; after a conflict (`lost_conflict` or `is_conflict`) it
+/// builds the next attempt and asks its `on_conflict` to rerun after a backoff seeded by `seed`.
+pub async fn drive_retry<O: Operation>(
+    mut build: impl FnMut() -> O,
+    context: &DriverContext,
+    seed: &[u8],
+) -> Result<O::Output, O::Error> {
+    retry_machine(move || CallRun::new(build()), context, seed, None).await
+}
+
+/// [`drive_retry`] with every attempt and backoff under one wall-clock deadline, as
+/// [`drive_until`] runs one attempt.
+pub async fn drive_retry_until<O: Operation>(
+    mut build: impl FnMut() -> O,
+    context: &DriverContext,
+    seed: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<O::Output, O::Error> {
+    let build = move || CallRun::new(build());
+    retry_machine(build, context, seed, Some(deadline)).await
+}
+
+async fn retry_machine<P: Operation>(
+    mut build: impl FnMut() -> CallRun<P>,
+    context: &DriverContext,
+    seed: &[u8],
+    deadline: Option<tokio::time::Instant>,
+) -> Result<P::Output, P::Error> {
+    let mut operation = build();
+    let mut attempt: u32 = 0;
+    loop {
+        let (result, conflicted) = run_machine(operation, context, deadline).await;
+        let error = match result {
+            Err(error) if conflicted || P::is_conflict(&error) => error,
+            result => return result,
+        };
+        attempt = attempt.saturating_add(1);
+        operation = build();
+        match operation.on_conflict(attempt) {
+            AfterConflict::Rerun => {
+                let index = usize::try_from(attempt - 1).unwrap_or(usize::MAX);
+                let wake = tokio::time::Instant::now() + conflict_backoff(index, seed);
+                // A backoff past the deadline ends there; the next attempt then expires at once.
+                tokio::time::sleep_until(deadline.map_or(wake, |deadline| deadline.min(wake)))
+                    .await;
+            }
+            AfterConflict::Finish(output) => return Ok(output),
+            AfterConflict::Fail => return Err(error),
+        }
+    }
+}
 
 /// Node-local routing inputs for a caller assembling an operation config.
 /// Pure in-memory state: operations never fetch this from inside a step.
@@ -340,7 +511,6 @@ impl std::fmt::Debug for DriverContext {
 
 pub(crate) const MAX_SUBOP_DEPTH: usize = 32;
 const SUBOP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_TRACKED_TRANSACTIONS: usize = 32;
 
 /// Reserves every tenant backend an effect names for the rest of the operation.
 /// The bytes land inside one effect, but the transaction naming them commits
@@ -353,57 +523,6 @@ fn hold_backends(context: &DriverContext, effect: &Effect, holds: &mut Vec<Group
     if let Ok(Some(hold)) = blob_handle.hold_backends(blob_effect) {
         holds.push(hold);
     }
-}
-
-/// The per-transaction lifecycle the tracker keeps explicit. A state is never
-/// collapsed into a finished boolean: an unknown commit outcome stays unknown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransactionState {
-    /// Started and neither committed nor aborted yet.
-    Open,
-    /// A commit returned an error that leaves the outcome unknown; no later
-    /// abort may run, and storage owns the handoff.
-    CommitUnknown,
-    /// An abort failed; cleanup may retry it once.
-    AbortFailed,
-}
-
-#[derive(Clone, Copy)]
-enum TransactionEffect {
-    Start,
-    Commit(TxnId),
-    Abort(TxnId),
-}
-
-fn transaction_effect(effect: &Effect) -> Option<TransactionEffect> {
-    let Effect::Storage(storage_effect) = effect else {
-        return None;
-    };
-    match storage_effect {
-        // A usage rebuild's begin answers the snapshot it opened.
-        StorageEffect::StartTransaction { .. } | StorageEffect::BeginUsageRebuild { .. } => {
-            Some(TransactionEffect::Start)
-        }
-        StorageEffect::CommitTransaction { txn_id } => Some(TransactionEffect::Commit(*txn_id)),
-        StorageEffect::AbortTransaction { txn_id } => Some(TransactionEffect::Abort(*txn_id)),
-        _ => None,
-    }
-}
-
-/// Whether one effect/event pair is a commit acknowledgement for that effect's
-/// own transaction. An acknowledgement is what later allows an abort after
-/// commit, so it is recorded separately from the tracker's states.
-fn commit_done(transaction: Option<TransactionEffect>, event: &Event) -> bool {
-    matches!(
-        (transaction, event),
-        (
-            Some(TransactionEffect::Commit(txn_id)),
-            Event::Storage(StorageEvent::TransactionCommitted {
-                txn_id: committed,
-                ..
-            })
-        ) if txn_id == *committed
-    )
 }
 
 /// Whether an effect owns its own timeout and must not be canceled by the
@@ -427,189 +546,6 @@ pub(crate) fn managed_effect(effect: &Effect) -> bool {
         }) => *key_space == REALM_CONFIG_KEYSPACE,
         _ => false,
     }
-}
-
-#[derive(Default)]
-struct TransactionTracker {
-    states: BTreeMap<TxnId, TransactionState>,
-    owner: Option<storage::handle::StorageHandle>,
-}
-
-impl TransactionTracker {
-    fn new(owner: storage::handle::StorageHandle) -> Self {
-        Self {
-            states: BTreeMap::new(),
-            owner: Some(owner),
-        }
-    }
-
-    fn reject_start(&self, effect: Option<TransactionEffect>) -> bool {
-        matches!(effect, Some(TransactionEffect::Start))
-            && self.states.len() >= MAX_TRACKED_TRANSACTIONS
-    }
-
-    fn observe(&mut self, effect: Option<TransactionEffect>, event: &Event) {
-        match (effect, event) {
-            (
-                Some(TransactionEffect::Start),
-                Event::Storage(StorageEvent::TransactionStarted { txn_id }),
-            ) => {
-                if self.states.len() < MAX_TRACKED_TRANSACTIONS {
-                    self.states.insert(*txn_id, TransactionState::Open);
-                } else {
-                    warn!(%txn_id, "Transaction tracker observed an unexpected start");
-                }
-            }
-            (
-                Some(TransactionEffect::Commit(txn_id)),
-                Event::Storage(StorageEvent::TransactionCommitted {
-                    txn_id: committed, ..
-                }),
-            ) if txn_id == *committed => {
-                self.states.remove(&txn_id);
-            }
-            (
-                Some(TransactionEffect::Commit(txn_id)),
-                Event::Storage(StorageEvent::Error {
-                    error: StorageError::TransactionConflict | StorageError::TransactionNotFound,
-                }),
-            ) => {
-                self.states.remove(&txn_id);
-            }
-            (
-                Some(TransactionEffect::Commit(txn_id)),
-                Event::Storage(StorageEvent::Error {
-                    error: StorageError::QueueFull | StorageError::CleanupCapacity,
-                }),
-            ) => {
-                if self.states.contains_key(&txn_id) {
-                    self.states.insert(txn_id, TransactionState::Open);
-                }
-            }
-            (
-                Some(TransactionEffect::Commit(txn_id)),
-                Event::Storage(StorageEvent::Error { .. }),
-            ) => {
-                if self.states.contains_key(&txn_id) {
-                    self.states.insert(txn_id, TransactionState::CommitUnknown);
-                }
-            }
-            (
-                Some(TransactionEffect::Abort(txn_id)),
-                Event::Storage(StorageEvent::TransactionAborted { txn_id: aborted }),
-            ) if txn_id == *aborted => {
-                self.states.remove(&txn_id);
-            }
-            (
-                Some(TransactionEffect::Abort(txn_id)),
-                Event::Storage(StorageEvent::Error {
-                    error: StorageError::TransactionNotFound,
-                }),
-            ) => {
-                self.states.remove(&txn_id);
-            }
-            (
-                Some(TransactionEffect::Abort(txn_id)),
-                Event::Storage(StorageEvent::Error { .. }),
-            ) if self.states.contains_key(&txn_id) => {
-                self.states.insert(txn_id, TransactionState::AbortFailed);
-            }
-            _ => {}
-        }
-    }
-
-    fn pending(&self) -> Vec<(TxnId, TransactionState)> {
-        self.states
-            .iter()
-            .filter_map(|(txn_id, state)| {
-                (!self.blocked_abort(*txn_id)).then_some((*txn_id, *state))
-            })
-            .collect()
-    }
-
-    fn blocked_abort(&self, txn_id: TxnId) -> bool {
-        matches!(
-            self.states.get(&txn_id),
-            Some(TransactionState::CommitUnknown)
-        ) || self
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.commit_unknown(txn_id))
-    }
-
-    fn retain(&self, txn_id: TxnId, state: TransactionState) {
-        let Some(owner) = self.owner.as_ref() else {
-            return;
-        };
-        let commit_unknown = matches!(state, TransactionState::CommitUnknown);
-        if !owner.retain_transaction(txn_id, commit_unknown) {
-            error!(%txn_id, commit_unknown, "Transaction cleanup handoff capacity reached");
-        }
-    }
-}
-
-impl Drop for TransactionTracker {
-    fn drop(&mut self) {
-        for (txn_id, state) in self.states.iter() {
-            self.retain(*txn_id, *state);
-        }
-    }
-}
-
-async fn abort_leaked_transaction(
-    tracker: &mut TransactionTracker,
-    context: &DriverContext,
-    depth: usize,
-    deadline: Option<tokio::time::Instant>,
-) {
-    let cleanup_deadline =
-        deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBOP_CLEANUP_TIMEOUT);
-    for (txn_id, state) in tracker.pending() {
-        let attempts = match state {
-            TransactionState::Open => 2,
-            TransactionState::AbortFailed => 1,
-            TransactionState::CommitUnknown => 0,
-        };
-        for attempt in 0..attempts {
-            if tokio::time::Instant::now() >= cleanup_deadline {
-                warn!(%txn_id, "Transaction cleanup deadline expired");
-                break;
-            }
-            let effect = Effect::Storage(StorageEffect::AbortTransaction { txn_id });
-            let Ok(event) = tokio::time::timeout_at(
-                cleanup_deadline,
-                effect_adapters::dispatch_effect(effect, context, depth),
-            )
-            .await
-            else {
-                warn!(%txn_id, "Transaction cleanup deadline expired");
-                break;
-            };
-            tracker.observe(Some(TransactionEffect::Abort(txn_id)), &event);
-            if !tracker.states.contains_key(&txn_id) {
-                break;
-            }
-            if attempt + 1 < attempts {
-                warn!(%txn_id, "Retrying failed transaction cleanup");
-            }
-        }
-        if let Some(state) = tracker.states.get(&txn_id).copied() {
-            warn!(%txn_id, ?state, "Transaction cleanup handed off");
-            tracker.retain(txn_id, state);
-        }
-    }
-}
-
-/// Adds effects the runner still has to dispatch, minus aborts whose commit
-/// outcome is unknown. Such an abort could roll back an already committed
-/// transaction, so storage keeps ownership instead.
-fn extend_unblocked(queue: &mut VecDeque<Effect>, effects: Effects, tracker: &TransactionTracker) {
-    queue.extend(effects.into_iter().filter(|effect| {
-        !matches!(
-            transaction_effect(effect),
-            Some(TransactionEffect::Abort(txn_id)) if tracker.blocked_abort(txn_id)
-        )
-    }));
 }
 
 /// File server permits and guards a run holds; dropping the run, also by cancelling its
@@ -778,39 +714,6 @@ impl Drive for SubRun<'_> {
     }
 }
 
-/// Whether a group refuses `effect`: storage must see transaction work in emission order, and a
-/// group runs only plain effects and sub operations.
-fn refused_member(effect: &Effect) -> bool {
-    match effect {
-        Effect::Group(_) => true,
-        Effect::Storage(storage_effect) => match storage_effect {
-            StorageEffect::StartTransaction { .. }
-            | StorageEffect::CommitTransaction { .. }
-            | StorageEffect::AbortTransaction { .. }
-            | StorageEffect::AddUsage { .. }
-            | StorageEffect::AddCounters { .. }
-            | StorageEffect::BeginUsageRebuild { .. }
-            | StorageEffect::FinishUsageRebuild { .. } => true,
-            StorageEffect::Read { txn_id, .. }
-            | StorageEffect::BatchRead { txn_id, .. }
-            | StorageEffect::Write { txn_id, .. }
-            | StorageEffect::BatchWrite { txn_id, .. }
-            | StorageEffect::Delete { txn_id, .. }
-            | StorageEffect::BatchDelete { txn_id, .. }
-            | StorageEffect::Iter { txn_id, .. }
-            | StorageEffect::IterRange { txn_id, .. }
-            | StorageEffect::Last { txn_id, .. }
-            | StorageEffect::VaultWrite { txn_id, .. }
-            | StorageEffect::VaultRead { txn_id, .. }
-            | StorageEffect::VaultDelete { txn_id, .. } => txn_id.is_some(),
-            StorageEffect::SyncAll
-            | StorageEffect::RealmOpen(_)
-            | StorageEffect::CompilePolicies(_) => false,
-        },
-        _ => false,
-    }
-}
-
 /// Starts one effect with an optional deadline and answers its event.
 type Dispatch<'a> = dyn Fn(Effect, Option<Instant>) -> BoxFuture<'a, Event> + Send + Sync + 'a;
 
@@ -884,231 +787,6 @@ async fn dispatch_bounded(
             .await
             .unwrap_or(Event::Hung { effect: kind }),
         None => dispatch.await,
-    }
-}
-
-/// When group members stop: at `at` every member still running ends as unfinished, except a
-/// managed one while `protect_managed` holds, as for a single effect.
-#[derive(Clone, Copy)]
-struct MemberStop {
-    at: Option<Instant>,
-    protect_managed: bool,
-}
-
-/// The members of one group: waiting ones in emission order and at most `limit` running. Each
-/// started member keeps its backend hold in the run state until the parent operation ends.
-struct GroupRun<'a> {
-    dispatch: Box<Dispatch<'a>>,
-    context: &'a DriverContext,
-    stop: MemberStop,
-    limit: usize,
-    added: usize,
-    waiting: VecDeque<(usize, Effect)>,
-    running: FuturesUnordered<BoxFuture<'a, (usize, GroupResult)>>,
-}
-
-impl<'a> GroupRun<'a> {
-    fn new(
-        dispatch: Box<Dispatch<'a>>,
-        context: &'a DriverContext,
-        limit: usize,
-        stop: MemberStop,
-    ) -> Self {
-        Self {
-            dispatch,
-            context,
-            stop,
-            limit: limit.max(1),
-            added: 0,
-            waiting: VecDeque::new(),
-            running: FuturesUnordered::new(),
-        }
-    }
-
-    /// Queues members; their indices continue the emission order.
-    fn add(&mut self, members: impl IntoIterator<Item = Effect>) {
-        for member in members {
-            self.waiting.push_back((self.added, member));
-            self.added += 1;
-        }
-    }
-
-    /// Starts waiting members while fewer than `limit` run.
-    fn fill(&mut self, holds: &mut Vec<GroupHold>) {
-        while self.running.len() < self.limit
-            && let Some((index, member)) = self.waiting.pop_front()
-        {
-            let run = self.start(index, member, holds);
-            self.running.push(run);
-        }
-    }
-
-    fn start(
-        &self,
-        index: usize,
-        member: Effect,
-        holds: &mut Vec<GroupHold>,
-    ) -> BoxFuture<'a, (usize, GroupResult)> {
-        if refused_member(&member) {
-            warn!(
-                index,
-                "Effect group refused a transaction effect or nested group"
-            );
-            return Box::pin(std::future::ready((index, GroupResult::Refused)));
-        }
-        let protected = self.stop.protect_managed && managed_effect(&member);
-        let cut_at = self.stop.at.filter(|_| !protected);
-        if cut_at.is_some_and(|at| at <= Instant::now()) {
-            return Box::pin(std::future::ready((index, GroupResult::Unfinished)));
-        }
-        hold_backends(self.context, &member, holds);
-        // A started child applies the cut itself and then runs its cleanup, which a timeout here
-        // would drop. A child that ends at or past the cut still counts as unfinished.
-        let child = matches!(member, Effect::SubOperation(_));
-        let dispatch = (self.dispatch)(member, self.stop.at);
-        Box::pin(async move {
-            let result = match cut_at {
-                Some(at) if child => {
-                    let event = dispatch.await;
-                    (Instant::now() < at).then_some(event)
-                }
-                Some(at) => tokio::time::timeout_at(at, dispatch).await.ok(),
-                None => Some(dispatch.await),
-            };
-            let result = result.map_or(GroupResult::Unfinished, |event| {
-                GroupResult::Done(Box::new(event))
-            });
-            (index, result)
-        })
-    }
-
-    /// The next finished member; `None` once no member runs.
-    async fn next(&mut self) -> Option<(usize, GroupResult)> {
-        self.running.next().await
-    }
-
-    /// Starts nothing more and waits for the started members, which always finish or stop at
-    /// their deadline, like a single effect.
-    async fn drain(&mut self) {
-        self.waiting.clear();
-        while self.next().await.is_some() {}
-    }
-}
-
-/// How a group ended for the effect loop.
-enum GroupEnd {
-    /// The operation saw the group's last event and asked for these effects.
-    Stepped(Effects),
-    /// The run deadline cut members off; the loop runs the expiry path.
-    Expired,
-    /// The cleanup deadline cut members off; cleanup stops.
-    CleanupExpired,
-}
-
-/// Runs one group for the effect loop and steps the operation with its events. Members stop at
-/// the cleanup deadline after expiry, otherwise at the earlier of the run and group deadline.
-async fn run_group<'a>(
-    executable: &mut dyn Drive,
-    group: EffectGroup,
-    dispatch: Box<Dispatch<'a>>,
-    context: &'a DriverContext,
-    deadline: Option<tokio::time::Instant>,
-    state: &mut RunState,
-) -> GroupEnd {
-    let EffectGroup {
-        members,
-        limit,
-        form,
-    } = group;
-    let stop = match (state.expired, form) {
-        (true, _) => MemberStop {
-            at: state.cleanup_deadline,
-            protect_managed: false,
-        },
-        (false, GroupForm::All { deadline: wait }) => MemberStop {
-            at: [
-                deadline,
-                wait.and_then(|wait| Instant::now().checked_add(wait)),
-            ]
-            .into_iter()
-            .flatten()
-            .min(),
-            protect_managed: true,
-        },
-        (false, GroupForm::Window) => MemberStop {
-            at: deadline,
-            protect_managed: true,
-        },
-    };
-    let mut run = GroupRun::new(dispatch, context, limit, stop);
-    run.add(members);
-    trace!(members = run.added, "Running effect group");
-    let expired = state.expired;
-    let cut_end = match expired {
-        true => GroupEnd::CleanupExpired,
-        false => GroupEnd::Expired,
-    };
-    if let GroupForm::Window = form {
-        return run_window(executable, &mut run, &mut state.holds, cut_end).await;
-    }
-    let results = run_all(&mut run, &mut state.holds).await;
-    // An unfinished member past the group deadline is a result; past the run deadline the
-    // run has expired, as after a single effect that timed out.
-    let unfinished = results
-        .iter()
-        .any(|result| matches!(result, GroupResult::Unfinished));
-    if unfinished && (expired || deadline.is_some_and(|deadline| deadline <= Instant::now())) {
-        return cut_end;
-    }
-    match executable.is_complete() {
-        true => GroupEnd::Stepped(Effects::new()),
-        false => GroupEnd::Stepped(executable.step(Event::Group(GroupEvent::Finished { results }))),
-    }
-}
-
-/// Runs every member of an all-at-once group and returns the results in emission order.
-async fn run_all(run: &mut GroupRun<'_>, holds: &mut Vec<GroupHold>) -> Vec<GroupResult> {
-    let mut results: Vec<GroupResult> = std::iter::repeat_with(|| GroupResult::Unfinished)
-        .take(run.added)
-        .collect();
-    loop {
-        run.fill(holds);
-        let Some((index, result)) = run.next().await else {
-            return results;
-        };
-        if let Some(slot) = results.get_mut(index) {
-            *slot = result;
-        }
-    }
-}
-
-/// Steps the operation with each window member result as it arrives and adds the effects it
-/// returns as new members. Once no member runs or waits, steps it with `GroupEvent::Closed`.
-/// A complete operation is not stepped again, but the members it asked for still run.
-async fn run_window(
-    executable: &mut dyn Drive,
-    run: &mut GroupRun<'_>,
-    holds: &mut Vec<GroupHold>,
-    cut_end: GroupEnd,
-) -> GroupEnd {
-    loop {
-        run.fill(holds);
-        let Some((index, result)) = run.next().await else {
-            break;
-        };
-        // Window members stop only at the run or cleanup deadline.
-        if matches!(result, GroupResult::Unfinished) {
-            run.drain().await;
-            return cut_end;
-        }
-        if !executable.is_complete() {
-            let effects = executable.step(Event::Group(GroupEvent::Member { index, result }));
-            run.add(effects);
-        }
-    }
-    match executable.is_complete() {
-        true => GroupEnd::Stepped(Effects::new()),
-        false => GroupEnd::Stepped(executable.step(Event::Group(GroupEvent::Closed))),
     }
 }
 
@@ -1306,224 +984,6 @@ fn record_end<T: std::fmt::Debug, E: std::fmt::Debug>(record: Option<u64>, resul
     if let Some(run) = record {
         let outcome = if result.is_ok() { "Ok" } else { "Err" };
         recorder::end(run, unix_timestamp_millis(), outcome, result);
-    }
-}
-
-/// Waits for the backend hold of `scope`; the run keeps it until it returns or is dropped. A
-/// node without the backend that owns the scope has nothing to exclude.
-async fn take_hold(
-    context: &DriverContext,
-    scope: Option<HoldScope>,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    let scope = scope?;
-    if HELD.try_with(|held| held.contains(&scope)).unwrap_or(false) {
-        return None;
-    }
-    match scope {
-        HoldScope::DocumentReconcile => Some(context.net_handle.as_ref()?.hold_reconcile().await),
-        HoldScope::DocumentWrite(document_id) => Some(
-            context
-                .graph_handle
-                .as_ref()?
-                .hold_document(document_id)
-                .await,
-        ),
-        HoldScope::GitRepository(document_id) => {
-            Some(context.blob_handle.as_ref()?.git()?.lock(document_id).await)
-        }
-        scope => Some(local_hold(scope).lock_owned().await),
-    }
-}
-
-tokio::task_local! {
-    /// The scopes the runs of this task hold. A child of a holder runs under that hold, as the
-    /// helpers of an async function ran under its lock, instead of waiting for it forever.
-    static HELD: Vec<HoldScope>;
-}
-
-/// Runs `effects` with `scope` marked as held, so the children it drives do not wait for it.
-async fn holding<F: Future>(scope: Option<HoldScope>, effects: F) -> F::Output {
-    let mut held = HELD.try_with(Clone::clone).unwrap_or_default();
-    match scope {
-        Some(scope) if !held.contains(&scope) => {
-            held.push(scope);
-            HELD.scope(held, effects).await
-        }
-        _ => effects.await,
-    }
-}
-
-/// The lock of a scope no backend owns. A lock only the table still references guards nothing,
-/// so a new scope first drops those, which keeps per-install scopes from piling up.
-fn local_hold(scope: HoldScope) -> std::sync::Arc<tokio::sync::Mutex<()>> {
-    type Holds = std::collections::HashMap<HoldScope, std::sync::Arc<tokio::sync::Mutex<()>>>;
-    static HOLDS: std::sync::LazyLock<std::sync::Mutex<Holds>> =
-        std::sync::LazyLock::new(Default::default);
-    let mut holds = HOLDS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !holds.contains_key(&scope) {
-        holds.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
-    }
-    holds.entry(scope).or_default().clone()
-}
-
-/// Drives an operation under one wall-clock deadline. Cleanup after expiry is
-/// bounded and unresolved transaction ownership is handed to storage.
-#[tracing::instrument(
-    name = "operation",
-    level = "debug",
-    skip(operation, context),
-    fields(operation = type_name::<O>())
-)]
-pub async fn drive_until<O: Operation>(
-    operation: O,
-    context: &DriverContext,
-    deadline: tokio::time::Instant,
-) -> Result<O::Output, O::Error> {
-    run_machine(CallRun::new(operation), context, Some(deadline))
-        .await
-        .0
-}
-
-/// Drives an operation without a deadline. Transaction ownership and the effect
-/// loop are the same as [`drive_until`]; only the deadline and its logging differ.
-#[tracing::instrument(
-    name = "operation",
-    level = "debug",
-    skip(operation, context),
-    fields(operation = type_name::<O>())
-)]
-pub async fn drive<O: Operation>(
-    operation: O,
-    context: &DriverContext,
-) -> Result<O::Output, O::Error> {
-    run_machine(CallRun::new(operation), context, None).await.0
-}
-
-/// Drives one `CallRun`, returning its outcome and whether the runner saw a storage conflict.
-async fn run_machine<P: Operation>(
-    mut operation: CallRun<P>,
-    context: &DriverContext,
-    deadline: Option<tokio::time::Instant>,
-) -> (Result<P::Output, P::Error>, bool) {
-    let operation_name = type_name::<CallRun<P>>();
-    if deadline.is_none() {
-        trace!(
-            event = "operation.started",
-            operation = %operation_name,
-            "Starting operation"
-        );
-    }
-
-    let scope = operation.hold_scope();
-    let _hold = match deadline {
-        Some(limit) => match tokio::time::timeout_at(limit, take_hold(context, scope)).await {
-            Ok(hold) => hold,
-            Err(_) => {
-                warn!(
-                    operation = %operation_name,
-                    "Operation deadline expired while it waited for its backend hold"
-                );
-                let _ = operation.abort();
-                let conflicted = operation.lost_conflict();
-                return (operation.finalize(), conflicted);
-            }
-        },
-        None => take_hold(context, scope).await,
-    };
-    let mut run = ParentRun(&mut operation, None);
-    let label = deadline.map(|_| operation_name);
-    // Heap the effect loop: an adapter may drive another operation inline, and
-    // nested effect-loop futures otherwise stack up in one caller's future.
-    let mut state = Box::pin(holding(
-        scope,
-        drive_effects(&mut run, context, 0, deadline, label),
-    ))
-    .await;
-    let record = run.1;
-    if deadline.is_some() && !operation.is_complete() {
-        // Nonterminal operations cannot finalize. Drop late cleanup effects and let the
-        // tracker resolve any transaction they name.
-        let _ = operation.abort();
-    }
-    let cleanup_until = deadline.map(|limit| state.cleanup_deadline.unwrap_or(limit));
-    abort_leaked_transaction(&mut state.tracker, context, 0, cleanup_until).await;
-    let conflicted = operation.lost_conflict();
-    let result = operation.finalize();
-    record_end(record, &result);
-    match &result {
-        Ok(_) if deadline.is_none() => trace!(
-            event = "operation.completed",
-            operation = %operation_name,
-            "Completed operation"
-        ),
-        Ok(_) => {}
-        Err(error) if P::expected_error(error) => debug!(
-            event = "operation.rejected",
-            operation = %operation_name,
-            error = ?error,
-            "Operation rejected"
-        ),
-        Err(error) => error!(
-            event = "operation.failed",
-            operation = %operation_name,
-            error = ?error,
-            "Operation failed"
-        ),
-    }
-    (result, conflicted)
-}
-
-/// Drives a fresh operation from `build`; after a conflict (`lost_conflict` or `is_conflict`) it
-/// builds the next attempt and asks its `on_conflict` to rerun after a backoff seeded by `seed`.
-pub async fn drive_retry<O: Operation>(
-    mut build: impl FnMut() -> O,
-    context: &DriverContext,
-    seed: &[u8],
-) -> Result<O::Output, O::Error> {
-    retry_machine(move || CallRun::new(build()), context, seed, None).await
-}
-
-/// [`drive_retry`] with every attempt and backoff under one wall-clock deadline, as
-/// [`drive_until`] runs one attempt.
-pub async fn drive_retry_until<O: Operation>(
-    mut build: impl FnMut() -> O,
-    context: &DriverContext,
-    seed: &[u8],
-    deadline: tokio::time::Instant,
-) -> Result<O::Output, O::Error> {
-    let build = move || CallRun::new(build());
-    retry_machine(build, context, seed, Some(deadline)).await
-}
-
-async fn retry_machine<P: Operation>(
-    mut build: impl FnMut() -> CallRun<P>,
-    context: &DriverContext,
-    seed: &[u8],
-    deadline: Option<tokio::time::Instant>,
-) -> Result<P::Output, P::Error> {
-    let mut operation = build();
-    let mut attempt: u32 = 0;
-    loop {
-        let (result, conflicted) = run_machine(operation, context, deadline).await;
-        let error = match result {
-            Err(error) if conflicted || P::is_conflict(&error) => error,
-            result => return result,
-        };
-        attempt = attempt.saturating_add(1);
-        operation = build();
-        match operation.on_conflict(attempt) {
-            AfterConflict::Rerun => {
-                let index = usize::try_from(attempt - 1).unwrap_or(usize::MAX);
-                let wake = tokio::time::Instant::now() + conflict_backoff(index, seed);
-                // A backoff past the deadline ends there; the next attempt then expires at once.
-                tokio::time::sleep_until(deadline.map_or(wake, |deadline| deadline.min(wake)))
-                    .await;
-            }
-            AfterConflict::Finish(output) => return Ok(output),
-            AfterConflict::Fail => return Err(error),
-        }
     }
 }
 

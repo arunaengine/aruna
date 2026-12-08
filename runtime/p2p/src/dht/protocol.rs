@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use aruna_core::dht_protocol::{DhtRequest, DhtResponse};
 use aruna_core::effects::DhtCompletion;
 use aruna_core::events::DhtEntry;
 use aruna_core::id::{DhtKeyId, NodeId};
@@ -11,7 +12,6 @@ use aruna_core::structs::identity::realm::RealmId;
 use aruna_core::trace_context::DistributedTraceContext;
 use thiserror::Error;
 
-use super::rpc::{DhtRequest, DhtResponse};
 use super::storage::{DeadlineEntry, DeadlineIndex, StoredEntry};
 
 pub type OpId = u64;

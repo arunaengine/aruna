@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use super::*;
+use crate::dht::rpc::signed_record_bytes;
+use crate::dht::storage::DeadlineEntry;
 use crate::test_support::{make_node, make_secret};
 use aruna_core::structs::identity::realm::RealmNodeKind;
 use aruna_core::user::id::UserId;
