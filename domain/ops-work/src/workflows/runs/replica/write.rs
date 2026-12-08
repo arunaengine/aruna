@@ -31,32 +31,6 @@ use super::{
 };
 use crate::workflows::CatalogError;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct CommitState {
-    transfer: u64,
-    tools: Vec<(String, String)>,
-    writes: Vec<(&'static str, Key, ByteView)>,
-    deletes: Vec<(&'static str, Key)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct StageScan {
-    transfer: u64,
-    clear_all: bool,
-    writes: Vec<(&'static str, Key, ByteView)>,
-    deletes: Vec<(&'static str, Key)>,
-    seen: Vec<(u64, u8, Key, Option<u64>)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum WriteStep {
-    Read,
-    ReadTools(Box<CommitState>),
-    ScanStage(Box<StageScan>),
-    Write(Vec<(&'static str, Key)>),
-    Delete,
-}
-
 /// Writes a run copy with its pages and the log head they make, in one transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WriteReplicaOperation {
@@ -69,78 +43,6 @@ pub struct WriteReplicaOperation {
     pub(super) now_ms: u64,
     pub(super) step: WriteStep,
     pub(super) kept: u32,
-}
-
-impl WriteReplicaOperation {
-    fn scan_stage(
-        &mut self,
-        scan: StageScan,
-        after: Option<Key>,
-    ) -> Result<Next<u32>, CatalogError> {
-        let prefix = stage_prefix(self.run.run_id, self.peer);
-        self.step = WriteStep::ScanStage(Box::new(scan));
-        Ok(Next::Call(IoCall::Page {
-            space: RUN_LOG_KEYSPACE,
-            prefix,
-            after,
-            limit: CLEANUP_ROWS,
-        }))
-    }
-
-    fn emit_writes(
-        &mut self,
-        writes: Vec<(&'static str, Key, ByteView)>,
-        mut deletes: Vec<(&'static str, Key)>,
-    ) -> Result<Next<u32>, CatalogError> {
-        deletes.sort();
-        deletes.dedup();
-        if writes.is_empty() {
-            if !deletes.is_empty() {
-                self.step = WriteStep::Delete;
-                return Ok(Next::Call(IoCall::Delete(deletes)));
-            }
-            return Ok(Next::Done(self.kept));
-        }
-        self.step = WriteStep::Write(deletes);
-        Ok(Next::Call(IoCall::Write(writes)))
-    }
-
-    fn finish_stage(&mut self, mut scan: StageScan) -> Result<Next<u32>, CatalogError> {
-        let space = RUN_LOG_KEYSPACE;
-        if !scan.clear_all {
-            let mut groups: BTreeMap<u64, (u64, Vec<Key>)> = BTreeMap::new();
-            for (transfer, tag, key, ts) in scan.seen {
-                let entry = groups.entry(transfer).or_insert_with(|| (0, Vec::new()));
-                if tag == b'm'
-                    && let Some(stamp) = ts
-                {
-                    entry.0 = stamp;
-                }
-                entry.1.push(key);
-            }
-            let mut active = Vec::new();
-            for (transfer, (stamp, keys)) in groups {
-                let expired = stamp == 0 || self.now_ms.saturating_sub(stamp) >= STALE_STAGE_MS;
-                if expired {
-                    for key in keys {
-                        scan.deletes.push((space, key));
-                    }
-                } else {
-                    active.push((stamp, transfer, keys));
-                }
-            }
-            if active.len() > MAX_PRIOR_TRANSFERS {
-                active.sort_by_key(|(stamp, transfer, _)| (*stamp, *transfer));
-                let drop_count = active.len() - MAX_PRIOR_TRANSFERS;
-                for (_, _, keys) in active.into_iter().take(drop_count) {
-                    for key in keys {
-                        scan.deletes.push((space, key));
-                    }
-                }
-            }
-        }
-        self.emit_writes(scan.writes, scan.deletes)
-    }
 }
 
 impl Operation for WriteReplicaOperation {
@@ -878,4 +780,102 @@ impl Operation for WriteReplicaOperation {
             None,
         )
     }
+}
+
+impl WriteReplicaOperation {
+    fn scan_stage(
+        &mut self,
+        scan: StageScan,
+        after: Option<Key>,
+    ) -> Result<Next<u32>, CatalogError> {
+        let prefix = stage_prefix(self.run.run_id, self.peer);
+        self.step = WriteStep::ScanStage(Box::new(scan));
+        Ok(Next::Call(IoCall::Page {
+            space: RUN_LOG_KEYSPACE,
+            prefix,
+            after,
+            limit: CLEANUP_ROWS,
+        }))
+    }
+
+    fn emit_writes(
+        &mut self,
+        writes: Vec<(&'static str, Key, ByteView)>,
+        mut deletes: Vec<(&'static str, Key)>,
+    ) -> Result<Next<u32>, CatalogError> {
+        deletes.sort();
+        deletes.dedup();
+        if writes.is_empty() {
+            if !deletes.is_empty() {
+                self.step = WriteStep::Delete;
+                return Ok(Next::Call(IoCall::Delete(deletes)));
+            }
+            return Ok(Next::Done(self.kept));
+        }
+        self.step = WriteStep::Write(deletes);
+        Ok(Next::Call(IoCall::Write(writes)))
+    }
+
+    fn finish_stage(&mut self, mut scan: StageScan) -> Result<Next<u32>, CatalogError> {
+        let space = RUN_LOG_KEYSPACE;
+        if !scan.clear_all {
+            let mut groups: BTreeMap<u64, (u64, Vec<Key>)> = BTreeMap::new();
+            for (transfer, tag, key, ts) in scan.seen {
+                let entry = groups.entry(transfer).or_insert_with(|| (0, Vec::new()));
+                if tag == b'm'
+                    && let Some(stamp) = ts
+                {
+                    entry.0 = stamp;
+                }
+                entry.1.push(key);
+            }
+            let mut active = Vec::new();
+            for (transfer, (stamp, keys)) in groups {
+                let expired = stamp == 0 || self.now_ms.saturating_sub(stamp) >= STALE_STAGE_MS;
+                if expired {
+                    for key in keys {
+                        scan.deletes.push((space, key));
+                    }
+                } else {
+                    active.push((stamp, transfer, keys));
+                }
+            }
+            if active.len() > MAX_PRIOR_TRANSFERS {
+                active.sort_by_key(|(stamp, transfer, _)| (*stamp, *transfer));
+                let drop_count = active.len() - MAX_PRIOR_TRANSFERS;
+                for (_, _, keys) in active.into_iter().take(drop_count) {
+                    for key in keys {
+                        scan.deletes.push((space, key));
+                    }
+                }
+            }
+        }
+        self.emit_writes(scan.writes, scan.deletes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum WriteStep {
+    Read,
+    ReadTools(Box<CommitState>),
+    ScanStage(Box<StageScan>),
+    Write(Vec<(&'static str, Key)>),
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CommitState {
+    transfer: u64,
+    tools: Vec<(String, String)>,
+    writes: Vec<(&'static str, Key, ByteView)>,
+    deletes: Vec<(&'static str, Key)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StageScan {
+    transfer: u64,
+    clear_all: bool,
+    writes: Vec<(&'static str, Key, ByteView)>,
+    deletes: Vec<(&'static str, Key)>,
+    seen: Vec<(u64, u8, Key, Option<u64>)>,
 }
