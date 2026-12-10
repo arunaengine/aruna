@@ -29,7 +29,7 @@ tool-definition = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098c
 uwe = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a72e0c3504fcf13f611189e4" }
 wir = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a72e0c3504fcf13f611189e4" }
 workflow-graph = { git = "https://github.com/arunaengine/uwe-rs", rev = "87098cb90cfd1027a72e0c3504fcf13f611189e4" }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.1"
 tempfile = "3.27.0"
