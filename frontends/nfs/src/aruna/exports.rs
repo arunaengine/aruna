@@ -33,193 +33,6 @@ use crate::types::{NfsStat4, NfsTime, NfsType4, access, share};
 /// The file id the export root reports; handle ids never reach it.
 const ROOT_FILEID: u64 = u64::MAX;
 
-/// What a live handle names now.
-pub(super) struct Located {
-    pub key: String,
-    pub kind: HandleKind,
-    /// `None` for the export root, which is never bound to a handle row.
-    pub identity: Option<HandleIdentity>,
-    /// Off its name, serving only its existing opens.
-    pub detached: Option<Box<InstanceSummary>>,
-}
-
-/// A name's identity and its effective size and change, as one admitted read found it.
-pub(super) struct Probe {
-    pub identity: HandleIdentity,
-    pub kind: HandleKind,
-    pub size: u64,
-    pub change: u64,
-}
-
-/// A durable handle of a name together with what it was allocated for.
-pub(super) struct Claimed {
-    pub handle_id: u64,
-    pub cookie_id: u64,
-    pub probe: Probe,
-    /// The exclusive create the handle row keeps.
-    pub exclusive_create: Option<ExclusiveCreate>,
-}
-
-/// The bucket and incarnation every handle of a binding belongs to.
-pub(super) fn bucket_scope(binding: &NfsMountBinding) -> Result<BucketScope, VfsError> {
-    match &binding.target {
-        NfsMountTarget::Bucket {
-            bucket,
-            bucket_incarnation,
-        }
-        | NfsMountTarget::Folder {
-            bucket,
-            bucket_incarnation,
-            ..
-        } => Ok(BucketScope::new(bucket.clone(), *bucket_incarnation)),
-        NfsMountTarget::JobInputView { .. } => Err(VfsError::ReadOnly),
-    }
-}
-
-/// The key of the export root: empty for a bucket, the folder without its slash.
-pub(super) fn root_key(binding: &NfsMountBinding) -> String {
-    match &binding.target {
-        NfsMountTarget::Folder { prefix, .. } => prefix.trim_end_matches('/').to_string(),
-        _ => String::new(),
-    }
-}
-
-/// Whether the export holds `key` by whole components; `team/` never holds `team-old/a`.
-pub(super) fn holds(binding: &NfsMountBinding, key: &str) -> bool {
-    let Ok(bucket) = bucket_name(binding) else {
-        return false;
-    };
-    match &binding.target {
-        NfsMountTarget::Folder { .. } if key == root_key(binding) => true,
-        _ => export_holds(&binding.target, bucket, key),
-    }
-}
-
-/// The key an action on an object is admitted on: a file, a directory's marker, or the
-/// bucket itself for the bucket root.
-pub(super) fn object_key(key: &str, kind: HandleKind) -> Option<String> {
-    match (kind, key.is_empty()) {
-        (HandleKind::File, _) => Some(key.to_string()),
-        (HandleKind::Directory, true) => None,
-        (HandleKind::Directory, false) => Some(marker_key(key)),
-    }
-}
-
-/// The mode a binding shows: no write bits on a read-only one, search bits on directories.
-pub(super) fn display_mode(binding: &NfsMountBinding, kind: HandleKind) -> u32 {
-    let mut mode = binding.mode & 0o777;
-    if binding.read_only {
-        mode &= !0o222;
-    }
-    match kind {
-        HandleKind::File => mode & !0o111,
-        HandleKind::Directory => mode | 0o111,
-    }
-}
-
-/// The creation time an identity carries in its ULID, or `fallback_ms` without one.
-fn identity_time(identity: Option<&HandleIdentity>, fallback_ms: u64) -> NfsTime {
-    let id = match identity {
-        Some(HandleIdentity::File(FileIdentity::Committed { life_id }))
-        | Some(HandleIdentity::Directory(DirectoryWitness::Marker { life_id }))
-        | Some(HandleIdentity::Directory(DirectoryWitness::Descendant { life_id, .. })) => {
-            Some(*life_id)
-        }
-        Some(HandleIdentity::File(FileIdentity::Unpublished { token, .. }))
-        | Some(HandleIdentity::Directory(DirectoryWitness::Unpublished { token, .. })) => {
-            Some(*token)
-        }
-        None => None,
-    };
-    let millis = id.map_or(fallback_ms, |id| id.timestamp_ms());
-    NfsTime {
-        seconds: i64::try_from(millis / 1000).unwrap_or(i64::MAX),
-        nanos: u32::try_from(millis % 1000).unwrap_or(0) * 1_000_000,
-    }
-}
-
-fn object_attributes(
-    binding: &NfsMountBinding,
-    object_id: u64,
-    (kind, size, change): (HandleKind, u64, u64),
-    time: NfsTime,
-) -> ObjectAttributes {
-    let (file_kind, links) = match kind {
-        HandleKind::File => (NfsType4::Regular, 1),
-        HandleKind::Directory => (NfsType4::Directory, 2),
-    };
-    ObjectAttributes {
-        kind: file_kind,
-        size,
-        change,
-        fileid: match object_id {
-            LIVE_ROOT => ROOT_FILEID,
-            object_id => object_id,
-        },
-        mode: display_mode(binding, kind),
-        links,
-        uid: binding.display_uid,
-        gid: binding.display_gid,
-        space_used: size,
-        accessed: time,
-        modified: time,
-        changed: time,
-    }
-}
-
-pub(super) fn share_mode(access: u32, deny: u32) -> ShareMode {
-    ShareMode {
-        read_access: access & share::READ != 0,
-        write_access: access & share::WRITE != 0,
-        delete_access: false,
-        share_read: deny & share::READ == 0,
-        share_write: deny & share::WRITE == 0,
-        share_delete: true,
-    }
-}
-
-/// Where a scan continues after a page whose entries were all hidden, or `None` at its end.
-/// A plain position must move strictly forward, so the scan always ends.
-pub(super) fn resume_after(
-    next: ListNext,
-    previous: &ListResume,
-) -> Result<Option<ListResume>, NfsStat4> {
-    match (next, previous) {
-        (ListNext::End, _) => Ok(None),
-        (ListNext::Sealed(sealed), _) => Ok(Some(ListResume::Sealed(sealed.into_bytes()))),
-        (ListNext::After(after), ListResume::After(before)) if after <= *before => {
-            Err(NfsStat4::ServerFault)
-        }
-        (ListNext::After(after), _) => Ok(Some(ListResume::After(after))),
-    }
-}
-
-/// A protected name answers as a missing one.
-pub(super) fn lookup_status(error: &VfsError) -> NfsStat4 {
-    match error {
-        VfsError::Denied | VfsError::InvalidName => NfsStat4::NoEntry,
-        error => vfs_status(error),
-    }
-}
-
-/// Refusals that only withhold an access bit; anything else fails the ACCESS call.
-fn withheld(error: &VfsError) -> bool {
-    matches!(
-        error,
-        VfsError::Denied
-            | VfsError::ReadOnly
-            | VfsError::VaultLocked
-            | VfsError::KeyRequired
-            | VfsError::Quarantined
-            | VfsError::CrossExport
-            | VfsError::Distributed
-    )
-}
-
-pub(super) fn status_of(error: VfsError) -> NfsStat4 {
-    vfs_status(&error)
-}
-
 impl ArunaNfsBackend {
     pub(super) fn object_ref(&self, binding: &NfsMountBinding, object_id: u64) -> ObjectRef {
         ObjectRef {
@@ -741,4 +554,191 @@ impl ArunaNfsBackend {
             eof,
         })
     }
+}
+
+/// What a live handle names now.
+pub(super) struct Located {
+    pub key: String,
+    pub kind: HandleKind,
+    /// `None` for the export root, which is never bound to a handle row.
+    pub identity: Option<HandleIdentity>,
+    /// Off its name, serving only its existing opens.
+    pub detached: Option<Box<InstanceSummary>>,
+}
+
+/// A name's identity and its effective size and change, as one admitted read found it.
+pub(super) struct Probe {
+    pub identity: HandleIdentity,
+    pub kind: HandleKind,
+    pub size: u64,
+    pub change: u64,
+}
+
+/// A durable handle of a name together with what it was allocated for.
+pub(super) struct Claimed {
+    pub handle_id: u64,
+    pub cookie_id: u64,
+    pub probe: Probe,
+    /// The exclusive create the handle row keeps.
+    pub exclusive_create: Option<ExclusiveCreate>,
+}
+
+/// The bucket and incarnation every handle of a binding belongs to.
+pub(super) fn bucket_scope(binding: &NfsMountBinding) -> Result<BucketScope, VfsError> {
+    match &binding.target {
+        NfsMountTarget::Bucket {
+            bucket,
+            bucket_incarnation,
+        }
+        | NfsMountTarget::Folder {
+            bucket,
+            bucket_incarnation,
+            ..
+        } => Ok(BucketScope::new(bucket.clone(), *bucket_incarnation)),
+        NfsMountTarget::JobInputView { .. } => Err(VfsError::ReadOnly),
+    }
+}
+
+/// The key of the export root: empty for a bucket, the folder without its slash.
+pub(super) fn root_key(binding: &NfsMountBinding) -> String {
+    match &binding.target {
+        NfsMountTarget::Folder { prefix, .. } => prefix.trim_end_matches('/').to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether the export holds `key` by whole components; `team/` never holds `team-old/a`.
+pub(super) fn holds(binding: &NfsMountBinding, key: &str) -> bool {
+    let Ok(bucket) = bucket_name(binding) else {
+        return false;
+    };
+    match &binding.target {
+        NfsMountTarget::Folder { .. } if key == root_key(binding) => true,
+        _ => export_holds(&binding.target, bucket, key),
+    }
+}
+
+/// The key an action on an object is admitted on: a file, a directory's marker, or the
+/// bucket itself for the bucket root.
+pub(super) fn object_key(key: &str, kind: HandleKind) -> Option<String> {
+    match (kind, key.is_empty()) {
+        (HandleKind::File, _) => Some(key.to_string()),
+        (HandleKind::Directory, true) => None,
+        (HandleKind::Directory, false) => Some(marker_key(key)),
+    }
+}
+
+/// The mode a binding shows: no write bits on a read-only one, search bits on directories.
+pub(super) fn display_mode(binding: &NfsMountBinding, kind: HandleKind) -> u32 {
+    let mut mode = binding.mode & 0o777;
+    if binding.read_only {
+        mode &= !0o222;
+    }
+    match kind {
+        HandleKind::File => mode & !0o111,
+        HandleKind::Directory => mode | 0o111,
+    }
+}
+
+pub(super) fn share_mode(access: u32, deny: u32) -> ShareMode {
+    ShareMode {
+        read_access: access & share::READ != 0,
+        write_access: access & share::WRITE != 0,
+        delete_access: false,
+        share_read: deny & share::READ == 0,
+        share_write: deny & share::WRITE == 0,
+        share_delete: true,
+    }
+}
+
+/// Where a scan continues after a page whose entries were all hidden, or `None` at its end.
+/// A plain position must move strictly forward, so the scan always ends.
+pub(super) fn resume_after(
+    next: ListNext,
+    previous: &ListResume,
+) -> Result<Option<ListResume>, NfsStat4> {
+    match (next, previous) {
+        (ListNext::End, _) => Ok(None),
+        (ListNext::Sealed(sealed), _) => Ok(Some(ListResume::Sealed(sealed.into_bytes()))),
+        (ListNext::After(after), ListResume::After(before)) if after <= *before => {
+            Err(NfsStat4::ServerFault)
+        }
+        (ListNext::After(after), _) => Ok(Some(ListResume::After(after))),
+    }
+}
+
+/// A protected name answers as a missing one.
+pub(super) fn lookup_status(error: &VfsError) -> NfsStat4 {
+    match error {
+        VfsError::Denied | VfsError::InvalidName => NfsStat4::NoEntry,
+        error => vfs_status(error),
+    }
+}
+
+pub(super) fn status_of(error: VfsError) -> NfsStat4 {
+    vfs_status(&error)
+}
+
+/// The creation time an identity carries in its ULID, or `fallback_ms` without one.
+fn identity_time(identity: Option<&HandleIdentity>, fallback_ms: u64) -> NfsTime {
+    let id = match identity {
+        Some(HandleIdentity::File(FileIdentity::Committed { life_id }))
+        | Some(HandleIdentity::Directory(DirectoryWitness::Marker { life_id }))
+        | Some(HandleIdentity::Directory(DirectoryWitness::Descendant { life_id, .. })) => {
+            Some(*life_id)
+        }
+        Some(HandleIdentity::File(FileIdentity::Unpublished { token, .. }))
+        | Some(HandleIdentity::Directory(DirectoryWitness::Unpublished { token, .. })) => {
+            Some(*token)
+        }
+        None => None,
+    };
+    let millis = id.map_or(fallback_ms, |id| id.timestamp_ms());
+    NfsTime {
+        seconds: i64::try_from(millis / 1000).unwrap_or(i64::MAX),
+        nanos: u32::try_from(millis % 1000).unwrap_or(0) * 1_000_000,
+    }
+}
+
+fn object_attributes(
+    binding: &NfsMountBinding,
+    object_id: u64,
+    (kind, size, change): (HandleKind, u64, u64),
+    time: NfsTime,
+) -> ObjectAttributes {
+    let (file_kind, links) = match kind {
+        HandleKind::File => (NfsType4::Regular, 1),
+        HandleKind::Directory => (NfsType4::Directory, 2),
+    };
+    ObjectAttributes {
+        kind: file_kind,
+        size,
+        change,
+        fileid: match object_id {
+            LIVE_ROOT => ROOT_FILEID,
+            object_id => object_id,
+        },
+        mode: display_mode(binding, kind),
+        links,
+        uid: binding.display_uid,
+        gid: binding.display_gid,
+        space_used: size,
+        accessed: time,
+        modified: time,
+        changed: time,
+    }
+}
+
+/// Refusals that only withhold an access bit; anything else fails the ACCESS call.
+fn withheld(error: &VfsError) -> bool {
+    matches!(
+        error,
+        VfsError::Denied
+            | VfsError::ReadOnly
+            | VfsError::VaultLocked
+            | VfsError::KeyRequired
+            | VfsError::Quarantined
+            | VfsError::CrossExport
+            | VfsError::Distributed
+    )
 }
