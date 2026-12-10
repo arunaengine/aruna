@@ -18,76 +18,9 @@ const VALUES_LIMIT: usize = 64 * 1024;
 /// Longest owner string a client may send.
 const OWNER_LIMIT: usize = 1024;
 
-/// Every attribute this server reports or accepts, in ascending bit order.
-const SUPPORTED: [u32; 32] = [
-    attribute::SUPPORTED_ATTRS,
-    attribute::TYPE,
-    attribute::FH_EXPIRE_TYPE,
-    attribute::CHANGE,
-    attribute::SIZE,
-    attribute::LINK_SUPPORT,
-    attribute::SYMLINK_SUPPORT,
-    attribute::NAMED_ATTR,
-    attribute::FSID,
-    attribute::UNIQUE_HANDLES,
-    attribute::LEASE_TIME,
-    attribute::RDATTR_ERROR,
-    attribute::FILEHANDLE,
-    attribute::FILEID,
-    attribute::MAXFILESIZE,
-    attribute::MAXNAME,
-    attribute::MAXREAD,
-    attribute::MAXWRITE,
-    attribute::MODE,
-    attribute::NUMLINKS,
-    attribute::OWNER,
-    attribute::OWNER_GROUP,
-    attribute::RAWDEV,
-    attribute::SPACE_USED,
-    attribute::TIME_ACCESS,
-    attribute::TIME_ACCESS_SET,
-    attribute::TIME_METADATA,
-    attribute::TIME_MODIFY,
-    attribute::TIME_MODIFY_SET,
-    attribute::MOUNTED_ON_FILEID,
-    attribute::CHANGE_POLICY,
-    attribute::SUPPATTR_EXCLCREAT,
-];
 const WRITE_ONLY: [u32; 2] = [attribute::TIME_ACCESS_SET, attribute::TIME_MODIFY_SET];
 /// What EXCLUSIVE4_1 may set next to its verifier.
 const EXCLUSIVE_SETTABLE: [u32; 2] = [attribute::SIZE, attribute::MODE];
-
-fn bitmap_of(bits: &[u32]) -> Vec<u32> {
-    let mut bitmap = Vec::new();
-    for bit in bits {
-        bitmap_set(&mut bitmap, *bit);
-    }
-    bitmap
-}
-
-pub fn supported_bitmap() -> Vec<u32> {
-    bitmap_of(&SUPPORTED)
-}
-
-pub fn read_bitmap(reader: &mut XdrReader) -> Result<Vec<u32>, XdrError> {
-    let count = reader.count(BITMAP_LIMIT)?;
-    let mut bitmap = Vec::with_capacity(count);
-    for _ in 0..count {
-        bitmap.push(reader.u32()?);
-    }
-    Ok(bitmap)
-}
-
-pub fn write_bitmap(writer: &mut XdrWriter, bitmap: &[u32]) {
-    let used = bitmap
-        .iter()
-        .rposition(|word| *word != 0)
-        .map_or(0, |last| last + 1);
-    writer.put_u32(used as u32);
-    for word in &bitmap[..used] {
-        writer.put_u32(*word);
-    }
-}
 
 /// A client-sent `fattr4`: the mask and the still encoded values.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -114,6 +47,30 @@ pub struct AttributeView<'a> {
     pub mounted_on: u64,
 }
 
+pub fn supported_bitmap() -> Vec<u32> {
+    bitmap_of(&SUPPORTED)
+}
+
+pub fn read_bitmap(reader: &mut XdrReader) -> Result<Vec<u32>, XdrError> {
+    let count = reader.count(BITMAP_LIMIT)?;
+    let mut bitmap = Vec::with_capacity(count);
+    for _ in 0..count {
+        bitmap.push(reader.u32()?);
+    }
+    Ok(bitmap)
+}
+
+pub fn write_bitmap(writer: &mut XdrWriter, bitmap: &[u32]) {
+    let used = bitmap
+        .iter()
+        .rposition(|word| *word != 0)
+        .map_or(0, |last| last + 1);
+    writer.put_u32(used as u32);
+    for word in &bitmap[..used] {
+        writer.put_u32(*word);
+    }
+}
+
 /// Whether a GETATTR or READDIR request names a write-only attribute, which is INVAL.
 pub fn requests_write_only(request: &[u32]) -> bool {
     WRITE_ONLY.iter().any(|bit| bitmap_has(request, *bit))
@@ -138,76 +95,6 @@ pub fn write_fattr(out: &mut XdrWriter, request: &[u32], view: &AttributeView<'_
     let (mask, values) = encode_values(request, view);
     write_bitmap(out, &mask);
     out.put_opaque(values.as_slice());
-}
-
-fn put_value(values: &mut XdrWriter, bit: u32, view: &AttributeView<'_>) {
-    let attributes = view.attributes;
-    match bit {
-        attribute::SUPPORTED_ATTRS => write_bitmap(values, &supported_bitmap()),
-        attribute::TYPE => values.put_u32(attributes.kind as u32),
-        attribute::FH_EXPIRE_TYPE => values.put_u32(view.expire),
-        attribute::CHANGE => values.put_u64(attributes.change),
-        attribute::SIZE => values.put_u64(attributes.size),
-        attribute::LINK_SUPPORT | attribute::SYMLINK_SUPPORT | attribute::NAMED_ATTR => {
-            values.put_bool(false)
-        }
-        attribute::FSID => {
-            values.put_u64(view.fsid.0);
-            values.put_u64(view.fsid.1);
-        }
-        attribute::UNIQUE_HANDLES => values.put_bool(true),
-        attribute::LEASE_TIME => values.put_u32(view.lease_secs),
-        attribute::RDATTR_ERROR => values.put_u32(NfsStat4::Ok.code()),
-        attribute::FILEHANDLE => values.put_opaque(view.handle),
-        attribute::FILEID => values.put_u64(attributes.fileid),
-        attribute::MAXFILESIZE => values.put_u64(i64::MAX as u64),
-        attribute::MAXNAME => values.put_u32(NAME_LIMIT as u32),
-        attribute::MAXREAD | attribute::MAXWRITE => values.put_u64(u64::from(IO_LIMIT)),
-        attribute::MODE => values.put_u32(attributes.mode & 0o7777),
-        attribute::NUMLINKS => values.put_u32(attributes.links),
-        attribute::OWNER => values.put_string(&attributes.uid.to_string()),
-        attribute::OWNER_GROUP => values.put_string(&attributes.gid.to_string()),
-        attribute::RAWDEV => {
-            values.put_u32(0);
-            values.put_u32(0);
-        }
-        attribute::SPACE_USED => values.put_u64(attributes.space_used),
-        attribute::TIME_ACCESS => put_time(values, attributes.accessed),
-        attribute::TIME_METADATA => put_time(values, attributes.changed),
-        attribute::TIME_MODIFY => put_time(values, attributes.modified),
-        attribute::MOUNTED_ON_FILEID => values.put_u64(view.mounted_on),
-        attribute::CHANGE_POLICY => {
-            values.put_u64(1);
-            values.put_u64(0);
-        }
-        attribute::SUPPATTR_EXCLCREAT => write_bitmap(values, &bitmap_of(&EXCLUSIVE_SETTABLE)),
-        _ => {}
-    }
-}
-
-fn put_time(values: &mut XdrWriter, time: NfsTime) {
-    values.put_i64(time.seconds);
-    values.put_u32(time.nanos);
-}
-
-fn read_time(reader: &mut XdrReader) -> Result<NfsTime, XdrError> {
-    let seconds = reader.i64()?;
-    let nanos = reader.u32()?;
-    Ok(NfsTime { seconds, nanos })
-}
-
-fn read_settime(reader: &mut XdrReader) -> Result<SetTime, NfsStat4> {
-    match reader.u32()? {
-        0 => Ok(SetTime::Server),
-        1 => {
-            let time = read_time(reader)?;
-            if time.nanos >= 1_000_000_000 {
-                return Err(NfsStat4::Invalid);
-            }
-            Ok(SetTime::Client(time))
-        }
-        _ => Err(NfsStat4::BadXdr),
-    }
 }
 
 /// The changes `attributes` asks for and the mask of attributes it sets. Owners never change
@@ -257,6 +144,120 @@ pub fn same_values(
     }
     let (_, values) = encode_values(&attributes.mask, view);
     Ok(values.as_slice() == &attributes.values[..])
+}
+
+/// Every attribute this server reports or accepts, in ascending bit order.
+const SUPPORTED: [u32; 32] = [
+    attribute::SUPPORTED_ATTRS,
+    attribute::TYPE,
+    attribute::FH_EXPIRE_TYPE,
+    attribute::CHANGE,
+    attribute::SIZE,
+    attribute::LINK_SUPPORT,
+    attribute::SYMLINK_SUPPORT,
+    attribute::NAMED_ATTR,
+    attribute::FSID,
+    attribute::UNIQUE_HANDLES,
+    attribute::LEASE_TIME,
+    attribute::RDATTR_ERROR,
+    attribute::FILEHANDLE,
+    attribute::FILEID,
+    attribute::MAXFILESIZE,
+    attribute::MAXNAME,
+    attribute::MAXREAD,
+    attribute::MAXWRITE,
+    attribute::MODE,
+    attribute::NUMLINKS,
+    attribute::OWNER,
+    attribute::OWNER_GROUP,
+    attribute::RAWDEV,
+    attribute::SPACE_USED,
+    attribute::TIME_ACCESS,
+    attribute::TIME_ACCESS_SET,
+    attribute::TIME_METADATA,
+    attribute::TIME_MODIFY,
+    attribute::TIME_MODIFY_SET,
+    attribute::MOUNTED_ON_FILEID,
+    attribute::CHANGE_POLICY,
+    attribute::SUPPATTR_EXCLCREAT,
+];
+
+fn put_value(values: &mut XdrWriter, bit: u32, view: &AttributeView<'_>) {
+    let attributes = view.attributes;
+    match bit {
+        attribute::SUPPORTED_ATTRS => write_bitmap(values, &supported_bitmap()),
+        attribute::TYPE => values.put_u32(attributes.kind as u32),
+        attribute::FH_EXPIRE_TYPE => values.put_u32(view.expire),
+        attribute::CHANGE => values.put_u64(attributes.change),
+        attribute::SIZE => values.put_u64(attributes.size),
+        attribute::LINK_SUPPORT | attribute::SYMLINK_SUPPORT | attribute::NAMED_ATTR => {
+            values.put_bool(false)
+        }
+        attribute::FSID => {
+            values.put_u64(view.fsid.0);
+            values.put_u64(view.fsid.1);
+        }
+        attribute::UNIQUE_HANDLES => values.put_bool(true),
+        attribute::LEASE_TIME => values.put_u32(view.lease_secs),
+        attribute::RDATTR_ERROR => values.put_u32(NfsStat4::Ok.code()),
+        attribute::FILEHANDLE => values.put_opaque(view.handle),
+        attribute::FILEID => values.put_u64(attributes.fileid),
+        attribute::MAXFILESIZE => values.put_u64(i64::MAX as u64),
+        attribute::MAXNAME => values.put_u32(NAME_LIMIT as u32),
+        attribute::MAXREAD | attribute::MAXWRITE => values.put_u64(u64::from(IO_LIMIT)),
+        attribute::MODE => values.put_u32(attributes.mode & 0o7777),
+        attribute::NUMLINKS => values.put_u32(attributes.links),
+        attribute::OWNER => values.put_string(&attributes.uid.to_string()),
+        attribute::OWNER_GROUP => values.put_string(&attributes.gid.to_string()),
+        attribute::RAWDEV => {
+            values.put_u32(0);
+            values.put_u32(0);
+        }
+        attribute::SPACE_USED => values.put_u64(attributes.space_used),
+        attribute::TIME_ACCESS => put_time(values, attributes.accessed),
+        attribute::TIME_METADATA => put_time(values, attributes.changed),
+        attribute::TIME_MODIFY => put_time(values, attributes.modified),
+        attribute::MOUNTED_ON_FILEID => values.put_u64(view.mounted_on),
+        attribute::CHANGE_POLICY => {
+            values.put_u64(1);
+            values.put_u64(0);
+        }
+        attribute::SUPPATTR_EXCLCREAT => write_bitmap(values, &bitmap_of(&EXCLUSIVE_SETTABLE)),
+        _ => {}
+    }
+}
+
+fn bitmap_of(bits: &[u32]) -> Vec<u32> {
+    let mut bitmap = Vec::new();
+    for bit in bits {
+        bitmap_set(&mut bitmap, *bit);
+    }
+    bitmap
+}
+
+fn put_time(values: &mut XdrWriter, time: NfsTime) {
+    values.put_i64(time.seconds);
+    values.put_u32(time.nanos);
+}
+
+fn read_settime(reader: &mut XdrReader) -> Result<SetTime, NfsStat4> {
+    match reader.u32()? {
+        0 => Ok(SetTime::Server),
+        1 => {
+            let time = read_time(reader)?;
+            if time.nanos >= 1_000_000_000 {
+                return Err(NfsStat4::Invalid);
+            }
+            Ok(SetTime::Client(time))
+        }
+        _ => Err(NfsStat4::BadXdr),
+    }
+}
+
+fn read_time(reader: &mut XdrReader) -> Result<NfsTime, XdrError> {
+    let seconds = reader.i64()?;
+    let nanos = reader.u32()?;
+    Ok(NfsTime { seconds, nanos })
 }
 
 #[cfg(test)]
