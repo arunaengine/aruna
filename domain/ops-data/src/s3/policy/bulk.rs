@@ -43,6 +43,12 @@ use ulid::Ulid;
 /// Upper bound on the heads one pass touches.
 const BULK_PAGE_LIMIT: usize = 128;
 
+type BulkTurn = Result<Next<BulkReport>, BulkError>;
+
+type CaptureTurn = Result<Next<CapturedRun>, BulkError>;
+
+type CloseTurn = Result<Next<Option<PolicyBulkRun>>, BulkError>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BulkConfig {
     pub operation_id: Ulid,
@@ -111,209 +117,6 @@ impl From<IoError> for BulkError {
     }
 }
 
-type BulkTurn = Result<Next<BulkReport>, BulkError>;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BulkState {
-    Authorize,
-    AuthorizeGroup,
-    Capture,
-    Resolve,
-    /// Reads the set record and this node's fence before the heads, so only owned keys mint.
-    ReadRecord,
-    ScanHeads,
-    ReadVersions,
-    ResolveUnion,
-    ReadIntents,
-    Mint,
-    Close,
-}
-
-/// Only the resolutions one object's mint may evaluate. A pass accumulates every
-/// page's resolutions, while one evaluation is bounded to the refs of that
-/// object and the captured target.
-fn mint_resolutions(
-    resolved: &BTreeMap<Ulid, PolicyResolution>,
-    refs: &[PlacementPolicyRef],
-    target: &[PlacementPolicyRef],
-) -> BTreeMap<Ulid, PolicyResolution> {
-    refs.iter()
-        .chain(target)
-        .filter_map(|policy_ref| {
-            resolved
-                .get(&policy_ref.policy_id)
-                .map(|resolution| (policy_ref.policy_id, resolution.clone()))
-        })
-        .collect()
-}
-
-/// One head this pass observed, with the durable intent it is minted under.
-#[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    key: String,
-    pointer: CurrentVersionPointer,
-    /// Refs the observed head already carries; the union mint needs them
-    /// resolved before it can decide.
-    refs: Vec<PlacementPolicyRef>,
-    intent: Option<PolicyIntent>,
-}
-
-/// What the capture transaction leaves the pass with.
-#[derive(Clone, Debug, PartialEq)]
-struct CapturedRun {
-    run: PolicyBulkRun,
-    group_id: GroupId,
-    binding: Option<DistributionBinding>,
-}
-
-type CaptureTurn = Result<Next<CapturedRun>, BulkError>;
-
-/// The run's own transaction: capturing and superseding are compare-and-set writes against the
-/// row it just read.
-#[derive(Debug, PartialEq)]
-struct CaptureRun {
-    operation_id: Ulid,
-    bucket: String,
-    group_id: GroupId,
-    written: Option<CapturedRun>,
-}
-
-impl CaptureRun {
-    fn rows_read(&mut self, [bucket, run]: [Option<Value>; 2]) -> CaptureTurn {
-        let bucket = bucket.ok_or(BulkError::NoSuchBucket)?;
-        let bucket = BucketInfo::from_bytes(bucket.as_ref())?;
-        // The authorized group was read before this transaction: a bucket
-        // recreated for another group must not inherit that admin's authority.
-        if bucket.group_id != self.group_id {
-            return Err(BulkError::BucketChanged);
-        }
-        let stored = (run.as_deref())
-            .map(PolicyBulkRun::from_bytes)
-            .transpose()?;
-        let captured = |run| CapturedRun {
-            run,
-            group_id: bucket.group_id,
-            binding: bucket.distribution.clone(),
-        };
-        let Some(run) = stored else {
-            return self.write_run(captured(PolicyBulkRun {
-                operation_id: self.operation_id,
-                bucket: self.bucket.clone(),
-                bucket_identity: bucket.identity(),
-                generation: bucket.placement_policy_generation,
-                target_refs: bucket.placement_policies.clone(),
-                status: PolicyStatus::Active,
-            }));
-        };
-        if run.bucket != self.bucket || run.bucket_identity != bucket.identity() {
-            return Err(BulkError::BucketChanged);
-        }
-        // A default change ends the run: one pass never mixes two policies.
-        if run.generation != bucket.placement_policy_generation
-            || run.target_refs != bucket.placement_policies
-        {
-            let mut superseded = run;
-            superseded.status = PolicyStatus::Superseded;
-            return self.write_run(captured(superseded));
-        }
-        Ok(Next::Done(captured(run)))
-    }
-
-    fn write_run(&mut self, captured: CapturedRun) -> CaptureTurn {
-        let row = run_row(&captured.run)?;
-        self.written = Some(captured);
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-}
-
-fn run_row(run: &PolicyBulkRun) -> Result<(&'static str, Key, Value), ConversionError> {
-    Ok((
-        BULK_RUN_KEYSPACE,
-        PolicyBulkRun::key(run.operation_id)?.into(),
-        run.to_bytes()?.into(),
-    ))
-}
-
-impl Operation for CaptureRun {
-    type Output = CapturedRun;
-    type Error = BulkError;
-
-    fn first(&mut self) -> CaptureTurn {
-        let reads = vec![
-            (
-                S3_BUCKET_KEYSPACE,
-                Key::from(self.bucket.as_bytes().to_vec()),
-            ),
-            (
-                BULK_RUN_KEYSPACE,
-                Key::from(PolicyBulkRun::key(self.operation_id)?),
-            ),
-        ];
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CaptureTurn {
-        match self.written.take() {
-            Some(captured) => {
-                result.done()?;
-                Ok(Next::Done(captured))
-            }
-            None => self.rows_read(values::<2>(result)?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
-type CloseTurn = Result<Next<Option<PolicyBulkRun>>, BulkError>;
-
-/// Status transitions are compare-and-set: only an active run moves on, so a replayed or
-/// concurrent pass cannot revive or downgrade a finished one. Outputs the stored run.
-#[derive(Debug, PartialEq)]
-struct CloseRun {
-    operation_id: Ulid,
-    status: PolicyStatus,
-    written: Option<PolicyBulkRun>,
-}
-
-impl Operation for CloseRun {
-    type Output = Option<PolicyBulkRun>;
-    type Error = BulkError;
-
-    fn first(&mut self) -> CloseTurn {
-        let key = PolicyBulkRun::key(self.operation_id)?;
-        Ok(Next::Call(read_row(BULK_RUN_KEYSPACE, key)))
-    }
-
-    fn next(&mut self, result: IoResult) -> CloseTurn {
-        if let Some(run) = self.written.take() {
-            result.done()?;
-            return Ok(Next::Done(Some(run)));
-        }
-        let stored = result.value()?;
-        let stored = stored
-            .as_deref()
-            .map(PolicyBulkRun::from_bytes)
-            .transpose()?;
-        let Some(mut run) = stored else {
-            return Ok(Next::Done(None));
-        };
-        if run.status != PolicyStatus::Active {
-            return Ok(Next::Done(Some(run)));
-        }
-        run.status = self.status;
-        let row = run_row(&run)?;
-        self.written = Some(run);
-        Ok(Next::Call(IoCall::Write(vec![row])))
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-}
-
 /// Runs one bounded pass over this responder's own heads. Nothing here claims
 /// whole-bucket or realm-wide convergence: the report states what this node
 /// observed and what stays a resumable gap.
@@ -333,6 +136,89 @@ pub struct PolicyBulkOperation {
     candidates: Vec<Candidate>,
     index: usize,
     report: BulkReport,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BulkState {
+    Authorize,
+    AuthorizeGroup,
+    Capture,
+    Resolve,
+    /// Reads the set record and this node's fence before the heads, so only owned keys mint.
+    ReadRecord,
+    ScanHeads,
+    ReadVersions,
+    ResolveUnion,
+    ReadIntents,
+    Mint,
+    Close,
+}
+
+impl Operation for PolicyBulkOperation {
+    type Output = BulkReport;
+    type Error = BulkError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> BulkTurn {
+        let path = policy_admin_path(self.config.auth_context.realm_id);
+        self.authorize(BulkState::Authorize, path)
+    }
+
+    fn next(&mut self, result: IoResult) -> BulkTurn {
+        match self.state {
+            BulkState::Authorize => {
+                if Self::allowed(result.child::<bool, AuthorizationError>()?)? {
+                    return self.capture();
+                }
+                // A group administrator governs that group's own buckets.
+                let realm_id = self.config.auth_context.realm_id;
+                let path = group_admin_path(realm_id, self.config.group_id);
+                self.authorize(BulkState::AuthorizeGroup, path)
+            }
+            BulkState::AuthorizeGroup => {
+                match Self::allowed(result.child::<bool, AuthorizationError>()?)? {
+                    true => self.capture(),
+                    false => Err(BulkError::Unauthorized),
+                }
+            }
+            BulkState::Capture => self.captured(result.child::<CapturedRun, BulkError>()??),
+            BulkState::Resolve => self.target_resolved(Self::resolutions(result)),
+            BulkState::ReadRecord => {
+                let [record, fence] = values::<2>(result)?;
+                self.authority = (record, fence);
+                self.scan_heads()
+            }
+            BulkState::ScanHeads => self.heads_read(result.page()?),
+            BulkState::ReadVersions => self.versions_read(result.values()?),
+            BulkState::ResolveUnion => {
+                self.resolved.extend(Self::resolutions(result));
+                self.read_intents()
+            }
+            BulkState::ReadIntents => self.intents_read(result.values()?),
+            BulkState::Mint => {
+                self.record_outcome(result.child::<SuccessorOutcome, SuccessorError>()?)
+            }
+            BulkState::Close => {
+                if let Some(run) = result.child::<Option<PolicyBulkRun>, BulkError>()?? {
+                    self.run = Some(run);
+                }
+                self.finish()
+            }
+        }
+    }
+
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            BulkError::Unauthorized
+                | BulkError::ForeignPolicy { .. }
+                | BulkError::NoSuchBucket
+                | BulkError::BucketChanged
+        )
+    }
 }
 
 impl PolicyBulkOperation {
@@ -750,77 +636,191 @@ impl PolicyBulkOperation {
     }
 }
 
+/// What the capture transaction leaves the pass with.
+#[derive(Clone, Debug, PartialEq)]
+struct CapturedRun {
+    run: PolicyBulkRun,
+    group_id: GroupId,
+    binding: Option<DistributionBinding>,
+}
+
+/// The run's own transaction: capturing and superseding are compare-and-set writes against the
+/// row it just read.
+#[derive(Debug, PartialEq)]
+struct CaptureRun {
+    operation_id: Ulid,
+    bucket: String,
+    group_id: GroupId,
+    written: Option<CapturedRun>,
+}
+
+impl Operation for CaptureRun {
+    type Output = CapturedRun;
+    type Error = BulkError;
+
+    fn first(&mut self) -> CaptureTurn {
+        let reads = vec![
+            (
+                S3_BUCKET_KEYSPACE,
+                Key::from(self.bucket.as_bytes().to_vec()),
+            ),
+            (
+                BULK_RUN_KEYSPACE,
+                Key::from(PolicyBulkRun::key(self.operation_id)?),
+            ),
+        ];
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CaptureTurn {
+        match self.written.take() {
+            Some(captured) => {
+                result.done()?;
+                Ok(Next::Done(captured))
+            }
+            None => self.rows_read(values::<2>(result)?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+impl CaptureRun {
+    fn rows_read(&mut self, [bucket, run]: [Option<Value>; 2]) -> CaptureTurn {
+        let bucket = bucket.ok_or(BulkError::NoSuchBucket)?;
+        let bucket = BucketInfo::from_bytes(bucket.as_ref())?;
+        // The authorized group was read before this transaction: a bucket
+        // recreated for another group must not inherit that admin's authority.
+        if bucket.group_id != self.group_id {
+            return Err(BulkError::BucketChanged);
+        }
+        let stored = (run.as_deref())
+            .map(PolicyBulkRun::from_bytes)
+            .transpose()?;
+        let captured = |run| CapturedRun {
+            run,
+            group_id: bucket.group_id,
+            binding: bucket.distribution.clone(),
+        };
+        let Some(run) = stored else {
+            return self.write_run(captured(PolicyBulkRun {
+                operation_id: self.operation_id,
+                bucket: self.bucket.clone(),
+                bucket_identity: bucket.identity(),
+                generation: bucket.placement_policy_generation,
+                target_refs: bucket.placement_policies.clone(),
+                status: PolicyStatus::Active,
+            }));
+        };
+        if run.bucket != self.bucket || run.bucket_identity != bucket.identity() {
+            return Err(BulkError::BucketChanged);
+        }
+        // A default change ends the run: one pass never mixes two policies.
+        if run.generation != bucket.placement_policy_generation
+            || run.target_refs != bucket.placement_policies
+        {
+            let mut superseded = run;
+            superseded.status = PolicyStatus::Superseded;
+            return self.write_run(captured(superseded));
+        }
+        Ok(Next::Done(captured(run)))
+    }
+
+    fn write_run(&mut self, captured: CapturedRun) -> CaptureTurn {
+        let row = run_row(&captured.run)?;
+        self.written = Some(captured);
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+}
+
+/// Status transitions are compare-and-set: only an active run moves on, so a replayed or
+/// concurrent pass cannot revive or downgrade a finished one. Outputs the stored run.
+#[derive(Debug, PartialEq)]
+struct CloseRun {
+    operation_id: Ulid,
+    status: PolicyStatus,
+    written: Option<PolicyBulkRun>,
+}
+
+impl Operation for CloseRun {
+    type Output = Option<PolicyBulkRun>;
+    type Error = BulkError;
+
+    fn first(&mut self) -> CloseTurn {
+        let key = PolicyBulkRun::key(self.operation_id)?;
+        Ok(Next::Call(read_row(BULK_RUN_KEYSPACE, key)))
+    }
+
+    fn next(&mut self, result: IoResult) -> CloseTurn {
+        if let Some(run) = self.written.take() {
+            result.done()?;
+            return Ok(Next::Done(Some(run)));
+        }
+        let stored = result.value()?;
+        let stored = stored
+            .as_deref()
+            .map(PolicyBulkRun::from_bytes)
+            .transpose()?;
+        let Some(mut run) = stored else {
+            return Ok(Next::Done(None));
+        };
+        if run.status != PolicyStatus::Active {
+            return Ok(Next::Done(Some(run)));
+        }
+        run.status = self.status;
+        let row = run_row(&run)?;
+        self.written = Some(run);
+        Ok(Next::Call(IoCall::Write(vec![row])))
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+}
+
+/// One head this pass observed, with the durable intent it is minted under.
+#[derive(Clone, Debug, PartialEq)]
+struct Candidate {
+    key: String,
+    pointer: CurrentVersionPointer,
+    /// Refs the observed head already carries; the union mint needs them
+    /// resolved before it can decide.
+    refs: Vec<PlacementPolicyRef>,
+    intent: Option<PolicyIntent>,
+}
+
+/// Only the resolutions one object's mint may evaluate. A pass accumulates every
+/// page's resolutions, while one evaluation is bounded to the refs of that
+/// object and the captured target.
+fn mint_resolutions(
+    resolved: &BTreeMap<Ulid, PolicyResolution>,
+    refs: &[PlacementPolicyRef],
+    target: &[PlacementPolicyRef],
+) -> BTreeMap<Ulid, PolicyResolution> {
+    refs.iter()
+        .chain(target)
+        .filter_map(|policy_ref| {
+            resolved
+                .get(&policy_ref.policy_id)
+                .map(|resolution| (policy_ref.policy_id, resolution.clone()))
+        })
+        .collect()
+}
+
+fn run_row(run: &PolicyBulkRun) -> Result<(&'static str, Key, Value), ConversionError> {
+    Ok((
+        BULK_RUN_KEYSPACE,
+        PolicyBulkRun::key(run.operation_id)?.into(),
+        run.to_bytes()?.into(),
+    ))
+}
+
 fn covered(version: &BlobVersion, target: &[PlacementPolicyRef]) -> bool {
     target
         .iter()
         .all(|policy| version.placement_policies.contains(policy))
-}
-
-impl Operation for PolicyBulkOperation {
-    type Output = BulkReport;
-    type Error = BulkError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> BulkTurn {
-        let path = policy_admin_path(self.config.auth_context.realm_id);
-        self.authorize(BulkState::Authorize, path)
-    }
-
-    fn next(&mut self, result: IoResult) -> BulkTurn {
-        match self.state {
-            BulkState::Authorize => {
-                if Self::allowed(result.child::<bool, AuthorizationError>()?)? {
-                    return self.capture();
-                }
-                // A group administrator governs that group's own buckets.
-                let realm_id = self.config.auth_context.realm_id;
-                let path = group_admin_path(realm_id, self.config.group_id);
-                self.authorize(BulkState::AuthorizeGroup, path)
-            }
-            BulkState::AuthorizeGroup => {
-                match Self::allowed(result.child::<bool, AuthorizationError>()?)? {
-                    true => self.capture(),
-                    false => Err(BulkError::Unauthorized),
-                }
-            }
-            BulkState::Capture => self.captured(result.child::<CapturedRun, BulkError>()??),
-            BulkState::Resolve => self.target_resolved(Self::resolutions(result)),
-            BulkState::ReadRecord => {
-                let [record, fence] = values::<2>(result)?;
-                self.authority = (record, fence);
-                self.scan_heads()
-            }
-            BulkState::ScanHeads => self.heads_read(result.page()?),
-            BulkState::ReadVersions => self.versions_read(result.values()?),
-            BulkState::ResolveUnion => {
-                self.resolved.extend(Self::resolutions(result));
-                self.read_intents()
-            }
-            BulkState::ReadIntents => self.intents_read(result.values()?),
-            BulkState::Mint => {
-                self.record_outcome(result.child::<SuccessorOutcome, SuccessorError>()?)
-            }
-            BulkState::Close => {
-                if let Some(run) = result.child::<Option<PolicyBulkRun>, BulkError>()?? {
-                    self.run = Some(run);
-                }
-                self.finish()
-            }
-        }
-    }
-
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            BulkError::Unauthorized
-                | BulkError::ForeignPolicy { .. }
-                | BulkError::NoSuchBucket
-                | BulkError::BucketChanged
-        )
-    }
 }
 
 /// Exit gate for step 6: a default applies to current heads by minting
