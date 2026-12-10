@@ -42,17 +42,6 @@ type PendingMap = HashMap<PendingKey, PendingMeta>;
 const LOG_PEER_LIMIT: usize = 16;
 const LOG_ERROR_LIMIT: usize = 16;
 
-#[derive(Debug, Clone, Copy)]
-struct PendingMeta {
-    deadline_tick: Option<u64>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PendingKey {
-    Rpc { phase: RpcPhase, peer: NodeId },
-    Storage { stage: StorageStage },
-}
-
 pub struct DhtStateMachine {
     local_id: NodeId,
     secret_key: iroh::SecretKey,
@@ -66,241 +55,6 @@ pub struct DhtStateMachine {
     current_tick: u64,
     now_secs: u64,
     peer_kinds: PeerKinds,
-}
-
-impl std::fmt::Debug for DhtStateMachine {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DhtStateMachine")
-            .field("local_id", &self.local_id)
-            .field("routing_table_size", &self.routing_table.len())
-            .field("ops", &self.ops.len())
-            .field("cleanup_active", &self.cleanup_active)
-            .field("cleanup_floor", &self.cleanup_floor)
-            .field("current_tick", &self.current_tick)
-            .field("now_secs", &self.now_secs)
-            .finish()
-    }
-}
-
-#[derive(Debug)]
-enum OpState {
-    Put(PutOp),
-    Get(GetOp),
-    Bootstrap(BootstrapOp),
-    EvictionPing(EvictionPingOp),
-    MaintenancePing(MaintenancePingOp),
-    InboundGet(InboundGetOp),
-    InboundPut(InboundPutOp),
-}
-
-impl OpState {
-    fn pending(&self) -> &PendingMap {
-        match self {
-            Self::Put(op) => &op.pending,
-            Self::Get(op) => &op.pending,
-            Self::Bootstrap(op) => &op.pending,
-            Self::EvictionPing(op) => &op.pending,
-            Self::MaintenancePing(op) => &op.pending,
-            Self::InboundGet(op) => &op.pending,
-            Self::InboundPut(op) => &op.pending,
-        }
-    }
-
-    fn pending_mut(&mut self) -> &mut PendingMap {
-        match self {
-            Self::Put(op) => &mut op.pending,
-            Self::Get(op) => &mut op.pending,
-            Self::Bootstrap(op) => &mut op.pending,
-            Self::EvictionPing(op) => &mut op.pending,
-            Self::MaintenancePing(op) => &mut op.pending,
-            Self::InboundGet(op) => &mut op.pending,
-            Self::InboundPut(op) => &mut op.pending,
-        }
-    }
-
-    fn trace_context(&self) -> Option<DistributedTraceContext> {
-        match self {
-            Self::Put(op) => op.trace_context.clone(),
-            Self::Get(op) => op.trace_context.clone(),
-            Self::Bootstrap(op) => op.trace_context.clone(),
-            Self::EvictionPing(_)
-            | Self::MaintenancePing(_)
-            | Self::InboundGet(_)
-            | Self::InboundPut(_) => None,
-        }
-    }
-}
-
-/// The value a put command stores and how long it lives.
-struct PutCommand {
-    key: DhtKeyId,
-    realm_id: RealmId,
-    value: Vec<u8>,
-    ttl: std::time::Duration,
-}
-
-/// One RPC an operation sends to a peer in one of its phases.
-struct RpcCall {
-    phase: RpcPhase,
-    peer: NodeId,
-    request: DhtRequest,
-    trace_context: Option<DistributedTraceContext>,
-}
-
-#[derive(Debug)]
-struct PutOp {
-    key: DhtKeyId,
-    realm_id: RealmId,
-    value: Vec<u8>,
-    expires_at: u64,
-    revision: Option<u64>,
-    signature: Option<iroh::Signature>,
-    frontier: LookupFrontier,
-    local_write_complete: bool,
-    lookup_finished: bool,
-    store_candidates: Vec<NodeId>,
-    store_attempt_count: usize,
-    store_count: usize,
-    trace_context: Option<DistributedTraceContext>,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct GetOp {
-    key: DhtKeyId,
-    realm_filter: Option<RealmId>,
-    completion: DhtCompletion,
-    values: Vec<DhtEntry>,
-    value_indices: HashMap<(NodeId, RealmId), usize>,
-    value_versions: HashMap<(NodeId, RealmId), u64>,
-    cache_entries: Vec<StoredEntry>,
-    remote_entries: HashMap<(NodeId, RealmId), StoredEntry>,
-    remote_values: HashSet<(NodeId, RealmId)>,
-    frontier: LookupFrontier,
-    peer_error_count: usize,
-    peer_errors: Vec<DhtPeerError>,
-    successful_responses: usize,
-    trace_context: Option<DistributedTraceContext>,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct BootstrapOp {
-    active_nodes: usize,
-    trace_context: Option<DistributedTraceContext>,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct EvictionPingOp {
-    oldest_node: NodeId,
-    oldest_seen: u64,
-    bucket_idx: usize,
-    pending_peer: PeerInfo,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct MaintenancePingOp {
-    peer: NodeId,
-    peer_seen: u64,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct InboundGetOp {
-    inbound_id: InboundId,
-    key: DhtKeyId,
-    realm_filter: Option<RealmId>,
-    pending: PendingMap,
-}
-
-#[derive(Debug)]
-struct InboundPutOp {
-    inbound_id: InboundId,
-    pending: PendingMap,
-}
-
-#[derive(Debug, Default)]
-struct LookupFrontier {
-    discovered: HashSet<NodeId>,
-    queried: HashSet<NodeId>,
-    responsive: HashSet<NodeId>,
-    pending: Vec<NodeId>,
-    sent_queries: usize,
-}
-
-impl LookupFrontier {
-    fn add_candidate(&mut self, node_id: NodeId, local_id: NodeId) {
-        if node_id == local_id {
-            return;
-        }
-
-        if !self.discovered.insert(node_id) {
-            return;
-        }
-
-        if !self.queried.contains(&node_id) {
-            self.pending.push(node_id);
-        }
-    }
-
-    fn add_candidates<I: IntoIterator<Item = NodeId>>(
-        &mut self,
-        nodes: I,
-        local_id: NodeId,
-        target: &[u8; 32],
-    ) {
-        for node_id in nodes {
-            self.add_candidate(node_id, local_id);
-        }
-        self.pending
-            .sort_unstable_by(|left, right| compare_distance(target, left, right));
-        let pending_limit = LOOKUP_MAX_QUERIES.saturating_sub(self.queried.len());
-        while self.pending.len() > pending_limit {
-            if let Some(removed) = self.pending.pop() {
-                self.discovered.remove(&removed);
-            }
-        }
-    }
-
-    fn pop_next(&mut self, target: &[u8; 32]) -> Option<NodeId> {
-        if self.pending.is_empty() {
-            return None;
-        }
-
-        self.pending
-            .sort_unstable_by(|a, b| compare_distance(target, a, b));
-        if self.lookup_complete(target) {
-            return None;
-        }
-        let next = self.pending.remove(0);
-        self.queried.insert(next);
-        Some(next)
-    }
-
-    fn closest_responsive(&self, target: &[u8; 32]) -> Vec<NodeId> {
-        let mut nodes: Vec<NodeId> = self.responsive.iter().copied().collect();
-        nodes.sort_unstable_by(|a, b| compare_distance(target, a, b));
-        nodes
-    }
-
-    fn lookup_complete(&self, target: &[u8; 32]) -> bool {
-        if self.pending.is_empty() || self.sent_queries >= LOOKUP_MAX_QUERIES {
-            return true;
-        }
-        if self.responsive.len() < K {
-            return false;
-        }
-
-        let mut responsive: Vec<NodeId> = self.responsive.iter().copied().collect();
-        responsive.sort_unstable_by(|a, b| compare_distance(target, a, b));
-        let farthest = responsive[K - 1];
-        !self
-            .pending
-            .iter()
-            .any(|peer| compare_distance(target, peer, &farthest).is_lt())
-    }
 }
 
 impl DhtStateMachine {
@@ -1224,6 +978,252 @@ impl DhtStateMachine {
         let op_id = self.internal_op_id;
         self.internal_op_id = self.internal_op_id.saturating_add(1);
         op_id
+    }
+}
+
+impl std::fmt::Debug for DhtStateMachine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DhtStateMachine")
+            .field("local_id", &self.local_id)
+            .field("routing_table_size", &self.routing_table.len())
+            .field("ops", &self.ops.len())
+            .field("cleanup_active", &self.cleanup_active)
+            .field("cleanup_floor", &self.cleanup_floor)
+            .field("current_tick", &self.current_tick)
+            .field("now_secs", &self.now_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingMeta {
+    deadline_tick: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PendingKey {
+    Rpc { phase: RpcPhase, peer: NodeId },
+    Storage { stage: StorageStage },
+}
+
+#[derive(Debug)]
+enum OpState {
+    Put(PutOp),
+    Get(GetOp),
+    Bootstrap(BootstrapOp),
+    EvictionPing(EvictionPingOp),
+    MaintenancePing(MaintenancePingOp),
+    InboundGet(InboundGetOp),
+    InboundPut(InboundPutOp),
+}
+
+impl OpState {
+    fn pending(&self) -> &PendingMap {
+        match self {
+            Self::Put(op) => &op.pending,
+            Self::Get(op) => &op.pending,
+            Self::Bootstrap(op) => &op.pending,
+            Self::EvictionPing(op) => &op.pending,
+            Self::MaintenancePing(op) => &op.pending,
+            Self::InboundGet(op) => &op.pending,
+            Self::InboundPut(op) => &op.pending,
+        }
+    }
+
+    fn pending_mut(&mut self) -> &mut PendingMap {
+        match self {
+            Self::Put(op) => &mut op.pending,
+            Self::Get(op) => &mut op.pending,
+            Self::Bootstrap(op) => &mut op.pending,
+            Self::EvictionPing(op) => &mut op.pending,
+            Self::MaintenancePing(op) => &mut op.pending,
+            Self::InboundGet(op) => &mut op.pending,
+            Self::InboundPut(op) => &mut op.pending,
+        }
+    }
+
+    fn trace_context(&self) -> Option<DistributedTraceContext> {
+        match self {
+            Self::Put(op) => op.trace_context.clone(),
+            Self::Get(op) => op.trace_context.clone(),
+            Self::Bootstrap(op) => op.trace_context.clone(),
+            Self::EvictionPing(_)
+            | Self::MaintenancePing(_)
+            | Self::InboundGet(_)
+            | Self::InboundPut(_) => None,
+        }
+    }
+}
+
+/// The value a put command stores and how long it lives.
+struct PutCommand {
+    key: DhtKeyId,
+    realm_id: RealmId,
+    value: Vec<u8>,
+    ttl: std::time::Duration,
+}
+
+/// One RPC an operation sends to a peer in one of its phases.
+struct RpcCall {
+    phase: RpcPhase,
+    peer: NodeId,
+    request: DhtRequest,
+    trace_context: Option<DistributedTraceContext>,
+}
+
+#[derive(Debug)]
+struct PutOp {
+    key: DhtKeyId,
+    realm_id: RealmId,
+    value: Vec<u8>,
+    expires_at: u64,
+    revision: Option<u64>,
+    signature: Option<iroh::Signature>,
+    frontier: LookupFrontier,
+    local_write_complete: bool,
+    lookup_finished: bool,
+    store_candidates: Vec<NodeId>,
+    store_attempt_count: usize,
+    store_count: usize,
+    trace_context: Option<DistributedTraceContext>,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct GetOp {
+    key: DhtKeyId,
+    realm_filter: Option<RealmId>,
+    completion: DhtCompletion,
+    values: Vec<DhtEntry>,
+    value_indices: HashMap<(NodeId, RealmId), usize>,
+    value_versions: HashMap<(NodeId, RealmId), u64>,
+    cache_entries: Vec<StoredEntry>,
+    remote_entries: HashMap<(NodeId, RealmId), StoredEntry>,
+    remote_values: HashSet<(NodeId, RealmId)>,
+    frontier: LookupFrontier,
+    peer_error_count: usize,
+    peer_errors: Vec<DhtPeerError>,
+    successful_responses: usize,
+    trace_context: Option<DistributedTraceContext>,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct BootstrapOp {
+    active_nodes: usize,
+    trace_context: Option<DistributedTraceContext>,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct EvictionPingOp {
+    oldest_node: NodeId,
+    oldest_seen: u64,
+    bucket_idx: usize,
+    pending_peer: PeerInfo,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct MaintenancePingOp {
+    peer: NodeId,
+    peer_seen: u64,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct InboundGetOp {
+    inbound_id: InboundId,
+    key: DhtKeyId,
+    realm_filter: Option<RealmId>,
+    pending: PendingMap,
+}
+
+#[derive(Debug)]
+struct InboundPutOp {
+    inbound_id: InboundId,
+    pending: PendingMap,
+}
+
+#[derive(Debug, Default)]
+struct LookupFrontier {
+    discovered: HashSet<NodeId>,
+    queried: HashSet<NodeId>,
+    responsive: HashSet<NodeId>,
+    pending: Vec<NodeId>,
+    sent_queries: usize,
+}
+
+impl LookupFrontier {
+    fn add_candidate(&mut self, node_id: NodeId, local_id: NodeId) {
+        if node_id == local_id {
+            return;
+        }
+
+        if !self.discovered.insert(node_id) {
+            return;
+        }
+
+        if !self.queried.contains(&node_id) {
+            self.pending.push(node_id);
+        }
+    }
+
+    fn add_candidates<I: IntoIterator<Item = NodeId>>(
+        &mut self,
+        nodes: I,
+        local_id: NodeId,
+        target: &[u8; 32],
+    ) {
+        for node_id in nodes {
+            self.add_candidate(node_id, local_id);
+        }
+        self.pending
+            .sort_unstable_by(|left, right| compare_distance(target, left, right));
+        let pending_limit = LOOKUP_MAX_QUERIES.saturating_sub(self.queried.len());
+        while self.pending.len() > pending_limit {
+            if let Some(removed) = self.pending.pop() {
+                self.discovered.remove(&removed);
+            }
+        }
+    }
+
+    fn pop_next(&mut self, target: &[u8; 32]) -> Option<NodeId> {
+        if self.pending.is_empty() {
+            return None;
+        }
+
+        self.pending
+            .sort_unstable_by(|a, b| compare_distance(target, a, b));
+        if self.lookup_complete(target) {
+            return None;
+        }
+        let next = self.pending.remove(0);
+        self.queried.insert(next);
+        Some(next)
+    }
+
+    fn closest_responsive(&self, target: &[u8; 32]) -> Vec<NodeId> {
+        let mut nodes: Vec<NodeId> = self.responsive.iter().copied().collect();
+        nodes.sort_unstable_by(|a, b| compare_distance(target, a, b));
+        nodes
+    }
+
+    fn lookup_complete(&self, target: &[u8; 32]) -> bool {
+        if self.pending.is_empty() || self.sent_queries >= LOOKUP_MAX_QUERIES {
+            return true;
+        }
+        if self.responsive.len() < K {
+            return false;
+        }
+
+        let mut responsive: Vec<NodeId> = self.responsive.iter().copied().collect();
+        responsive.sort_unstable_by(|a, b| compare_distance(target, a, b));
+        let farthest = responsive[K - 1];
+        !self
+            .pending
+            .iter()
+            .any(|peer| compare_distance(target, peer, &farthest).is_lt())
     }
 }
 
