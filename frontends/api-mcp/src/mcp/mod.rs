@@ -278,15 +278,6 @@ pub fn caller(auth: &aruna_core::structs::identity::auth::AuthContext) -> http::
     parts
 }
 
-/// The refusal of a tool call that must be refused.
-#[cfg(test)]
-pub(crate) fn refused<T>(result: Result<T, CallToolResult>) -> CallToolResult {
-    match result {
-        Ok(_) => panic!("the tool call was not refused"),
-        Err(error) => error,
-    }
-}
-
 fn error_result(body: crate::error::ErrorResponse) -> CallToolResult {
     let text = body.error.clone();
     let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
@@ -363,6 +354,15 @@ fn auth_error(status: StatusCode) -> Response {
             .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     response
+}
+
+/// The refusal of a tool call that must be refused.
+#[cfg(test)]
+pub(crate) fn refused<T>(result: Result<T, CallToolResult>) -> CallToolResult {
+    match result {
+        Ok(_) => panic!("the tool call was not refused"),
+        Err(error) => error,
+    }
 }
 
 #[cfg(test)]

@@ -71,6 +71,13 @@ use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
 
+#[path = "dedup.rs"]
+mod dedup;
+#[path = "finalize.rs"]
+mod finalize;
+#[path = "plain.rs"]
+mod plain;
+
 /// Part rows read per page.
 const PART_PAGE: usize = 256;
 
@@ -1904,13 +1911,6 @@ fn composite_digest(algorithm: ChecksumAlgorithm, bytes: &[u8]) -> Vec<u8> {
         ChecksumAlgorithm::Crc64Nvme => hashes.crc64nvme.to_vec(),
     }
 }
-
-#[path = "dedup.rs"]
-mod dedup;
-#[path = "finalize.rs"]
-mod finalize;
-#[path = "plain.rs"]
-mod plain;
 
 #[cfg(test)]
 #[path = "complete_tests.rs"]

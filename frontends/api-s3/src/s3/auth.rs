@@ -33,6 +33,7 @@ use aruna_core::user::id::UserId;
 use aruna_ops_data::distribution::accept_delegation::DelegateError;
 use aruna_ops_data::distribution::delegate::accept_delegation;
 use aruna_ops_data::distribution::routing::{delegated_range, delegated_read};
+pub use aruna_ops_data::s3::access::admit::Action;
 use aruna_ops_data::s3::access::admit::{
     AdmissionFailure, AdmitOwnerConfig, AdmitOwnerError, AdmitOwnerOperation, PathError,
     PathRequest, build_authorization_path, check_credential_usable,
@@ -82,8 +83,6 @@ pub enum Access {
     Read,
     Write,
 }
-
-pub use aruna_ops_data::s3::access::admit::Action;
 
 /// Marks a request that arrived with a delegation; it is never forwarded again, and its body
 /// is checked against the binding the issuer signed.

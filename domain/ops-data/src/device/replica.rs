@@ -426,6 +426,13 @@ impl Operation for CacheUsageOperation {
     }
 }
 
+/// Records that this device now holds an edit the realm has not seen.
+pub fn mark_edited(replica: &mut ReplicaRecord, local_clock: VectorClock) {
+    replica.local_clock = local_clock;
+    replica.pending_edits = replica.pending_edits.saturating_add(1);
+    replica.selected = true;
+}
+
 /// The bytes one replica record takes, its render included.
 #[cfg(test)]
 pub(crate) fn replica_size(replica: &ReplicaRecord) -> u64 {
@@ -433,13 +440,6 @@ pub(crate) fn replica_size(replica: &ReplicaRecord) -> u64 {
         .to_bytes()
         .map(|bytes| bytes.len() as u64)
         .unwrap_or(0)
-}
-
-/// Records that this device now holds an edit the realm has not seen.
-pub fn mark_edited(replica: &mut ReplicaRecord, local_clock: VectorClock) {
-    replica.local_clock = local_clock;
-    replica.pending_edits = replica.pending_edits.saturating_add(1);
-    replica.selected = true;
 }
 
 #[cfg(test)]

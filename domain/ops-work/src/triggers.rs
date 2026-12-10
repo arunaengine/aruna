@@ -34,42 +34,6 @@ pub use aruna_ops_data::timer::{
     keeps_earlier, timer_needs,
 };
 
-/// A timer operation decides when its timer runs again and what it keeps until then.
-pub trait TimerRun: Operation + Sized {
-    /// The plan of the next run; a failure runs the timer again after its delay, keeping its
-    /// memory as it was.
-    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure>;
-}
-
-/// A timer run that only plans the next run, for a node that lacks what the timer needs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WaitOperation {
-    plan: TimerPlan,
-}
-
-impl WaitOperation {
-    pub fn after(after: Option<Duration>) -> Self {
-        let plan = TimerPlan::from(after);
-        Self { plan }
-    }
-}
-
-impl Operation for WaitOperation {
-    type Output = TimerPlan;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
-        Ok(Next::Done(self.plan.clone()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<TimerPlan>, IoError> {
-        Err(IoError::Unexpected {
-            expected: "no call",
-            got: result.label(),
-        })
-    }
-}
-
 use crate::automations::matcher::MatchCursor;
 use crate::automations::runner::{AutomationTickOperation, TICK_BUSY, TICK_IDLE};
 use crate::automations::upkeep::{UPKEEP_INTERVAL, UpkeepTimerOperation};
@@ -147,6 +111,42 @@ use aruna_ops_data::vfs::closes::{CLOSE_RETRY_MAX, DrainClosesOperation};
 use aruna_ops_data::vfs::recovery::{TOMBSTONE_SWEEP_AFTER, TOMBSTONE_SWEEP_RETRY};
 use aruna_ops_data::vfs::retry::SweepVfsOperation;
 use aruna_ops_identity::shard::incoming::{ManifestAnswer, ServeManifestOperation};
+
+/// A timer operation decides when its timer runs again and what it keeps until then.
+pub trait TimerRun: Operation + Sized {
+    /// The plan of the next run; a failure runs the timer again after its delay, keeping its
+    /// memory as it was.
+    fn rearm(result: Result<Self::Output, Self::Error>) -> Result<TimerPlan, TimerFailure>;
+}
+
+/// A timer run that only plans the next run, for a node that lacks what the timer needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WaitOperation {
+    plan: TimerPlan,
+}
+
+impl WaitOperation {
+    pub fn after(after: Option<Duration>) -> Self {
+        let plan = TimerPlan::from(after);
+        Self { plan }
+    }
+}
+
+impl Operation for WaitOperation {
+    type Output = TimerPlan;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<TimerPlan>, IoError> {
+        Ok(Next::Done(self.plan.clone()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<TimerPlan>, IoError> {
+        Err(IoError::Unexpected {
+            expected: "no call",
+            got: result.label(),
+        })
+    }
+}
 
 /// The operation of one timer run. Its output is when the timer runs again and what it keeps;
 /// the shell persists and arms that timer and stores the memory.

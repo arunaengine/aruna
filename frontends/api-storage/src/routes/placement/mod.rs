@@ -57,6 +57,9 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+mod coordinators;
+mod count;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(create_placement_policy, list_placement_policies))
@@ -1818,9 +1821,6 @@ fn quarantine_release(request: &QuarantineResolveRequest) -> ServerResult<Option
 
 #[cfg(test)]
 mod tests;
-
-mod coordinators;
-mod count;
 
 #[cfg(test)]
 #[path = "routes_tests.rs"]

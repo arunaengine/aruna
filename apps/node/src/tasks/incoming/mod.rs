@@ -20,21 +20,6 @@ use aruna_scheduler::{InboundTaskHandler, TaskHandle};
 use async_trait::async_trait;
 use tracing::{error, warn};
 
-#[cfg(debug_assertions)]
-struct OutboxBarrier {
-    marker: std::path::PathBuf,
-}
-
-#[cfg(debug_assertions)]
-impl Drop for OutboxBarrier {
-    fn drop(&mut self) {
-        tracing::info!(event = "test.outbox.joined", "Outbox drain joined");
-        if let Err(error) = std::fs::write(&self.marker, b"joined") {
-            warn!(error = %error, "Failed to record outbox join");
-        }
-    }
-}
-
 use crate::tasks::runner::{claim_producer, reconcile_lost_attempt, spawn_job};
 use aruna_core::structs::storage::encryption::{BucketKeyRef, KeyTicket};
 use aruna_ops_data::metadata::materialization_queue::UNKNOWN_CORES;
@@ -58,6 +43,21 @@ pub mod folder_pass;
 pub mod git_drain;
 pub mod outbox;
 pub mod restore;
+
+#[cfg(debug_assertions)]
+struct OutboxBarrier {
+    marker: std::path::PathBuf,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for OutboxBarrier {
+    fn drop(&mut self) {
+        tracing::info!(event = "test.outbox.joined", "Outbox drain joined");
+        if let Err(error) = std::fs::write(&self.marker, b"joined") {
+            warn!(error = %error, "Failed to record outbox join");
+        }
+    }
+}
 
 /// The logical cores this host offers, as the operating system reports them.
 fn host_cores() -> usize {

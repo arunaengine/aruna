@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT or Apache-2.0
 
 use crate::auth::UnrestrictedAuth;
+use crate::cors::INTENT_HEADER;
 use crate::error::{ErrorResponse, ServerError, ServerResult};
 
 use crate::job_service::{read_artifact_routed, read_owned_job, submit_export_job};
@@ -19,6 +20,7 @@ use aruna_core::structs::identity::auth::AuthContext;
 use aruna_core::transfer::{
     ExportGrant, GrantError, ImportIntent, TransferError, check_remote, intent_digest,
 };
+use aruna_ops_work::federation::import::GRANT_HEADER;
 use aruna_ops_work::federation::import::header_value;
 use aruna_ops_work::jobs::export::consent::UnheldBucketOperation;
 use aruna_ops_work::jobs::export::grant::{
@@ -71,8 +73,6 @@ pub struct FederatedExportRequest {
     pub files: Vec<String>,
 }
 
-use crate::cors::INTENT_HEADER;
-use aruna_ops_work::federation::import::GRANT_HEADER;
 const PUSH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn encode_header<T: Serialize>(value: &T) -> ServerResult<String> {

@@ -103,17 +103,6 @@ pub(super) fn missing_fields_prefix<T: Serialize + DeserializeOwned>(
     batched_prefix::<T>(db, keyspace, shapes, Some(prefix), BATCH_ROWS, unknown)
 }
 
-#[cfg(test)]
-fn batched<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-    shapes: Shapes,
-    size: usize,
-    unknown: &mut Vec<String>,
-) -> Result<Counts, ExplorerError> {
-    batched_prefix::<T>(db, keyspace, shapes, None, size, unknown)
-}
-
 fn batched_prefix<T: Serialize + DeserializeOwned>(
     db: &OptimisticTxDatabase,
     keyspace: &OptimisticTxKeyspace,
@@ -138,20 +127,6 @@ fn batched_prefix<T: Serialize + DeserializeOwned>(
             return Ok(counts);
         }
     }
-}
-
-/// Rewrites up to `size` rows after the key `after` in one commit. Returns the last key read
-/// while more rows may follow.
-#[cfg(test)]
-fn next_batch<T: Serialize + DeserializeOwned>(
-    db: &OptimisticTxDatabase,
-    keyspace: &OptimisticTxKeyspace,
-    shapes: Shapes,
-    batch: (Option<Vec<u8>>, usize),
-    counts: &mut Counts,
-    unknown: &mut Vec<String>,
-) -> Result<Option<Vec<u8>>, ExplorerError> {
-    next_batch_prefix::<T>(db, keyspace, shapes, None, batch, counts, unknown)
 }
 
 /// Rewrites up to `size` rows after `after`, restricted to `prefix` when present, in one commit.
@@ -225,6 +200,31 @@ fn classify<T: DeserializeOwned>(value: &[u8], layouts: &[Layout]) -> Row<T> {
         .iter()
         .find_map(|layout| session_refs::decode::<T>(value, layout).ok())
         .map_or(Row::Unknown, Row::Older)
+}
+
+#[cfg(test)]
+fn batched<T: Serialize + DeserializeOwned>(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
+    shapes: Shapes,
+    size: usize,
+    unknown: &mut Vec<String>,
+) -> Result<Counts, ExplorerError> {
+    batched_prefix::<T>(db, keyspace, shapes, None, size, unknown)
+}
+
+/// Rewrites up to `size` rows after the key `after` in one commit. Returns the last key read
+/// while more rows may follow.
+#[cfg(test)]
+fn next_batch<T: Serialize + DeserializeOwned>(
+    db: &OptimisticTxDatabase,
+    keyspace: &OptimisticTxKeyspace,
+    shapes: Shapes,
+    batch: (Option<Vec<u8>>, usize),
+    counts: &mut Counts,
+    unknown: &mut Vec<String>,
+) -> Result<Option<Vec<u8>>, ExplorerError> {
+    next_batch_prefix::<T>(db, keyspace, shapes, None, batch, counts, unknown)
 }
 
 #[cfg(test)]

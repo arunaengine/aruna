@@ -46,6 +46,21 @@ use super::iri_index::MetadataIriError;
 use super::raw_events::RawReadError;
 use super::raw_revision::RawStateCache;
 
+#[path = "due_scan.rs"]
+mod due_scan;
+#[path = "job_apply.rs"]
+mod job_apply;
+#[path = "parked_requeue.rs"]
+mod parked_requeue;
+
+pub use due_scan::JobsExistOperation;
+use due_scan::*;
+use job_apply::*;
+#[cfg(test)]
+use parked_requeue::RequeueJobOperation;
+pub use parked_requeue::RequeueParkedOperation;
+use parked_requeue::requeue_after_ms;
+
 const MATERIALIZATION_PAGE_SIZE: usize = 512;
 const MATERIALIZATION_BATCH_SIZE: usize = 512;
 // Only application failures count here: infrastructure errors retry forever with
@@ -1390,21 +1405,6 @@ fn should_write_retry(
             )
     })
 }
-
-#[path = "due_scan.rs"]
-mod due_scan;
-#[path = "job_apply.rs"]
-mod job_apply;
-#[path = "parked_requeue.rs"]
-mod parked_requeue;
-
-pub use due_scan::JobsExistOperation;
-use due_scan::*;
-use job_apply::*;
-#[cfg(test)]
-use parked_requeue::RequeueJobOperation;
-pub use parked_requeue::RequeueParkedOperation;
-use parked_requeue::requeue_after_ms;
 
 #[cfg(test)]
 #[path = "materialization_queue_tests.rs"]

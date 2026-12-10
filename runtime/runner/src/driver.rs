@@ -56,6 +56,8 @@ use transactions::{
     transaction_effect,
 };
 
+pub use aruna_core::calls::HangLimits;
+
 /// Drives an operation under one wall-clock deadline. Cleanup after expiry is
 /// bounded and unresolved transaction ownership is handed to storage.
 #[tracing::instrument(
@@ -722,8 +724,6 @@ fn adapter_dispatch(context: &DriverContext, depth: usize) -> Box<Dispatch<'_>> 
     let limits = hang_limits();
     Box::new(move |effect, until| Box::pin(dispatch_bounded(effect, context, depth, until, limits)))
 }
-
-pub use aruna_core::calls::HangLimits;
 
 static HANG_LIMITS: std::sync::RwLock<HangLimits> = std::sync::RwLock::new(HangLimits::DEFAULT);
 

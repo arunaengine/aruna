@@ -16,6 +16,9 @@ use thiserror::Error;
 
 use super::api::read_types::ApiQueryMode;
 
+pub use aruna_core::metadata::rank::SearchWatermark;
+use aruna_core::metadata::rank::rank_order;
+
 pub const SEARCH_PAGE_SIZE: usize = 25;
 pub const SEARCH_MAX_PAGE: usize = 100;
 pub const SEARCH_DEPTH: usize = craqle::MAX_SEARCH_LIMIT;
@@ -25,9 +28,6 @@ const SEARCH_CURSOR_VERSION: u8 = 2;
 // Cursors are signed, but keep a resume cap to bound fan-out if a trusted signer
 // issues an unexpectedly large continuation.
 const MAX_RESUME_NODES: usize = 64;
-
-pub use aruna_core::metadata::rank::SearchWatermark;
-use aruna_core::metadata::rank::rank_order;
 
 /// Signed, query-bound continuation envelope. Serialized with postcard and
 /// base64url so it stays compact and URL-safe; `payload` holds query fields.

@@ -639,11 +639,6 @@ async fn time_stage<F: Future>(name: &'static str, future: F) -> F::Output {
     output
 }
 
-#[cfg(test)]
-async fn extract_auth_context(state: &ServerState, headers: &HeaderMap) -> Option<AuthContext> {
-    extract_auth_parts(state, headers).await.0
-}
-
 async fn extract_auth_parts(
     state: &ServerState,
     headers: &HeaderMap,
@@ -1072,6 +1067,11 @@ pub async fn bearer_auth_time(
         .await
         .map_err(|_| ServerError::Unauthorized)?;
     Ok(claims.auth_time)
+}
+
+#[cfg(test)]
+async fn extract_auth_context(state: &ServerState, headers: &HeaderMap) -> Option<AuthContext> {
+    extract_auth_parts(state, headers).await.0
 }
 
 #[cfg(test)]

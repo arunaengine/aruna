@@ -62,6 +62,20 @@ use thiserror::Error;
 use tracing::warn;
 use ulid::Ulid;
 
+mod dedup;
+pub mod fenced;
+pub mod plain;
+pub mod prepare;
+#[path = "publish.rs"]
+mod publish;
+pub mod sharing;
+pub mod trail;
+
+pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut};
+
+#[path = "abe.rs"]
+pub mod abe;
+
 fn seal_error(error: BucketKeyError) -> PutObjectError {
     PutObjectError::ConversionError(ConversionError::BucketKey(error))
 }
@@ -1491,20 +1505,6 @@ impl Operation for PutObjectOperation {
         self.ids = IdMint::new(entropy);
     }
 }
-
-mod dedup;
-pub mod fenced;
-pub mod plain;
-pub mod prepare;
-#[path = "publish.rs"]
-mod publish;
-pub mod sharing;
-pub mod trail;
-
-pub use prepare::{PreparePutError, PreparePutInput, PreparePutOperation, PreparedPut};
-
-#[path = "abe.rs"]
-pub mod abe;
 
 #[cfg(test)]
 #[path = "tests.rs"]

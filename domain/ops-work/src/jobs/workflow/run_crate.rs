@@ -36,14 +36,6 @@ use aruna_core::structs::storage::release::{RELEASE_INCOMPLETE, RELEASE_MEMBERSH
 use serde_json::json;
 use ulid::Ulid;
 
-/// Process Run Crate profile identifiers (0.5).
-const CRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.2/context";
-const WORKFLOW_RUN_CONTEXT: &str = "https://w3id.org/ro/terms/workflow-run/context";
-const CRATE_PROFILE: &str = "https://w3id.org/ro/crate/1.2";
-const TERMS: &str = "https://w3id.org/aruna/terms/";
-const WORKSPACE_PROPERTY: &str = "https://w3id.org/aruna/terms/workspace-bucket";
-const LINK_PROPERTY: &str = "https://w3id.org/aruna/terms/link";
-
 use super::super::records::pages::ServingNode;
 use super::super::store::mutation_error::JobMutationError;
 use super::super::store::row_calls::{
@@ -76,6 +68,14 @@ use aruna_ops_identity::auth::check_permissions::{
 use aruna_ops_identity::document_repository::{GetConfigError, GetConfigOperation};
 use aruna_ops_identity::realm::mutate_placement::node_kind;
 use tracing::warn;
+
+/// Process Run Crate profile identifiers (0.5).
+const CRATE_CONTEXT: &str = "https://w3id.org/ro/crate/1.2/context";
+const WORKFLOW_RUN_CONTEXT: &str = "https://w3id.org/ro/terms/workflow-run/context";
+const CRATE_PROFILE: &str = "https://w3id.org/ro/crate/1.2";
+const TERMS: &str = "https://w3id.org/aruna/terms/";
+const WORKSPACE_PROPERTY: &str = "https://w3id.org/aruna/terms/workspace-bucket";
+const LINK_PROPERTY: &str = "https://w3id.org/aruna/terms/link";
 
 /// How a run-crate job ended.
 #[derive(Debug, PartialEq)]

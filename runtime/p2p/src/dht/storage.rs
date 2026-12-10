@@ -18,6 +18,7 @@ use super::constants::{
     MAX_TTL_SECS, MAX_VALUE_SIZE,
 };
 pub use aruna_core::dht_protocol::StoredEntry;
+pub use aruna_core::events::entry_is_fresh;
 
 pub(super) const CLEANUP_PAGE_SIZE: usize = 256;
 const SAMPLE_WINDOW_MS: u64 = 1;
@@ -375,8 +376,6 @@ fn same_record(left: &StoredEntry, right: &StoredEntry) -> bool {
         && left.revision == right.revision
         && left.signature == right.signature
 }
-
-pub use aruna_core::events::entry_is_fresh;
 
 #[cfg(test)]
 mod tests {

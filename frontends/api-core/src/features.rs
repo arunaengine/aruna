@@ -117,17 +117,6 @@ pub async fn require(
         })
 }
 
-#[cfg(test)]
-async fn realm_config(
-    state: &ServerState,
-) -> ServerResult<aruna_core::structs::identity::realm::RealmConfigDocument> {
-    let read =
-        aruna_ops_identity::document_repository::GetConfigOperation::new(state.get_realm_id());
-    drive(read, &state.get_ctx()).await.map_err(|_| {
-        ServerError::ServiceUnavailableReason("the realm feature policy cannot be read".to_string())
-    })
-}
-
 /// Runs the gates of [`GATES`] and, for writes to a document under `profiles/`, the `profiles`
 /// gate. The group comes from the path: a group id, a bucket or a document.
 pub async fn gate_middleware(
@@ -251,6 +240,17 @@ pub(crate) async fn profile_create(
         true => require(state, Feature::Profiles, Some(group)).await,
         false => Ok(()),
     }
+}
+
+#[cfg(test)]
+async fn realm_config(
+    state: &ServerState,
+) -> ServerResult<aruna_core::structs::identity::realm::RealmConfigDocument> {
+    let read =
+        aruna_ops_identity::document_repository::GetConfigOperation::new(state.get_realm_id());
+    drive(read, &state.get_ctx()).await.map_err(|_| {
+        ServerError::ServiceUnavailableReason("the realm feature policy cannot be read".to_string())
+    })
 }
 
 #[cfg(test)]

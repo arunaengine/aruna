@@ -43,10 +43,34 @@ pub mod runtime_steps;
 pub mod session;
 pub mod staging;
 pub mod store;
-#[cfg(test)]
-mod submission_tests;
 pub mod submit;
 pub mod workflow;
+
+/// Converts call failures into the storage, codec, unexpected and unfinished variants of an error.
+macro_rules! io_failure {
+    ($error:ty) => {
+        impl From<aruna_core::calls::IoError> for $error {
+            fn from(error: aruna_core::calls::IoError) -> Self {
+                use aruna_core::calls::IoError;
+                use aruna_core::errors::StorageError;
+                match error {
+                    IoError::Conflict => Self::Storage(StorageError::TransactionConflict),
+                    IoError::Storage(error) => Self::Storage(error),
+                    IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
+                        state: "call".to_string(),
+                        expected,
+                        got,
+                    },
+                    IoError::Aborted | IoError::Hung { .. } | IoError::Unfinished => {
+                        Self::NotFinished
+                    }
+                    IoError::Codec(error) => Self::Codec(error),
+                }
+            }
+        }
+    };
+}
+pub(crate) use io_failure;
 
 /// Claim lease; fenced by `claim_token` so a lapsed holder's writes are rejected.
 pub const JOB_LEASE_MS: u64 = 60_000;
@@ -77,28 +101,5 @@ pub const JOB_PRUNE_PAGE: usize = 512;
 pub const PRUNE_POLL_AFTER: Duration = Duration::from_secs(60 * 60);
 pub const PRUNE_RETRY_AFTER: Duration = Duration::from_secs(30);
 
-/// Converts call failures into the storage, codec, unexpected and unfinished variants of an error.
-macro_rules! io_failure {
-    ($error:ty) => {
-        impl From<aruna_core::calls::IoError> for $error {
-            fn from(error: aruna_core::calls::IoError) -> Self {
-                use aruna_core::calls::IoError;
-                use aruna_core::errors::StorageError;
-                match error {
-                    IoError::Conflict => Self::Storage(StorageError::TransactionConflict),
-                    IoError::Storage(error) => Self::Storage(error),
-                    IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
-                        state: "call".to_string(),
-                        expected,
-                        got,
-                    },
-                    IoError::Aborted | IoError::Hung { .. } | IoError::Unfinished => {
-                        Self::NotFinished
-                    }
-                    IoError::Codec(error) => Self::Codec(error),
-                }
-            }
-        }
-    };
-}
-pub(crate) use io_failure;
+#[cfg(test)]
+mod submission_tests;

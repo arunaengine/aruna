@@ -406,28 +406,6 @@ pub(crate) async fn acquire_with_storage(
     }
 }
 
-/// Acquires the resources for an already-resolved configuration. Kept for the
-/// stage-walking startup tests; production resolves the configuration inside
-/// the owned boundary via [`acquire_with_storage`].
-#[cfg(test)]
-pub(crate) async fn acquire_resources(
-    config: Config,
-    storage_handle: aruna_storage::storage::handle::StorageHandle,
-    task_handle: TaskHandle,
-    mut checkpoint: impl FnMut(StartupStage) -> Result<(), Box<dyn std::error::Error>>,
-) -> Result<NodeResources, Box<dyn std::error::Error>> {
-    let mut acquired = Acquired::new(storage_handle, task_handle);
-    let stop = tokio_util::sync::CancellationToken::new();
-    let vfs = VfsSettings::default();
-    match fill(&config, &vfs, &mut acquired, &stop, &mut checkpoint).await {
-        Ok(()) => Ok(acquired.finish(config, vfs)),
-        Err(error) => {
-            acquired.cleanup(shutdown_grace_env()).await;
-            Err(error)
-        }
-    }
-}
-
 /// Acquires every fallible resource in order, assigning each one to `acquired`
 /// as soon as it exists so a later failure owns it.
 async fn fill(
@@ -862,6 +840,28 @@ fn spawn_usage_rebuild(
             warn!(error = %error, "Usage snapshots were not published after the rebuild");
         }
     });
+}
+
+/// Acquires the resources for an already-resolved configuration. Kept for the
+/// stage-walking startup tests; production resolves the configuration inside
+/// the owned boundary via [`acquire_with_storage`].
+#[cfg(test)]
+pub(crate) async fn acquire_resources(
+    config: Config,
+    storage_handle: aruna_storage::storage::handle::StorageHandle,
+    task_handle: TaskHandle,
+    mut checkpoint: impl FnMut(StartupStage) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<NodeResources, Box<dyn std::error::Error>> {
+    let mut acquired = Acquired::new(storage_handle, task_handle);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let vfs = VfsSettings::default();
+    match fill(&config, &vfs, &mut acquired, &stop, &mut checkpoint).await {
+        Ok(()) => Ok(acquired.finish(config, vfs)),
+        Err(error) => {
+            acquired.cleanup(shutdown_grace_env()).await;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

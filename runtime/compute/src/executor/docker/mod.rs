@@ -44,6 +44,16 @@ use super::{
 };
 use aruna_clock::unix_timestamp_millis;
 
+mod archive;
+mod control;
+pub mod session;
+
+use archive::{
+    ArchivePlan, BuildError, UPLOAD_LIMIT, build_archive, container_path, count_limited,
+    list_archive, output_spec, stream_output,
+};
+use control::{ControlGuard, ControlRecord, DaemonLock};
+
 /// Label recording the effective walltime ceiling in milliseconds.
 const WALLTIME_LABEL: &str = "aruna-engine.org/max-walltime-ms";
 const EPOCH_LABEL: &str = "aruna-engine.org/attempt-epoch";
@@ -55,16 +65,6 @@ const NON_REGULAR_MODES: u32 =
 /// A wildcard listing streams the whole prefix archive to read its headers and
 /// uploads none of it. This bound only stops an archive that never ends.
 const MAX_SCAN_BYTES: u64 = 4 * 1024 * 1024 * 1024 * 1024;
-
-mod archive;
-mod control;
-pub mod session;
-
-use archive::{
-    ArchivePlan, BuildError, UPLOAD_LIMIT, build_archive, container_path, count_limited,
-    list_archive, output_spec, stream_output,
-};
-use control::{ControlGuard, ControlRecord, DaemonLock};
 
 /// Local Docker/OCI executor backend over bollard.
 pub struct DockerBackend {

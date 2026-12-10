@@ -717,10 +717,6 @@ impl ConnectionPool {
     }
 }
 
-#[cfg(test)]
-#[path = "connection_pool_tests.rs"]
-mod tests;
-
 #[derive(Debug)]
 struct ConnectionCounterInner {
     count: AtomicUsize,
@@ -940,3 +936,7 @@ fn format_transport_addr(addr: &TransportAddr) -> String {
         _ => format!("{addr:?}"),
     }
 }
+
+#[cfg(test)]
+#[path = "connection_pool_tests.rs"]
+mod tests;

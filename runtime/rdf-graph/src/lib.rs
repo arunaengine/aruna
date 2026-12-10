@@ -33,14 +33,14 @@ mod summaries;
 
 use crate::shacl::ProfileShaclEngine;
 
+pub use aruna_core::search::MetadataSearchStorage;
+
 /// Store calls at or above this duration are logged as slow.
 const SLOW_CALL: Duration = Duration::from_millis(100);
 // Unbiased per-call-kind craqle latency histograms; every backend call is
 // recorded, not just the ones above the slow-call threshold.
 static CRAQLE_LATENCY: LazyLock<aruna_core::telemetry::LatencyAggregator> =
     LazyLock::new(|| aruna_core::telemetry::LatencyAggregator::new("craqle"));
-
-pub use aruna_core::search::MetadataSearchStorage;
 
 /// How the graph store is opened.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
