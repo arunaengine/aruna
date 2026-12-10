@@ -57,103 +57,7 @@ mod receiving;
 mod replaced;
 pub mod stream;
 
-/// One operation per inbound stream: every answer advances exactly one state, `next` names its
-/// handler after the phase, and any failure after the reply rejects and deletes unowned bytes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum IncomingVersionState {
-    Init,
-    ReadDestinationBucket,
-    /// Reads the active key of an encrypting destination to capture its seal plan.
-    ReadDestinationKey,
-    CreateDestinationBucket,
-    LoadDestinationRouting,
-    ReadExistingVersion,
-    /// Reads the claimed content hash of a pending version with the same id.
-    ReadExistingClaim,
-    ReadReplacedBlob,
-    ReadQuotaConfig,
-    /// Waits for the child that sums the group's usage in one read snapshot.
-    EnforceQuota,
-    ReadExistingBlob,
-    /// Reads the admitted ABE parameters and epoch of an encrypting destination.
-    ReadAbe,
-    CreateEnvelope,
-    PolicyGate,
-    SendNegotiation,
-    AwaitApproval,
-    ReceiveBlob,
-    /// Waits for the child that applies the version in one write transaction.
-    Apply,
-    CheckPurgeFence,
-    CheckDrift,
-    /// Reads the record of the destination's set to admit a publication.
-    ReadPublicationRecord,
-    /// Reads that record again inside the apply transaction.
-    RecheckPublication,
-    VerifyReplaced,
-    ReadReplacedEnvelope,
-    ReadReplacedRows,
-    ReadReplacedMetadata,
-    DeleteReplacedMetadata,
-    WriteReclaimCandidate,
-    FenceBackend,
-    VerifyExistingBlob,
-    WriteBlobLocation,
-    ReadObjectLookup,
-    /// Reads the head of a key whose row a historical item replaces with the other kind.
-    ReadNamedHead,
-    ReadCurrentVersion,
-    ApplyHeadTransition,
-    DeleteWatch,
-    WriteBlobVersion,
-    WriteMultipartMetadata,
-    WriteLiveObligation,
-    CheckCommitQuota,
-    UpdateUsage,
-    WriteCleanupRow,
-    ReleaseReservation,
-    ScheduleUsage,
-    ScheduleLiveDrain,
-    /// Hashes a pending replica at once when its key is already unlocked here.
-    SchedulePromotion,
-    RegisterBlobDht,
-    SendApplyComplete,
-    CloseConnection,
-}
-
 type Turn = Result<Next<IncomingVersionResult>, IncomingVersionError>;
-
-impl From<IoError> for IncomingVersionError {
-    fn from(error: IoError) -> Self {
-        Self::StorageError(error.into())
-    }
-}
-
-/// Sums a group's usage against its ceiling in one read snapshot; outputs whether it is exceeded.
-#[derive(Debug, PartialEq)]
-struct QuotaProbe {
-    gate: QuotaGate,
-}
-
-impl Operation for QuotaProbe {
-    type Output = bool;
-    type Error = QuotaGateError;
-
-    fn first(&mut self) -> Result<Next<bool>, QuotaGateError> {
-        Ok(Next::Call(self.gate.start_calls()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<bool>, QuotaGateError> {
-        Ok(match self.gate.step_calls(result)? {
-            Some(call) => Next::Call(call),
-            None => Next::Done(self.gate.is_exceeded()),
-        })
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::ReadSnapshot
-    }
-}
 
 #[derive(Debug, Error, PartialEq)]
 pub enum IncomingVersionError {
@@ -255,48 +159,16 @@ pub enum IncomingVersionError {
     RecordMissing,
 }
 
+impl From<IoError> for IncomingVersionError {
+    fn from(error: IoError) -> Self {
+        Self::StorageError(error.into())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingVersionResult {
     pub applied: bool,
     pub group_id: Option<GroupId>,
-}
-
-/// The bytes accepted from the sender, with the reservation cleanup this node
-/// still owes while the apply transaction is unresolved.
-#[derive(Clone, Debug, PartialEq)]
-struct ReceivedBlob {
-    location: BackendLocation,
-    /// Set until the apply commits; every abort before that must delete the
-    /// copy, every failure after it must preserve the copy the commit owns.
-    cleanup_on_abort: bool,
-}
-
-impl ReceivedBlob {
-    fn reserved(location: BackendLocation) -> Self {
-        Self {
-            location,
-            cleanup_on_abort: true,
-        }
-    }
-
-    /// Takes the copy that must be deleted if this operation aborts now,
-    /// clearing the outstanding cleanup.
-    fn take_cleanup(&mut self) -> Option<BackendLocation> {
-        if !self.cleanup_on_abort {
-            return None;
-        }
-        self.cleanup_on_abort = false;
-        Some(self.location.clone())
-    }
-}
-
-/// The current-head transition the apply decided on. The hash rides with the
-/// pointer because one transition consumes both, and only a pointer this
-/// operation installs itself carries one.
-#[derive(Debug, PartialEq)]
-struct PendingHeadTransition {
-    pointer: CurrentVersionPointer,
-    current_hash: Option<[u8; 32]>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -388,6 +260,175 @@ pub struct IncomingVersionOperation {
     watch_present: bool,
     head_written: bool,
     rolled_back: bool,
+}
+
+impl Operation for IncomingVersionOperation {
+    type Output = IncomingVersionResult;
+    type Error = IncomingVersionError;
+
+    fn first(&mut self) -> Turn {
+        match self.applying {
+            true => self.check_purge_fence(),
+            false => self.negotiate(),
+        }
+    }
+
+    /// One answer per state, dispatched to the handler named after the accepted result. The
+    /// phase order is documented on [`IncomingVersionState`].
+    fn next(&mut self, result: IoResult) -> Turn {
+        use IncomingVersionState as State;
+        match self.state {
+            // Negotiation: decide and send the reply.
+            State::Init => self.negotiate(),
+            State::ReadDestinationBucket => self.accept_destination_bucket(result.values()?),
+            State::ReadDestinationKey => self.accept_destination_key(result.value()?),
+            State::ReadExistingClaim => self.accept_existing_claim(result.value()?),
+            State::CreateDestinationBucket => self.accept_bucket_created(result.event()?),
+            State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
+            State::ReadExistingVersion => self.accept_existing_version(result.value()?),
+            State::ReadReplacedBlob => self.accept_replaced_blob(result.value()?),
+            State::ReadQuotaConfig => self.accept_quota_config(result.value()?),
+            State::EnforceQuota => self.accept_quota_probe(result.child::<bool, QuotaGateError>()?),
+            State::ReadExistingBlob => self.accept_existing_blob(result.value()?),
+            State::ReadAbe => self.accept_abe(result.values()?),
+            State::CreateEnvelope => self.accept_envelope(result.event()?),
+            State::PolicyGate => {
+                self.accept_policy_gate(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
+            }
+            State::SendNegotiation => self.accept_reply_sent(result.event()?),
+            State::AwaitApproval => self.accept_source_approval(result.event()?),
+            // Receiving: accept the bytes and run the apply.
+            State::ReceiveBlob => self.accept_blob_finish(result.event()?),
+            State::Apply => {
+                let applied = result.child::<IncomingVersionResult, IncomingVersionError>()?;
+                self.accept_applied(applied)
+            }
+            State::ReadPublicationRecord => self.accept_publication_record(result.event()?),
+            // Apply: expose the version; the runner commits with the outcome.
+            State::CheckPurgeFence => self.accept_purge_fence(result.value()?),
+            State::CheckDrift => self.accept_drift_check(result.values()?),
+            State::RecheckPublication => self.accept_publication_recheck(result.event()?),
+            State::VerifyReplaced => self.accept_replaced_version(result.value()?),
+            State::ReadReplacedEnvelope => self.accept_replaced_envelope(result.values()?),
+            State::ReadReplacedRows => self.accept_replaced_rows(result.values()?),
+            State::ReadReplacedMetadata => self.accept_metadata_iterated(result.page()?),
+            State::DeleteReplacedMetadata => {
+                result.done()?;
+                self.accept_metadata_deleted()
+            }
+            State::WriteReclaimCandidate => {
+                result.done()?;
+                self.replaced_version = None;
+                self.write_hash_lookup()
+            }
+            State::FenceBackend => self.accept_backend_fence(result.value()?),
+            State::VerifyExistingBlob => self.accept_verified_blob(result.value()?),
+            State::WriteBlobLocation => {
+                result.done()?;
+                self.write_object_lookup()
+            }
+            State::ReadObjectLookup => self.accept_object_lookup(result.values()?),
+            State::ReadNamedHead => self.accept_named_head(result.values()?),
+            State::ReadCurrentVersion => self.accept_current_version(result.value()?),
+            State::ApplyHeadTransition => {
+                result.done()?;
+                self.head_transition_applied()
+            }
+            State::DeleteWatch => {
+                result.done()?;
+                self.write_version()
+            }
+            State::WriteBlobVersion => {
+                result.done()?;
+                self.write_multipart_metadata()
+            }
+            State::WriteMultipartMetadata => {
+                result.done()?;
+                self.write_live_obligation()
+            }
+            State::WriteLiveObligation => {
+                result.done()?;
+                self.start_commit_quota()
+            }
+            State::CheckCommitQuota => self.accept_commit_quota(result),
+            State::UpdateUsage => self.accept_usage_update(result),
+            State::WriteCleanupRow => {
+                result.done()?;
+                self.finish_apply()
+            }
+            // After the commit: settle ownership and tell the sender.
+            State::ReleaseReservation => self.accept_reservation_release(result.event()?),
+            State::ScheduleUsage => self.accept_usage_schedule(result.event()?),
+            State::ScheduleLiveDrain => self.accept_live_drain(result.event()?),
+            State::SchedulePromotion => self.accept_promotion_scheduled(result.event()?),
+            State::RegisterBlobDht => self.accept_blob_registration(result.event()?),
+            State::SendApplyComplete => self.accept_completion_sent(result.event()?),
+            State::CloseConnection => self.accept_connection_close(result.event()?),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        match self.applying {
+            true => TransactionMode::Write,
+            false => TransactionMode::None,
+        }
+    }
+
+    fn rolled_back(&mut self) {
+        self.rolled_back = true;
+    }
+
+    /// A failed run tells a waiting sender, deletes bytes no commit owns and closes the stream.
+    /// While the apply may have committed the copy stays and goes to reconciliation.
+    fn abort(&mut self) -> Vec<IoCall> {
+        if self.applying {
+            if self.head_written && !self.rolled_back {
+                return crate::s3::observe_heads(
+                    &self.manifest.bucket,
+                    vec![self.manifest.key.clone()],
+                )
+                .into_iter()
+                .collect();
+            }
+            return Vec::new();
+        }
+        // A child failure was already judged; only a cut-off leaves the commit outcome open.
+        if self.state == IncomingVersionState::Apply && self.failure.is_none() {
+            self.keep_received();
+        }
+        let stream_id = self.stream_id;
+        let mut calls = Vec::new();
+        if self.outcome_unknown {
+            calls.extend(self.reconcile_call());
+            if let Some(received) = self.received_blob.as_ref() {
+                let id = received.location.ulid;
+                calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
+            }
+        }
+        if self.owes_rejection() {
+            let reason = self.failure.take();
+            let reason = reason.unwrap_or_else(|| "version replication apply failed".to_string());
+            if let Ok(payload) = VersionReplicationMessage::VersionApplyRejected(reason).to_bytes()
+            {
+                let send = BlobEffect::SendMessage { stream_id, payload };
+                calls.push(Effect::blob(send).into());
+            }
+        }
+        let cleanup = self.received_blob.as_mut();
+        if let Some(location) = cleanup.and_then(ReceivedBlob::take_cleanup) {
+            calls.push(Effect::blob(BlobEffect::Delete { location }).into());
+        }
+        calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
+        calls
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
 }
 
 impl IncomingVersionOperation {
@@ -574,175 +615,6 @@ impl IncomingVersionOperation {
                 None
             }
         }
-    }
-}
-
-impl Operation for IncomingVersionOperation {
-    type Output = IncomingVersionResult;
-    type Error = IncomingVersionError;
-
-    fn first(&mut self) -> Turn {
-        match self.applying {
-            true => self.check_purge_fence(),
-            false => self.negotiate(),
-        }
-    }
-
-    /// One answer per state, dispatched to the handler named after the accepted result. The
-    /// phase order is documented on [`IncomingVersionState`].
-    fn next(&mut self, result: IoResult) -> Turn {
-        use IncomingVersionState as State;
-        match self.state {
-            // Negotiation: decide and send the reply.
-            State::Init => self.negotiate(),
-            State::ReadDestinationBucket => self.accept_destination_bucket(result.values()?),
-            State::ReadDestinationKey => self.accept_destination_key(result.value()?),
-            State::ReadExistingClaim => self.accept_existing_claim(result.value()?),
-            State::CreateDestinationBucket => self.accept_bucket_created(result.event()?),
-            State::LoadDestinationRouting => self.accept_routing_loaded(result.event()?),
-            State::ReadExistingVersion => self.accept_existing_version(result.value()?),
-            State::ReadReplacedBlob => self.accept_replaced_blob(result.value()?),
-            State::ReadQuotaConfig => self.accept_quota_config(result.value()?),
-            State::EnforceQuota => self.accept_quota_probe(result.child::<bool, QuotaGateError>()?),
-            State::ReadExistingBlob => self.accept_existing_blob(result.value()?),
-            State::ReadAbe => self.accept_abe(result.values()?),
-            State::CreateEnvelope => self.accept_envelope(result.event()?),
-            State::PolicyGate => {
-                self.accept_policy_gate(result.child::<PolicyGateOutcome, ReadPolicyError>()?)
-            }
-            State::SendNegotiation => self.accept_reply_sent(result.event()?),
-            State::AwaitApproval => self.accept_source_approval(result.event()?),
-            // Receiving: accept the bytes and run the apply.
-            State::ReceiveBlob => self.accept_blob_finish(result.event()?),
-            State::Apply => {
-                let applied = result.child::<IncomingVersionResult, IncomingVersionError>()?;
-                self.accept_applied(applied)
-            }
-            State::ReadPublicationRecord => self.accept_publication_record(result.event()?),
-            // Apply: expose the version; the runner commits with the outcome.
-            State::CheckPurgeFence => self.accept_purge_fence(result.value()?),
-            State::CheckDrift => self.accept_drift_check(result.values()?),
-            State::RecheckPublication => self.accept_publication_recheck(result.event()?),
-            State::VerifyReplaced => self.accept_replaced_version(result.value()?),
-            State::ReadReplacedEnvelope => self.accept_replaced_envelope(result.values()?),
-            State::ReadReplacedRows => self.accept_replaced_rows(result.values()?),
-            State::ReadReplacedMetadata => self.accept_metadata_iterated(result.page()?),
-            State::DeleteReplacedMetadata => {
-                result.done()?;
-                self.accept_metadata_deleted()
-            }
-            State::WriteReclaimCandidate => {
-                result.done()?;
-                self.replaced_version = None;
-                self.write_hash_lookup()
-            }
-            State::FenceBackend => self.accept_backend_fence(result.value()?),
-            State::VerifyExistingBlob => self.accept_verified_blob(result.value()?),
-            State::WriteBlobLocation => {
-                result.done()?;
-                self.write_object_lookup()
-            }
-            State::ReadObjectLookup => self.accept_object_lookup(result.values()?),
-            State::ReadNamedHead => self.accept_named_head(result.values()?),
-            State::ReadCurrentVersion => self.accept_current_version(result.value()?),
-            State::ApplyHeadTransition => {
-                result.done()?;
-                self.head_transition_applied()
-            }
-            State::DeleteWatch => {
-                result.done()?;
-                self.write_version()
-            }
-            State::WriteBlobVersion => {
-                result.done()?;
-                self.write_multipart_metadata()
-            }
-            State::WriteMultipartMetadata => {
-                result.done()?;
-                self.write_live_obligation()
-            }
-            State::WriteLiveObligation => {
-                result.done()?;
-                self.start_commit_quota()
-            }
-            State::CheckCommitQuota => self.accept_commit_quota(result),
-            State::UpdateUsage => self.accept_usage_update(result),
-            State::WriteCleanupRow => {
-                result.done()?;
-                self.finish_apply()
-            }
-            // After the commit: settle ownership and tell the sender.
-            State::ReleaseReservation => self.accept_reservation_release(result.event()?),
-            State::ScheduleUsage => self.accept_usage_schedule(result.event()?),
-            State::ScheduleLiveDrain => self.accept_live_drain(result.event()?),
-            State::SchedulePromotion => self.accept_promotion_scheduled(result.event()?),
-            State::RegisterBlobDht => self.accept_blob_registration(result.event()?),
-            State::SendApplyComplete => self.accept_completion_sent(result.event()?),
-            State::CloseConnection => self.accept_connection_close(result.event()?),
-        }
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        match self.applying {
-            true => TransactionMode::Write,
-            false => TransactionMode::None,
-        }
-    }
-
-    fn rolled_back(&mut self) {
-        self.rolled_back = true;
-    }
-
-    /// A failed run tells a waiting sender, deletes bytes no commit owns and closes the stream.
-    /// While the apply may have committed the copy stays and goes to reconciliation.
-    fn abort(&mut self) -> Vec<IoCall> {
-        if self.applying {
-            if self.head_written && !self.rolled_back {
-                return crate::s3::observe_heads(
-                    &self.manifest.bucket,
-                    vec![self.manifest.key.clone()],
-                )
-                .into_iter()
-                .collect();
-            }
-            return Vec::new();
-        }
-        // A child failure was already judged; only a cut-off leaves the commit outcome open.
-        if self.state == IncomingVersionState::Apply && self.failure.is_none() {
-            self.keep_received();
-        }
-        let stream_id = self.stream_id;
-        let mut calls = Vec::new();
-        if self.outcome_unknown {
-            calls.extend(self.reconcile_call());
-            if let Some(received) = self.received_blob.as_ref() {
-                let id = received.location.ulid;
-                calls.push(Effect::blob(BlobEffect::ReleaseReservation { id }).into());
-            }
-        }
-        if self.owes_rejection() {
-            let reason = self.failure.take();
-            let reason = reason.unwrap_or_else(|| "version replication apply failed".to_string());
-            if let Ok(payload) = VersionReplicationMessage::VersionApplyRejected(reason).to_bytes()
-            {
-                let send = BlobEffect::SendMessage { stream_id, payload };
-                calls.push(Effect::blob(send).into());
-            }
-        }
-        let cleanup = self.received_blob.as_mut();
-        if let Some(location) = cleanup.and_then(ReceivedBlob::take_cleanup) {
-            calls.push(Effect::blob(BlobEffect::Delete { location }).into());
-        }
-        calls.push(Effect::blob(BlobEffect::CloseConnection { stream_id }).into());
-        calls
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
     }
 }
 
@@ -1225,6 +1097,134 @@ pub fn same_reference(existing: &BlobVersion, incoming: &BlobVersion) -> bool {
         *last_refresh = *incoming_refresh;
     }
     existing == *incoming
+}
+
+/// Sums a group's usage against its ceiling in one read snapshot; outputs whether it is exceeded.
+#[derive(Debug, PartialEq)]
+struct QuotaProbe {
+    gate: QuotaGate,
+}
+
+impl Operation for QuotaProbe {
+    type Output = bool;
+    type Error = QuotaGateError;
+
+    fn first(&mut self) -> Result<Next<bool>, QuotaGateError> {
+        Ok(Next::Call(self.gate.start_calls()))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<bool>, QuotaGateError> {
+        Ok(match self.gate.step_calls(result)? {
+            Some(call) => Next::Call(call),
+            None => Next::Done(self.gate.is_exceeded()),
+        })
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::ReadSnapshot
+    }
+}
+
+/// One operation per inbound stream: every answer advances exactly one state, `next` names its
+/// handler after the phase, and any failure after the reply rejects and deletes unowned bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum IncomingVersionState {
+    Init,
+    ReadDestinationBucket,
+    /// Reads the active key of an encrypting destination to capture its seal plan.
+    ReadDestinationKey,
+    CreateDestinationBucket,
+    LoadDestinationRouting,
+    ReadExistingVersion,
+    /// Reads the claimed content hash of a pending version with the same id.
+    ReadExistingClaim,
+    ReadReplacedBlob,
+    ReadQuotaConfig,
+    /// Waits for the child that sums the group's usage in one read snapshot.
+    EnforceQuota,
+    ReadExistingBlob,
+    /// Reads the admitted ABE parameters and epoch of an encrypting destination.
+    ReadAbe,
+    CreateEnvelope,
+    PolicyGate,
+    SendNegotiation,
+    AwaitApproval,
+    ReceiveBlob,
+    /// Waits for the child that applies the version in one write transaction.
+    Apply,
+    CheckPurgeFence,
+    CheckDrift,
+    /// Reads the record of the destination's set to admit a publication.
+    ReadPublicationRecord,
+    /// Reads that record again inside the apply transaction.
+    RecheckPublication,
+    VerifyReplaced,
+    ReadReplacedEnvelope,
+    ReadReplacedRows,
+    ReadReplacedMetadata,
+    DeleteReplacedMetadata,
+    WriteReclaimCandidate,
+    FenceBackend,
+    VerifyExistingBlob,
+    WriteBlobLocation,
+    ReadObjectLookup,
+    /// Reads the head of a key whose row a historical item replaces with the other kind.
+    ReadNamedHead,
+    ReadCurrentVersion,
+    ApplyHeadTransition,
+    DeleteWatch,
+    WriteBlobVersion,
+    WriteMultipartMetadata,
+    WriteLiveObligation,
+    CheckCommitQuota,
+    UpdateUsage,
+    WriteCleanupRow,
+    ReleaseReservation,
+    ScheduleUsage,
+    ScheduleLiveDrain,
+    /// Hashes a pending replica at once when its key is already unlocked here.
+    SchedulePromotion,
+    RegisterBlobDht,
+    SendApplyComplete,
+    CloseConnection,
+}
+
+/// The bytes accepted from the sender, with the reservation cleanup this node
+/// still owes while the apply transaction is unresolved.
+#[derive(Clone, Debug, PartialEq)]
+struct ReceivedBlob {
+    location: BackendLocation,
+    /// Set until the apply commits; every abort before that must delete the
+    /// copy, every failure after it must preserve the copy the commit owns.
+    cleanup_on_abort: bool,
+}
+
+impl ReceivedBlob {
+    fn reserved(location: BackendLocation) -> Self {
+        Self {
+            location,
+            cleanup_on_abort: true,
+        }
+    }
+
+    /// Takes the copy that must be deleted if this operation aborts now,
+    /// clearing the outstanding cleanup.
+    fn take_cleanup(&mut self) -> Option<BackendLocation> {
+        if !self.cleanup_on_abort {
+            return None;
+        }
+        self.cleanup_on_abort = false;
+        Some(self.location.clone())
+    }
+}
+
+/// The current-head transition the apply decided on. The hash rides with the
+/// pointer because one transition consumes both, and only a pointer this
+/// operation installs itself carries one.
+#[derive(Debug, PartialEq)]
+struct PendingHeadTransition {
+    pointer: CurrentVersionPointer,
+    current_hash: Option<[u8; 32]>,
 }
 
 #[cfg(test)]
