@@ -57,6 +57,9 @@ use ulid::Ulid;
 mod abe;
 pub mod bulk;
 
+/// Typed S3 `If-Match` precondition evaluated inside [`DeleteObjectOperation`].
+pub use aruna_core::structs::storage::backend_import::ObjectIfMatch as DeleteIfMatch;
+
 /// Versions of a key read per page while a head delete looks for its replacement.
 const VERSION_PAGE: usize = 256;
 
@@ -188,9 +191,6 @@ impl From<IoError> for DeleteObjectError {
 }
 
 type Turn = Result<Next<DeleteObjectResult>, DeleteObjectError>;
-
-/// Typed S3 `If-Match` precondition evaluated inside [`DeleteObjectOperation`].
-pub use aruna_core::structs::storage::backend_import::ObjectIfMatch as DeleteIfMatch;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DeleteObjectInput {
