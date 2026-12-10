@@ -21,13 +21,7 @@ use ulid::Ulid;
 
 const SCAN_LIMIT: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StartupStep {
-    ScanSettings,
-    ScanKeys,
-    ReadVault,
-    Install,
-}
+type StartupTurn = Result<Next<ManagedKeys>, StartupError>;
 
 #[derive(Debug, Error, PartialEq)]
 pub enum StartupError {
@@ -52,52 +46,6 @@ pub struct ManagedKeys {
     pub unreadable: usize,
 }
 
-#[derive(Debug, Error, PartialEq)]
-enum VaultReadError {
-    #[error(transparent)]
-    Storage(#[from] StorageError),
-    #[error("the vault answered another entry")]
-    OtherEntry,
-}
-
-impl From<IoError> for VaultReadError {
-    fn from(error: IoError) -> Self {
-        Self::Storage(error.into())
-    }
-}
-
-/// Reads one key from the node vault. A child, so a failed read fails only that key.
-#[derive(Debug, PartialEq)]
-struct VaultKeyRead {
-    entry: VaultEntry,
-}
-
-impl Operation for VaultKeyRead {
-    type Output = Option<SharedSecret>;
-    type Error = VaultReadError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, VaultReadError> {
-        let read = StorageEffect::VaultRead {
-            entry: self.entry,
-            txn_id: None,
-        };
-        Ok(Next::Call(Effect::Storage(read).into()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, VaultReadError> {
-        match result.event()? {
-            Event::Storage(StorageEvent::VaultResult { entry, secret })
-                if entry.id == self.entry.id =>
-            {
-                Ok(Next::Done(secret.map(SharedSecret::new)))
-            }
-            _ => Err(VaultReadError::OtherEntry),
-        }
-    }
-}
-
-type StartupTurn = Result<Next<ManagedKeys>, StartupError>;
-
 #[derive(Debug, PartialEq)]
 pub struct OpenManagedOperation {
     step: StartupStep,
@@ -108,9 +56,38 @@ pub struct OpenManagedOperation {
     keys: ManagedKeys,
 }
 
-impl Default for OpenManagedOperation {
-    fn default() -> Self {
-        Self::new()
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StartupStep {
+    ScanSettings,
+    ScanKeys,
+    ReadVault,
+    Install,
+}
+
+impl Operation for OpenManagedOperation {
+    type Output = ManagedKeys;
+    type Error = StartupError;
+
+    fn first(&mut self) -> StartupTurn {
+        let scan = Self::scan_from(BUCKET_ENCRYPTION_KEYSPACE, None, None);
+        self.call(StartupStep::ScanSettings, scan)
+    }
+
+    fn next(&mut self, result: IoResult) -> StartupTurn {
+        match self.step {
+            StartupStep::ScanSettings => {
+                let (rows, next) = result.page()?;
+                self.settings_scanned(rows, next)
+            }
+            StartupStep::ScanKeys => {
+                let (rows, next) = result.page()?;
+                self.keys_scanned(rows, next)
+            }
+            StartupStep::ReadVault => {
+                self.vault_read(result.child::<Option<SharedSecret>, VaultReadError>()?)
+            }
+            StartupStep::Install => self.installed(result.child::<UnlockStatus, InstallError>()?),
+        }
     }
 }
 
@@ -244,29 +221,52 @@ impl OpenManagedOperation {
     }
 }
 
-impl Operation for OpenManagedOperation {
-    type Output = ManagedKeys;
-    type Error = StartupError;
+impl Default for OpenManagedOperation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
-    fn first(&mut self) -> StartupTurn {
-        let scan = Self::scan_from(BUCKET_ENCRYPTION_KEYSPACE, None, None);
-        self.call(StartupStep::ScanSettings, scan)
+#[derive(Debug, Error, PartialEq)]
+enum VaultReadError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("the vault answered another entry")]
+    OtherEntry,
+}
+
+impl From<IoError> for VaultReadError {
+    fn from(error: IoError) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
+/// Reads one key from the node vault. A child, so a failed read fails only that key.
+#[derive(Debug, PartialEq)]
+struct VaultKeyRead {
+    entry: VaultEntry,
+}
+
+impl Operation for VaultKeyRead {
+    type Output = Option<SharedSecret>;
+    type Error = VaultReadError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, VaultReadError> {
+        let read = StorageEffect::VaultRead {
+            entry: self.entry,
+            txn_id: None,
+        };
+        Ok(Next::Call(Effect::Storage(read).into()))
     }
 
-    fn next(&mut self, result: IoResult) -> StartupTurn {
-        match self.step {
-            StartupStep::ScanSettings => {
-                let (rows, next) = result.page()?;
-                self.settings_scanned(rows, next)
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, VaultReadError> {
+        match result.event()? {
+            Event::Storage(StorageEvent::VaultResult { entry, secret })
+                if entry.id == self.entry.id =>
+            {
+                Ok(Next::Done(secret.map(SharedSecret::new)))
             }
-            StartupStep::ScanKeys => {
-                let (rows, next) = result.page()?;
-                self.keys_scanned(rows, next)
-            }
-            StartupStep::ReadVault => {
-                self.vault_read(result.child::<Option<SharedSecret>, VaultReadError>()?)
-            }
-            StartupStep::Install => self.installed(result.child::<UnlockStatus, InstallError>()?),
+            _ => Err(VaultReadError::OtherEntry),
         }
     }
 }
