@@ -21,6 +21,9 @@ use ulid::Ulid;
 use crate::replication::members::{BoundRecord, BoundRecordOperation, RecordError};
 use crate::s3::usage::UsageCompleteOperation;
 
+/// The local bucket's binding and record and the charged rows of every range it holds.
+pub type HeldRanges = (DistributionBinding, DistributionSnapshot, Vec<HeldRange>);
+
 #[derive(Debug, Error, PartialEq)]
 pub enum UsageError {
     #[error("{0}")]
@@ -39,34 +42,122 @@ impl From<IoError> for UsageError {
     }
 }
 
-/// The counter rows charged for the given accounts: an active range's generation row, a split
-/// child's own pending row, and its parent's frozen row once per parent.
-pub fn charged_rows(set_id: Ulid, accounts: &[(Ulid, RangeAccount)]) -> Vec<Vec<u8>> {
-    let mut parents = BTreeSet::new();
-    let mut rows = Vec::new();
-    for (range_id, account) in accounts {
-        match account.charge {
-            Charge::Active(generation) => rows.push(generation_key(set_id, *range_id, generation)),
-            Charge::Child { parent, frozen, .. } => {
-                rows.push(pending_key(set_id, *range_id));
-                if parents.insert(parent) {
-                    rows.push(generation_key(set_id, parent, frozen));
-                }
-            }
-            // A retired parent stays charged through its children.
-            Charge::Retired { .. } => {}
-        }
-    }
-    rows
+/// The counted part of a distributed bucket on this member.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RangeUsage {
+    pub counters: RangeCounters,
+    /// Ranges of the set.
+    pub ranges: usize,
+    /// Ranges whose records this member holds and whose counters were summed.
+    pub counted: usize,
+    /// Every range is held here and its counters are exact (active, not rebuilding, and no
+    /// node-wide usage rebuild is running).
+    pub complete: bool,
 }
 
-/// Adds the read counter rows; a missing row counts as zero.
-pub(super) fn sum_rows(values: &[Option<Value>]) -> Result<RangeCounters, UsageError> {
-    let mut total = RangeCounters::default();
-    for value in values.iter().flatten() {
-        total = total.merge(RangeCounters::from_bytes(value)?)?;
+/// The charged counter rows of one range this member holds, so a member that does not hold the
+/// range can add them without counting a shared parent row twice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HeldRange {
+    pub range_id: Ulid,
+    /// The range's counters are exact: active, not rebuilding, and no node-wide usage rebuild.
+    pub complete: bool,
+    /// This member coordinates the range, so its counters include every acknowledged write; a
+    /// copy's counters may lag behind its coordinator's.
+    pub coordinated: bool,
+    /// Counter row keys with their values; a split child names its parent's frozen row.
+    pub rows: Vec<(Vec<u8>, RangeCounters)>,
+}
+
+/// Reads the local distributed bucket's binding, record and the charged rows of every range
+/// this member holds; `None` for an ordinary bucket or a member whose record has not arrived.
+#[derive(Debug, PartialEq)]
+pub struct HeldRangesOperation {
+    bucket: String,
+    step: HeldStep,
+    bound: Option<BoundRecord>,
+    charged: Option<ChargedRanges>,
+}
+
+/// What the pending child of [`HeldRangesOperation`] answers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeldStep {
+    Record,
+    Charged,
+    Complete,
+}
+
+impl Operation for HeldRangesOperation {
+    type Output = Option<HeldRanges>;
+    type Error = UsageError;
+
+    fn first(&mut self) -> Result<Next<Option<HeldRanges>>, UsageError> {
+        let record = BoundRecordOperation::new(&self.bucket);
+        Ok(Next::Call(IoCall::child(record)))
     }
-    Ok(total)
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<HeldRanges>>, UsageError> {
+        match self.step {
+            HeldStep::Record => {
+                let record = result.child::<Option<BoundRecord>, RecordError>()?;
+                let record = record.map_err(|error| UsageError::Record(error.to_string()))?;
+                let Some((binding, snapshot)) = record else {
+                    return Ok(Next::Done(None));
+                };
+                let held = (snapshot.held_ranges(binding.member_id).iter())
+                    .map(|range| range.range_id)
+                    .collect();
+                let charged = ChargedRangesOperation::new(binding.set_id, held);
+                self.bound = Some((binding, snapshot));
+                self.step = HeldStep::Charged;
+                Ok(Next::Call(IoCall::child(charged)))
+            }
+            HeldStep::Charged => {
+                self.charged = Some(result.child::<ChargedRanges, UsageError>()??);
+                self.step = HeldStep::Complete;
+                Ok(Next::Call(IoCall::child(UsageCompleteOperation::new())))
+            }
+            HeldStep::Complete => {
+                let confirmed = result.child::<bool, StorageError>()??;
+                self.held(confirmed)
+            }
+        }
+    }
+}
+
+impl HeldRangesOperation {
+    pub fn new(bucket: &str) -> Self {
+        Self {
+            bucket: bucket.to_string(),
+            step: HeldStep::Record,
+            bound: None,
+            charged: None,
+        }
+    }
+
+    fn held(&mut self, confirmed: bool) -> Result<Next<Option<HeldRanges>>, UsageError> {
+        let (binding, snapshot) = self.bound.take().ok_or(not_read())?;
+        let (accounts, values) = self.charged.take().ok_or(not_read())?;
+        let set_id = binding.set_id;
+        let ranges = (accounts.iter())
+            .map(|(range_id, account)| HeldRange {
+                range_id: *range_id,
+                // A node-wide usage rebuild also leaves range counters unconfirmed.
+                complete: confirmed && account.is_complete(),
+                coordinated: (snapshot.config.ranges.iter()).any(|range| {
+                    range.range_id == *range_id && range.coordinator == binding.member_id
+                }),
+                rows: charged_rows(set_id, &[(*range_id, account.clone())])
+                    .into_iter()
+                    .map(|key| {
+                        let counters = values.get(&key).copied().unwrap_or_default();
+                        (key, counters)
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(Next::Done(Some((binding, snapshot, ranges))))
+    }
 }
 
 /// The accounts of the held ranges, and the counters of every row they charge.
@@ -81,6 +172,33 @@ pub(super) struct ChargedRangesOperation {
     accounts: Vec<(Ulid, RangeAccount)>,
     /// The counter rows read, once the accounts are read.
     keys: Option<Vec<Vec<u8>>>,
+}
+
+impl Operation for ChargedRangesOperation {
+    type Output = ChargedRanges;
+    type Error = UsageError;
+
+    fn first(&mut self) -> Result<Next<ChargedRanges>, UsageError> {
+        let reads = (self.held.iter())
+            .map(|range| {
+                let key = account_key(self.set_id, *range).into();
+                (RANGE_ACCOUNT_KEYSPACE, key)
+            })
+            .collect();
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<ChargedRanges>, UsageError> {
+        let values = result.values()?;
+        match self.keys.take() {
+            None => Ok(Next::Call(self.read_accounts(values)?)),
+            Some(keys) => Ok(Next::Done(self.read_counters(keys, values)?)),
+        }
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
 }
 
 impl ChargedRangesOperation {
@@ -124,58 +242,34 @@ impl ChargedRangesOperation {
     }
 }
 
-impl Operation for ChargedRangesOperation {
-    type Output = ChargedRanges;
-    type Error = UsageError;
-
-    fn first(&mut self) -> Result<Next<ChargedRanges>, UsageError> {
-        let reads = (self.held.iter())
-            .map(|range| {
-                let key = account_key(self.set_id, *range).into();
-                (RANGE_ACCOUNT_KEYSPACE, key)
-            })
-            .collect();
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<ChargedRanges>, UsageError> {
-        let values = result.values()?;
-        match self.keys.take() {
-            None => Ok(Next::Call(self.read_accounts(values)?)),
-            Some(keys) => Ok(Next::Done(self.read_counters(keys, values)?)),
+/// The counter rows charged for the given accounts: an active range's generation row, a split
+/// child's own pending row, and its parent's frozen row once per parent.
+pub fn charged_rows(set_id: Ulid, accounts: &[(Ulid, RangeAccount)]) -> Vec<Vec<u8>> {
+    let mut parents = BTreeSet::new();
+    let mut rows = Vec::new();
+    for (range_id, account) in accounts {
+        match account.charge {
+            Charge::Active(generation) => rows.push(generation_key(set_id, *range_id, generation)),
+            Charge::Child { parent, frozen, .. } => {
+                rows.push(pending_key(set_id, *range_id));
+                if parents.insert(parent) {
+                    rows.push(generation_key(set_id, parent, frozen));
+                }
+            }
+            // A retired parent stays charged through its children.
+            Charge::Retired { .. } => {}
         }
     }
+    rows
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
+/// Adds the read counter rows; a missing row counts as zero.
+pub(super) fn sum_rows(values: &[Option<Value>]) -> Result<RangeCounters, UsageError> {
+    let mut total = RangeCounters::default();
+    for value in values.iter().flatten() {
+        total = total.merge(RangeCounters::from_bytes(value)?)?;
     }
-}
-
-/// The counted part of a distributed bucket on this member.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct RangeUsage {
-    pub counters: RangeCounters,
-    /// Ranges of the set.
-    pub ranges: usize,
-    /// Ranges whose records this member holds and whose counters were summed.
-    pub counted: usize,
-    /// Every range is held here and its counters are exact (active, not rebuilding, and no
-    /// node-wide usage rebuild is running).
-    pub complete: bool,
-}
-
-/// The charged counter rows of one range this member holds, so a member that does not hold the
-/// range can add them without counting a shared parent row twice.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HeldRange {
-    pub range_id: Ulid,
-    /// The range's counters are exact: active, not rebuilding, and no node-wide usage rebuild.
-    pub complete: bool,
-    /// This member coordinates the range, so its counters include every acknowledged write; a
-    /// copy's counters may lag behind its coordinator's.
-    pub coordinated: bool,
-    /// Counter row keys with their values; a split child names its parent's frozen row.
-    pub rows: Vec<(Vec<u8>, RangeCounters)>,
+    Ok(total)
 }
 
 /// Adds the rows of `ranges`, each distinct row once.
@@ -195,102 +289,8 @@ pub fn sum_held<'a>(
     Ok(total)
 }
 
-/// The local bucket's binding and record and the charged rows of every range it holds.
-pub type HeldRanges = (DistributionBinding, DistributionSnapshot, Vec<HeldRange>);
-
-/// What the pending child of [`HeldRangesOperation`] answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HeldStep {
-    Record,
-    Charged,
-    Complete,
-}
-
-/// Reads the local distributed bucket's binding, record and the charged rows of every range
-/// this member holds; `None` for an ordinary bucket or a member whose record has not arrived.
-#[derive(Debug, PartialEq)]
-pub struct HeldRangesOperation {
-    bucket: String,
-    step: HeldStep,
-    bound: Option<BoundRecord>,
-    charged: Option<ChargedRanges>,
-}
-
-impl HeldRangesOperation {
-    pub fn new(bucket: &str) -> Self {
-        Self {
-            bucket: bucket.to_string(),
-            step: HeldStep::Record,
-            bound: None,
-            charged: None,
-        }
-    }
-
-    fn held(&mut self, confirmed: bool) -> Result<Next<Option<HeldRanges>>, UsageError> {
-        let (binding, snapshot) = self.bound.take().ok_or(not_read())?;
-        let (accounts, values) = self.charged.take().ok_or(not_read())?;
-        let set_id = binding.set_id;
-        let ranges = (accounts.iter())
-            .map(|(range_id, account)| HeldRange {
-                range_id: *range_id,
-                // A node-wide usage rebuild also leaves range counters unconfirmed.
-                complete: confirmed && account.is_complete(),
-                coordinated: (snapshot.config.ranges.iter()).any(|range| {
-                    range.range_id == *range_id && range.coordinator == binding.member_id
-                }),
-                rows: charged_rows(set_id, &[(*range_id, account.clone())])
-                    .into_iter()
-                    .map(|key| {
-                        let counters = values.get(&key).copied().unwrap_or_default();
-                        (key, counters)
-                    })
-                    .collect(),
-            })
-            .collect();
-        Ok(Next::Done(Some((binding, snapshot, ranges))))
-    }
-}
-
 fn not_read() -> UsageError {
     UsageError::Record("the held ranges were not read".to_string())
-}
-
-impl Operation for HeldRangesOperation {
-    type Output = Option<HeldRanges>;
-    type Error = UsageError;
-
-    fn first(&mut self) -> Result<Next<Option<HeldRanges>>, UsageError> {
-        let record = BoundRecordOperation::new(&self.bucket);
-        Ok(Next::Call(IoCall::child(record)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<HeldRanges>>, UsageError> {
-        match self.step {
-            HeldStep::Record => {
-                let record = result.child::<Option<BoundRecord>, RecordError>()?;
-                let record = record.map_err(|error| UsageError::Record(error.to_string()))?;
-                let Some((binding, snapshot)) = record else {
-                    return Ok(Next::Done(None));
-                };
-                let held = (snapshot.held_ranges(binding.member_id).iter())
-                    .map(|range| range.range_id)
-                    .collect();
-                let charged = ChargedRangesOperation::new(binding.set_id, held);
-                self.bound = Some((binding, snapshot));
-                self.step = HeldStep::Charged;
-                Ok(Next::Call(IoCall::child(charged)))
-            }
-            HeldStep::Charged => {
-                self.charged = Some(result.child::<ChargedRanges, UsageError>()??);
-                self.step = HeldStep::Complete;
-                Ok(Next::Call(IoCall::child(UsageCompleteOperation::new())))
-            }
-            HeldStep::Complete => {
-                let confirmed = result.child::<bool, StorageError>()??;
-                self.held(confirmed)
-            }
-        }
-    }
 }
 
 #[cfg(test)]
