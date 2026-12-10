@@ -53,14 +53,6 @@ pub fn policy_revision(policy: &BTreeMap<Feature, FeatureMode>) -> Result<String
     Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
-/// Checks the caller's config permission, then writes the change in a write transaction that
-/// reruns after a lost conflict, since a background config write can win its commit.
-#[derive(Debug, PartialEq)]
-pub struct SetPortalOperation {
-    config: Arc<SetPortalConfig>,
-    authorized: bool,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum SetPortalError {
     #[error(transparent)]
@@ -106,20 +98,12 @@ impl From<IoError> for SetPortalError {
     }
 }
 
-impl SetPortalOperation {
-    pub fn new(config: SetPortalConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            authorized: false,
-        }
-    }
-
-    fn change(&self) -> IoCall {
-        let config = Arc::clone(&self.config);
-        let seed = self.config.actor.user_id.to_bytes();
-        let build = move || PortalWrite::new(Arc::clone(&config));
-        IoCall::retry_with(build, &seed)
-    }
+/// Checks the caller's config permission, then writes the change in a write transaction that
+/// reruns after a lost conflict, since a background config write can win its commit.
+#[derive(Debug, PartialEq)]
+pub struct SetPortalOperation {
+    config: Arc<SetPortalConfig>,
+    authorized: bool,
 }
 
 impl Operation for SetPortalOperation {
@@ -154,6 +138,22 @@ impl Operation for SetPortalOperation {
     }
 }
 
+impl SetPortalOperation {
+    pub fn new(config: SetPortalConfig) -> Self {
+        Self {
+            config: Arc::new(config),
+            authorized: false,
+        }
+    }
+
+    fn change(&self) -> IoCall {
+        let config = Arc::clone(&self.config);
+        let seed = self.config.actor.user_id.to_bytes();
+        let build = move || PortalWrite::new(Arc::clone(&config));
+        IoCall::retry_with(build, &seed)
+    }
+}
+
 /// Reads the realm config and its admin state, then stores the change and its queued admin
 /// events in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -161,6 +161,40 @@ struct PortalWrite {
     config: Arc<SetPortalConfig>,
     write: WriteStage,
     document: Option<RealmConfigDocument>,
+}
+
+impl Operation for PortalWrite {
+    type Output = RealmConfigDocument;
+    type Error = SetPortalError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.write.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.write.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        COMMIT_ATTEMPTS as u32 - 1
+    }
+
+    fn first(&mut self) -> Result<Next<Self::Output>, SetPortalError> {
+        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetPortalError> {
+        match self.write.step(result)? {
+            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
+            WriteStep::Call(call) => Ok(Next::Call(call)),
+            WriteStep::Done => self.finish(),
+        }
+    }
 }
 
 impl PortalWrite {
@@ -283,40 +317,6 @@ impl PortalWrite {
         let output = self.document.take().ok_or(SetPortalError::NotFinished)?;
         let calls = vec![IoCall::Effect(Box::new(schedule_drain_effect()))];
         Ok(Next::Then { output, calls })
-    }
-}
-
-impl Operation for PortalWrite {
-    type Output = RealmConfigDocument;
-    type Error = SetPortalError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.write.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.write.now_ms = now_ms;
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        COMMIT_ATTEMPTS as u32 - 1
-    }
-
-    fn first(&mut self) -> Result<Next<Self::Output>, SetPortalError> {
-        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
-        Ok(Next::Call(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, SetPortalError> {
-        match self.write.step(result)? {
-            WriteStep::Read([document, reducer]) => self.emit_document_write(document, reducer),
-            WriteStep::Call(call) => Ok(Next::Call(call)),
-            WriteStep::Done => self.finish(),
-        }
     }
 }
 
