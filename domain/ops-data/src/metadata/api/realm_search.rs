@@ -41,219 +41,6 @@ use aruna_core::metadata::protocol::{
     MetadataTransportMessage, encode_message, metadata_read_error, peer_call, peer_reply,
 };
 
-/// Where one node's search runs.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum SearchTarget {
-    /// This node's graphs of the realm, under the caller's own authority.
-    Local(RealmId, Option<AuthContext>),
-    /// A peer, under the forwarded credential.
-    Remote {
-        node: NodeId,
-        auth_token: Option<AuthToken>,
-    },
-}
-
-/// What one node searches for.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct SearchAsk {
-    watermark: Option<SearchWatermark>,
-    pub(super) graph_iris: Option<Vec<String>>,
-    pub(super) query: String,
-    pub(super) group_id: Option<GroupId>,
-    /// The profile IRIs one `conformsTo` filter stands for; empty without a filter.
-    pub(super) profiles: Vec<String>,
-}
-
-/// One node's best hits, at most `limit`, with the limit it asked for. A filtered search asks
-/// once per equivalent profile IRI and keeps the best hits of all of them.
-#[derive(Debug, PartialEq)]
-pub(super) struct NodeSearchOperation {
-    target: SearchTarget,
-    ask: SearchAsk,
-    limit: usize,
-    deadline_ms: u64,
-    now_ms: u64,
-    asked: usize,
-    hits: Vec<MetadataSearchHit>,
-}
-
-impl NodeSearchOperation {
-    pub(super) fn new(
-        target: SearchTarget,
-        ask: SearchAsk,
-        limit: usize,
-        deadline_ms: u64,
-    ) -> Self {
-        Self {
-            target,
-            ask,
-            limit,
-            deadline_ms,
-            now_ms: 0,
-            asked: 0,
-            hits: Vec::new(),
-        }
-    }
-
-    fn call(&self) -> Result<IoCall, MetadataReadError> {
-        let profile = self.ask.profiles.get(self.asked).cloned();
-        let (graph_iris, query) = (self.ask.graph_iris.clone(), self.ask.query.clone());
-        let (limit, group_id) = (self.limit, self.ask.group_id);
-        let (node, auth_token) = match &self.target {
-            SearchTarget::Local(realm_id, auth) => {
-                let reference = profile.map(|object| (DCTERMS_CONFORMS_IRI.to_string(), object));
-                let caller = (*realm_id, auth.clone());
-                let search = LocalSearchOperation::new(
-                    caller,
-                    (graph_iris, group_id),
-                    (query, limit),
-                    reference,
-                )
-                .after(self.ask.watermark.clone());
-                return Ok(IoCall::child(search));
-            }
-            SearchTarget::Remote { node, auth_token } => (*node, auth_token.clone()),
-        };
-        let message = match profile {
-            Some(object_iri) => MetadataTransportMessage::FilteredSearchGraphs {
-                auth_token,
-                watermark: self.ask.watermark.clone(),
-                graph_iris,
-                query,
-                limit,
-                predicate_iri: DCTERMS_CONFORMS_IRI.to_string(),
-                object_iri,
-                group_id,
-            },
-            None => MetadataTransportMessage::SearchGraphs {
-                auth_token,
-                watermark: self.ask.watermark.clone(),
-                graph_iris,
-                query,
-                limit,
-                group_id,
-            },
-        };
-        let frame = encode_message(&message).map_err(|_| MetadataReadError::Unavailable)?;
-        let wait = Duration::from_millis(self.deadline_ms.saturating_sub(self.now_ms));
-        Ok(peer_call(node, frame, wait))
-    }
-
-    fn answer(&self, result: IoResult) -> Result<Vec<MetadataSearchHit>, MetadataReadError> {
-        match &self.target {
-            SearchTarget::Local(..) => (result.child::<Vec<MetadataSearchHit>, MetadataError>()?)
-                .map_err(metadata_read_error),
-            SearchTarget::Remote { node, .. } => match peer_reply(*node, result)? {
-                Ok(MetadataTransportMessage::SearchResults { result }) => result,
-                _ => Err(MetadataReadError::Unavailable),
-            },
-        }
-    }
-}
-
-type NodeHits = (Vec<MetadataSearchHit>, usize);
-
-impl Operation for NodeSearchOperation {
-    type Output = NodeHits;
-    type Error = MetadataReadError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn first(&mut self) -> Result<Next<NodeHits>, MetadataReadError> {
-        Ok(Next::Call(self.call()?))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<NodeHits>, MetadataReadError> {
-        let hits = self.answer(result)?;
-        if self.ask.profiles.is_empty() {
-            return Ok(Next::Done((hits, self.limit)));
-        }
-        self.hits.extend(hits);
-        self.asked += 1;
-        if self.asked < self.ask.profiles.len() {
-            return Ok(Next::Call(self.call()?));
-        }
-        let hits = merge_search_hits(std::mem::take(&mut self.hits));
-        Ok(Next::Done((
-            hits.into_iter().take(self.limit).collect(),
-            self.limit,
-        )))
-    }
-}
-
-/// How the search fanout asks each node: deeper for nodes a cursor resumes.
-#[derive(Debug, PartialEq)]
-struct SearchCalls {
-    realm_id: RealmId,
-    auth: Option<AuthContext>,
-    auth_token: Option<AuthToken>,
-    ask: SearchAsk,
-    resume: HashMap<NodeId, u32>,
-    page_size: usize,
-    deadline_ms: u64,
-}
-
-impl SearchCalls {
-    fn search(&self, node: NodeId, target: SearchTarget) -> Effect {
-        let limit = resume_fetch_limit(&self.resume, node, self.page_size, SEARCH_DEPTH);
-        let search = NodeSearchOperation::new(target, self.ask.clone(), limit, self.deadline_ms);
-        Effect::SubOperation(boxed_suboperation(search, |result| {
-            Event::Child(ChildOutcome::new(result))
-        }))
-    }
-}
-
-impl NodeCalls for SearchCalls {
-    type Part = NodeHits;
-
-    fn local(&self, node: NodeId) -> Effect {
-        self.search(node, SearchTarget::Local(self.realm_id, self.auth.clone()))
-    }
-
-    // Each node's searches ask within what is left of the search deadline.
-    fn remote(&self, node: NodeId, _timeout: Duration) -> Effect {
-        let auth_token = self.auth_token.clone();
-        self.search(node, SearchTarget::Remote { node, auth_token })
-    }
-
-    fn read(
-        &self,
-        _node: NodeId,
-        _local: bool,
-        event: Event,
-    ) -> Result<NodeHits, MetadataReadError> {
-        match event {
-            Event::Child(outcome) => outcome
-                .take::<NodeHits, MetadataReadError>()
-                .ok_or(MetadataReadError::Unavailable)?,
-            _ => Err(MetadataReadError::Unavailable),
-        }
-    }
-
-    fn record(&self, span: &Span, result: &Result<NodeHits, MetadataReadError>) {
-        record_search_node(span, result);
-    }
-}
-
-/// A page waiting for its cursor signature.
-#[derive(Debug, PartialEq)]
-struct Unsigned {
-    cursor: SearchCursor,
-    hits: Vec<MetadataSearchHit>,
-    truncated: bool,
-    stats: MetadataFanoutStats,
-}
-
-#[derive(Debug, PartialEq)]
-enum SearchStage {
-    Start,
-    Discovery,
-    Fanout,
-    Sign(Box<Unsigned>),
-}
-
 /// One page of a metadata search across the realm, or on this node in local mode. A cursor
 /// resumes each node where the last page left it, so the search keeps the nodes it resumes.
 #[derive(Debug, PartialEq)]
@@ -287,6 +74,100 @@ pub fn search_metadata(
         deadline_ms: None,
         now_ms: 0,
         stage: SearchStage::Start,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum SearchStage {
+    Start,
+    Discovery,
+    Fanout,
+    Sign(Box<Unsigned>),
+}
+
+/// A page waiting for its cursor signature.
+#[derive(Debug, PartialEq)]
+struct Unsigned {
+    cursor: SearchCursor,
+    hits: Vec<MetadataSearchHit>,
+    truncated: bool,
+    stats: MetadataFanoutStats,
+}
+
+impl Operation for MetadataSearchOperation {
+    type Output = MetadataSearchExecution;
+    type Error = MetadataApiError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
+        self.deadline_ms
+            .get_or_insert(now_ms.saturating_add(budget));
+    }
+
+    fn first(&mut self) -> Result<Next<MetadataSearchExecution>, MetadataApiError> {
+        self.checked()?;
+        if self.request.cursor.is_none() {
+            let targets = self.request.target_nodes.take();
+            return self.fanout(targets, false);
+        }
+        // Check the full realm because capped fan-out may omit the cursor's signer.
+        let mut signers = match (self.mode(), self.request.target_nodes.clone()) {
+            (ApiQueryMode::Local, _) => return self.resumed(vec![self.local_node], None),
+            (ApiQueryMode::Distributed, Some(nodes)) => nodes,
+            (ApiQueryMode::Distributed, None) => {
+                self.stage = SearchStage::Discovery;
+                let wait = self.remaining();
+                return Ok(Next::Call(discovery_call(
+                    self.realm_id,
+                    self.local_node,
+                    wait,
+                )));
+            }
+        };
+        signers.push(self.local_node);
+        self.resumed(signers, None)
+    }
+
+    fn next(
+        &mut self,
+        result: IoResult,
+    ) -> Result<Next<MetadataSearchExecution>, MetadataApiError> {
+        match std::mem::replace(&mut self.stage, SearchStage::Start) {
+            SearchStage::Start => Err(MetadataApiError::Internal("search not started".to_string())),
+            SearchStage::Discovery => {
+                let discovery = discovery_answer(result, self.local_node);
+                let (signers, discovery) =
+                    cursor_signers(discovery, self.local_node, &self.fingerprint);
+                self.resumed(signers, Some(discovery))
+            }
+            SearchStage::Fanout => {
+                let parts = result.child::<FanoutParts<NodeHits>, MetadataApiError>()??;
+                self.paged(parts)
+            }
+            SearchStage::Sign(unsigned) => {
+                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
+                    return Err(MetadataApiError::Internal(
+                        "net handle unavailable for search cursor signing".to_string(),
+                    ));
+                };
+                let Unsigned {
+                    mut cursor,
+                    hits,
+                    truncated,
+                    stats,
+                } = *unsigned;
+                cursor.signature = signature;
+                let next_cursor = (cursor.encode())
+                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
+                Ok(Next::Done(MetadataSearchExecution {
+                    hits,
+                    next_cursor: Some(next_cursor),
+                    truncated,
+                    fanout_stats: stats,
+                }))
+            }
+        }
     }
 }
 
@@ -424,80 +305,199 @@ impl MetadataSearchOperation {
     }
 }
 
-impl Operation for MetadataSearchOperation {
-    type Output = MetadataSearchExecution;
-    type Error = MetadataApiError;
+/// Where one node's search runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum SearchTarget {
+    /// This node's graphs of the realm, under the caller's own authority.
+    Local(RealmId, Option<AuthContext>),
+    /// A peer, under the forwarded credential.
+    Remote {
+        node: NodeId,
+        auth_token: Option<AuthToken>,
+    },
+}
+
+/// What one node searches for.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SearchAsk {
+    watermark: Option<SearchWatermark>,
+    pub(super) graph_iris: Option<Vec<String>>,
+    pub(super) query: String,
+    pub(super) group_id: Option<GroupId>,
+    /// The profile IRIs one `conformsTo` filter stands for; empty without a filter.
+    pub(super) profiles: Vec<String>,
+}
+
+/// One node's best hits, at most `limit`, with the limit it asked for. A filtered search asks
+/// once per equivalent profile IRI and keeps the best hits of all of them.
+#[derive(Debug, PartialEq)]
+pub(super) struct NodeSearchOperation {
+    target: SearchTarget,
+    ask: SearchAsk,
+    limit: usize,
+    deadline_ms: u64,
+    now_ms: u64,
+    asked: usize,
+    hits: Vec<MetadataSearchHit>,
+}
+
+type NodeHits = (Vec<MetadataSearchHit>, usize);
+
+impl Operation for NodeSearchOperation {
+    type Output = NodeHits;
+    type Error = MetadataReadError;
 
     fn stamp(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
-        let budget = DISTRIBUTED_QUERY_DEADLINE.as_millis() as u64;
-        self.deadline_ms
-            .get_or_insert(now_ms.saturating_add(budget));
     }
 
-    fn first(&mut self) -> Result<Next<MetadataSearchExecution>, MetadataApiError> {
-        self.checked()?;
-        if self.request.cursor.is_none() {
-            let targets = self.request.target_nodes.take();
-            return self.fanout(targets, false);
+    fn first(&mut self) -> Result<Next<NodeHits>, MetadataReadError> {
+        Ok(Next::Call(self.call()?))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<NodeHits>, MetadataReadError> {
+        let hits = self.answer(result)?;
+        if self.ask.profiles.is_empty() {
+            return Ok(Next::Done((hits, self.limit)));
         }
-        // Check the full realm because capped fan-out may omit the cursor's signer.
-        let mut signers = match (self.mode(), self.request.target_nodes.clone()) {
-            (ApiQueryMode::Local, _) => return self.resumed(vec![self.local_node], None),
-            (ApiQueryMode::Distributed, Some(nodes)) => nodes,
-            (ApiQueryMode::Distributed, None) => {
-                self.stage = SearchStage::Discovery;
-                let wait = self.remaining();
-                return Ok(Next::Call(discovery_call(
-                    self.realm_id,
-                    self.local_node,
-                    wait,
-                )));
+        self.hits.extend(hits);
+        self.asked += 1;
+        if self.asked < self.ask.profiles.len() {
+            return Ok(Next::Call(self.call()?));
+        }
+        let hits = merge_search_hits(std::mem::take(&mut self.hits));
+        Ok(Next::Done((
+            hits.into_iter().take(self.limit).collect(),
+            self.limit,
+        )))
+    }
+}
+
+impl NodeSearchOperation {
+    pub(super) fn new(
+        target: SearchTarget,
+        ask: SearchAsk,
+        limit: usize,
+        deadline_ms: u64,
+    ) -> Self {
+        Self {
+            target,
+            ask,
+            limit,
+            deadline_ms,
+            now_ms: 0,
+            asked: 0,
+            hits: Vec::new(),
+        }
+    }
+
+    fn call(&self) -> Result<IoCall, MetadataReadError> {
+        let profile = self.ask.profiles.get(self.asked).cloned();
+        let (graph_iris, query) = (self.ask.graph_iris.clone(), self.ask.query.clone());
+        let (limit, group_id) = (self.limit, self.ask.group_id);
+        let (node, auth_token) = match &self.target {
+            SearchTarget::Local(realm_id, auth) => {
+                let reference = profile.map(|object| (DCTERMS_CONFORMS_IRI.to_string(), object));
+                let caller = (*realm_id, auth.clone());
+                let search = LocalSearchOperation::new(
+                    caller,
+                    (graph_iris, group_id),
+                    (query, limit),
+                    reference,
+                )
+                .after(self.ask.watermark.clone());
+                return Ok(IoCall::child(search));
             }
+            SearchTarget::Remote { node, auth_token } => (*node, auth_token.clone()),
         };
-        signers.push(self.local_node);
-        self.resumed(signers, None)
+        let message = match profile {
+            Some(object_iri) => MetadataTransportMessage::FilteredSearchGraphs {
+                auth_token,
+                watermark: self.ask.watermark.clone(),
+                graph_iris,
+                query,
+                limit,
+                predicate_iri: DCTERMS_CONFORMS_IRI.to_string(),
+                object_iri,
+                group_id,
+            },
+            None => MetadataTransportMessage::SearchGraphs {
+                auth_token,
+                watermark: self.ask.watermark.clone(),
+                graph_iris,
+                query,
+                limit,
+                group_id,
+            },
+        };
+        let frame = encode_message(&message).map_err(|_| MetadataReadError::Unavailable)?;
+        let wait = Duration::from_millis(self.deadline_ms.saturating_sub(self.now_ms));
+        Ok(peer_call(node, frame, wait))
     }
 
-    fn next(
-        &mut self,
-        result: IoResult,
-    ) -> Result<Next<MetadataSearchExecution>, MetadataApiError> {
-        match std::mem::replace(&mut self.stage, SearchStage::Start) {
-            SearchStage::Start => Err(MetadataApiError::Internal("search not started".to_string())),
-            SearchStage::Discovery => {
-                let discovery = discovery_answer(result, self.local_node);
-                let (signers, discovery) =
-                    cursor_signers(discovery, self.local_node, &self.fingerprint);
-                self.resumed(signers, Some(discovery))
-            }
-            SearchStage::Fanout => {
-                let parts = result.child::<FanoutParts<NodeHits>, MetadataApiError>()??;
-                self.paged(parts)
-            }
-            SearchStage::Sign(unsigned) => {
-                let Ok(Event::Net(NetEvent::CursorSigned(Some(signature)))) = result.event() else {
-                    return Err(MetadataApiError::Internal(
-                        "net handle unavailable for search cursor signing".to_string(),
-                    ));
-                };
-                let Unsigned {
-                    mut cursor,
-                    hits,
-                    truncated,
-                    stats,
-                } = *unsigned;
-                cursor.signature = signature;
-                let next_cursor = (cursor.encode())
-                    .map_err(|error| MetadataApiError::Internal(error.to_string()))?;
-                Ok(Next::Done(MetadataSearchExecution {
-                    hits,
-                    next_cursor: Some(next_cursor),
-                    truncated,
-                    fanout_stats: stats,
-                }))
-            }
+    fn answer(&self, result: IoResult) -> Result<Vec<MetadataSearchHit>, MetadataReadError> {
+        match &self.target {
+            SearchTarget::Local(..) => (result.child::<Vec<MetadataSearchHit>, MetadataError>()?)
+                .map_err(metadata_read_error),
+            SearchTarget::Remote { node, .. } => match peer_reply(*node, result)? {
+                Ok(MetadataTransportMessage::SearchResults { result }) => result,
+                _ => Err(MetadataReadError::Unavailable),
+            },
         }
+    }
+}
+
+/// How the search fanout asks each node: deeper for nodes a cursor resumes.
+#[derive(Debug, PartialEq)]
+struct SearchCalls {
+    realm_id: RealmId,
+    auth: Option<AuthContext>,
+    auth_token: Option<AuthToken>,
+    ask: SearchAsk,
+    resume: HashMap<NodeId, u32>,
+    page_size: usize,
+    deadline_ms: u64,
+}
+
+impl SearchCalls {
+    fn search(&self, node: NodeId, target: SearchTarget) -> Effect {
+        let limit = resume_fetch_limit(&self.resume, node, self.page_size, SEARCH_DEPTH);
+        let search = NodeSearchOperation::new(target, self.ask.clone(), limit, self.deadline_ms);
+        Effect::SubOperation(boxed_suboperation(search, |result| {
+            Event::Child(ChildOutcome::new(result))
+        }))
+    }
+}
+
+impl NodeCalls for SearchCalls {
+    type Part = NodeHits;
+
+    fn local(&self, node: NodeId) -> Effect {
+        self.search(node, SearchTarget::Local(self.realm_id, self.auth.clone()))
+    }
+
+    // Each node's searches ask within what is left of the search deadline.
+    fn remote(&self, node: NodeId, _timeout: Duration) -> Effect {
+        let auth_token = self.auth_token.clone();
+        self.search(node, SearchTarget::Remote { node, auth_token })
+    }
+
+    fn read(
+        &self,
+        _node: NodeId,
+        _local: bool,
+        event: Event,
+    ) -> Result<NodeHits, MetadataReadError> {
+        match event {
+            Event::Child(outcome) => outcome
+                .take::<NodeHits, MetadataReadError>()
+                .ok_or(MetadataReadError::Unavailable)?,
+            _ => Err(MetadataReadError::Unavailable),
+        }
+    }
+
+    fn record(&self, span: &Span, result: &Result<NodeHits, MetadataReadError>) {
+        record_search_node(span, result);
     }
 }
 
