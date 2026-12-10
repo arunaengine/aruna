@@ -51,6 +51,185 @@ pub const CONFLICT_ATTEMPTS: usize = 10;
 
 const STRATEGY_PAGE_SIZE: usize = 8_192;
 
+type PlacementTurn = Result<Next<RealmConfigDocument>, MutatePlacementError>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutatePlacementConfig {
+    pub actor: Actor,
+    pub mutation: RealmPlacementMutation,
+}
+
+#[derive(Debug, Error, PartialEq)]
+pub enum MutatePlacementError {
+    #[error(transparent)]
+    StorageError(#[from] StorageError),
+    #[error(transparent)]
+    ConversionError(#[from] ConversionError),
+    #[error(transparent)]
+    AdminDocumentError(#[from] AdminDocumentError),
+    #[error("realm config document missing")]
+    ConfigMissing,
+    #[error("invalid placement mutation: {0}")]
+    InvalidInput(String),
+    #[error("node {node_id} may not originate this placement mutation")]
+    Unauthorized { node_id: NodeId },
+    #[error("placement leaves strategy {strategy_id} shard {shard} with no eligible holders")]
+    EmptyShardHolders { strategy_id: Ulid, shard: u32 },
+    #[error("placement strategy {strategy_id} is currently referenced")]
+    StrategyReferenced { strategy_id: Ulid },
+    #[error("job family strategy {strategy_id} and its shard count are immutable")]
+    JobFamilyImmutable { strategy_id: Ulid },
+    #[error("placement transition {transition_id} is still in flight")]
+    TransitionInFlight { transition_id: Ulid },
+    #[error("placement transition {transition_id} is unknown")]
+    UnknownTransition { transition_id: Ulid },
+    #[error(
+        "forcing transition {transition_id} bucket {bucket} needs at least one verified completion proof"
+    )]
+    ForceWithoutProof { transition_id: Ulid, bucket: u32 },
+    #[error("operation did not finish")]
+    NotFinished,
+    #[error("unexpected event in state {state:?}: expected {expected}, got {got}")]
+    UnexpectedEvent {
+        state: String,
+        expected: &'static str,
+        got: &'static str,
+    },
+}
+
+impl From<IoError> for MutatePlacementError {
+    fn from(error: IoError) -> Self {
+        match error {
+            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
+            IoError::Storage(error) => Self::StorageError(error),
+            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
+                state: "MutatePlacement".to_string(),
+                expected,
+                got,
+            },
+            _ => Self::NotFinished,
+        }
+    }
+}
+
+/// Checks a caller's config permission when there is one, then applies the mutations in one write
+/// transaction. Callers rerun it after a lost commit.
+#[derive(Debug, PartialEq)]
+pub struct MutatePlacementOperation {
+    actor: Actor,
+    /// Set when a caller's token has to be authorized: the node-internal
+    /// mutation paths originate their own changes and carry no token.
+    auth_context: Option<AuthContext>,
+    mutations: Vec<RealmPlacementMutation>,
+    /// Whether the caller's check passed and the write runs.
+    checked: bool,
+}
+
+impl Operation for MutatePlacementOperation {
+    type Output = RealmConfigDocument;
+    type Error = MutatePlacementError;
+
+    /// An SSI conflict is ordinary contention that every caller re-drives, so
+    /// only an exhausted retry belongs on the error stream.
+    fn expected_error(error: &Self::Error) -> bool {
+        matches!(
+            error,
+            MutatePlacementError::StorageError(StorageError::TransactionConflict)
+        )
+    }
+
+    fn first(&mut self) -> PlacementTurn {
+        let Some(auth_context) = self.auth_context.clone() else {
+            return self.run_write();
+        };
+        if auth_context.realm_id != self.actor.realm_id {
+            return Err(MutatePlacementError::Unauthorized {
+                node_id: self.actor.node_id,
+            });
+        }
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context,
+                path: policy_admin_path(self.actor.realm_id),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> PlacementTurn {
+        if self.checked {
+            return result
+                .child::<RealmConfigDocument, MutatePlacementError>()?
+                .map(Next::Done);
+        }
+        let unauthorized = MutatePlacementError::Unauthorized {
+            node_id: self.actor.node_id,
+        };
+        match result.child::<bool, AuthorizationError>()? {
+            Ok(true) => self.run_write(),
+            Ok(false) => Err(unauthorized),
+            Err(error) => {
+                warn!(error = %error, "Realm placement authorization check failed");
+                match error {
+                    AuthorizationError::StorageError(error) => Err(error.into()),
+                    _ => Err(unauthorized),
+                }
+            }
+        }
+    }
+}
+
+impl MutatePlacementOperation {
+    /// Node-internal entry: the node originates the mutation itself, so only the
+    /// per-mutation node authorization applies.
+    pub fn new(config: MutatePlacementConfig) -> Self {
+        Self::batch(config.actor, vec![config.mutation])
+    }
+
+    /// Caller-facing entry: the token must hold WRITE on the realm configuration
+    /// admin path and only a management node may serve it.
+    pub fn authorized(config: MutatePlacementConfig, auth_context: AuthContext) -> Self {
+        Self {
+            auth_context: Some(auth_context),
+            ..Self::batch(config.actor, vec![config.mutation])
+        }
+    }
+
+    /// One transaction, one reduced event per mutation, applied in order
+    /// against the evolving document. The whole batch commits or none of it
+    /// does. `RemoveStrategy` must be driven alone.
+    pub fn batch(actor: Actor, mutations: Vec<RealmPlacementMutation>) -> Self {
+        Self {
+            actor,
+            auth_context: None,
+            mutations,
+            checked: false,
+        }
+    }
+
+    /// The write transaction of the mutations.
+    fn write(&self) -> PlacementWrite {
+        PlacementWrite {
+            actor: self.actor.clone(),
+            authorized: self.auth_context.is_some(),
+            mutations: self.mutations.clone(),
+            stage: Stage::Read,
+            check: None,
+            pages: None,
+            pending: None,
+            document: None,
+            deletes: Vec::new(),
+            now_ms: 0,
+            ids: IdMint::default(),
+        }
+    }
+
+    fn run_write(&mut self) -> PlacementTurn {
+        self.checked = true;
+        Ok(Next::Call(IoCall::child(self.write())))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealmPlacementMutation {
     UpsertNode(NodePlacementEntry),
@@ -587,322 +766,6 @@ impl RealmPlacementMutation {
     }
 }
 
-/// The configured kind of `node_id`, or `None` when the realm does not know it.
-pub fn node_kind(document: &RealmConfigDocument, node_id: NodeId) -> Option<RealmNodeKind> {
-    document.node_kind(&node_id).cloned()
-}
-
-/// Only a management node's realm-config mutation passes inbound admission;
-/// holder rank alone is not enough, because a rank-0 Server would apply
-/// locally and then be rejected by every peer.
-pub fn is_management(document: &RealmConfigDocument, node_id: NodeId) -> bool {
-    matches!(
-        node_kind(document, node_id),
-        Some(RealmNodeKind::Management)
-    )
-}
-
-fn bucket_plan<'a>(
-    document: &'a RealmConfigDocument,
-    transition_id: &Ulid,
-    bucket: u32,
-) -> Option<&'a BucketPlan> {
-    document.transition(transition_id)?.plan.bucket_plan(bucket)
-}
-
-/// The placement entry of a node the realm already places. A node without one
-/// holds no governed data, so editing its attributes is refused.
-fn placement_entry(
-    document: &RealmConfigDocument,
-    node_id: NodeId,
-) -> Result<&NodePlacementEntry, MutatePlacementError> {
-    document.placement_entry(node_id).ok_or_else(|| {
-        MutatePlacementError::InvalidInput(format!("node {node_id} has no placement entry"))
-    })
-}
-
-/// The entry an attribute edit resolves to: the stored one with the requested
-/// fields applied, so validation and reduction judge the same result.
-fn attributes_entry(
-    document: &RealmConfigDocument,
-    node_id: NodeId,
-    location: Option<&String>,
-    labels: Option<&BTreeMap<String, String>>,
-) -> Result<NodePlacementEntry, MutatePlacementError> {
-    let mut entry = placement_entry(document, node_id)?.clone();
-    if let Some(location) = location {
-        entry.location = location.trim().to_string();
-    }
-    if let Some(labels) = labels {
-        entry.labels = labels.clone();
-    }
-    Ok(entry)
-}
-
-/// Refuses attributes whose derived storage subject the node could never
-/// advance to. The generation is not part of that validation.
-fn ensure_subject(entry: &NodePlacementEntry) -> Result<(), MutatePlacementError> {
-    storage_subject(entry, 1)
-        .validate()
-        .map_err(|error| MutatePlacementError::InvalidInput(error.to_string()))
-}
-
-fn require_strategy(
-    document: &RealmConfigDocument,
-    strategy_id: &Ulid,
-    reference: &str,
-) -> Result<(), MutatePlacementError> {
-    if document.strategy(strategy_id).is_none() {
-        return Err(MutatePlacementError::InvalidInput(format!(
-            "{reference} references missing strategy {strategy_id}"
-        )));
-    }
-    Ok(())
-}
-
-fn require_transition_bucket(
-    document: &RealmConfigDocument,
-    transition_id: &Ulid,
-    bucket: u32,
-) -> Result<(), MutatePlacementError> {
-    let transition =
-        document
-            .transition(transition_id)
-            .ok_or(MutatePlacementError::UnknownTransition {
-                transition_id: *transition_id,
-            })?;
-    if !transition.plan.covers(bucket) {
-        return Err(MutatePlacementError::InvalidInput(format!(
-            "transition {transition_id} does not cover bucket {bucket}"
-        )));
-    }
-    Ok(())
-}
-
-fn require_metadata_binding(
-    document: &RealmConfigDocument,
-    scope: PlacementScope,
-    strategy_id: Ulid,
-) -> Result<(), MutatePlacementError> {
-    let directory = document.binding_directory();
-    let exact = directory
-        .handle_for(scope, DocumentClass::Metadata, strategy_id)
-        .is_some();
-    let realm_fallback = matches!(scope, PlacementScope::Group(_))
-        && directory
-            .handle_for(
-                PlacementScope::Realm(document.realm_id),
-                DocumentClass::Metadata,
-                strategy_id,
-            )
-            .is_some();
-    if !exact && !realm_fallback {
-        return Err(MutatePlacementError::InvalidInput(format!(
-            "metadata policy strategy {strategy_id} has no binding for {scope:?}"
-        )));
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MutatePlacementConfig {
-    pub actor: Actor,
-    pub mutation: RealmPlacementMutation,
-}
-
-/// Checks a caller's config permission when there is one, then applies the mutations in one write
-/// transaction. Callers rerun it after a lost commit.
-#[derive(Debug, PartialEq)]
-pub struct MutatePlacementOperation {
-    actor: Actor,
-    /// Set when a caller's token has to be authorized: the node-internal
-    /// mutation paths originate their own changes and carry no token.
-    auth_context: Option<AuthContext>,
-    mutations: Vec<RealmPlacementMutation>,
-    /// Whether the caller's check passed and the write runs.
-    checked: bool,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct StrategyRemovalCheck {
-    document_value: Value,
-    reducer_state_value: Option<Value>,
-    strategy_id: Ulid,
-}
-
-#[derive(Debug, Error, PartialEq)]
-pub enum MutatePlacementError {
-    #[error(transparent)]
-    StorageError(#[from] StorageError),
-    #[error(transparent)]
-    ConversionError(#[from] ConversionError),
-    #[error(transparent)]
-    AdminDocumentError(#[from] AdminDocumentError),
-    #[error("realm config document missing")]
-    ConfigMissing,
-    #[error("invalid placement mutation: {0}")]
-    InvalidInput(String),
-    #[error("node {node_id} may not originate this placement mutation")]
-    Unauthorized { node_id: NodeId },
-    #[error("placement leaves strategy {strategy_id} shard {shard} with no eligible holders")]
-    EmptyShardHolders { strategy_id: Ulid, shard: u32 },
-    #[error("placement strategy {strategy_id} is currently referenced")]
-    StrategyReferenced { strategy_id: Ulid },
-    #[error("job family strategy {strategy_id} and its shard count are immutable")]
-    JobFamilyImmutable { strategy_id: Ulid },
-    #[error("placement transition {transition_id} is still in flight")]
-    TransitionInFlight { transition_id: Ulid },
-    #[error("placement transition {transition_id} is unknown")]
-    UnknownTransition { transition_id: Ulid },
-    #[error(
-        "forcing transition {transition_id} bucket {bucket} needs at least one verified completion proof"
-    )]
-    ForceWithoutProof { transition_id: Ulid, bucket: u32 },
-    #[error("operation did not finish")]
-    NotFinished,
-    #[error("unexpected event in state {state:?}: expected {expected}, got {got}")]
-    UnexpectedEvent {
-        state: String,
-        expected: &'static str,
-        got: &'static str,
-    },
-}
-
-impl From<IoError> for MutatePlacementError {
-    fn from(error: IoError) -> Self {
-        match error {
-            IoError::Conflict => Self::StorageError(StorageError::TransactionConflict),
-            IoError::Storage(error) => Self::StorageError(error),
-            IoError::Unexpected { expected, got } => Self::UnexpectedEvent {
-                state: "MutatePlacement".to_string(),
-                expected,
-                got,
-            },
-            _ => Self::NotFinished,
-        }
-    }
-}
-
-type PlacementTurn = Result<Next<RealmConfigDocument>, MutatePlacementError>;
-
-impl MutatePlacementOperation {
-    /// Node-internal entry: the node originates the mutation itself, so only the
-    /// per-mutation node authorization applies.
-    pub fn new(config: MutatePlacementConfig) -> Self {
-        Self::batch(config.actor, vec![config.mutation])
-    }
-
-    /// Caller-facing entry: the token must hold WRITE on the realm configuration
-    /// admin path and only a management node may serve it.
-    pub fn authorized(config: MutatePlacementConfig, auth_context: AuthContext) -> Self {
-        Self {
-            auth_context: Some(auth_context),
-            ..Self::batch(config.actor, vec![config.mutation])
-        }
-    }
-
-    /// One transaction, one reduced event per mutation, applied in order
-    /// against the evolving document. The whole batch commits or none of it
-    /// does. `RemoveStrategy` must be driven alone.
-    pub fn batch(actor: Actor, mutations: Vec<RealmPlacementMutation>) -> Self {
-        Self {
-            actor,
-            auth_context: None,
-            mutations,
-            checked: false,
-        }
-    }
-
-    /// The write transaction of the mutations.
-    fn write(&self) -> PlacementWrite {
-        PlacementWrite {
-            actor: self.actor.clone(),
-            authorized: self.auth_context.is_some(),
-            mutations: self.mutations.clone(),
-            stage: Stage::Read,
-            check: None,
-            pages: None,
-            pending: None,
-            document: None,
-            deletes: Vec::new(),
-            now_ms: 0,
-            ids: IdMint::default(),
-        }
-    }
-
-    fn run_write(&mut self) -> PlacementTurn {
-        self.checked = true;
-        Ok(Next::Call(IoCall::child(self.write())))
-    }
-}
-
-impl Operation for MutatePlacementOperation {
-    type Output = RealmConfigDocument;
-    type Error = MutatePlacementError;
-
-    /// An SSI conflict is ordinary contention that every caller re-drives, so
-    /// only an exhausted retry belongs on the error stream.
-    fn expected_error(error: &Self::Error) -> bool {
-        matches!(
-            error,
-            MutatePlacementError::StorageError(StorageError::TransactionConflict)
-        )
-    }
-
-    fn first(&mut self) -> PlacementTurn {
-        let Some(auth_context) = self.auth_context.clone() else {
-            return self.run_write();
-        };
-        if auth_context.realm_id != self.actor.realm_id {
-            return Err(MutatePlacementError::Unauthorized {
-                node_id: self.actor.node_id,
-            });
-        }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context,
-                path: policy_admin_path(self.actor.realm_id),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> PlacementTurn {
-        if self.checked {
-            return result
-                .child::<RealmConfigDocument, MutatePlacementError>()?
-                .map(Next::Done);
-        }
-        let unauthorized = MutatePlacementError::Unauthorized {
-            node_id: self.actor.node_id,
-        };
-        match result.child::<bool, AuthorizationError>()? {
-            Ok(true) => self.run_write(),
-            Ok(false) => Err(unauthorized),
-            Err(error) => {
-                warn!(error = %error, "Realm placement authorization check failed");
-                match error {
-                    AuthorizationError::StorageError(error) => Err(error.into()),
-                    _ => Err(unauthorized),
-                }
-            }
-        }
-    }
-}
-
-/// What the placement write transaction waits for.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Stage {
-    Read,
-    /// Scans the materialized metadata registry for references to a removed strategy.
-    Registry,
-    /// Scans the pending projections, then reads their create events.
-    Pending,
-    PendingEvents,
-    Write,
-    Delete,
-}
-
 /// Reads the realm config and its admin state, checks a strategy removal for references, then
 /// stores the mutated config and its queued admin events in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -919,6 +782,77 @@ struct PlacementWrite {
     deletes: Vec<(KeySpace, Key)>,
     now_ms: u64,
     ids: IdMint,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct StrategyRemovalCheck {
+    document_value: Value,
+    reducer_state_value: Option<Value>,
+    strategy_id: Ulid,
+}
+
+/// What the placement write transaction waits for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Read,
+    /// Scans the materialized metadata registry for references to a removed strategy.
+    Registry,
+    /// Scans the pending projections, then reads their create events.
+    Pending,
+    PendingEvents,
+    Write,
+    Delete,
+}
+
+impl Operation for PlacementWrite {
+    type Output = RealmConfigDocument;
+    type Error = MutatePlacementError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> PlacementTurn {
+        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> PlacementTurn {
+        match self.stage {
+            Stage::Read => {
+                let [document, reducer] = values::<2>(result)?;
+                self.emit_reference_check(document, reducer)
+            }
+            Stage::Registry => {
+                let rows = self.pages()?.take(result)?;
+                self.registry_page(rows)
+            }
+            Stage::Pending => {
+                let rows = self.pages()?.take(result)?;
+                self.pending_page(rows)
+            }
+            Stage::PendingEvents => self.pending_events(result.values()?),
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.finish()
+            }
+        }
+    }
 }
 
 impl PlacementWrite {
@@ -1187,55 +1121,121 @@ impl PlacementWrite {
     }
 }
 
-impl Operation for PlacementWrite {
-    type Output = RealmConfigDocument;
-    type Error = MutatePlacementError;
+/// The configured kind of `node_id`, or `None` when the realm does not know it.
+pub fn node_kind(document: &RealmConfigDocument, node_id: NodeId) -> Option<RealmNodeKind> {
+    document.node_kind(&node_id).cloned()
+}
 
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
+/// Only a management node's realm-config mutation passes inbound admission;
+/// holder rank alone is not enough, because a rank-0 Server would apply
+/// locally and then be rejected by every peer.
+pub fn is_management(document: &RealmConfigDocument, node_id: NodeId) -> bool {
+    matches!(
+        node_kind(document, node_id),
+        Some(RealmNodeKind::Management)
+    )
+}
 
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
+fn bucket_plan<'a>(
+    document: &'a RealmConfigDocument,
+    transition_id: &Ulid,
+    bucket: u32,
+) -> Option<&'a BucketPlan> {
+    document.transition(transition_id)?.plan.bucket_plan(bucket)
+}
 
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
+/// The placement entry of a node the realm already places. A node without one
+/// holds no governed data, so editing its attributes is refused.
+fn placement_entry(
+    document: &RealmConfigDocument,
+    node_id: NodeId,
+) -> Result<&NodePlacementEntry, MutatePlacementError> {
+    document.placement_entry(node_id).ok_or_else(|| {
+        MutatePlacementError::InvalidInput(format!("node {node_id} has no placement entry"))
+    })
+}
 
-    fn first(&mut self) -> PlacementTurn {
-        let reads = crate::realm::document_reads(self.document_ref(), &self.admin_target());
-        Ok(Next::Call(reads))
+/// The entry an attribute edit resolves to: the stored one with the requested
+/// fields applied, so validation and reduction judge the same result.
+fn attributes_entry(
+    document: &RealmConfigDocument,
+    node_id: NodeId,
+    location: Option<&String>,
+    labels: Option<&BTreeMap<String, String>>,
+) -> Result<NodePlacementEntry, MutatePlacementError> {
+    let mut entry = placement_entry(document, node_id)?.clone();
+    if let Some(location) = location {
+        entry.location = location.trim().to_string();
     }
+    if let Some(labels) = labels {
+        entry.labels = labels.clone();
+    }
+    Ok(entry)
+}
 
-    fn next(&mut self, result: IoResult) -> PlacementTurn {
-        match self.stage {
-            Stage::Read => {
-                let [document, reducer] = values::<2>(result)?;
-                self.emit_reference_check(document, reducer)
-            }
-            Stage::Registry => {
-                let rows = self.pages()?.take(result)?;
-                self.registry_page(rows)
-            }
-            Stage::Pending => {
-                let rows = self.pages()?.take(result)?;
-                self.pending_page(rows)
-            }
-            Stage::PendingEvents => self.pending_events(result.values()?),
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.finish()
-            }
-        }
+/// Refuses attributes whose derived storage subject the node could never
+/// advance to. The generation is not part of that validation.
+fn ensure_subject(entry: &NodePlacementEntry) -> Result<(), MutatePlacementError> {
+    storage_subject(entry, 1)
+        .validate()
+        .map_err(|error| MutatePlacementError::InvalidInput(error.to_string()))
+}
+
+fn require_strategy(
+    document: &RealmConfigDocument,
+    strategy_id: &Ulid,
+    reference: &str,
+) -> Result<(), MutatePlacementError> {
+    if document.strategy(strategy_id).is_none() {
+        return Err(MutatePlacementError::InvalidInput(format!(
+            "{reference} references missing strategy {strategy_id}"
+        )));
     }
+    Ok(())
+}
+
+fn require_transition_bucket(
+    document: &RealmConfigDocument,
+    transition_id: &Ulid,
+    bucket: u32,
+) -> Result<(), MutatePlacementError> {
+    let transition =
+        document
+            .transition(transition_id)
+            .ok_or(MutatePlacementError::UnknownTransition {
+                transition_id: *transition_id,
+            })?;
+    if !transition.plan.covers(bucket) {
+        return Err(MutatePlacementError::InvalidInput(format!(
+            "transition {transition_id} does not cover bucket {bucket}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_metadata_binding(
+    document: &RealmConfigDocument,
+    scope: PlacementScope,
+    strategy_id: Ulid,
+) -> Result<(), MutatePlacementError> {
+    let directory = document.binding_directory();
+    let exact = directory
+        .handle_for(scope, DocumentClass::Metadata, strategy_id)
+        .is_some();
+    let realm_fallback = matches!(scope, PlacementScope::Group(_))
+        && directory
+            .handle_for(
+                PlacementScope::Realm(document.realm_id),
+                DocumentClass::Metadata,
+                strategy_id,
+            )
+            .is_some();
+    if !exact && !realm_fallback {
+        return Err(MutatePlacementError::InvalidInput(format!(
+            "metadata policy strategy {strategy_id} has no binding for {scope:?}"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
