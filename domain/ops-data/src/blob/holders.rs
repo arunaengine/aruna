@@ -379,6 +379,66 @@ impl Operation for GetHoldersOperation {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HoldersStage {
+    Config,
+    Refresh,
+}
+
+/// One holder refresh timer run. A User-kind device registers no holdership, since the realm
+/// refuses its DHT puts; an unreadable config is bootstrap, which registers. A failed refresh
+/// runs again after the refresh interval. Outputs when the timer runs again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldersTimerOperation {
+    realm_id: RealmId,
+    node_id: NodeId,
+    limits: RoCrateLimits,
+    stage: HoldersStage,
+}
+
+impl HoldersTimerOperation {
+    pub fn new(realm_id: RealmId, node_id: NodeId, limits: RoCrateLimits) -> Self {
+        Self {
+            realm_id,
+            node_id,
+            limits,
+            stage: HoldersStage::Config,
+        }
+    }
+}
+
+impl Operation for HoldersTimerOperation {
+    type Output = Option<Duration>;
+    type Error = IoError;
+
+    fn first(&mut self) -> Result<Next<Option<Duration>>, IoError> {
+        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
+            self.realm_id,
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Option<Duration>>, IoError> {
+        if self.stage == HoldersStage::Refresh {
+            if let Err(error) = result.child::<usize, RefreshHoldersError>()? {
+                warn!(%error, "Failed to refresh blob holders");
+                let after = Duration::from_millis(self.limits.holder_refresh_ms);
+                return Ok(Next::Done(Some(after)));
+            }
+            return Ok(Next::Done(None));
+        }
+        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
+        let user = config
+            .ok()
+            .and_then(|config| is_user_origin(&config, self.node_id));
+        if user == Some(true) {
+            return Ok(Next::Done(None));
+        }
+        self.stage = HoldersStage::Refresh;
+        let refresh = RefreshHoldersOperation::new(self.realm_id, self.limits.clone());
+        Ok(Next::Call(IoCall::child(refresh)))
+    }
+}
+
 #[cfg(test)]
 mod pure_tests {
     use aruna_core::events::DhtEntry;
@@ -694,66 +754,6 @@ mod pure_tests {
             error: DhtError::Other("offline".to_string()),
         })));
         assert_eq!(operation.next(failed), Err(GetHoldersError::Dht(offline)));
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum HoldersStage {
-    Config,
-    Refresh,
-}
-
-/// One holder refresh timer run. A User-kind device registers no holdership, since the realm
-/// refuses its DHT puts; an unreadable config is bootstrap, which registers. A failed refresh
-/// runs again after the refresh interval. Outputs when the timer runs again.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HoldersTimerOperation {
-    realm_id: RealmId,
-    node_id: NodeId,
-    limits: RoCrateLimits,
-    stage: HoldersStage,
-}
-
-impl HoldersTimerOperation {
-    pub fn new(realm_id: RealmId, node_id: NodeId, limits: RoCrateLimits) -> Self {
-        Self {
-            realm_id,
-            node_id,
-            limits,
-            stage: HoldersStage::Config,
-        }
-    }
-}
-
-impl Operation for HoldersTimerOperation {
-    type Output = Option<Duration>;
-    type Error = IoError;
-
-    fn first(&mut self) -> Result<Next<Option<Duration>>, IoError> {
-        Ok(Next::Call(IoCall::child(GetConfigOperation::new(
-            self.realm_id,
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Option<Duration>>, IoError> {
-        if self.stage == HoldersStage::Refresh {
-            if let Err(error) = result.child::<usize, RefreshHoldersError>()? {
-                warn!(%error, "Failed to refresh blob holders");
-                let after = Duration::from_millis(self.limits.holder_refresh_ms);
-                return Ok(Next::Done(Some(after)));
-            }
-            return Ok(Next::Done(None));
-        }
-        let config = result.child::<RealmConfigDocument, GetConfigError>()?;
-        let user = config
-            .ok()
-            .and_then(|config| is_user_origin(&config, self.node_id));
-        if user == Some(true) {
-            return Ok(Next::Done(None));
-        }
-        self.stage = HoldersStage::Refresh;
-        let refresh = RefreshHoldersOperation::new(self.realm_id, self.limits.clone());
-        Ok(Next::Call(IoCall::child(refresh)))
     }
 }
 
