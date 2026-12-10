@@ -82,86 +82,6 @@ pub struct LinkQuery {
     pub ticket: String,
 }
 
-/// The selection a request names, checked before anything is admitted.
-fn selection(request: ArchiveRequest) -> ServerResult<Vec<SelectionEntry>> {
-    let invalid = |reason: &str| ServerError::BadRequestReason(reason.to_string());
-    let entries = request
-        .entries
-        .into_iter()
-        .map(|entry| match (entry.key, entry.prefix, entry.version_id) {
-            (Some(key), None, version_id) => Ok(SelectionEntry::File {
-                bucket: entry.bucket,
-                key,
-                version_id: version_id
-                    .map(|version| ulid::Ulid::from_string(&version))
-                    .transpose()
-                    .map_err(|_| invalid("version_id is not a ULID"))?,
-            }),
-            (None, Some(prefix), None) => Ok(SelectionEntry::Folder {
-                bucket: entry.bucket,
-                prefix,
-            }),
-            (None, Some(_), Some(_)) => Err(invalid("a folder takes no version_id")),
-            _ => Err(invalid("an entry names either a key or a prefix")),
-        })
-        .collect::<ServerResult<Vec<_>>>()?;
-    validate_selection(&entries).map_err(|error| invalid(&error.to_string()))?;
-    Ok(entries)
-}
-
-fn admitted(state: &ServerState, user_id: UserId) -> ServerResult<DownloadPermit> {
-    download::admit(state, LocalKey::User(user_id)).map_err(|error| match error {
-        AdmissionError::Total | AdmissionError::User => {
-            ServerError::ServiceUnavailableReason("download_capacity".to_string())
-        }
-    })
-}
-
-/// The archive response; dropping its body cancels the writer.
-async fn archive_response(
-    state: Arc<ServerState>,
-    (auth, bearer): (AuthContext, Option<ValidatedBearer>),
-    entries: Vec<SelectionEntry>,
-    permit: DownloadPermit,
-) -> ServerResult<Response> {
-    let (zip, stream) = drive(OpenArchiveOperation, &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let task = AbortOnDropHandle::new(tokio::spawn(async move {
-        let expiry = bearer.as_ref().map_or(0, ValidatedBearer::expires_at_secs);
-        let write = WriteSelectionOperation::new(
-            zip,
-            page_node(&state),
-            bearer_access(bearer.as_ref()),
-            (&auth, expiry),
-            entries,
-        );
-        drive(write, &state.get_ctx()).await
-    }));
-    // Every failure, also of the writer itself, ends the body with an error, never cleanly.
-    let tail = futures_util::stream::once(async move {
-        match task.await {
-            Ok(Ok(_)) => None,
-            Ok(Err(error)) => Some(Err(std::io::Error::other(error.to_string()))),
-            Err(error) => Some(Err(std::io::Error::other(error.to_string()))),
-        }
-    })
-    .filter_map(std::future::ready);
-    let source = (stream.0)
-        .map(|item| item.map_err(std::io::Error::other))
-        .chain(tail);
-    let mut response = download::archive_body(BackendStream::new(source), permit).into_response();
-    *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"selection.zip\""),
-    );
-    Ok(response)
-}
-
 #[utoipa::path(
     post,
     path = "/data/archives",
@@ -341,6 +261,86 @@ pub async fn download_link(
     }
     let caller = (link.auth, Some(link.bearer));
     archive_response(state, caller, link.entries, permit).await
+}
+
+/// The selection a request names, checked before anything is admitted.
+fn selection(request: ArchiveRequest) -> ServerResult<Vec<SelectionEntry>> {
+    let invalid = |reason: &str| ServerError::BadRequestReason(reason.to_string());
+    let entries = request
+        .entries
+        .into_iter()
+        .map(|entry| match (entry.key, entry.prefix, entry.version_id) {
+            (Some(key), None, version_id) => Ok(SelectionEntry::File {
+                bucket: entry.bucket,
+                key,
+                version_id: version_id
+                    .map(|version| ulid::Ulid::from_string(&version))
+                    .transpose()
+                    .map_err(|_| invalid("version_id is not a ULID"))?,
+            }),
+            (None, Some(prefix), None) => Ok(SelectionEntry::Folder {
+                bucket: entry.bucket,
+                prefix,
+            }),
+            (None, Some(_), Some(_)) => Err(invalid("a folder takes no version_id")),
+            _ => Err(invalid("an entry names either a key or a prefix")),
+        })
+        .collect::<ServerResult<Vec<_>>>()?;
+    validate_selection(&entries).map_err(|error| invalid(&error.to_string()))?;
+    Ok(entries)
+}
+
+fn admitted(state: &ServerState, user_id: UserId) -> ServerResult<DownloadPermit> {
+    download::admit(state, LocalKey::User(user_id)).map_err(|error| match error {
+        AdmissionError::Total | AdmissionError::User => {
+            ServerError::ServiceUnavailableReason("download_capacity".to_string())
+        }
+    })
+}
+
+/// The archive response; dropping its body cancels the writer.
+async fn archive_response(
+    state: Arc<ServerState>,
+    (auth, bearer): (AuthContext, Option<ValidatedBearer>),
+    entries: Vec<SelectionEntry>,
+    permit: DownloadPermit,
+) -> ServerResult<Response> {
+    let (zip, stream) = drive(OpenArchiveOperation, &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let task = AbortOnDropHandle::new(tokio::spawn(async move {
+        let expiry = bearer.as_ref().map_or(0, ValidatedBearer::expires_at_secs);
+        let write = WriteSelectionOperation::new(
+            zip,
+            page_node(&state),
+            bearer_access(bearer.as_ref()),
+            (&auth, expiry),
+            entries,
+        );
+        drive(write, &state.get_ctx()).await
+    }));
+    // Every failure, also of the writer itself, ends the body with an error, never cleanly.
+    let tail = futures_util::stream::once(async move {
+        match task.await {
+            Ok(Ok(_)) => None,
+            Ok(Err(error)) => Some(Err(std::io::Error::other(error.to_string()))),
+            Err(error) => Some(Err(std::io::Error::other(error.to_string()))),
+        }
+    })
+    .filter_map(std::future::ready);
+    let source = (stream.0)
+        .map(|item| item.map_err(std::io::Error::other))
+        .chain(tail);
+    let mut response = download::archive_body(BackendStream::new(source), permit).into_response();
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"selection.zip\""),
+    );
+    Ok(response)
 }
 
 #[cfg(test)]
