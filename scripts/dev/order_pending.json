@@ -437,11 +437,8 @@
   ],
   "single_inherent_impl": [
     "apps/node/src/plugin_host/broker.rs",
-    "domain/core/src/events.rs",
-    "domain/core/src/realm/federation.rs",
     "domain/core/src/reducer/targets.rs",
     "domain/core/src/structs/execution/job/input.rs",
-    "domain/core/src/sync/document.rs",
     "domain/ops-data/src/device/sync/reconcile.rs",
     "domain/ops-data/src/metadata/data_links.rs",
     "domain/ops-data/src/metadata/iri_index.rs",
