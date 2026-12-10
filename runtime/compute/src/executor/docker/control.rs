@@ -14,6 +14,29 @@ use crate::executor::control_store::{
     self, ControlError, ControlGuard as StoredGuard, ControlState,
 };
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ControlRecord {
+    pub attempt_epoch: u64,
+    pub highest_generation: u64,
+    pub started: bool,
+    pub tombstone: bool,
+    pub tombstone_ref: Option<String>,
+}
+
+impl ControlState for ControlRecord {
+    fn attempt_epoch(&self) -> u64 {
+        self.attempt_epoch
+    }
+
+    fn highest_generation(&self) -> u64 {
+        self.highest_generation
+    }
+
+    fn set_highest_generation(&mut self, generation: u64) {
+        self.highest_generation = generation;
+    }
+}
+
 pub struct DaemonLock {
     _file: File,
     root: PathBuf,
@@ -85,29 +108,6 @@ impl DaemonLock {
         let probe = PROBES.fetch_add(1, Ordering::Relaxed);
         let name = format!("health.{}.{probe}.tmp", std::process::id());
         self.root.join(name)
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ControlRecord {
-    pub attempt_epoch: u64,
-    pub highest_generation: u64,
-    pub started: bool,
-    pub tombstone: bool,
-    pub tombstone_ref: Option<String>,
-}
-
-impl ControlState for ControlRecord {
-    fn attempt_epoch(&self) -> u64 {
-        self.attempt_epoch
-    }
-
-    fn highest_generation(&self) -> u64 {
-        self.highest_generation
-    }
-
-    fn set_highest_generation(&mut self, generation: u64) {
-        self.highest_generation = generation;
     }
 }
 
