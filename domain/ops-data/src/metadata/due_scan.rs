@@ -24,12 +24,150 @@ use ulid::Ulid;
 /// Due jobs, whether more are due beyond the limit, and when the next one falls due.
 pub(super) type DueJobs = (ScannedJobs, bool, Option<u64>);
 
+/// One index row seen by the scan: its key, the due time encoded in it and the
+/// sidecar it points at.
+pub(super) type DueCandidate = (Vec<u8>, u64, Ulid, Ulid);
+
+pub(super) type ScannedJobs = Vec<(Vec<u8>, MetadataMaterializationRecord)>;
+
+/// Whether a live job is queued. Dead and stale rows met on the way are deleted, so a queue
+/// of only dead jobs answers `false` and is empty afterwards.
 #[derive(Debug, PartialEq)]
-pub(super) enum ScanStage {
+pub struct JobsExistOperation {
+    pub(super) next: Option<Key>,
+    pub(super) stage: ExistStage,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ExistStage {
     Page,
-    Sidecars(Vec<DueCandidate>),
-    Live(ScannedJobs),
-    Prune(bool),
+    Sidecar(Vec<u8>, u64),
+    Live(Vec<u8>, MetadataMaterializationRecord),
+    Pruned,
+    Removed,
+}
+
+impl Operation for JobsExistOperation {
+    type Output = bool;
+    type Error = MetadataMaterializationError;
+
+    fn first(&mut self) -> MaterializationTurn<bool> {
+        self.page(None)
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<bool> {
+        match std::mem::replace(&mut self.stage, ExistStage::Removed) {
+            ExistStage::Page => {
+                let (rows, next) = result.page()?;
+                self.next = next;
+                let Some((key, _value)) = rows.into_iter().next() else {
+                    return Ok(Next::Done(false));
+                };
+                let key = key.to_vec();
+                let Some((due_at_ms, document_id, event_id)) = job_key_parts(&key) else {
+                    return self.remove(vec![global_row(key)]);
+                };
+                self.stage = ExistStage::Sidecar(key, due_at_ms);
+                Ok(Next::Call(IoCall::Read(vec![sidecar_read(
+                    document_id,
+                    event_id,
+                )])))
+            }
+            ExistStage::Sidecar(key, due_at_ms) => {
+                let value = result.value()?;
+                let job = value
+                    .map(|value| postcard::from_bytes::<MetadataMaterializationRecord>(&value));
+                match job {
+                    Some(Ok(job)) if job.due_at_ms == due_at_ms => {
+                        let reads = vec![
+                            event_read(job.document_id, job.event_id),
+                            status_read(job.document_id),
+                        ];
+                        self.stage = ExistStage::Live(key, job);
+                        Ok(Next::Call(IoCall::Read(reads)))
+                    }
+                    Some(Err(error)) => {
+                        let sidecar = job_key_target(&key).map(|(document_id, event_id)| {
+                            warn!(error = %error, document_id = %document_id, event_id = %event_id, "Deleting malformed metadata materialization document job");
+                            sidecar_read(document_id, event_id)
+                        });
+                        let deletes = sidecar.into_iter().chain([global_row(key)]).collect();
+                        self.remove(deletes)
+                    }
+                    _ => self.remove(vec![global_row(key)]),
+                }
+            }
+            ExistStage::Live(key, job) => {
+                let [event, status] = values::<2>(result)?;
+                let live = match logged_event(job.document_id, job.event_id, event) {
+                    Ok(event) => !(decode_status(status)?)
+                        .is_some_and(|status| job_superseded(&status, &job, merges(&event))),
+                    Err(MetadataMaterializationError::CreateEventMissing { .. }) => false,
+                    Err(error) => return Err(error),
+                };
+                if live {
+                    return Ok(Next::Done(true));
+                }
+                let stale = StaleJob {
+                    index_key: key,
+                    seen: Some(job),
+                    drop_sidecar: true,
+                };
+                self.stage = ExistStage::Pruned;
+                Ok(Next::Call(IoCall::child(PruneJobsOperation::new(vec![
+                    stale,
+                ]))))
+            }
+            ExistStage::Pruned => {
+                pruned(result)?;
+                self.advance()
+            }
+            ExistStage::Removed => {
+                result.done()?;
+                self.advance()
+            }
+        }
+    }
+}
+
+impl JobsExistOperation {
+    pub fn new() -> Self {
+        Self {
+            next: None,
+            stage: ExistStage::Page,
+        }
+    }
+
+    pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<bool> {
+        self.stage = ExistStage::Page;
+        Ok(Next::Call(IoCall::Page {
+            space: MATERIALIZATION_JOB_KEYSPACE,
+            prefix: Key::from(Vec::new()),
+            after,
+            limit: 1,
+        }))
+    }
+
+    pub(super) fn advance(&mut self) -> MaterializationTurn<bool> {
+        match self.next.take() {
+            Some(after) => self.page(Some(after)),
+            None => Ok(Next::Done(false)),
+        }
+    }
+
+    pub(super) fn remove(
+        &mut self,
+        deletes: Vec<(&'static str, ByteView)>,
+    ) -> MaterializationTurn<bool> {
+        self.stage = ExistStage::Removed;
+        Ok(Next::Call(IoCall::Delete(deletes)))
+    }
+}
+
+impl Default for JobsExistOperation {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 // The due index is due-ordered and a row is valid only when the sidecar row matches its due
@@ -44,6 +182,39 @@ pub(super) struct DueJobsOperation {
     pub(super) next_due_ms: Option<u64>,
     pub(super) next: Option<Key>,
     pub(super) stage: ScanStage,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ScanStage {
+    Page,
+    Sidecars(Vec<DueCandidate>),
+    Live(ScannedJobs),
+    Prune(bool),
+}
+
+impl Operation for DueJobsOperation {
+    type Output = DueJobs;
+    type Error = MetadataMaterializationError;
+
+    fn first(&mut self) -> MaterializationTurn<DueJobs> {
+        self.page(None)
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<DueJobs> {
+        match std::mem::replace(&mut self.stage, ScanStage::Page) {
+            ScanStage::Page => {
+                let (rows, next) = result.page()?;
+                self.next = next;
+                self.scanned(rows)
+            }
+            ScanStage::Sidecars(slice) => self.sidecars(slice, result.values()?),
+            ScanStage::Live(due) => self.live(due, result.values()?),
+            ScanStage::Prune(full) => {
+                pruned(result)?;
+                self.after_prune(full)
+            }
+        }
+    }
 }
 
 impl DueJobsOperation {
@@ -207,181 +378,6 @@ impl DueJobsOperation {
     }
 }
 
-impl Operation for DueJobsOperation {
-    type Output = DueJobs;
-    type Error = MetadataMaterializationError;
-
-    fn first(&mut self) -> MaterializationTurn<DueJobs> {
-        self.page(None)
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<DueJobs> {
-        match std::mem::replace(&mut self.stage, ScanStage::Page) {
-            ScanStage::Page => {
-                let (rows, next) = result.page()?;
-                self.next = next;
-                self.scanned(rows)
-            }
-            ScanStage::Sidecars(slice) => self.sidecars(slice, result.values()?),
-            ScanStage::Live(due) => self.live(due, result.values()?),
-            ScanStage::Prune(full) => {
-                pruned(result)?;
-                self.after_prune(full)
-            }
-        }
-    }
-}
-
-/// One index row seen by the scan: its key, the due time encoded in it and the
-/// sidecar it points at.
-pub(super) type DueCandidate = (Vec<u8>, u64, Ulid, Ulid);
-
-pub(super) type ScannedJobs = Vec<(Vec<u8>, MetadataMaterializationRecord)>;
-
-#[derive(Debug, PartialEq)]
-pub(super) enum ExistStage {
-    Page,
-    Sidecar(Vec<u8>, u64),
-    Live(Vec<u8>, MetadataMaterializationRecord),
-    Pruned,
-    Removed,
-}
-
-/// Whether a live job is queued. Dead and stale rows met on the way are deleted, so a queue
-/// of only dead jobs answers `false` and is empty afterwards.
-#[derive(Debug, PartialEq)]
-pub struct JobsExistOperation {
-    pub(super) next: Option<Key>,
-    pub(super) stage: ExistStage,
-}
-
-impl JobsExistOperation {
-    pub fn new() -> Self {
-        Self {
-            next: None,
-            stage: ExistStage::Page,
-        }
-    }
-
-    pub(super) fn page(&mut self, after: Option<Key>) -> MaterializationTurn<bool> {
-        self.stage = ExistStage::Page;
-        Ok(Next::Call(IoCall::Page {
-            space: MATERIALIZATION_JOB_KEYSPACE,
-            prefix: Key::from(Vec::new()),
-            after,
-            limit: 1,
-        }))
-    }
-
-    pub(super) fn advance(&mut self) -> MaterializationTurn<bool> {
-        match self.next.take() {
-            Some(after) => self.page(Some(after)),
-            None => Ok(Next::Done(false)),
-        }
-    }
-
-    pub(super) fn remove(
-        &mut self,
-        deletes: Vec<(&'static str, ByteView)>,
-    ) -> MaterializationTurn<bool> {
-        self.stage = ExistStage::Removed;
-        Ok(Next::Call(IoCall::Delete(deletes)))
-    }
-}
-
-impl Default for JobsExistOperation {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Operation for JobsExistOperation {
-    type Output = bool;
-    type Error = MetadataMaterializationError;
-
-    fn first(&mut self) -> MaterializationTurn<bool> {
-        self.page(None)
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<bool> {
-        match std::mem::replace(&mut self.stage, ExistStage::Removed) {
-            ExistStage::Page => {
-                let (rows, next) = result.page()?;
-                self.next = next;
-                let Some((key, _value)) = rows.into_iter().next() else {
-                    return Ok(Next::Done(false));
-                };
-                let key = key.to_vec();
-                let Some((due_at_ms, document_id, event_id)) = job_key_parts(&key) else {
-                    return self.remove(vec![global_row(key)]);
-                };
-                self.stage = ExistStage::Sidecar(key, due_at_ms);
-                Ok(Next::Call(IoCall::Read(vec![sidecar_read(
-                    document_id,
-                    event_id,
-                )])))
-            }
-            ExistStage::Sidecar(key, due_at_ms) => {
-                let value = result.value()?;
-                let job = value
-                    .map(|value| postcard::from_bytes::<MetadataMaterializationRecord>(&value));
-                match job {
-                    Some(Ok(job)) if job.due_at_ms == due_at_ms => {
-                        let reads = vec![
-                            event_read(job.document_id, job.event_id),
-                            status_read(job.document_id),
-                        ];
-                        self.stage = ExistStage::Live(key, job);
-                        Ok(Next::Call(IoCall::Read(reads)))
-                    }
-                    Some(Err(error)) => {
-                        let sidecar = job_key_target(&key).map(|(document_id, event_id)| {
-                            warn!(error = %error, document_id = %document_id, event_id = %event_id, "Deleting malformed metadata materialization document job");
-                            sidecar_read(document_id, event_id)
-                        });
-                        let deletes = sidecar.into_iter().chain([global_row(key)]).collect();
-                        self.remove(deletes)
-                    }
-                    _ => self.remove(vec![global_row(key)]),
-                }
-            }
-            ExistStage::Live(key, job) => {
-                let [event, status] = values::<2>(result)?;
-                let live = match logged_event(job.document_id, job.event_id, event) {
-                    Ok(event) => !(decode_status(status)?)
-                        .is_some_and(|status| job_superseded(&status, &job, merges(&event))),
-                    Err(MetadataMaterializationError::CreateEventMissing { .. }) => false,
-                    Err(error) => return Err(error),
-                };
-                if live {
-                    return Ok(Next::Done(true));
-                }
-                let stale = StaleJob {
-                    index_key: key,
-                    seen: Some(job),
-                    drop_sidecar: true,
-                };
-                self.stage = ExistStage::Pruned;
-                Ok(Next::Call(IoCall::child(PruneJobsOperation::new(vec![
-                    stale,
-                ]))))
-            }
-            ExistStage::Pruned => {
-                pruned(result)?;
-                self.advance()
-            }
-            ExistStage::Removed => {
-                result.done()?;
-                self.advance()
-            }
-        }
-    }
-}
-
-pub(super) fn global_row(key: Vec<u8>) -> (&'static str, ByteView) {
-    (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(key))
-}
-
 /// An index row a scan found stale or dead, the sidecar it read for it and whether that
 /// sidecar, with its capture mark, goes too.
 #[derive(Debug, PartialEq)]
@@ -391,18 +387,48 @@ pub(super) struct StaleJob {
     pub(super) drop_sidecar: bool,
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) enum PruneStage {
-    Read,
-    Delete,
-}
-
 /// Deletes stale job rows after reading their sidecars again in one transaction. A sidecar a
 /// newer retry rewrote keeps its rows and capture mark; a conflict leaves all to the next scan.
 #[derive(Debug, PartialEq)]
 pub(super) struct PruneJobsOperation {
     pub(super) stale: Vec<StaleJob>,
     pub(super) stage: PruneStage,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum PruneStage {
+    Read,
+    Delete,
+}
+
+impl Operation for PruneJobsOperation {
+    type Output = ();
+    type Error = MetadataMaterializationError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> MaterializationTurn<()> {
+        let reads: Vec<_> = (self.stale.iter())
+            .filter_map(|row| job_key_parts(&row.index_key))
+            .map(|(_, document_id, event_id)| sidecar_read(document_id, event_id))
+            .collect();
+        if reads.is_empty() {
+            return self.delete(Vec::new());
+        }
+        Ok(Next::Call(IoCall::Read(reads)))
+    }
+
+    fn next(&mut self, result: IoResult) -> MaterializationTurn<()> {
+        match self.stage {
+            PruneStage::Read => self.delete(result.values()?),
+            PruneStage::Delete => {
+                result.done()?;
+                Ok(Next::Done(()))
+            }
+        }
+    }
 }
 
 impl PruneJobsOperation {
@@ -445,34 +471,8 @@ impl PruneJobsOperation {
     }
 }
 
-impl Operation for PruneJobsOperation {
-    type Output = ();
-    type Error = MetadataMaterializationError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> MaterializationTurn<()> {
-        let reads: Vec<_> = (self.stale.iter())
-            .filter_map(|row| job_key_parts(&row.index_key))
-            .map(|(_, document_id, event_id)| sidecar_read(document_id, event_id))
-            .collect();
-        if reads.is_empty() {
-            return self.delete(Vec::new());
-        }
-        Ok(Next::Call(IoCall::Read(reads)))
-    }
-
-    fn next(&mut self, result: IoResult) -> MaterializationTurn<()> {
-        match self.stage {
-            PruneStage::Read => self.delete(result.values()?),
-            PruneStage::Delete => {
-                result.done()?;
-                Ok(Next::Done(()))
-            }
-        }
-    }
+pub(super) fn global_row(key: Vec<u8>) -> (&'static str, ByteView) {
+    (MATERIALIZATION_JOB_KEYSPACE, ByteView::from(key))
 }
 
 /// A prune's answer; one that lost its transaction leaves the rows to the next scan.
