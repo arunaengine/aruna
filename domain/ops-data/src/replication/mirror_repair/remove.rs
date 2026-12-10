@@ -16,57 +16,6 @@ use crate::replication::sync_relationship::remove::RemoveOutgoingOperation;
 use crate::replication::sync_relationship::{SyncRelationshipDirection, SyncRelationshipError};
 use aruna_core::request_policy::PolicyRequestExtras;
 
-/// Removes this node's records of `relationship`: the outgoing one on the source, keeping a
-/// stub when it serves references, and the incoming one on the target.
-#[derive(Debug, PartialEq)]
-pub(super) struct RemoveLocalOperation {
-    relationship: SyncRelationship,
-    outgoing: bool,
-    incoming: bool,
-}
-
-impl RemoveLocalOperation {
-    pub(super) fn new(local_node: NodeId, relationship: SyncRelationship) -> Self {
-        Self {
-            outgoing: relationship.source.node_id == local_node,
-            incoming: relationship.target.node_id == local_node,
-            relationship,
-        }
-    }
-
-    fn step(&mut self) -> Next<()> {
-        if std::mem::take(&mut self.outgoing) {
-            let remove = RemoveOutgoingOperation::new(self.relationship.clone());
-            return Next::Call(IoCall::child(remove));
-        }
-        if std::mem::take(&mut self.incoming) {
-            return Next::Call(incoming_delete(&self.relationship));
-        }
-        Next::Done(())
-    }
-}
-
-impl Operation for RemoveLocalOperation {
-    type Output = ();
-    type Error = SyncMirrorError;
-
-    fn first(&mut self) -> Result<Next<()>, SyncMirrorError> {
-        Ok(self.step())
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<()>, SyncMirrorError> {
-        result.child::<(), SyncRelationshipError>()??;
-        Ok(self.step())
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum Phase {
-    Incoming,
-    Local,
-    Requesting,
-}
-
 /// Deletes the remote or local mirror. A rollback removes only the target mirror of a create
 /// that never activated, without the creator's WRITE. A peer without the mirror counts as done.
 #[derive(Debug, PartialEq)]
@@ -77,24 +26,11 @@ pub struct RemoveMirrorOperation {
     phase: Phase,
 }
 
-impl RemoveMirrorOperation {
-    /// The ordinary delete of the mirror of `relationship`.
-    pub fn new(local_node: NodeId, relationship: SyncRelationship) -> Self {
-        Self::with(local_node, relationship, false)
-    }
-
-    pub(super) fn rollback(local_node: NodeId, relationship: SyncRelationship) -> Self {
-        Self::with(local_node, relationship, true)
-    }
-
-    fn with(local_node: NodeId, relationship: SyncRelationship, rollback: bool) -> Self {
-        Self {
-            local_node,
-            relationship,
-            rollback,
-            phase: Phase::Requesting,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum Phase {
+    Incoming,
+    Local,
+    Requesting,
 }
 
 impl Operation for RemoveMirrorOperation {
@@ -138,6 +74,70 @@ impl Operation for RemoveMirrorOperation {
             },
         }
         Ok(Next::Done(()))
+    }
+}
+
+impl RemoveMirrorOperation {
+    /// The ordinary delete of the mirror of `relationship`.
+    pub fn new(local_node: NodeId, relationship: SyncRelationship) -> Self {
+        Self::with(local_node, relationship, false)
+    }
+
+    pub(super) fn rollback(local_node: NodeId, relationship: SyncRelationship) -> Self {
+        Self::with(local_node, relationship, true)
+    }
+
+    fn with(local_node: NodeId, relationship: SyncRelationship, rollback: bool) -> Self {
+        Self {
+            local_node,
+            relationship,
+            rollback,
+            phase: Phase::Requesting,
+        }
+    }
+}
+
+/// Removes this node's records of `relationship`: the outgoing one on the source, keeping a
+/// stub when it serves references, and the incoming one on the target.
+#[derive(Debug, PartialEq)]
+pub(super) struct RemoveLocalOperation {
+    relationship: SyncRelationship,
+    outgoing: bool,
+    incoming: bool,
+}
+
+impl Operation for RemoveLocalOperation {
+    type Output = ();
+    type Error = SyncMirrorError;
+
+    fn first(&mut self) -> Result<Next<()>, SyncMirrorError> {
+        Ok(self.step())
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<()>, SyncMirrorError> {
+        result.child::<(), SyncRelationshipError>()??;
+        Ok(self.step())
+    }
+}
+
+impl RemoveLocalOperation {
+    pub(super) fn new(local_node: NodeId, relationship: SyncRelationship) -> Self {
+        Self {
+            outgoing: relationship.source.node_id == local_node,
+            incoming: relationship.target.node_id == local_node,
+            relationship,
+        }
+    }
+
+    fn step(&mut self) -> Next<()> {
+        if std::mem::take(&mut self.outgoing) {
+            let remove = RemoveOutgoingOperation::new(self.relationship.clone());
+            return Next::Call(IoCall::child(remove));
+        }
+        if std::mem::take(&mut self.incoming) {
+            return Next::Call(incoming_delete(&self.relationship));
+        }
+        Next::Done(())
     }
 }
 
