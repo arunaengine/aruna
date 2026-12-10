@@ -63,157 +63,6 @@ pub type InboundReceiver = AsyncRx<mpsc::Array<InboundDhtStream>>;
 type IoSender = MAsyncTx<mpsc::Array<DhtIo>>;
 type IoReceiver = AsyncRx<mpsc::Array<DhtIo>>;
 
-pub enum DriverCmd {
-    Put {
-        key: DhtKeyId,
-        realm_id: RealmId,
-        value: Vec<u8>,
-        ttl: Duration,
-        trace_context: Option<DistributedTraceContext>,
-        reply: oneshot::Sender<CallerOutcome>,
-    },
-    Get {
-        key: DhtKeyId,
-        realm_filter: Option<RealmId>,
-        options: DhtGetOptions,
-        trace_context: Option<DistributedTraceContext>,
-        reply: oneshot::Sender<CallerOutcome>,
-    },
-    Bootstrap {
-        nodes: Vec<NodeId>,
-        trace_context: Option<DistributedTraceContext>,
-        reply: oneshot::Sender<CallerOutcome>,
-    },
-    RoutingTableSize {
-        trace_context: Option<DistributedTraceContext>,
-        reply: oneshot::Sender<CallerOutcome>,
-    },
-    AddPeer {
-        node_id: NodeId,
-    },
-}
-
-impl std::fmt::Debug for DriverCmd {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Put {
-                key,
-                realm_id,
-                value,
-                ttl,
-                ..
-            } => f
-                .debug_struct("DriverCmd::Put")
-                .field("key", key)
-                .field("realm_id", realm_id)
-                .field("value_len", &value.len())
-                .field("ttl", ttl)
-                .finish(),
-            Self::Get {
-                key,
-                realm_filter,
-                options,
-                ..
-            } => f
-                .debug_struct("DriverCmd::Get")
-                .field("key", key)
-                .field("realm_filter", realm_filter)
-                .field("options", options)
-                .finish(),
-            Self::Bootstrap { nodes, .. } => f
-                .debug_struct("DriverCmd::Bootstrap")
-                .field("nodes", &nodes.len())
-                .finish(),
-            Self::RoutingTableSize { .. } => f.debug_struct("DriverCmd::RoutingTableSize").finish(),
-            Self::AddPeer { node_id } => f
-                .debug_struct("DriverCmd::AddPeer")
-                .field("node_id", node_id)
-                .finish(),
-        }
-    }
-}
-
-fn reject_driver_cmd(cmd: DriverCmd, error: DhtIoError) {
-    match cmd {
-        DriverCmd::Put { reply, .. }
-        | DriverCmd::Get { reply, .. }
-        | DriverCmd::Bootstrap { reply, .. }
-        | DriverCmd::RoutingTableSize { reply, .. } => {
-            let _ = reply.send(Err(error));
-        }
-        DriverCmd::AddPeer { .. } => {}
-    }
-}
-
-fn clock_error(error: DhtClockError) -> DhtIoError {
-    DhtIoError::storage(format!("DHT clock unhealthy: {error}"))
-}
-
-#[derive(Debug, Clone, Copy)]
-enum DriverLane {
-    Command,
-    Inbound,
-    Io,
-}
-
-enum DriverEvent {
-    Shutdown,
-    Tick,
-    Deadline,
-    Command(DriverCmd),
-    Inbound(InboundDhtStream),
-    Io(DhtIo),
-    Closed,
-}
-
-/// Wall-clock deadlines of the operations a caller is waiting on. The driver
-/// owns them so an expired lookup is released here instead of running on after
-/// its caller stopped waiting.
-#[derive(Debug, Default)]
-struct OpDeadlines {
-    by_op: HashMap<OpId, TokioInstant>,
-    order: BTreeSet<(TokioInstant, OpId)>,
-}
-
-impl OpDeadlines {
-    fn insert(&mut self, op_id: OpId, at: TokioInstant) {
-        self.remove(op_id);
-        self.by_op.insert(op_id, at);
-        self.order.insert((at, op_id));
-    }
-
-    fn remove(&mut self, op_id: OpId) {
-        if let Some(at) = self.by_op.remove(&op_id) {
-            self.order.remove(&(at, op_id));
-        }
-    }
-
-    fn next(&self) -> Option<TokioInstant> {
-        self.order.first().map(|(at, _)| *at)
-    }
-
-    fn expired(&mut self, now: TokioInstant) -> Vec<OpId> {
-        let mut expired = Vec::new();
-        while let Some((at, op_id)) = self.order.first().copied() {
-            if at > now {
-                break;
-            }
-            self.order.remove(&(at, op_id));
-            self.by_op.remove(&op_id);
-            expired.push(op_id);
-        }
-        expired
-    }
-
-    fn contains(&self, op_id: OpId) -> bool {
-        self.by_op.contains_key(&op_id)
-    }
-
-    fn len(&self) -> usize {
-        self.by_op.len()
-    }
-}
-
 pub struct DhtDriver {
     state: DhtStateMachine,
     clock: DhtClock,
@@ -237,109 +86,6 @@ pub struct DhtDriver {
     next_inbound_id: InboundId,
     revision_tx: tokio::sync::mpsc::Sender<RevisionRequest>,
     revision_task: tokio::task::JoinHandle<()>,
-}
-
-impl std::fmt::Debug for DhtDriver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DhtDriver")
-            .field("now_tick", &self.now_tick)
-            .field("pending_callers", &self.pending_callers.len())
-            .field("deadlines", &self.deadlines.len())
-            .field("inbound_contexts", &self.inbound_contexts.len())
-            .finish()
-    }
-}
-
-async fn next_driver_event(
-    lane: DriverLane,
-    shutdown: &CancellationToken,
-    ticker: &mut tokio::time::Interval,
-    deadline: Option<TokioInstant>,
-    cmd_rx: &mut DriverCmdReceiver,
-    inbound_rx: &mut InboundReceiver,
-    io_rx: &mut IoReceiver,
-) -> (DriverEvent, DriverLane) {
-    let expiry = async move {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    };
-    tokio::pin!(expiry);
-
-    match lane {
-        DriverLane::Command => {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
-                _ = &mut expiry => (DriverEvent::Deadline, lane),
-                _ = ticker.tick() => (DriverEvent::Tick, lane),
-                result = cmd_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
-                    DriverLane::Inbound,
-                ),
-                result = inbound_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
-                    DriverLane::Io,
-                ),
-                result = io_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
-                    DriverLane::Command,
-                ),
-            }
-        }
-        DriverLane::Inbound => {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
-                _ = &mut expiry => (DriverEvent::Deadline, lane),
-                _ = ticker.tick() => (DriverEvent::Tick, lane),
-                result = inbound_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
-                    DriverLane::Io,
-                ),
-                result = io_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
-                    DriverLane::Command,
-                ),
-                result = cmd_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
-                    DriverLane::Inbound,
-                ),
-            }
-        }
-        DriverLane::Io => {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
-                _ = &mut expiry => (DriverEvent::Deadline, lane),
-                _ = ticker.tick() => (DriverEvent::Tick, lane),
-                result = io_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
-                    DriverLane::Command,
-                ),
-                result = cmd_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
-                    DriverLane::Inbound,
-                ),
-                result = inbound_rx.recv() => (
-                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
-                    DriverLane::Io,
-                ),
-            }
-        }
-    }
-}
-
-/// The endpoint, storage, connections, channels and shutdown token a DHT driver runs with.
-#[derive(Debug)]
-pub struct DriverParts {
-    pub endpoint: Endpoint,
-    pub storage: Arc<dyn StoragePort>,
-    pub connection_pool: ConnectionPool,
-    pub cmd_rx: DriverCmdReceiver,
-    pub inbound_rx: InboundReceiver,
-    pub shutdown: CancellationToken,
 }
 
 impl DhtDriver {
@@ -1471,6 +1217,260 @@ impl DhtDriver {
             .instrument(Span::current()),
         );
     }
+}
+
+impl std::fmt::Debug for DhtDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DhtDriver")
+            .field("now_tick", &self.now_tick)
+            .field("pending_callers", &self.pending_callers.len())
+            .field("deadlines", &self.deadlines.len())
+            .field("inbound_contexts", &self.inbound_contexts.len())
+            .finish()
+    }
+}
+
+/// The endpoint, storage, connections, channels and shutdown token a DHT driver runs with.
+#[derive(Debug)]
+pub struct DriverParts {
+    pub endpoint: Endpoint,
+    pub storage: Arc<dyn StoragePort>,
+    pub connection_pool: ConnectionPool,
+    pub cmd_rx: DriverCmdReceiver,
+    pub inbound_rx: InboundReceiver,
+    pub shutdown: CancellationToken,
+}
+
+pub enum DriverCmd {
+    Put {
+        key: DhtKeyId,
+        realm_id: RealmId,
+        value: Vec<u8>,
+        ttl: Duration,
+        trace_context: Option<DistributedTraceContext>,
+        reply: oneshot::Sender<CallerOutcome>,
+    },
+    Get {
+        key: DhtKeyId,
+        realm_filter: Option<RealmId>,
+        options: DhtGetOptions,
+        trace_context: Option<DistributedTraceContext>,
+        reply: oneshot::Sender<CallerOutcome>,
+    },
+    Bootstrap {
+        nodes: Vec<NodeId>,
+        trace_context: Option<DistributedTraceContext>,
+        reply: oneshot::Sender<CallerOutcome>,
+    },
+    RoutingTableSize {
+        trace_context: Option<DistributedTraceContext>,
+        reply: oneshot::Sender<CallerOutcome>,
+    },
+    AddPeer {
+        node_id: NodeId,
+    },
+}
+
+impl std::fmt::Debug for DriverCmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Put {
+                key,
+                realm_id,
+                value,
+                ttl,
+                ..
+            } => f
+                .debug_struct("DriverCmd::Put")
+                .field("key", key)
+                .field("realm_id", realm_id)
+                .field("value_len", &value.len())
+                .field("ttl", ttl)
+                .finish(),
+            Self::Get {
+                key,
+                realm_filter,
+                options,
+                ..
+            } => f
+                .debug_struct("DriverCmd::Get")
+                .field("key", key)
+                .field("realm_filter", realm_filter)
+                .field("options", options)
+                .finish(),
+            Self::Bootstrap { nodes, .. } => f
+                .debug_struct("DriverCmd::Bootstrap")
+                .field("nodes", &nodes.len())
+                .finish(),
+            Self::RoutingTableSize { .. } => f.debug_struct("DriverCmd::RoutingTableSize").finish(),
+            Self::AddPeer { node_id } => f
+                .debug_struct("DriverCmd::AddPeer")
+                .field("node_id", node_id)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DriverLane {
+    Command,
+    Inbound,
+    Io,
+}
+
+enum DriverEvent {
+    Shutdown,
+    Tick,
+    Deadline,
+    Command(DriverCmd),
+    Inbound(InboundDhtStream),
+    Io(DhtIo),
+    Closed,
+}
+
+/// Wall-clock deadlines of the operations a caller is waiting on. The driver
+/// owns them so an expired lookup is released here instead of running on after
+/// its caller stopped waiting.
+#[derive(Debug, Default)]
+struct OpDeadlines {
+    by_op: HashMap<OpId, TokioInstant>,
+    order: BTreeSet<(TokioInstant, OpId)>,
+}
+
+impl OpDeadlines {
+    fn insert(&mut self, op_id: OpId, at: TokioInstant) {
+        self.remove(op_id);
+        self.by_op.insert(op_id, at);
+        self.order.insert((at, op_id));
+    }
+
+    fn remove(&mut self, op_id: OpId) {
+        if let Some(at) = self.by_op.remove(&op_id) {
+            self.order.remove(&(at, op_id));
+        }
+    }
+
+    fn next(&self) -> Option<TokioInstant> {
+        self.order.first().map(|(at, _)| *at)
+    }
+
+    fn expired(&mut self, now: TokioInstant) -> Vec<OpId> {
+        let mut expired = Vec::new();
+        while let Some((at, op_id)) = self.order.first().copied() {
+            if at > now {
+                break;
+            }
+            self.order.remove(&(at, op_id));
+            self.by_op.remove(&op_id);
+            expired.push(op_id);
+        }
+        expired
+    }
+
+    fn contains(&self, op_id: OpId) -> bool {
+        self.by_op.contains_key(&op_id)
+    }
+
+    fn len(&self) -> usize {
+        self.by_op.len()
+    }
+}
+
+async fn next_driver_event(
+    lane: DriverLane,
+    shutdown: &CancellationToken,
+    ticker: &mut tokio::time::Interval,
+    deadline: Option<TokioInstant>,
+    cmd_rx: &mut DriverCmdReceiver,
+    inbound_rx: &mut InboundReceiver,
+    io_rx: &mut IoReceiver,
+) -> (DriverEvent, DriverLane) {
+    let expiry = async move {
+        match deadline {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(expiry);
+
+    match lane {
+        DriverLane::Command => {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
+                _ = &mut expiry => (DriverEvent::Deadline, lane),
+                _ = ticker.tick() => (DriverEvent::Tick, lane),
+                result = cmd_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
+                    DriverLane::Inbound,
+                ),
+                result = inbound_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
+                    DriverLane::Io,
+                ),
+                result = io_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
+                    DriverLane::Command,
+                ),
+            }
+        }
+        DriverLane::Inbound => {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
+                _ = &mut expiry => (DriverEvent::Deadline, lane),
+                _ = ticker.tick() => (DriverEvent::Tick, lane),
+                result = inbound_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
+                    DriverLane::Io,
+                ),
+                result = io_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
+                    DriverLane::Command,
+                ),
+                result = cmd_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
+                    DriverLane::Inbound,
+                ),
+            }
+        }
+        DriverLane::Io => {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => (DriverEvent::Shutdown, lane),
+                _ = &mut expiry => (DriverEvent::Deadline, lane),
+                _ = ticker.tick() => (DriverEvent::Tick, lane),
+                result = io_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Io),
+                    DriverLane::Command,
+                ),
+                result = cmd_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Command),
+                    DriverLane::Inbound,
+                ),
+                result = inbound_rx.recv() => (
+                    result.map_or(DriverEvent::Closed, DriverEvent::Inbound),
+                    DriverLane::Io,
+                ),
+            }
+        }
+    }
+}
+
+fn reject_driver_cmd(cmd: DriverCmd, error: DhtIoError) {
+    match cmd {
+        DriverCmd::Put { reply, .. }
+        | DriverCmd::Get { reply, .. }
+        | DriverCmd::Bootstrap { reply, .. }
+        | DriverCmd::RoutingTableSize { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        DriverCmd::AddPeer { .. } => {}
+    }
+}
+
+fn clock_error(error: DhtClockError) -> DhtIoError {
+    DhtIoError::storage(format!("DHT clock unhealthy: {error}"))
 }
 
 fn output_op_id(output: &DhtOutput) -> OpId {
