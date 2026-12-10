@@ -31,15 +31,15 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+/// Listing pages one bucket listing reads past while every bucket in them is hidden.
+const HIDDEN_PAGES: usize = 8;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(get_bucket_routing, put_bucket_routing))
         .routes(routes!(get_group_routing, put_group_routing))
         .routes(routes!(list_group_buckets))
 }
-
-/// Listing pages one bucket listing reads past while every bucket in them is hidden.
-const HIDDEN_PAGES: usize = 8;
 
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 pub struct BucketPageQuery {
@@ -147,6 +147,39 @@ pub struct RoutingTargetRequest {
     pub class: Option<String>,
 }
 
+impl From<RoutingTarget> for RoutingTargetRequest {
+    fn from(value: RoutingTarget) -> Self {
+        match value {
+            RoutingTarget::Backend(BackendRef::Group(id)) => Self {
+                backend_id: Some(id.to_string()),
+                class: None,
+            },
+            RoutingTarget::Backend(BackendRef::Node(name)) => Self {
+                backend_id: Some(name),
+                class: None,
+            },
+            RoutingTarget::Class(class) => Self {
+                backend_id: None,
+                class: Some(class),
+            },
+        }
+    }
+}
+
+impl TryFrom<RoutingTargetRequest> for RoutingTarget {
+    type Error = ServerError;
+
+    fn try_from(value: RoutingTargetRequest) -> Result<Self, Self::Error> {
+        match (value.backend_id, value.class) {
+            (Some(backend_id), None) => Ulid::from_str(&backend_id)
+                .map(|id| RoutingTarget::Backend(BackendRef::Group(id)))
+                .map_err(|_| ServerError::BadRequest),
+            (None, Some(class)) => Ok(RoutingTarget::Class(class)),
+            _ => Err(ServerError::BadRequest),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
 #[schema(as = StorageRoutingRuleRequest)]
 pub struct RoutingRuleRequest {
@@ -155,6 +188,28 @@ pub struct RoutingRuleRequest {
     #[serde(default)]
     pub exact: bool,
     pub target: RoutingTargetRequest,
+}
+
+impl From<StorageRoutingRule> for RoutingRuleRequest {
+    fn from(value: StorageRoutingRule) -> Self {
+        Self {
+            key_prefix: value.key_prefix,
+            exact: value.exact,
+            target: value.target.into(),
+        }
+    }
+}
+
+impl TryFrom<RoutingRuleRequest> for StorageRoutingRule {
+    type Error = ServerError;
+
+    fn try_from(value: RoutingRuleRequest) -> Result<Self, Self::Error> {
+        Ok(Self {
+            key_prefix: value.key_prefix,
+            exact: value.exact,
+            target: value.target.try_into()?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, PartialEq, Eq)]
@@ -197,130 +252,6 @@ pub struct GroupRoutingResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket_template: Option<String>,
     pub warnings: Vec<String>,
-}
-
-/// The shared bucket and the bucket template of a group storage target.
-async fn target_naming(
-    state: &ServerState,
-    group_id: Ulid,
-    target: Option<&RoutingTarget>,
-) -> ServerResult<(Option<String>, Option<String>)> {
-    let Some(RoutingTarget::Backend(BackendRef::Group(backend_id))) = target else {
-        return Ok((None, None));
-    };
-    let record = drive(GetBackendOperation::new(*backend_id), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    let record = record.filter(|record| record.group_id == group_id);
-    Ok(record.map_or((None, None), |record| {
-        let bucket = record.default_bucket().map(str::to_string);
-        (bucket, record.bucket_template())
-    }))
-}
-
-impl TryFrom<RoutingTargetRequest> for RoutingTarget {
-    type Error = ServerError;
-
-    fn try_from(value: RoutingTargetRequest) -> Result<Self, Self::Error> {
-        match (value.backend_id, value.class) {
-            (Some(backend_id), None) => Ulid::from_str(&backend_id)
-                .map(|id| RoutingTarget::Backend(BackendRef::Group(id)))
-                .map_err(|_| ServerError::BadRequest),
-            (None, Some(class)) => Ok(RoutingTarget::Class(class)),
-            _ => Err(ServerError::BadRequest),
-        }
-    }
-}
-
-impl From<RoutingTarget> for RoutingTargetRequest {
-    fn from(value: RoutingTarget) -> Self {
-        match value {
-            RoutingTarget::Backend(BackendRef::Group(id)) => Self {
-                backend_id: Some(id.to_string()),
-                class: None,
-            },
-            RoutingTarget::Backend(BackendRef::Node(name)) => Self {
-                backend_id: Some(name),
-                class: None,
-            },
-            RoutingTarget::Class(class) => Self {
-                backend_id: None,
-                class: Some(class),
-            },
-        }
-    }
-}
-
-impl TryFrom<RoutingRuleRequest> for StorageRoutingRule {
-    type Error = ServerError;
-
-    fn try_from(value: RoutingRuleRequest) -> Result<Self, Self::Error> {
-        Ok(Self {
-            key_prefix: value.key_prefix,
-            exact: value.exact,
-            target: value.target.try_into()?,
-        })
-    }
-}
-
-impl From<StorageRoutingRule> for RoutingRuleRequest {
-    fn from(value: StorageRoutingRule) -> Self {
-        Self {
-            key_prefix: value.key_prefix,
-            exact: value.exact,
-            target: value.target.into(),
-        }
-    }
-}
-
-/// Advisory notes from this node's own class table, read against the backends
-/// the group itself registered.
-async fn warnings_for<'a>(
-    state: &ServerState,
-    group_id: Ulid,
-    targets: impl IntoIterator<Item = &'a RoutingTarget>,
-) -> Vec<String> {
-    let context = state.get_ctx();
-    let inputs = drive(GroupInputsOperation::new(group_id), &context)
-        .await
-        .unwrap_or_default();
-    let catalog = node_routing(&context)
-        .catalog
-        .with_group_backends(inputs.backend_ids);
-    target_warnings(&catalog, targets)
-}
-
-/// The bucket overview shows the backend a bucket writes to, so reading the
-/// rules takes the same right as reading the bucket itself.
-async fn ensure_bucket_read(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-    bucket: &str,
-) -> ServerResult<()> {
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket),
-        Permission::READ,
-    )
-    .await
-}
-
-/// Routing decides where a group's bytes physically land, so changing it takes
-/// group admin rights, not the write rights that suffice for objects.
-pub(crate) async fn ensure_group_admin(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-) -> ServerResult<()> {
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        format!("/{}/g/{group_id}/admin/**", state.get_realm_id()),
-        Permission::WRITE,
-    )
-    .await
 }
 
 #[utoipa::path(
@@ -790,6 +721,75 @@ pub async fn list_group_buckets(
         })
         .collect();
     Ok(Json(BucketStoragePage { buckets, next }))
+}
+
+/// The bucket overview shows the backend a bucket writes to, so reading the
+/// rules takes the same right as reading the bucket itself.
+async fn ensure_bucket_read(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+    bucket: &str,
+) -> ServerResult<()> {
+    crate::auth::ensure_permission(
+        state,
+        auth,
+        bucket_permission_path(state.get_realm_id(), group_id, state.get_node_id(), bucket),
+        Permission::READ,
+    )
+    .await
+}
+
+/// Advisory notes from this node's own class table, read against the backends
+/// the group itself registered.
+async fn warnings_for<'a>(
+    state: &ServerState,
+    group_id: Ulid,
+    targets: impl IntoIterator<Item = &'a RoutingTarget>,
+) -> Vec<String> {
+    let context = state.get_ctx();
+    let inputs = drive(GroupInputsOperation::new(group_id), &context)
+        .await
+        .unwrap_or_default();
+    let catalog = node_routing(&context)
+        .catalog
+        .with_group_backends(inputs.backend_ids);
+    target_warnings(&catalog, targets)
+}
+
+/// Routing decides where a group's bytes physically land, so changing it takes
+/// group admin rights, not the write rights that suffice for objects.
+pub(crate) async fn ensure_group_admin(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+) -> ServerResult<()> {
+    crate::auth::ensure_permission(
+        state,
+        auth,
+        format!("/{}/g/{group_id}/admin/**", state.get_realm_id()),
+        Permission::WRITE,
+    )
+    .await
+}
+
+/// The shared bucket and the bucket template of a group storage target.
+async fn target_naming(
+    state: &ServerState,
+    group_id: Ulid,
+    target: Option<&RoutingTarget>,
+) -> ServerResult<(Option<String>, Option<String>)> {
+    let Some(RoutingTarget::Backend(BackendRef::Group(backend_id))) = target else {
+        return Ok((None, None));
+    };
+    let record = drive(GetBackendOperation::new(*backend_id), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    let record = record.filter(|record| record.group_id == group_id);
+    Ok(record.map_or((None, None), |record| {
+        let bucket = record.default_bucket().map(str::to_string);
+        (bucket, record.bucket_template())
+    }))
 }
 
 #[cfg(test)]
