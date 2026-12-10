@@ -65,362 +65,6 @@ pub fn router() -> OpenApiRouter<Arc<ServerState>> {
         ))
 }
 
-/// A canonical ULID; `from_string` alone maps a first digit above 7 onto another id.
-fn landing_id(value: &str) -> Option<Ulid> {
-    match value.as_bytes().first() {
-        Some(b'0'..=b'7') => Ulid::from_string(value).ok(),
-        _ => None,
-    }
-}
-
-fn rocrate_location(document_id: Ulid) -> String {
-    format!("/api/v1/metadata/{document_id}/rocrate")
-}
-
-#[utoipa::path(
-    get,
-    path = "/pid/{document_id}",
-    tag = "pid",
-    summary = "Resolve a w3id persistent identifier",
-    description = r#"Public landing route for the ordinary identity `https://w3id.org/aruna/{document_id}`.
-
-**Authentication**: none; public route, no bearer token is read.
-
-**Behavior**
-- A Profile resolves under `/profile/{document_id}`, so this path answers 404 for a Profile and
-  never acts as a duplicate PID.
-- A public document redirects to the RO-Crate route of one of its holders: two random holders
-  with a fresh heartbeat, the one with more free download slots wins, and the chosen holder
-  serves its own copy. Without a fresh holder the redirect stays on this node.
-- A browser is sent to the document's portal page instead, as by `GET /w3id/{rest}`."#,
-    params(("document_id" = String, Path, description = "Document ULID carried by the w3id PID, for example 01JMETADATA0123456789ABCDE")),
-    responses(
-        (status = 302, description = "Active public identifier; the Location header points at the portal page for a browser, else at the document's RO-Crate read route, which applies its own authorization: on one holder chosen by fresh heartbeat and free download slots (absolute URL with `here=true`), or on this node"),
-        (status = 404, description = "Unknown, malformed, private or Profile identifier, or a mapping still in `requested`, `processing` or `failed`"),
-        (
-            status = 410,
-            description = "The identifier was withdrawn and stays withdrawn",
-            body = Object,
-            content_type = "application/json",
-            example = json!({
-                "pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
-                "status": "withdrawn"
-            })
-        ),
-        (status = 503, description = "The PID authority is unreachable, which is reported instead of a false 404, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
-    ),
-    security(())
-)]
-async fn resolve_pid(
-    State(state): State<Arc<ServerState>>,
-    headers: axum::http::HeaderMap,
-    Path(document_id): Path<String>,
-) -> Response {
-    let Some(document_id) = landing_id(&document_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    landing(&state, &headers, false, document_id).await
-}
-
-/// The landing of a document or Profile: its portal page for a browser, else its RO-Crate.
-async fn landing(
-    state: &Arc<ServerState>,
-    headers: &axum::http::HeaderMap,
-    profile: bool,
-    document_id: Ulid,
-) -> Response {
-    let page = match wants_page(headers) {
-        true => portal_page(state, profile, document_id).await,
-        false => None,
-    };
-    let mut response = match profile {
-        true => profile_landing(state, document_id, page).await,
-        false => document_landing(state, document_id, page).await,
-    };
-    response
-        .headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("accept"));
-    response
-}
-
-/// The landing of a document PID; `page` replaces the RO-Crate target of an active public PID.
-async fn document_landing(
-    state: &Arc<ServerState>,
-    document_id: Ulid,
-    page: Option<String>,
-) -> Response {
-    let ctx = state.get_ctx();
-    let pid = MetadataRegistryRecord::graph_iri_for(document_id);
-    let request = PersistentIdRequest::Resolve { pid };
-    let resolved = pid_request(&ctx, state.get_realm_id(), document_id, request, None)
-        .await
-        .and_then(outcome_resolution);
-    if matches!(resolved, Ok(PersistentIdResolution::Redirect)) {
-        if let Some(page) = page {
-            return redirect(&page);
-        }
-        if let Some(holder) = choose_holder(
-            ctx.as_ref(),
-            state.get_node_id(),
-            document_id,
-            aruna_clock::unix_timestamp_millis(),
-        )
-        .await
-        {
-            let api = holder.urls.api.as_deref().unwrap_or_default();
-            return redirect(&rocrate_url(api, document_id));
-        }
-    }
-    landing_response(document_id, resolved)
-}
-
-/// The pinned RO-Crate read of `document_id` on a holder's published api base, which may
-/// already carry the `/api/v1` nest.
-fn rocrate_url(api: &str, document_id: Ulid) -> String {
-    let path = format!("/metadata/{document_id}/rocrate?here=true");
-    crate::routes::relay::relay_url(api, &path)
-}
-
-#[utoipa::path(
-    get,
-    path = "/profile/{document_id}",
-    tag = "pid",
-    summary = "Resolve a Profile w3id persistent identifier",
-    description = r#"Public landing route for the Profile identity `https://w3id.org/aruna/profile/{document_id}`.
-
-**Authentication**: none; public route, no bearer token is read.
-
-**Behavior**: resolves only when that exact value is the document's stored automatic primary PID.
-Privacy, lifecycle, authority and browser handling match `GET /pid/{document_id}`."#,
-    params(("document_id" = String, Path, description = "Profile document ULID")),
-    responses(
-        (status = 302, description = "Active public Profile identifier; the Location header points at the portal page for a browser, else at the RO-Crate read route"),
-        (status = 404, description = "Unknown, private, non-Profile or non-active identifier"),
-        (status = 410, description = "The Profile identifier was withdrawn and stays withdrawn"),
-        (status = 503, description = "The PID authority is unreachable, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
-    ),
-    security(())
-)]
-async fn resolve_profile_pid(
-    State(state): State<Arc<ServerState>>,
-    headers: axum::http::HeaderMap,
-    Path(document_id): Path<String>,
-) -> Response {
-    let Some(document_id) = landing_id(&document_id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    landing(&state, &headers, true, document_id).await
-}
-
-/// The landing of a Profile PID; `page` replaces the RO-Crate target of an active public PID.
-async fn profile_landing(
-    state: &Arc<ServerState>,
-    document_id: Ulid,
-    page: Option<String>,
-) -> Response {
-    let pid = PersistentIdMapping::profile_pid(document_id);
-    let request = PersistentIdRequest::Resolve { pid };
-    let resolved = pid_request(
-        &state.get_ctx(),
-        state.get_realm_id(),
-        document_id,
-        request,
-        None,
-    )
-    .await
-    .and_then(outcome_resolution);
-    match (resolved, page) {
-        (Ok(PersistentIdResolution::Redirect), Some(page)) => redirect(&page),
-        (resolved, _) => landing_response(document_id, resolved),
-    }
-}
-
-#[utoipa::path(
-    get,
-    path = "/w3id/{rest}",
-    tag = "pid",
-    summary = "Resolve any Aruna w3id path",
-    description = r#"The node route the Aruna resolver redirects `https://w3id.org/aruna/{rest}` to.
-
-**Authentication**: none; public route, no bearer token is read.
-
-**Behavior**: `{rest}` is the path after `https://w3id.org/aruna/`:
-- `{document_id}`: a dataset, release or run, resolved as `GET /pid/{document_id}`.
-- `profile/{document_id}`: a Profile, resolved as `GET /profile/{document_id}`.
-- `data/{id}`: a content hash, global id or versioned ARN, redirected to `GET /resolve/{id}`.
-
-A browser (`Accept` ranks `text/html` above zero and above `application/ld+json`) is sent to the
-portal page of an active public document or Profile when the realm's federation settings name a
-portal; other clients get the RO-Crate.
-
-An id that provably names no metadata placement of this realm is a 404; a placement this node
-does not know yet, as for a legacy object id, is a retryable 503.
-
-That 503 carries the header `aruna-placement: unknown` only when no binding and no granted handle
-range covers the id; a 503 without it, as during startup or while the PID authority is
-unreachable, says nothing about the id."#,
-    params(("rest" = String, Path, description = "The w3id path after `https://w3id.org/aruna/`, for example `01JMETADATA0123456789ABCDE` or `profile/01JMETADATA0123456789ABCDE`")),
-    responses(
-        (status = 302, description = "Active public document or Profile; `Location` is its portal page for a browser, else its RO-Crate read route, and the answer varies by `Accept`"),
-        (status = 307, description = "A data id; `Location` is `/api/v1/resolve/{id}`"),
-        (status = 404, description = "Unknown shape, malformed id, or an identifier this realm does not resolve"),
-        (
-            status = 410,
-            description = "The identifier was withdrawn and stays withdrawn",
-            body = Object,
-            content_type = "application/json",
-            example = json!({
-                "pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
-                "status": "withdrawn"
-            })
-        ),
-        (status = 503, description = "The PID authority is unreachable, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
-    ),
-    security(())
-)]
-async fn resolve_w3id(
-    State(state): State<Arc<ServerState>>,
-    headers: axum::http::HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    // The raw path keeps an ARN key percent-encoded, as its canonical form requires.
-    let rest = uri.path().split_once("/w3id/").map_or("", |(_, rest)| rest);
-    if let Some(id) = rest.strip_prefix("data/") {
-        return data_redirect(id);
-    }
-    let (profile, id) = match rest.strip_prefix("profile/") {
-        Some(id) => (true, id),
-        None => (false, rest),
-    };
-    let Some(document_id) = landing_id(id) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    landing(&state, &headers, profile, document_id).await
-}
-
-/// A 307 to the data resolve route for a well-formed data id, which is re-serialized.
-fn data_redirect(id: &str) -> Response {
-    let Ok(parsed) = W3idIdentifier::parse(&format!("{ARUNA_DATA_PREFIX}{id}")) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let canonical = parsed.to_w3id();
-    let id = canonical
-        .strip_prefix(ARUNA_DATA_PREFIX)
-        .unwrap_or_default();
-    let mut response = redirect(&format!("/api/v1/resolve/{id}"));
-    *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-    response
-}
-
-/// True when `Accept` ranks `text/html` above zero and above `application/ld+json`; wildcards
-/// name neither, so a client without a preference gets the RO-Crate.
-fn wants_page(headers: &axum::http::HeaderMap) -> bool {
-    ranks_above(headers, "text/html", "application/ld+json")
-}
-
-/// True when `Accept` ranks the `wanted` type above zero and above `other`, wildcards aside.
-pub(crate) fn ranks_above(headers: &axum::http::HeaderMap, wanted: &str, other: &str) -> bool {
-    let mut wanted_rank = 0.0_f32;
-    let mut other_rank = 0.0_f32;
-    let ranges = headers
-        .get_all(header::ACCEPT)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .filter_map(|range| range.trim().parse::<mime::Mime>().ok());
-    for range in ranges {
-        let quality = match range.get_param("q") {
-            Some(value) => match value.as_str().parse::<f32>() {
-                Ok(quality) if (0.0..=1.0).contains(&quality) => quality,
-                _ => continue,
-            },
-            None => 1.0,
-        };
-        let slot = match range.essence_str() {
-            essence if essence == wanted => &mut wanted_rank,
-            essence if essence == other => &mut other_rank,
-            _ => continue,
-        };
-        *slot = slot.max(quality);
-    }
-    wanted_rank > 0.0 && wanted_rank > other_rank
-}
-
-/// The portal page of a document or Profile, when the federation settings name a portal.
-async fn portal_page(state: &ServerState, profile: bool, document_id: Ulid) -> Option<String> {
-    let config = drive(
-        GetConfigOperation::new(state.get_realm_id()),
-        &state.get_ctx(),
-    )
-    .await
-    .ok()?;
-    let mut portal = config.federation?.portal_url;
-    if !portal.path().ends_with('/') {
-        portal.set_path(&format!("{}/", portal.path()));
-    }
-    let page = match profile {
-        true => format!("app/profiles/{document_id}"),
-        false => format!("app/datasets/{document_id}"),
-    };
-    portal.join(&page).ok().map(String::from)
-}
-
-fn landing_response(
-    document_id: Ulid,
-    resolved: Result<PersistentIdResolution, MetadataApiError>,
-) -> Response {
-    match resolved {
-        Ok(PersistentIdResolution::Redirect) => redirect(&rocrate_location(document_id)),
-        Ok(PersistentIdResolution::Gone { pid }) => gone(&pid),
-        Ok(PersistentIdResolution::Missing) => StatusCode::NOT_FOUND.into_response(),
-        Ok(PersistentIdResolution::Unplaced) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [("aruna-placement", "unknown")],
-        )
-            .into_response(),
-        Err(MetadataApiError::NotFound) => StatusCode::NOT_FOUND.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-}
-
-fn redirect(location: &str) -> Response {
-    let mut response = Response::new(Body::empty());
-    *response.status_mut() = StatusCode::FOUND;
-    if let Ok(value) = HeaderValue::from_str(location) {
-        response.headers_mut().insert(header::LOCATION, value);
-    }
-    response
-}
-
-fn gone(pid: &str) -> Response {
-    (
-        StatusCode::GONE,
-        Json(serde_json::json!({ "pid": pid, "status": "withdrawn" })),
-    )
-        .into_response()
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ToSchema)]
-#[serde(rename_all = "kebab-case")]
-#[schema(as = PersistentIdStateView)]
-enum PersistentStateView {
-    Requested,
-    Processing,
-    Active,
-    Failed,
-    AdminWithdrawn,
-    Tombstoned,
-    Unknown,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-#[schema(as = PersistentIdFailureView)]
-struct PersistentFailureView {
-    message: String,
-    retryable: bool,
-    recorded_at_ms: u64,
-}
-
 #[derive(Debug, Serialize, ToSchema)]
 #[schema(as = PersistentIdView)]
 pub(crate) struct PersistentView {
@@ -485,104 +129,201 @@ impl From<IdentifierOrigin> for OriginView {
     }
 }
 
-/// An external identifier; Invenio ids carry the repository API root they belong to.
+#[derive(Debug, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(crate) struct LookupQuery {
+    /// Identifier kind.
+    pub(crate) kind: SecondaryKindView,
+    /// Identifier value; DOIs may carry a `doi:` or resolver URL prefix.
+    pub(crate) value: String,
+    /// Repository API root that narrows an Invenio id to one repository.
+    pub(crate) endpoint: Option<String>,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
-#[schema(as = SecondaryIdentifierView)]
-struct SecondaryView {
-    kind: SecondaryKindView,
-    value: String,
+#[schema(as = PidLookupMatch)]
+pub(crate) struct LookupMatchView {
+    pub(crate) document_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    endpoint: Option<String>,
-    origin: OriginView,
+    pub(crate) pid: Option<String>,
+    pub(crate) origin: OriginView,
 }
 
-fn status_view(mapping: &PersistentIdMapping) -> PersistentView {
-    let state = match mapping.status {
-        PersistentIdStatus::Requested => PersistentStateView::Requested,
-        PersistentIdStatus::Processing => PersistentStateView::Processing,
-        PersistentIdStatus::Active => PersistentStateView::Active,
-        PersistentIdStatus::Failed => PersistentStateView::Failed,
-        PersistentIdStatus::AdminWithdrawn => PersistentStateView::AdminWithdrawn,
-        PersistentIdStatus::Tombstoned => PersistentStateView::Tombstoned,
-    };
-    PersistentView {
-        kind: match mapping.kind {
-            PersistentIdKind::Conceptual => "conceptual".to_string(),
-        },
-        provider: match mapping.provider {
-            PersistentIdProvider::W3id => "w3id".to_string(),
-        },
-        value: Some(mapping.pid.clone()),
-        state,
-        document_id: mapping.target.to_string(),
-        job_id: mapping.job_id.map(|job_id| job_id.to_string()),
-        failure: mapping.failure.as_ref().map(
-            |PersistentIdFailure {
-                 message,
-                 retryable,
-                 recorded_at_ms,
-             }| PersistentFailureView {
-                message: message.clone(),
-                retryable: *retryable,
-                recorded_at_ms: *recorded_at_ms,
-            },
-        ),
-        requested_at_ms: mapping.requested_at_ms,
-        minted_at_ms: mapping.minted_at_ms,
-        withdrawn_at_ms: mapping.withdrawn_at_ms,
-        secondary_identifiers: mapping
-            .secondary_identifiers
-            .iter()
-            .map(|identifier| SecondaryView {
-                kind: identifier.kind.into(),
-                value: identifier.value.clone(),
-                endpoint: identifier.endpoint.clone(),
-                origin: identifier.origin.into(),
+impl From<IdentifierMatch> for LookupMatchView {
+    fn from(found: IdentifierMatch) -> Self {
+        Self {
+            document_id: found.document_id.to_string(),
+            pid: found.pid,
+            origin: found.origin.into(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = PidLookupResponse)]
+pub(crate) struct LookupView {
+    pub(crate) matches: Vec<LookupMatchView>,
+    /// True when some realm node did not answer, so more matches may exist.
+    pub(crate) incomplete: bool,
+}
+
+#[utoipa::path(
+    get,
+    path = "/pid/{document_id}",
+    tag = "pid",
+    summary = "Resolve a w3id persistent identifier",
+    description = r#"Public landing route for the ordinary identity `https://w3id.org/aruna/{document_id}`.
+
+**Authentication**: none; public route, no bearer token is read.
+
+**Behavior**
+- A Profile resolves under `/profile/{document_id}`, so this path answers 404 for a Profile and
+  never acts as a duplicate PID.
+- A public document redirects to the RO-Crate route of one of its holders: two random holders
+  with a fresh heartbeat, the one with more free download slots wins, and the chosen holder
+  serves its own copy. Without a fresh holder the redirect stays on this node.
+- A browser is sent to the document's portal page instead, as by `GET /w3id/{rest}`."#,
+    params(("document_id" = String, Path, description = "Document ULID carried by the w3id PID, for example 01JMETADATA0123456789ABCDE")),
+    responses(
+        (status = 302, description = "Active public identifier; the Location header points at the portal page for a browser, else at the document's RO-Crate read route, which applies its own authorization: on one holder chosen by fresh heartbeat and free download slots (absolute URL with `here=true`), or on this node"),
+        (status = 404, description = "Unknown, malformed, private or Profile identifier, or a mapping still in `requested`, `processing` or `failed`"),
+        (
+            status = 410,
+            description = "The identifier was withdrawn and stays withdrawn",
+            body = Object,
+            content_type = "application/json",
+            example = json!({
+                "pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
+                "status": "withdrawn"
             })
-            .collect(),
-    }
-}
-
-fn synthetic_status_view(
-    document_id: Ulid,
-    value: Option<String>,
-    state: PersistentStateView,
-) -> PersistentView {
-    PersistentView {
-        kind: "conceptual".to_string(),
-        provider: "w3id".to_string(),
-        value,
-        state,
-        document_id: document_id.to_string(),
-        job_id: None,
-        failure: None,
-        requested_at_ms: None,
-        minted_at_ms: None,
-        withdrawn_at_ms: None,
-        secondary_identifiers: Vec::new(),
-    }
-}
-
-async fn require_status_visibility(
-    state: &ServerState,
-    auth: Option<&AuthContext>,
-    mapping: Option<&PersistentIdMapping>,
-    record: Option<&MetadataRegistryRecord>,
-) -> ServerResult<()> {
-    let public = record
-        .map(|record| record.public)
-        .or_else(|| mapping.and_then(|mapping| mapping.public));
-    if public == Some(true) {
-        return Ok(());
-    }
-    let Some(auth) = auth else {
-        return Err(ServerError::NotFound);
+        ),
+        (status = 503, description = "The PID authority is unreachable, which is reported instead of a false 404, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
+    ),
+    security(())
+)]
+async fn resolve_pid(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+    Path(document_id): Path<String>,
+) -> Response {
+    let Some(document_id) = landing_id(&document_id) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    let path = mapping
-        .and_then(|mapping| mapping.permission_path.clone())
-        .or_else(|| record.map(|record| record.permission_path.clone()))
-        .unwrap_or_else(|| format!("/{}/admin/pids/**", state.get_realm_id()));
-    ensure_permission(state, auth, path, Permission::READ).await
+    landing(&state, &headers, false, document_id).await
+}
+
+/// Exceptional admin-only withdrawal. Normal deletion uses the distinct
+/// tombstone transition; owners with only document WRITE cannot call this path.
+#[utoipa::path(
+    delete,
+    path = "/pid/{document_id}",
+    tag = "pid",
+    summary = "Withdraw a document's w3id persistent identifier",
+    description = r#"Exceptional administration route that terminally withdraws a document's w3id identifier.
+
+**Authentication**: unrestricted realm bearer token with WRITE on
+`/{realm}/admin/pids/{document_id}`; document WRITE alone is deliberately insufficient.
+
+**Behavior**
+- The authority stores `admin-withdrawn`, the actor and the reason, and writes a
+  `WithdrawPersistentId` metadata audit row in the same transaction.
+- Normal document deletion instead stores `tombstoned`.
+- The transition is terminal and idempotent.
+
+**Limits**
+- `provider` must be `w3id`.
+- `confirm_pid` must equal the stored PID value exactly.
+- `reason` is trimmed first and must then be 1 to 1024 bytes long and free of control characters."#,
+    params(("document_id" = String, Path, description = "Document ULID whose PID is withdrawn, for example 01JMETADATA0123456789ABCDE")),
+    request_body(
+        content = WithdrawPersistentRequest,
+        description = "Provider, the exact stored PID as confirmation, and a non-empty reason",
+        example = json!({
+            "provider": "w3id",
+            "confirm_pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
+            "reason": "published in error"
+        })
+    ),
+    responses(
+        (status = 204, description = "The withdrawal is durable on the PID authority"),
+        (status = 400, description = "Malformed id, unsupported provider, wrong confirmation, or invalid reason", body = ErrorResponse),
+        (status = 403, description = "Caller lacks WRITE on the realm PID administration path", body = ErrorResponse),
+        (status = 404, description = "No identifier is registered for this document", body = ErrorResponse),
+        (status = 503, description = "The PID authority is unreachable; retryable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+async fn withdraw_pid(
+    State(state): State<Arc<ServerState>>,
+    UnrestrictedAuth(auth): UnrestrictedAuth,
+    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
+    Path(document_id): Path<String>,
+    Json(request): Json<WithdrawPersistentRequest>,
+) -> ServerResult<StatusCode> {
+    let document_id = Ulid::from_string(&document_id).map_err(|_| ServerError::BadRequest)?;
+    let reason = validated_withdrawal_reason(&request)?;
+    let ctx = state.get_ctx();
+    ensure_permission(
+        &state,
+        &auth,
+        format!("/{}/admin/pids/{document_id}", state.get_realm_id()),
+        Permission::WRITE,
+    )
+    .await?;
+    let status = PersistentIdRequest::Status;
+    let existing = pid_request(&ctx, state.get_realm_id(), document_id, status, None)
+        .await
+        .and_then(outcome_status)
+        .map_err(ServerError::from)?
+        .ok_or(ServerError::NotFound)?;
+    if request.confirm_pid != existing.pid {
+        return Err(ServerError::BadRequest);
+    }
+    let request = PersistentIdRequest::Withdraw {
+        withdrawn_by: auth.user_id,
+        reason,
+        withdrawn_at_ms: unix_timestamp_millis(),
+    };
+    let token = forwarded_auth_token(bearer_token)?;
+    let (mapping, _) = pid_request(&ctx, state.get_realm_id(), document_id, request, token)
+        .await
+        .and_then(outcome_mapping)
+        .map_err(ServerError::from)?;
+    if mapping.status != PersistentIdStatus::AdminWithdrawn {
+        return Err(ServerError::ServiceUnavailable);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get,
+    path = "/profile/{document_id}",
+    tag = "pid",
+    summary = "Resolve a Profile w3id persistent identifier",
+    description = r#"Public landing route for the Profile identity `https://w3id.org/aruna/profile/{document_id}`.
+
+**Authentication**: none; public route, no bearer token is read.
+
+**Behavior**: resolves only when that exact value is the document's stored automatic primary PID.
+Privacy, lifecycle, authority and browser handling match `GET /pid/{document_id}`."#,
+    params(("document_id" = String, Path, description = "Profile document ULID")),
+    responses(
+        (status = 302, description = "Active public Profile identifier; the Location header points at the portal page for a browser, else at the RO-Crate read route"),
+        (status = 404, description = "Unknown, private, non-Profile or non-active identifier"),
+        (status = 410, description = "The Profile identifier was withdrawn and stays withdrawn"),
+        (status = 503, description = "The PID authority is unreachable, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
+    ),
+    security(())
+)]
+async fn resolve_profile_pid(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+    Path(document_id): Path<String>,
+) -> Response {
+    let Some(document_id) = landing_id(&document_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    landing(&state, &headers, true, document_id).await
 }
 
 /// Returns authenticated status and failure facts solely from the durable PID mapping.
@@ -678,44 +419,6 @@ pub(crate) async fn list_persistent_ids(
     }
 }
 
-#[derive(Debug, Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub(crate) struct LookupQuery {
-    /// Identifier kind.
-    pub(crate) kind: SecondaryKindView,
-    /// Identifier value; DOIs may carry a `doi:` or resolver URL prefix.
-    pub(crate) value: String,
-    /// Repository API root that narrows an Invenio id to one repository.
-    pub(crate) endpoint: Option<String>,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-#[schema(as = PidLookupMatch)]
-pub(crate) struct LookupMatchView {
-    pub(crate) document_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pid: Option<String>,
-    pub(crate) origin: OriginView,
-}
-
-#[derive(Debug, Serialize, ToSchema)]
-#[schema(as = PidLookupResponse)]
-pub(crate) struct LookupView {
-    pub(crate) matches: Vec<LookupMatchView>,
-    /// True when some realm node did not answer, so more matches may exist.
-    pub(crate) incomplete: bool,
-}
-
-impl From<IdentifierMatch> for LookupMatchView {
-    fn from(found: IdentifierMatch) -> Self {
-        Self {
-            document_id: found.document_id.to_string(),
-            pid: found.pid,
-            origin: found.origin.into(),
-        }
-    }
-}
-
 #[utoipa::path(
     get,
     path = "/pid/lookup",
@@ -786,6 +489,97 @@ pub(crate) async fn lookup_identifier(
     lookup_view(matches, incomplete).map(Json)
 }
 
+#[utoipa::path(
+    get,
+    path = "/w3id/{rest}",
+    tag = "pid",
+    summary = "Resolve any Aruna w3id path",
+    description = r#"The node route the Aruna resolver redirects `https://w3id.org/aruna/{rest}` to.
+
+**Authentication**: none; public route, no bearer token is read.
+
+**Behavior**: `{rest}` is the path after `https://w3id.org/aruna/`:
+- `{document_id}`: a dataset, release or run, resolved as `GET /pid/{document_id}`.
+- `profile/{document_id}`: a Profile, resolved as `GET /profile/{document_id}`.
+- `data/{id}`: a content hash, global id or versioned ARN, redirected to `GET /resolve/{id}`.
+
+A browser (`Accept` ranks `text/html` above zero and above `application/ld+json`) is sent to the
+portal page of an active public document or Profile when the realm's federation settings name a
+portal; other clients get the RO-Crate.
+
+An id that provably names no metadata placement of this realm is a 404; a placement this node
+does not know yet, as for a legacy object id, is a retryable 503.
+
+That 503 carries the header `aruna-placement: unknown` only when no binding and no granted handle
+range covers the id; a 503 without it, as during startup or while the PID authority is
+unreachable, says nothing about the id."#,
+    params(("rest" = String, Path, description = "The w3id path after `https://w3id.org/aruna/`, for example `01JMETADATA0123456789ABCDE` or `profile/01JMETADATA0123456789ABCDE`")),
+    responses(
+        (status = 302, description = "Active public document or Profile; `Location` is its portal page for a browser, else its RO-Crate read route, and the answer varies by `Accept`"),
+        (status = 307, description = "A data id; `Location` is `/api/v1/resolve/{id}`"),
+        (status = 404, description = "Unknown shape, malformed id, or an identifier this realm does not resolve"),
+        (
+            status = 410,
+            description = "The identifier was withdrawn and stays withdrawn",
+            body = Object,
+            content_type = "application/json",
+            example = json!({
+                "pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
+                "status": "withdrawn"
+            })
+        ),
+        (status = 503, description = "The PID authority is unreachable, or the header `aruna-placement: unknown` marks an id no granted handle range covers; retryable")
+    ),
+    security(())
+)]
+async fn resolve_w3id(
+    State(state): State<Arc<ServerState>>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    // The raw path keeps an ARN key percent-encoded, as its canonical form requires.
+    let rest = uri.path().split_once("/w3id/").map_or("", |(_, rest)| rest);
+    if let Some(id) = rest.strip_prefix("data/") {
+        return data_redirect(id);
+    }
+    let (profile, id) = match rest.strip_prefix("profile/") {
+        Some(id) => (true, id),
+        None => (false, rest),
+    };
+    let Some(document_id) = landing_id(id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    landing(&state, &headers, profile, document_id).await
+}
+
+/// True when `Accept` ranks the `wanted` type above zero and above `other`, wildcards aside.
+pub(crate) fn ranks_above(headers: &axum::http::HeaderMap, wanted: &str, other: &str) -> bool {
+    let mut wanted_rank = 0.0_f32;
+    let mut other_rank = 0.0_f32;
+    let ranges = headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|range| range.trim().parse::<mime::Mime>().ok());
+    for range in ranges {
+        let quality = match range.get_param("q") {
+            Some(value) => match value.as_str().parse::<f32>() {
+                Ok(quality) if (0.0..=1.0).contains(&quality) => quality,
+                _ => continue,
+            },
+            None => 1.0,
+        };
+        let slot = match range.essence_str() {
+            essence if essence == wanted => &mut wanted_rank,
+            essence if essence == other => &mut other_rank,
+            _ => continue,
+        };
+        *slot = slot.max(quality);
+    }
+    wanted_rank > 0.0 && wanted_rank > other_rank
+}
+
 /// The lookup answer: found matches with whether some node did not answer, or an error.
 pub(crate) fn lookup_view(
     matches: Vec<IdentifierMatch>,
@@ -809,6 +603,206 @@ struct WithdrawPersistentRequest {
     reason: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "kebab-case")]
+#[schema(as = PersistentIdStateView)]
+enum PersistentStateView {
+    Requested,
+    Processing,
+    Active,
+    Failed,
+    AdminWithdrawn,
+    Tombstoned,
+    Unknown,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = PersistentIdFailureView)]
+struct PersistentFailureView {
+    message: String,
+    retryable: bool,
+    recorded_at_ms: u64,
+}
+
+/// An external identifier; Invenio ids carry the repository API root they belong to.
+#[derive(Debug, Serialize, ToSchema)]
+#[schema(as = SecondaryIdentifierView)]
+struct SecondaryView {
+    kind: SecondaryKindView,
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endpoint: Option<String>,
+    origin: OriginView,
+}
+
+/// A canonical ULID; `from_string` alone maps a first digit above 7 onto another id.
+fn landing_id(value: &str) -> Option<Ulid> {
+    match value.as_bytes().first() {
+        Some(b'0'..=b'7') => Ulid::from_string(value).ok(),
+        _ => None,
+    }
+}
+
+/// The landing of a document or Profile: its portal page for a browser, else its RO-Crate.
+async fn landing(
+    state: &Arc<ServerState>,
+    headers: &axum::http::HeaderMap,
+    profile: bool,
+    document_id: Ulid,
+) -> Response {
+    let page = match wants_page(headers) {
+        true => portal_page(state, profile, document_id).await,
+        false => None,
+    };
+    let mut response = match profile {
+        true => profile_landing(state, document_id, page).await,
+        false => document_landing(state, document_id, page).await,
+    };
+    response
+        .headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("accept"));
+    response
+}
+
+/// True when `Accept` ranks `text/html` above zero and above `application/ld+json`; wildcards
+/// name neither, so a client without a preference gets the RO-Crate.
+fn wants_page(headers: &axum::http::HeaderMap) -> bool {
+    ranks_above(headers, "text/html", "application/ld+json")
+}
+
+/// The portal page of a document or Profile, when the federation settings name a portal.
+async fn portal_page(state: &ServerState, profile: bool, document_id: Ulid) -> Option<String> {
+    let config = drive(
+        GetConfigOperation::new(state.get_realm_id()),
+        &state.get_ctx(),
+    )
+    .await
+    .ok()?;
+    let mut portal = config.federation?.portal_url;
+    if !portal.path().ends_with('/') {
+        portal.set_path(&format!("{}/", portal.path()));
+    }
+    let page = match profile {
+        true => format!("app/profiles/{document_id}"),
+        false => format!("app/datasets/{document_id}"),
+    };
+    portal.join(&page).ok().map(String::from)
+}
+
+/// The landing of a document PID; `page` replaces the RO-Crate target of an active public PID.
+async fn document_landing(
+    state: &Arc<ServerState>,
+    document_id: Ulid,
+    page: Option<String>,
+) -> Response {
+    let ctx = state.get_ctx();
+    let pid = MetadataRegistryRecord::graph_iri_for(document_id);
+    let request = PersistentIdRequest::Resolve { pid };
+    let resolved = pid_request(&ctx, state.get_realm_id(), document_id, request, None)
+        .await
+        .and_then(outcome_resolution);
+    if matches!(resolved, Ok(PersistentIdResolution::Redirect)) {
+        if let Some(page) = page {
+            return redirect(&page);
+        }
+        if let Some(holder) = choose_holder(
+            ctx.as_ref(),
+            state.get_node_id(),
+            document_id,
+            aruna_clock::unix_timestamp_millis(),
+        )
+        .await
+        {
+            let api = holder.urls.api.as_deref().unwrap_or_default();
+            return redirect(&rocrate_url(api, document_id));
+        }
+    }
+    landing_response(document_id, resolved)
+}
+
+/// The landing of a Profile PID; `page` replaces the RO-Crate target of an active public PID.
+async fn profile_landing(
+    state: &Arc<ServerState>,
+    document_id: Ulid,
+    page: Option<String>,
+) -> Response {
+    let pid = PersistentIdMapping::profile_pid(document_id);
+    let request = PersistentIdRequest::Resolve { pid };
+    let resolved = pid_request(
+        &state.get_ctx(),
+        state.get_realm_id(),
+        document_id,
+        request,
+        None,
+    )
+    .await
+    .and_then(outcome_resolution);
+    match (resolved, page) {
+        (Ok(PersistentIdResolution::Redirect), Some(page)) => redirect(&page),
+        (resolved, _) => landing_response(document_id, resolved),
+    }
+}
+
+/// A 307 to the data resolve route for a well-formed data id, which is re-serialized.
+fn data_redirect(id: &str) -> Response {
+    let Ok(parsed) = W3idIdentifier::parse(&format!("{ARUNA_DATA_PREFIX}{id}")) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let canonical = parsed.to_w3id();
+    let id = canonical
+        .strip_prefix(ARUNA_DATA_PREFIX)
+        .unwrap_or_default();
+    let mut response = redirect(&format!("/api/v1/resolve/{id}"));
+    *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+    response
+}
+
+/// The pinned RO-Crate read of `document_id` on a holder's published api base, which may
+/// already carry the `/api/v1` nest.
+fn rocrate_url(api: &str, document_id: Ulid) -> String {
+    let path = format!("/metadata/{document_id}/rocrate?here=true");
+    crate::routes::relay::relay_url(api, &path)
+}
+
+fn landing_response(
+    document_id: Ulid,
+    resolved: Result<PersistentIdResolution, MetadataApiError>,
+) -> Response {
+    match resolved {
+        Ok(PersistentIdResolution::Redirect) => redirect(&rocrate_location(document_id)),
+        Ok(PersistentIdResolution::Gone { pid }) => gone(&pid),
+        Ok(PersistentIdResolution::Missing) => StatusCode::NOT_FOUND.into_response(),
+        Ok(PersistentIdResolution::Unplaced) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [("aruna-placement", "unknown")],
+        )
+            .into_response(),
+        Err(MetadataApiError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn rocrate_location(document_id: Ulid) -> String {
+    format!("/api/v1/metadata/{document_id}/rocrate")
+}
+
+fn gone(pid: &str) -> Response {
+    (
+        StatusCode::GONE,
+        Json(serde_json::json!({ "pid": pid, "status": "withdrawn" })),
+    )
+        .into_response()
+}
+
+fn redirect(location: &str) -> Response {
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::FOUND;
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
 fn validated_withdrawal_reason(request: &WithdrawPersistentRequest) -> ServerResult<String> {
     let reason = request.reason.trim();
     if request.provider != "w3id"
@@ -821,87 +815,93 @@ fn validated_withdrawal_reason(request: &WithdrawPersistentRequest) -> ServerRes
     Ok(reason.to_string())
 }
 
-/// Exceptional admin-only withdrawal. Normal deletion uses the distinct
-/// tombstone transition; owners with only document WRITE cannot call this path.
-#[utoipa::path(
-    delete,
-    path = "/pid/{document_id}",
-    tag = "pid",
-    summary = "Withdraw a document's w3id persistent identifier",
-    description = r#"Exceptional administration route that terminally withdraws a document's w3id identifier.
-
-**Authentication**: unrestricted realm bearer token with WRITE on
-`/{realm}/admin/pids/{document_id}`; document WRITE alone is deliberately insufficient.
-
-**Behavior**
-- The authority stores `admin-withdrawn`, the actor and the reason, and writes a
-  `WithdrawPersistentId` metadata audit row in the same transaction.
-- Normal document deletion instead stores `tombstoned`.
-- The transition is terminal and idempotent.
-
-**Limits**
-- `provider` must be `w3id`.
-- `confirm_pid` must equal the stored PID value exactly.
-- `reason` is trimmed first and must then be 1 to 1024 bytes long and free of control characters."#,
-    params(("document_id" = String, Path, description = "Document ULID whose PID is withdrawn, for example 01JMETADATA0123456789ABCDE")),
-    request_body(
-        content = WithdrawPersistentRequest,
-        description = "Provider, the exact stored PID as confirmation, and a non-empty reason",
-        example = json!({
-            "provider": "w3id",
-            "confirm_pid": "https://w3id.org/aruna/01JMETADATA0123456789ABCDE",
-            "reason": "published in error"
-        })
-    ),
-    responses(
-        (status = 204, description = "The withdrawal is durable on the PID authority"),
-        (status = 400, description = "Malformed id, unsupported provider, wrong confirmation, or invalid reason", body = ErrorResponse),
-        (status = 403, description = "Caller lacks WRITE on the realm PID administration path", body = ErrorResponse),
-        (status = 404, description = "No identifier is registered for this document", body = ErrorResponse),
-        (status = 503, description = "The PID authority is unreachable; retryable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-async fn withdraw_pid(
-    State(state): State<Arc<ServerState>>,
-    UnrestrictedAuth(auth): UnrestrictedAuth,
-    Extension(bearer_token): Extension<Option<ValidatedBearer>>,
-    Path(document_id): Path<String>,
-    Json(request): Json<WithdrawPersistentRequest>,
-) -> ServerResult<StatusCode> {
-    let document_id = Ulid::from_string(&document_id).map_err(|_| ServerError::BadRequest)?;
-    let reason = validated_withdrawal_reason(&request)?;
-    let ctx = state.get_ctx();
-    ensure_permission(
-        &state,
-        &auth,
-        format!("/{}/admin/pids/{document_id}", state.get_realm_id()),
-        Permission::WRITE,
-    )
-    .await?;
-    let status = PersistentIdRequest::Status;
-    let existing = pid_request(&ctx, state.get_realm_id(), document_id, status, None)
-        .await
-        .and_then(outcome_status)
-        .map_err(ServerError::from)?
-        .ok_or(ServerError::NotFound)?;
-    if request.confirm_pid != existing.pid {
-        return Err(ServerError::BadRequest);
+async fn require_status_visibility(
+    state: &ServerState,
+    auth: Option<&AuthContext>,
+    mapping: Option<&PersistentIdMapping>,
+    record: Option<&MetadataRegistryRecord>,
+) -> ServerResult<()> {
+    let public = record
+        .map(|record| record.public)
+        .or_else(|| mapping.and_then(|mapping| mapping.public));
+    if public == Some(true) {
+        return Ok(());
     }
-    let request = PersistentIdRequest::Withdraw {
-        withdrawn_by: auth.user_id,
-        reason,
-        withdrawn_at_ms: unix_timestamp_millis(),
+    let Some(auth) = auth else {
+        return Err(ServerError::NotFound);
     };
-    let token = forwarded_auth_token(bearer_token)?;
-    let (mapping, _) = pid_request(&ctx, state.get_realm_id(), document_id, request, token)
-        .await
-        .and_then(outcome_mapping)
-        .map_err(ServerError::from)?;
-    if mapping.status != PersistentIdStatus::AdminWithdrawn {
-        return Err(ServerError::ServiceUnavailable);
+    let path = mapping
+        .and_then(|mapping| mapping.permission_path.clone())
+        .or_else(|| record.map(|record| record.permission_path.clone()))
+        .unwrap_or_else(|| format!("/{}/admin/pids/**", state.get_realm_id()));
+    ensure_permission(state, auth, path, Permission::READ).await
+}
+
+fn status_view(mapping: &PersistentIdMapping) -> PersistentView {
+    let state = match mapping.status {
+        PersistentIdStatus::Requested => PersistentStateView::Requested,
+        PersistentIdStatus::Processing => PersistentStateView::Processing,
+        PersistentIdStatus::Active => PersistentStateView::Active,
+        PersistentIdStatus::Failed => PersistentStateView::Failed,
+        PersistentIdStatus::AdminWithdrawn => PersistentStateView::AdminWithdrawn,
+        PersistentIdStatus::Tombstoned => PersistentStateView::Tombstoned,
+    };
+    PersistentView {
+        kind: match mapping.kind {
+            PersistentIdKind::Conceptual => "conceptual".to_string(),
+        },
+        provider: match mapping.provider {
+            PersistentIdProvider::W3id => "w3id".to_string(),
+        },
+        value: Some(mapping.pid.clone()),
+        state,
+        document_id: mapping.target.to_string(),
+        job_id: mapping.job_id.map(|job_id| job_id.to_string()),
+        failure: mapping.failure.as_ref().map(
+            |PersistentIdFailure {
+                 message,
+                 retryable,
+                 recorded_at_ms,
+             }| PersistentFailureView {
+                message: message.clone(),
+                retryable: *retryable,
+                recorded_at_ms: *recorded_at_ms,
+            },
+        ),
+        requested_at_ms: mapping.requested_at_ms,
+        minted_at_ms: mapping.minted_at_ms,
+        withdrawn_at_ms: mapping.withdrawn_at_ms,
+        secondary_identifiers: mapping
+            .secondary_identifiers
+            .iter()
+            .map(|identifier| SecondaryView {
+                kind: identifier.kind.into(),
+                value: identifier.value.clone(),
+                endpoint: identifier.endpoint.clone(),
+                origin: identifier.origin.into(),
+            })
+            .collect(),
     }
-    Ok(StatusCode::NO_CONTENT)
+}
+
+fn synthetic_status_view(
+    document_id: Ulid,
+    value: Option<String>,
+    state: PersistentStateView,
+) -> PersistentView {
+    PersistentView {
+        kind: "conceptual".to_string(),
+        provider: "w3id".to_string(),
+        value,
+        state,
+        document_id: document_id.to_string(),
+        job_id: None,
+        failure: None,
+        requested_at_ms: None,
+        minted_at_ms: None,
+        withdrawn_at_ms: None,
+        secondary_identifiers: Vec::new(),
+    }
 }
 
 /// Runs one PID request on the document's authority.
