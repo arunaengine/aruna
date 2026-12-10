@@ -44,29 +44,6 @@ pub struct AddUserInput {
     pub role_ids: HashSet<RoleId>,
 }
 
-/// The written document, whether admin events reached the outbox, and whether the user is a new
-/// member.
-type AddedMember = (GroupAuthorizationDocument, bool, bool);
-
-/// What the member addition waits for after the caller check.
-#[derive(Debug, PartialEq)]
-enum Step {
-    Check,
-    Write,
-    Announce,
-}
-
-/// Checks the caller, adds the member in a write transaction that reruns after a lost conflict,
-/// then wakes the outbox drain or announces the document, and notifies a new member.
-#[derive(Debug, PartialEq)]
-pub struct AddUserOperation {
-    input: AddUserInput,
-    step: Step,
-    added: Option<(GroupAuthorizationDocument, bool)>,
-    now_ms: u64,
-    ids: IdMint,
-}
-
 #[derive(Debug, Error, PartialEq)]
 pub enum AddUserError {
     #[error(transparent)]
@@ -112,6 +89,71 @@ impl From<IoError> for AddUserError {
             IoError::Aborted | IoError::Hung { .. } | IoError::Unfinished | IoError::Codec(_) => {
                 Self::NotFinished
             }
+        }
+    }
+}
+
+/// The written document, whether admin events reached the outbox, and whether the user is a new
+/// member.
+type AddedMember = (GroupAuthorizationDocument, bool, bool);
+
+/// Checks the caller, adds the member in a write transaction that reruns after a lost conflict,
+/// then wakes the outbox drain or announces the document, and notifies a new member.
+#[derive(Debug, PartialEq)]
+pub struct AddUserOperation {
+    input: AddUserInput,
+    step: Step,
+    added: Option<(GroupAuthorizationDocument, bool)>,
+    now_ms: u64,
+    ids: IdMint,
+}
+
+/// What the member addition waits for after the caller check.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Check,
+    Write,
+    Announce,
+}
+
+impl Operation for AddUserOperation {
+    type Output = GroupAuthorizationDocument;
+    type Error = AddUserError;
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+    }
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, AddUserError> {
+        if self.input.user_id.is_nil() {
+            return Err(AddUserError::InvalidUserId);
+        }
+        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
+            CheckPermissionsConfig {
+                auth_context: AuthContext::from(&self.input.actor),
+                path: format!(
+                    "/{}/g/{}/admin/users/{}",
+                    self.input.actor.realm_id, self.input.group_id, self.input.user_id
+                ),
+                required_permission: Permission::WRITE,
+            },
+        ))))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<GroupAuthorizationDocument>, AddUserError> {
+        match self.step {
+            Step::Check => {
+                if !result.child::<bool, AuthorizationError>()?? {
+                    return Err(AddUserError::Unauthorized);
+                }
+                Ok(self.change())
+            }
+            Step::Write => self.written(result),
+            Step::Announce => self.announced(result),
         }
     }
 }
@@ -220,58 +262,6 @@ impl AddUserOperation {
     }
 }
 
-impl Operation for AddUserOperation {
-    type Output = GroupAuthorizationDocument;
-    type Error = AddUserError;
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn first(&mut self) -> Result<Next<GroupAuthorizationDocument>, AddUserError> {
-        if self.input.user_id.is_nil() {
-            return Err(AddUserError::InvalidUserId);
-        }
-        Ok(Next::Call(IoCall::child(CheckPermissionsOperation::new(
-            CheckPermissionsConfig {
-                auth_context: AuthContext::from(&self.input.actor),
-                path: format!(
-                    "/{}/g/{}/admin/users/{}",
-                    self.input.actor.realm_id, self.input.group_id, self.input.user_id
-                ),
-                required_permission: Permission::WRITE,
-            },
-        ))))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<GroupAuthorizationDocument>, AddUserError> {
-        match self.step {
-            Step::Check => {
-                if !result.child::<bool, AuthorizationError>()?? {
-                    return Err(AddUserError::Unauthorized);
-                }
-                Ok(self.change())
-            }
-            Step::Write => self.written(result),
-            Step::Announce => self.announced(result),
-        }
-    }
-}
-
-/// What the member addition transaction waits for.
-#[derive(Debug, PartialEq)]
-enum Stage {
-    Read,
-    Write,
-    Delete,
-    Fence,
-    Marks,
-}
-
 /// Reads the group's documents, writes the assignments, takes the bucket fence, and marks the
 /// group's key epochs due when a DENY role is assigned, in one write transaction.
 #[derive(Debug, PartialEq)]
@@ -286,6 +276,79 @@ struct MemberAddition {
     marks: DueMarks,
     ids: IdMint,
     now_ms: u64,
+}
+
+/// What the member addition transaction waits for.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    Read,
+    Write,
+    Delete,
+    Fence,
+    Marks,
+}
+
+impl Operation for MemberAddition {
+    type Output = AddedMember;
+    type Error = AddUserError;
+
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+
+    fn stamp(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.marks.stamp(now_ms);
+    }
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn conflict_retries() -> u32 {
+        u32::from(super::CONFLICT_RETRIES)
+    }
+
+    fn first(&mut self) -> Result<Next<AddedMember>, AddUserError> {
+        let reads = crate::groups::member_reads(self.input.group_id, self.input.actor.realm_id);
+        Ok(Next::Call(reads))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<AddedMember>, AddUserError> {
+        match self.stage {
+            Stage::Read => {
+                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
+                self.emit_auth_write(auth_doc, reducer, realm_config)
+            }
+            Stage::Write if !self.deletes.is_empty() => {
+                result.done()?;
+                self.stage = Stage::Delete;
+                Ok(Next::Call(IoCall::Delete(std::mem::take(
+                    &mut self.deletes,
+                ))))
+            }
+            Stage::Write | Stage::Delete => {
+                result.done()?;
+                self.after_writes()
+            }
+            Stage::Fence => {
+                let IoResult::Values(values) = result else {
+                    return Err(AddUserError::NotFinished);
+                };
+                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
+                let rows: Vec<_> = keys.zip(values).collect();
+                if !self.fence.admits(&rows) {
+                    return Err(AddUserError::PlacementFenced);
+                }
+                self.after_fence()
+            }
+            Stage::Marks => match self.marks.next(result, true) {
+                Ok(Some(call)) => Ok(Next::Call(call)),
+                Ok(None) => self.finish(),
+                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
+            },
+        }
+    }
 }
 
 impl MemberAddition {
@@ -449,69 +512,6 @@ impl MemberAddition {
             .take()
             .map(Next::Done)
             .ok_or(AddUserError::NotFinished)
-    }
-}
-
-impl Operation for MemberAddition {
-    type Output = AddedMember;
-    type Error = AddUserError;
-
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-
-    fn stamp(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-        self.marks.stamp(now_ms);
-    }
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn conflict_retries() -> u32 {
-        u32::from(super::CONFLICT_RETRIES)
-    }
-
-    fn first(&mut self) -> Result<Next<AddedMember>, AddUserError> {
-        let reads = crate::groups::member_reads(self.input.group_id, self.input.actor.realm_id);
-        Ok(Next::Call(reads))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<AddedMember>, AddUserError> {
-        match self.stage {
-            Stage::Read => {
-                let [auth_doc, reducer, realm_config] = aruna_core::rows::values::<3>(result)?;
-                self.emit_auth_write(auth_doc, reducer, realm_config)
-            }
-            Stage::Write if !self.deletes.is_empty() => {
-                result.done()?;
-                self.stage = Stage::Delete;
-                Ok(Next::Call(IoCall::Delete(std::mem::take(
-                    &mut self.deletes,
-                ))))
-            }
-            Stage::Write | Stage::Delete => {
-                result.done()?;
-                self.after_writes()
-            }
-            Stage::Fence => {
-                let IoResult::Values(values) = result else {
-                    return Err(AddUserError::NotFinished);
-                };
-                let keys = self.fence.reads().into_iter().map(|(_, key)| key);
-                let rows: Vec<_> = keys.zip(values).collect();
-                if !self.fence.admits(&rows) {
-                    return Err(AddUserError::PlacementFenced);
-                }
-                self.after_fence()
-            }
-            Stage::Marks => match self.marks.next(result, true) {
-                Ok(Some(call)) => Ok(Next::Call(call)),
-                Ok(None) => self.finish(),
-                Err(error) => Err(StorageError::WriteError(error.to_string()).into()),
-            },
-        }
     }
 }
 
