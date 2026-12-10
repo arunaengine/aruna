@@ -26,6 +26,413 @@ const HANDLER_WARN_AFTER: Duration = Duration::from_secs(30);
 /// Handlers of distinct keys run at most this many at once; later deadlines wait their turn.
 const HANDLER_LIMIT: usize = 64;
 
+#[derive(Clone)]
+pub struct TaskHandle {
+    command_tx: mpsc::Sender<TaskCommand>,
+    admission_closed: Arc<AtomicBool>,
+    pulls: Arc<pulls::PullRegistry>,
+}
+
+impl TaskHandle {
+    /// Starts the scheduler on the current Tokio runtime. Production startup
+    /// uses this so a missing runtime is a concrete error instead of a handle
+    /// that only looks like it is running.
+    pub fn try_new() -> Result<Self, TaskSchedulerUnavailable> {
+        let (command_tx, command_rx) = mpsc::channel(TASK_COMMAND_BUFFER);
+        let admission_closed = Arc::new(AtomicBool::new(false));
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| TaskSchedulerUnavailable)?;
+        handle.spawn(run_scheduler(
+            command_rx,
+            command_tx.downgrade(),
+            admission_closed.clone(),
+        ));
+        Ok(Self {
+            command_tx,
+            admission_closed,
+            pulls: Arc::default(),
+        })
+    }
+
+    /// Test convenience for a running scheduler. A missing runtime is a
+    /// concrete panic, never a handle that only looks started; use
+    /// [`TaskHandle::try_new`] where the failure must be handled.
+    pub fn new() -> Self {
+        Self::try_new().expect("task scheduler requires an active Tokio runtime")
+    }
+
+    /// An explicitly inactive handle: no scheduler runs, so every effect
+    /// reports the scheduler as unavailable. Only tests of that behavior use
+    /// this mode; production constructs through [`TaskHandle::try_new`].
+    pub fn inactive() -> Self {
+        let (command_tx, _command_rx) = mpsc::channel(TASK_COMMAND_BUFFER);
+        Self {
+            command_tx,
+            admission_closed: Arc::new(AtomicBool::new(false)),
+            pulls: Arc::default(),
+        }
+    }
+
+    pub async fn set_inbound_handler(&self, handler: Arc<dyn InboundTaskHandler>) {
+        let (response, result) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::SetInboundHandler { handler, response })
+            .await
+            .is_ok()
+        {
+            let _ = result.await;
+        }
+    }
+
+    pub async fn clear_inbound_handler(&self) {
+        let (response, result) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::ClearInboundHandler { response })
+            .await
+            .is_ok()
+        {
+            let _ = result.await;
+        }
+    }
+
+    async fn dispatch_command<F>(&self, key: TaskKey, build: F) -> TaskEvent
+    where
+        F: FnOnce(TaskKey, oneshot::Sender<TaskEvent>) -> TaskCommand,
+    {
+        let command_key = key.clone();
+        let (response, result) = oneshot::channel();
+        if self.command_tx.send(build(key, response)).await.is_err() {
+            return scheduler_unavailable(command_key);
+        }
+
+        result
+            .await
+            .unwrap_or_else(|_| scheduler_unavailable(command_key))
+    }
+
+    async fn reset_timer(
+        &self,
+        key: TaskKey,
+        after: Duration,
+        (stamp, deadline): (Option<u64>, Option<Instant>),
+    ) -> TaskEvent {
+        self.dispatch_command(key, |key, response| TaskCommand::ResetTimer {
+            key,
+            after,
+            stamp,
+            deadline,
+            response,
+        })
+        .await
+    }
+
+    async fn shorten_timer(
+        &self,
+        key: TaskKey,
+        after: Duration,
+        (stamp, mode, plan): (Option<u64>, Shorten, Option<ShortenPlan>),
+    ) -> (TaskEvent, Option<ShortenPlan>) {
+        let command_key = key.clone();
+        let (response, result) = oneshot::channel();
+        let command = TaskCommand::ShortenTimer {
+            key,
+            after,
+            stamp,
+            mode,
+            plan,
+            response,
+        };
+        if self.command_tx.send(command).await.is_err() {
+            return (scheduler_unavailable(command_key), None);
+        }
+        (result.await).unwrap_or_else(|_| (scheduler_unavailable(command_key), None))
+    }
+
+    /// Moves the wake of `key` earlier as admission `stamp`; answers the admission whose wake
+    /// holds the key: `stamp` when the scheduler armed it, else the earlier wake it kept.
+    pub async fn shorten_owned(
+        &self,
+        key: TaskKey,
+        after: Duration,
+        stamp: u64,
+    ) -> (Event, Option<u64>) {
+        let (event, plan) = self
+            .shorten_timer(key, after, (Some(stamp), Shorten::Arm, None))
+            .await;
+        (Event::Task(event), plan.and_then(|plan| plan.holder))
+    }
+
+    /// Answers what [`TaskHandle::shorten_owned`] would, without arming or changing any wake; the
+    /// plan lets the arming after the row write keep this deadline.
+    pub async fn plan_shorten(
+        &self,
+        key: TaskKey,
+        after: Duration,
+        stamp: u64,
+    ) -> (Event, Option<ShortenPlan>) {
+        let (event, plan) = self
+            .shorten_timer(key, after, (Some(stamp), Shorten::Plan, None))
+            .await;
+        (Event::Task(event), plan)
+    }
+
+    /// Arms `plan` as admission `stamp` once its row is stored: an earlier wake that holds the
+    /// key now owns that row, so its firing deletes it.
+    pub async fn claim_shorten(
+        &self,
+        key: TaskKey,
+        plan: ShortenPlan,
+        stamp: u64,
+    ) -> (Event, Option<u64>) {
+        let planned = (Some(stamp), Shorten::Claim, Some(plan));
+        let (event, plan) = self.shorten_timer(key, Duration::ZERO, planned).await;
+        (Event::Task(event), plan.and_then(|plan| plan.holder))
+    }
+
+    /// Arms `plan` as admission `stamp` when its row could not be stored.
+    pub async fn arm_planned(
+        &self,
+        key: TaskKey,
+        plan: ShortenPlan,
+        stamp: u64,
+    ) -> (Event, Option<u64>) {
+        let planned = (Some(stamp), Shorten::Arm, Some(plan));
+        let (event, plan) = self.shorten_timer(key, Duration::ZERO, planned).await;
+        (Event::Task(event), plan.and_then(|plan| plan.holder))
+    }
+
+    /// Hands a timer change to the scheduler with the due time of the durable row it wrote, so
+    /// the firing it arms deletes only that row and never a newer one. A reset keeps `deadline`.
+    pub async fn send_stamped(
+        &self,
+        effect: TaskEffect,
+        stamp: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Event {
+        let event = match effect {
+            TaskEffect::ResetTimer { key, after } => {
+                self.reset_timer(key, after, (stamp, deadline)).await
+            }
+            TaskEffect::ShortenTimer { key, after } => {
+                self.shorten_timer(key, after, (stamp, Shorten::Arm, None))
+                    .await
+                    .0
+            }
+            other => return self.send_effect(Effect::Task(other)).await,
+        };
+        Event::Task(event)
+    }
+
+    pub async fn schedule_idle_timer(&self, key: TaskKey, after: Duration) -> TaskEvent {
+        self.dispatch_command(key, |key, response| TaskCommand::ScheduleIdleTimer {
+            key,
+            after,
+            response,
+        })
+        .await
+    }
+
+    async fn cancel_timer(&self, key: TaskKey) -> TaskEvent {
+        self.dispatch_command(key, |key, response| TaskCommand::CancelTimer {
+            key,
+            response,
+        })
+        .await
+    }
+
+    pub async fn abort_running_handlers(&self, key: TaskKey) -> TaskEvent {
+        self.dispatch_command(key, |key, response| TaskCommand::AbortRunningHandlers {
+            key,
+            response,
+        })
+        .await
+    }
+
+    /// Permanently stops new timer handlers without waiting for the scheduler.
+    pub fn close_admission(&self) {
+        self.admission_closed.store(true, Ordering::Release);
+    }
+
+    async fn stop_admission(&self) -> Option<usize> {
+        let (response, stopped) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::StopAdmission { response })
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        stopped.await.ok()
+    }
+
+    /// Stops admitting timer handlers, waits up to `drain`, then forces a stop
+    /// and observes the runs ending. Unfinished handlers stay owned for a
+    /// retried shutdown; durable timers retry next boot. The loop may still run.
+    pub async fn shutdown(&self, drain: Duration) -> TaskShutdownReport {
+        self.close_admission();
+        let Some(in_flight) = self.stop_admission().await else {
+            return TaskShutdownReport {
+                in_flight: 0,
+                aborted: 0,
+                scheduler_unavailable: true,
+            };
+        };
+        if in_flight == 0 {
+            return TaskShutdownReport {
+                in_flight: 0,
+                aborted: 0,
+                scheduler_unavailable: false,
+            };
+        }
+
+        let (response, drained) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::AwaitDrained { response })
+            .await
+            .is_err()
+        {
+            return TaskShutdownReport {
+                in_flight,
+                aborted: 0,
+                scheduler_unavailable: true,
+            };
+        }
+        match tokio::time::timeout(drain, drained).await {
+            Ok(Ok(())) => {
+                return TaskShutdownReport {
+                    in_flight,
+                    aborted: 0,
+                    scheduler_unavailable: false,
+                };
+            }
+            // The scheduler dropped the waiter without observing a drain.
+            Ok(Err(_)) => {
+                return TaskShutdownReport {
+                    in_flight,
+                    aborted: 0,
+                    scheduler_unavailable: true,
+                };
+            }
+            Err(_) => {}
+        }
+
+        let (response, aborted) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::AbortAllHandlers { response })
+            .await
+            .is_err()
+        {
+            return TaskShutdownReport {
+                in_flight,
+                aborted: 0,
+                scheduler_unavailable: true,
+            };
+        }
+        let aborted = match aborted.await {
+            Ok(aborted) => aborted,
+            Err(_) => {
+                return TaskShutdownReport {
+                    in_flight,
+                    aborted: 0,
+                    scheduler_unavailable: true,
+                };
+            }
+        };
+        if aborted == 0 {
+            // Everything finished between the deadline and the forced command;
+            // the drain condition already held and was observed.
+            return TaskShutdownReport {
+                in_flight,
+                aborted: 0,
+                scheduler_unavailable: false,
+            };
+        }
+        warn!(
+            aborted,
+            drain_ms = drain.as_millis(),
+            "Forced stop of timer handlers that outlived the shutdown drain deadline"
+        );
+
+        // Observe the forced stops through the scheduler's own accounting: the
+        // drain waiters fire only once every aborted task has actually ended.
+        let (response, settled) = oneshot::channel();
+        if self
+            .command_tx
+            .send(TaskCommand::AwaitDrained { response })
+            .await
+            .is_err()
+        {
+            return TaskShutdownReport {
+                in_flight,
+                aborted,
+                scheduler_unavailable: true,
+            };
+        }
+        let settle_timeout = drain.max(Duration::from_secs(5));
+        match tokio::time::timeout(settle_timeout, settled).await {
+            Ok(Ok(())) => TaskShutdownReport {
+                in_flight,
+                aborted,
+                scheduler_unavailable: false,
+            },
+            Ok(Err(_)) | Err(_) => TaskShutdownReport {
+                in_flight,
+                aborted,
+                scheduler_unavailable: true,
+            },
+        }
+    }
+}
+
+impl Default for TaskHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for TaskHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskHandle").finish()
+    }
+}
+
+#[async_trait]
+impl Handle for TaskHandle {
+    async fn send_effect(&self, effect: Effect) -> Event {
+        match effect {
+            Effect::Task(task_effect) => {
+                let event = match task_effect {
+                    TaskEffect::ResetTimer { key, after } => {
+                        self.reset_timer(key, after, (None, None)).await
+                    }
+                    TaskEffect::ShortenTimer { key, after } => {
+                        self.shorten_timer(key, after, (None, Shorten::Arm, None))
+                            .await
+                            .0
+                    }
+                    TaskEffect::ScheduleIdleTimer { key, after } => {
+                        self.schedule_idle_timer(key, after).await
+                    }
+                    TaskEffect::CancelTimer { key } => self.cancel_timer(key).await,
+                    TaskEffect::AbortRunningHandlers { key } => {
+                        self.abort_running_handlers(key).await
+                    }
+                    TaskEffect::Pull(effect) => TaskEvent::Pull(self.pulls.answer(effect)),
+                };
+                Event::Task(event)
+            }
+            _ => Event::Task(TaskEvent::Error {
+                key: None,
+                message: "invalid effect for task handle".to_string(),
+            }),
+        }
+    }
+}
+
 #[async_trait]
 pub trait InboundTaskHandler: Send + Sync {
     async fn handle_timer(&self, key: TaskKey);
@@ -37,12 +444,51 @@ pub trait InboundTaskHandler: Send + Sync {
     }
 }
 
-#[derive(Clone)]
-pub struct TaskHandle {
-    command_tx: mpsc::Sender<TaskCommand>,
-    admission_closed: Arc<AtomicBool>,
-    pulls: Arc<pulls::PullRegistry>,
+/// A shorten planned before its durable row is written, so arming it afterwards neither starts
+/// its delay again nor arms a second wake when the wake that held the key fired meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortenPlan {
+    /// The admission whose wake would hold the key: the planned one, or an earlier kept wake.
+    pub holder: Option<u64>,
+    deadline: Instant,
+    /// The wake that held the key when planned, by timer id, with the admission it fires as.
+    replaced: Option<(u64, Option<u64>)>,
 }
+
+/// Outcome of draining the scheduler's timer handlers on shutdown. This is the
+/// handler boundary only: the scheduler loop itself terminates when the last
+/// command sender drops, which every clone of the handle owns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TaskShutdownReport {
+    /// Handlers still running when admission stopped.
+    pub in_flight: usize,
+    /// Handlers force-stopped because they outlived the drain deadline. Their
+    /// completion stays owned by the scheduler, so this is not a drain.
+    pub aborted: usize,
+    /// The scheduler never accepted or never acknowledged a command, so no
+    /// handler lifecycle could be observed.
+    pub scheduler_unavailable: bool,
+}
+
+impl TaskShutdownReport {
+    /// True only when no handler had to be force-stopped and no
+    /// acknowledgement was lost.
+    pub fn drained(&self) -> bool {
+        self.aborted == 0 && !self.scheduler_unavailable
+    }
+}
+
+/// The task scheduler could not start because no Tokio runtime is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSchedulerUnavailable;
+
+impl std::fmt::Display for TaskSchedulerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("task scheduler requires an active Tokio runtime")
+    }
+}
+
+impl std::error::Error for TaskSchedulerUnavailable {}
 
 enum TaskCommand {
     SetInboundHandler {
@@ -116,37 +562,44 @@ enum Shorten {
     Claim,
 }
 
-/// A shorten planned before its durable row is written, so arming it afterwards neither starts
-/// its delay again nor arms a second wake when the wake that held the key fired meanwhile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShortenPlan {
-    /// The admission whose wake would hold the key: the planned one, or an earlier kept wake.
-    pub holder: Option<u64>,
-    deadline: Instant,
-    /// The wake that held the key when planned, by timer id, with the admission it fires as.
-    replaced: Option<(u64, Option<u64>)>,
+fn scheduler_unavailable(key: TaskKey) -> TaskEvent {
+    TaskEvent::Error {
+        key: Some(key),
+        message: "task scheduler unavailable".to_string(),
+    }
 }
 
-/// Outcome of draining the scheduler's timer handlers on shutdown. This is the
-/// handler boundary only: the scheduler loop itself terminates when the last
-/// command sender drops, which every clone of the handle owns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TaskShutdownReport {
-    /// Handlers still running when admission stopped.
-    pub in_flight: usize,
-    /// Handlers force-stopped because they outlived the drain deadline. Their
-    /// completion stays owned by the scheduler, so this is not a drain.
-    pub aborted: usize,
-    /// The scheduler never accepted or never acknowledged a command, so no
-    /// handler lifecycle could be observed.
-    pub scheduler_unavailable: bool,
-}
+async fn run_scheduler(
+    mut command_rx: mpsc::Receiver<TaskCommand>,
+    command_tx: mpsc::WeakSender<TaskCommand>,
+    admission_closed: Arc<AtomicBool>,
+) {
+    let mut state = SchedulerState::new(admission_closed);
 
-impl TaskShutdownReport {
-    /// True only when no handler had to be force-stopped and no
-    /// acknowledgement was lost.
-    pub fn drained(&self) -> bool {
-        self.aborted == 0 && !self.scheduler_unavailable
+    loop {
+        let now = Instant::now();
+        state.dispatch_due_timers(now, &command_tx);
+        state.warn_long_tasks(now);
+
+        match state.next_deadline() {
+            Some(deadline) => {
+                tokio::select! {
+                    maybe_command = command_rx.recv() => {
+                        let Some(command) = maybe_command else { break };
+                        // Relative durations anchor when the command is processed,
+                        // never at the loop iteration that started before the wait.
+                        state.handle_command(command, Instant::now(), &command_tx);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            None => {
+                let Some(command) = command_rx.recv().await else {
+                    break;
+                };
+                state.handle_command(command, Instant::now(), &command_tx);
+            }
+        }
     }
 }
 
@@ -164,34 +617,6 @@ struct SchedulerState {
     next_timer_id: u64,
     next_run_id: u64,
     handler_limit: usize,
-}
-
-struct TimerEntry {
-    id: u64,
-    deadline: Instant,
-    /// The durable row this timer was armed from, so its firing deletes only that row.
-    stamp: Option<u64>,
-}
-
-#[derive(Clone)]
-struct RunningTask {
-    id: Option<u64>,
-    key: TaskKey,
-    stamp: Option<u64>,
-    started_at: Instant,
-}
-
-struct RunningTaskEntry {
-    key: TaskKey,
-    started_at: Instant,
-    warn_at: Instant,
-    warned: bool,
-    /// Taken by a forced abort so the scheduler can observe the task ending
-    /// itself instead of handing completion to the caller.
-    task: Option<JoinHandle<()>>,
-    /// Cooperative stop for one key's run. The entry, its key exclusion, and
-    /// its drain accounting stay until the handler reports completion.
-    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl SchedulerState {
@@ -712,42 +1137,32 @@ impl SchedulerState {
     }
 }
 
-fn next_id(id: u64) -> u64 {
-    id.checked_add(1).unwrap_or(1)
+struct TimerEntry {
+    id: u64,
+    deadline: Instant,
+    /// The durable row this timer was armed from, so its firing deletes only that row.
+    stamp: Option<u64>,
 }
 
-async fn run_scheduler(
-    mut command_rx: mpsc::Receiver<TaskCommand>,
-    command_tx: mpsc::WeakSender<TaskCommand>,
-    admission_closed: Arc<AtomicBool>,
-) {
-    let mut state = SchedulerState::new(admission_closed);
+#[derive(Clone)]
+struct RunningTask {
+    id: Option<u64>,
+    key: TaskKey,
+    stamp: Option<u64>,
+    started_at: Instant,
+}
 
-    loop {
-        let now = Instant::now();
-        state.dispatch_due_timers(now, &command_tx);
-        state.warn_long_tasks(now);
-
-        match state.next_deadline() {
-            Some(deadline) => {
-                tokio::select! {
-                    maybe_command = command_rx.recv() => {
-                        let Some(command) = maybe_command else { break };
-                        // Relative durations anchor when the command is processed,
-                        // never at the loop iteration that started before the wait.
-                        state.handle_command(command, Instant::now(), &command_tx);
-                    }
-                    _ = tokio::time::sleep_until(deadline) => {}
-                }
-            }
-            None => {
-                let Some(command) = command_rx.recv().await else {
-                    break;
-                };
-                state.handle_command(command, Instant::now(), &command_tx);
-            }
-        }
-    }
+struct RunningTaskEntry {
+    key: TaskKey,
+    started_at: Instant,
+    warn_at: Instant,
+    warned: bool,
+    /// Taken by a forced abort so the scheduler can observe the task ending
+    /// itself instead of handing completion to the caller.
+    task: Option<JoinHandle<()>>,
+    /// Cooperative stop for one key's run. The entry, its key exclusion, and
+    /// its drain accounting stay until the handler reports completion.
+    cancel: Option<oneshot::Sender<()>>,
 }
 
 fn spawn_timer_handler(
@@ -801,423 +1216,8 @@ fn spawn_timer_handler(
     })
 }
 
-/// The task scheduler could not start because no Tokio runtime is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskSchedulerUnavailable;
-
-impl std::fmt::Display for TaskSchedulerUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("task scheduler requires an active Tokio runtime")
-    }
-}
-
-impl std::error::Error for TaskSchedulerUnavailable {}
-
-impl TaskHandle {
-    /// Starts the scheduler on the current Tokio runtime. Production startup
-    /// uses this so a missing runtime is a concrete error instead of a handle
-    /// that only looks like it is running.
-    pub fn try_new() -> Result<Self, TaskSchedulerUnavailable> {
-        let (command_tx, command_rx) = mpsc::channel(TASK_COMMAND_BUFFER);
-        let admission_closed = Arc::new(AtomicBool::new(false));
-        let handle = tokio::runtime::Handle::try_current().map_err(|_| TaskSchedulerUnavailable)?;
-        handle.spawn(run_scheduler(
-            command_rx,
-            command_tx.downgrade(),
-            admission_closed.clone(),
-        ));
-        Ok(Self {
-            command_tx,
-            admission_closed,
-            pulls: Arc::default(),
-        })
-    }
-
-    /// Test convenience for a running scheduler. A missing runtime is a
-    /// concrete panic, never a handle that only looks started; use
-    /// [`TaskHandle::try_new`] where the failure must be handled.
-    pub fn new() -> Self {
-        Self::try_new().expect("task scheduler requires an active Tokio runtime")
-    }
-
-    /// An explicitly inactive handle: no scheduler runs, so every effect
-    /// reports the scheduler as unavailable. Only tests of that behavior use
-    /// this mode; production constructs through [`TaskHandle::try_new`].
-    pub fn inactive() -> Self {
-        let (command_tx, _command_rx) = mpsc::channel(TASK_COMMAND_BUFFER);
-        Self {
-            command_tx,
-            admission_closed: Arc::new(AtomicBool::new(false)),
-            pulls: Arc::default(),
-        }
-    }
-
-    pub async fn set_inbound_handler(&self, handler: Arc<dyn InboundTaskHandler>) {
-        let (response, result) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::SetInboundHandler { handler, response })
-            .await
-            .is_ok()
-        {
-            let _ = result.await;
-        }
-    }
-
-    pub async fn clear_inbound_handler(&self) {
-        let (response, result) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::ClearInboundHandler { response })
-            .await
-            .is_ok()
-        {
-            let _ = result.await;
-        }
-    }
-
-    async fn dispatch_command<F>(&self, key: TaskKey, build: F) -> TaskEvent
-    where
-        F: FnOnce(TaskKey, oneshot::Sender<TaskEvent>) -> TaskCommand,
-    {
-        let command_key = key.clone();
-        let (response, result) = oneshot::channel();
-        if self.command_tx.send(build(key, response)).await.is_err() {
-            return scheduler_unavailable(command_key);
-        }
-
-        result
-            .await
-            .unwrap_or_else(|_| scheduler_unavailable(command_key))
-    }
-
-    async fn reset_timer(
-        &self,
-        key: TaskKey,
-        after: Duration,
-        (stamp, deadline): (Option<u64>, Option<Instant>),
-    ) -> TaskEvent {
-        self.dispatch_command(key, |key, response| TaskCommand::ResetTimer {
-            key,
-            after,
-            stamp,
-            deadline,
-            response,
-        })
-        .await
-    }
-
-    async fn shorten_timer(
-        &self,
-        key: TaskKey,
-        after: Duration,
-        (stamp, mode, plan): (Option<u64>, Shorten, Option<ShortenPlan>),
-    ) -> (TaskEvent, Option<ShortenPlan>) {
-        let command_key = key.clone();
-        let (response, result) = oneshot::channel();
-        let command = TaskCommand::ShortenTimer {
-            key,
-            after,
-            stamp,
-            mode,
-            plan,
-            response,
-        };
-        if self.command_tx.send(command).await.is_err() {
-            return (scheduler_unavailable(command_key), None);
-        }
-        (result.await).unwrap_or_else(|_| (scheduler_unavailable(command_key), None))
-    }
-
-    /// Moves the wake of `key` earlier as admission `stamp`; answers the admission whose wake
-    /// holds the key: `stamp` when the scheduler armed it, else the earlier wake it kept.
-    pub async fn shorten_owned(
-        &self,
-        key: TaskKey,
-        after: Duration,
-        stamp: u64,
-    ) -> (Event, Option<u64>) {
-        let (event, plan) = self
-            .shorten_timer(key, after, (Some(stamp), Shorten::Arm, None))
-            .await;
-        (Event::Task(event), plan.and_then(|plan| plan.holder))
-    }
-
-    /// Answers what [`TaskHandle::shorten_owned`] would, without arming or changing any wake; the
-    /// plan lets the arming after the row write keep this deadline.
-    pub async fn plan_shorten(
-        &self,
-        key: TaskKey,
-        after: Duration,
-        stamp: u64,
-    ) -> (Event, Option<ShortenPlan>) {
-        let (event, plan) = self
-            .shorten_timer(key, after, (Some(stamp), Shorten::Plan, None))
-            .await;
-        (Event::Task(event), plan)
-    }
-
-    /// Arms `plan` as admission `stamp` once its row is stored: an earlier wake that holds the
-    /// key now owns that row, so its firing deletes it.
-    pub async fn claim_shorten(
-        &self,
-        key: TaskKey,
-        plan: ShortenPlan,
-        stamp: u64,
-    ) -> (Event, Option<u64>) {
-        let planned = (Some(stamp), Shorten::Claim, Some(plan));
-        let (event, plan) = self.shorten_timer(key, Duration::ZERO, planned).await;
-        (Event::Task(event), plan.and_then(|plan| plan.holder))
-    }
-
-    /// Arms `plan` as admission `stamp` when its row could not be stored.
-    pub async fn arm_planned(
-        &self,
-        key: TaskKey,
-        plan: ShortenPlan,
-        stamp: u64,
-    ) -> (Event, Option<u64>) {
-        let planned = (Some(stamp), Shorten::Arm, Some(plan));
-        let (event, plan) = self.shorten_timer(key, Duration::ZERO, planned).await;
-        (Event::Task(event), plan.and_then(|plan| plan.holder))
-    }
-
-    /// Hands a timer change to the scheduler with the due time of the durable row it wrote, so
-    /// the firing it arms deletes only that row and never a newer one. A reset keeps `deadline`.
-    pub async fn send_stamped(
-        &self,
-        effect: TaskEffect,
-        stamp: Option<u64>,
-        deadline: Option<Instant>,
-    ) -> Event {
-        let event = match effect {
-            TaskEffect::ResetTimer { key, after } => {
-                self.reset_timer(key, after, (stamp, deadline)).await
-            }
-            TaskEffect::ShortenTimer { key, after } => {
-                self.shorten_timer(key, after, (stamp, Shorten::Arm, None))
-                    .await
-                    .0
-            }
-            other => return self.send_effect(Effect::Task(other)).await,
-        };
-        Event::Task(event)
-    }
-
-    pub async fn schedule_idle_timer(&self, key: TaskKey, after: Duration) -> TaskEvent {
-        self.dispatch_command(key, |key, response| TaskCommand::ScheduleIdleTimer {
-            key,
-            after,
-            response,
-        })
-        .await
-    }
-
-    async fn cancel_timer(&self, key: TaskKey) -> TaskEvent {
-        self.dispatch_command(key, |key, response| TaskCommand::CancelTimer {
-            key,
-            response,
-        })
-        .await
-    }
-
-    pub async fn abort_running_handlers(&self, key: TaskKey) -> TaskEvent {
-        self.dispatch_command(key, |key, response| TaskCommand::AbortRunningHandlers {
-            key,
-            response,
-        })
-        .await
-    }
-
-    /// Permanently stops new timer handlers without waiting for the scheduler.
-    pub fn close_admission(&self) {
-        self.admission_closed.store(true, Ordering::Release);
-    }
-
-    async fn stop_admission(&self) -> Option<usize> {
-        let (response, stopped) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::StopAdmission { response })
-            .await
-            .is_err()
-        {
-            return None;
-        }
-        stopped.await.ok()
-    }
-
-    /// Stops admitting timer handlers, waits up to `drain`, then forces a stop
-    /// and observes the runs ending. Unfinished handlers stay owned for a
-    /// retried shutdown; durable timers retry next boot. The loop may still run.
-    pub async fn shutdown(&self, drain: Duration) -> TaskShutdownReport {
-        self.close_admission();
-        let Some(in_flight) = self.stop_admission().await else {
-            return TaskShutdownReport {
-                in_flight: 0,
-                aborted: 0,
-                scheduler_unavailable: true,
-            };
-        };
-        if in_flight == 0 {
-            return TaskShutdownReport {
-                in_flight: 0,
-                aborted: 0,
-                scheduler_unavailable: false,
-            };
-        }
-
-        let (response, drained) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::AwaitDrained { response })
-            .await
-            .is_err()
-        {
-            return TaskShutdownReport {
-                in_flight,
-                aborted: 0,
-                scheduler_unavailable: true,
-            };
-        }
-        match tokio::time::timeout(drain, drained).await {
-            Ok(Ok(())) => {
-                return TaskShutdownReport {
-                    in_flight,
-                    aborted: 0,
-                    scheduler_unavailable: false,
-                };
-            }
-            // The scheduler dropped the waiter without observing a drain.
-            Ok(Err(_)) => {
-                return TaskShutdownReport {
-                    in_flight,
-                    aborted: 0,
-                    scheduler_unavailable: true,
-                };
-            }
-            Err(_) => {}
-        }
-
-        let (response, aborted) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::AbortAllHandlers { response })
-            .await
-            .is_err()
-        {
-            return TaskShutdownReport {
-                in_flight,
-                aborted: 0,
-                scheduler_unavailable: true,
-            };
-        }
-        let aborted = match aborted.await {
-            Ok(aborted) => aborted,
-            Err(_) => {
-                return TaskShutdownReport {
-                    in_flight,
-                    aborted: 0,
-                    scheduler_unavailable: true,
-                };
-            }
-        };
-        if aborted == 0 {
-            // Everything finished between the deadline and the forced command;
-            // the drain condition already held and was observed.
-            return TaskShutdownReport {
-                in_flight,
-                aborted: 0,
-                scheduler_unavailable: false,
-            };
-        }
-        warn!(
-            aborted,
-            drain_ms = drain.as_millis(),
-            "Forced stop of timer handlers that outlived the shutdown drain deadline"
-        );
-
-        // Observe the forced stops through the scheduler's own accounting: the
-        // drain waiters fire only once every aborted task has actually ended.
-        let (response, settled) = oneshot::channel();
-        if self
-            .command_tx
-            .send(TaskCommand::AwaitDrained { response })
-            .await
-            .is_err()
-        {
-            return TaskShutdownReport {
-                in_flight,
-                aborted,
-                scheduler_unavailable: true,
-            };
-        }
-        let settle_timeout = drain.max(Duration::from_secs(5));
-        match tokio::time::timeout(settle_timeout, settled).await {
-            Ok(Ok(())) => TaskShutdownReport {
-                in_flight,
-                aborted,
-                scheduler_unavailable: false,
-            },
-            Ok(Err(_)) | Err(_) => TaskShutdownReport {
-                in_flight,
-                aborted,
-                scheduler_unavailable: true,
-            },
-        }
-    }
-}
-
-fn scheduler_unavailable(key: TaskKey) -> TaskEvent {
-    TaskEvent::Error {
-        key: Some(key),
-        message: "task scheduler unavailable".to_string(),
-    }
-}
-
-impl Default for TaskHandle {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for TaskHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TaskHandle").finish()
-    }
-}
-
-#[async_trait]
-impl Handle for TaskHandle {
-    async fn send_effect(&self, effect: Effect) -> Event {
-        match effect {
-            Effect::Task(task_effect) => {
-                let event = match task_effect {
-                    TaskEffect::ResetTimer { key, after } => {
-                        self.reset_timer(key, after, (None, None)).await
-                    }
-                    TaskEffect::ShortenTimer { key, after } => {
-                        self.shorten_timer(key, after, (None, Shorten::Arm, None))
-                            .await
-                            .0
-                    }
-                    TaskEffect::ScheduleIdleTimer { key, after } => {
-                        self.schedule_idle_timer(key, after).await
-                    }
-                    TaskEffect::CancelTimer { key } => self.cancel_timer(key).await,
-                    TaskEffect::AbortRunningHandlers { key } => {
-                        self.abort_running_handlers(key).await
-                    }
-                    TaskEffect::Pull(effect) => TaskEvent::Pull(self.pulls.answer(effect)),
-                };
-                Event::Task(event)
-            }
-            _ => Event::Task(TaskEvent::Error {
-                key: None,
-                message: "invalid effect for task handle".to_string(),
-            }),
-        }
-    }
+fn next_id(id: u64) -> u64 {
+    id.checked_add(1).unwrap_or(1)
 }
 
 #[cfg(test)]
