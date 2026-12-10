@@ -38,6 +38,10 @@ use crate::task::{TaskEffect, TaskKey};
 use crate::types::{GroupId, Key, KeySpace, Value};
 use crate::user::id::UserId;
 
+// Matches irokle's 1024-topic wire batches; the worst-case data stream sends
+// three messages per topic, staying under the peer's 4096-message stream cap.
+pub const BATCH_TOPIC_LIMIT: usize = 1_024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DocumentTarget {
     Group {
@@ -144,450 +148,6 @@ pub enum DocumentTarget {
         part: crate::secret_registers::SecretPart,
         write_id: Ulid,
     },
-}
-
-/// A shard whose sync topic the local node is an authoritative holder of and whose co-holder membership
-/// is still being topped up. Keyed by realm ‖ strategy ‖ pad ‖ shard(be); one record per shard, not per
-/// document (every document in the shard rides the same topic).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingShardPlacement {
-    pub realm_id: RealmId,
-    pub placement: PlacementRef,
-    pub selected_peers: Vec<NodeId>,
-    pub updated_at: u64,
-    pub authoritative_node_id: NodeId,
-}
-
-/// One held shard document and revision. Deletes remain as tombstone rows matching lifecycle sidecars.
-/// Per-entry keys avoid a read-modify-write blob on the hot write path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardManifestEntry {
-    pub target: DocumentTarget,
-    pub revision: DocumentSyncRevision,
-}
-
-/// Authoritative shard inventory, topic digest, cursor, and provenance assembled from local state.
-/// It is fetched from a co-holder over shard ALPN and is never document-synchronized.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShardManifest {
-    pub placement: PlacementRef,
-    pub holder: NodeId,
-    pub entries: Vec<ShardManifestEntry>,
-    pub cursor: Vec<u8>,
-    pub digest: [u8; 32],
-    pub updated_at_ms: u64,
-}
-
-/// New-holder request: give me your paged manifest for this shard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShardTransportMessage {
-    ManifestRequest {
-        realm_id: RealmId,
-        placement: PlacementRef,
-    },
-}
-
-/// A digest of the entries that does not depend on their order.
-pub fn manifest_entry_digest(entries: &[ShardManifestEntry]) -> [u8; 32] {
-    let mut encoded_entries: Vec<Vec<u8>> = entries.iter().map(canonical_entry_bytes).collect();
-    encoded_entries.sort();
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(encoded_entries.len() as u64).to_be_bytes());
-    for encoded in encoded_entries {
-        hasher.update(&(encoded.len() as u64).to_be_bytes());
-        hasher.update(&encoded);
-    }
-    *hasher.finalize().as_bytes()
-}
-
-fn canonical_entry_bytes(entry: &ShardManifestEntry) -> Vec<u8> {
-    let target_key = crate::storage_entries::sync_revision_key(&entry.target);
-    let target_key = target_key.as_ref();
-    let mut bytes = Vec::with_capacity(4 + target_key.len() + 8 + 16 + 32 + 8);
-    bytes.extend_from_slice(&(target_key.len() as u32).to_be_bytes());
-    bytes.extend_from_slice(target_key);
-    bytes.extend_from_slice(&entry.revision.generation.to_be_bytes());
-    bytes.extend_from_slice(&entry.revision.event_id.to_bytes());
-    bytes.extend_from_slice(entry.revision.actor.as_bytes());
-    bytes.extend_from_slice(&entry.revision.updated_at_ms.to_be_bytes());
-    bytes
-}
-
-// Matches irokle's 1024-topic wire batches; the worst-case data stream sends
-// three messages per topic, staying under the peer's 4096-message stream cap.
-pub const BATCH_TOPIC_LIMIT: usize = 1_024;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentOutboxRecord {
-    pub outbox_id: Ulid,
-    pub node_id: NodeId,
-    pub target: DocumentTarget,
-    pub peers: Vec<NodeId>,
-    pub event: DocumentOutboxEvent,
-    /// Placement reference this record rides under: for `Upsert`/`Delete` the
-    /// envelope change's ref, for `AdminOperation` the target's resolved ref.
-    /// Does not affect the outbox FIFO key.
-    pub placement: PlacementRef,
-    /// Activation generation the write was admitted at, so a departing holder
-    /// drains exactly the finite set its closed fence bounds. `0` means the
-    /// writer took no fence and the row always counts toward the drain.
-    pub generation: u64,
-    pub updated_at: u64,
-    /// Whether the publisher may mint this document's sync topic genesis when it
-    /// is missing. Only the node that originated the document sets this; every
-    /// other publisher waits (retryable) for the origin's genesis to replicate.
-    pub allow_genesis: bool,
-    /// A fresh id eviction recovery writes into a row it re-emits, so the row never equals the
-    /// one an older drain read and finishes; `None` on a first write.
-    pub incarnation: Option<Ulid>,
-}
-
-impl DocumentOutboxRecord {
-    /// Stamps the generation the bucket's write fence admitted this row at.
-    pub fn fenced_at(mut self, generation: u64) -> Self {
-        self.generation = generation;
-        self
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DocumentOutboxEvent {
-    Upsert {
-        bytes: Vec<u8>,
-        change: DocumentChange,
-    },
-    AdminOperation {
-        event: Box<AdminDocumentEvent>,
-        /// Set only on a relayed record, where this node is not the origin and
-        /// forwards the origin's signature verbatim. `None` means the local node
-        /// is the origin and signs the envelope when it publishes.
-        origin_signature: Option<iroh::Signature>,
-    },
-    Delete {
-        change: DocumentChange,
-    },
-}
-
-/// The topics and admin origins whose later records in one publish batch wait behind an earlier
-/// record that retries, so none of them lands or syncs ahead of it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct HeldDomains {
-    topics: BTreeSet<irokle::TopicId>,
-    origins: BTreeSet<NodeId>,
-}
-
-impl HeldDomains {
-    /// Holds the topic and the admin origin of a record that retries.
-    pub fn hold(&mut self, topic: irokle::TopicId, origin: Option<NodeId>) {
-        self.topics.insert(topic);
-        self.origins.extend(origin);
-    }
-
-    /// Whether a record waits behind a held one; a waiting record holds both its domains too.
-    pub fn waits(&mut self, topic: irokle::TopicId, origin: Option<NodeId>) -> bool {
-        let waits = self.topics.contains(&topic)
-            || origin.is_some_and(|origin| self.origins.contains(&origin));
-        if waits {
-            self.hold(topic, origin);
-        }
-        waits
-    }
-}
-
-impl DocumentOutboxEvent {
-    /// Admin record originated by this node; the publisher signs the envelope.
-    pub fn admin(event: AdminDocumentEvent) -> Self {
-        Self::AdminOperation {
-            event: Box::new(event),
-            origin_signature: None,
-        }
-    }
-
-    /// Admin record accepted from another origin, kept exactly as signed.
-    pub fn relayed_admin(event: AdminDocumentEvent, origin_signature: iroh::Signature) -> Self {
-        Self::AdminOperation {
-            event: Box::new(event),
-            origin_signature: Some(origin_signature),
-        }
-    }
-}
-
-/// A payload recovered from a genesis tie-break, journalled until its replacement outbox row is
-/// durable. `event_id` is the evicted event's own id, so repeating the recovery rewrites one stable
-/// outbox row instead of adding a duplicate.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentEvictedDocument {
-    pub event_id: Ulid,
-    pub target: DocumentTarget,
-    pub event: DocumentOutboxEvent,
-    pub placement: PlacementRef,
-    pub allow_genesis: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct DocumentSyncRevision {
-    pub generation: u64,
-    pub event_id: Ulid,
-    pub actor: NodeId,
-    pub updated_at_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentChange {
-    pub base: Option<DocumentSyncRevision>,
-    pub current: DocumentSyncRevision,
-    pub kind: DocumentChangeKind,
-    pub placement: PlacementRef,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentSyncConflict {
-    pub target: DocumentTarget,
-    pub local_change: Option<DocumentChange>,
-    pub local_bytes: Option<Vec<u8>>,
-    pub incoming_change: DocumentChange,
-    pub incoming_bytes: Vec<u8>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DocumentChangeKind {
-    Upsert,
-    Delete,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DocumentApplyDecision {
-    Apply,
-    SkipStale,
-    SkipTombstoned,
-    Conflict,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DocumentSyncPublish {
-    Upsert {
-        event_id: Ulid,
-        target: DocumentTarget,
-        bytes: Vec<u8>,
-        change: DocumentChange,
-        allow_genesis: bool,
-    },
-    AdminOperation {
-        target: DocumentTarget,
-        event: Box<AdminDocumentEvent>,
-        placement: PlacementRef,
-        allow_genesis: bool,
-        /// `None` when the local node is the origin and signs at publish time.
-        origin_signature: Option<iroh::Signature>,
-    },
-    Delete {
-        event_id: Ulid,
-        target: DocumentTarget,
-        change: DocumentChange,
-        allow_genesis: bool,
-    },
-}
-
-/// One bounded causal batch of a document sync topic, read under its stored cursor. The new
-/// cursor is written, as `cursor_value` under `cursor_key`, only once the batch applied.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReconcileBatch {
-    /// The encoded cursor the batch starts from, where an overflow replay resumes.
-    pub start_value: ByteView,
-    pub cursor_key: ByteView,
-    pub cursor_value: ByteView,
-    /// Ops whose payload never decoded into an event.
-    pub rejections: Vec<crate::structs::sync_quarantine::SyncRejection>,
-    pub events: Vec<BatchEvent>,
-}
-
-/// One step of an overflow replay over a topic's stored events.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OverflowPage {
-    /// The topic no longer exists on this node.
-    TopicGone,
-    /// The replay reached the topic's applied cursor.
-    Finished,
-    Page {
-        /// The encoded position this page starts from.
-        at: ByteView,
-        /// The encoded position after this page.
-        next: ByteView,
-        events: Vec<(DocumentEvent, irokle::ActorId)>,
-    },
-}
-
-/// One event of a [`ReconcileBatch`] with its publishing actor and that actor's sequence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchEvent {
-    pub event: DocumentEvent,
-    pub actor: irokle::ActorId,
-    pub actor_seq: u64,
-    /// Whether the topic's shard publisher policy admits this actor at this sequence.
-    pub publisher_allowed: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DocumentReconcileResult {
-    pub targets: Vec<DocumentTarget>,
-    pub metadata_create_events: Vec<MetadataEventRecord>,
-    pub metadata_graph_tombstones: Vec<GraphLifecycleRecord>,
-}
-
-impl DocumentReconcileResult {
-    pub fn applied(&self) -> usize {
-        self.targets.len()
-    }
-}
-
-/// The follow-up of an [`AppliedSync`] the node drain runs next, in this order.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AppliedStep {
-    #[default]
-    Usage,
-    Interest,
-    Mail,
-    Metadata,
-}
-
-impl AppliedStep {
-    /// The follow-up after this one, `None` after the last.
-    pub fn after(self) -> Option<Self> {
-        match self {
-            Self::Usage => Some(Self::Interest),
-            Self::Interest => Some(Self::Mail),
-            Self::Mail => Some(Self::Metadata),
-            Self::Metadata => None,
-        }
-    }
-}
-
-/// A reconcile a shard pull applied, kept until the node drain ran its usage, watch, mail and
-/// metadata follow-ups. The id orders the rows and is the generation of the usage refresh.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AppliedSync {
-    pub id: Ulid,
-    pub node_id: NodeId,
-    /// The realm this node serves, when it runs a net transport.
-    pub realm_id: Option<RealmId>,
-    pub result: DocumentReconcileResult,
-    /// The drain stores each finished follow-up here, so a rerun after a restart goes on.
-    pub next: AppliedStep,
-}
-
-impl AppliedSync {
-    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
-    }
-}
-
-/// The row that queues `applied` for the node drain.
-pub fn applied_sync_entry(
-    applied: &AppliedSync,
-) -> Result<(KeySpace, Key, Value), ConversionError> {
-    let key = Key::from(applied.id.to_bytes().to_vec());
-    let value = Value::from(applied.to_bytes()?);
-    Ok((APPLIED_SYNC_KEYSPACE, key, value))
-}
-
-/// The counter row of the order `document_id`'s queued follow-ups were accepted in.
-pub fn order_counter_key(document_id: Ulid) -> Key {
-    Key::from(document_id.to_bytes().to_vec())
-}
-
-/// The entry of the follow-up batch queued `sequence`-th for `document_id`; it holds the id.
-pub fn order_entry_key(document_id: Ulid, sequence: u64) -> Key {
-    let mut key = document_id.to_bytes().to_vec();
-    key.extend_from_slice(&sequence.to_be_bytes());
-    Key::from(key)
-}
-
-/// Arms the node drain of applied reconciles to run now.
-pub fn schedule_applied_drain() -> Effect {
-    Effect::Task(TaskEffect::ResetTimer {
-        key: TaskKey::DrainAppliedSync,
-        after: Duration::ZERO,
-    })
-}
-
-impl DocumentSyncPublish {
-    pub fn target(&self) -> &DocumentTarget {
-        match self {
-            Self::Upsert { target, .. }
-            | Self::Delete { target, .. }
-            | Self::AdminOperation { target, .. } => target,
-        }
-    }
-
-    pub fn event_id(&self) -> Ulid {
-        match self {
-            Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
-            Self::AdminOperation { event, .. } => event.event_id,
-        }
-    }
-
-    pub fn allow_genesis(&self) -> bool {
-        match self {
-            Self::Upsert { allow_genesis, .. }
-            | Self::Delete { allow_genesis, .. }
-            | Self::AdminOperation { allow_genesis, .. } => *allow_genesis,
-        }
-    }
-}
-
-impl DocumentOutboxEvent {
-    pub fn kind(&self) -> &'static [u8] {
-        match self {
-            Self::Upsert { .. } => b"upsert",
-            Self::Delete { .. } => b"delete",
-            Self::AdminOperation { .. } => b"admin-operation",
-        }
-    }
-}
-
-pub fn compare_sync_revisions(
-    local: &DocumentSyncRevision,
-    remote: &DocumentSyncRevision,
-) -> Ordering {
-    local.cmp(remote)
-}
-
-pub fn sync_apply_decision(
-    local: Option<&DocumentChange>,
-    incoming: &DocumentChange,
-) -> DocumentApplyDecision {
-    let Some(local) = local else {
-        return DocumentApplyDecision::Apply;
-    };
-
-    if incoming.current == local.current {
-        return if incoming.kind == local.kind {
-            DocumentApplyDecision::Apply
-        } else {
-            DocumentApplyDecision::Conflict
-        };
-    }
-
-    if local.kind == DocumentChangeKind::Delete
-        && incoming.kind == DocumentChangeKind::Upsert
-        && incoming.base.as_ref() != Some(&local.current)
-    {
-        return DocumentApplyDecision::SkipTombstoned;
-    }
-
-    match incoming.current.generation.cmp(&local.current.generation) {
-        Ordering::Less => DocumentApplyDecision::SkipStale,
-        Ordering::Equal => DocumentApplyDecision::Conflict,
-        Ordering::Greater if incoming.base.as_ref() == Some(&local.current) => {
-            DocumentApplyDecision::Apply
-        }
-        Ordering::Greater => DocumentApplyDecision::Conflict,
-    }
 }
 
 impl DocumentTarget {
@@ -833,22 +393,348 @@ impl DocumentTarget {
     }
 }
 
-/// Derives a stable topic from realm, strategy, and shard without network-layer config lookup.
-/// Holder or epoch turnover does not change it; all shard-classed targets use this derivation.
-pub fn shard_topic_id(realm_id: RealmId, placement: &PlacementRef) -> irokle::TopicId {
-    let mut bytes = b"aruna-shard-topic-v1".to_vec();
-    bytes.extend_from_slice(realm_id.as_bytes());
-    bytes.extend_from_slice(&placement.strategy_id.to_bytes());
-    bytes.extend_from_slice(&PLACEMENT_EPOCH_PAD);
-    bytes.extend_from_slice(&placement.shard.to_be_bytes());
-    irokle::TopicId::hash(bytes)
+/// A shard whose sync topic the local node is an authoritative holder of and whose co-holder membership
+/// is still being topped up. Keyed by realm ‖ strategy ‖ pad ‖ shard(be); one record per shard, not per
+/// document (every document in the shard rides the same topic).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingShardPlacement {
+    pub realm_id: RealmId,
+    pub placement: PlacementRef,
+    pub selected_peers: Vec<NodeId>,
+    pub updated_at: u64,
+    pub authoritative_node_id: NodeId,
 }
 
-fn graph_lifecycle_topic(graph_iri: &str) -> Ulid {
-    let hash = blake3::hash(graph_iri.as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&hash.as_bytes()[..16]);
-    Ulid::from_bytes(bytes)
+/// One held shard document and revision. Deletes remain as tombstone rows matching lifecycle sidecars.
+/// Per-entry keys avoid a read-modify-write blob on the hot write path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardManifestEntry {
+    pub target: DocumentTarget,
+    pub revision: DocumentSyncRevision,
+}
+
+/// Authoritative shard inventory, topic digest, cursor, and provenance assembled from local state.
+/// It is fetched from a co-holder over shard ALPN and is never document-synchronized.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardManifest {
+    pub placement: PlacementRef,
+    pub holder: NodeId,
+    pub entries: Vec<ShardManifestEntry>,
+    pub cursor: Vec<u8>,
+    pub digest: [u8; 32],
+    pub updated_at_ms: u64,
+}
+
+/// New-holder request: give me your paged manifest for this shard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShardTransportMessage {
+    ManifestRequest {
+        realm_id: RealmId,
+        placement: PlacementRef,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentOutboxRecord {
+    pub outbox_id: Ulid,
+    pub node_id: NodeId,
+    pub target: DocumentTarget,
+    pub peers: Vec<NodeId>,
+    pub event: DocumentOutboxEvent,
+    /// Placement reference this record rides under: for `Upsert`/`Delete` the
+    /// envelope change's ref, for `AdminOperation` the target's resolved ref.
+    /// Does not affect the outbox FIFO key.
+    pub placement: PlacementRef,
+    /// Activation generation the write was admitted at, so a departing holder
+    /// drains exactly the finite set its closed fence bounds. `0` means the
+    /// writer took no fence and the row always counts toward the drain.
+    pub generation: u64,
+    pub updated_at: u64,
+    /// Whether the publisher may mint this document's sync topic genesis when it
+    /// is missing. Only the node that originated the document sets this; every
+    /// other publisher waits (retryable) for the origin's genesis to replicate.
+    pub allow_genesis: bool,
+    /// A fresh id eviction recovery writes into a row it re-emits, so the row never equals the
+    /// one an older drain read and finishes; `None` on a first write.
+    pub incarnation: Option<Ulid>,
+}
+
+impl DocumentOutboxRecord {
+    /// Stamps the generation the bucket's write fence admitted this row at.
+    pub fn fenced_at(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentOutboxEvent {
+    Upsert {
+        bytes: Vec<u8>,
+        change: DocumentChange,
+    },
+    AdminOperation {
+        event: Box<AdminDocumentEvent>,
+        /// Set only on a relayed record, where this node is not the origin and
+        /// forwards the origin's signature verbatim. `None` means the local node
+        /// is the origin and signs the envelope when it publishes.
+        origin_signature: Option<iroh::Signature>,
+    },
+    Delete {
+        change: DocumentChange,
+    },
+}
+
+impl DocumentOutboxEvent {
+    /// Admin record originated by this node; the publisher signs the envelope.
+    pub fn admin(event: AdminDocumentEvent) -> Self {
+        Self::AdminOperation {
+            event: Box::new(event),
+            origin_signature: None,
+        }
+    }
+
+    /// Admin record accepted from another origin, kept exactly as signed.
+    pub fn relayed_admin(event: AdminDocumentEvent, origin_signature: iroh::Signature) -> Self {
+        Self::AdminOperation {
+            event: Box::new(event),
+            origin_signature: Some(origin_signature),
+        }
+    }
+}
+
+impl DocumentOutboxEvent {
+    pub fn kind(&self) -> &'static [u8] {
+        match self {
+            Self::Upsert { .. } => b"upsert",
+            Self::Delete { .. } => b"delete",
+            Self::AdminOperation { .. } => b"admin-operation",
+        }
+    }
+}
+
+/// The topics and admin origins whose later records in one publish batch wait behind an earlier
+/// record that retries, so none of them lands or syncs ahead of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldDomains {
+    topics: BTreeSet<irokle::TopicId>,
+    origins: BTreeSet<NodeId>,
+}
+
+impl HeldDomains {
+    /// Holds the topic and the admin origin of a record that retries.
+    pub fn hold(&mut self, topic: irokle::TopicId, origin: Option<NodeId>) {
+        self.topics.insert(topic);
+        self.origins.extend(origin);
+    }
+
+    /// Whether a record waits behind a held one; a waiting record holds both its domains too.
+    pub fn waits(&mut self, topic: irokle::TopicId, origin: Option<NodeId>) -> bool {
+        let waits = self.topics.contains(&topic)
+            || origin.is_some_and(|origin| self.origins.contains(&origin));
+        if waits {
+            self.hold(topic, origin);
+        }
+        waits
+    }
+}
+
+/// A payload recovered from a genesis tie-break, journalled until its replacement outbox row is
+/// durable. `event_id` is the evicted event's own id, so repeating the recovery rewrites one stable
+/// outbox row instead of adding a duplicate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentEvictedDocument {
+    pub event_id: Ulid,
+    pub target: DocumentTarget,
+    pub event: DocumentOutboxEvent,
+    pub placement: PlacementRef,
+    pub allow_genesis: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DocumentSyncRevision {
+    pub generation: u64,
+    pub event_id: Ulid,
+    pub actor: NodeId,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentChange {
+    pub base: Option<DocumentSyncRevision>,
+    pub current: DocumentSyncRevision,
+    pub kind: DocumentChangeKind,
+    pub placement: PlacementRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentSyncConflict {
+    pub target: DocumentTarget,
+    pub local_change: Option<DocumentChange>,
+    pub local_bytes: Option<Vec<u8>>,
+    pub incoming_change: DocumentChange,
+    pub incoming_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DocumentChangeKind {
+    Upsert,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentApplyDecision {
+    Apply,
+    SkipStale,
+    SkipTombstoned,
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentSyncPublish {
+    Upsert {
+        event_id: Ulid,
+        target: DocumentTarget,
+        bytes: Vec<u8>,
+        change: DocumentChange,
+        allow_genesis: bool,
+    },
+    AdminOperation {
+        target: DocumentTarget,
+        event: Box<AdminDocumentEvent>,
+        placement: PlacementRef,
+        allow_genesis: bool,
+        /// `None` when the local node is the origin and signs at publish time.
+        origin_signature: Option<iroh::Signature>,
+    },
+    Delete {
+        event_id: Ulid,
+        target: DocumentTarget,
+        change: DocumentChange,
+        allow_genesis: bool,
+    },
+}
+
+impl DocumentSyncPublish {
+    pub fn target(&self) -> &DocumentTarget {
+        match self {
+            Self::Upsert { target, .. }
+            | Self::Delete { target, .. }
+            | Self::AdminOperation { target, .. } => target,
+        }
+    }
+
+    pub fn event_id(&self) -> Ulid {
+        match self {
+            Self::Upsert { event_id, .. } | Self::Delete { event_id, .. } => *event_id,
+            Self::AdminOperation { event, .. } => event.event_id,
+        }
+    }
+
+    pub fn allow_genesis(&self) -> bool {
+        match self {
+            Self::Upsert { allow_genesis, .. }
+            | Self::Delete { allow_genesis, .. }
+            | Self::AdminOperation { allow_genesis, .. } => *allow_genesis,
+        }
+    }
+}
+
+/// One bounded causal batch of a document sync topic, read under its stored cursor. The new
+/// cursor is written, as `cursor_value` under `cursor_key`, only once the batch applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileBatch {
+    /// The encoded cursor the batch starts from, where an overflow replay resumes.
+    pub start_value: ByteView,
+    pub cursor_key: ByteView,
+    pub cursor_value: ByteView,
+    /// Ops whose payload never decoded into an event.
+    pub rejections: Vec<crate::structs::sync_quarantine::SyncRejection>,
+    pub events: Vec<BatchEvent>,
+}
+
+/// One step of an overflow replay over a topic's stored events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverflowPage {
+    /// The topic no longer exists on this node.
+    TopicGone,
+    /// The replay reached the topic's applied cursor.
+    Finished,
+    Page {
+        /// The encoded position this page starts from.
+        at: ByteView,
+        /// The encoded position after this page.
+        next: ByteView,
+        events: Vec<(DocumentEvent, irokle::ActorId)>,
+    },
+}
+
+/// One event of a [`ReconcileBatch`] with its publishing actor and that actor's sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchEvent {
+    pub event: DocumentEvent,
+    pub actor: irokle::ActorId,
+    pub actor_seq: u64,
+    /// Whether the topic's shard publisher policy admits this actor at this sequence.
+    pub publisher_allowed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentReconcileResult {
+    pub targets: Vec<DocumentTarget>,
+    pub metadata_create_events: Vec<MetadataEventRecord>,
+    pub metadata_graph_tombstones: Vec<GraphLifecycleRecord>,
+}
+
+impl DocumentReconcileResult {
+    pub fn applied(&self) -> usize {
+        self.targets.len()
+    }
+}
+
+/// The follow-up of an [`AppliedSync`] the node drain runs next, in this order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AppliedStep {
+    #[default]
+    Usage,
+    Interest,
+    Mail,
+    Metadata,
+}
+
+impl AppliedStep {
+    /// The follow-up after this one, `None` after the last.
+    pub fn after(self) -> Option<Self> {
+        match self {
+            Self::Usage => Some(Self::Interest),
+            Self::Interest => Some(Self::Mail),
+            Self::Mail => Some(Self::Metadata),
+            Self::Metadata => None,
+        }
+    }
+}
+
+/// A reconcile a shard pull applied, kept until the node drain ran its usage, watch, mail and
+/// metadata follow-ups. The id orders the rows and is the generation of the usage refresh.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedSync {
+    pub id: Ulid,
+    pub node_id: NodeId,
+    /// The realm this node serves, when it runs a net transport.
+    pub realm_id: Option<RealmId>,
+    pub result: DocumentReconcileResult,
+    /// The drain stores each finished follow-up here, so a rerun after a restart goes on.
+    pub next: AppliedStep,
+}
+
+impl AppliedSync {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, irokle::Event)]
@@ -987,6 +873,120 @@ impl DocumentNetEvent {
             },
         }
     }
+}
+
+/// A digest of the entries that does not depend on their order.
+pub fn manifest_entry_digest(entries: &[ShardManifestEntry]) -> [u8; 32] {
+    let mut encoded_entries: Vec<Vec<u8>> = entries.iter().map(canonical_entry_bytes).collect();
+    encoded_entries.sort();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(encoded_entries.len() as u64).to_be_bytes());
+    for encoded in encoded_entries {
+        hasher.update(&(encoded.len() as u64).to_be_bytes());
+        hasher.update(&encoded);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// The row that queues `applied` for the node drain.
+pub fn applied_sync_entry(
+    applied: &AppliedSync,
+) -> Result<(KeySpace, Key, Value), ConversionError> {
+    let key = Key::from(applied.id.to_bytes().to_vec());
+    let value = Value::from(applied.to_bytes()?);
+    Ok((APPLIED_SYNC_KEYSPACE, key, value))
+}
+
+/// The counter row of the order `document_id`'s queued follow-ups were accepted in.
+pub fn order_counter_key(document_id: Ulid) -> Key {
+    Key::from(document_id.to_bytes().to_vec())
+}
+
+/// The entry of the follow-up batch queued `sequence`-th for `document_id`; it holds the id.
+pub fn order_entry_key(document_id: Ulid, sequence: u64) -> Key {
+    let mut key = document_id.to_bytes().to_vec();
+    key.extend_from_slice(&sequence.to_be_bytes());
+    Key::from(key)
+}
+
+/// Arms the node drain of applied reconciles to run now.
+pub fn schedule_applied_drain() -> Effect {
+    Effect::Task(TaskEffect::ResetTimer {
+        key: TaskKey::DrainAppliedSync,
+        after: Duration::ZERO,
+    })
+}
+
+pub fn compare_sync_revisions(
+    local: &DocumentSyncRevision,
+    remote: &DocumentSyncRevision,
+) -> Ordering {
+    local.cmp(remote)
+}
+
+pub fn sync_apply_decision(
+    local: Option<&DocumentChange>,
+    incoming: &DocumentChange,
+) -> DocumentApplyDecision {
+    let Some(local) = local else {
+        return DocumentApplyDecision::Apply;
+    };
+
+    if incoming.current == local.current {
+        return if incoming.kind == local.kind {
+            DocumentApplyDecision::Apply
+        } else {
+            DocumentApplyDecision::Conflict
+        };
+    }
+
+    if local.kind == DocumentChangeKind::Delete
+        && incoming.kind == DocumentChangeKind::Upsert
+        && incoming.base.as_ref() != Some(&local.current)
+    {
+        return DocumentApplyDecision::SkipTombstoned;
+    }
+
+    match incoming.current.generation.cmp(&local.current.generation) {
+        Ordering::Less => DocumentApplyDecision::SkipStale,
+        Ordering::Equal => DocumentApplyDecision::Conflict,
+        Ordering::Greater if incoming.base.as_ref() == Some(&local.current) => {
+            DocumentApplyDecision::Apply
+        }
+        Ordering::Greater => DocumentApplyDecision::Conflict,
+    }
+}
+
+/// Derives a stable topic from realm, strategy, and shard without network-layer config lookup.
+/// Holder or epoch turnover does not change it; all shard-classed targets use this derivation.
+pub fn shard_topic_id(realm_id: RealmId, placement: &PlacementRef) -> irokle::TopicId {
+    let mut bytes = b"aruna-shard-topic-v1".to_vec();
+    bytes.extend_from_slice(realm_id.as_bytes());
+    bytes.extend_from_slice(&placement.strategy_id.to_bytes());
+    bytes.extend_from_slice(&PLACEMENT_EPOCH_PAD);
+    bytes.extend_from_slice(&placement.shard.to_be_bytes());
+    irokle::TopicId::hash(bytes)
+}
+
+fn canonical_entry_bytes(entry: &ShardManifestEntry) -> Vec<u8> {
+    let target_key = crate::storage_entries::sync_revision_key(&entry.target);
+    let target_key = target_key.as_ref();
+    let mut bytes = Vec::with_capacity(4 + target_key.len() + 8 + 16 + 32 + 8);
+    bytes.extend_from_slice(&(target_key.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(target_key);
+    bytes.extend_from_slice(&entry.revision.generation.to_be_bytes());
+    bytes.extend_from_slice(&entry.revision.event_id.to_bytes());
+    bytes.extend_from_slice(entry.revision.actor.as_bytes());
+    bytes.extend_from_slice(&entry.revision.updated_at_ms.to_be_bytes());
+    bytes
+}
+
+fn graph_lifecycle_topic(graph_iri: &str) -> Ulid {
+    let hash = blake3::hash(graph_iri.as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    Ulid::from_bytes(bytes)
 }
 
 #[cfg(test)]
