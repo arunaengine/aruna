@@ -49,6 +49,26 @@ const MAX_PAGE_RANGES: usize = 64;
 /// Bytes of keys and prefixes after which a merged page visits no further range.
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// A caller and the expiry of its bearer, which bounds delegated reads on its behalf.
+pub type Caller<'a> = (&'a AuthContext, u64);
+
+/// A caller an operation keeps.
+type OwnedCaller = (AuthContext, u64);
+
+/// The sealed hidden position a page resumes at and the key bounds it stays inside.
+type PageStart = (Option<Vec<u8>>, Option<(String, Option<String>)>);
+
+type PageResult<O> = Result<ObjectPage<O>, PageError>;
+type PageTurn<O> = Result<Next<ObjectPage<O>>, PageError>;
+
+type CheckedPage<O> = VisiblePageOperation<MemberSource<O>, CheckedKeys<O>>;
+
+/// This node's own check of what another member lists for the caller.
+type Checks = (Arc<BucketAccess>, Ulid);
+
+type RemotePart<O> = (ObjectPage<O>, NodeId);
+type RemoteTurn<O> = Result<Next<RemotePart<O>>, PageError>;
+
 /// One listing request as the merge needs it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ListRequest {
@@ -108,15 +128,6 @@ impl PageNode {
     }
 }
 
-/// A caller and the expiry of its bearer, which bounds delegated reads on its behalf.
-pub type Caller<'a> = (&'a AuthContext, u64);
-
-/// A caller an operation keeps.
-type OwnedCaller = (AuthContext, u64);
-
-/// The sealed hidden position a page resumes at and the key bounds it stays inside.
-type PageStart = (Option<Vec<u8>>, Option<(String, Option<String>)>);
-
 #[derive(Debug, Error, PartialEq)]
 pub enum PageError {
     #[error("the cursor is not a next_cursor of this listing")]
@@ -165,8 +176,120 @@ impl From<RangeListError> for PageError {
     }
 }
 
-type PageResult<O> = Result<ObjectPage<O>, PageError>;
-type PageTurn<O> = Result<Next<ObjectPage<O>>, PageError>;
+/// One page of a bucket's objects on this node. With a caller, only what that caller may read
+/// shows.
+#[derive(Debug, PartialEq)]
+pub struct ObjectPageOperation<O> {
+    node: PageNode,
+    access: MemberAccess,
+    info: BucketInfo,
+    caller: Option<OwnedCaller>,
+    bucket_access: Option<Arc<BucketAccess>>,
+    request: ListRequest,
+    kind: PageKind,
+    object: PhantomData<O>,
+}
+
+/// What an [`ObjectPageOperation`] lists.
+#[derive(Debug, PartialEq)]
+enum PageKind {
+    /// Local for an ordinary bucket, merged across the key ranges of a distributed one.
+    Whole,
+    /// One range another member relays here.
+    Range {
+        start_after: Option<String>,
+        bounds: (String, Option<String>),
+    },
+}
+
+impl<O: PageObject> Operation for ObjectPageOperation<O> {
+    type Output = ObjectPage<O>;
+    type Error = PageError;
+
+    fn first(&mut self) -> PageTurn<O> {
+        let kind = std::mem::replace(&mut self.kind, PageKind::Whole);
+        let call = match (kind, self.info.distribution.clone()) {
+            (
+                PageKind::Range {
+                    start_after,
+                    bounds,
+                },
+                _,
+            ) => self.local(start_after, Some(bounds))?,
+            (PageKind::Whole, None) => self.local(None, None)?,
+            (PageKind::Whole, Some(binding)) => {
+                let merged = MergedPageOperation::<O>::new(
+                    self.node,
+                    self.access.clone(),
+                    (self.info.clone(), binding),
+                    self.caller.take(),
+                    self.request.clone(),
+                )
+                .with_access(self.bucket_access.take());
+                IoCall::child(merged)
+            }
+        };
+        Ok(Next::Call(call))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn<O> {
+        Ok(Next::Done(result.child::<ObjectPage<O>, PageError>()??))
+    }
+}
+
+impl<O: PageObject> ObjectPageOperation<O> {
+    pub fn new(
+        node: PageNode,
+        access: MemberAccess,
+        info: &BucketInfo,
+        caller: Option<Caller<'_>>,
+        request: ListRequest,
+    ) -> Self {
+        Self {
+            node,
+            access,
+            info: info.clone(),
+            caller: caller.map(|(auth, expiry)| (auth.clone(), expiry)),
+            bucket_access: None,
+            request,
+            kind: PageKind::Whole,
+            object: PhantomData,
+        }
+    }
+
+    /// Reuses an already-loaded caller bucket access instead of reading auth and policy rows again.
+    pub fn with_access(mut self, access: Arc<BucketAccess>) -> Self {
+        self.bucket_access = Some(access);
+        self
+    }
+
+    /// One page of the range `bounds` names, for a listing another member relays here.
+    pub fn for_range(
+        mut self,
+        start_after: Option<String>,
+        bounds: (String, Option<String>),
+    ) -> Self {
+        self.kind = PageKind::Range {
+            start_after,
+            bounds,
+        };
+        self
+    }
+
+    fn local(
+        &mut self,
+        start_after: Option<String>,
+        bounds: Option<(String, Option<String>)>,
+    ) -> Result<IoCall, PageError> {
+        let (token, hidden) = local_token(&self.request)?;
+        let group_id = self.info.group_id;
+        let input = list_input(&self.request, group_id, token, start_after);
+        let who = (group_id, self.caller.take());
+        let part = LocalPartOperation::<O>::new(self.node, who, input, (hidden, bounds))
+            .with_access(self.bucket_access.take());
+        Ok(IoCall::child(part))
+    }
+}
 
 /// Where a merged page continues: after a listed key or common prefix, at the first key of a
 /// range when a page visited its bound of ranges before any entry, or inside the range at
@@ -221,31 +344,6 @@ pub fn listing_path(
     }
 }
 
-/// The local listing position a cursor of an unmerged listing names.
-fn local_token(
-    request: &ListRequest,
-) -> Result<(Option<ListContinuationToken>, Option<Vec<u8>>), PageError> {
-    position_of(&request.bucket, request.cursor.as_deref())
-}
-
-/// Where a listing starts: after a key, or at the sealed hidden position its page opens.
-fn position_of(
-    bucket: &str,
-    cursor: Option<&str>,
-) -> Result<(Option<ListContinuationToken>, Option<Vec<u8>>), PageError> {
-    if let Some(cursor) = cursor.filter(|cursor| is_sealed(cursor)) {
-        let sealed = cursor::position_bytes(cursor).ok_or(PageError::Cursor)?;
-        return Ok((None, Some(sealed)));
-    }
-    match cursor.map(decode_resume).transpose()? {
-        Some(Resume::After { key, group }) => {
-            Ok((Some(resume_token(bucket, &key, group.as_deref())?), None))
-        }
-        Some(Resume::From(_) | Resume::Hidden { .. }) => Err(PageError::Cursor),
-        None => Ok((None, None)),
-    }
-}
-
 /// The cursor of a local listing that stopped after `token`.
 pub fn after_cursor(token: ListContinuationToken) -> Result<String, PageError> {
     let key = BlobHeadKey::from_bytes(&token.last_key)
@@ -253,504 +351,6 @@ pub fn after_cursor(token: ListContinuationToken) -> Result<String, PageError> {
         .key;
     let group = token.last_common_prefix;
     encode_resume(&Resume::After { key, group })
-}
-
-fn list_input(
-    request: &ListRequest,
-    group_id: Ulid,
-    token: Option<ListContinuationToken>,
-    start_after: Option<String>,
-) -> ListBucketInput {
-    ListBucketInput {
-        bucket: request.bucket.clone(),
-        group_id,
-        continuation_token: token,
-        max_keys: Some(request.limit),
-        prefix: request.prefix.clone().filter(|prefix| !prefix.is_empty()),
-        delimiter: (request.delimiter.clone()).filter(|delimiter| !delimiter.is_empty()),
-        start_after,
-    }
-}
-
-fn visible_failure<E: std::fmt::Display, L: std::fmt::Display>(
-    error: VisibleError<E, L>,
-) -> PageError {
-    match error {
-        VisibleError::List(error) => PageError::internal(error),
-        VisibleError::Shows(error) => PageError::internal(error),
-        VisibleError::Cursor => PageError::Internal("listing cursor not sealed".into()),
-        VisibleError::Unopened => PageError::Cursor,
-        VisibleError::Io(error) => PageError::internal(error),
-    }
-}
-
-fn shown_page<O, T>(page: VisiblePage<T>, map: impl Fn(T) -> O) -> PageResult<O> {
-    let next_cursor = match page.next {
-        Some(NextPage::After(token)) => Some(after_cursor(token)?),
-        Some(NextPage::Sealed(sealed)) => Some(sealed),
-        None => None,
-    };
-    Ok(ObjectPage {
-        objects: page.objects.into_iter().map(map).collect(),
-        prefixes: page.prefixes,
-        next_cursor,
-        ..ObjectPage::default()
-    })
-}
-
-/// The keys a caller's loaded rules allow.
-#[derive(Debug, PartialEq)]
-struct AccessKeys(Arc<BucketAccess>);
-
-impl ListingKeys for AccessKeys {
-    fn allows(&self, key: &str) -> bool {
-        self.0.allows(Some(key), &Permission::READ)
-    }
-
-    fn groups(&self, prefix: &str) -> bool {
-        self.allows(prefix)
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum LocalStep {
-    Access,
-    Listed,
-    Visible,
-}
-
-/// One page of a bucket's objects from this node's records, inside bounds when given. A caller
-/// sees only the keys and link targets it may read, and a prefix once an entry below it shows;
-/// a page that stopped among hidden entries carries a sealed cursor.
-#[derive(Debug, PartialEq)]
-struct LocalPartOperation<O> {
-    node: PageNode,
-    group_id: Ulid,
-    caller: Option<OwnedCaller>,
-    access: Option<Arc<BucketAccess>>,
-    input: Option<ListBucketInput>,
-    /// The sealed hidden position the page opens and resumes at.
-    hidden: Option<Vec<u8>>,
-    bounds: Option<(String, Option<String>)>,
-    step: LocalStep,
-    object: PhantomData<O>,
-}
-
-impl<O: PageObject> LocalPartOperation<O> {
-    fn new(
-        node: PageNode,
-        (group_id, caller): (Ulid, Option<OwnedCaller>),
-        input: ListBucketInput,
-        (hidden, bounds): PageStart,
-    ) -> Self {
-        Self {
-            node,
-            group_id,
-            caller,
-            access: None,
-            input: Some(input),
-            hidden,
-            bounds,
-            step: LocalStep::Listed,
-            object: PhantomData,
-        }
-    }
-
-    fn with_access(mut self, access: Option<Arc<BucketAccess>>) -> Self {
-        self.access = access;
-        self
-    }
-
-    fn input(&mut self) -> Result<ListBucketInput, IoError> {
-        self.input.take().ok_or(IoError::Unfinished)
-    }
-
-    fn list_all(&mut self) -> PageTurn<O> {
-        let list = ListBucketOperation::new(self.input()?);
-        let list = match self.bounds.take() {
-            Some((lower, upper)) => list.with_bounds(lower, upper),
-            None => list,
-        };
-        self.step = LocalStep::Listed;
-        Ok(Next::Call(IoCall::child(list)))
-    }
-
-    fn list_visible(&mut self, access: Arc<BucketAccess>) -> PageTurn<O> {
-        let (auth, expiry) = self.caller.take().ok_or(IoError::Unfinished)?;
-        let node = self.node;
-        // The bearer's expiry bounds a delegated HEAD of a target on another node.
-        let rule = LinkShows {
-            keys: AccessKeys(access),
-            caller: LinkCaller {
-                auth,
-                credential: (String::new(), self.group_id, expiry),
-            },
-            realm_id: node.realm_id,
-            node: LinkNode {
-                local: node.node_id,
-                ids: node.ids,
-            },
-        };
-        let source = RecordSource {
-            bounds: self.bounds.take(),
-        };
-        let mut page = VisiblePageOperation::new(source, rule, self.input()?, None);
-        if let Some(sealed) = self.hidden.take() {
-            page = page.opening(sealed);
-        }
-        self.step = LocalStep::Visible;
-        Ok(Next::Call(IoCall::child(page)))
-    }
-}
-
-impl<O: PageObject> Operation for LocalPartOperation<O> {
-    type Output = ObjectPage<O>;
-    type Error = PageError;
-
-    fn first(&mut self) -> PageTurn<O> {
-        let Some((auth, _)) = &self.caller else {
-            return self.list_all();
-        };
-        if let Some(access) = self.access.take() {
-            return self.list_visible(access);
-        }
-        let node = self.node;
-        let ids = (node.realm_id, self.group_id, node.node_id);
-        let bucket = &self.input.as_ref().ok_or(IoError::Unfinished)?.bucket;
-        let access = BucketAccessOperation::new(auth, ids, bucket);
-        self.step = LocalStep::Access;
-        Ok(Next::Call(IoCall::child(access)))
-    }
-
-    fn next(&mut self, result: IoResult) -> PageTurn<O> {
-        match self.step {
-            LocalStep::Access => {
-                let access = result.child::<BucketAccess, AuthorizeError>()?;
-                self.list_visible(Arc::new(access.map_err(PageError::internal)?))
-            }
-            LocalStep::Listed => {
-                let listed = result.child::<ListBucketResult, ListBucketError>()?;
-                let listed = listed.map_err(PageError::internal)?;
-                let next_cursor = listed.continuation_token.map(after_cursor).transpose()?;
-                Ok(Next::Done(ObjectPage {
-                    objects: listed.objects.iter().map(O::from).collect(),
-                    prefixes: listed.common_prefixes,
-                    next_cursor,
-                    ..ObjectPage::default()
-                }))
-            }
-            LocalStep::Visible => {
-                let page = result
-                    .child::<VisiblePage<ListedObject>, VisibleError<LinkError, ListBucketError>>(
-                    )?;
-                let page = page.map_err(visible_failure)?;
-                Ok(Next::Done(shown_page(page, |object| O::from(&object))?))
-            }
-        }
-    }
-}
-
-fn range_page_of<O: PageObject>(page: RangePage) -> ObjectPage<O> {
-    ObjectPage {
-        objects: page.objects.into_iter().map(O::from).collect(),
-        prefixes: page.prefixes,
-        next_cursor: page.next,
-        stale_ranges: page.stale_ranges,
-        unavailable_ranges: Vec::new(),
-    }
-}
-
-/// One range at one member, for a listing this node checks again.
-#[derive(Clone, Debug, PartialEq)]
-struct MemberCall {
-    local: (NodeId, RealmId),
-    target: RangeTarget,
-    access: MemberAccess,
-}
-
-/// The position after the last entry of a page in key order.
-fn last_entry<O: PageObject>(bucket: &str, page: &ObjectPage<O>) -> Option<ListContinuationToken> {
-    let objects = page.objects.iter().map(|object| (object.key(), false));
-    let groups = page.prefixes.iter().map(|group| (group.as_str(), true));
-    let (name, group) = objects.chain(groups).max()?;
-    Some(after_entry(bucket, name, group))
-}
-
-/// One page from one member as a listing source sees it. A member that hid its whole page goes
-/// on from its own sealed cursor.
-#[derive(Debug, PartialEq)]
-struct MemberPageOperation<O> {
-    member: MemberCall,
-    request: ListRequest,
-    position: Option<ListContinuationToken>,
-    object: PhantomData<O>,
-}
-
-impl<O: PageObject> MemberPageOperation<O> {
-    fn call(&self) -> IoCall {
-        let request = &self.request;
-        let query = RangeQuery {
-            bucket: request.bucket.clone(),
-            prefix: request.prefix.clone(),
-            delimiter: request.delimiter.clone(),
-            limit: request.limit,
-            cursor: request.cursor.clone(),
-        };
-        let member = self.member.clone();
-        IoCall::child(RangeListOperation::new(
-            member.local,
-            member.target,
-            query,
-            member.access,
-        ))
-    }
-}
-
-impl<O: PageObject> Operation for MemberPageOperation<O> {
-    type Output = Listed<O>;
-    type Error = PageError;
-
-    fn first(&mut self) -> Result<Next<Listed<O>>, PageError> {
-        if let Some(position) = self.position.take() {
-            self.request.cursor = Some(after_cursor(position)?);
-        }
-        Ok(Next::Call(self.call()))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Listed<O>>, PageError> {
-        let target = &self.member.target;
-        let unanswered = PageError::Unanswered {
-            range_id: target.range.range_id,
-            set_id: target.set_id,
-        };
-        let page = result.child::<Option<RangePage>, RangeListError>()??;
-        let page = range_page_of::<O>(page.ok_or(unanswered)?);
-        let shown = !page.objects.is_empty() || !page.prefixes.is_empty();
-        let bucket = &self.request.bucket;
-        let next = match page.next_cursor.clone() {
-            Some(next) if is_sealed(&next) && !shown => {
-                self.request.cursor = Some(next);
-                return Ok(Next::Call(self.call()));
-            }
-            Some(next) if is_sealed(&next) => last_entry(bucket, &page),
-            Some(next) => match decode_resume(&next)? {
-                Resume::After { key, group } => Some(resume_token(bucket, &key, group.as_deref())?),
-                Resume::From(_) | Resume::Hidden { .. } => return Err(PageError::Cursor),
-            },
-            None => None,
-        };
-        Ok(Next::Done(Listed {
-            objects: page.objects,
-            prefixes: page.prefixes,
-            next,
-        }))
-    }
-}
-
-/// One member as a source of the pages this node checks again.
-#[derive(Debug, PartialEq)]
-struct MemberSource<O> {
-    member: MemberCall,
-    object: PhantomData<O>,
-}
-
-impl<O: PageObject> ListSource for MemberSource<O> {
-    type Object = O;
-    type Error = PageError;
-
-    fn call(&self, input: &ListBucketInput) -> IoCall {
-        let request = ListRequest {
-            bucket: input.bucket.clone(),
-            prefix: input.prefix.clone(),
-            delimiter: input.delimiter.clone(),
-            cursor: None,
-            limit: (input.max_keys).unwrap_or(ListBucketOperation::DEFAULT_MAX_KEYS),
-            partial: false,
-        };
-        IoCall::child(MemberPageOperation::<O> {
-            member: self.member.clone(),
-            request,
-            position: input.continuation_token.clone(),
-            object: PhantomData,
-        })
-    }
-
-    fn take(&self, result: IoResult) -> Result<Listed<O>, ListFailure<PageError>> {
-        let page = result.child::<Listed<O>, PageError>()?;
-        page.map_err(ListFailure::Source)
-    }
-
-    fn key(object: &O) -> &str {
-        object.key()
-    }
-}
-
-/// Shows the keys this node's own rules allow the caller, whatever a member listed.
-#[derive(Debug, PartialEq)]
-struct CheckedKeys<O> {
-    keys: AccessKeys,
-    object: PhantomData<O>,
-}
-
-impl<O: PageObject> ShowRule for CheckedKeys<O> {
-    type Object = O;
-    type Error = IoError;
-
-    fn shows(&self, object: &O) -> Shown {
-        Shown::Decided(self.keys.allows(object.key()))
-    }
-
-    fn answered(&self, _: IoResult) -> Result<Result<bool, IoError>, IoError> {
-        Err(IoError::Unfinished)
-    }
-
-    fn groups(&self, prefix: &str) -> bool {
-        self.keys.groups(prefix)
-    }
-}
-
-type CheckedPage<O> = VisiblePageOperation<MemberSource<O>, CheckedKeys<O>>;
-
-/// This node's own check of what another member lists for the caller.
-type Checks = (Arc<BucketAccess>, Ulid);
-
-/// One range's page from the first of its holders that answers, with that holder; only a range
-/// nobody answers fails. With `checks`, this node checks the caller on each entry too.
-#[derive(Debug, PartialEq)]
-struct RemotePartOperation<O> {
-    node: PageNode,
-    access: MemberAccess,
-    set_id: Ulid,
-    range: KeyRange,
-    copy: bool,
-    holders: VecDeque<NodeId>,
-    checks: Option<Checks>,
-    request: ListRequest,
-    cursor: Option<String>,
-    asked: Option<NodeId>,
-    object: PhantomData<O>,
-}
-
-type RemotePart<O> = (ObjectPage<O>, NodeId);
-type RemoteTurn<O> = Result<Next<RemotePart<O>>, PageError>;
-
-impl<O: PageObject> RemotePartOperation<O> {
-    fn member(&self, node_id: NodeId) -> MemberCall {
-        MemberCall {
-            local: self.node.local(),
-            target: RangeTarget {
-                set_id: self.set_id,
-                node_id,
-                range: self.range.clone(),
-                copy: self.copy,
-            },
-            access: self.access.clone(),
-        }
-    }
-
-    fn checked_call(
-        &self,
-        node_id: NodeId,
-        (access, group_id): &Checks,
-    ) -> Result<IoCall, PageError> {
-        let (token, hidden) = position_of(&self.request.bucket, self.cursor.as_deref())?;
-        let input = list_input(&self.request, *group_id, token, None);
-        let source = MemberSource {
-            member: self.member(node_id),
-            object: PhantomData,
-        };
-        let rule = CheckedKeys {
-            keys: AccessKeys(access.clone()),
-            object: PhantomData,
-        };
-        let mut page: CheckedPage<O> = VisiblePageOperation::new(source, rule, input, None);
-        if let Some(sealed) = hidden {
-            page = page.opening(sealed);
-        }
-        Ok(IoCall::child(page))
-    }
-
-    fn ask_next(&mut self) -> RemoteTurn<O> {
-        let Some(node_id) = self.holders.pop_front() else {
-            return Err(PageError::Unanswered {
-                range_id: self.range.range_id,
-                set_id: self.set_id,
-            });
-        };
-        self.asked = Some(node_id);
-        let call = match &self.checks {
-            Some(checks) => self.checked_call(node_id, checks)?,
-            None => {
-                let request = &self.request;
-                let query = RangeQuery {
-                    bucket: request.bucket.clone(),
-                    prefix: request.prefix.clone(),
-                    delimiter: request.delimiter.clone(),
-                    limit: request.limit,
-                    cursor: self.cursor.clone(),
-                };
-                let member = self.member(node_id);
-                IoCall::child(RangeListOperation::new(
-                    member.local,
-                    member.target,
-                    query,
-                    member.access,
-                ))
-            }
-        };
-        Ok(Next::Call(call))
-    }
-}
-
-impl<O: PageObject> Operation for RemotePartOperation<O> {
-    type Output = RemotePart<O>;
-    type Error = PageError;
-
-    fn first(&mut self) -> RemoteTurn<O> {
-        self.ask_next()
-    }
-
-    fn next(&mut self, result: IoResult) -> RemoteTurn<O> {
-        let node_id = self.asked.ok_or(IoError::Unfinished)?;
-        if self.checks.is_some() {
-            let page = result.child::<VisiblePage<O>, VisibleError<IoError, PageError>>()?;
-            return match page {
-                Ok(page) => Ok(Next::Done((shown_page(page, |object| object)?, node_id))),
-                Err(VisibleError::List(PageError::Unanswered { .. })) => self.ask_next(),
-                Err(VisibleError::List(error)) => Err(error),
-                Err(VisibleError::Shows(error) | VisibleError::Io(error)) => Err(error.into()),
-                Err(VisibleError::Cursor) => {
-                    Err(PageError::Internal("listing cursor not sealed".into()))
-                }
-                Err(VisibleError::Unopened) => Err(PageError::Cursor),
-            };
-        }
-        match result.child::<Option<RangePage>, RangeListError>()?? {
-            Some(page) => Ok(Next::Done((range_page_of(page), node_id))),
-            None => self.ask_next(),
-        }
-    }
-}
-
-/// The range a merged page is working on.
-#[derive(Debug, PartialEq)]
-struct MergeRange {
-    range: KeyRange,
-    sub: ListRequest,
-    start: Option<(String, Option<String>)>,
-    resumed: Option<(NodeId, bool, String)>,
-    local: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum MergeStep {
-    Access,
-    View,
-    Fence,
-    Local,
-    /// The coordinator; on its fault this member's copy or another lists instead.
-    Primary(Option<String>),
-    Copy(bool),
 }
 
 /// One merged page over every range of a distributed bucket under the prefix.
@@ -778,6 +378,83 @@ struct MergedPageOperation<O> {
     skipped: bool,
     current: Option<MergeRange>,
     step: MergeStep,
+}
+
+/// The range a merged page is working on.
+#[derive(Debug, PartialEq)]
+struct MergeRange {
+    range: KeyRange,
+    sub: ListRequest,
+    start: Option<(String, Option<String>)>,
+    resumed: Option<(NodeId, bool, String)>,
+    local: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum MergeStep {
+    Access,
+    View,
+    Fence,
+    Local,
+    /// The coordinator; on its fault this member's copy or another lists instead.
+    Primary(Option<String>),
+    Copy(bool),
+}
+
+impl<O: PageObject> Operation for MergedPageOperation<O> {
+    type Output = ObjectPage<O>;
+    type Error = PageError;
+
+    /// A listing whose downloads this node authorizes has this node check every remote entry.
+    fn first(&mut self) -> PageTurn<O> {
+        let checked = matches!(self.access, MemberAccess::Delegated(_));
+        let Some((auth, _)) = self.caller.as_ref().filter(|_| checked) else {
+            return self.read_view();
+        };
+        if let Some(access) = self.bucket_access.clone() {
+            self.checks = Some((access, self.info.group_id));
+            return self.read_view();
+        }
+        let ids = (self.node.realm_id, self.info.group_id, self.node.node_id);
+        let access = BucketAccessOperation::new(auth, ids, &self.request.bucket);
+        self.step = MergeStep::Access;
+        Ok(Next::Call(IoCall::child(access)))
+    }
+
+    fn next(&mut self, result: IoResult) -> PageTurn<O> {
+        match std::mem::replace(&mut self.step, MergeStep::Local) {
+            MergeStep::Access => {
+                let access = result.child::<BucketAccess, AuthorizeError>()?;
+                let access = access.map_err(PageError::internal)?;
+                self.checks = Some((Arc::new(access), self.info.group_id));
+                self.read_view()
+            }
+            MergeStep::View => {
+                self.view = Some(result.child::<DistributionView, GuardError>()??);
+                self.step = MergeStep::Fence;
+                Ok(Next::Call(IoCall::child(local_fence(self.binding.set_id))))
+            }
+            MergeStep::Fence => {
+                self.fence = Some(result.child::<LocalFence, GuardError>()??);
+                self.plan()
+            }
+            MergeStep::Local => {
+                let part = result.child::<ObjectPage<O>, PageError>()??;
+                // Listing here instead of the coordinator lists this member's copy.
+                let current = self.current()?;
+                let copy = (current.resumed.as_ref()).map_or(!current.local, |(_, copy, _)| *copy);
+                self.apply(part, self.node.node_id, copy)
+            }
+            MergeStep::Primary(cursor) => match result.child::<RemotePart<O>, PageError>()? {
+                Ok((part, lister)) => self.apply(part, lister, false),
+                Err(error) => self.coordinator_failed(error, cursor),
+            },
+            MergeStep::Copy(copy) => match result.child::<RemotePart<O>, PageError>()? {
+                Ok((part, lister)) => self.apply(part, lister, copy),
+                Err(error) => self.range_failed(error),
+            },
+        }
+    }
 }
 
 impl<O: PageObject> MergedPageOperation<O> {
@@ -1072,175 +749,498 @@ impl<O: PageObject> MergedPageOperation<O> {
     }
 }
 
-impl<O: PageObject> Operation for MergedPageOperation<O> {
+/// One page of a bucket's objects from this node's records, inside bounds when given. A caller
+/// sees only the keys and link targets it may read, and a prefix once an entry below it shows;
+/// a page that stopped among hidden entries carries a sealed cursor.
+#[derive(Debug, PartialEq)]
+struct LocalPartOperation<O> {
+    node: PageNode,
+    group_id: Ulid,
+    caller: Option<OwnedCaller>,
+    access: Option<Arc<BucketAccess>>,
+    input: Option<ListBucketInput>,
+    /// The sealed hidden position the page opens and resumes at.
+    hidden: Option<Vec<u8>>,
+    bounds: Option<(String, Option<String>)>,
+    step: LocalStep,
+    object: PhantomData<O>,
+}
+
+#[derive(Debug, PartialEq)]
+enum LocalStep {
+    Access,
+    Listed,
+    Visible,
+}
+
+impl<O: PageObject> Operation for LocalPartOperation<O> {
     type Output = ObjectPage<O>;
     type Error = PageError;
 
-    /// A listing whose downloads this node authorizes has this node check every remote entry.
     fn first(&mut self) -> PageTurn<O> {
-        let checked = matches!(self.access, MemberAccess::Delegated(_));
-        let Some((auth, _)) = self.caller.as_ref().filter(|_| checked) else {
-            return self.read_view();
+        let Some((auth, _)) = &self.caller else {
+            return self.list_all();
         };
-        if let Some(access) = self.bucket_access.clone() {
-            self.checks = Some((access, self.info.group_id));
-            return self.read_view();
+        if let Some(access) = self.access.take() {
+            return self.list_visible(access);
         }
-        let ids = (self.node.realm_id, self.info.group_id, self.node.node_id);
-        let access = BucketAccessOperation::new(auth, ids, &self.request.bucket);
-        self.step = MergeStep::Access;
+        let node = self.node;
+        let ids = (node.realm_id, self.group_id, node.node_id);
+        let bucket = &self.input.as_ref().ok_or(IoError::Unfinished)?.bucket;
+        let access = BucketAccessOperation::new(auth, ids, bucket);
+        self.step = LocalStep::Access;
         Ok(Next::Call(IoCall::child(access)))
     }
 
     fn next(&mut self, result: IoResult) -> PageTurn<O> {
-        match std::mem::replace(&mut self.step, MergeStep::Local) {
-            MergeStep::Access => {
+        match self.step {
+            LocalStep::Access => {
                 let access = result.child::<BucketAccess, AuthorizeError>()?;
-                let access = access.map_err(PageError::internal)?;
-                self.checks = Some((Arc::new(access), self.info.group_id));
-                self.read_view()
+                self.list_visible(Arc::new(access.map_err(PageError::internal)?))
             }
-            MergeStep::View => {
-                self.view = Some(result.child::<DistributionView, GuardError>()??);
-                self.step = MergeStep::Fence;
-                Ok(Next::Call(IoCall::child(local_fence(self.binding.set_id))))
+            LocalStep::Listed => {
+                let listed = result.child::<ListBucketResult, ListBucketError>()?;
+                let listed = listed.map_err(PageError::internal)?;
+                let next_cursor = listed.continuation_token.map(after_cursor).transpose()?;
+                Ok(Next::Done(ObjectPage {
+                    objects: listed.objects.iter().map(O::from).collect(),
+                    prefixes: listed.common_prefixes,
+                    next_cursor,
+                    ..ObjectPage::default()
+                }))
             }
-            MergeStep::Fence => {
-                self.fence = Some(result.child::<LocalFence, GuardError>()??);
-                self.plan()
+            LocalStep::Visible => {
+                let page = result
+                    .child::<VisiblePage<ListedObject>, VisibleError<LinkError, ListBucketError>>(
+                    )?;
+                let page = page.map_err(visible_failure)?;
+                Ok(Next::Done(shown_page(page, |object| O::from(&object))?))
             }
-            MergeStep::Local => {
-                let part = result.child::<ObjectPage<O>, PageError>()??;
-                // Listing here instead of the coordinator lists this member's copy.
-                let current = self.current()?;
-                let copy = (current.resumed.as_ref()).map_or(!current.local, |(_, copy, _)| *copy);
-                self.apply(part, self.node.node_id, copy)
-            }
-            MergeStep::Primary(cursor) => match result.child::<RemotePart<O>, PageError>()? {
-                Ok((part, lister)) => self.apply(part, lister, false),
-                Err(error) => self.coordinator_failed(error, cursor),
-            },
-            MergeStep::Copy(copy) => match result.child::<RemotePart<O>, PageError>()? {
-                Ok((part, lister)) => self.apply(part, lister, copy),
-                Err(error) => self.range_failed(error),
-            },
         }
     }
 }
 
-/// What an [`ObjectPageOperation`] lists.
-#[derive(Debug, PartialEq)]
-enum PageKind {
-    /// Local for an ordinary bucket, merged across the key ranges of a distributed one.
-    Whole,
-    /// One range another member relays here.
-    Range {
-        start_after: Option<String>,
-        bounds: (String, Option<String>),
-    },
-}
-
-/// One page of a bucket's objects on this node. With a caller, only what that caller may read
-/// shows.
-#[derive(Debug, PartialEq)]
-pub struct ObjectPageOperation<O> {
-    node: PageNode,
-    access: MemberAccess,
-    info: BucketInfo,
-    caller: Option<OwnedCaller>,
-    bucket_access: Option<Arc<BucketAccess>>,
-    request: ListRequest,
-    kind: PageKind,
-    object: PhantomData<O>,
-}
-
-impl<O: PageObject> ObjectPageOperation<O> {
-    pub fn new(
+impl<O: PageObject> LocalPartOperation<O> {
+    fn new(
         node: PageNode,
-        access: MemberAccess,
-        info: &BucketInfo,
-        caller: Option<Caller<'_>>,
-        request: ListRequest,
+        (group_id, caller): (Ulid, Option<OwnedCaller>),
+        input: ListBucketInput,
+        (hidden, bounds): PageStart,
     ) -> Self {
         Self {
             node,
-            access,
-            info: info.clone(),
-            caller: caller.map(|(auth, expiry)| (auth.clone(), expiry)),
-            bucket_access: None,
-            request,
-            kind: PageKind::Whole,
+            group_id,
+            caller,
+            access: None,
+            input: Some(input),
+            hidden,
+            bounds,
+            step: LocalStep::Listed,
             object: PhantomData,
         }
     }
 
-    /// Reuses an already-loaded caller bucket access instead of reading auth and policy rows again.
-    pub fn with_access(mut self, access: Arc<BucketAccess>) -> Self {
-        self.bucket_access = Some(access);
+    fn with_access(mut self, access: Option<Arc<BucketAccess>>) -> Self {
+        self.access = access;
         self
     }
 
-    /// One page of the range `bounds` names, for a listing another member relays here.
-    pub fn for_range(
-        mut self,
-        start_after: Option<String>,
-        bounds: (String, Option<String>),
-    ) -> Self {
-        self.kind = PageKind::Range {
-            start_after,
-            bounds,
+    fn input(&mut self) -> Result<ListBucketInput, IoError> {
+        self.input.take().ok_or(IoError::Unfinished)
+    }
+
+    fn list_all(&mut self) -> PageTurn<O> {
+        let list = ListBucketOperation::new(self.input()?);
+        let list = match self.bounds.take() {
+            Some((lower, upper)) => list.with_bounds(lower, upper),
+            None => list,
         };
-        self
+        self.step = LocalStep::Listed;
+        Ok(Next::Call(IoCall::child(list)))
     }
 
-    fn local(
-        &mut self,
-        start_after: Option<String>,
-        bounds: Option<(String, Option<String>)>,
-    ) -> Result<IoCall, PageError> {
-        let (token, hidden) = local_token(&self.request)?;
-        let group_id = self.info.group_id;
-        let input = list_input(&self.request, group_id, token, start_after);
-        let who = (group_id, self.caller.take());
-        let part = LocalPartOperation::<O>::new(self.node, who, input, (hidden, bounds))
-            .with_access(self.bucket_access.take());
-        Ok(IoCall::child(part))
+    fn list_visible(&mut self, access: Arc<BucketAccess>) -> PageTurn<O> {
+        let (auth, expiry) = self.caller.take().ok_or(IoError::Unfinished)?;
+        let node = self.node;
+        // The bearer's expiry bounds a delegated HEAD of a target on another node.
+        let rule = LinkShows {
+            keys: AccessKeys(access),
+            caller: LinkCaller {
+                auth,
+                credential: (String::new(), self.group_id, expiry),
+            },
+            realm_id: node.realm_id,
+            node: LinkNode {
+                local: node.node_id,
+                ids: node.ids,
+            },
+        };
+        let source = RecordSource {
+            bounds: self.bounds.take(),
+        };
+        let mut page = VisiblePageOperation::new(source, rule, self.input()?, None);
+        if let Some(sealed) = self.hidden.take() {
+            page = page.opening(sealed);
+        }
+        self.step = LocalStep::Visible;
+        Ok(Next::Call(IoCall::child(page)))
     }
 }
 
-impl<O: PageObject> Operation for ObjectPageOperation<O> {
-    type Output = ObjectPage<O>;
+/// One range's page from the first of its holders that answers, with that holder; only a range
+/// nobody answers fails. With `checks`, this node checks the caller on each entry too.
+#[derive(Debug, PartialEq)]
+struct RemotePartOperation<O> {
+    node: PageNode,
+    access: MemberAccess,
+    set_id: Ulid,
+    range: KeyRange,
+    copy: bool,
+    holders: VecDeque<NodeId>,
+    checks: Option<Checks>,
+    request: ListRequest,
+    cursor: Option<String>,
+    asked: Option<NodeId>,
+    object: PhantomData<O>,
+}
+
+impl<O: PageObject> Operation for RemotePartOperation<O> {
+    type Output = RemotePart<O>;
     type Error = PageError;
 
-    fn first(&mut self) -> PageTurn<O> {
-        let kind = std::mem::replace(&mut self.kind, PageKind::Whole);
-        let call = match (kind, self.info.distribution.clone()) {
-            (
-                PageKind::Range {
-                    start_after,
-                    bounds,
-                },
-                _,
-            ) => self.local(start_after, Some(bounds))?,
-            (PageKind::Whole, None) => self.local(None, None)?,
-            (PageKind::Whole, Some(binding)) => {
-                let merged = MergedPageOperation::<O>::new(
-                    self.node,
-                    self.access.clone(),
-                    (self.info.clone(), binding),
-                    self.caller.take(),
-                    self.request.clone(),
-                )
-                .with_access(self.bucket_access.take());
-                IoCall::child(merged)
+    fn first(&mut self) -> RemoteTurn<O> {
+        self.ask_next()
+    }
+
+    fn next(&mut self, result: IoResult) -> RemoteTurn<O> {
+        let node_id = self.asked.ok_or(IoError::Unfinished)?;
+        if self.checks.is_some() {
+            let page = result.child::<VisiblePage<O>, VisibleError<IoError, PageError>>()?;
+            return match page {
+                Ok(page) => Ok(Next::Done((shown_page(page, |object| object)?, node_id))),
+                Err(VisibleError::List(PageError::Unanswered { .. })) => self.ask_next(),
+                Err(VisibleError::List(error)) => Err(error),
+                Err(VisibleError::Shows(error) | VisibleError::Io(error)) => Err(error.into()),
+                Err(VisibleError::Cursor) => {
+                    Err(PageError::Internal("listing cursor not sealed".into()))
+                }
+                Err(VisibleError::Unopened) => Err(PageError::Cursor),
+            };
+        }
+        match result.child::<Option<RangePage>, RangeListError>()?? {
+            Some(page) => Ok(Next::Done((range_page_of(page), node_id))),
+            None => self.ask_next(),
+        }
+    }
+}
+
+impl<O: PageObject> RemotePartOperation<O> {
+    fn member(&self, node_id: NodeId) -> MemberCall {
+        MemberCall {
+            local: self.node.local(),
+            target: RangeTarget {
+                set_id: self.set_id,
+                node_id,
+                range: self.range.clone(),
+                copy: self.copy,
+            },
+            access: self.access.clone(),
+        }
+    }
+
+    fn checked_call(
+        &self,
+        node_id: NodeId,
+        (access, group_id): &Checks,
+    ) -> Result<IoCall, PageError> {
+        let (token, hidden) = position_of(&self.request.bucket, self.cursor.as_deref())?;
+        let input = list_input(&self.request, *group_id, token, None);
+        let source = MemberSource {
+            member: self.member(node_id),
+            object: PhantomData,
+        };
+        let rule = CheckedKeys {
+            keys: AccessKeys(access.clone()),
+            object: PhantomData,
+        };
+        let mut page: CheckedPage<O> = VisiblePageOperation::new(source, rule, input, None);
+        if let Some(sealed) = hidden {
+            page = page.opening(sealed);
+        }
+        Ok(IoCall::child(page))
+    }
+
+    fn ask_next(&mut self) -> RemoteTurn<O> {
+        let Some(node_id) = self.holders.pop_front() else {
+            return Err(PageError::Unanswered {
+                range_id: self.range.range_id,
+                set_id: self.set_id,
+            });
+        };
+        self.asked = Some(node_id);
+        let call = match &self.checks {
+            Some(checks) => self.checked_call(node_id, checks)?,
+            None => {
+                let request = &self.request;
+                let query = RangeQuery {
+                    bucket: request.bucket.clone(),
+                    prefix: request.prefix.clone(),
+                    delimiter: request.delimiter.clone(),
+                    limit: request.limit,
+                    cursor: self.cursor.clone(),
+                };
+                let member = self.member(node_id);
+                IoCall::child(RangeListOperation::new(
+                    member.local,
+                    member.target,
+                    query,
+                    member.access,
+                ))
             }
         };
         Ok(Next::Call(call))
     }
+}
 
-    fn next(&mut self, result: IoResult) -> PageTurn<O> {
-        Ok(Next::Done(result.child::<ObjectPage<O>, PageError>()??))
+/// One range at one member, for a listing this node checks again.
+#[derive(Clone, Debug, PartialEq)]
+struct MemberCall {
+    local: (NodeId, RealmId),
+    target: RangeTarget,
+    access: MemberAccess,
+}
+
+/// One page from one member as a listing source sees it. A member that hid its whole page goes
+/// on from its own sealed cursor.
+#[derive(Debug, PartialEq)]
+struct MemberPageOperation<O> {
+    member: MemberCall,
+    request: ListRequest,
+    position: Option<ListContinuationToken>,
+    object: PhantomData<O>,
+}
+
+impl<O: PageObject> Operation for MemberPageOperation<O> {
+    type Output = Listed<O>;
+    type Error = PageError;
+
+    fn first(&mut self) -> Result<Next<Listed<O>>, PageError> {
+        if let Some(position) = self.position.take() {
+            self.request.cursor = Some(after_cursor(position)?);
+        }
+        Ok(Next::Call(self.call()))
     }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Listed<O>>, PageError> {
+        let target = &self.member.target;
+        let unanswered = PageError::Unanswered {
+            range_id: target.range.range_id,
+            set_id: target.set_id,
+        };
+        let page = result.child::<Option<RangePage>, RangeListError>()??;
+        let page = range_page_of::<O>(page.ok_or(unanswered)?);
+        let shown = !page.objects.is_empty() || !page.prefixes.is_empty();
+        let bucket = &self.request.bucket;
+        let next = match page.next_cursor.clone() {
+            Some(next) if is_sealed(&next) && !shown => {
+                self.request.cursor = Some(next);
+                return Ok(Next::Call(self.call()));
+            }
+            Some(next) if is_sealed(&next) => last_entry(bucket, &page),
+            Some(next) => match decode_resume(&next)? {
+                Resume::After { key, group } => Some(resume_token(bucket, &key, group.as_deref())?),
+                Resume::From(_) | Resume::Hidden { .. } => return Err(PageError::Cursor),
+            },
+            None => None,
+        };
+        Ok(Next::Done(Listed {
+            objects: page.objects,
+            prefixes: page.prefixes,
+            next,
+        }))
+    }
+}
+
+impl<O: PageObject> MemberPageOperation<O> {
+    fn call(&self) -> IoCall {
+        let request = &self.request;
+        let query = RangeQuery {
+            bucket: request.bucket.clone(),
+            prefix: request.prefix.clone(),
+            delimiter: request.delimiter.clone(),
+            limit: request.limit,
+            cursor: request.cursor.clone(),
+        };
+        let member = self.member.clone();
+        IoCall::child(RangeListOperation::new(
+            member.local,
+            member.target,
+            query,
+            member.access,
+        ))
+    }
+}
+
+/// The keys a caller's loaded rules allow.
+#[derive(Debug, PartialEq)]
+struct AccessKeys(Arc<BucketAccess>);
+
+impl ListingKeys for AccessKeys {
+    fn allows(&self, key: &str) -> bool {
+        self.0.allows(Some(key), &Permission::READ)
+    }
+
+    fn groups(&self, prefix: &str) -> bool {
+        self.allows(prefix)
+    }
+}
+
+/// One member as a source of the pages this node checks again.
+#[derive(Debug, PartialEq)]
+struct MemberSource<O> {
+    member: MemberCall,
+    object: PhantomData<O>,
+}
+
+impl<O: PageObject> ListSource for MemberSource<O> {
+    type Object = O;
+    type Error = PageError;
+
+    fn call(&self, input: &ListBucketInput) -> IoCall {
+        let request = ListRequest {
+            bucket: input.bucket.clone(),
+            prefix: input.prefix.clone(),
+            delimiter: input.delimiter.clone(),
+            cursor: None,
+            limit: (input.max_keys).unwrap_or(ListBucketOperation::DEFAULT_MAX_KEYS),
+            partial: false,
+        };
+        IoCall::child(MemberPageOperation::<O> {
+            member: self.member.clone(),
+            request,
+            position: input.continuation_token.clone(),
+            object: PhantomData,
+        })
+    }
+
+    fn take(&self, result: IoResult) -> Result<Listed<O>, ListFailure<PageError>> {
+        let page = result.child::<Listed<O>, PageError>()?;
+        page.map_err(ListFailure::Source)
+    }
+
+    fn key(object: &O) -> &str {
+        object.key()
+    }
+}
+
+/// Shows the keys this node's own rules allow the caller, whatever a member listed.
+#[derive(Debug, PartialEq)]
+struct CheckedKeys<O> {
+    keys: AccessKeys,
+    object: PhantomData<O>,
+}
+
+impl<O: PageObject> ShowRule for CheckedKeys<O> {
+    type Object = O;
+    type Error = IoError;
+
+    fn shows(&self, object: &O) -> Shown {
+        Shown::Decided(self.keys.allows(object.key()))
+    }
+
+    fn answered(&self, _: IoResult) -> Result<Result<bool, IoError>, IoError> {
+        Err(IoError::Unfinished)
+    }
+
+    fn groups(&self, prefix: &str) -> bool {
+        self.keys.groups(prefix)
+    }
+}
+
+/// The local listing position a cursor of an unmerged listing names.
+fn local_token(
+    request: &ListRequest,
+) -> Result<(Option<ListContinuationToken>, Option<Vec<u8>>), PageError> {
+    position_of(&request.bucket, request.cursor.as_deref())
+}
+
+/// Where a listing starts: after a key, or at the sealed hidden position its page opens.
+fn position_of(
+    bucket: &str,
+    cursor: Option<&str>,
+) -> Result<(Option<ListContinuationToken>, Option<Vec<u8>>), PageError> {
+    if let Some(cursor) = cursor.filter(|cursor| is_sealed(cursor)) {
+        let sealed = cursor::position_bytes(cursor).ok_or(PageError::Cursor)?;
+        return Ok((None, Some(sealed)));
+    }
+    match cursor.map(decode_resume).transpose()? {
+        Some(Resume::After { key, group }) => {
+            Ok((Some(resume_token(bucket, &key, group.as_deref())?), None))
+        }
+        Some(Resume::From(_) | Resume::Hidden { .. }) => Err(PageError::Cursor),
+        None => Ok((None, None)),
+    }
+}
+
+fn list_input(
+    request: &ListRequest,
+    group_id: Ulid,
+    token: Option<ListContinuationToken>,
+    start_after: Option<String>,
+) -> ListBucketInput {
+    ListBucketInput {
+        bucket: request.bucket.clone(),
+        group_id,
+        continuation_token: token,
+        max_keys: Some(request.limit),
+        prefix: request.prefix.clone().filter(|prefix| !prefix.is_empty()),
+        delimiter: (request.delimiter.clone()).filter(|delimiter| !delimiter.is_empty()),
+        start_after,
+    }
+}
+
+fn visible_failure<E: std::fmt::Display, L: std::fmt::Display>(
+    error: VisibleError<E, L>,
+) -> PageError {
+    match error {
+        VisibleError::List(error) => PageError::internal(error),
+        VisibleError::Shows(error) => PageError::internal(error),
+        VisibleError::Cursor => PageError::Internal("listing cursor not sealed".into()),
+        VisibleError::Unopened => PageError::Cursor,
+        VisibleError::Io(error) => PageError::internal(error),
+    }
+}
+
+fn shown_page<O, T>(page: VisiblePage<T>, map: impl Fn(T) -> O) -> PageResult<O> {
+    let next_cursor = match page.next {
+        Some(NextPage::After(token)) => Some(after_cursor(token)?),
+        Some(NextPage::Sealed(sealed)) => Some(sealed),
+        None => None,
+    };
+    Ok(ObjectPage {
+        objects: page.objects.into_iter().map(map).collect(),
+        prefixes: page.prefixes,
+        next_cursor,
+        ..ObjectPage::default()
+    })
+}
+
+fn range_page_of<O: PageObject>(page: RangePage) -> ObjectPage<O> {
+    ObjectPage {
+        objects: page.objects.into_iter().map(O::from).collect(),
+        prefixes: page.prefixes,
+        next_cursor: page.next,
+        stale_ranges: page.stale_ranges,
+        unavailable_ranges: Vec::new(),
+    }
+}
+
+/// The position after the last entry of a page in key order.
+fn last_entry<O: PageObject>(bucket: &str, page: &ObjectPage<O>) -> Option<ListContinuationToken> {
+    let objects = page.objects.iter().map(|object| (object.key(), false));
+    let groups = page.prefixes.iter().map(|group| (group.as_str(), true));
+    let (name, group) = objects.chain(groups).max()?;
+    Some(after_entry(bucket, name, group))
 }
 
 #[cfg(test)]
