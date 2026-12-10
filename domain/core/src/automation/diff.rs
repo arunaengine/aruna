@@ -10,36 +10,6 @@ use super::record::{Spec, Stage, StageKind, Trigger};
 use super::rules::{Condition, ConditionMode};
 use super::scope::{Audience, Limits};
 
-/// Summary of an applet able to start this automation (explicitly named or linked in settings).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LinkedApplet {
-    pub applet_id: Ulid,
-    pub name: String,
-    pub slug: String,
-    pub outside_input: bool,
-}
-
-/// Summary of another active or draft automation in the same group for loop detection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerSummary {
-    pub name: String,
-    pub triggers: Vec<Trigger>,
-    pub write_targets: Vec<(String, String)>,
-    pub run_workflows: Vec<Ulid>,
-}
-
-/// Environment facts supplied when computing an approval diff.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DiffContext {
-    pub outside_input: bool,
-    pub unsandboxed: bool,
-    pub peers: Vec<PeerSummary>,
-    /// Applets referenced by `applet_submission` triggers that also hold a direct `start` grant.
-    pub start_applets: Vec<(Ulid, String)>,
-    /// All applets currently able to start this automation via explicit or wildcard triggers.
-    pub linked_applets: Vec<LinkedApplet>,
-}
-
 /// Structured diff shown to a human group admin before approving an automation or change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalDiff {
@@ -74,99 +44,34 @@ pub struct ApprovalDiff {
     pub linked_applets: Vec<LinkedApplet>,
 }
 
-fn static_prefix(template: &str) -> String {
-    match template.find('{') {
-        Some(pos) => template[..pos].trim_start_matches('/').to_string(),
-        None => template.trim_start_matches('/').to_string(),
-    }
+/// Environment facts supplied when computing an approval diff.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffContext {
+    pub outside_input: bool,
+    pub unsandboxed: bool,
+    pub peers: Vec<PeerSummary>,
+    /// Applets referenced by `applet_submission` triggers that also hold a direct `start` grant.
+    pub start_applets: Vec<(Ulid, String)>,
+    /// All applets currently able to start this automation via explicit or wildcard triggers.
+    pub linked_applets: Vec<LinkedApplet>,
 }
 
-/// Bucket and key prefix pairs written by `copy` and `run` stages of `spec`.
-pub fn write_targets(spec: &Spec) -> Vec<(String, String)> {
-    let mut targets = Vec::new();
-    for stage in &spec.stages {
-        match &stage.kind {
-            StageKind::Copy {
-                dest_bucket,
-                dest_template,
-                ..
-            } => targets.push((dest_bucket.clone(), static_prefix(dest_template))),
-            StageKind::Run {
-                output_bucket: Some(bucket),
-                output_prefix,
-                ..
-            } => targets.push((
-                bucket.clone(),
-                output_prefix
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim_start_matches('/')
-                    .to_string(),
-            )),
-            _ => {}
-        }
-    }
-    targets
+/// Summary of an applet able to start this automation (explicitly named or linked in settings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedApplet {
+    pub applet_id: Ulid,
+    pub name: String,
+    pub slug: String,
+    pub outside_input: bool,
 }
 
-/// Workflow ids executed by `run` stages of `spec`.
-pub fn run_workflows(spec: &Spec) -> Vec<Ulid> {
-    spec.stages
-        .iter()
-        .filter_map(|stage| match &stage.kind {
-            StageKind::Run { workflow_id, .. } => Some(*workflow_id),
-            _ => None,
-        })
-        .collect()
-}
-
-fn prefixes_overlap(first: &str, second: &str) -> bool {
-    let a = first.trim_start_matches('/');
-    let b = second.trim_start_matches('/');
-    a.is_empty() || b.is_empty() || a.starts_with(b) || b.starts_with(a)
-}
-
-fn vec_diff<T: Clone + PartialEq>(before: &[T], after: &[T]) -> (Vec<T>, Vec<T>) {
-    let added = after
-        .iter()
-        .filter(|item| !before.contains(item))
-        .cloned()
-        .collect();
-    let removed = before
-        .iter()
-        .filter(|item| !after.contains(item))
-        .cloned()
-        .collect();
-    (added, removed)
-}
-
-fn check_pair(
-    source_name: &str,
-    targets: &[(String, String)],
-    workflows: &[Ulid],
-    target_name: &str,
-    triggers: &[Trigger],
-    warnings: &mut Vec<String>,
-) {
-    for trigger in triggers {
-        match trigger {
-            Trigger::DataUploaded { bucket, prefix, .. } => {
-                for (dest_bucket, dest_prefix) in targets {
-                    if dest_bucket == bucket && prefixes_overlap(dest_prefix, prefix) {
-                        warnings.push(format!(
-                            "{source_name} writes `{dest_bucket}/{dest_prefix}` which overlaps {target_name} upload trigger `{bucket}/{prefix}`"
-                        ));
-                    }
-                }
-            }
-            Trigger::RunFinished { workflow_id, .. } if workflows.contains(workflow_id) => {
-                warnings.push(format!(
-                    "{source_name} runs workflow `{workflow_id}` which matches a run_finished trigger on {target_name}"
-                ));
-            }
-            _ => {}
-        }
-    }
+/// Summary of another active or draft automation in the same group for loop detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerSummary {
+    pub name: String,
+    pub triggers: Vec<Trigger>,
+    pub write_targets: Vec<(String, String)>,
+    pub run_workflows: Vec<Ulid>,
 }
 
 /// Computes the approval diff and warnings for creating or changing an automation to `next`.
@@ -288,6 +193,101 @@ pub fn approval_diff(current: Option<&Spec>, next: &Spec, ctx: &DiffContext) -> 
         loop_warnings,
         applet_warnings,
         linked_applets: ctx.linked_applets.clone(),
+    }
+}
+
+/// Bucket and key prefix pairs written by `copy` and `run` stages of `spec`.
+pub fn write_targets(spec: &Spec) -> Vec<(String, String)> {
+    let mut targets = Vec::new();
+    for stage in &spec.stages {
+        match &stage.kind {
+            StageKind::Copy {
+                dest_bucket,
+                dest_template,
+                ..
+            } => targets.push((dest_bucket.clone(), static_prefix(dest_template))),
+            StageKind::Run {
+                output_bucket: Some(bucket),
+                output_prefix,
+                ..
+            } => targets.push((
+                bucket.clone(),
+                output_prefix
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_start_matches('/')
+                    .to_string(),
+            )),
+            _ => {}
+        }
+    }
+    targets
+}
+
+/// Workflow ids executed by `run` stages of `spec`.
+pub fn run_workflows(spec: &Spec) -> Vec<Ulid> {
+    spec.stages
+        .iter()
+        .filter_map(|stage| match &stage.kind {
+            StageKind::Run { workflow_id, .. } => Some(*workflow_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn vec_diff<T: Clone + PartialEq>(before: &[T], after: &[T]) -> (Vec<T>, Vec<T>) {
+    let added = after
+        .iter()
+        .filter(|item| !before.contains(item))
+        .cloned()
+        .collect();
+    let removed = before
+        .iter()
+        .filter(|item| !after.contains(item))
+        .cloned()
+        .collect();
+    (added, removed)
+}
+
+fn check_pair(
+    source_name: &str,
+    targets: &[(String, String)],
+    workflows: &[Ulid],
+    target_name: &str,
+    triggers: &[Trigger],
+    warnings: &mut Vec<String>,
+) {
+    for trigger in triggers {
+        match trigger {
+            Trigger::DataUploaded { bucket, prefix, .. } => {
+                for (dest_bucket, dest_prefix) in targets {
+                    if dest_bucket == bucket && prefixes_overlap(dest_prefix, prefix) {
+                        warnings.push(format!(
+                            "{source_name} writes `{dest_bucket}/{dest_prefix}` which overlaps {target_name} upload trigger `{bucket}/{prefix}`"
+                        ));
+                    }
+                }
+            }
+            Trigger::RunFinished { workflow_id, .. } if workflows.contains(workflow_id) => {
+                warnings.push(format!(
+                    "{source_name} runs workflow `{workflow_id}` which matches a run_finished trigger on {target_name}"
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prefixes_overlap(first: &str, second: &str) -> bool {
+    let a = first.trim_start_matches('/');
+    let b = second.trim_start_matches('/');
+    a.is_empty() || b.is_empty() || a.starts_with(b) || b.starts_with(a)
+}
+
+fn static_prefix(template: &str) -> String {
+    match template.find('{') {
+        Some(pos) => template[..pos].trim_start_matches('/').to_string(),
+        None => template.trim_start_matches('/').to_string(),
     }
 }
 

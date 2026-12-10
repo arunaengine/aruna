@@ -19,127 +19,6 @@ const DURATION_BUCKETS_SECONDS: [f64; 15] = [
     0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-/// Labels for the request counter: which interface, HTTP method, status code.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct RequestLabels {
-    pub interface: &'static str,
-    pub method: &'static str,
-    pub code: u16,
-}
-
-/// Collapses nonstandard request methods to `other` so arbitrary extension
-/// tokens cannot mint unbounded label values.
-pub fn method_label(method: &str) -> &'static str {
-    match method {
-        "GET" => "GET",
-        "HEAD" => "HEAD",
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "OPTIONS" => "OPTIONS",
-        "PATCH" => "PATCH",
-        "TRACE" => "TRACE",
-        "CONNECT" => "CONNECT",
-        _ => "other",
-    }
-}
-
-/// Labels for the request-duration histogram: interface plus the logical
-/// operation (REST matched-route template or resolved S3 operation name).
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct RouteLabels {
-    pub interface: &'static str,
-    pub op: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WatchMetricReason {
-    InvalidResource,
-    InvalidOwner,
-    TokenRestricted,
-    TokenExpired,
-    TokenRevoked,
-    PermissionDenied,
-    AuthorizationUnavailable,
-    InvalidState,
-}
-
-impl WatchMetricReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidResource => "invalid_resource",
-            Self::InvalidOwner => "invalid_owner",
-            Self::TokenRestricted => "token_restricted",
-            Self::TokenExpired => "token_expired",
-            Self::TokenRevoked => "token_revoked",
-            Self::PermissionDenied => "permission_denied",
-            Self::AuthorizationUnavailable => "authorization_unavailable",
-            Self::InvalidState => "invalid_state",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "invalid_resource" => Self::InvalidResource,
-            "invalid_owner" => Self::InvalidOwner,
-            "token_restricted" => Self::TokenRestricted,
-            "token_expired" => Self::TokenExpired,
-            "token_revoked" => Self::TokenRevoked,
-            "permission_denied" => Self::PermissionDenied,
-            "authorization_unavailable" => Self::AuthorizationUnavailable,
-            "invalid_state" => Self::InvalidState,
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct WatchAuthorizationLabels {
-    reason: &'static str,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct NotificationWatchMetrics {
-    creation_denials: Family<WatchAuthorizationLabels, Counter>,
-    delivery_suppressions: Family<WatchAuthorizationLabels, Counter>,
-}
-
-impl NotificationWatchMetrics {
-    pub fn record_creation_denial(&self, reason: WatchMetricReason) {
-        self.creation_denials
-            .get_or_create(&WatchAuthorizationLabels {
-                reason: reason.as_str(),
-            })
-            .inc();
-    }
-
-    pub fn record_delivery_suppression(&self, reason: WatchMetricReason) {
-        self.delivery_suppressions
-            .get_or_create(&WatchAuthorizationLabels {
-                reason: reason.as_str(),
-            })
-            .inc();
-    }
-
-    pub fn register(&self, metrics: &NodeMetrics) {
-        metrics.register(
-            "notification_watch_creation_denials",
-            "Notification watch creation denials",
-            self.creation_denials.clone(),
-        );
-        metrics.register(
-            "notification_watch_delivery_suppressions",
-            "Notification watch delivery suppressions",
-            self.delivery_suppressions.clone(),
-        );
-    }
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct BuildInfoLabels {
-    version: String,
-}
-
 /// Owns a node's Prometheus registry and the built-in request metrics.
 pub struct NodeMetrics {
     registry: RwLock<Registry>,
@@ -241,6 +120,127 @@ impl std::fmt::Debug for NodeMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeMetrics").finish_non_exhaustive()
     }
+}
+
+/// Labels for the request counter: which interface, HTTP method, status code.
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RequestLabels {
+    pub interface: &'static str,
+    pub method: &'static str,
+    pub code: u16,
+}
+
+/// Labels for the request-duration histogram: interface plus the logical
+/// operation (REST matched-route template or resolved S3 operation name).
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct RouteLabels {
+    pub interface: &'static str,
+    pub op: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NotificationWatchMetrics {
+    creation_denials: Family<WatchAuthorizationLabels, Counter>,
+    delivery_suppressions: Family<WatchAuthorizationLabels, Counter>,
+}
+
+impl NotificationWatchMetrics {
+    pub fn record_creation_denial(&self, reason: WatchMetricReason) {
+        self.creation_denials
+            .get_or_create(&WatchAuthorizationLabels {
+                reason: reason.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn record_delivery_suppression(&self, reason: WatchMetricReason) {
+        self.delivery_suppressions
+            .get_or_create(&WatchAuthorizationLabels {
+                reason: reason.as_str(),
+            })
+            .inc();
+    }
+
+    pub fn register(&self, metrics: &NodeMetrics) {
+        metrics.register(
+            "notification_watch_creation_denials",
+            "Notification watch creation denials",
+            self.creation_denials.clone(),
+        );
+        metrics.register(
+            "notification_watch_delivery_suppressions",
+            "Notification watch delivery suppressions",
+            self.delivery_suppressions.clone(),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchMetricReason {
+    InvalidResource,
+    InvalidOwner,
+    TokenRestricted,
+    TokenExpired,
+    TokenRevoked,
+    PermissionDenied,
+    AuthorizationUnavailable,
+    InvalidState,
+}
+
+impl WatchMetricReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidResource => "invalid_resource",
+            Self::InvalidOwner => "invalid_owner",
+            Self::TokenRestricted => "token_restricted",
+            Self::TokenExpired => "token_expired",
+            Self::TokenRevoked => "token_revoked",
+            Self::PermissionDenied => "permission_denied",
+            Self::AuthorizationUnavailable => "authorization_unavailable",
+            Self::InvalidState => "invalid_state",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "invalid_resource" => Self::InvalidResource,
+            "invalid_owner" => Self::InvalidOwner,
+            "token_restricted" => Self::TokenRestricted,
+            "token_expired" => Self::TokenExpired,
+            "token_revoked" => Self::TokenRevoked,
+            "permission_denied" => Self::PermissionDenied,
+            "authorization_unavailable" => Self::AuthorizationUnavailable,
+            "invalid_state" => Self::InvalidState,
+            _ => return None,
+        })
+    }
+}
+
+/// Collapses nonstandard request methods to `other` so arbitrary extension
+/// tokens cannot mint unbounded label values.
+pub fn method_label(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "HEAD" => "HEAD",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "DELETE" => "DELETE",
+        "OPTIONS" => "OPTIONS",
+        "PATCH" => "PATCH",
+        "TRACE" => "TRACE",
+        "CONNECT" => "CONNECT",
+        _ => "other",
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct WatchAuthorizationLabels {
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct BuildInfoLabels {
+    version: String,
 }
 
 #[cfg(test)]

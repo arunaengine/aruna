@@ -42,135 +42,13 @@ use ulid::Ulid;
 
 pub const ENDPOINT_ANNOUNCEMENT_DOMAIN: &str = "aruna-realm-endpoint-v1";
 
-/// This node's id and realm, while it has a realm transport.
-pub type NodeRealm = Option<(crate::id::NodeId, RealmId)>;
-
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RealmId(pub [u8; 32]);
-
-impl RealmId {
-    #[inline]
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    #[inline]
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub fn to_base64(&self) -> String {
-        use base64::Engine;
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0)
-    }
-
-    pub fn from_base64(base64_str: &str) -> Result<Self, ConversionError> {
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(base64_str)?;
-        if bytes.len() != 32 {
-            return Err(ConversionError::InvalidLength(format!(
-                "expected 32 bytes, got {}",
-                bytes.len()
-            )));
-        }
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        Ok(Self(arr))
-    }
-
-    pub fn pkcs8_pem_bytes(&self) -> Result<[u8; 113], ConversionError> {
-        let verifiying_key = VerifyingKey::from_bytes(&self.0)?;
-        let pkcs8 = verifiying_key.to_public_key_pem(LineEnding::default())?;
-        Ok(pkcs8.as_bytes().try_into()?)
-    }
-}
-
-impl fmt::Debug for RealmId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RealmId({}...)", &self.to_base64()[..8])
-    }
-}
-
-impl fmt::Display for RealmId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_base64())
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct RealmAuthorizationDocument {
-    pub realm_id: RealmId,
-    pub roles: HashMap<RoleId, Role>,
-    pub operation_restrictions: HashMap<RealmLevelOperation, HashSet<Ulid>>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Hash)]
-pub enum RealmLevelOperation {
-    CreateGroup,
-    ListGroups,
-    ManageRealmRoles,
-    ManageRealmConfig,
-}
-
-impl TryFrom<String> for RealmLevelOperation {
-    type Error = ConversionError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "CreateGroup" => Ok(RealmLevelOperation::CreateGroup),
-            "ListGroups" => Ok(RealmLevelOperation::ListGroups),
-            "ManageRealmRoles" => Ok(RealmLevelOperation::ManageRealmRoles),
-            "ManageRealmConfig" => Ok(RealmLevelOperation::ManageRealmConfig),
-            a => Err(ConversionError::InvalidOperationConversion(a.to_string())),
-        }
-    }
-}
-
-impl std::fmt::Display for RealmLevelOperation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                RealmLevelOperation::CreateGroup => "CreateGroup",
-                RealmLevelOperation::ListGroups => "ListGroups",
-                RealmLevelOperation::ManageRealmRoles => "ManageRealmRoles",
-                RealmLevelOperation::ManageRealmConfig => "ManageRealmConfig",
-            }
-        )
-    }
-}
-
-impl RealmAuthorizationDocument {
-    /// The realm administrator role of a new realm; its id follows from the realm id.
-    pub fn default_realm_doc(realm_id: RealmId) -> Self {
-        let mut roles = HashMap::new();
-        let admin = named_id(realm_id.as_bytes(), "realm_admin");
-        roles.insert(
-            admin,
-            Role {
-                role_id: admin,
-                name: "realm_admin".to_string(),
-                permissions: HashMap::from([(format!("/{realm_id}/admin/**"), Permission::WRITE)]),
-                assigned_users: HashSet::new(),
-            },
-        );
-        RealmAuthorizationDocument {
-            realm_id,
-            roles,
-            operation_restrictions: HashMap::new(),
-        }
-    }
-
-    pub fn to_bytes(&self, _actor: &Actor) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
-    }
-}
-
 pub const METADATA_REPLICATION_FACTOR: u32 = 3;
+
+pub const MAX_PORTAL_FEATURES: usize = 64;
+pub const MAX_FEATURE_NAME: usize = 64;
+
+/// Longest node display name, in characters.
+pub const MAX_NODE_NAME: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct RealmConfigDocument {
@@ -237,331 +115,6 @@ pub struct RealmConfigDocument {
     pub installs: Vec<crate::plugin_installs::PluginInstall>,
     /// Realm feature policy; a missing feature uses its built-in default.
     pub features: BTreeMap<Feature, FeatureMode>,
-}
-
-pub const MAX_PORTAL_FEATURES: usize = 64;
-pub const MAX_FEATURE_NAME: usize = 64;
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum PortalFeatureError {
-    #[error("at most {MAX_PORTAL_FEATURES} portal features are allowed")]
-    TooMany,
-    #[error("portal feature names need 1 to {MAX_FEATURE_NAME} characters of a-z, 0-9 or '-'")]
-    InvalidName,
-}
-
-/// Bounds the realm portal feature defaults that every node replicates.
-pub fn validate_portal_features(
-    features: &BTreeMap<String, bool>,
-) -> Result<(), PortalFeatureError> {
-    if features.len() > MAX_PORTAL_FEATURES {
-        return Err(PortalFeatureError::TooMany);
-    }
-    let valid = |name: &String| {
-        (1..=MAX_FEATURE_NAME).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    };
-    if !features.keys().all(valid) {
-        return Err(PortalFeatureError::InvalidName);
-    }
-    Ok(())
-}
-
-/// Longest node display name, in characters.
-pub const MAX_NODE_NAME: usize = 64;
-
-/// The one node display name rule: trimmed, non-empty, at most [`MAX_NODE_NAME`] characters
-/// and free of control characters. `None` means the name is refused.
-pub fn normalize_node_name(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let length = trimmed.chars().count();
-    ((1..=MAX_NODE_NAME).contains(&length) && !trimmed.chars().any(char::is_control))
-        .then(|| trimmed.to_string())
-}
-
-/// A node's position on a map in degrees times 10^7, so replicated state holds no floats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeCoordinates {
-    pub lat_e7: i32,
-    pub lon_e7: i32,
-}
-
-impl NodeCoordinates {
-    /// Rounds finite degrees within the latitude and longitude ranges; others are refused.
-    pub fn from_degrees(lat: f64, lon: f64) -> Option<Self> {
-        let valid = lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0;
-        valid.then(|| Self {
-            lat_e7: (lat * 1e7).round() as i32,
-            lon_e7: (lon * 1e7).round() as i32,
-        })
-    }
-
-    /// Latitude and longitude in degrees.
-    pub fn degrees(&self) -> (f64, f64) {
-        (f64::from(self.lat_e7) / 1e7, f64::from(self.lon_e7) / 1e7)
-    }
-
-    pub fn valid(&self) -> bool {
-        self.lat_e7.unsigned_abs() <= 900_000_000 && self.lon_e7.unsigned_abs() <= 1_800_000_000
-    }
-}
-
-/// Where a node is shown on a map: a readable place name and coordinates. Presentation only:
-/// placement, distinct locations and routing never read it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodePlace {
-    pub name: Option<String>,
-    pub coordinates: Option<NodeCoordinates>,
-}
-
-impl NodePlace {
-    /// Whether the place holds something, a name in its normalized form and valid coordinates.
-    pub fn valid(&self) -> bool {
-        let name = (self.name.as_ref())
-            .is_none_or(|name| normalize_node_name(name).as_ref() == Some(name));
-        (self.name.is_some() || self.coordinates.is_some())
-            && name
-            && self
-                .coordinates
-                .is_none_or(|coordinates| coordinates.valid())
-    }
-}
-
-/// One realm-wide bearer token revocation. The expiry is the revoked token's
-/// own `exp`: past it the token no longer validates, so the entry is pruned and
-/// the replicated set stays bounded by one token lifetime of revocations.
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct TokenRevocation {
-    pub token_hash: String,
-    pub expires_at: u64,
-}
-
-/// Realm-wide quota policy. Lives in the realm config (Class-1, replicated
-/// everywhere) so enforcement is local and group admins cannot raise their
-/// own limits.
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct QuotaConfig {
-    #[serde(rename = "default_group_quota_bytes")]
-    pub default_quota_bytes: Option<u64>,
-    pub grace_factor_percent: u32,
-    pub warn_threshold_percent: u32,
-    pub group_overrides: Vec<GroupQuotaOverride>,
-    #[serde(rename = "max_groups_per_user")]
-    pub groups_per_user: Option<u32>,
-    #[serde(rename = "user_group_cap_overrides")]
-    pub group_cap_overrides: Vec<UserCapOverride>,
-    #[serde(rename = "max_devices_per_user")]
-    pub devices_per_user: Option<u32>,
-    /// Inbound requests one user device may send a realm node per minute.
-    /// `None` leaves devices uncapped.
-    #[serde(rename = "device_requests_per_minute")]
-    pub device_request_rate: Option<u32>,
-    /// Inbound requests one user device may keep in flight at a realm node at
-    /// once, which is what bounds long blob pulls. `None` leaves them uncapped.
-    pub device_concurrent_pulls: Option<u32>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct GroupQuotaOverride {
-    pub group_id: GroupId,
-    pub quota_bytes: Option<u64>,
-    pub grace_factor_percent: Option<u32>,
-}
-
-/// Whether copies of a distributed range besides its coordinator's count toward group quotas:
-/// the realm default and per-group exceptions. References never count.
-#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
-pub struct ReplicaQuota {
-    pub count: bool,
-    pub groups: BTreeMap<GroupId, bool>,
-}
-
-impl ReplicaQuota {
-    /// The group's exception, else the realm default.
-    pub fn counts(&self, group_id: &GroupId) -> bool {
-        self.groups.get(group_id).copied().unwrap_or(self.count)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct UserCapOverride {
-    pub user_id: UserId,
-    pub max_groups: Option<u32>,
-}
-
-impl Default for QuotaConfig {
-    fn default() -> Self {
-        Self {
-            default_quota_bytes: None,
-            grace_factor_percent: 110,
-            warn_threshold_percent: 85,
-            group_overrides: Vec::new(),
-            groups_per_user: Some(3),
-            group_cap_overrides: Vec::new(),
-            devices_per_user: None,
-            device_request_rate: None,
-            device_concurrent_pulls: None,
-        }
-    }
-}
-
-impl QuotaConfig {
-    /// None = unlimited.
-    pub fn max_groups_for(&self, user_id: &UserId) -> Option<u32> {
-        self.group_cap_overrides
-            .iter()
-            .find(|over| over.user_id == *user_id)
-            .map(|over| over.max_groups)
-            .unwrap_or(self.groups_per_user)
-    }
-
-    /// Resolves the effective pre-grace quota (in bytes) for a group: the group override's `quota_bytes`
-    /// when an override exists (an override with `quota_bytes: None` makes the group explicitly unlimited),
-    /// else the realm `default_quota_bytes`. `None` means unlimited.
-    pub fn group_quota_bytes(&self, group_id: &GroupId) -> Option<u64> {
-        match self
-            .group_overrides
-            .iter()
-            .find(|over| over.group_id == *group_id)
-        {
-            Some(over) => over.quota_bytes,
-            None => self.default_quota_bytes,
-        }
-    }
-
-    /// Returns the effective group quota scaled by its group or global grace factor.
-    /// `None` means the applicable override or realm default leaves the group unlimited.
-    pub fn effective_group_ceiling(&self, group_id: &GroupId) -> Option<u64> {
-        let over = self
-            .group_overrides
-            .iter()
-            .find(|over| over.group_id == *group_id);
-        let quota = self.group_quota_bytes(group_id)?;
-        let grace = over
-            .and_then(|over| over.grace_factor_percent)
-            .unwrap_or(self.grace_factor_percent);
-        let ceiling = u128::from(quota) * u128::from(grace) / 100;
-        Some(ceiling.min(u128::from(u64::MAX)) as u64)
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub enum RealmDiscoveryConfig {
-    Static {
-        endpoints: Vec<StaticRealmEndpoint>,
-    },
-    Dynamic {
-        methods: Vec<DynamicDiscoveryMethod>,
-    },
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub enum DynamicDiscoveryMethod {
-    IrohDns {
-        origins: Vec<String>,
-        relay_policy: RelayPolicy,
-    },
-    DhtSigned {
-        ttl_secs: u64,
-        refresh_after_secs: u64,
-    },
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub enum RelayPolicy {
-    Disabled,
-    Default,
-    Custom { relays: Vec<String> },
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct RealmNode {
-    pub node_id: String,
-    pub kind: RealmNodeKind,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub enum RealmNodeKind {
-    Management,
-    Server,
-    /// Owner-bound user device (laptop). Never a sync/holder target. The owner
-    /// is fixed at enrollment and is a security input: every User-node decision
-    /// reads it from here, never from a label or a self-authored descriptor.
-    User {
-        owner: UserId,
-    },
-}
-
-impl RealmNodeKind {
-    /// Whether nodes of this kind carry shared realm responsibilities: holder and placement membership,
-    /// sync publication and relay, administrative event origination, routing and distributed-query
-    /// targeting. A User node has none of them, whoever owns it.
-    pub fn is_sync_eligible(&self) -> bool {
-        !matches!(self, RealmNodeKind::User { .. })
-    }
-
-    /// Owner of a User-kind device; `None` for infrastructure nodes.
-    pub fn owner(&self) -> Option<UserId> {
-        match self {
-            RealmNodeKind::User { owner } => Some(*owner),
-            RealmNodeKind::Management | RealmNodeKind::Server => None,
-        }
-    }
-
-    /// Value of the derived, read-only kind label placement views carry.
-    pub fn label(&self) -> &'static str {
-        match self {
-            RealmNodeKind::Management => "management",
-            RealmNodeKind::Server => "server",
-            RealmNodeKind::User { .. } => "user",
-        }
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct StaticRealmEndpoint {
-    pub node_id: String,
-    pub endpoint_addr: String,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct RealmEndpointAnnouncement {
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-    pub endpoint_addr: iroh::EndpointAddr,
-    pub issued_at: u64,
-    pub expires_at: u64,
-    pub sequence: u64,
-    pub signature: iroh::Signature,
-}
-
-pub fn endpoint_signing_bytes(
-    realm_id: &RealmId,
-    node_id: &NodeId,
-    endpoint_addr: &iroh::EndpointAddr,
-    issued_at: u64,
-    expires_at: u64,
-    sequence: u64,
-) -> Result<Vec<u8>, postcard::Error> {
-    postcard::to_allocvec(&(
-        ENDPOINT_ANNOUNCEMENT_DOMAIN,
-        realm_id,
-        node_id,
-        endpoint_addr,
-        issued_at,
-        expires_at,
-        sequence,
-    ))
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-pub struct OidcProviderConfig {
-    pub id: String,
-    pub issuer: String,
-    pub audience: String,
-    pub discovery_url: String,
 }
 
 impl RealmConfigDocument {
@@ -1161,6 +714,406 @@ impl RealmConfigDocument {
     }
 }
 
+/// This node's id and realm, while it has a realm transport.
+pub type NodeRealm = Option<(crate::id::NodeId, RealmId)>;
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RealmId(pub [u8; 32]);
+
+impl RealmId {
+    #[inline]
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_base64(&self) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0)
+    }
+
+    pub fn from_base64(base64_str: &str) -> Result<Self, ConversionError> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(base64_str)?;
+        if bytes.len() != 32 {
+            return Err(ConversionError::InvalidLength(format!(
+                "expected 32 bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&bytes);
+        Ok(Self(arr))
+    }
+
+    pub fn pkcs8_pem_bytes(&self) -> Result<[u8; 113], ConversionError> {
+        let verifiying_key = VerifyingKey::from_bytes(&self.0)?;
+        let pkcs8 = verifiying_key.to_public_key_pem(LineEnding::default())?;
+        Ok(pkcs8.as_bytes().try_into()?)
+    }
+}
+
+impl fmt::Debug for RealmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RealmId({}...)", &self.to_base64()[..8])
+    }
+}
+
+impl fmt::Display for RealmId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_base64())
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct RealmAuthorizationDocument {
+    pub realm_id: RealmId,
+    pub roles: HashMap<RoleId, Role>,
+    pub operation_restrictions: HashMap<RealmLevelOperation, HashSet<Ulid>>,
+}
+
+impl RealmAuthorizationDocument {
+    /// The realm administrator role of a new realm; its id follows from the realm id.
+    pub fn default_realm_doc(realm_id: RealmId) -> Self {
+        let mut roles = HashMap::new();
+        let admin = named_id(realm_id.as_bytes(), "realm_admin");
+        roles.insert(
+            admin,
+            Role {
+                role_id: admin,
+                name: "realm_admin".to_string(),
+                permissions: HashMap::from([(format!("/{realm_id}/admin/**"), Permission::WRITE)]),
+                assigned_users: HashSet::new(),
+            },
+        );
+        RealmAuthorizationDocument {
+            realm_id,
+            roles,
+            operation_restrictions: HashMap::new(),
+        }
+    }
+
+    pub fn to_bytes(&self, _actor: &Actor) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq, Hash)]
+pub enum RealmLevelOperation {
+    CreateGroup,
+    ListGroups,
+    ManageRealmRoles,
+    ManageRealmConfig,
+}
+
+impl TryFrom<String> for RealmLevelOperation {
+    type Error = ConversionError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "CreateGroup" => Ok(RealmLevelOperation::CreateGroup),
+            "ListGroups" => Ok(RealmLevelOperation::ListGroups),
+            "ManageRealmRoles" => Ok(RealmLevelOperation::ManageRealmRoles),
+            "ManageRealmConfig" => Ok(RealmLevelOperation::ManageRealmConfig),
+            a => Err(ConversionError::InvalidOperationConversion(a.to_string())),
+        }
+    }
+}
+
+impl std::fmt::Display for RealmLevelOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            match self {
+                RealmLevelOperation::CreateGroup => "CreateGroup",
+                RealmLevelOperation::ListGroups => "ListGroups",
+                RealmLevelOperation::ManageRealmRoles => "ManageRealmRoles",
+                RealmLevelOperation::ManageRealmConfig => "ManageRealmConfig",
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PortalFeatureError {
+    #[error("at most {MAX_PORTAL_FEATURES} portal features are allowed")]
+    TooMany,
+    #[error("portal feature names need 1 to {MAX_FEATURE_NAME} characters of a-z, 0-9 or '-'")]
+    InvalidName,
+}
+
+/// A node's position on a map in degrees times 10^7, so replicated state holds no floats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCoordinates {
+    pub lat_e7: i32,
+    pub lon_e7: i32,
+}
+
+impl NodeCoordinates {
+    /// Rounds finite degrees within the latitude and longitude ranges; others are refused.
+    pub fn from_degrees(lat: f64, lon: f64) -> Option<Self> {
+        let valid = lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0;
+        valid.then(|| Self {
+            lat_e7: (lat * 1e7).round() as i32,
+            lon_e7: (lon * 1e7).round() as i32,
+        })
+    }
+
+    /// Latitude and longitude in degrees.
+    pub fn degrees(&self) -> (f64, f64) {
+        (f64::from(self.lat_e7) / 1e7, f64::from(self.lon_e7) / 1e7)
+    }
+
+    pub fn valid(&self) -> bool {
+        self.lat_e7.unsigned_abs() <= 900_000_000 && self.lon_e7.unsigned_abs() <= 1_800_000_000
+    }
+}
+
+/// Where a node is shown on a map: a readable place name and coordinates. Presentation only:
+/// placement, distinct locations and routing never read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePlace {
+    pub name: Option<String>,
+    pub coordinates: Option<NodeCoordinates>,
+}
+
+impl NodePlace {
+    /// Whether the place holds something, a name in its normalized form and valid coordinates.
+    pub fn valid(&self) -> bool {
+        let name = (self.name.as_ref())
+            .is_none_or(|name| normalize_node_name(name).as_ref() == Some(name));
+        (self.name.is_some() || self.coordinates.is_some())
+            && name
+            && self
+                .coordinates
+                .is_none_or(|coordinates| coordinates.valid())
+    }
+}
+
+/// One realm-wide bearer token revocation. The expiry is the revoked token's
+/// own `exp`: past it the token no longer validates, so the entry is pruned and
+/// the replicated set stays bounded by one token lifetime of revocations.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct TokenRevocation {
+    pub token_hash: String,
+    pub expires_at: u64,
+}
+
+/// Realm-wide quota policy. Lives in the realm config (Class-1, replicated
+/// everywhere) so enforcement is local and group admins cannot raise their
+/// own limits.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct QuotaConfig {
+    #[serde(rename = "default_group_quota_bytes")]
+    pub default_quota_bytes: Option<u64>,
+    pub grace_factor_percent: u32,
+    pub warn_threshold_percent: u32,
+    pub group_overrides: Vec<GroupQuotaOverride>,
+    #[serde(rename = "max_groups_per_user")]
+    pub groups_per_user: Option<u32>,
+    #[serde(rename = "user_group_cap_overrides")]
+    pub group_cap_overrides: Vec<UserCapOverride>,
+    #[serde(rename = "max_devices_per_user")]
+    pub devices_per_user: Option<u32>,
+    /// Inbound requests one user device may send a realm node per minute.
+    /// `None` leaves devices uncapped.
+    #[serde(rename = "device_requests_per_minute")]
+    pub device_request_rate: Option<u32>,
+    /// Inbound requests one user device may keep in flight at a realm node at
+    /// once, which is what bounds long blob pulls. `None` leaves them uncapped.
+    pub device_concurrent_pulls: Option<u32>,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            default_quota_bytes: None,
+            grace_factor_percent: 110,
+            warn_threshold_percent: 85,
+            group_overrides: Vec::new(),
+            groups_per_user: Some(3),
+            group_cap_overrides: Vec::new(),
+            devices_per_user: None,
+            device_request_rate: None,
+            device_concurrent_pulls: None,
+        }
+    }
+}
+
+impl QuotaConfig {
+    /// None = unlimited.
+    pub fn max_groups_for(&self, user_id: &UserId) -> Option<u32> {
+        self.group_cap_overrides
+            .iter()
+            .find(|over| over.user_id == *user_id)
+            .map(|over| over.max_groups)
+            .unwrap_or(self.groups_per_user)
+    }
+
+    /// Resolves the effective pre-grace quota (in bytes) for a group: the group override's `quota_bytes`
+    /// when an override exists (an override with `quota_bytes: None` makes the group explicitly unlimited),
+    /// else the realm `default_quota_bytes`. `None` means unlimited.
+    pub fn group_quota_bytes(&self, group_id: &GroupId) -> Option<u64> {
+        match self
+            .group_overrides
+            .iter()
+            .find(|over| over.group_id == *group_id)
+        {
+            Some(over) => over.quota_bytes,
+            None => self.default_quota_bytes,
+        }
+    }
+
+    /// Returns the effective group quota scaled by its group or global grace factor.
+    /// `None` means the applicable override or realm default leaves the group unlimited.
+    pub fn effective_group_ceiling(&self, group_id: &GroupId) -> Option<u64> {
+        let over = self
+            .group_overrides
+            .iter()
+            .find(|over| over.group_id == *group_id);
+        let quota = self.group_quota_bytes(group_id)?;
+        let grace = over
+            .and_then(|over| over.grace_factor_percent)
+            .unwrap_or(self.grace_factor_percent);
+        let ceiling = u128::from(quota) * u128::from(grace) / 100;
+        Some(ceiling.min(u128::from(u64::MAX)) as u64)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct GroupQuotaOverride {
+    pub group_id: GroupId,
+    pub quota_bytes: Option<u64>,
+    pub grace_factor_percent: Option<u32>,
+}
+
+/// Whether copies of a distributed range besides its coordinator's count toward group quotas:
+/// the realm default and per-group exceptions. References never count.
+#[derive(Clone, Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaQuota {
+    pub count: bool,
+    pub groups: BTreeMap<GroupId, bool>,
+}
+
+impl ReplicaQuota {
+    /// The group's exception, else the realm default.
+    pub fn counts(&self, group_id: &GroupId) -> bool {
+        self.groups.get(group_id).copied().unwrap_or(self.count)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct UserCapOverride {
+    pub user_id: UserId,
+    pub max_groups: Option<u32>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum RealmDiscoveryConfig {
+    Static {
+        endpoints: Vec<StaticRealmEndpoint>,
+    },
+    Dynamic {
+        methods: Vec<DynamicDiscoveryMethod>,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum DynamicDiscoveryMethod {
+    IrohDns {
+        origins: Vec<String>,
+        relay_policy: RelayPolicy,
+    },
+    DhtSigned {
+        ttl_secs: u64,
+        refresh_after_secs: u64,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum RelayPolicy {
+    Disabled,
+    Default,
+    Custom { relays: Vec<String> },
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct RealmNode {
+    pub node_id: String,
+    pub kind: RealmNodeKind,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub enum RealmNodeKind {
+    Management,
+    Server,
+    /// Owner-bound user device (laptop). Never a sync/holder target. The owner
+    /// is fixed at enrollment and is a security input: every User-node decision
+    /// reads it from here, never from a label or a self-authored descriptor.
+    User {
+        owner: UserId,
+    },
+}
+
+impl RealmNodeKind {
+    /// Whether nodes of this kind carry shared realm responsibilities: holder and placement membership,
+    /// sync publication and relay, administrative event origination, routing and distributed-query
+    /// targeting. A User node has none of them, whoever owns it.
+    pub fn is_sync_eligible(&self) -> bool {
+        !matches!(self, RealmNodeKind::User { .. })
+    }
+
+    /// Owner of a User-kind device; `None` for infrastructure nodes.
+    pub fn owner(&self) -> Option<UserId> {
+        match self {
+            RealmNodeKind::User { owner } => Some(*owner),
+            RealmNodeKind::Management | RealmNodeKind::Server => None,
+        }
+    }
+
+    /// Value of the derived, read-only kind label placement views carry.
+    pub fn label(&self) -> &'static str {
+        match self {
+            RealmNodeKind::Management => "management",
+            RealmNodeKind::Server => "server",
+            RealmNodeKind::User { .. } => "user",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct StaticRealmEndpoint {
+    pub node_id: String,
+    pub endpoint_addr: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct RealmEndpointAnnouncement {
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub endpoint_addr: iroh::EndpointAddr,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub sequence: u64,
+    pub signature: iroh::Signature,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+pub struct OidcProviderConfig {
+    pub id: String,
+    pub issuer: String,
+    pub audience: String,
+    pub discovery_url: String,
+}
+
 /// A class or realm binding names a strategy the config does not define, so no
 /// class placement can be derived without inventing one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
@@ -1189,31 +1142,6 @@ pub enum JobOwnerError {
     /// Fail-closed: binding or range state is missing, conflicted, or unsynced.
     #[error("job-control placement unavailable: {0}")]
     Unavailable(String),
-}
-
-fn sort_canonical<T: Serialize>(values: &mut Vec<T>) -> Result<(), ConversionError> {
-    let mut keyed = std::mem::take(values)
-        .into_iter()
-        .map(|value| Ok((postcard::to_allocvec(&value)?, value)))
-        .collect::<Result<Vec<_>, ConversionError>>()?;
-    keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    *values = keyed.into_iter().map(|(_, value)| value).collect();
-    Ok(())
-}
-
-pub fn default_discovery_config() -> RealmDiscoveryConfig {
-    RealmDiscoveryConfig::Dynamic {
-        methods: vec![
-            DynamicDiscoveryMethod::IrohDns {
-                origins: vec!["n0".to_string()],
-                relay_policy: RelayPolicy::Default,
-            },
-            DynamicDiscoveryMethod::DhtSigned {
-                ttl_secs: 300,
-                refresh_after_secs: 60,
-            },
-        ],
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
@@ -1268,6 +1196,78 @@ pub struct MetadataPathOverride {
     pub group_id: GroupId,
     pub path_prefix: String,
     pub replication_factor: u32,
+}
+
+/// Bounds the realm portal feature defaults that every node replicates.
+pub fn validate_portal_features(
+    features: &BTreeMap<String, bool>,
+) -> Result<(), PortalFeatureError> {
+    if features.len() > MAX_PORTAL_FEATURES {
+        return Err(PortalFeatureError::TooMany);
+    }
+    let valid = |name: &String| {
+        (1..=MAX_FEATURE_NAME).contains(&name.len())
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    if !features.keys().all(valid) {
+        return Err(PortalFeatureError::InvalidName);
+    }
+    Ok(())
+}
+
+/// The one node display name rule: trimmed, non-empty, at most [`MAX_NODE_NAME`] characters
+/// and free of control characters. `None` means the name is refused.
+pub fn normalize_node_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let length = trimmed.chars().count();
+    ((1..=MAX_NODE_NAME).contains(&length) && !trimmed.chars().any(char::is_control))
+        .then(|| trimmed.to_string())
+}
+
+pub fn endpoint_signing_bytes(
+    realm_id: &RealmId,
+    node_id: &NodeId,
+    endpoint_addr: &iroh::EndpointAddr,
+    issued_at: u64,
+    expires_at: u64,
+    sequence: u64,
+) -> Result<Vec<u8>, postcard::Error> {
+    postcard::to_allocvec(&(
+        ENDPOINT_ANNOUNCEMENT_DOMAIN,
+        realm_id,
+        node_id,
+        endpoint_addr,
+        issued_at,
+        expires_at,
+        sequence,
+    ))
+}
+
+pub fn default_discovery_config() -> RealmDiscoveryConfig {
+    RealmDiscoveryConfig::Dynamic {
+        methods: vec![
+            DynamicDiscoveryMethod::IrohDns {
+                origins: vec!["n0".to_string()],
+                relay_policy: RelayPolicy::Default,
+            },
+            DynamicDiscoveryMethod::DhtSigned {
+                ttl_secs: 300,
+                refresh_after_secs: 60,
+            },
+        ],
+    }
+}
+
+fn sort_canonical<T: Serialize>(values: &mut Vec<T>) -> Result<(), ConversionError> {
+    let mut keyed = std::mem::take(values)
+        .into_iter()
+        .map(|value| Ok((postcard::to_allocvec(&value)?, value)))
+        .collect::<Result<Vec<_>, ConversionError>>()?;
+    keyed.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    *values = keyed.into_iter().map(|(_, value)| value).collect();
+    Ok(())
 }
 
 fn normalize_replication_factor(replication_factor: u32) -> usize {

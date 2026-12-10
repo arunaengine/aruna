@@ -14,13 +14,6 @@ use ulid::Ulid;
 
 use crate::structs::checksum::ChecksumAlgorithm;
 
-/// What a row says about its file: size, checksums and modification time.
-type Described = (
-    Option<u64>,
-    Vec<(ChecksumAlgorithm, Vec<u8>)>,
-    Option<SystemTime>,
-);
-
 /// Table bytes one step reads; a header and every row must fit into one chunk.
 pub const TABLE_CHUNK: usize = 256 * 1024;
 /// Metadata entry naming the columns free text search matches, comma separated.
@@ -39,103 +32,9 @@ pub const RECORD_ETAG: &str = "etag";
 pub const RECORD_CONTENT_TYPE: &str = "content_type";
 /// Column of a record row's metadata as a JSON object of strings.
 pub const RECORD_METADATA: &str = "metadata";
-/// Whether version metadata names columns that metadata search matches.
-pub fn searchable(metadata: &std::collections::HashMap<String, String>) -> bool {
-    metadata.contains_key(SEARCH_TEXT_KEY) || metadata.contains_key(SEARCH_EXACT_KEY)
-}
 
 /// Query words this long also match the longer words that start with them.
 pub const PREFIX_CHARS: usize = 3;
-
-/// Whether `tokens` hold `word`, or a token that starts with it when `word` is long enough.
-pub fn token_matches(tokens: &BTreeSet<String>, word: &str) -> bool {
-    match word.chars().count() >= PREFIX_CHARS {
-        true => (tokens.range::<str, _>((Bound::Included(word), Bound::Unbounded)))
-            .next()
-            .is_some_and(|token| token.starts_with(word)),
-        false => tokens.contains(word),
-    }
-}
-
-/// The lowercase alphanumeric words of `text` that free text search matches.
-pub fn search_tokens(text: &str) -> Vec<String> {
-    (text.split(|c: char| !c.is_alphanumeric()))
-        .filter(|word| !word.is_empty() && word.len() <= 40)
-        .map(str::to_lowercase)
-        .collect()
-}
-
-/// The free text tokens and `column=value` terms a version's own selection entries name.
-pub fn search_terms(
-    metadata: &std::collections::HashMap<String, String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let columns = |key: &str| {
-        let names = metadata.get(key).map(String::as_str).unwrap_or_default();
-        let names: Vec<&str> = names.split(',').filter(|name| !name.is_empty()).collect();
-        (names.into_iter()).filter_map(|name| Some((name, metadata.get(name)?)))
-    };
-    let text = (columns(SEARCH_TEXT_KEY))
-        .flat_map(|(_, value)| search_tokens(value))
-        .collect();
-    let exact = (columns(SEARCH_EXACT_KEY))
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    (text, exact)
-}
-
-/// Splits a metadata query into free text and exact `column=value` terms; a value with spaces
-/// is quoted, as in `assembly_level="Complete Genome"`.
-pub fn query_terms(query: &str) -> (String, Vec<String>) {
-    let (mut text, mut exact) = (Vec::new(), Vec::new());
-    let mut rest = query.trim_start();
-    while !rest.is_empty() {
-        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let word = &rest[..word_end];
-        match word.split_once('=') {
-            Some((column, value)) if !column.is_empty() => {
-                let (value, end) = match value.starts_with('"') {
-                    true => {
-                        let start = word_end - value.len() + 1;
-                        let close = quoted_end(&rest[start..]);
-                        (
-                            &rest[start..start + close],
-                            (start + close + 1).min(rest.len()),
-                        )
-                    }
-                    false => (value, word_end),
-                };
-                exact.push(format!("{}={value}", column.to_ascii_lowercase()));
-                rest = &rest[end..];
-            }
-            _ => {
-                text.push(word);
-                rest = &rest[word_end..];
-            }
-        }
-        rest = rest.trim_start();
-    }
-    (text.join(" "), exact)
-}
-
-fn quoted_end(text: &str) -> usize {
-    text.find('"').unwrap_or(text.len())
-}
-
-/// Whether a version's metadata matches every token of `text` and every exact `column=value`.
-pub fn metadata_matches(
-    metadata: &std::collections::HashMap<String, String>,
-    text: &str,
-    exact: &[String],
-) -> bool {
-    if !searchable(metadata) {
-        return false;
-    }
-    let (tokens, terms) = search_terms(metadata);
-    search_tokens(text)
-        .iter()
-        .all(|token| token_matches(&tokens, token))
-        && exact.iter().all(|term| terms.contains(term))
-}
 
 /// Requests per second one node sends to the read connector unless the import names a rate.
 pub const DEFAULT_TABLE_RATE: u32 = 10;
@@ -149,6 +48,80 @@ pub struct TableImport {
     /// Requests per second per node toward the read connector; `None` uses the default.
     #[serde(default)]
     pub rate: Option<u32>,
+}
+
+impl TableImport {
+    /// Checks the descriptor before any byte is read.
+    pub fn validate(&self) -> Result<(), TableError> {
+        let format = &self.format;
+        let delimiter = ascii_byte(format.delimiter, "delimiter")?;
+        let quote = format
+            .quote
+            .map(|quote| ascii_byte(quote, "quote"))
+            .transpose()?;
+        let comment = (format.comment)
+            .map(|comment| ascii_byte(comment, "comment"))
+            .transpose()?;
+        if quote == Some(delimiter) || comment == Some(delimiter) {
+            return Err(TableError::Format("the delimiter must differ".to_string()));
+        }
+        match &format.header {
+            TableHeader::Row(0) => {
+                return Err(TableError::Format("header rows count from 1".to_string()));
+            }
+            TableHeader::LastComment if comment.is_none() => {
+                let reason = "a comment header needs a comment character";
+                return Err(TableError::Format(reason.to_string()));
+            }
+            TableHeader::Columns(columns) => check_names(columns)?,
+            _ => {}
+        }
+        if self.rate == Some(0) {
+            return Err(TableError::Format("the rate must be positive".to_string()));
+        }
+        let rows = &self.rows;
+        let source = template_parts(&rows.source)?;
+        let target = template_parts(&rows.target)?;
+        for parts in [&source, &target] {
+            if !parts.iter().any(|part| matches!(part, Part::Column { .. })) {
+                let reason = "source and target templates must name a column";
+                return Err(TableError::Mapping(reason.to_string()));
+            }
+        }
+        let described = rows.size.is_some() || rows.modified.is_some();
+        if rows.kind == RowKind::Folder && (described || !rows.checksums.is_empty()) {
+            let reason = "size, checksums and modified describe file rows only";
+            return Err(TableError::Mapping(reason.to_string()));
+        }
+        if rows.kind == RowKind::Folder && !rows.mirrors.is_empty() {
+            let reason = "mirror templates describe file rows only; folders use job mappings";
+            return Err(TableError::Mapping(reason.to_string()));
+        }
+        for mirror in &rows.mirrors {
+            template_parts(&mirror.source)?;
+        }
+        if rows.kind == RowKind::Record && rows.size.is_none() {
+            let reason = "record rows need a size column";
+            return Err(TableError::Mapping(reason.to_string()));
+        }
+        let mut algorithms = BTreeSet::new();
+        for checksum in &rows.checksums {
+            if !algorithms.insert(checksum_algorithm(&checksum.algorithm)?) {
+                let reason = format!("checksum `{}` is named twice", checksum.algorithm);
+                return Err(TableError::Mapping(reason));
+            }
+        }
+        if let TableSource::Connector(path) = &self.source
+            && path.trim().is_empty()
+        {
+            return Err(TableError::Mapping("the table path is empty".to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate.unwrap_or(DEFAULT_TABLE_RATE).max(1)
+    }
 }
 
 /// Where the table is read: below the job's read connector, or an object stored in Aruna.
@@ -179,18 +152,6 @@ pub struct TableFormat {
     /// `None` decides by a `.gz` name or the gzip magic bytes.
     #[serde(default)]
     pub gzip: Option<bool>,
-}
-
-fn comma() -> char {
-    ','
-}
-
-fn double_quote() -> Option<char> {
-    Some('"')
-}
-
-fn empty_null() -> Vec<String> {
-    vec![String::new()]
 }
 
 impl Default for TableFormat {
@@ -276,17 +237,6 @@ pub struct ChecksumColumn {
     pub column: String,
 }
 
-fn checksum_algorithm(name: &str) -> Result<ChecksumAlgorithm, TableError> {
-    match name {
-        "md5" => Ok(ChecksumAlgorithm::Md5),
-        "sha1" => Ok(ChecksumAlgorithm::Sha1),
-        "sha256" => Ok(ChecksumAlgorithm::Sha256),
-        other => Err(TableError::Mapping(format!(
-            "unknown checksum algorithm `{other}`"
-        ))),
-    }
-}
-
 /// Keeps rows whose column holds one of the values.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowFilter {
@@ -308,308 +258,8 @@ pub enum TableError {
     Gzip(String),
 }
 
-/// One part of a template: literal text or a column value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Part {
-    Text(String),
-    Column { name: String, basename: bool },
-}
-
-fn template_parts(template: &str) -> Result<Vec<Part>, TableError> {
-    let invalid = |reason: &str| TableError::Mapping(format!("template `{template}` {reason}"));
-    let mut parts = Vec::new();
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        if open > 0 {
-            parts.push(Part::Text(rest[..open].to_string()));
-        }
-        let close = (rest[open..].find('}')).ok_or_else(|| invalid("has an open brace"))?;
-        let inner = &rest[open + 1..open + close];
-        let (name, basename) = match inner.split_once('|') {
-            Some((name, "basename")) => (name, true),
-            Some(_) => return Err(invalid("uses an unknown function")),
-            None => (inner, false),
-        };
-        if name.is_empty() || name.contains('{') {
-            return Err(invalid("names no column"));
-        }
-        parts.push(Part::Column {
-            name: name.to_string(),
-            basename,
-        });
-        rest = &rest[open + close + 1..];
-    }
-    if rest.contains('}') {
-        return Err(invalid("has a closing brace without an opening one"));
-    }
-    if !rest.is_empty() {
-        parts.push(Part::Text(rest.to_string()));
-    }
-    Ok(parts)
-}
-
-fn ascii_byte(value: char, field: &str) -> Result<u8, TableError> {
-    match value.is_ascii() && value != '\n' && value != '\r' {
-        true => Ok(value as u8),
-        false => Err(TableError::Format(format!(
-            "`{field}` must be one ASCII character"
-        ))),
-    }
-}
-
-impl TableImport {
-    /// Checks the descriptor before any byte is read.
-    pub fn validate(&self) -> Result<(), TableError> {
-        let format = &self.format;
-        let delimiter = ascii_byte(format.delimiter, "delimiter")?;
-        let quote = format
-            .quote
-            .map(|quote| ascii_byte(quote, "quote"))
-            .transpose()?;
-        let comment = (format.comment)
-            .map(|comment| ascii_byte(comment, "comment"))
-            .transpose()?;
-        if quote == Some(delimiter) || comment == Some(delimiter) {
-            return Err(TableError::Format("the delimiter must differ".to_string()));
-        }
-        match &format.header {
-            TableHeader::Row(0) => {
-                return Err(TableError::Format("header rows count from 1".to_string()));
-            }
-            TableHeader::LastComment if comment.is_none() => {
-                let reason = "a comment header needs a comment character";
-                return Err(TableError::Format(reason.to_string()));
-            }
-            TableHeader::Columns(columns) => check_names(columns)?,
-            _ => {}
-        }
-        if self.rate == Some(0) {
-            return Err(TableError::Format("the rate must be positive".to_string()));
-        }
-        let rows = &self.rows;
-        let source = template_parts(&rows.source)?;
-        let target = template_parts(&rows.target)?;
-        for parts in [&source, &target] {
-            if !parts.iter().any(|part| matches!(part, Part::Column { .. })) {
-                let reason = "source and target templates must name a column";
-                return Err(TableError::Mapping(reason.to_string()));
-            }
-        }
-        let described = rows.size.is_some() || rows.modified.is_some();
-        if rows.kind == RowKind::Folder && (described || !rows.checksums.is_empty()) {
-            let reason = "size, checksums and modified describe file rows only";
-            return Err(TableError::Mapping(reason.to_string()));
-        }
-        if rows.kind == RowKind::Folder && !rows.mirrors.is_empty() {
-            let reason = "mirror templates describe file rows only; folders use job mappings";
-            return Err(TableError::Mapping(reason.to_string()));
-        }
-        for mirror in &rows.mirrors {
-            template_parts(&mirror.source)?;
-        }
-        if rows.kind == RowKind::Record && rows.size.is_none() {
-            let reason = "record rows need a size column";
-            return Err(TableError::Mapping(reason.to_string()));
-        }
-        let mut algorithms = BTreeSet::new();
-        for checksum in &rows.checksums {
-            if !algorithms.insert(checksum_algorithm(&checksum.algorithm)?) {
-                let reason = format!("checksum `{}` is named twice", checksum.algorithm);
-                return Err(TableError::Mapping(reason));
-            }
-        }
-        if let TableSource::Connector(path) = &self.source
-            && path.trim().is_empty()
-        {
-            return Err(TableError::Mapping("the table path is empty".to_string()));
-        }
-        Ok(())
-    }
-
-    pub fn rate(&self) -> u32 {
-        self.rate.unwrap_or(DEFAULT_TABLE_RATE).max(1)
-    }
-}
-
-fn check_names(columns: &[String]) -> Result<(), TableError> {
-    let mut seen = BTreeSet::new();
-    for column in columns {
-        if column.is_empty() || !seen.insert(column.as_str()) {
-            let reason = format!("column `{column}` is empty or repeated");
-            return Err(TableError::Header(reason));
-        }
-    }
-    Ok(())
-}
-
-/// Whether a metadata key travels safely as an `x-amz-meta-*` header.
-fn header_safe(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= MAX_METADATA_KEY
-        && (key.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-}
-
-/// Whether the table is gzip compressed: as the format says, else by name or magic bytes.
-pub fn is_gzip(format: &TableFormat, name: &str, first: &[u8]) -> bool {
-    format
-        .gzip
-        .unwrap_or_else(|| name.ends_with(".gz") || first.starts_with(&[0x1f, 0x8b]))
-}
-
-/// The header of a table and the bytes of the first chunk it takes, a leading BOM included.
-pub fn read_header(
-    format: &TableFormat,
-    bytes: &[u8],
-    complete: bool,
-) -> Result<(Vec<String>, usize), TableError> {
-    let start = match bytes.starts_with(b"\xef\xbb\xbf") {
-        true => 3,
-        false => 0,
-    };
-    let body = &bytes[start..];
-    let line_end = |from: usize| -> Result<usize, TableError> {
-        match body[from..].iter().position(|byte| *byte == b'\n') {
-            Some(newline) => Ok(from + newline + 1),
-            None if complete => Ok(body.len()),
-            None => Err(TableError::Header(
-                "the header is not in the first chunk".to_string(),
-            )),
-        }
-    };
-    let (columns, used) = match &format.header {
-        TableHeader::Columns(columns) => (columns.clone(), 0),
-        TableHeader::FirstRow | TableHeader::Row(_) => {
-            let mut skip = 0;
-            if let TableHeader::Row(row) = format.header {
-                for _ in 1..row {
-                    skip = line_end(skip)?;
-                }
-            }
-            let (rows, _) = parse_rows(format, None, &body[skip..], complete)?;
-            let Some((Ok(fields), end)) = rows.into_iter().next() else {
-                return Err(TableError::Header(
-                    "the table has no header row".to_string(),
-                ));
-            };
-            let names = fields.into_iter().map(Option::unwrap_or_default).collect();
-            (names, skip + end)
-        }
-        TableHeader::LastComment => {
-            let comment = format.comment.map(|comment| comment as u8);
-            let mut at = 0;
-            let mut last = None;
-            while at < body.len() && Some(body[at]) == comment {
-                let end = line_end(at)?;
-                last = Some((at + 1, end));
-                at = end;
-            }
-            if at == body.len() && !complete {
-                return Err(TableError::Header(
-                    "the header is not in the first chunk".to_string(),
-                ));
-            }
-            let (from, to) = last.ok_or_else(|| {
-                TableError::Header("the table has no comment header line".to_string())
-            })?;
-            let line = std::str::from_utf8(&body[from..to])
-                .map_err(|_| TableError::Header("the header is not UTF-8".to_string()))?;
-            let mut plain = format.clone();
-            plain.comment = None;
-            let (rows, _) = parse_rows(&plain, None, line.trim().as_bytes(), true)?;
-            let Some((Ok(fields), _)) = rows.into_iter().next() else {
-                return Err(TableError::Header(
-                    "the comment header is empty".to_string(),
-                ));
-            };
-            (
-                fields.into_iter().map(Option::unwrap_or_default).collect(),
-                at,
-            )
-        }
-    };
-    let columns: Vec<String> = columns.iter().map(|name| name.trim().to_string()).collect();
-    check_names(&columns)?;
-    Ok((columns, start + used))
-}
-
 /// One parsed row: its fields, `None` for a null value, or why it is unusable.
 pub type ParsedRow = Result<Vec<Option<String>>, String>;
-
-/// Parses the rows of `bytes` with the end offset of each. Unless `complete`, the last row may
-/// be cut, so it is left for the next chunk; the second value is the bytes the rows used.
-pub fn parse_rows(
-    format: &TableFormat,
-    width: Option<usize>,
-    bytes: &[u8],
-    complete: bool,
-) -> Result<(Vec<(ParsedRow, usize)>, usize), TableError> {
-    let mut builder = csv::ReaderBuilder::new();
-    builder
-        .delimiter(format.delimiter as u8)
-        .has_headers(false)
-        .flexible(true)
-        .comment(format.comment.map(|comment| comment as u8));
-    match format.quote {
-        Some(quote) => builder.quote(quote as u8),
-        None => builder.quoting(false),
-    };
-    let mut reader = builder.from_reader(bytes);
-    let mut record = csv::ByteRecord::new();
-    let mut rows = Vec::new();
-    loop {
-        match reader.read_byte_record(&mut record) {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => return Err(TableError::Format(error.to_string())),
-        }
-        let end = reader.position().byte() as usize;
-        rows.push((parse_fields(format, width, &record), end));
-    }
-    if complete {
-        return Ok((rows, bytes.len()));
-    }
-    // Only a record reaching the chunk's end may be cut; one followed by more bytes is whole.
-    if rows.last().is_some_and(|(_, end)| *end >= bytes.len()) {
-        rows.pop();
-    }
-    let used = skip_lines(format, bytes, rows.last().map_or(0, |(_, end)| *end));
-    if used == 0 && bytes.len() >= TABLE_CHUNK {
-        return Err(TableError::RowTooLong);
-    }
-    Ok((rows, used))
-}
-
-/// The offset after the whole comment and blank lines that start at `at`.
-fn skip_lines(format: &TableFormat, bytes: &[u8], mut at: usize) -> usize {
-    loop {
-        let rest = &bytes[at..];
-        let blank = rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
-        let comment =
-            (format.comment).is_some_and(|comment| rest.first() == Some(&(comment as u8)));
-        let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
-            return at;
-        };
-        if !blank && !comment {
-            return at;
-        }
-        at += newline + 1;
-    }
-}
-
-fn parse_fields(format: &TableFormat, width: Option<usize>, record: &csv::ByteRecord) -> ParsedRow {
-    if let Some(width) = width
-        && record.len() != width
-    {
-        return Err(format!("the row has {} columns, not {width}", record.len()));
-    }
-    (record.iter())
-        .map(|field| {
-            let field = std::str::from_utf8(field).map_err(|_| "the row is not UTF-8")?;
-            let null = format.nulls.iter().any(|null| null == field);
-            Ok((!null).then(|| field.to_string()))
-        })
-        .collect()
-}
 
 /// What one row of a table becomes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -639,9 +289,6 @@ pub struct TableEntry {
     /// Further sources as the row renders them, each with its connector; a null value gives none.
     pub mirrors: Vec<(Ulid, String)>,
 }
-
-/// A template's parts, each column with its index in the table.
-type Template = Vec<(Part, Option<usize>)>;
 
 /// The row mapping resolved against one table's columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -861,134 +508,6 @@ impl RowMapper {
     }
 }
 
-/// Adds a record row's metadata object; the search selection entries are the only `aruna-`
-/// keys it may carry, as the import itself writes them.
-fn record_metadata(object: &str, metadata: &mut BTreeMap<String, String>) -> Result<(), String> {
-    let entries: BTreeMap<String, String> = serde_json::from_str(object)
-        .map_err(|error| format!("the metadata is no JSON object of strings: {error}"))?;
-    for (key, value) in entries {
-        let selection = key == SEARCH_TEXT_KEY || key == SEARCH_EXACT_KEY;
-        if !header_safe(&key) || (key.starts_with("aruna-") && !selection) {
-            return Err(format!("`{key}` cannot be a metadata key"));
-        }
-        if value.len() > MAX_METADATA_VALUE {
-            return Err(format!("the value of `{key}` is too long"));
-        }
-        metadata.entry(key).or_insert(value);
-    }
-    match metadata.len() <= MAX_METADATA_ENTRIES {
-        true => Ok(()),
-        false => Err(format!(
-            "at most {MAX_METADATA_ENTRIES} metadata entries fit an object"
-        )),
-    }
-}
-
-fn render<'a>(
-    parts: &[(Part, Option<usize>)],
-    value: &impl Fn(usize) -> Option<&'a str>,
-) -> Option<String> {
-    let mut rendered = String::new();
-    for (part, index) in parts {
-        match (part, index) {
-            (Part::Text(text), _) => rendered.push_str(text),
-            (Part::Column { basename, .. }, Some(index)) => {
-                let value = value(*index).filter(|value| !value.is_empty())?;
-                match basename {
-                    true => rendered.push_str(value.trim_end_matches('/').rsplit('/').next()?),
-                    false => rendered.push_str(value),
-                }
-            }
-            (Part::Column { .. }, None) => return None,
-        }
-    }
-    Some(rendered)
-}
-
-/// A source value as a canonical path below the connector, whose base a URL must start with.
-pub fn source_path(value: &str, base: Option<&str>) -> Result<String, String> {
-    let path = connector_path(value, base)?;
-    canonical_path(&path).ok_or_else(|| format!("the source `{value}` is not a canonical path"))
-}
-
-/// A further source's path: canonical, with no segment a server would trim, so its READ check
-/// and its reads name the same file.
-pub fn mirror_path(value: &str, base: Option<&str>) -> Result<String, String> {
-    let path = source_path(value, base)?;
-    match path.split('/').all(|segment| segment.trim() == segment) {
-        true => Ok(path),
-        false => Err(format!(
-            "the source `{value}` has a segment with outer spaces"
-        )),
-    }
-}
-
-fn connector_path(value: &str, base: Option<&str>) -> Result<String, String> {
-    if !value.contains("://") {
-        return Ok(value.to_string());
-    }
-    let outside = || format!("the source `{value}` is outside the connector's base");
-    let base = base.ok_or_else(outside)?;
-    let base = base.trim_end_matches('/');
-    match value.strip_prefix(base) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => decoded(rest)
-            .ok_or_else(|| format!("the source `{value}` holds an invalid escaped segment")),
-        _ => Err(outside()),
-    }
-}
-
-/// A URL path with each segment decoded once; an escaped `/` would change its structure.
-fn decoded(path: &str) -> Option<String> {
-    let segments = path.split('/').map(|segment| {
-        let segment = percent_encoding::percent_decode_str(segment)
-            .decode_utf8()
-            .ok()?;
-        (!segment.contains('/')).then(|| segment.into_owned())
-    });
-    Some(segments.collect::<Option<Vec<_>>>()?.join("/"))
-}
-
-/// The path without leading and trailing `/`; `None` for empty, `.` or `..` segments.
-fn canonical_path(path: &str) -> Option<String> {
-    let path = path.trim_matches('/');
-    let invalid = path.is_empty()
-        || path.chars().any(|c| c.is_control() || c == '\\')
-        || (path.split('/')).any(|segment| segment.is_empty() || segment == "." || segment == "..");
-    (!invalid).then(|| path.to_string())
-}
-
-/// Compressed bytes a cursor received and has not decoded yet. While the transport has not
-/// ended, empty input answers `WouldBlock`, so the decoder keeps its state for the next push.
-struct Pending {
-    bytes: Vec<u8>,
-    read: usize,
-    ended: bool,
-}
-
-impl Read for Pending {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let available = self.fill_buf()?;
-        let count = available.len().min(out.len());
-        out[..count].copy_from_slice(&available[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
-impl BufRead for Pending {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        match (self.read < self.bytes.len(), self.ended) {
-            (true, _) => Ok(&self.bytes[self.read..]),
-            (false, true) => Ok(&[]),
-            (false, false) => Err(std::io::ErrorKind::WouldBlock.into()),
-        }
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.read += amount;
-    }
-}
-
 /// Decompresses a gzip table in order and keeps its decoder between the chunks one read takes,
 /// so every compressed byte is decoded once. It decodes only as far as the next chunk needs and
 /// discards bytes before the read position as they are produced, so memory stays bounded.
@@ -1081,6 +600,488 @@ impl GzipCursor {
             self.ended && taken == self.kept.len(),
         )
     }
+}
+
+/// Whether version metadata names columns that metadata search matches.
+pub fn searchable(metadata: &std::collections::HashMap<String, String>) -> bool {
+    metadata.contains_key(SEARCH_TEXT_KEY) || metadata.contains_key(SEARCH_EXACT_KEY)
+}
+
+/// Whether `tokens` hold `word`, or a token that starts with it when `word` is long enough.
+pub fn token_matches(tokens: &BTreeSet<String>, word: &str) -> bool {
+    match word.chars().count() >= PREFIX_CHARS {
+        true => (tokens.range::<str, _>((Bound::Included(word), Bound::Unbounded)))
+            .next()
+            .is_some_and(|token| token.starts_with(word)),
+        false => tokens.contains(word),
+    }
+}
+
+/// The lowercase alphanumeric words of `text` that free text search matches.
+pub fn search_tokens(text: &str) -> Vec<String> {
+    (text.split(|c: char| !c.is_alphanumeric()))
+        .filter(|word| !word.is_empty() && word.len() <= 40)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// The free text tokens and `column=value` terms a version's own selection entries name.
+pub fn search_terms(
+    metadata: &std::collections::HashMap<String, String>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let columns = |key: &str| {
+        let names = metadata.get(key).map(String::as_str).unwrap_or_default();
+        let names: Vec<&str> = names.split(',').filter(|name| !name.is_empty()).collect();
+        (names.into_iter()).filter_map(|name| Some((name, metadata.get(name)?)))
+    };
+    let text = (columns(SEARCH_TEXT_KEY))
+        .flat_map(|(_, value)| search_tokens(value))
+        .collect();
+    let exact = (columns(SEARCH_EXACT_KEY))
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    (text, exact)
+}
+
+/// Splits a metadata query into free text and exact `column=value` terms; a value with spaces
+/// is quoted, as in `assembly_level="Complete Genome"`.
+pub fn query_terms(query: &str) -> (String, Vec<String>) {
+    let (mut text, mut exact) = (Vec::new(), Vec::new());
+    let mut rest = query.trim_start();
+    while !rest.is_empty() {
+        let word_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let word = &rest[..word_end];
+        match word.split_once('=') {
+            Some((column, value)) if !column.is_empty() => {
+                let (value, end) = match value.starts_with('"') {
+                    true => {
+                        let start = word_end - value.len() + 1;
+                        let close = quoted_end(&rest[start..]);
+                        (
+                            &rest[start..start + close],
+                            (start + close + 1).min(rest.len()),
+                        )
+                    }
+                    false => (value, word_end),
+                };
+                exact.push(format!("{}={value}", column.to_ascii_lowercase()));
+                rest = &rest[end..];
+            }
+            _ => {
+                text.push(word);
+                rest = &rest[word_end..];
+            }
+        }
+        rest = rest.trim_start();
+    }
+    (text.join(" "), exact)
+}
+
+/// Whether a version's metadata matches every token of `text` and every exact `column=value`.
+pub fn metadata_matches(
+    metadata: &std::collections::HashMap<String, String>,
+    text: &str,
+    exact: &[String],
+) -> bool {
+    if !searchable(metadata) {
+        return false;
+    }
+    let (tokens, terms) = search_terms(metadata);
+    search_tokens(text)
+        .iter()
+        .all(|token| token_matches(&tokens, token))
+        && exact.iter().all(|term| terms.contains(term))
+}
+
+/// Whether the table is gzip compressed: as the format says, else by name or magic bytes.
+pub fn is_gzip(format: &TableFormat, name: &str, first: &[u8]) -> bool {
+    format
+        .gzip
+        .unwrap_or_else(|| name.ends_with(".gz") || first.starts_with(&[0x1f, 0x8b]))
+}
+
+/// The header of a table and the bytes of the first chunk it takes, a leading BOM included.
+pub fn read_header(
+    format: &TableFormat,
+    bytes: &[u8],
+    complete: bool,
+) -> Result<(Vec<String>, usize), TableError> {
+    let start = match bytes.starts_with(b"\xef\xbb\xbf") {
+        true => 3,
+        false => 0,
+    };
+    let body = &bytes[start..];
+    let line_end = |from: usize| -> Result<usize, TableError> {
+        match body[from..].iter().position(|byte| *byte == b'\n') {
+            Some(newline) => Ok(from + newline + 1),
+            None if complete => Ok(body.len()),
+            None => Err(TableError::Header(
+                "the header is not in the first chunk".to_string(),
+            )),
+        }
+    };
+    let (columns, used) = match &format.header {
+        TableHeader::Columns(columns) => (columns.clone(), 0),
+        TableHeader::FirstRow | TableHeader::Row(_) => {
+            let mut skip = 0;
+            if let TableHeader::Row(row) = format.header {
+                for _ in 1..row {
+                    skip = line_end(skip)?;
+                }
+            }
+            let (rows, _) = parse_rows(format, None, &body[skip..], complete)?;
+            let Some((Ok(fields), end)) = rows.into_iter().next() else {
+                return Err(TableError::Header(
+                    "the table has no header row".to_string(),
+                ));
+            };
+            let names = fields.into_iter().map(Option::unwrap_or_default).collect();
+            (names, skip + end)
+        }
+        TableHeader::LastComment => {
+            let comment = format.comment.map(|comment| comment as u8);
+            let mut at = 0;
+            let mut last = None;
+            while at < body.len() && Some(body[at]) == comment {
+                let end = line_end(at)?;
+                last = Some((at + 1, end));
+                at = end;
+            }
+            if at == body.len() && !complete {
+                return Err(TableError::Header(
+                    "the header is not in the first chunk".to_string(),
+                ));
+            }
+            let (from, to) = last.ok_or_else(|| {
+                TableError::Header("the table has no comment header line".to_string())
+            })?;
+            let line = std::str::from_utf8(&body[from..to])
+                .map_err(|_| TableError::Header("the header is not UTF-8".to_string()))?;
+            let mut plain = format.clone();
+            plain.comment = None;
+            let (rows, _) = parse_rows(&plain, None, line.trim().as_bytes(), true)?;
+            let Some((Ok(fields), _)) = rows.into_iter().next() else {
+                return Err(TableError::Header(
+                    "the comment header is empty".to_string(),
+                ));
+            };
+            (
+                fields.into_iter().map(Option::unwrap_or_default).collect(),
+                at,
+            )
+        }
+    };
+    let columns: Vec<String> = columns.iter().map(|name| name.trim().to_string()).collect();
+    check_names(&columns)?;
+    Ok((columns, start + used))
+}
+
+/// Parses the rows of `bytes` with the end offset of each. Unless `complete`, the last row may
+/// be cut, so it is left for the next chunk; the second value is the bytes the rows used.
+pub fn parse_rows(
+    format: &TableFormat,
+    width: Option<usize>,
+    bytes: &[u8],
+    complete: bool,
+) -> Result<(Vec<(ParsedRow, usize)>, usize), TableError> {
+    let mut builder = csv::ReaderBuilder::new();
+    builder
+        .delimiter(format.delimiter as u8)
+        .has_headers(false)
+        .flexible(true)
+        .comment(format.comment.map(|comment| comment as u8));
+    match format.quote {
+        Some(quote) => builder.quote(quote as u8),
+        None => builder.quoting(false),
+    };
+    let mut reader = builder.from_reader(bytes);
+    let mut record = csv::ByteRecord::new();
+    let mut rows = Vec::new();
+    loop {
+        match reader.read_byte_record(&mut record) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => return Err(TableError::Format(error.to_string())),
+        }
+        let end = reader.position().byte() as usize;
+        rows.push((parse_fields(format, width, &record), end));
+    }
+    if complete {
+        return Ok((rows, bytes.len()));
+    }
+    // Only a record reaching the chunk's end may be cut; one followed by more bytes is whole.
+    if rows.last().is_some_and(|(_, end)| *end >= bytes.len()) {
+        rows.pop();
+    }
+    let used = skip_lines(format, bytes, rows.last().map_or(0, |(_, end)| *end));
+    if used == 0 && bytes.len() >= TABLE_CHUNK {
+        return Err(TableError::RowTooLong);
+    }
+    Ok((rows, used))
+}
+
+/// A source value as a canonical path below the connector, whose base a URL must start with.
+pub fn source_path(value: &str, base: Option<&str>) -> Result<String, String> {
+    let path = connector_path(value, base)?;
+    canonical_path(&path).ok_or_else(|| format!("the source `{value}` is not a canonical path"))
+}
+
+/// A further source's path: canonical, with no segment a server would trim, so its READ check
+/// and its reads name the same file.
+pub fn mirror_path(value: &str, base: Option<&str>) -> Result<String, String> {
+    let path = source_path(value, base)?;
+    match path.split('/').all(|segment| segment.trim() == segment) {
+        true => Ok(path),
+        false => Err(format!(
+            "the source `{value}` has a segment with outer spaces"
+        )),
+    }
+}
+
+/// One part of a template: literal text or a column value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Column { name: String, basename: bool },
+}
+
+/// A template's parts, each column with its index in the table.
+type Template = Vec<(Part, Option<usize>)>;
+
+/// What a row says about its file: size, checksums and modification time.
+type Described = (
+    Option<u64>,
+    Vec<(ChecksumAlgorithm, Vec<u8>)>,
+    Option<SystemTime>,
+);
+
+/// Compressed bytes a cursor received and has not decoded yet. While the transport has not
+/// ended, empty input answers `WouldBlock`, so the decoder keeps its state for the next push.
+struct Pending {
+    bytes: Vec<u8>,
+    read: usize,
+    ended: bool,
+}
+
+impl Read for Pending {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let count = available.len().min(out.len());
+        out[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+impl BufRead for Pending {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        match (self.read < self.bytes.len(), self.ended) {
+            (true, _) => Ok(&self.bytes[self.read..]),
+            (false, true) => Ok(&[]),
+            (false, false) => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.read += amount;
+    }
+}
+
+fn ascii_byte(value: char, field: &str) -> Result<u8, TableError> {
+    match value.is_ascii() && value != '\n' && value != '\r' {
+        true => Ok(value as u8),
+        false => Err(TableError::Format(format!(
+            "`{field}` must be one ASCII character"
+        ))),
+    }
+}
+
+fn check_names(columns: &[String]) -> Result<(), TableError> {
+    let mut seen = BTreeSet::new();
+    for column in columns {
+        if column.is_empty() || !seen.insert(column.as_str()) {
+            let reason = format!("column `{column}` is empty or repeated");
+            return Err(TableError::Header(reason));
+        }
+    }
+    Ok(())
+}
+
+fn template_parts(template: &str) -> Result<Vec<Part>, TableError> {
+    let invalid = |reason: &str| TableError::Mapping(format!("template `{template}` {reason}"));
+    let mut parts = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            parts.push(Part::Text(rest[..open].to_string()));
+        }
+        let close = (rest[open..].find('}')).ok_or_else(|| invalid("has an open brace"))?;
+        let inner = &rest[open + 1..open + close];
+        let (name, basename) = match inner.split_once('|') {
+            Some((name, "basename")) => (name, true),
+            Some(_) => return Err(invalid("uses an unknown function")),
+            None => (inner, false),
+        };
+        if name.is_empty() || name.contains('{') {
+            return Err(invalid("names no column"));
+        }
+        parts.push(Part::Column {
+            name: name.to_string(),
+            basename,
+        });
+        rest = &rest[open + close + 1..];
+    }
+    if rest.contains('}') {
+        return Err(invalid("has a closing brace without an opening one"));
+    }
+    if !rest.is_empty() {
+        parts.push(Part::Text(rest.to_string()));
+    }
+    Ok(parts)
+}
+
+fn checksum_algorithm(name: &str) -> Result<ChecksumAlgorithm, TableError> {
+    match name {
+        "md5" => Ok(ChecksumAlgorithm::Md5),
+        "sha1" => Ok(ChecksumAlgorithm::Sha1),
+        "sha256" => Ok(ChecksumAlgorithm::Sha256),
+        other => Err(TableError::Mapping(format!(
+            "unknown checksum algorithm `{other}`"
+        ))),
+    }
+}
+
+fn comma() -> char {
+    ','
+}
+
+fn double_quote() -> Option<char> {
+    Some('"')
+}
+
+fn empty_null() -> Vec<String> {
+    vec![String::new()]
+}
+
+fn render<'a>(
+    parts: &[(Part, Option<usize>)],
+    value: &impl Fn(usize) -> Option<&'a str>,
+) -> Option<String> {
+    let mut rendered = String::new();
+    for (part, index) in parts {
+        match (part, index) {
+            (Part::Text(text), _) => rendered.push_str(text),
+            (Part::Column { basename, .. }, Some(index)) => {
+                let value = value(*index).filter(|value| !value.is_empty())?;
+                match basename {
+                    true => rendered.push_str(value.trim_end_matches('/').rsplit('/').next()?),
+                    false => rendered.push_str(value),
+                }
+            }
+            (Part::Column { .. }, None) => return None,
+        }
+    }
+    Some(rendered)
+}
+
+/// Adds a record row's metadata object; the search selection entries are the only `aruna-`
+/// keys it may carry, as the import itself writes them.
+fn record_metadata(object: &str, metadata: &mut BTreeMap<String, String>) -> Result<(), String> {
+    let entries: BTreeMap<String, String> = serde_json::from_str(object)
+        .map_err(|error| format!("the metadata is no JSON object of strings: {error}"))?;
+    for (key, value) in entries {
+        let selection = key == SEARCH_TEXT_KEY || key == SEARCH_EXACT_KEY;
+        if !header_safe(&key) || (key.starts_with("aruna-") && !selection) {
+            return Err(format!("`{key}` cannot be a metadata key"));
+        }
+        if value.len() > MAX_METADATA_VALUE {
+            return Err(format!("the value of `{key}` is too long"));
+        }
+        metadata.entry(key).or_insert(value);
+    }
+    match metadata.len() <= MAX_METADATA_ENTRIES {
+        true => Ok(()),
+        false => Err(format!(
+            "at most {MAX_METADATA_ENTRIES} metadata entries fit an object"
+        )),
+    }
+}
+
+/// Whether a metadata key travels safely as an `x-amz-meta-*` header.
+fn header_safe(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_METADATA_KEY
+        && (key.bytes()).all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// The path without leading and trailing `/`; `None` for empty, `.` or `..` segments.
+fn canonical_path(path: &str) -> Option<String> {
+    let path = path.trim_matches('/');
+    let invalid = path.is_empty()
+        || path.chars().any(|c| c.is_control() || c == '\\')
+        || (path.split('/')).any(|segment| segment.is_empty() || segment == "." || segment == "..");
+    (!invalid).then(|| path.to_string())
+}
+
+fn quoted_end(text: &str) -> usize {
+    text.find('"').unwrap_or(text.len())
+}
+
+/// The offset after the whole comment and blank lines that start at `at`.
+fn skip_lines(format: &TableFormat, bytes: &[u8], mut at: usize) -> usize {
+    loop {
+        let rest = &bytes[at..];
+        let blank = rest.starts_with(b"\n") || rest.starts_with(b"\r\n");
+        let comment =
+            (format.comment).is_some_and(|comment| rest.first() == Some(&(comment as u8)));
+        let Some(newline) = rest.iter().position(|byte| *byte == b'\n') else {
+            return at;
+        };
+        if !blank && !comment {
+            return at;
+        }
+        at += newline + 1;
+    }
+}
+
+fn parse_fields(format: &TableFormat, width: Option<usize>, record: &csv::ByteRecord) -> ParsedRow {
+    if let Some(width) = width
+        && record.len() != width
+    {
+        return Err(format!("the row has {} columns, not {width}", record.len()));
+    }
+    (record.iter())
+        .map(|field| {
+            let field = std::str::from_utf8(field).map_err(|_| "the row is not UTF-8")?;
+            let null = format.nulls.iter().any(|null| null == field);
+            Ok((!null).then(|| field.to_string()))
+        })
+        .collect()
+}
+
+fn connector_path(value: &str, base: Option<&str>) -> Result<String, String> {
+    if !value.contains("://") {
+        return Ok(value.to_string());
+    }
+    let outside = || format!("the source `{value}` is outside the connector's base");
+    let base = base.ok_or_else(outside)?;
+    let base = base.trim_end_matches('/');
+    match value.strip_prefix(base) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => decoded(rest)
+            .ok_or_else(|| format!("the source `{value}` holds an invalid escaped segment")),
+        _ => Err(outside()),
+    }
+}
+
+/// A URL path with each segment decoded once; an escaped `/` would change its structure.
+fn decoded(path: &str) -> Option<String> {
+    let segments = path.split('/').map(|segment| {
+        let segment = percent_encoding::percent_decode_str(segment)
+            .decode_utf8()
+            .ok()?;
+        (!segment.contains('/')).then(|| segment.into_owned())
+    });
+    Some(segments.collect::<Option<Vec<_>>>()?.join("/"))
 }
 
 #[cfg(test)]

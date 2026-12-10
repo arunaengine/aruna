@@ -16,6 +16,92 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
 
+/// Single row of the usage keyspace; the quarantine keyspace itself stays a pure
+/// `topic || actor || actor_seq` prefix scan.
+pub const QUARANTINE_USAGE_KEY: &[u8] = b"usage";
+
+/// Hard defaults for [`SyncQuarantineCapacity`].
+pub const QUARANTINE_MAX_RECORDS: u64 = 4_096;
+pub const QUARANTINE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A replicated sync event that failed permanent validation, retained for inspection instead of being
+/// silently dropped (#338). Evidence is committed in the same transaction as the cursor that advances
+/// past it, so a topic never moves ahead of an unpersisted rejection.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncQuarantineRecord {
+    pub identity: SyncQuarantineIdentity,
+    pub reason: String,
+    pub quarantined_at_ms: u64,
+    /// Set by an operator through the admin surface; only acknowledged rows are prunable.
+    pub acknowledged: bool,
+    pub evidence: SyncQuarantineEvidence,
+}
+
+impl SyncQuarantineRecord {
+    pub fn new(
+        identity: SyncQuarantineIdentity,
+        evidence: SyncQuarantineEvidence,
+        reason: &str,
+        quarantined_at_ms: u64,
+    ) -> Self {
+        Self {
+            identity,
+            reason: reason.to_string(),
+            quarantined_at_ms,
+            acknowledged: false,
+            evidence,
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+
+    /// `None` for raw evidence, which by definition has no decodable event.
+    pub fn decoded_event(&self) -> Option<DocumentEvent> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { bytes, .. } => postcard::from_bytes(bytes).ok(),
+            SyncQuarantineEvidence::Raw { .. } => None,
+        }
+    }
+
+    pub fn event_id(&self) -> Option<Ulid> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { event_id, .. } => Some(*event_id),
+            SyncQuarantineEvidence::Raw { .. } => None,
+        }
+    }
+
+    pub fn family(&self) -> Option<SyncQuarantineFamily> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { family, .. } => Some(*family),
+            SyncQuarantineEvidence::Raw { .. } => None,
+        }
+    }
+
+    pub fn target(&self) -> Option<&DocumentTarget> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { target, .. } => Some(target),
+            SyncQuarantineEvidence::Raw { .. } => None,
+        }
+    }
+
+    pub fn origin(&self) -> Option<NodeId> {
+        match &self.evidence {
+            SyncQuarantineEvidence::Event { origin_node_id, .. } => Some(*origin_node_id),
+            SyncQuarantineEvidence::Raw { .. } => None,
+        }
+    }
+
+    pub fn storage_key(&self) -> Vec<u8> {
+        self.identity.storage_key()
+    }
+}
+
 /// A permanently rejected sync operation awaiting durable evidence. Evidence is
 /// materialized only as the cursor advances past it, so both land in one
 /// transaction; the identity is transport-derived, so undecodable payloads stay keyed.
@@ -56,14 +142,6 @@ impl SyncRejection {
         self.identity.topic
     }
 }
-
-/// Single row of the usage keyspace; the quarantine keyspace itself stays a pure
-/// `topic || actor || actor_seq` prefix scan.
-pub const QUARANTINE_USAGE_KEY: &[u8] = b"usage";
-
-/// Hard defaults for [`SyncQuarantineCapacity`].
-pub const QUARANTINE_MAX_RECORDS: u64 = 4_096;
-pub const QUARANTINE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Which `DocumentEvent` variant the retained envelope carries, so listings
 /// can group by family without decoding `event_bytes`.
@@ -150,112 +228,6 @@ impl SyncQuarantineEvidence {
     }
 }
 
-/// A replicated sync event that failed permanent validation, retained for inspection instead of being
-/// silently dropped (#338). Evidence is committed in the same transaction as the cursor that advances
-/// past it, so a topic never moves ahead of an unpersisted rejection.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SyncQuarantineRecord {
-    pub identity: SyncQuarantineIdentity,
-    pub reason: String,
-    pub quarantined_at_ms: u64,
-    /// Set by an operator through the admin surface; only acknowledged rows are prunable.
-    pub acknowledged: bool,
-    pub evidence: SyncQuarantineEvidence,
-}
-
-impl SyncQuarantineRecord {
-    pub fn new(
-        identity: SyncQuarantineIdentity,
-        evidence: SyncQuarantineEvidence,
-        reason: &str,
-        quarantined_at_ms: u64,
-    ) -> Self {
-        Self {
-            identity,
-            reason: reason.to_string(),
-            quarantined_at_ms,
-            acknowledged: false,
-            evidence,
-        }
-    }
-
-    pub fn to_bytes(&self) -> Result<Vec<u8>, ConversionError> {
-        Ok(postcard::to_allocvec(self)?)
-    }
-
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
-        Ok(postcard::from_bytes(bytes)?)
-    }
-
-    /// `None` for raw evidence, which by definition has no decodable event.
-    pub fn decoded_event(&self) -> Option<DocumentEvent> {
-        match &self.evidence {
-            SyncQuarantineEvidence::Event { bytes, .. } => postcard::from_bytes(bytes).ok(),
-            SyncQuarantineEvidence::Raw { .. } => None,
-        }
-    }
-
-    pub fn event_id(&self) -> Option<Ulid> {
-        match &self.evidence {
-            SyncQuarantineEvidence::Event { event_id, .. } => Some(*event_id),
-            SyncQuarantineEvidence::Raw { .. } => None,
-        }
-    }
-
-    pub fn family(&self) -> Option<SyncQuarantineFamily> {
-        match &self.evidence {
-            SyncQuarantineEvidence::Event { family, .. } => Some(*family),
-            SyncQuarantineEvidence::Raw { .. } => None,
-        }
-    }
-
-    pub fn target(&self) -> Option<&DocumentTarget> {
-        match &self.evidence {
-            SyncQuarantineEvidence::Event { target, .. } => Some(target),
-            SyncQuarantineEvidence::Raw { .. } => None,
-        }
-    }
-
-    pub fn origin(&self) -> Option<NodeId> {
-        match &self.evidence {
-            SyncQuarantineEvidence::Event { origin_node_id, .. } => Some(*origin_node_id),
-            SyncQuarantineEvidence::Raw { .. } => None,
-        }
-    }
-
-    pub fn storage_key(&self) -> Vec<u8> {
-        self.identity.storage_key()
-    }
-}
-
-/// Key: `topic || actor || actor_seq`, all immutable transport identity. The
-/// sequence is big-endian so a topic's rows sort by publisher and delivery
-/// order, and a redelivery of the same op overwrites exactly its own row.
-pub fn sync_quarantine_key(identity: &SyncQuarantineIdentity) -> Vec<u8> {
-    let mut key = Vec::with_capacity(TopicId::LEN + ActorId::LEN + 8);
-    key.extend_from_slice(identity.topic.as_bytes());
-    key.extend_from_slice(identity.actor.as_bytes());
-    key.extend_from_slice(&identity.actor_seq.to_be_bytes());
-    key
-}
-
-fn event_family(event: &DocumentEvent) -> SyncQuarantineFamily {
-    match event {
-        DocumentEvent::Upsert { .. } => SyncQuarantineFamily::Upsert,
-        DocumentEvent::Delete { .. } => SyncQuarantineFamily::Delete,
-        DocumentEvent::AdminOperation { .. } => SyncQuarantineFamily::AdminOperation,
-    }
-}
-
-fn event_origin(event: &DocumentEvent) -> NodeId {
-    match event {
-        DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
-            change.current.actor
-        }
-        DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
-    }
-}
-
 /// Durable accounting for the quarantine store, written in the same batch as
 /// every row write and every prune delete so a crash cannot desynchronize it.
 /// Acknowledged rows keep occupying capacity until they are pruned.
@@ -332,6 +304,17 @@ pub struct SyncQuarantineWrite {
     pub row: (KeySpace, Key, Value),
 }
 
+/// Key: `topic || actor || actor_seq`, all immutable transport identity. The
+/// sequence is big-endian so a topic's rows sort by publisher and delivery
+/// order, and a redelivery of the same op overwrites exactly its own row.
+pub fn sync_quarantine_key(identity: &SyncQuarantineIdentity) -> Vec<u8> {
+    let mut key = Vec::with_capacity(TopicId::LEN + ActorId::LEN + 8);
+    key.extend_from_slice(identity.topic.as_bytes());
+    key.extend_from_slice(identity.actor.as_bytes());
+    key.extend_from_slice(&identity.actor_seq.to_be_bytes());
+    key
+}
+
 /// Build the evidence row for one permanently rejected operation and the usage
 /// total it leaves behind. Fails closed at capacity: the caller must leave the
 /// topic cursor unpersisted rather than drop the evidence or grow the store.
@@ -402,6 +385,23 @@ pub fn quarantine_row_entry(
         ByteView::from(record.storage_key()),
         ByteView::from(record.to_bytes()?),
     ))
+}
+
+fn event_family(event: &DocumentEvent) -> SyncQuarantineFamily {
+    match event {
+        DocumentEvent::Upsert { .. } => SyncQuarantineFamily::Upsert,
+        DocumentEvent::Delete { .. } => SyncQuarantineFamily::Delete,
+        DocumentEvent::AdminOperation { .. } => SyncQuarantineFamily::AdminOperation,
+    }
+}
+
+fn event_origin(event: &DocumentEvent) -> NodeId {
+    match event {
+        DocumentEvent::Upsert { change, .. } | DocumentEvent::Delete { change, .. } => {
+            change.current.actor
+        }
+        DocumentEvent::AdminOperation { event, .. } => event.origin_node_id,
+    }
 }
 
 #[cfg(test)]

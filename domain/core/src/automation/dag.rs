@@ -29,202 +29,6 @@ pub struct DagPlan {
     pub needs: Vec<Vec<usize>>,
 }
 
-/// Effective upstream stage names per stage; omitted `needs` defaults to `[previous_stage]`.
-pub fn effective_needs(stages: &[Stage]) -> Vec<Vec<String>> {
-    stages
-        .iter()
-        .enumerate()
-        .map(|(index, stage)| match &stage.needs {
-            Some(list) => list.clone(),
-            None if index > 0 => vec![stages[index - 1].name.clone()],
-            None => Vec::new(),
-        })
-        .collect()
-}
-
-/// Extracts stage names referenced as `{{stages.<name>...}}` inside a JSON or text template.
-pub fn stage_refs(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("{{") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find("}}") else {
-            break;
-        };
-        let expr = after[..close].trim();
-        if let Some(tail) = expr.strip_prefix("stages.") {
-            let name = tail.split('.').next().unwrap_or_default().trim();
-            if !name.is_empty() {
-                found.push(name.to_string());
-            }
-        }
-        rest = &after[close + 2..];
-    }
-    found
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= MAX_NAME_LEN
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
-        })
-}
-
-fn check_text(label: &str, text: &str) -> Result<(), String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{label} must not be empty"));
-    }
-    if trimmed.len() > MAX_MESSAGE_LEN {
-        return Err(format!("{label} exceeds {MAX_MESSAGE_LEN} characters"));
-    }
-    if trimmed.contains('<') || trimmed.contains('>') {
-        return Err(format!("{label} must be plain text without HTML tags"));
-    }
-    Ok(())
-}
-
-fn check_limits(limits: &Limits) -> Result<(), String> {
-    if limits.max_active_firings == Some(0) || limits.max_concurrent_workflows == Some(0) {
-        return Err("concurrency limits must be at least 1".into());
-    }
-    if limits.per_hour == Some(0) || limits.per_day == Some(0) {
-        return Err("rate limits must be at least 1".into());
-    }
-    if let Some(depth) = limits.max_chain_depth
-        && (depth == 0 || depth > MAX_CHAIN_DEPTH)
-    {
-        return Err(format!("max_chain_depth must be in 1..={MAX_CHAIN_DEPTH}"));
-    }
-    if limits.cpu_cores == Some(0) || limits.ram_bytes == Some(0) || limits.walltime_ms == Some(0) {
-        return Err("compute limits must be greater than zero".into());
-    }
-    Ok(())
-}
-
-fn check_triggers(triggers: &[Trigger]) -> Result<(), String> {
-    if triggers.is_empty() || triggers.len() > MAX_STAGES {
-        return Err(format!("automations need 1..={MAX_STAGES} triggers"));
-    }
-    for trigger in triggers {
-        match trigger {
-            Trigger::DataUploaded {
-                bucket,
-                prefix,
-                pattern,
-            } => {
-                if bucket.is_empty() {
-                    return Err("data_uploaded trigger needs a bucket".into());
-                }
-                if prefix.starts_with('/') || prefix.contains("..") {
-                    return Err("data_uploaded prefix must be relative without `..`".into());
-                }
-                if let Some(pat) = pattern
-                    && (pat.is_empty() || pat.contains('/'))
-                {
-                    return Err("data_uploaded filename pattern must not contain `/`".into());
-                }
-            }
-            Trigger::Schedule(schedule) => validate_schedule(schedule)?,
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn check_stage(stage: &Stage, needs: &BTreeSet<&str>, spec: &Spec) -> Result<(), String> {
-    let name = &stage.name;
-    match &stage.kind {
-        StageKind::Run {
-            version,
-            values_json,
-            inputs_json,
-            output_bucket,
-            output_prefix,
-            ..
-        } => {
-            if *version == 0 {
-                return Err(format!("stage `{name}` needs a workflow version >= 1"));
-            }
-            if let Some(prefix) = output_prefix {
-                if output_bucket.as_deref().unwrap_or_default().is_empty() {
-                    return Err(format!("stage `{name}` needs output_bucket with prefix"));
-                }
-                if prefix.starts_with('/') || prefix.contains("..") {
-                    return Err(format!("stage `{name}` has an invalid output_prefix"));
-                }
-            }
-            for text in std::iter::once(values_json.as_str()).chain(inputs_json.as_deref()) {
-                for referenced in stage_refs(text) {
-                    if !needs.contains(referenced.as_str()) {
-                        return Err(format!(
-                            "stage `{name}` references `{referenced}` outside its `needs`"
-                        ));
-                    }
-                }
-            }
-        }
-        StageKind::Copy {
-            from_stage,
-            dest_bucket,
-            dest_template,
-            allow_downgrade,
-            ..
-        } => {
-            if !needs.contains(from_stage.as_str()) {
-                return Err(format!("copy `{name}` must list `{from_stage}` in `needs`"));
-            }
-            if dest_bucket.is_empty() {
-                return Err(format!("copy `{name}` needs a destination bucket"));
-            }
-            expand_copy(
-                dest_template,
-                "2026-01-01",
-                "01K00000000000000000000000",
-                "f",
-            )
-            .map_err(|err| format!("copy `{name}`: {err}"))?;
-            if *allow_downgrade && !spec.scope.allow_downgrade {
-                return Err(format!(
-                    "copy `{name}` enables allow_downgrade outside scope"
-                ));
-            }
-        }
-        StageKind::Dataset {
-            from_stage,
-            metadata_path,
-            name_template,
-            description,
-            ..
-        } => {
-            if !needs.contains(from_stage.as_str()) {
-                return Err(format!(
-                    "dataset `{name}` must list `{from_stage}` in `needs`"
-                ));
-            }
-            if metadata_path.is_empty() || metadata_path.contains("..") {
-                return Err(format!("dataset `{name}` has an invalid metadata_path"));
-            }
-            check_text("dataset name_template", name_template)?;
-            if !description.is_empty() {
-                check_text("dataset description", description)?;
-            }
-        }
-        StageKind::Notify { message, .. } => check_text("notify message", message)?,
-        StageKind::Approval {
-            message,
-            timeout_ms,
-        } => {
-            check_text("approval message", message)?;
-            if *timeout_ms == Some(0) {
-                return Err(format!("approval `{name}` timeout must be > 0"));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Validates triggers, conditions, limits, stage names, references and DAG acyclicity.
 pub fn validate_spec(spec: &Spec) -> Result<DagPlan, String> {
     check_triggers(&spec.triggers)?;
@@ -381,6 +185,202 @@ pub fn spec_workflows(spec: &Spec) -> Vec<(Ulid, u32)> {
             _ => None,
         })
         .collect()
+}
+
+/// Effective upstream stage names per stage; omitted `needs` defaults to `[previous_stage]`.
+pub fn effective_needs(stages: &[Stage]) -> Vec<Vec<String>> {
+    stages
+        .iter()
+        .enumerate()
+        .map(|(index, stage)| match &stage.needs {
+            Some(list) => list.clone(),
+            None if index > 0 => vec![stages[index - 1].name.clone()],
+            None => Vec::new(),
+        })
+        .collect()
+}
+
+/// Extracts stage names referenced as `{{stages.<name>...}}` inside a JSON or text template.
+pub fn stage_refs(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            break;
+        };
+        let expr = after[..close].trim();
+        if let Some(tail) = expr.strip_prefix("stages.") {
+            let name = tail.split('.').next().unwrap_or_default().trim();
+            if !name.is_empty() {
+                found.push(name.to_string());
+            }
+        }
+        rest = &after[close + 2..];
+    }
+    found
+}
+
+fn check_triggers(triggers: &[Trigger]) -> Result<(), String> {
+    if triggers.is_empty() || triggers.len() > MAX_STAGES {
+        return Err(format!("automations need 1..={MAX_STAGES} triggers"));
+    }
+    for trigger in triggers {
+        match trigger {
+            Trigger::DataUploaded {
+                bucket,
+                prefix,
+                pattern,
+            } => {
+                if bucket.is_empty() {
+                    return Err("data_uploaded trigger needs a bucket".into());
+                }
+                if prefix.starts_with('/') || prefix.contains("..") {
+                    return Err("data_uploaded prefix must be relative without `..`".into());
+                }
+                if let Some(pat) = pattern
+                    && (pat.is_empty() || pat.contains('/'))
+                {
+                    return Err("data_uploaded filename pattern must not contain `/`".into());
+                }
+            }
+            Trigger::Schedule(schedule) => validate_schedule(schedule)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_limits(limits: &Limits) -> Result<(), String> {
+    if limits.max_active_firings == Some(0) || limits.max_concurrent_workflows == Some(0) {
+        return Err("concurrency limits must be at least 1".into());
+    }
+    if limits.per_hour == Some(0) || limits.per_day == Some(0) {
+        return Err("rate limits must be at least 1".into());
+    }
+    if let Some(depth) = limits.max_chain_depth
+        && (depth == 0 || depth > MAX_CHAIN_DEPTH)
+    {
+        return Err(format!("max_chain_depth must be in 1..={MAX_CHAIN_DEPTH}"));
+    }
+    if limits.cpu_cores == Some(0) || limits.ram_bytes == Some(0) || limits.walltime_ms == Some(0) {
+        return Err("compute limits must be greater than zero".into());
+    }
+    Ok(())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-')
+        })
+}
+
+fn check_stage(stage: &Stage, needs: &BTreeSet<&str>, spec: &Spec) -> Result<(), String> {
+    let name = &stage.name;
+    match &stage.kind {
+        StageKind::Run {
+            version,
+            values_json,
+            inputs_json,
+            output_bucket,
+            output_prefix,
+            ..
+        } => {
+            if *version == 0 {
+                return Err(format!("stage `{name}` needs a workflow version >= 1"));
+            }
+            if let Some(prefix) = output_prefix {
+                if output_bucket.as_deref().unwrap_or_default().is_empty() {
+                    return Err(format!("stage `{name}` needs output_bucket with prefix"));
+                }
+                if prefix.starts_with('/') || prefix.contains("..") {
+                    return Err(format!("stage `{name}` has an invalid output_prefix"));
+                }
+            }
+            for text in std::iter::once(values_json.as_str()).chain(inputs_json.as_deref()) {
+                for referenced in stage_refs(text) {
+                    if !needs.contains(referenced.as_str()) {
+                        return Err(format!(
+                            "stage `{name}` references `{referenced}` outside its `needs`"
+                        ));
+                    }
+                }
+            }
+        }
+        StageKind::Copy {
+            from_stage,
+            dest_bucket,
+            dest_template,
+            allow_downgrade,
+            ..
+        } => {
+            if !needs.contains(from_stage.as_str()) {
+                return Err(format!("copy `{name}` must list `{from_stage}` in `needs`"));
+            }
+            if dest_bucket.is_empty() {
+                return Err(format!("copy `{name}` needs a destination bucket"));
+            }
+            expand_copy(
+                dest_template,
+                "2026-01-01",
+                "01K00000000000000000000000",
+                "f",
+            )
+            .map_err(|err| format!("copy `{name}`: {err}"))?;
+            if *allow_downgrade && !spec.scope.allow_downgrade {
+                return Err(format!(
+                    "copy `{name}` enables allow_downgrade outside scope"
+                ));
+            }
+        }
+        StageKind::Dataset {
+            from_stage,
+            metadata_path,
+            name_template,
+            description,
+            ..
+        } => {
+            if !needs.contains(from_stage.as_str()) {
+                return Err(format!(
+                    "dataset `{name}` must list `{from_stage}` in `needs`"
+                ));
+            }
+            if metadata_path.is_empty() || metadata_path.contains("..") {
+                return Err(format!("dataset `{name}` has an invalid metadata_path"));
+            }
+            check_text("dataset name_template", name_template)?;
+            if !description.is_empty() {
+                check_text("dataset description", description)?;
+            }
+        }
+        StageKind::Notify { message, .. } => check_text("notify message", message)?,
+        StageKind::Approval {
+            message,
+            timeout_ms,
+        } => {
+            check_text("approval message", message)?;
+            if *timeout_ms == Some(0) {
+                return Err(format!("approval `{name}` timeout must be > 0"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_text(label: &str, text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if trimmed.len() > MAX_MESSAGE_LEN {
+        return Err(format!("{label} exceeds {MAX_MESSAGE_LEN} characters"));
+    }
+    if trimmed.contains('<') || trimmed.contains('>') {
+        return Err(format!("{label} must be plain text without HTML tags"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

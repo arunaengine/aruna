@@ -16,230 +16,6 @@ use crate::structs::execution::workflow_run::RunFile;
 use crate::types::GroupId;
 use crate::user::id::UserId;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FiringState {
-    Running,
-    WaitingForApproval,
-    NeedsAttention,
-    Cancelling,
-    Succeeded,
-    Failed,
-    Cancelled,
-    Skipped,
-}
-
-impl FiringState {
-    pub fn as_str(self) -> &'static str {
-        use FiringState::*;
-        match self {
-            Running => "running",
-            WaitingForApproval => "waiting_for_approval",
-            NeedsAttention => "needs_attention",
-            Cancelling => "cancelling",
-            Succeeded => "succeeded",
-            Failed => "failed",
-            Cancelled => "cancelled",
-            Skipped => "skipped",
-        }
-    }
-    pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Skipped
-        )
-    }
-    pub fn is_active(self) -> bool {
-        !self.is_terminal()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum StageState {
-    #[default]
-    Pending,
-    Ready,
-    Running,
-    WaitingForApproval,
-    NeedsAttention,
-    Cancelling,
-    Succeeded,
-    Failed,
-    Skipped,
-    Cancelled,
-}
-
-impl StageState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Ready => "ready",
-            Self::Running => "running",
-            Self::WaitingForApproval => "waiting_for_approval",
-            Self::NeedsAttention => "needs_attention",
-            Self::Cancelling => "cancelling",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Skipped => "skipped",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    /// `NeedsAttention` is intentionally non-terminal until a person resolves it.
-    pub fn is_terminal(self) -> bool {
-        use StageState::*;
-        matches!(self, Succeeded | Failed | Skipped | Cancelled)
-    }
-
-    pub fn is_in_flight(self) -> bool {
-        matches!(self, Self::Running | Self::Cancelling)
-    }
-}
-
-/// One file committed by a `copy` stage, kept even if a later file fails or is cancelled.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopiedFile {
-    pub source_key: String,
-    pub source_version: Ulid,
-    pub dest_bucket: String,
-    pub dest_key: String,
-    pub dest_version: Ulid,
-    pub bytes: u64,
-}
-
-/// Durable outputs and decisions recorded for one stage of a firing.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageReceipt {
-    pub workflow_run_id: Option<Ulid>,
-    pub outputs: Vec<RunFile>,
-    pub copied: Vec<CopiedFile>,
-    /// Unsettled copy target awaiting human resolution on a `NeedsAttention` copy stage.
-    pub pending_copy: Option<CopiedFile>,
-    /// Whether cancellation has been acknowledged by the child workflow run.
-    pub cancel_sent: bool,
-    pub dataset_id: Option<Ulid>,
-    pub notified: Option<u32>,
-    pub approved_by: Option<UserId>,
-    pub rejected_by: Option<UserId>,
-    pub expires_at_ms: Option<u64>,
-    pub preview_json: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageRun {
-    pub name: String,
-    pub state: StageState,
-    pub attempt: u32,
-    pub started_at_ms: Option<u64>,
-    pub finished_at_ms: Option<u64>,
-    pub error: Option<String>,
-    pub receipt: StageReceipt,
-}
-
-impl StageRun {
-    fn pending(name: &str) -> Self {
-        Self {
-            name: name.into(),
-            state: StageState::Pending,
-            attempt: 1,
-            ..Self::default()
-        }
-    }
-}
-
-/// Audited human resolution of a `NeedsAttention` stage.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Resolution {
-    pub stage: String,
-    pub done: bool,
-    pub actor: UserId,
-    pub note: Option<String>,
-    pub at_ms: u64,
-}
-
-/// Event or manual payload that started one firing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TriggerPayload {
-    Manual {
-        values_json: String,
-        actor: UserId,
-    },
-    DataUploaded {
-        bucket: String,
-        key: String,
-        version_id: Ulid,
-        path: String,
-        size_bytes: Option<u64>,
-    },
-    RunFinished {
-        workflow_id: Ulid,
-        run_id: Ulid,
-        status: RunStatus,
-        outputs: Vec<RunFile>,
-        applet_id: Option<Ulid>,
-        visitor: Option<String>,
-        outside_input: bool,
-        depth: u8,
-    },
-    AppletSubmission {
-        applet_id: Ulid,
-        version_id: Ulid,
-        pseudonym: String,
-        guest: bool,
-        outside_input: bool,
-        bucket: String,
-        key: String,
-        files: Vec<SubmissionFile>,
-    },
-    Schedule {
-        at_ms: u64,
-    },
-}
-
-impl TriggerPayload {
-    pub fn chain_depth(&self) -> u8 {
-        if let Self::RunFinished { depth, .. } = self {
-            *depth
-        } else {
-            0
-        }
-    }
-
-    pub fn outside_input(&self) -> bool {
-        match self {
-            Self::AppletSubmission {
-                guest,
-                outside_input,
-                ..
-            } => *guest || *outside_input,
-            Self::RunFinished { outside_input, .. } => *outside_input,
-            _ => false,
-        }
-    }
-
-    pub fn kind_name(&self) -> &'static str {
-        match self {
-            Self::Manual { .. } => "manual",
-            Self::DataUploaded { .. } => "data_uploaded",
-            Self::RunFinished { .. } => "run_finished",
-            Self::AppletSubmission { .. } => "applet_submission",
-            Self::Schedule { .. } => "schedule",
-        }
-    }
-}
-
-/// Parameters for recording a terminal `Skipped` firing without activating any stages.
-pub struct SkippedFiring<'a> {
-    pub firing_id: Ulid,
-    pub automation_id: Ulid,
-    pub group_id: GroupId,
-    pub revision: u64,
-    pub spec: &'a Spec,
-    pub trigger: TriggerPayload,
-    pub reason: String,
-    pub conditions_checked: Vec<ConditionCheck>,
-    pub now_ms: u64,
-}
-
 /// One execution of an automation DAG, pinned to the approved `spec` at start time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firing {
@@ -626,6 +402,230 @@ impl Firing {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ConversionError> {
         Ok(postcard::from_bytes(bytes)?)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FiringState {
+    Running,
+    WaitingForApproval,
+    NeedsAttention,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+impl FiringState {
+    pub fn as_str(self) -> &'static str {
+        use FiringState::*;
+        match self {
+            Running => "running",
+            WaitingForApproval => "waiting_for_approval",
+            NeedsAttention => "needs_attention",
+            Cancelling => "cancelling",
+            Succeeded => "succeeded",
+            Failed => "failed",
+            Cancelled => "cancelled",
+            Skipped => "skipped",
+        }
+    }
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Skipped
+        )
+    }
+    pub fn is_active(self) -> bool {
+        !self.is_terminal()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageState {
+    #[default]
+    Pending,
+    Ready,
+    Running,
+    WaitingForApproval,
+    NeedsAttention,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Skipped,
+    Cancelled,
+}
+
+impl StageState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::WaitingForApproval => "waiting_for_approval",
+            Self::NeedsAttention => "needs_attention",
+            Self::Cancelling => "cancelling",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// `NeedsAttention` is intentionally non-terminal until a person resolves it.
+    pub fn is_terminal(self) -> bool {
+        use StageState::*;
+        matches!(self, Succeeded | Failed | Skipped | Cancelled)
+    }
+
+    pub fn is_in_flight(self) -> bool {
+        matches!(self, Self::Running | Self::Cancelling)
+    }
+}
+
+/// One file committed by a `copy` stage, kept even if a later file fails or is cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopiedFile {
+    pub source_key: String,
+    pub source_version: Ulid,
+    pub dest_bucket: String,
+    pub dest_key: String,
+    pub dest_version: Ulid,
+    pub bytes: u64,
+}
+
+/// Durable outputs and decisions recorded for one stage of a firing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReceipt {
+    pub workflow_run_id: Option<Ulid>,
+    pub outputs: Vec<RunFile>,
+    pub copied: Vec<CopiedFile>,
+    /// Unsettled copy target awaiting human resolution on a `NeedsAttention` copy stage.
+    pub pending_copy: Option<CopiedFile>,
+    /// Whether cancellation has been acknowledged by the child workflow run.
+    pub cancel_sent: bool,
+    pub dataset_id: Option<Ulid>,
+    pub notified: Option<u32>,
+    pub approved_by: Option<UserId>,
+    pub rejected_by: Option<UserId>,
+    pub expires_at_ms: Option<u64>,
+    pub preview_json: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageRun {
+    pub name: String,
+    pub state: StageState,
+    pub attempt: u32,
+    pub started_at_ms: Option<u64>,
+    pub finished_at_ms: Option<u64>,
+    pub error: Option<String>,
+    pub receipt: StageReceipt,
+}
+
+impl StageRun {
+    fn pending(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            state: StageState::Pending,
+            attempt: 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// Audited human resolution of a `NeedsAttention` stage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    pub stage: String,
+    pub done: bool,
+    pub actor: UserId,
+    pub note: Option<String>,
+    pub at_ms: u64,
+}
+
+/// Event or manual payload that started one firing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerPayload {
+    Manual {
+        values_json: String,
+        actor: UserId,
+    },
+    DataUploaded {
+        bucket: String,
+        key: String,
+        version_id: Ulid,
+        path: String,
+        size_bytes: Option<u64>,
+    },
+    RunFinished {
+        workflow_id: Ulid,
+        run_id: Ulid,
+        status: RunStatus,
+        outputs: Vec<RunFile>,
+        applet_id: Option<Ulid>,
+        visitor: Option<String>,
+        outside_input: bool,
+        depth: u8,
+    },
+    AppletSubmission {
+        applet_id: Ulid,
+        version_id: Ulid,
+        pseudonym: String,
+        guest: bool,
+        outside_input: bool,
+        bucket: String,
+        key: String,
+        files: Vec<SubmissionFile>,
+    },
+    Schedule {
+        at_ms: u64,
+    },
+}
+
+impl TriggerPayload {
+    pub fn chain_depth(&self) -> u8 {
+        if let Self::RunFinished { depth, .. } = self {
+            *depth
+        } else {
+            0
+        }
+    }
+
+    pub fn outside_input(&self) -> bool {
+        match self {
+            Self::AppletSubmission {
+                guest,
+                outside_input,
+                ..
+            } => *guest || *outside_input,
+            Self::RunFinished { outside_input, .. } => *outside_input,
+            _ => false,
+        }
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Manual { .. } => "manual",
+            Self::DataUploaded { .. } => "data_uploaded",
+            Self::RunFinished { .. } => "run_finished",
+            Self::AppletSubmission { .. } => "applet_submission",
+            Self::Schedule { .. } => "schedule",
+        }
+    }
+}
+
+/// Parameters for recording a terminal `Skipped` firing without activating any stages.
+pub struct SkippedFiring<'a> {
+    pub firing_id: Ulid,
+    pub automation_id: Ulid,
+    pub group_id: GroupId,
+    pub revision: u64,
+    pub spec: &'a Spec,
+    pub trigger: TriggerPayload,
+    pub reason: String,
+    pub conditions_checked: Vec<ConditionCheck>,
+    pub now_ms: u64,
 }
 
 #[cfg(test)]

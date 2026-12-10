@@ -29,6 +29,50 @@ pub struct EdamFormatPage {
     pub total: usize,
 }
 
+/// The embedded EDAM release tag, such as `1.25.20260626T1230Z`.
+pub fn edam_release() -> &'static str {
+    &catalog().release
+}
+
+/// All embedded EDAM format terms, sorted by short identifier.
+pub fn edam_formats() -> &'static [EdamFormat] {
+    &catalog().formats
+}
+
+/// Searches EDAM format terms by case-insensitive whitespace words and pages by exclusive `id`.
+pub fn search_formats(query: Option<&str>, cursor: Option<&str>, limit: usize) -> EdamFormatPage {
+    let words: Vec<String> = query
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let matches: Vec<&'static EdamFormat> = edam_formats()
+        .iter()
+        .filter(|term| matches_words(term, &words))
+        .collect();
+    let total = matches.len();
+    let mut rest = matches
+        .into_iter()
+        .filter(|term| cursor.is_none_or(|after| term.id.as_str() > after))
+        .peekable();
+    let cap = limit.clamp(1, MAX_EDAM_LIMIT);
+    let mut items = Vec::with_capacity(cap.min(total));
+    let mut last = None;
+    while items.len() < cap {
+        let Some(term) = rest.next() else {
+            break;
+        };
+        last = Some(term.id.clone());
+        items.push(term);
+    }
+    let next_cursor = rest.peek().and(last);
+    EdamFormatPage {
+        items,
+        next_cursor,
+        total,
+    }
+}
+
 struct ParsedCatalog {
     release: String,
     formats: Vec<EdamFormat>,
@@ -72,50 +116,6 @@ fn parse_catalog(text: &str) -> ParsedCatalog {
     }
     formats.sort_by(|left, right| left.id.cmp(&right.id));
     ParsedCatalog { release, formats }
-}
-
-/// The embedded EDAM release tag, such as `1.25.20260626T1230Z`.
-pub fn edam_release() -> &'static str {
-    &catalog().release
-}
-
-/// All embedded EDAM format terms, sorted by short identifier.
-pub fn edam_formats() -> &'static [EdamFormat] {
-    &catalog().formats
-}
-
-/// Searches EDAM format terms by case-insensitive whitespace words and pages by exclusive `id`.
-pub fn search_formats(query: Option<&str>, cursor: Option<&str>, limit: usize) -> EdamFormatPage {
-    let words: Vec<String> = query
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_lowercase)
-        .collect();
-    let matches: Vec<&'static EdamFormat> = edam_formats()
-        .iter()
-        .filter(|term| matches_words(term, &words))
-        .collect();
-    let total = matches.len();
-    let mut rest = matches
-        .into_iter()
-        .filter(|term| cursor.is_none_or(|after| term.id.as_str() > after))
-        .peekable();
-    let cap = limit.clamp(1, MAX_EDAM_LIMIT);
-    let mut items = Vec::with_capacity(cap.min(total));
-    let mut last = None;
-    while items.len() < cap {
-        let Some(term) = rest.next() else {
-            break;
-        };
-        last = Some(term.id.clone());
-        items.push(term);
-    }
-    let next_cursor = rest.peek().and(last);
-    EdamFormatPage {
-        items,
-        next_cursor,
-        total,
-    }
 }
 
 fn matches_words(term: &EdamFormat, words: &[String]) -> bool {

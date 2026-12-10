@@ -29,93 +29,6 @@ pub mod targets;
 
 use paths::{GROUP_DELETED_PATH, USER_NAME_PATH, event_observes_dot};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminApplyStatus {
-    Applied,
-    Duplicate,
-    Redundant,
-    StaleOriginSequence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum AdminDocumentError {
-    #[error("admin document event target does not match reducer state")]
-    TargetMismatch,
-    #[error("admin document event operation is not supported for target")]
-    UnsupportedTarget,
-    #[error("invalid group join request or decision")]
-    InvalidJoinRequest,
-    #[error("group deletion certificate is invalid")]
-    InvalidGroupDeletion,
-    #[error("group dataset location is invalid")]
-    InvalidLocation,
-    #[error(transparent)]
-    InvalidUserAttribute(#[from] UserAttributeError),
-    #[error("placement labels must not set the derived label `{0}`")]
-    ReservedPlacementLabel(String),
-    #[error("placement strategy replica count must not be zero")]
-    ZeroReplicaCount,
-    #[error(
-        "placement strategy shard count must be a non-zero power of two no greater than {}",
-        MAX_SHARD_COUNT
-    )]
-    InvalidShardCount,
-    #[error("placement strategy shard count cannot be changed")]
-    ShardCountChanged,
-    #[error("placement handle range is malformed")]
-    InvalidHandleRange,
-    #[error("revoked bearer token hash is malformed")]
-    InvalidTokenHash,
-    #[error("candidate placement map is malformed")]
-    InvalidCandidateMap,
-    #[error("placement transition plan is malformed")]
-    InvalidTransitionPlan,
-    #[error("placement transition proof does not verify")]
-    InvalidTransitionProof,
-    #[error("placement transition report does not come from the node it names")]
-    TransitionOriginMismatch,
-    #[error("placement transition report exceeds its size bound")]
-    TransitionReportOversized,
-    #[error("job family placement strategy must not be nil")]
-    NilJobFamily,
-    #[error("job family placement strategy cannot be changed")]
-    JobFamilyChanged,
-    #[error("job family placement strategy cannot be removed")]
-    JobFamilyRemoved,
-    #[error(transparent)]
-    Distribution(#[from] crate::structs::storage::distribution::validate::DistributionError),
-    #[error("publisher cutoffs repeat a set or exceed their bound")]
-    InvalidCutoffs,
-    #[error("node place is empty, or its name or coordinates are invalid")]
-    InvalidNodePlace,
-    #[error("realm vault record does not belong to the entry it is written to")]
-    InvalidVaultRecord,
-    #[error("realm email profile needs a host, a sender and a username with its password")]
-    InvalidEmailProfile,
-    #[error("published plugin entry is malformed or written to another version's path")]
-    InvalidPlugin,
-    #[error("plugin install record is malformed or written to another install's path")]
-    InvalidInstall,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminAttributeVersion {
-    pub value: Option<String>,
-    pub dot: AdminDocumentDot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminConflictValue {
-    pub value: Option<String>,
-    pub dot: AdminDocumentDot,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminConflict {
-    pub path: String,
-    pub values: Vec<AdminConflictValue>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminDocumentState {
     pub target: AdminDocumentTarget,
@@ -128,43 +41,6 @@ pub struct AdminDocumentState {
     pub equivalent_value_dots: BTreeMap<String, BTreeSet<AdminDocumentDot>>,
     pub revocation_floor: u64,
     pub revocation_next_expiry: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RevocationPath {
-    hash: String,
-    expires_at: u64,
-    token_owner: UserId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RevocationCandidate {
-    path: String,
-    expires_at: u64,
-    token_owner: UserId,
-    dot: AdminDocumentDot,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct RevocationGroup {
-    paths: BTreeSet<String>,
-    candidates: Vec<RevocationCandidate>,
-    event_ids: BTreeSet<Ulid>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RevocationIndex {
-    now: u64,
-    groups: BTreeMap<String, RevocationGroup>,
-    retained: BTreeMap<String, RevocationCandidate>,
-    live: BTreeMap<String, RevocationCandidate>,
-    origin_counts: BTreeMap<NodeId, usize>,
-    owner_counts: BTreeMap<(NodeId, UserId), usize>,
-    next_expiry: Option<u64>,
-}
-
-pub fn decode_reducer_state(bytes: &[u8]) -> Result<AdminDocumentState, postcard::Error> {
-    postcard::from_bytes(bytes)
 }
 
 impl AdminDocumentState {
@@ -451,6 +327,130 @@ impl AdminDocumentState {
             conflict.values.sort_by_key(|value| value.dot);
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminApplyStatus {
+    Applied,
+    Duplicate,
+    Redundant,
+    StaleOriginSequence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AdminDocumentError {
+    #[error("admin document event target does not match reducer state")]
+    TargetMismatch,
+    #[error("admin document event operation is not supported for target")]
+    UnsupportedTarget,
+    #[error("invalid group join request or decision")]
+    InvalidJoinRequest,
+    #[error("group deletion certificate is invalid")]
+    InvalidGroupDeletion,
+    #[error("group dataset location is invalid")]
+    InvalidLocation,
+    #[error(transparent)]
+    InvalidUserAttribute(#[from] UserAttributeError),
+    #[error("placement labels must not set the derived label `{0}`")]
+    ReservedPlacementLabel(String),
+    #[error("placement strategy replica count must not be zero")]
+    ZeroReplicaCount,
+    #[error(
+        "placement strategy shard count must be a non-zero power of two no greater than {}",
+        MAX_SHARD_COUNT
+    )]
+    InvalidShardCount,
+    #[error("placement strategy shard count cannot be changed")]
+    ShardCountChanged,
+    #[error("placement handle range is malformed")]
+    InvalidHandleRange,
+    #[error("revoked bearer token hash is malformed")]
+    InvalidTokenHash,
+    #[error("candidate placement map is malformed")]
+    InvalidCandidateMap,
+    #[error("placement transition plan is malformed")]
+    InvalidTransitionPlan,
+    #[error("placement transition proof does not verify")]
+    InvalidTransitionProof,
+    #[error("placement transition report does not come from the node it names")]
+    TransitionOriginMismatch,
+    #[error("placement transition report exceeds its size bound")]
+    TransitionReportOversized,
+    #[error("job family placement strategy must not be nil")]
+    NilJobFamily,
+    #[error("job family placement strategy cannot be changed")]
+    JobFamilyChanged,
+    #[error("job family placement strategy cannot be removed")]
+    JobFamilyRemoved,
+    #[error(transparent)]
+    Distribution(#[from] crate::structs::storage::distribution::validate::DistributionError),
+    #[error("publisher cutoffs repeat a set or exceed their bound")]
+    InvalidCutoffs,
+    #[error("node place is empty, or its name or coordinates are invalid")]
+    InvalidNodePlace,
+    #[error("realm vault record does not belong to the entry it is written to")]
+    InvalidVaultRecord,
+    #[error("realm email profile needs a host, a sender and a username with its password")]
+    InvalidEmailProfile,
+    #[error("published plugin entry is malformed or written to another version's path")]
+    InvalidPlugin,
+    #[error("plugin install record is malformed or written to another install's path")]
+    InvalidInstall,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAttributeVersion {
+    pub value: Option<String>,
+    pub dot: AdminDocumentDot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminConflictValue {
+    pub value: Option<String>,
+    pub dot: AdminDocumentDot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminConflict {
+    pub path: String,
+    pub values: Vec<AdminConflictValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevocationIndex {
+    now: u64,
+    groups: BTreeMap<String, RevocationGroup>,
+    retained: BTreeMap<String, RevocationCandidate>,
+    live: BTreeMap<String, RevocationCandidate>,
+    origin_counts: BTreeMap<NodeId, usize>,
+    owner_counts: BTreeMap<(NodeId, UserId), usize>,
+    next_expiry: Option<u64>,
+}
+
+pub fn decode_reducer_state(bytes: &[u8]) -> Result<AdminDocumentState, postcard::Error> {
+    postcard::from_bytes(bytes)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RevocationPath {
+    hash: String,
+    expires_at: u64,
+    token_owner: UserId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RevocationCandidate {
+    path: String,
+    expires_at: u64,
+    token_owner: UserId,
+    dot: AdminDocumentDot,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RevocationGroup {
+    paths: BTreeSet<String>,
+    candidates: Vec<RevocationCandidate>,
+    event_ids: BTreeSet<Ulid>,
 }
 
 #[cfg(test)]

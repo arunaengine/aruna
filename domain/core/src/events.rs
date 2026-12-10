@@ -39,6 +39,15 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use ulid::Ulid;
 
+/// Expands to the `Kind::Variant` name of a value, matched exhaustively over the listed variants.
+macro_rules! variant_label {
+    ($value:expr, $kind:ident { $($variant:ident),* $(,)? }) => {
+        match $value {
+            $($kind::$variant { .. } => concat!(stringify!($kind), "::", stringify!($variant)),)*
+        }
+    };
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Event {
     Blob(Box<BlobEvent>),
@@ -116,6 +125,176 @@ impl Event {
         match self {
             Self::StagingSource(event) => Ok(*event),
             other => Err(other),
+        }
+    }
+}
+
+impl Event {
+    /// Names the event variant without its values, for logs and unexpected-event errors.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Event::Blob(event) => event.label(),
+            Event::StagingSource(event) => event.label(),
+            Event::LocalFile(event) => variant_label!(
+                event,
+                LocalFileEvent {
+                    Written,
+                    Copied,
+                    Moved,
+                    Hashed,
+                    Refused,
+                    Error,
+                }
+            ),
+            Event::Storage(event) => variant_label!(
+                event,
+                StorageEvent {
+                    TransactionStarted,
+                    TransactionCommitted,
+                    TransactionAborted,
+                    ReadResult,
+                    BatchReadResult,
+                    WriteResult,
+                    BatchWriteResult,
+                    DeleteResult,
+                    BatchDeleteResult,
+                    SyncAllFinished,
+                    IterResult,
+                    VaultResult,
+                    Error,
+                    RealmOpened,
+                    PoliciesCompiled,
+                }
+            ),
+            Event::Net(event) => variant_label!(
+                event,
+                NetEvent {
+                    Dht,
+                    DocumentSync,
+                    Stream,
+                    JobControl,
+                    PolicyFetch,
+                    PolicySign,
+                    VaultFetch,
+                    VaultSign,
+                    SnapshotSign,
+                    StatementSign,
+                    ExecutionSign,
+                    Error,
+                    MetadataAnswer,
+                    DocumentPeers,
+                    GrantedRead,
+                    DelegatedRead,
+                    PeerContact,
+                    GrantSign,
+                    DelegationSign,
+                    HolderAvoided,
+                    CursorSigned,
+                    FederationSigned,
+                    CredentialOpened,
+                    AdminSigned,
+                    PositionSealed,
+                    PositionOpened,
+                    SecretDrawn,
+                    Shard,
+                    TopicPeers,
+                    MissingTopicPeers,
+                    ConfigCatchUp,
+                    DeletePlanSigned,
+                    CountRelaySigned,
+                    Notification,
+                    InboxWoken,
+                    PeerContacts,
+                    LocalNode,
+                    LocalRealm,
+                    IssuerKey,
+                    WatchHolders,
+                    Heartbeat,
+                    HeartbeatSilence,
+                    Recorded,
+                }
+            ),
+            Event::Metadata(event) => event.label(),
+            Event::SubOperation(event) => variant_label!(
+                event,
+                SubOperationEvent {
+                    GroupWritten,
+                    DepthLimitExceeded,
+                    AuthorizationResult,
+                    DocumentSyncResult,
+                    SourceConnectorResolved,
+                    VersionAccessResolved,
+                    LiveReplicationQueued,
+                    RefreshQueued,
+                    BucketCreated,
+                    GroupRoutingLoaded,
+                    NotificationsEmitted,
+                    ShareLogged,
+                    TokenRevoked,
+                    UserUpdated,
+                    VaultHeld,
+                    NotificationsFailed,
+                }
+            ),
+            Event::Task(event) => variant_label!(
+                event,
+                TaskEvent {
+                    TimerScheduled,
+                    TimerCancelled,
+                    BackgroundStarted,
+                    RunningHandlersAborted,
+                    Pull,
+                    Error,
+                }
+            ),
+            Event::Group(event) => variant_label!(
+                event,
+                GroupEvent {
+                    Finished,
+                    Member,
+                    Closed
+                }
+            ),
+            Event::Delayed => "Event::Delayed",
+            Event::Hung { .. } => "Event::Hung",
+            Event::Child(_) => "Event::Child",
+            Event::Job(_) => "Event::Job",
+            Event::Git(_) => "Event::Git",
+            Event::Workflow(_) => "Event::Workflow",
+            Event::Vfs(_) => "Event::Vfs",
+            Event::Query(_) => "Event::Query",
+            Event::Plugin(_) => "Event::Plugin",
+            Event::Index(event) => variant_label!(
+                event,
+                IndexEvent {
+                    Applied,
+                    Searched,
+                    Exists,
+                    Outdated,
+                    Counted,
+                    Pruned,
+                    Error,
+                }
+            ),
+            Event::Session(_) => "Event::Session",
+            Event::Compute(_) => "Event::Compute",
+            Event::Outbound(event) => variant_label!(
+                event,
+                OutboundEvent {
+                    Posted,
+                    MailSent,
+                    Backoff,
+                    Answered,
+                    MailRefreshed,
+                    RangeListed,
+                    MemberAnswered,
+                    ConnectionAnswered,
+                    SmtpChecked,
+                    AddressChecked,
+                    DnsAnswered,
+                    GitFetched
+                }
+            ),
         }
     }
 }
@@ -408,6 +587,67 @@ pub enum BlobEvent {
     },
 }
 
+impl BlobEvent {
+    /// Names the blob event variant without its values.
+    pub fn label(&self) -> &'static str {
+        variant_label!(
+            self,
+            BlobEvent {
+                WriteFinished,
+                ReadFinished,
+                DeleteFinished,
+                ReservationReleased,
+                StreamCollected,
+                ReservationReconciled,
+                HiddenSpooled,
+                HiddenRead,
+                LocalSpooled,
+                HiddenDeleted,
+                PinnedRead,
+                ReadHeld,
+                HiddenListed,
+                ConnectionEstablished,
+                ConnectionClosed,
+                MessageReceived,
+                MessageSent,
+                ReplicationFinished,
+                ReadServed,
+                GroupBackendChecked,
+                UploadOpened,
+                PartWritten,
+                UploadAborted,
+                BucketKeyGenerated,
+                CopiesSealed,
+                KeyPrepared,
+                KeyActivated,
+                KeyDiscarded,
+                KeyStatus,
+                KeyExtended,
+                KeyLocked,
+                ReadAdmitted,
+                Error,
+                CopyRewritten,
+                PieceWritten,
+                UnlockedKeyRead,
+                ArchiveHashed,
+                ComposeReserved,
+                Abe,
+                ExternalListed,
+                ExternalHashed,
+                PlainStat,
+                ExternalStat,
+                CopyStat,
+                PlainWritten,
+                BucketReady,
+                BucketExists,
+                BucketDeleted,
+                Remote,
+                StreamTooLarge,
+            }
+        )
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum StagingSourceEvent {
     CheckResult,
@@ -431,6 +671,23 @@ pub enum StagingSourceEvent {
     Error {
         error: StagingSourceError,
     },
+}
+
+impl StagingSourceEvent {
+    /// Names the staging-source event variant without its values.
+    pub fn label(&self) -> &'static str {
+        variant_label!(
+            self,
+            StagingSourceEvent {
+                CheckResult,
+                HeadResult,
+                ListResult,
+                ReadResult,
+                HealthResult,
+                Error,
+            }
+        )
+    }
 }
 
 /// Why the adapter refused to touch a file on the owner's disk.
@@ -987,15 +1244,6 @@ pub enum NetError {
     ChannelClosed,
 }
 
-/// Expands to the `Kind::Variant` name of a value, matched exhaustively over the listed variants.
-macro_rules! variant_label {
-    ($value:expr, $kind:ident { $($variant:ident),* $(,)? }) => {
-        match $value {
-            $($kind::$variant { .. } => concat!(stringify!($kind), "::", stringify!($variant)),)*
-        }
-    };
-}
-
 impl MetadataEvent {
     /// Names the metadata event variant without its values.
     pub fn label(&self) -> &'static str {
@@ -1043,254 +1291,6 @@ impl MetadataEvent {
                 Error,
             }
         )
-    }
-}
-
-impl BlobEvent {
-    /// Names the blob event variant without its values.
-    pub fn label(&self) -> &'static str {
-        variant_label!(
-            self,
-            BlobEvent {
-                WriteFinished,
-                ReadFinished,
-                DeleteFinished,
-                ReservationReleased,
-                StreamCollected,
-                ReservationReconciled,
-                HiddenSpooled,
-                HiddenRead,
-                LocalSpooled,
-                HiddenDeleted,
-                PinnedRead,
-                ReadHeld,
-                HiddenListed,
-                ConnectionEstablished,
-                ConnectionClosed,
-                MessageReceived,
-                MessageSent,
-                ReplicationFinished,
-                ReadServed,
-                GroupBackendChecked,
-                UploadOpened,
-                PartWritten,
-                UploadAborted,
-                BucketKeyGenerated,
-                CopiesSealed,
-                KeyPrepared,
-                KeyActivated,
-                KeyDiscarded,
-                KeyStatus,
-                KeyExtended,
-                KeyLocked,
-                ReadAdmitted,
-                Error,
-                CopyRewritten,
-                PieceWritten,
-                UnlockedKeyRead,
-                ArchiveHashed,
-                ComposeReserved,
-                Abe,
-                ExternalListed,
-                ExternalHashed,
-                PlainStat,
-                ExternalStat,
-                CopyStat,
-                PlainWritten,
-                BucketReady,
-                BucketExists,
-                BucketDeleted,
-                Remote,
-                StreamTooLarge,
-            }
-        )
-    }
-}
-
-impl StagingSourceEvent {
-    /// Names the staging-source event variant without its values.
-    pub fn label(&self) -> &'static str {
-        variant_label!(
-            self,
-            StagingSourceEvent {
-                CheckResult,
-                HeadResult,
-                ListResult,
-                ReadResult,
-                HealthResult,
-                Error,
-            }
-        )
-    }
-}
-
-impl Event {
-    /// Names the event variant without its values, for logs and unexpected-event errors.
-    pub fn label(&self) -> &'static str {
-        match self {
-            Event::Blob(event) => event.label(),
-            Event::StagingSource(event) => event.label(),
-            Event::LocalFile(event) => variant_label!(
-                event,
-                LocalFileEvent {
-                    Written,
-                    Copied,
-                    Moved,
-                    Hashed,
-                    Refused,
-                    Error,
-                }
-            ),
-            Event::Storage(event) => variant_label!(
-                event,
-                StorageEvent {
-                    TransactionStarted,
-                    TransactionCommitted,
-                    TransactionAborted,
-                    ReadResult,
-                    BatchReadResult,
-                    WriteResult,
-                    BatchWriteResult,
-                    DeleteResult,
-                    BatchDeleteResult,
-                    SyncAllFinished,
-                    IterResult,
-                    VaultResult,
-                    Error,
-                    RealmOpened,
-                    PoliciesCompiled,
-                }
-            ),
-            Event::Net(event) => variant_label!(
-                event,
-                NetEvent {
-                    Dht,
-                    DocumentSync,
-                    Stream,
-                    JobControl,
-                    PolicyFetch,
-                    PolicySign,
-                    VaultFetch,
-                    VaultSign,
-                    SnapshotSign,
-                    StatementSign,
-                    ExecutionSign,
-                    Error,
-                    MetadataAnswer,
-                    DocumentPeers,
-                    GrantedRead,
-                    DelegatedRead,
-                    PeerContact,
-                    GrantSign,
-                    DelegationSign,
-                    HolderAvoided,
-                    CursorSigned,
-                    FederationSigned,
-                    CredentialOpened,
-                    AdminSigned,
-                    PositionSealed,
-                    PositionOpened,
-                    SecretDrawn,
-                    Shard,
-                    TopicPeers,
-                    MissingTopicPeers,
-                    ConfigCatchUp,
-                    DeletePlanSigned,
-                    CountRelaySigned,
-                    Notification,
-                    InboxWoken,
-                    PeerContacts,
-                    LocalNode,
-                    LocalRealm,
-                    IssuerKey,
-                    WatchHolders,
-                    Heartbeat,
-                    HeartbeatSilence,
-                    Recorded,
-                }
-            ),
-            Event::Metadata(event) => event.label(),
-            Event::SubOperation(event) => variant_label!(
-                event,
-                SubOperationEvent {
-                    GroupWritten,
-                    DepthLimitExceeded,
-                    AuthorizationResult,
-                    DocumentSyncResult,
-                    SourceConnectorResolved,
-                    VersionAccessResolved,
-                    LiveReplicationQueued,
-                    RefreshQueued,
-                    BucketCreated,
-                    GroupRoutingLoaded,
-                    NotificationsEmitted,
-                    ShareLogged,
-                    TokenRevoked,
-                    UserUpdated,
-                    VaultHeld,
-                    NotificationsFailed,
-                }
-            ),
-            Event::Task(event) => variant_label!(
-                event,
-                TaskEvent {
-                    TimerScheduled,
-                    TimerCancelled,
-                    BackgroundStarted,
-                    RunningHandlersAborted,
-                    Pull,
-                    Error,
-                }
-            ),
-            Event::Group(event) => variant_label!(
-                event,
-                GroupEvent {
-                    Finished,
-                    Member,
-                    Closed
-                }
-            ),
-            Event::Delayed => "Event::Delayed",
-            Event::Hung { .. } => "Event::Hung",
-            Event::Child(_) => "Event::Child",
-            Event::Job(_) => "Event::Job",
-            Event::Git(_) => "Event::Git",
-            Event::Workflow(_) => "Event::Workflow",
-            Event::Vfs(_) => "Event::Vfs",
-            Event::Query(_) => "Event::Query",
-            Event::Plugin(_) => "Event::Plugin",
-            Event::Index(event) => variant_label!(
-                event,
-                IndexEvent {
-                    Applied,
-                    Searched,
-                    Exists,
-                    Outdated,
-                    Counted,
-                    Pruned,
-                    Error,
-                }
-            ),
-            Event::Session(_) => "Event::Session",
-            Event::Compute(_) => "Event::Compute",
-            Event::Outbound(event) => variant_label!(
-                event,
-                OutboundEvent {
-                    Posted,
-                    MailSent,
-                    Backoff,
-                    Answered,
-                    MailRefreshed,
-                    RangeListed,
-                    MemberAnswered,
-                    ConnectionAnswered,
-                    SmtpChecked,
-                    AddressChecked,
-                    DnsAnswered,
-                    GitFetched
-                }
-            ),
-        }
     }
 }
 

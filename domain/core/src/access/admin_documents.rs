@@ -27,111 +27,6 @@ use crate::user::id::UserId;
 /// Domain separator for the origin signature over an administrative event.
 pub const DOCUMENT_EVENT_DOMAIN: &str = "aruna-admin-document-event-v1";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminDocumentClock {
-    pub origins: BTreeMap<NodeId, u64>,
-}
-
-impl AdminDocumentClock {
-    pub fn sequence_for(&self, origin_node_id: &NodeId) -> u64 {
-        self.origins
-            .get(origin_node_id)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    pub fn observes(&self, dot: &AdminDocumentDot) -> bool {
-        self.sequence_for(&dot.origin_node_id) >= dot.origin_seq
-    }
-
-    /// Whether this clock covers every component of `other`, a missing component counting as 0.
-    /// Of two concurrent clocks neither covers the other.
-    pub fn covers(&self, other: &AdminDocumentClock) -> bool {
-        (other.origins.iter()).all(|(origin, seq)| self.sequence_for(origin) >= *seq)
-    }
-
-    pub fn advance(&mut self, origin_node_id: NodeId, origin_seq: u64) {
-        let current = self.origins.entry(origin_node_id).or_default();
-        *current = (*current).max(origin_seq);
-    }
-
-    pub fn with_observed(mut self, origin_node_id: NodeId, origin_seq: u64) -> Self {
-        self.advance(origin_node_id, origin_seq);
-        self
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct AdminDocumentDot {
-    pub event_id: Ulid,
-    pub origin_node_id: NodeId,
-    pub origin_seq: u64,
-}
-
-/// One stretch of a node's infrastructure membership: its add event and every removal event that
-/// saw that add. Retained after removal and re-addition, so old writes keep their evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeInterval {
-    pub node_id: NodeId,
-    pub added: AdminDocumentDot,
-    pub removed: Vec<AdminDocumentDot>,
-}
-
-impl NodeInterval {
-    /// Whether a writer whose realm config clock was `clock` was inside this interval.
-    pub fn open_at(&self, clock: &AdminDocumentClock) -> bool {
-        clock.observes(&self.added) && !self.removed.iter().any(|dot| clock.observes(dot))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AdminDocumentTarget {
-    Group {
-        group_id: GroupId,
-    },
-    Realm {
-        realm_id: RealmId,
-    },
-    User {
-        user_id: UserId,
-    },
-    RealmConfig {
-        realm_id: RealmId,
-    },
-    /// One distributed bucket's record; it rides the realm config topic to every realm node.
-    Distribution {
-        realm_id: RealmId,
-        set_id: Ulid,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminRoleDefinition {
-    pub role_id: RoleId,
-    pub name: String,
-    pub permissions: BTreeMap<String, Permission>,
-}
-
-impl From<&Role> for AdminRoleDefinition {
-    fn from(role: &Role) -> Self {
-        Self {
-            role_id: role.role_id,
-            name: role.name.clone(),
-            permissions: role
-                .permissions
-                .iter()
-                .map(|(path, permission)| (path.clone(), permission.clone()))
-                .collect(),
-        }
-    }
-}
-
-impl From<Role> for AdminRoleDefinition {
-    fn from(role: Role) -> Self {
-        Self::from(&role)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdminDocumentOperation {
     GroupRoleAdded {
@@ -501,6 +396,111 @@ impl AdminDocumentOperation {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminDocumentClock {
+    pub origins: BTreeMap<NodeId, u64>,
+}
+
+impl AdminDocumentClock {
+    pub fn sequence_for(&self, origin_node_id: &NodeId) -> u64 {
+        self.origins
+            .get(origin_node_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub fn observes(&self, dot: &AdminDocumentDot) -> bool {
+        self.sequence_for(&dot.origin_node_id) >= dot.origin_seq
+    }
+
+    /// Whether this clock covers every component of `other`, a missing component counting as 0.
+    /// Of two concurrent clocks neither covers the other.
+    pub fn covers(&self, other: &AdminDocumentClock) -> bool {
+        (other.origins.iter()).all(|(origin, seq)| self.sequence_for(origin) >= *seq)
+    }
+
+    pub fn advance(&mut self, origin_node_id: NodeId, origin_seq: u64) {
+        let current = self.origins.entry(origin_node_id).or_default();
+        *current = (*current).max(origin_seq);
+    }
+
+    pub fn with_observed(mut self, origin_node_id: NodeId, origin_seq: u64) -> Self {
+        self.advance(origin_node_id, origin_seq);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AdminDocumentDot {
+    pub event_id: Ulid,
+    pub origin_node_id: NodeId,
+    pub origin_seq: u64,
+}
+
+/// One stretch of a node's infrastructure membership: its add event and every removal event that
+/// saw that add. Retained after removal and re-addition, so old writes keep their evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeInterval {
+    pub node_id: NodeId,
+    pub added: AdminDocumentDot,
+    pub removed: Vec<AdminDocumentDot>,
+}
+
+impl NodeInterval {
+    /// Whether a writer whose realm config clock was `clock` was inside this interval.
+    pub fn open_at(&self, clock: &AdminDocumentClock) -> bool {
+        clock.observes(&self.added) && !self.removed.iter().any(|dot| clock.observes(dot))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AdminDocumentTarget {
+    Group {
+        group_id: GroupId,
+    },
+    Realm {
+        realm_id: RealmId,
+    },
+    User {
+        user_id: UserId,
+    },
+    RealmConfig {
+        realm_id: RealmId,
+    },
+    /// One distributed bucket's record; it rides the realm config topic to every realm node.
+    Distribution {
+        realm_id: RealmId,
+        set_id: Ulid,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRoleDefinition {
+    pub role_id: RoleId,
+    pub name: String,
+    pub permissions: BTreeMap<String, Permission>,
+}
+
+impl From<&Role> for AdminRoleDefinition {
+    fn from(role: &Role) -> Self {
+        Self {
+            role_id: role.role_id,
+            name: role.name.clone(),
+            permissions: role
+                .permissions
+                .iter()
+                .map(|(path, permission)| (path.clone(), permission.clone()))
+                .collect(),
+        }
+    }
+}
+
+impl From<Role> for AdminRoleDefinition {
+    fn from(role: Role) -> Self {
+        Self::from(&role)
     }
 }
 

@@ -50,30 +50,6 @@ pub fn overlay_group_state(group: &mut Group, reducer_state: &AdminDocumentState
     overlay_group_roles(group, reducer_state);
 }
 
-fn overlay_group_roles(group: &mut Group, reducer_state: &AdminDocumentState) {
-    for path in reducer_state.conflicts.keys() {
-        if let Some(role_id) = parse_group_role(path) {
-            group.roles.remove(&role_id);
-        }
-    }
-
-    for (path, version) in &reducer_state.user_subject_ids {
-        let Some(role_id) = parse_group_role(path) else {
-            continue;
-        };
-        group.roles.remove(&role_id);
-        if version.value.is_some() && !reducer_state.conflicts.contains_key(path) {
-            group.roles.insert(role_id);
-        }
-    }
-}
-
-fn group_metadata_conflicted(reducer_state: &AdminDocumentState) -> bool {
-    reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
-        || reducer_state.conflicts.contains_key(REALM_ID_PATH)
-        || reducer_state.conflicts.contains_key(GROUP_OWNER_PATH)
-}
-
 pub fn materialized_group(group_id: Ulid, reducer_state: &AdminDocumentState) -> Option<Group> {
     if group_metadata_conflicted(reducer_state) {
         return None;
@@ -89,73 +65,6 @@ pub fn materialized_group(group_id: Ulid, reducer_state: &AdminDocumentState) ->
             .into_iter()
             .collect(),
     })
-}
-
-fn overlay_group_role(
-    auth_doc: &mut GroupAuthorizationDocument,
-    reducer_state: &AdminDocumentState,
-    role_id: RoleId,
-) {
-    overlay_assignments(
-        &mut auth_doc.roles,
-        reducer_state,
-        role_id,
-        parse_group_assignment,
-    );
-}
-
-fn overlay_realm_role(
-    auth_doc: &mut RealmAuthorizationDocument,
-    reducer_state: &AdminDocumentState,
-    role_id: RoleId,
-) {
-    overlay_assignments(
-        &mut auth_doc.roles,
-        reducer_state,
-        role_id,
-        parse_realm_assignment,
-    );
-}
-
-// Group and realm documents store assignments the same way; only the path layout differs.
-fn overlay_assignments(
-    roles: &mut HashMap<RoleId, Role>,
-    reducer_state: &AdminDocumentState,
-    only_role_id: RoleId,
-    parse: fn(&str) -> Option<(RoleId, UserId)>,
-) {
-    for path in reducer_state.conflicts.keys() {
-        if let Some((role_id, user_id)) = parse(path)
-            && only_role_id == role_id
-            && let Some(role) = roles.get_mut(&role_id)
-        {
-            role.assigned_users.remove(&user_id);
-        }
-    }
-
-    for (path, version) in &reducer_state.user_subject_ids {
-        let Some((role_id, user_id)) = parse(path) else {
-            continue;
-        };
-        if only_role_id != role_id {
-            continue;
-        }
-        let Some(role) = roles.get_mut(&role_id) else {
-            continue;
-        };
-        role.assigned_users.remove(&user_id);
-        if reducer_state.conflicts.contains_key(path) {
-            continue;
-        }
-        if version
-            .value
-            .as_deref()
-            .and_then(|value| UserId::from_string(value).ok())
-            .is_some_and(|materialized_user_id| materialized_user_id == user_id)
-        {
-            role.assigned_users.insert(user_id);
-        }
-    }
 }
 
 pub fn overlay_realm_config(
@@ -345,17 +254,6 @@ pub fn needs_revocation_index(
     is_revocation || !config_present || reducer_state.revocation_compaction_due(now)
 }
 
-fn remove_config_node(config: &mut RealmConfigDocument, node_id: &NodeId) {
-    let node_id = node_id.to_string();
-    config.nodes.retain(|node| node.node_id != node_id);
-}
-
-fn remove_oidc_provider(config: &mut RealmConfigDocument, provider_id: &str) {
-    config
-        .oidc_providers
-        .retain(|provider| provider.id != provider_id);
-}
-
 pub fn reduced_admin_target(target: &DocumentTarget) -> Option<AdminDocumentTarget> {
     match target {
         DocumentTarget::User { user_id } => Some(AdminDocumentTarget::User { user_id: *user_id }),
@@ -462,66 +360,6 @@ pub fn materialize_realm_authorization(
     }
 }
 
-// Writes a role definition while keeping its assignments; returns false when the role is
-// conflicted or no longer live, which removes it.
-fn materialize_role(
-    roles: &mut HashMap<RoleId, Role>,
-    reducer_state: &AdminDocumentState,
-    role: &AdminRoleDefinition,
-    role_path: &str,
-    live: bool,
-) -> bool {
-    if reducer_state.conflicts.contains_key(role_path) || !live {
-        roles.remove(&role.role_id);
-        return false;
-    }
-    let assigned_users = roles
-        .get(&role.role_id)
-        .map(|role| role.assigned_users.clone())
-        .unwrap_or_default();
-    roles.insert(
-        role.role_id,
-        Role {
-            role_id: role.role_id,
-            name: role.name.clone(),
-            permissions: role
-                .permissions
-                .iter()
-                .map(|(path, permission)| (path.clone(), permission.clone()))
-                .collect(),
-            assigned_users,
-        },
-    );
-    true
-}
-
-fn materialize_assignment(
-    roles: &mut HashMap<RoleId, Role>,
-    reducer_state: &AdminDocumentState,
-    path: &str,
-    role_id: RoleId,
-    user_id: UserId,
-) {
-    let Some(role) = roles.get_mut(&role_id) else {
-        return;
-    };
-    if reducer_state.conflicts.contains_key(path) {
-        role.assigned_users.remove(&user_id);
-        return;
-    }
-    let assigned = reducer_state
-        .user_subject_ids
-        .get(path)
-        .and_then(|version| version.value.as_deref())
-        .and_then(|value| UserId::from_string(value).ok())
-        .is_some_and(|materialized_user_id| materialized_user_id == user_id);
-    if assigned {
-        role.assigned_users.insert(user_id);
-    } else {
-        role.assigned_users.remove(&user_id);
-    }
-}
-
 pub fn materialize_user_operation(
     user_id: UserId,
     previous_user: Option<&User>,
@@ -599,4 +437,166 @@ pub fn materialize_user_operation(
     }
 
     user
+}
+
+fn overlay_group_roles(group: &mut Group, reducer_state: &AdminDocumentState) {
+    for path in reducer_state.conflicts.keys() {
+        if let Some(role_id) = parse_group_role(path) {
+            group.roles.remove(&role_id);
+        }
+    }
+
+    for (path, version) in &reducer_state.user_subject_ids {
+        let Some(role_id) = parse_group_role(path) else {
+            continue;
+        };
+        group.roles.remove(&role_id);
+        if version.value.is_some() && !reducer_state.conflicts.contains_key(path) {
+            group.roles.insert(role_id);
+        }
+    }
+}
+
+fn group_metadata_conflicted(reducer_state: &AdminDocumentState) -> bool {
+    reducer_state.conflicts.contains_key(DISPLAY_NAME_PATH)
+        || reducer_state.conflicts.contains_key(REALM_ID_PATH)
+        || reducer_state.conflicts.contains_key(GROUP_OWNER_PATH)
+}
+
+fn remove_config_node(config: &mut RealmConfigDocument, node_id: &NodeId) {
+    let node_id = node_id.to_string();
+    config.nodes.retain(|node| node.node_id != node_id);
+}
+
+fn remove_oidc_provider(config: &mut RealmConfigDocument, provider_id: &str) {
+    config
+        .oidc_providers
+        .retain(|provider| provider.id != provider_id);
+}
+
+fn overlay_group_role(
+    auth_doc: &mut GroupAuthorizationDocument,
+    reducer_state: &AdminDocumentState,
+    role_id: RoleId,
+) {
+    overlay_assignments(
+        &mut auth_doc.roles,
+        reducer_state,
+        role_id,
+        parse_group_assignment,
+    );
+}
+
+fn overlay_realm_role(
+    auth_doc: &mut RealmAuthorizationDocument,
+    reducer_state: &AdminDocumentState,
+    role_id: RoleId,
+) {
+    overlay_assignments(
+        &mut auth_doc.roles,
+        reducer_state,
+        role_id,
+        parse_realm_assignment,
+    );
+}
+
+// Group and realm documents store assignments the same way; only the path layout differs.
+fn overlay_assignments(
+    roles: &mut HashMap<RoleId, Role>,
+    reducer_state: &AdminDocumentState,
+    only_role_id: RoleId,
+    parse: fn(&str) -> Option<(RoleId, UserId)>,
+) {
+    for path in reducer_state.conflicts.keys() {
+        if let Some((role_id, user_id)) = parse(path)
+            && only_role_id == role_id
+            && let Some(role) = roles.get_mut(&role_id)
+        {
+            role.assigned_users.remove(&user_id);
+        }
+    }
+
+    for (path, version) in &reducer_state.user_subject_ids {
+        let Some((role_id, user_id)) = parse(path) else {
+            continue;
+        };
+        if only_role_id != role_id {
+            continue;
+        }
+        let Some(role) = roles.get_mut(&role_id) else {
+            continue;
+        };
+        role.assigned_users.remove(&user_id);
+        if reducer_state.conflicts.contains_key(path) {
+            continue;
+        }
+        if version
+            .value
+            .as_deref()
+            .and_then(|value| UserId::from_string(value).ok())
+            .is_some_and(|materialized_user_id| materialized_user_id == user_id)
+        {
+            role.assigned_users.insert(user_id);
+        }
+    }
+}
+
+// Writes a role definition while keeping its assignments; returns false when the role is
+// conflicted or no longer live, which removes it.
+fn materialize_role(
+    roles: &mut HashMap<RoleId, Role>,
+    reducer_state: &AdminDocumentState,
+    role: &AdminRoleDefinition,
+    role_path: &str,
+    live: bool,
+) -> bool {
+    if reducer_state.conflicts.contains_key(role_path) || !live {
+        roles.remove(&role.role_id);
+        return false;
+    }
+    let assigned_users = roles
+        .get(&role.role_id)
+        .map(|role| role.assigned_users.clone())
+        .unwrap_or_default();
+    roles.insert(
+        role.role_id,
+        Role {
+            role_id: role.role_id,
+            name: role.name.clone(),
+            permissions: role
+                .permissions
+                .iter()
+                .map(|(path, permission)| (path.clone(), permission.clone()))
+                .collect(),
+            assigned_users,
+        },
+    );
+    true
+}
+
+fn materialize_assignment(
+    roles: &mut HashMap<RoleId, Role>,
+    reducer_state: &AdminDocumentState,
+    path: &str,
+    role_id: RoleId,
+    user_id: UserId,
+) {
+    let Some(role) = roles.get_mut(&role_id) else {
+        return;
+    };
+    if reducer_state.conflicts.contains_key(path) {
+        role.assigned_users.remove(&user_id);
+        return;
+    }
+    let assigned = reducer_state
+        .user_subject_ids
+        .get(path)
+        .and_then(|version| version.value.as_deref())
+        .and_then(|value| UserId::from_string(value).ok())
+        .is_some_and(|materialized_user_id| materialized_user_id == user_id);
+    if assigned {
+        role.assigned_users.insert(user_id);
+    } else {
+        role.assigned_users.remove(&user_id);
+    }
 }

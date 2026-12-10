@@ -301,12 +301,6 @@ impl BandPool {
     }
 }
 
-fn pool_by_id(pools: &[BandPool], id: Ulid) -> Option<&BandPool> {
-    let mut matches = pools.iter().filter(|pool| pool.pool_id == id);
-    let pool = matches.next()?;
-    matches.next().is_none().then_some(pool)
-}
-
 /// Lineage validity: a root is self-issued; a child's issuer must own its valid
 /// parent and its span must be a subset. Cycles and malformed pools are invalid.
 pub fn pool_is_valid(pools: &[BandPool], pool: &BandPool) -> bool {
@@ -319,73 +313,6 @@ pub fn pool_is_valid(pools: &[BandPool], pool: &BandPool) -> bool {
         return false;
     }
     valid_with_guard(pools, pool, &mut Vec::new())
-}
-
-fn valid_with_guard(pools: &[BandPool], pool: &BandPool, seen: &mut Vec<Ulid>) -> bool {
-    if !pool.is_well_formed() {
-        return false;
-    }
-    match pool.parent {
-        None => pool.issuer == pool.owner,
-        Some(parent_id) => {
-            if seen.contains(&parent_id) {
-                return false;
-            }
-            let Some(parent) = pool_by_id(pools, parent_id) else {
-                return false;
-            };
-            if parent.owner != pool.issuer || !parent.contains_span(pool) {
-                return false;
-            }
-            seen.push(parent_id);
-            let ok = valid_with_guard(pools, parent, seen);
-            seen.pop();
-            ok
-        }
-    }
-}
-
-/// Parent pool ids from `pool` up to its root.
-fn ancestor_ids(pools: &[BandPool], pool: &BandPool) -> Vec<Ulid> {
-    let mut ids = Vec::new();
-    let mut current = pool.parent;
-    while let Some(id) = current {
-        if ids.contains(&id) {
-            break;
-        }
-        ids.push(id);
-        match pool_by_id(pools, id) {
-            Some(parent) => current = parent.parent,
-            None => break,
-        }
-    }
-    ids
-}
-
-/// Owner of a band: the unique valid pool that descends from every other valid
-/// pool covering it. Incomparable coverage (siblings, forgeries, same-id
-/// divergence) fails closed, leaving the band unusable.
-fn band_owner(valid: &[(BandPool, Vec<Ulid>)], band_start: u32) -> Option<NodeId> {
-    let covering: Vec<&(BandPool, Vec<Ulid>)> = valid
-        .iter()
-        .filter(|(pool, _)| pool.covers_band(band_start))
-        .collect();
-    if covering.is_empty() {
-        return None;
-    }
-    let mut winner: Option<NodeId> = None;
-    for (cand, cand_ancestors) in &covering {
-        let dominates = covering.iter().all(|(other, _)| {
-            other.pool_id == cand.pool_id || cand_ancestors.contains(&other.pool_id)
-        });
-        if dominates {
-            if winner.is_some() {
-                return None;
-            }
-            winner = Some(cand.owner);
-        }
-    }
-    winner
 }
 
 /// Handle spans `owner` may grant bands from, resolved by lineage. A band
@@ -497,6 +424,79 @@ impl HandleRange {
             && self.start < self.end
             && self.end <= HANDLE_SPACE_END
     }
+}
+
+fn valid_with_guard(pools: &[BandPool], pool: &BandPool, seen: &mut Vec<Ulid>) -> bool {
+    if !pool.is_well_formed() {
+        return false;
+    }
+    match pool.parent {
+        None => pool.issuer == pool.owner,
+        Some(parent_id) => {
+            if seen.contains(&parent_id) {
+                return false;
+            }
+            let Some(parent) = pool_by_id(pools, parent_id) else {
+                return false;
+            };
+            if parent.owner != pool.issuer || !parent.contains_span(pool) {
+                return false;
+            }
+            seen.push(parent_id);
+            let ok = valid_with_guard(pools, parent, seen);
+            seen.pop();
+            ok
+        }
+    }
+}
+
+/// Parent pool ids from `pool` up to its root.
+fn ancestor_ids(pools: &[BandPool], pool: &BandPool) -> Vec<Ulid> {
+    let mut ids = Vec::new();
+    let mut current = pool.parent;
+    while let Some(id) = current {
+        if ids.contains(&id) {
+            break;
+        }
+        ids.push(id);
+        match pool_by_id(pools, id) {
+            Some(parent) => current = parent.parent,
+            None => break,
+        }
+    }
+    ids
+}
+
+/// Owner of a band: the unique valid pool that descends from every other valid
+/// pool covering it. Incomparable coverage (siblings, forgeries, same-id
+/// divergence) fails closed, leaving the band unusable.
+fn band_owner(valid: &[(BandPool, Vec<Ulid>)], band_start: u32) -> Option<NodeId> {
+    let covering: Vec<&(BandPool, Vec<Ulid>)> = valid
+        .iter()
+        .filter(|(pool, _)| pool.covers_band(band_start))
+        .collect();
+    if covering.is_empty() {
+        return None;
+    }
+    let mut winner: Option<NodeId> = None;
+    for (cand, cand_ancestors) in &covering {
+        let dominates = covering.iter().all(|(other, _)| {
+            other.pool_id == cand.pool_id || cand_ancestors.contains(&other.pool_id)
+        });
+        if dominates {
+            if winner.is_some() {
+                return None;
+            }
+            winner = Some(cand.owner);
+        }
+    }
+    winner
+}
+
+fn pool_by_id(pools: &[BandPool], id: Ulid) -> Option<&BandPool> {
+    let mut matches = pools.iter().filter(|pool| pool.pool_id == id);
+    let pool = matches.next()?;
+    matches.next().is_none().then_some(pool)
 }
 
 #[cfg(test)]

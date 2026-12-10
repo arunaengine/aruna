@@ -68,10 +68,6 @@ pub trait Signable: Serialize {
     }
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>, FederationError> {
-    postcard::to_allocvec(value).map_err(|error| FederationError::Encoding(error.to_string()))
-}
-
 /// Public realm facts. A newer `issued_at` supersedes older descriptors.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealmDescriptor {
@@ -89,13 +85,6 @@ pub struct RealmDescriptor {
     pub issued_at: u64,
 }
 
-/// An OIDC provider of the realm by its configured id and issuer URL.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoginProvider {
-    pub id: String,
-    pub issuer: String,
-}
-
 impl RealmDescriptor {
     /// The same bounds realm settings enforce, so a receiver can check a foreign descriptor.
     pub fn check_facts(&self) -> Result<(), FederationError> {
@@ -105,63 +94,6 @@ impl RealmDescriptor {
             .map(|provider| provider.id.as_str());
         check_facts(&self.name, &self.description, self.contact.as_deref(), ids)
     }
-}
-
-/// Name, description and contact bounds, and login provider ids listed once each.
-fn check_facts<'a>(
-    name: &str,
-    description: &str,
-    contact: Option<&str>,
-    provider_ids: impl Iterator<Item = &'a str>,
-) -> Result<(), FederationError> {
-    if name.trim().is_empty() || name.chars().count() > MAX_NAME_LEN {
-        return Err(FederationError::InvalidSettings("name length"));
-    }
-    if description.chars().count() > MAX_DESCRIPTION_LEN {
-        return Err(FederationError::InvalidSettings("description length"));
-    }
-    if !contact.is_none_or(valid_contact) {
-        return Err(FederationError::InvalidSettings(
-            "contact must be an email address",
-        ));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    if !provider_ids.into_iter().all(|id| seen.insert(id)) {
-        return Err(FederationError::InvalidSettings(
-            "login provider listed twice",
-        ));
-    }
-    Ok(())
-}
-
-impl Signable for RealmDescriptor {
-    const DOMAIN: &'static str = DESCRIPTOR_DOMAIN;
-    fn realm_id(&self) -> RealmId {
-        self.realm_id
-    }
-
-    fn legacy_signing_bytes(&self) -> Option<Result<Vec<u8>, FederationError>> {
-        Some(encode(&(Self::DOMAIN, self.factless()?)))
-    }
-}
-
-/// A descriptor in the layout of nodes that predate the contact and login provider facts.
-#[derive(Serialize)]
-struct FactlessDescriptor<'a> {
-    realm_id: RealmId,
-    name: &'a str,
-    description: &'a str,
-    api_url: &'a Url,
-    portal_url: &'a Url,
-    issued_at: u64,
-}
-
-/// `Signed<RealmDescriptor>` with its descriptor in the older layout.
-#[derive(Serialize)]
-pub(crate) struct FactlessSigned<'a> {
-    payload: FactlessDescriptor<'a>,
-    signer: &'a Signer,
-    signature: &'a str,
 }
 
 impl RealmDescriptor {
@@ -181,6 +113,32 @@ impl RealmDescriptor {
     }
 }
 
+impl Signable for RealmDescriptor {
+    const DOMAIN: &'static str = DESCRIPTOR_DOMAIN;
+    fn realm_id(&self) -> RealmId {
+        self.realm_id
+    }
+
+    fn legacy_signing_bytes(&self) -> Option<Result<Vec<u8>, FederationError>> {
+        Some(encode(&(Self::DOMAIN, self.factless()?)))
+    }
+}
+
+/// An OIDC provider of the realm by its configured id and issuer URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginProvider {
+    pub id: String,
+    pub issuer: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signed<T> {
+    pub payload: T,
+    pub signer: Signer,
+    /// Hex ed25519 signature over the domain-tagged postcard payload.
+    pub signature: String,
+}
+
 impl Signed<RealmDescriptor> {
     /// The signed descriptor in the older layout, if its descriptor fits it.
     pub(crate) fn factless(&self) -> Option<FactlessSigned<'_>> {
@@ -190,6 +148,95 @@ impl Signed<RealmDescriptor> {
             signature: &self.signature,
         })
     }
+}
+
+impl<T: Signable> Signed<T> {
+    /// Signs with the realm key on a management node or the delegated issuer key on a server.
+    pub fn sign(payload: T, capabilities: &NodeCapabilities) -> Result<Self, FederationError> {
+        let bytes = signing_bytes(&payload)?;
+        let signature = sign_bytes(&bytes, capabilities)?;
+        Ok(Self::with_signature(payload, signature))
+    }
+
+    /// `payload` with a signature made over its signing bytes.
+    pub fn with_signature(payload: T, signature: FederationSignature) -> Self {
+        Self {
+            payload,
+            signer: signature.signer,
+            signature: signature.signature,
+        }
+    }
+
+    /// Accepts only a payload naming `realm_id`, signed by that realm's key or its delegate.
+    pub fn verify(&self, realm_id: &RealmId) -> Result<(), FederationError> {
+        self.verified_layout(realm_id).map(|_| ())
+    }
+
+    /// The layout the signature verifies in: the current one, else the payload's older one.
+    pub(crate) fn verified_layout(&self, realm_id: &RealmId) -> Result<Layout, FederationError> {
+        if self.payload.realm_id() != *realm_id {
+            return Err(FederationError::RealmMismatch);
+        }
+        let realm_key = verifying_key(realm_id.as_bytes())?;
+        let key = match &self.signer {
+            Signer::Realm => realm_key,
+            Signer::Delegated {
+                issuer_pubkey,
+                delegation_signature,
+            } => {
+                let delegation = parse_signature(delegation_signature)
+                    .map_err(|_| FederationError::BadDelegation)?;
+                realm_key
+                    .verify_strict(issuer_pubkey.as_bytes(), &delegation)
+                    .map_err(|_| FederationError::BadDelegation)?;
+                let issuer = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(issuer_pubkey)
+                    .ok()
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                    .ok_or(FederationError::BadDelegation)?;
+                verifying_key(&issuer)?
+            }
+        };
+        let signature = parse_signature(&self.signature)?;
+        if key
+            .verify_strict(&signing_bytes(&self.payload)?, &signature)
+            .is_ok()
+        {
+            return Ok(Layout::Current);
+        }
+        let legacy = self
+            .payload
+            .legacy_signing_bytes()
+            .ok_or(FederationError::BadSignature)??;
+        key.verify_strict(&legacy, &signature)
+            .map_err(|_| FederationError::BadSignature)?;
+        Ok(Layout::Older)
+    }
+}
+
+/// The key behind a signature: the realm key itself, or an issuer key the realm delegated.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Signer {
+    Realm,
+    Delegated {
+        issuer_pubkey: String,
+        delegation_signature: String,
+    },
+}
+
+/// A signature over a payload's signing bytes and the key behind it, made by the holder of the
+/// node's federation key and attached to the payload by [`Signed::with_signature`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FederationSignature {
+    pub signer: Signer,
+    pub signature: String,
+}
+
+/// Which layout of a payload its signature covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Current,
+    Older,
 }
 
 /// Self-reported realm totals. `None` means unknown, never zero.
@@ -269,148 +316,6 @@ impl Signable for RealmTotals {
     fn realm_id(&self) -> RealmId {
         self.realm_id
     }
-}
-
-/// The key behind a signature: the realm key itself, or an issuer key the realm delegated.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Signer {
-    Realm,
-    Delegated {
-        issuer_pubkey: String,
-        delegation_signature: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Signed<T> {
-    pub payload: T,
-    pub signer: Signer,
-    /// Hex ed25519 signature over the domain-tagged postcard payload.
-    pub signature: String,
-}
-
-/// The domain-tagged bytes a signature covers.
-pub fn signing_bytes<T: Signable>(payload: &T) -> Result<Vec<u8>, FederationError> {
-    payload.signing_bytes()
-}
-
-/// A signature over a payload's signing bytes and the key behind it, made by the holder of the
-/// node's federation key and attached to the payload by [`Signed::with_signature`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FederationSignature {
-    pub signer: Signer,
-    pub signature: String,
-}
-
-/// Signs domain-tagged `bytes` with the realm key on a management node or the delegated issuer
-/// key on a server.
-pub fn sign_bytes(
-    bytes: &[u8],
-    capabilities: &NodeCapabilities,
-) -> Result<FederationSignature, FederationError> {
-    let (key, signer) = match capabilities {
-        NodeCapabilities::Management {
-            realm_signing_key, ..
-        } => (realm_signing_key, Signer::Realm),
-        NodeCapabilities::Server {
-            issuer_signing_key,
-            delegation_signature,
-            ..
-        } => (
-            issuer_signing_key,
-            Signer::Delegated {
-                issuer_pubkey: base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .encode(issuer_signing_key.verifying_key().to_bytes()),
-                delegation_signature: delegation_signature.clone(),
-            },
-        ),
-        NodeCapabilities::User { .. } => return Err(FederationError::NoSigningKey),
-    };
-    let signature = sign_hex(key, bytes);
-    Ok(FederationSignature { signer, signature })
-}
-
-impl<T: Signable> Signed<T> {
-    /// Signs with the realm key on a management node or the delegated issuer key on a server.
-    pub fn sign(payload: T, capabilities: &NodeCapabilities) -> Result<Self, FederationError> {
-        let bytes = signing_bytes(&payload)?;
-        let signature = sign_bytes(&bytes, capabilities)?;
-        Ok(Self::with_signature(payload, signature))
-    }
-
-    /// `payload` with a signature made over its signing bytes.
-    pub fn with_signature(payload: T, signature: FederationSignature) -> Self {
-        Self {
-            payload,
-            signer: signature.signer,
-            signature: signature.signature,
-        }
-    }
-
-    /// Accepts only a payload naming `realm_id`, signed by that realm's key or its delegate.
-    pub fn verify(&self, realm_id: &RealmId) -> Result<(), FederationError> {
-        self.verified_layout(realm_id).map(|_| ())
-    }
-
-    /// The layout the signature verifies in: the current one, else the payload's older one.
-    pub(crate) fn verified_layout(&self, realm_id: &RealmId) -> Result<Layout, FederationError> {
-        if self.payload.realm_id() != *realm_id {
-            return Err(FederationError::RealmMismatch);
-        }
-        let realm_key = verifying_key(realm_id.as_bytes())?;
-        let key = match &self.signer {
-            Signer::Realm => realm_key,
-            Signer::Delegated {
-                issuer_pubkey,
-                delegation_signature,
-            } => {
-                let delegation = parse_signature(delegation_signature)
-                    .map_err(|_| FederationError::BadDelegation)?;
-                realm_key
-                    .verify_strict(issuer_pubkey.as_bytes(), &delegation)
-                    .map_err(|_| FederationError::BadDelegation)?;
-                let issuer = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                    .decode(issuer_pubkey)
-                    .ok()
-                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                    .ok_or(FederationError::BadDelegation)?;
-                verifying_key(&issuer)?
-            }
-        };
-        let signature = parse_signature(&self.signature)?;
-        if key
-            .verify_strict(&signing_bytes(&self.payload)?, &signature)
-            .is_ok()
-        {
-            return Ok(Layout::Current);
-        }
-        let legacy = self
-            .payload
-            .legacy_signing_bytes()
-            .ok_or(FederationError::BadSignature)??;
-        key.verify_strict(&legacy, &signature)
-            .map_err(|_| FederationError::BadSignature)?;
-        Ok(Layout::Older)
-    }
-}
-
-/// Which layout of a payload its signature covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Layout {
-    Current,
-    Older,
-}
-
-fn sign_hex(key: &SigningKey, bytes: &[u8]) -> String {
-    key.sign(bytes).to_string()
-}
-
-fn parse_signature(value: &str) -> Result<Signature, FederationError> {
-    Signature::from_str(value).map_err(|_| FederationError::BadSignature)
-}
-
-fn verifying_key(bytes: &[u8; 32]) -> Result<VerifyingKey, FederationError> {
-    VerifyingKey::from_bytes(bytes).map_err(|_| FederationError::BadSignature)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -503,13 +408,37 @@ impl FederationSettings {
     }
 }
 
-/// One `local@domain` address without spaces or control characters.
-fn valid_contact(contact: &str) -> bool {
-    let plain = !contact.chars().any(|c| c.is_whitespace() || c.is_control());
-    let parts = contact.split_once('@').filter(|(local, domain)| {
-        !local.is_empty() && domain.contains('.') && !domain.contains('@')
-    });
-    plain && parts.is_some() && contact.len() <= MAX_CONTACT_LEN
+/// The domain-tagged bytes a signature covers.
+pub fn signing_bytes<T: Signable>(payload: &T) -> Result<Vec<u8>, FederationError> {
+    payload.signing_bytes()
+}
+
+/// Signs domain-tagged `bytes` with the realm key on a management node or the delegated issuer
+/// key on a server.
+pub fn sign_bytes(
+    bytes: &[u8],
+    capabilities: &NodeCapabilities,
+) -> Result<FederationSignature, FederationError> {
+    let (key, signer) = match capabilities {
+        NodeCapabilities::Management {
+            realm_signing_key, ..
+        } => (realm_signing_key, Signer::Realm),
+        NodeCapabilities::Server {
+            issuer_signing_key,
+            delegation_signature,
+            ..
+        } => (
+            issuer_signing_key,
+            Signer::Delegated {
+                issuer_pubkey: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(issuer_signing_key.verifying_key().to_bytes()),
+                delegation_signature: delegation_signature.clone(),
+            },
+        ),
+        NodeCapabilities::User { .. } => return Err(FederationError::NoSigningKey),
+    };
+    let signature = sign_hex(key, bytes);
+    Ok(FederationSignature { signer, signature })
 }
 
 /// HTTPS, or plain HTTP to a loopback host for local development.
@@ -524,6 +453,77 @@ pub fn valid_federation_url(url: &Url) -> bool {
         },
         _ => false,
     }
+}
+
+/// A descriptor in the layout of nodes that predate the contact and login provider facts.
+#[derive(Serialize)]
+struct FactlessDescriptor<'a> {
+    realm_id: RealmId,
+    name: &'a str,
+    description: &'a str,
+    api_url: &'a Url,
+    portal_url: &'a Url,
+    issued_at: u64,
+}
+
+/// `Signed<RealmDescriptor>` with its descriptor in the older layout.
+#[derive(Serialize)]
+pub(crate) struct FactlessSigned<'a> {
+    payload: FactlessDescriptor<'a>,
+    signer: &'a Signer,
+    signature: &'a str,
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>, FederationError> {
+    postcard::to_allocvec(value).map_err(|error| FederationError::Encoding(error.to_string()))
+}
+
+/// Name, description and contact bounds, and login provider ids listed once each.
+fn check_facts<'a>(
+    name: &str,
+    description: &str,
+    contact: Option<&str>,
+    provider_ids: impl Iterator<Item = &'a str>,
+) -> Result<(), FederationError> {
+    if name.trim().is_empty() || name.chars().count() > MAX_NAME_LEN {
+        return Err(FederationError::InvalidSettings("name length"));
+    }
+    if description.chars().count() > MAX_DESCRIPTION_LEN {
+        return Err(FederationError::InvalidSettings("description length"));
+    }
+    if !contact.is_none_or(valid_contact) {
+        return Err(FederationError::InvalidSettings(
+            "contact must be an email address",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    if !provider_ids.into_iter().all(|id| seen.insert(id)) {
+        return Err(FederationError::InvalidSettings(
+            "login provider listed twice",
+        ));
+    }
+    Ok(())
+}
+
+/// One `local@domain` address without spaces or control characters.
+fn valid_contact(contact: &str) -> bool {
+    let plain = !contact.chars().any(|c| c.is_whitespace() || c.is_control());
+    let parts = contact.split_once('@').filter(|(local, domain)| {
+        !local.is_empty() && domain.contains('.') && !domain.contains('@')
+    });
+    plain && parts.is_some() && contact.len() <= MAX_CONTACT_LEN
+}
+
+fn sign_hex(key: &SigningKey, bytes: &[u8]) -> String {
+    key.sign(bytes).to_string()
+}
+
+fn parse_signature(value: &str) -> Result<Signature, FederationError> {
+    Signature::from_str(value).map_err(|_| FederationError::BadSignature)
+}
+
+fn verifying_key(bytes: &[u8; 32]) -> Result<VerifyingKey, FederationError> {
+    VerifyingKey::from_bytes(bytes).map_err(|_| FederationError::BadSignature)
 }
 
 #[cfg(test)]

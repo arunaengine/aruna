@@ -47,216 +47,6 @@ pub enum Handled {
     Full,
 }
 
-/// Committed revisions carry the publisher's acceptance, so no actor's current role is rechecked.
-/// A publisher the config does not know yet is parked; a removed one keeps authority only for the
-/// exact cutoff snapshot its removal recorded for the set.
-pub fn validate_distribution_authority(
-    rows: &mut PlanRows,
-    event: &AdminDocumentEvent,
-) -> Step<AdminEventValidation> {
-    let (
-        AdminDocumentTarget::Distribution { realm_id, .. },
-        AdminDocumentOperation::DistributionPublished { snapshot },
-    ) = (&event.target, &event.op)
-    else {
-        return Ok(AdminEventValidation::Rejected(
-            "admin event is not a distribution snapshot".to_string(),
-        ));
-    };
-    Ok(
-        match Membership::read(rows, *realm_id)?.authority(snapshot) {
-            Authority::Current => AdminEventValidation::Accepted,
-            Authority::Ended(reason) => AdminEventValidation::Rejected(reason.to_string()),
-            // Parked by the apply step, so the topic cursor moves on past a membership gap.
-            Authority::Unknown => AdminEventValidation::Accepted,
-        },
-    )
-}
-
-/// The realm config and its removal cutoffs, read once for any number of authority decisions.
-struct Membership {
-    realm_id: RealmId,
-    config: Option<RealmConfigDocument>,
-    state: Option<AdminDocumentState>,
-}
-
-impl Membership {
-    fn read(rows: &mut PlanRows, realm_id: RealmId) -> Step<Self> {
-        Ok(Self {
-            realm_id,
-            config: realm_config(rows, realm_id)?,
-            state: reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?,
-        })
-    }
-
-    /// The cutoffs of a node the realm config once listed and then removed.
-    fn removed(&self, node_id: &NodeId) -> Option<Vec<PublisherCutoff>> {
-        let state = self.state.as_ref()?;
-        let path = config_node_path(node_id);
-        let removed = state
-            .user_subject_ids
-            .get(&path)
-            .is_some_and(|version| version.value.is_none())
-            || state.conflicts.contains_key(&path);
-        removed.then(|| state.publisher_cutoffs(node_id).unwrap_or_default())
-    }
-
-    fn authority(&self, signed: &SignedSnapshot) -> Authority {
-        let removed = self.removed(&signed.snapshot.root.publisher);
-        publisher_authority(
-            self.realm_id,
-            self.config.as_ref(),
-            removed.as_deref(),
-            signed,
-        )
-    }
-}
-
-/// The reduced state of one set while a plan folds snapshots into it.
-struct SetFold {
-    state: AdminDocumentState,
-    applied: bool,
-    last_event: Ulid,
-}
-
-/// The sets one plan changes.
-#[derive(Default)]
-struct SetFolds {
-    sets: BTreeMap<Ulid, SetFold>,
-}
-
-impl SetFolds {
-    /// Reduces events of one set; a head with its conflict keeps the equivocation.
-    fn fold(
-        &mut self,
-        rows: &mut PlanRows,
-        events: &[AdminDocumentEvent],
-        set_id: Ulid,
-    ) -> Step<()> {
-        let Some(first) = events.first() else {
-            return Ok(());
-        };
-        if let Entry::Vacant(entry) = self.sets.entry(set_id) {
-            let state = reducer_state(rows, &first.target)?
-                .unwrap_or_else(|| AdminDocumentState::new(first.target.clone()));
-            entry.insert(SetFold {
-                state,
-                applied: false,
-                last_event: first.event_id,
-            });
-        }
-        let Some(fold) = self.sets.get_mut(&set_id) else {
-            return Ok(());
-        };
-        for event in events {
-            let status = fold.state.apply(event).map_err(invalid)?;
-            fold.applied |= status == AdminApplyStatus::Applied;
-            fold.last_event = event.event_id;
-        }
-        if let [head, conflict] = events {
-            let status = fold
-                .state
-                .keep_equivocation(head, conflict)
-                .map_err(invalid)?;
-            fold.applied |= status == AdminApplyStatus::Applied;
-        }
-        Ok(())
-    }
-
-    /// The rows of every changed set; a set that needs its bucket does not stop the others.
-    fn writes(&self, rows: &mut PlanRows) -> Step<Vec<Row>> {
-        let mut writes = Vec::new();
-        let mut waiting = false;
-        for (set_id, fold) in &self.sets {
-            match set_writes(rows, *set_id, fold) {
-                Ok(set) => writes.extend(set),
-                Err(PlanStop::NeedsRows) => waiting = true,
-                Err(stop) => return Err(stop),
-            }
-        }
-        if waiting {
-            return Err(NeedsRows.into());
-        }
-        Ok(writes)
-    }
-}
-
-fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row>> {
-    if !fold.applied {
-        return Ok(Vec::new());
-    }
-    let Some(view) = fold.state.distribution_view() else {
-        return Ok(Vec::new());
-    };
-    let bytes = view.to_bytes().map_err(invalid)?;
-    let head = view.snapshot();
-    let revision = postcard::to_allocvec(&head.revision()).map_err(invalid)?;
-    let set_key = || Key::from(set_id.to_bytes().to_vec());
-    // Coordinators find the sets whose catching-up members or new copies they walk here.
-    let catch_up = head
-        .bootstrap_open()
-        .then(|| (CATCH_UP_KEYSPACE, set_key(), Value::from(Vec::new())));
-    // Nodes find the sets whose transfers, deletion or departures they act on through this row.
-    let lifecycle = head.lifecycle_open().then(|| {
-        (
-            DISTRIBUTION_LIFECYCLE_KEYSPACE,
-            set_key(),
-            Value::from(Vec::new()),
-        )
-    });
-    // A member's replica share may shrink with the record: the gate stops deducting it now.
-    let bucket = rows
-        .read(S3_BUCKET_KEYSPACE, head.config.bucket.as_bytes().to_vec())?
-        .as_deref()
-        .map(BucketInfo::from_bytes)
-        .transpose()
-        .map_err(invalid)?
-        .filter(|info| {
-            info.distribution
-                .as_ref()
-                .is_some_and(|bound| bound.set_id == set_id)
-        });
-    let share = bucket.map(|info| {
-        (
-            NODE_STATS_KEYSPACE,
-            Key::from(dirty_share_key(info.group_id)),
-            Value::from(fold.last_event.to_bytes().to_vec()),
-        )
-    });
-    Ok([
-        (
-            DISTRIBUTION_PUBLISHER_KEYSPACE,
-            Key::from(publisher_key(&head.root.publisher, set_id)),
-            revision.into(),
-        ),
-        reducer_state_entry(&fold.state).map_err(invalid)?,
-        (DISTRIBUTION_KEYSPACE, set_key(), bytes.into()),
-    ]
-    .into_iter()
-    .chain(catch_up)
-    .chain(lifecycle)
-    .chain(share)
-    .collect())
-}
-
-fn parked_entry(rows: &mut PlanRows, key: &ByteView) -> Step<Option<ParkedEntry>> {
-    Ok(rows
-        .read(DISTRIBUTION_PARKED_KEYSPACE, key.clone())?
-        .and_then(|bytes| postcard::from_bytes::<ParkedEntry>(&bytes).ok()))
-}
-
-fn unpark_rows(key: ByteView) -> Vec<(KeySpace, Key)> {
-    vec![
-        (PARKED_INDEX_KEYSPACE, key.clone()),
-        (DISTRIBUTION_PARKED_KEYSPACE, key),
-    ]
-}
-
-fn parked_keys(rows: &mut PlanRows) -> Step<Vec<ByteView>> {
-    let index = rows.scan_limited(PARKED_INDEX_KEYSPACE, None, MAX_PARKED)?;
-    Ok(index.into_iter().map(|(key, _)| key).collect())
-}
-
 /// Reduces a snapshot into its set's state and stores the signed view every node reads. Parked
 /// evidence of the same publisher and set installs first, so a newer head cannot hide it.
 #[derive(Clone, Debug, PartialEq)]
@@ -487,4 +277,214 @@ impl RowPlan for ReplayForkPlan {
     fn conflict_retries() -> u32 {
         CONFLICT_RETRIES
     }
+}
+
+/// Committed revisions carry the publisher's acceptance, so no actor's current role is rechecked.
+/// A publisher the config does not know yet is parked; a removed one keeps authority only for the
+/// exact cutoff snapshot its removal recorded for the set.
+pub fn validate_distribution_authority(
+    rows: &mut PlanRows,
+    event: &AdminDocumentEvent,
+) -> Step<AdminEventValidation> {
+    let (
+        AdminDocumentTarget::Distribution { realm_id, .. },
+        AdminDocumentOperation::DistributionPublished { snapshot },
+    ) = (&event.target, &event.op)
+    else {
+        return Ok(AdminEventValidation::Rejected(
+            "admin event is not a distribution snapshot".to_string(),
+        ));
+    };
+    Ok(
+        match Membership::read(rows, *realm_id)?.authority(snapshot) {
+            Authority::Current => AdminEventValidation::Accepted,
+            Authority::Ended(reason) => AdminEventValidation::Rejected(reason.to_string()),
+            // Parked by the apply step, so the topic cursor moves on past a membership gap.
+            Authority::Unknown => AdminEventValidation::Accepted,
+        },
+    )
+}
+
+/// The realm config and its removal cutoffs, read once for any number of authority decisions.
+struct Membership {
+    realm_id: RealmId,
+    config: Option<RealmConfigDocument>,
+    state: Option<AdminDocumentState>,
+}
+
+impl Membership {
+    fn read(rows: &mut PlanRows, realm_id: RealmId) -> Step<Self> {
+        Ok(Self {
+            realm_id,
+            config: realm_config(rows, realm_id)?,
+            state: reducer_state(rows, &AdminDocumentTarget::RealmConfig { realm_id })?,
+        })
+    }
+
+    /// The cutoffs of a node the realm config once listed and then removed.
+    fn removed(&self, node_id: &NodeId) -> Option<Vec<PublisherCutoff>> {
+        let state = self.state.as_ref()?;
+        let path = config_node_path(node_id);
+        let removed = state
+            .user_subject_ids
+            .get(&path)
+            .is_some_and(|version| version.value.is_none())
+            || state.conflicts.contains_key(&path);
+        removed.then(|| state.publisher_cutoffs(node_id).unwrap_or_default())
+    }
+
+    fn authority(&self, signed: &SignedSnapshot) -> Authority {
+        let removed = self.removed(&signed.snapshot.root.publisher);
+        publisher_authority(
+            self.realm_id,
+            self.config.as_ref(),
+            removed.as_deref(),
+            signed,
+        )
+    }
+}
+
+/// The reduced state of one set while a plan folds snapshots into it.
+struct SetFold {
+    state: AdminDocumentState,
+    applied: bool,
+    last_event: Ulid,
+}
+
+/// The sets one plan changes.
+#[derive(Default)]
+struct SetFolds {
+    sets: BTreeMap<Ulid, SetFold>,
+}
+
+impl SetFolds {
+    /// Reduces events of one set; a head with its conflict keeps the equivocation.
+    fn fold(
+        &mut self,
+        rows: &mut PlanRows,
+        events: &[AdminDocumentEvent],
+        set_id: Ulid,
+    ) -> Step<()> {
+        let Some(first) = events.first() else {
+            return Ok(());
+        };
+        if let Entry::Vacant(entry) = self.sets.entry(set_id) {
+            let state = reducer_state(rows, &first.target)?
+                .unwrap_or_else(|| AdminDocumentState::new(first.target.clone()));
+            entry.insert(SetFold {
+                state,
+                applied: false,
+                last_event: first.event_id,
+            });
+        }
+        let Some(fold) = self.sets.get_mut(&set_id) else {
+            return Ok(());
+        };
+        for event in events {
+            let status = fold.state.apply(event).map_err(invalid)?;
+            fold.applied |= status == AdminApplyStatus::Applied;
+            fold.last_event = event.event_id;
+        }
+        if let [head, conflict] = events {
+            let status = fold
+                .state
+                .keep_equivocation(head, conflict)
+                .map_err(invalid)?;
+            fold.applied |= status == AdminApplyStatus::Applied;
+        }
+        Ok(())
+    }
+
+    /// The rows of every changed set; a set that needs its bucket does not stop the others.
+    fn writes(&self, rows: &mut PlanRows) -> Step<Vec<Row>> {
+        let mut writes = Vec::new();
+        let mut waiting = false;
+        for (set_id, fold) in &self.sets {
+            match set_writes(rows, *set_id, fold) {
+                Ok(set) => writes.extend(set),
+                Err(PlanStop::NeedsRows) => waiting = true,
+                Err(stop) => return Err(stop),
+            }
+        }
+        if waiting {
+            return Err(NeedsRows.into());
+        }
+        Ok(writes)
+    }
+}
+
+fn set_writes(rows: &mut PlanRows, set_id: Ulid, fold: &SetFold) -> Step<Vec<Row>> {
+    if !fold.applied {
+        return Ok(Vec::new());
+    }
+    let Some(view) = fold.state.distribution_view() else {
+        return Ok(Vec::new());
+    };
+    let bytes = view.to_bytes().map_err(invalid)?;
+    let head = view.snapshot();
+    let revision = postcard::to_allocvec(&head.revision()).map_err(invalid)?;
+    let set_key = || Key::from(set_id.to_bytes().to_vec());
+    // Coordinators find the sets whose catching-up members or new copies they walk here.
+    let catch_up = head
+        .bootstrap_open()
+        .then(|| (CATCH_UP_KEYSPACE, set_key(), Value::from(Vec::new())));
+    // Nodes find the sets whose transfers, deletion or departures they act on through this row.
+    let lifecycle = head.lifecycle_open().then(|| {
+        (
+            DISTRIBUTION_LIFECYCLE_KEYSPACE,
+            set_key(),
+            Value::from(Vec::new()),
+        )
+    });
+    // A member's replica share may shrink with the record: the gate stops deducting it now.
+    let bucket = rows
+        .read(S3_BUCKET_KEYSPACE, head.config.bucket.as_bytes().to_vec())?
+        .as_deref()
+        .map(BucketInfo::from_bytes)
+        .transpose()
+        .map_err(invalid)?
+        .filter(|info| {
+            info.distribution
+                .as_ref()
+                .is_some_and(|bound| bound.set_id == set_id)
+        });
+    let share = bucket.map(|info| {
+        (
+            NODE_STATS_KEYSPACE,
+            Key::from(dirty_share_key(info.group_id)),
+            Value::from(fold.last_event.to_bytes().to_vec()),
+        )
+    });
+    Ok([
+        (
+            DISTRIBUTION_PUBLISHER_KEYSPACE,
+            Key::from(publisher_key(&head.root.publisher, set_id)),
+            revision.into(),
+        ),
+        reducer_state_entry(&fold.state).map_err(invalid)?,
+        (DISTRIBUTION_KEYSPACE, set_key(), bytes.into()),
+    ]
+    .into_iter()
+    .chain(catch_up)
+    .chain(lifecycle)
+    .chain(share)
+    .collect())
+}
+
+fn parked_entry(rows: &mut PlanRows, key: &ByteView) -> Step<Option<ParkedEntry>> {
+    Ok(rows
+        .read(DISTRIBUTION_PARKED_KEYSPACE, key.clone())?
+        .and_then(|bytes| postcard::from_bytes::<ParkedEntry>(&bytes).ok()))
+}
+
+fn unpark_rows(key: ByteView) -> Vec<(KeySpace, Key)> {
+    vec![
+        (PARKED_INDEX_KEYSPACE, key.clone()),
+        (DISTRIBUTION_PARKED_KEYSPACE, key),
+    ]
+}
+
+fn parked_keys(rows: &mut PlanRows) -> Step<Vec<ByteView>> {
+    let index = rows.scan_limited(PARKED_INDEX_KEYSPACE, None, MAX_PARKED)?;
+    Ok(index.into_iter().map(|(key, _)| key).collect())
 }
