@@ -42,201 +42,8 @@ use crate::backend::{
 };
 use crate::types::{IO_LIMIT, NfsStat4, StableHow, share};
 
-/// The byte-range lock and stage writer number of an NFS owner, scoped to its client.
-pub(super) fn owner_number(owner: &OwnerKey) -> u64 {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&owner.client_id.to_be_bytes());
-    hasher.update(&owner.owner);
-    let mut number = [0; 8];
-    number.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
-    u64::from_be_bytes(number)
-}
-
-/// A retry may reopen only the durable handle saved with its verifier.
-pub(super) fn replay_matches(
-    expected: ObjectRef,
-    current: Result<ObjectRef, VfsError>,
-) -> Result<(), NfsStat4> {
-    match current {
-        Ok(current) if current == expected => Ok(()),
-        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
-        Err(error) => Err(status_of(error)),
-    }
-}
-
-/// An exclusive create that found its name taken is a retry only when the handle row keeps
-/// the same binding and verifier; any other file is a different one.
-pub(super) fn replayed_create(
-    expected: ExclusiveCreate,
-    claimed: Result<(ObjectRef, Option<ExclusiveCreate>), VfsError>,
-) -> Result<ObjectRef, NfsStat4> {
-    match claimed {
-        Ok((object, kept)) if kept == Some(expected) => Ok(object),
-        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
-        Err(error) => Err(status_of(error)),
-    }
-}
-
-/// The writer number of an open the backend holds for itself.
-fn open_number(open_id: Ulid) -> u64 {
-    open_id.0 as u64
-}
-
-/// The byte I/O owner of a stateid: its lock owner, else its open owner.
-fn io_owner(owner: &OwnerKey, lock_owner: Option<&OwnerKey>) -> u64 {
-    owner_number(lock_owner.unwrap_or(owner))
-}
-
-/// How a client READ under `state` meets exclusive byte-range locks: the bypass stateid
-/// ignores them, the anonymous one conflicts with any, an open with any other owner's.
-pub(super) fn lock_check(state: &IoState) -> ReadLockCheck {
-    match state {
-        IoState::Anonymous => ReadLockCheck::Anonymous,
-        IoState::Bypass => ReadLockCheck::Bypass,
-        IoState::Open { owner, lock_owner } => {
-            ReadLockCheck::Owner(io_owner(owner, lock_owner.as_ref()))
-        }
-    }
-}
-
-/// `slot` with the name, identity, base version and size its shared instance has now.
-fn current_slot(slot: &OpenSlot, summary: Option<&InstanceSummary>) -> OpenSlot {
-    let mut slot = slot.clone();
-    if let Some(summary) = summary {
-        slot.key = summary.key.clone();
-        slot.identity = summary.identity.clone();
-        slot.version_id = summary.base_version.or(slot.version_id);
-        slot.size = summary.logical_size;
-    }
-    slot
-}
-
-/// The answer to a close whose open ended; a publication that did not happen is an error,
-/// except for a detached instance, which has no name left to publish to.
-fn close_status(outcome: CloseOutcome, detached: bool) -> Result<(), NfsStat4> {
-    match outcome {
-        CloseOutcome::Published(_)
-        | CloseOutcome::Closed
-        | CloseOutcome::Deleted
-        | CloseOutcome::Discarded
-        | CloseOutcome::DeleteDeferred => Ok(()),
-        CloseOutcome::Pending if detached => Ok(()),
-        CloseOutcome::Pending => Err(NfsStat4::Delay),
-        CloseOutcome::QuotaBlocked => Err(NfsStat4::QuotaExceeded),
-        // The acknowledged bytes stay retained for recovery, but the name did not get them.
-        CloseOutcome::Retained(_) | CloseOutcome::RetainedPending(_) => Err(NfsStat4::Io),
-    }
-}
-
-/// Whether `ranges` together cover `[offset, offset + length)`.
-pub(super) fn covers(ranges: &[ByteRange], (offset, length): (u64, u64)) -> bool {
-    let mut sorted = ranges.to_vec();
-    sorted.sort_by_key(|range| range.offset);
-    let mut reached = offset;
-    for range in sorted {
-        if range.offset > reached {
-            break;
-        }
-        reached = reached.max(range.offset.saturating_add(range.length));
-    }
-    reached >= offset.saturating_add(length)
-}
-
 /// One read a replay runs again: the instance and version it reads, and its range.
 pub(super) type ReplayRead = ((Option<u64>, Option<Ulid>), (u64, u32));
-
-/// The reads that admit the bytes of `source` again. Committed bytes are read from their
-/// version alone, past any later overlay; a read the version answered alone, such as a short
-/// or empty one at the end of the file, never needs the instance, which a close may have ended.
-pub(super) fn replay_reads(
-    source: &ReadSource,
-    (offset, length): (u64, u32),
-) -> Result<Vec<ReplayRead>, NfsStat4> {
-    let length = length.min(IO_LIMIT);
-    let returned = u64::from(source.returned);
-    let mut reads = Vec::new();
-    if !source.base_ranges.is_empty() {
-        let Some(version_id) = source.version_id else {
-            return Err(NfsStat4::Access);
-        };
-        let base = (None, Some(version_id));
-        for range in &source.base_ranges {
-            let part = u32::try_from(range.length).map_err(|_| NfsStat4::Access)?;
-            reads.push((base, (range.offset, part)));
-        }
-        if source.instance_id.is_none() || covers(&source.base_ranges, (offset, returned)) {
-            let exact = source.base_ranges.len() == 1
-                && source.base_ranges[0].offset == offset
-                && source.base_ranges[0].length == u64::from(length);
-            if !exact {
-                reads.push((base, (offset, length)));
-            }
-            return Ok(reads);
-        }
-    } else if source.returned == 0
-        && let Some(version_id) = source.version_id
-    {
-        return Ok(vec![((None, Some(version_id)), (offset, length))]);
-    }
-    reads.push(((source.instance_id, source.version_id), (offset, length)));
-    Ok(reads)
-}
-
-/// The stage owner of a checkpoint written through `binding`; a job credential writes an
-/// attempt stage.
-pub(super) fn stage_owner(binding: &NfsMountBinding) -> StageOwner {
-    StageOwner {
-        user: binding.owner,
-        access_key: binding.access_key.clone(),
-        mount_id: binding.mount_id,
-        scope: stage_scope(&binding.access_key),
-    }
-}
-
-fn stable_level(stable: StableHow) -> WriteStable {
-    match stable {
-        StableHow::Unstable => WriteStable::Unstable,
-        StableHow::DataSync => WriteStable::DataSync,
-        StableHow::FileSync => WriteStable::FileSync,
-    }
-}
-
-/// What an open's stage continues; a committed base needs its exact version.
-fn stage_base(slot: &OpenSlot) -> Option<StageBase> {
-    match &slot.identity {
-        HandleIdentity::File(FileIdentity::Committed { life_id }) => {
-            let life_id = *life_id;
-            (slot.version_id).map(|version_id| StageBase::Committed {
-                version_id,
-                life_id,
-            })
-        }
-        HandleIdentity::File(FileIdentity::Unpublished { token, predecessor }) => {
-            Some(StageBase::Unpublished {
-                token: *token,
-                predecessor: *predecessor,
-            })
-        }
-        HandleIdentity::Directory(_) => None,
-    }
-}
-
-fn lock_denial(holder: ByteLock) -> LockDenial {
-    LockDenial {
-        range: LockRange {
-            offset: holder.offset,
-            length: holder.length,
-        },
-        kind: match holder.exclusive {
-            true => LockKind::Write,
-            false => LockKind::Read,
-        },
-        owner: OwnerKey {
-            client_id: 0,
-            owner: Bytes::copy_from_slice(&holder.owner.to_be_bytes()),
-        },
-    }
-}
 
 impl ArunaNfsBackend {
     /// The open slot of a fresh VFS open, with the base version its stage continues.
@@ -1431,6 +1238,199 @@ impl ArunaNfsBackend {
         let request = LockRequest::Unlock { locks: vec![lock] };
         self.lock_request(binding, object, request).await?;
         Ok(self.forget_lock(object, owner, range))
+    }
+}
+
+/// The byte-range lock and stage writer number of an NFS owner, scoped to its client.
+pub(super) fn owner_number(owner: &OwnerKey) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&owner.client_id.to_be_bytes());
+    hasher.update(&owner.owner);
+    let mut number = [0; 8];
+    number.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    u64::from_be_bytes(number)
+}
+
+/// A retry may reopen only the durable handle saved with its verifier.
+pub(super) fn replay_matches(
+    expected: ObjectRef,
+    current: Result<ObjectRef, VfsError>,
+) -> Result<(), NfsStat4> {
+    match current {
+        Ok(current) if current == expected => Ok(()),
+        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
+        Err(error) => Err(status_of(error)),
+    }
+}
+
+/// An exclusive create that found its name taken is a retry only when the handle row keeps
+/// the same binding and verifier; any other file is a different one.
+pub(super) fn replayed_create(
+    expected: ExclusiveCreate,
+    claimed: Result<(ObjectRef, Option<ExclusiveCreate>), VfsError>,
+) -> Result<ObjectRef, NfsStat4> {
+    match claimed {
+        Ok((object, kept)) if kept == Some(expected) => Ok(object),
+        Ok(_) | Err(VfsError::IsDirectory) => Err(NfsStat4::Exist),
+        Err(error) => Err(status_of(error)),
+    }
+}
+
+/// How a client READ under `state` meets exclusive byte-range locks: the bypass stateid
+/// ignores them, the anonymous one conflicts with any, an open with any other owner's.
+pub(super) fn lock_check(state: &IoState) -> ReadLockCheck {
+    match state {
+        IoState::Anonymous => ReadLockCheck::Anonymous,
+        IoState::Bypass => ReadLockCheck::Bypass,
+        IoState::Open { owner, lock_owner } => {
+            ReadLockCheck::Owner(io_owner(owner, lock_owner.as_ref()))
+        }
+    }
+}
+
+/// Whether `ranges` together cover `[offset, offset + length)`.
+pub(super) fn covers(ranges: &[ByteRange], (offset, length): (u64, u64)) -> bool {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_by_key(|range| range.offset);
+    let mut reached = offset;
+    for range in sorted {
+        if range.offset > reached {
+            break;
+        }
+        reached = reached.max(range.offset.saturating_add(range.length));
+    }
+    reached >= offset.saturating_add(length)
+}
+
+/// The reads that admit the bytes of `source` again. Committed bytes are read from their
+/// version alone, past any later overlay; a read the version answered alone, such as a short
+/// or empty one at the end of the file, never needs the instance, which a close may have ended.
+pub(super) fn replay_reads(
+    source: &ReadSource,
+    (offset, length): (u64, u32),
+) -> Result<Vec<ReplayRead>, NfsStat4> {
+    let length = length.min(IO_LIMIT);
+    let returned = u64::from(source.returned);
+    let mut reads = Vec::new();
+    if !source.base_ranges.is_empty() {
+        let Some(version_id) = source.version_id else {
+            return Err(NfsStat4::Access);
+        };
+        let base = (None, Some(version_id));
+        for range in &source.base_ranges {
+            let part = u32::try_from(range.length).map_err(|_| NfsStat4::Access)?;
+            reads.push((base, (range.offset, part)));
+        }
+        if source.instance_id.is_none() || covers(&source.base_ranges, (offset, returned)) {
+            let exact = source.base_ranges.len() == 1
+                && source.base_ranges[0].offset == offset
+                && source.base_ranges[0].length == u64::from(length);
+            if !exact {
+                reads.push((base, (offset, length)));
+            }
+            return Ok(reads);
+        }
+    } else if source.returned == 0
+        && let Some(version_id) = source.version_id
+    {
+        return Ok(vec![((None, Some(version_id)), (offset, length))]);
+    }
+    reads.push(((source.instance_id, source.version_id), (offset, length)));
+    Ok(reads)
+}
+
+/// The stage owner of a checkpoint written through `binding`; a job credential writes an
+/// attempt stage.
+pub(super) fn stage_owner(binding: &NfsMountBinding) -> StageOwner {
+    StageOwner {
+        user: binding.owner,
+        access_key: binding.access_key.clone(),
+        mount_id: binding.mount_id,
+        scope: stage_scope(&binding.access_key),
+    }
+}
+
+/// The writer number of an open the backend holds for itself.
+fn open_number(open_id: Ulid) -> u64 {
+    open_id.0 as u64
+}
+
+/// The byte I/O owner of a stateid: its lock owner, else its open owner.
+fn io_owner(owner: &OwnerKey, lock_owner: Option<&OwnerKey>) -> u64 {
+    owner_number(lock_owner.unwrap_or(owner))
+}
+
+/// `slot` with the name, identity, base version and size its shared instance has now.
+fn current_slot(slot: &OpenSlot, summary: Option<&InstanceSummary>) -> OpenSlot {
+    let mut slot = slot.clone();
+    if let Some(summary) = summary {
+        slot.key = summary.key.clone();
+        slot.identity = summary.identity.clone();
+        slot.version_id = summary.base_version.or(slot.version_id);
+        slot.size = summary.logical_size;
+    }
+    slot
+}
+
+/// The answer to a close whose open ended; a publication that did not happen is an error,
+/// except for a detached instance, which has no name left to publish to.
+fn close_status(outcome: CloseOutcome, detached: bool) -> Result<(), NfsStat4> {
+    match outcome {
+        CloseOutcome::Published(_)
+        | CloseOutcome::Closed
+        | CloseOutcome::Deleted
+        | CloseOutcome::Discarded
+        | CloseOutcome::DeleteDeferred => Ok(()),
+        CloseOutcome::Pending if detached => Ok(()),
+        CloseOutcome::Pending => Err(NfsStat4::Delay),
+        CloseOutcome::QuotaBlocked => Err(NfsStat4::QuotaExceeded),
+        // The acknowledged bytes stay retained for recovery, but the name did not get them.
+        CloseOutcome::Retained(_) | CloseOutcome::RetainedPending(_) => Err(NfsStat4::Io),
+    }
+}
+
+fn stable_level(stable: StableHow) -> WriteStable {
+    match stable {
+        StableHow::Unstable => WriteStable::Unstable,
+        StableHow::DataSync => WriteStable::DataSync,
+        StableHow::FileSync => WriteStable::FileSync,
+    }
+}
+
+/// What an open's stage continues; a committed base needs its exact version.
+fn stage_base(slot: &OpenSlot) -> Option<StageBase> {
+    match &slot.identity {
+        HandleIdentity::File(FileIdentity::Committed { life_id }) => {
+            let life_id = *life_id;
+            (slot.version_id).map(|version_id| StageBase::Committed {
+                version_id,
+                life_id,
+            })
+        }
+        HandleIdentity::File(FileIdentity::Unpublished { token, predecessor }) => {
+            Some(StageBase::Unpublished {
+                token: *token,
+                predecessor: *predecessor,
+            })
+        }
+        HandleIdentity::Directory(_) => None,
+    }
+}
+
+fn lock_denial(holder: ByteLock) -> LockDenial {
+    LockDenial {
+        range: LockRange {
+            offset: holder.offset,
+            length: holder.length,
+        },
+        kind: match holder.exclusive {
+            true => LockKind::Write,
+            false => LockKind::Read,
+        },
+        owner: OwnerKey {
+            client_id: 0,
+            owner: Bytes::copy_from_slice(&holder.owner.to_be_bytes()),
+        },
     }
 }
 
