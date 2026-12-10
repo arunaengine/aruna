@@ -35,13 +35,6 @@ use byteview::ByteView;
 use tempfile::TempDir;
 use ulid::Ulid;
 
-#[cfg(test)]
-pub fn open() -> (TempDir, StorageHandle) {
-    let dir = tempfile::tempdir().expect("tempdir must be created");
-    let handle = MemoryStorage::open();
-    (dir, handle)
-}
-
 pub fn range(seed: u8, lower: &str, upper: Option<&str>) -> KeyRange {
     KeyRange {
         range_id: Ulid::from_bytes([seed; 16]),
@@ -52,6 +45,107 @@ pub fn range(seed: u8, lower: &str, upper: Option<&str>) -> KeyRange {
         epoch: 1,
         replicas: Vec::new(),
     }
+}
+
+/// A write of a new current version `seed` of `size` bytes at generation 1.
+pub fn write(set_id: Ulid, key: &str, seed: u8, size: u64) -> InventoryUpdate {
+    InventoryUpdate::new(write_change(set_id, key, seed, size))
+}
+
+/// The change [`write`] applies.
+pub fn write_change(set_id: Ulid, key: &str, seed: u8, size: u64) -> InventoryChange {
+    let version_id = Ulid::from_bytes([seed; 16]);
+    let entry = VersionEntry {
+        marker: false,
+        size,
+        referenced: false,
+        identity: Some([seed; 32]),
+        pending: false,
+        searchable: false,
+    };
+    let mut change = InventoryChange::new(set_id, key);
+    change.added.push(AddedVersion {
+        version_id,
+        epoch: OriginalEpoch(1),
+        generation: 1,
+        entry,
+    });
+    change.head = HeadChange::Set(HeadEntry {
+        version_id,
+        epoch: OriginalEpoch(1),
+        generation: 1,
+        version: entry,
+    });
+    change
+}
+
+/// Removes a key's head and the versions `seeds`.
+pub fn purge(set_id: Ulid, key: &str, seeds: &[u8]) -> InventoryUpdate {
+    let mut change = InventoryChange::new(set_id, key);
+    change.removed = seeds
+        .iter()
+        .map(|seed| Ulid::from_bytes([*seed; 16]))
+        .collect();
+    change.head = HeadChange::Remove;
+    InventoryUpdate::new(change)
+}
+
+/// Counters of `objects` current versions holding `bytes`, one version each, at epoch 1.
+pub fn exact(objects: i128, bytes: i128) -> RangeCounters {
+    RangeCounters {
+        objects,
+        current_bytes: bytes,
+        versions: objects,
+        logical_bytes: bytes,
+        max_epoch: OriginalEpoch(1),
+        ..RangeCounters::default()
+    }
+}
+
+/// A range index feeder for tests: its passes keep their cursors, as the node's loop does.
+pub struct Feeder {
+    limits: crate::transfer::feed_walks::FeedLimits,
+    cursors: crate::transfer::feed_walks::FeedCursors,
+}
+
+impl Feeder {
+    pub fn new(limits: crate::transfer::feed_walks::FeedLimits) -> Self {
+        Self {
+            limits,
+            cursors: Default::default(),
+        }
+    }
+
+    /// The next bounded pass, which takes the kept cursors.
+    pub fn next_pass(&mut self) -> crate::transfer::feed_walks::FeedPassOperation {
+        let cursors = std::mem::take(&mut self.cursors);
+        crate::transfer::feed_walks::FeedPassOperation::new(self.limits, cursors)
+    }
+
+    /// Keeps the cursors of a finished pass; true when it changed an index or a row.
+    pub fn passed<E>(&mut self, pass: Result<crate::transfer::feed_walks::FeedPass, E>) -> bool {
+        match pass {
+            Ok(pass) => {
+                self.cursors = pass.cursors;
+                pass.busy
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(test)]
+    /// One bounded pass over each walk; true when it changed an index or a row.
+    pub async fn pass(&mut self, context: &aruna_runner::driver::DriverContext) -> bool {
+        let pass = self.next_pass();
+        self.passed(aruna_runner::driver::drive(pass, context).await)
+    }
+}
+
+#[cfg(test)]
+pub fn open() -> (TempDir, StorageHandle) {
+    let dir = tempfile::tempdir().expect("tempdir must be created");
+    let handle = MemoryStorage::open();
+    (dir, handle)
 }
 
 #[cfg(test)]
@@ -279,61 +373,6 @@ pub async fn account(handle: &StorageHandle, set_id: Ulid, range_id: Ulid) -> Op
     .map(|value| RangeAccount::from_bytes(&value).expect("account decodes"))
 }
 
-/// A write of a new current version `seed` of `size` bytes at generation 1.
-pub fn write(set_id: Ulid, key: &str, seed: u8, size: u64) -> InventoryUpdate {
-    InventoryUpdate::new(write_change(set_id, key, seed, size))
-}
-
-/// The change [`write`] applies.
-pub fn write_change(set_id: Ulid, key: &str, seed: u8, size: u64) -> InventoryChange {
-    let version_id = Ulid::from_bytes([seed; 16]);
-    let entry = VersionEntry {
-        marker: false,
-        size,
-        referenced: false,
-        identity: Some([seed; 32]),
-        pending: false,
-        searchable: false,
-    };
-    let mut change = InventoryChange::new(set_id, key);
-    change.added.push(AddedVersion {
-        version_id,
-        epoch: OriginalEpoch(1),
-        generation: 1,
-        entry,
-    });
-    change.head = HeadChange::Set(HeadEntry {
-        version_id,
-        epoch: OriginalEpoch(1),
-        generation: 1,
-        version: entry,
-    });
-    change
-}
-
-/// Removes a key's head and the versions `seeds`.
-pub fn purge(set_id: Ulid, key: &str, seeds: &[u8]) -> InventoryUpdate {
-    let mut change = InventoryChange::new(set_id, key);
-    change.removed = seeds
-        .iter()
-        .map(|seed| Ulid::from_bytes([*seed; 16]))
-        .collect();
-    change.head = HeadChange::Remove;
-    InventoryUpdate::new(change)
-}
-
-/// Counters of `objects` current versions holding `bytes`, one version each, at epoch 1.
-pub fn exact(objects: i128, bytes: i128) -> RangeCounters {
-    RangeCounters {
-        objects,
-        current_bytes: bytes,
-        versions: objects,
-        logical_bytes: bytes,
-        max_epoch: OriginalEpoch(1),
-        ..RangeCounters::default()
-    }
-}
-
 #[cfg(test)]
 /// Writes `count` sample entries of range `range_seed` with priorities from 1 upwards.
 pub async fn crowd_sample(handle: &StorageHandle, set_id: Ulid, range_seed: u8, count: u64) {
@@ -361,43 +400,4 @@ pub async fn crowd_sample(handle: &StorageHandle, set_id: Ulid, range_seed: u8, 
         event,
         Event::Storage(StorageEvent::BatchWriteResult { .. })
     ));
-}
-
-/// A range index feeder for tests: its passes keep their cursors, as the node's loop does.
-pub struct Feeder {
-    limits: crate::transfer::feed_walks::FeedLimits,
-    cursors: crate::transfer::feed_walks::FeedCursors,
-}
-
-impl Feeder {
-    pub fn new(limits: crate::transfer::feed_walks::FeedLimits) -> Self {
-        Self {
-            limits,
-            cursors: Default::default(),
-        }
-    }
-
-    #[cfg(test)]
-    /// One bounded pass over each walk; true when it changed an index or a row.
-    pub async fn pass(&mut self, context: &aruna_runner::driver::DriverContext) -> bool {
-        let pass = self.next_pass();
-        self.passed(aruna_runner::driver::drive(pass, context).await)
-    }
-
-    /// The next bounded pass, which takes the kept cursors.
-    pub fn next_pass(&mut self) -> crate::transfer::feed_walks::FeedPassOperation {
-        let cursors = std::mem::take(&mut self.cursors);
-        crate::transfer::feed_walks::FeedPassOperation::new(self.limits, cursors)
-    }
-
-    /// Keeps the cursors of a finished pass; true when it changed an index or a row.
-    pub fn passed<E>(&mut self, pass: Result<crate::transfer::feed_walks::FeedPass, E>) -> bool {
-        match pass {
-            Ok(pass) => {
-                self.cursors = pass.cursors;
-                pass.busy
-            }
-            Err(_) => false,
-        }
-    }
 }
