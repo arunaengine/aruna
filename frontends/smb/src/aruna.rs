@@ -42,62 +42,6 @@ const REVOCATION_QUEUE: usize = 256;
 /// Milliseconds between the Unix and the FILETIME epochs.
 const FILETIME_OFFSET_MS: u64 = 11_644_473_600_000;
 
-/// The node identity the backend serves as and the key that opens issued secrets.
-#[derive(Clone, Debug)]
-pub struct ArunaSmbConfig {
-    pub realm_id: RealmId,
-    pub node_id: NodeId,
-    pub credential_key: CredentialEncryptionKey,
-}
-
-/// One open of a local bucket file or directory.
-#[derive(Clone, Debug)]
-struct FileOpen {
-    access_key: String,
-    bucket: String,
-    incarnation: u128,
-    key: String,
-    kind: HandleKind,
-    open_id: Ulid,
-    instance_id: u64,
-    identity: HandleIdentity,
-    /// The committed version the base bytes come from; `None` for an unpublished name.
-    version_id: Option<Ulid>,
-    write: bool,
-    /// Opened with FILE_DELETE_ON_CLOSE, so its close may be the final delete.
-    delete_on_close: bool,
-    owner: StageOwner,
-    /// The caller context the open was granted under, for the work after a publication.
-    auth: AuthContext,
-    info: BucketInfo,
-    opened_ms: u64,
-}
-
-/// One open of the share root directory, which exists even when the bucket is empty.
-#[derive(Clone, Debug)]
-struct RootOpen {
-    access_key: String,
-    bucket: String,
-    incarnation: u128,
-    opened_ms: u64,
-}
-
-/// One open inside a job input view, by its exact tree path.
-#[derive(Clone, Debug)]
-struct ViewOpen {
-    access_key: String,
-    job: Ulid,
-    path: String,
-    kind: ObjectKind,
-}
-
-#[derive(Clone, Debug)]
-enum Entry {
-    Bucket(Box<FileOpen>),
-    Root(RootOpen),
-    Job(ViewOpen),
-}
-
 const ORPHAN_RETRY_MIN: Duration = Duration::from_millis(100);
 const ORPHAN_RETRY_MAX: Duration = Duration::from_secs(5);
 
@@ -117,14 +61,6 @@ pub struct ArunaSmbBackend {
     orphans: Mutex<HashMap<u64, Scope>>,
     orphan_wake: Arc<Notify>,
     orphan_task: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl Drop for ArunaSmbBackend {
-    fn drop(&mut self) {
-        if let Some(task) = self.orphan_task.get_mut().take() {
-            task.abort();
-        }
-    }
 }
 
 impl ArunaSmbBackend {
@@ -270,97 +206,11 @@ impl ArunaSmbBackend {
     }
 }
 
-/// Who asks through which share of the realm and node `node`, at this moment.
-fn share_context(
-    node: (RealmId, NodeId),
-    access_key: &str,
-    bucket: &str,
-    incarnation: u128,
-) -> VfsAccessContext {
-    let (realm_id, node_id) = node;
-    VfsAccessContext {
-        realm_id,
-        node_id,
-        access_key: access_key.to_string(),
-        protocol: VfsProtocol::Smb,
-        target: NfsMountTarget::Bucket {
-            bucket: bucket.to_string(),
-            bucket_incarnation: incarnation,
-        },
-        read_only: false,
-        now_ms: aruna_clock::unix_timestamp_millis(),
-    }
-}
-
-/// A file server failure as the backend error the SMB engine maps to NTSTATUS.
-pub(crate) fn vfs_failure(error: VfsError) -> BackendError {
-    match error {
-        VfsError::NotFound => BackendError::NotFound,
-        VfsError::Denied
-        | VfsError::VaultLocked
-        | VfsError::KeyRequired
-        | VfsError::Quarantined
-        | VfsError::Distributed => BackendError::Denied,
-        VfsError::InvalidName | VfsError::BadCookie => BackendError::Invalid,
-        VfsError::IsDirectory => BackendError::IsDirectory,
-        VfsError::NotDirectory => BackendError::NotDirectory,
-        VfsError::NotEmpty => BackendError::NotEmpty,
-        VfsError::Exists => BackendError::Exists,
-        VfsError::CrossExport => BackendError::CrossDevice,
-        VfsError::ReadOnly => BackendError::ReadOnly,
-        VfsError::QuotaExceeded | VfsError::NoSpace => BackendError::DiskFull,
-        VfsError::ShareViolation | VfsError::Conflict => BackendError::Sharing,
-        VfsError::LockConflict => BackendError::LockConflict,
-        VfsError::DeletePending => BackendError::DeletePending,
-        // The handle's object is gone; the engine has no closed-file error to report it with.
-        VfsError::StaleHandle | VfsError::ExpiredHandle => BackendError::NotFound,
-        VfsError::Vfs(VfsFailure::NotFound) => BackendError::NotFound,
-        VfsError::Vfs(VfsFailure::Overflow) => BackendError::Invalid,
-        error @ (VfsError::CorruptStage
-        | VfsError::Unavailable(_)
-        | VfsError::Storage(_)
-        | VfsError::Vfs(_)) => BackendError::Internal(error.to_string()),
-    }
-}
-
-/// A job input view failure; a captured input is never replaced by another version.
-pub(crate) fn view_failure(error: ViewError) -> BackendError {
-    match error {
-        ViewError::NotFound | ViewError::MissingVersion => BackendError::NotFound,
-        ViewError::Denied
-        | ViewError::Locked
-        | ViewError::KeyRequired
-        | ViewError::AmbiguousTree => BackendError::Denied,
-        ViewError::Unavailable(reason) => BackendError::Internal(reason),
-    }
-}
-
-/// A Unix millisecond time as an SMB FILETIME.
-fn filetime(unix_ms: u64) -> u64 {
-    unix_ms
-        .saturating_add(FILETIME_OFFSET_MS)
-        .saturating_mul(10_000)
-}
-
-/// The sizes and times of one object; every time is the version's or the open's own.
-fn file_info(kind: ObjectKind, size: u64, unix_ms: u64, pending: bool) -> FileInfo {
-    let time = filetime(unix_ms);
-    FileInfo {
-        kind,
-        size,
-        allocation: size,
-        created: time,
-        accessed: time,
-        written: time,
-        changed: time,
-        delete_pending: pending,
-    }
-}
-
-fn object_kind(kind: HandleKind) -> ObjectKind {
-    match kind {
-        HandleKind::File => ObjectKind::File,
-        HandleKind::Directory => ObjectKind::Directory,
+impl Drop for ArunaSmbBackend {
+    fn drop(&mut self) {
+        if let Some(task) = self.orphan_task.get_mut().take() {
+            task.abort();
+        }
     }
 }
 
@@ -572,6 +422,156 @@ impl SmbBackend for ArunaSmbBackend {
 
     fn revocations(&self) -> broadcast::Receiver<Revocation> {
         self.revoked.subscribe()
+    }
+}
+
+/// The node identity the backend serves as and the key that opens issued secrets.
+#[derive(Clone, Debug)]
+pub struct ArunaSmbConfig {
+    pub realm_id: RealmId,
+    pub node_id: NodeId,
+    pub credential_key: CredentialEncryptionKey,
+}
+
+/// A file server failure as the backend error the SMB engine maps to NTSTATUS.
+pub(crate) fn vfs_failure(error: VfsError) -> BackendError {
+    match error {
+        VfsError::NotFound => BackendError::NotFound,
+        VfsError::Denied
+        | VfsError::VaultLocked
+        | VfsError::KeyRequired
+        | VfsError::Quarantined
+        | VfsError::Distributed => BackendError::Denied,
+        VfsError::InvalidName | VfsError::BadCookie => BackendError::Invalid,
+        VfsError::IsDirectory => BackendError::IsDirectory,
+        VfsError::NotDirectory => BackendError::NotDirectory,
+        VfsError::NotEmpty => BackendError::NotEmpty,
+        VfsError::Exists => BackendError::Exists,
+        VfsError::CrossExport => BackendError::CrossDevice,
+        VfsError::ReadOnly => BackendError::ReadOnly,
+        VfsError::QuotaExceeded | VfsError::NoSpace => BackendError::DiskFull,
+        VfsError::ShareViolation | VfsError::Conflict => BackendError::Sharing,
+        VfsError::LockConflict => BackendError::LockConflict,
+        VfsError::DeletePending => BackendError::DeletePending,
+        // The handle's object is gone; the engine has no closed-file error to report it with.
+        VfsError::StaleHandle | VfsError::ExpiredHandle => BackendError::NotFound,
+        VfsError::Vfs(VfsFailure::NotFound) => BackendError::NotFound,
+        VfsError::Vfs(VfsFailure::Overflow) => BackendError::Invalid,
+        error @ (VfsError::CorruptStage
+        | VfsError::Unavailable(_)
+        | VfsError::Storage(_)
+        | VfsError::Vfs(_)) => BackendError::Internal(error.to_string()),
+    }
+}
+
+/// A job input view failure; a captured input is never replaced by another version.
+pub(crate) fn view_failure(error: ViewError) -> BackendError {
+    match error {
+        ViewError::NotFound | ViewError::MissingVersion => BackendError::NotFound,
+        ViewError::Denied
+        | ViewError::Locked
+        | ViewError::KeyRequired
+        | ViewError::AmbiguousTree => BackendError::Denied,
+        ViewError::Unavailable(reason) => BackendError::Internal(reason),
+    }
+}
+
+/// One open of a local bucket file or directory.
+#[derive(Clone, Debug)]
+struct FileOpen {
+    access_key: String,
+    bucket: String,
+    incarnation: u128,
+    key: String,
+    kind: HandleKind,
+    open_id: Ulid,
+    instance_id: u64,
+    identity: HandleIdentity,
+    /// The committed version the base bytes come from; `None` for an unpublished name.
+    version_id: Option<Ulid>,
+    write: bool,
+    /// Opened with FILE_DELETE_ON_CLOSE, so its close may be the final delete.
+    delete_on_close: bool,
+    owner: StageOwner,
+    /// The caller context the open was granted under, for the work after a publication.
+    auth: AuthContext,
+    info: BucketInfo,
+    opened_ms: u64,
+}
+
+/// One open of the share root directory, which exists even when the bucket is empty.
+#[derive(Clone, Debug)]
+struct RootOpen {
+    access_key: String,
+    bucket: String,
+    incarnation: u128,
+    opened_ms: u64,
+}
+
+/// One open inside a job input view, by its exact tree path.
+#[derive(Clone, Debug)]
+struct ViewOpen {
+    access_key: String,
+    job: Ulid,
+    path: String,
+    kind: ObjectKind,
+}
+
+#[derive(Clone, Debug)]
+enum Entry {
+    Bucket(Box<FileOpen>),
+    Root(RootOpen),
+    Job(ViewOpen),
+}
+
+/// Who asks through which share of the realm and node `node`, at this moment.
+fn share_context(
+    node: (RealmId, NodeId),
+    access_key: &str,
+    bucket: &str,
+    incarnation: u128,
+) -> VfsAccessContext {
+    let (realm_id, node_id) = node;
+    VfsAccessContext {
+        realm_id,
+        node_id,
+        access_key: access_key.to_string(),
+        protocol: VfsProtocol::Smb,
+        target: NfsMountTarget::Bucket {
+            bucket: bucket.to_string(),
+            bucket_incarnation: incarnation,
+        },
+        read_only: false,
+        now_ms: aruna_clock::unix_timestamp_millis(),
+    }
+}
+
+/// The sizes and times of one object; every time is the version's or the open's own.
+fn file_info(kind: ObjectKind, size: u64, unix_ms: u64, pending: bool) -> FileInfo {
+    let time = filetime(unix_ms);
+    FileInfo {
+        kind,
+        size,
+        allocation: size,
+        created: time,
+        accessed: time,
+        written: time,
+        changed: time,
+        delete_pending: pending,
+    }
+}
+
+/// A Unix millisecond time as an SMB FILETIME.
+fn filetime(unix_ms: u64) -> u64 {
+    unix_ms
+        .saturating_add(FILETIME_OFFSET_MS)
+        .saturating_mul(10_000)
+}
+
+fn object_kind(kind: HandleKind) -> ObjectKind {
+    match kind {
+        HandleKind::File => ObjectKind::File,
+        HandleKind::Directory => ObjectKind::Directory,
     }
 }
 
