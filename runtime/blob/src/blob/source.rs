@@ -38,47 +38,6 @@ pub(crate) struct SourceTable {
     sources: HashMap<[u8; 32], Measured>,
 }
 
-#[derive(Debug)]
-struct Measured {
-    first_byte_ms: Option<f64>,
-    bytes_per_sec: Option<f64>,
-    /// The error rate as of `rated_at`.
-    error_rate: f64,
-    rated_at: Instant,
-    in_flight: u32,
-    failed_at: Option<Instant>,
-    used_at: Instant,
-}
-
-impl Measured {
-    fn new(now: Instant) -> Self {
-        Self {
-            first_byte_ms: None,
-            bytes_per_sec: None,
-            error_rate: 0.0,
-            rated_at: now,
-            in_flight: 0,
-            failed_at: None,
-            used_at: now,
-        }
-    }
-
-    fn error_rate(&self, now: Instant) -> f64 {
-        let age = now.saturating_duration_since(self.rated_at).as_secs_f64();
-        self.error_rate * 0.5f64.powf(age / ERROR_HALF_LIFE.as_secs_f64())
-    }
-
-    fn kept(&self, now: Instant) -> bool {
-        self.in_flight > 0 || now.saturating_duration_since(self.used_at) < FORGET_AFTER
-    }
-}
-
-fn blend(average: Option<f64>, sample: f64) -> f64 {
-    average.map_or(sample, |average| {
-        average + SAMPLE_WEIGHT * (sample - average)
-    })
-}
-
 impl SourceTable {
     fn entry(&mut self, key: [u8; 32], now: Instant) -> &mut Measured {
         self.sources.retain(|_, measured| measured.kept(now));
@@ -137,119 +96,6 @@ impl SourceTable {
             failing: failed_at.is_some_and(|at| now.saturating_duration_since(at) < FAILING_FOR),
         }
     }
-}
-
-/// One read in flight, counted from before its request until it ends, fails or is dropped, so
-/// a read cancelled while waiting for its answer is no longer counted either.
-struct ReadGuard {
-    table: Arc<StdMutex<SourceTable>>,
-    key: [u8; 32],
-    bytes: u64,
-    /// Time waited on the source after the first byte.
-    waited: Duration,
-    ended: bool,
-}
-
-impl ReadGuard {
-    fn start(table: &Arc<StdMutex<SourceTable>>, key: [u8; 32], now: Instant) -> Self {
-        if let Ok(mut table) = table.lock() {
-            table.started(key, now);
-        }
-        Self {
-            table: table.clone(),
-            key,
-            bytes: 0,
-            waited: Duration::ZERO,
-            ended: false,
-        }
-    }
-
-    fn end(&mut self, failed: bool, now: Instant) {
-        if std::mem::replace(&mut self.ended, true) {
-            return;
-        }
-        if let Ok(mut table) = self.table.lock() {
-            table.ended(self.key, (self.bytes, self.waited), now);
-            if failed {
-                table.outcome(self.key, true, now);
-            }
-        }
-    }
-}
-
-impl Drop for ReadGuard {
-    fn drop(&mut self) {
-        self.end(false, Instant::now());
-    }
-}
-
-/// Passes a read's bytes through and tells the table how long the source kept it waiting.
-struct Metered {
-    inner: BoxStream<'static, Result<Bytes, StreamError>>,
-    guard: ReadGuard,
-    started: Instant,
-    /// Since when the reader waits on the source for the next chunk.
-    polled_at: Option<Instant>,
-    first: bool,
-}
-
-impl Stream for Metered {
-    type Item = Result<Bytes, StreamError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = &mut *self;
-        let polled_at = *this.polled_at.get_or_insert_with(Instant::now);
-        let item = ready!(this.inner.as_mut().poll_next(cx));
-        let now = Instant::now();
-        this.polled_at = None;
-        let guard = &mut this.guard;
-        match &item {
-            Some(Ok(chunk)) if this.first => {
-                this.first = false;
-                guard.bytes += chunk.len() as u64;
-                let waited = now.saturating_duration_since(this.started);
-                if let Ok(mut table) = guard.table.lock() {
-                    table.first_byte(guard.key, waited, now);
-                }
-            }
-            Some(Ok(chunk)) => {
-                guard.bytes += chunk.len() as u64;
-                guard.waited += now.saturating_duration_since(polled_at);
-            }
-            Some(Err(_)) => guard.end(true, now),
-            None => guard.end(false, now),
-        }
-        Poll::Ready(item)
-    }
-}
-
-/// The source without its path: one server and its settings, never logged.
-fn source_key(access: &ResolvedSourceAccess) -> [u8; 32] {
-    let ResolvedSourceAccess::OpenDal { kind, config, .. } = access;
-    // The weight is an operator hint, not a setting of the server.
-    let mut settings: Vec<_> = config.iter().filter(|(k, _)| *k != SOURCE_WEIGHT).collect();
-    settings.sort();
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(kind.to_string().as_bytes());
-    for (key, value) in settings {
-        for part in [key, value] {
-            hasher.update(&(part.len() as u64).to_le_bytes());
-            hasher.update(part.as_bytes());
-        }
-    }
-    *hasher.finalize().as_bytes()
-}
-
-/// Errors of the server rather than of one file or of the caller's access.
-fn unavailable(error: &StagingSourceError) -> bool {
-    matches!(
-        error,
-        StagingSourceError::OperatorCreationFailed(_)
-            | StagingSourceError::CheckError(_)
-            | StagingSourceError::StatError(_)
-            | StagingSourceError::ListError(_)
-            | StagingSourceError::ReadError(_)
-    )
 }
 
 impl BlobHandler {
@@ -343,6 +189,160 @@ impl BlobHandler {
             Err(error) => StagingSourceEvent::Error { error },
         }
     }
+}
+
+#[derive(Debug)]
+struct Measured {
+    first_byte_ms: Option<f64>,
+    bytes_per_sec: Option<f64>,
+    /// The error rate as of `rated_at`.
+    error_rate: f64,
+    rated_at: Instant,
+    in_flight: u32,
+    failed_at: Option<Instant>,
+    used_at: Instant,
+}
+
+impl Measured {
+    fn new(now: Instant) -> Self {
+        Self {
+            first_byte_ms: None,
+            bytes_per_sec: None,
+            error_rate: 0.0,
+            rated_at: now,
+            in_flight: 0,
+            failed_at: None,
+            used_at: now,
+        }
+    }
+
+    fn error_rate(&self, now: Instant) -> f64 {
+        let age = now.saturating_duration_since(self.rated_at).as_secs_f64();
+        self.error_rate * 0.5f64.powf(age / ERROR_HALF_LIFE.as_secs_f64())
+    }
+
+    fn kept(&self, now: Instant) -> bool {
+        self.in_flight > 0 || now.saturating_duration_since(self.used_at) < FORGET_AFTER
+    }
+}
+
+/// One read in flight, counted from before its request until it ends, fails or is dropped, so
+/// a read cancelled while waiting for its answer is no longer counted either.
+struct ReadGuard {
+    table: Arc<StdMutex<SourceTable>>,
+    key: [u8; 32],
+    bytes: u64,
+    /// Time waited on the source after the first byte.
+    waited: Duration,
+    ended: bool,
+}
+
+impl ReadGuard {
+    fn start(table: &Arc<StdMutex<SourceTable>>, key: [u8; 32], now: Instant) -> Self {
+        if let Ok(mut table) = table.lock() {
+            table.started(key, now);
+        }
+        Self {
+            table: table.clone(),
+            key,
+            bytes: 0,
+            waited: Duration::ZERO,
+            ended: false,
+        }
+    }
+
+    fn end(&mut self, failed: bool, now: Instant) {
+        if std::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        if let Ok(mut table) = self.table.lock() {
+            table.ended(self.key, (self.bytes, self.waited), now);
+            if failed {
+                table.outcome(self.key, true, now);
+            }
+        }
+    }
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        self.end(false, Instant::now());
+    }
+}
+
+/// Passes a read's bytes through and tells the table how long the source kept it waiting.
+struct Metered {
+    inner: BoxStream<'static, Result<Bytes, StreamError>>,
+    guard: ReadGuard,
+    started: Instant,
+    /// Since when the reader waits on the source for the next chunk.
+    polled_at: Option<Instant>,
+    first: bool,
+}
+
+impl Stream for Metered {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let polled_at = *this.polled_at.get_or_insert_with(Instant::now);
+        let item = ready!(this.inner.as_mut().poll_next(cx));
+        let now = Instant::now();
+        this.polled_at = None;
+        let guard = &mut this.guard;
+        match &item {
+            Some(Ok(chunk)) if this.first => {
+                this.first = false;
+                guard.bytes += chunk.len() as u64;
+                let waited = now.saturating_duration_since(this.started);
+                if let Ok(mut table) = guard.table.lock() {
+                    table.first_byte(guard.key, waited, now);
+                }
+            }
+            Some(Ok(chunk)) => {
+                guard.bytes += chunk.len() as u64;
+                guard.waited += now.saturating_duration_since(polled_at);
+            }
+            Some(Err(_)) => guard.end(true, now),
+            None => guard.end(false, now),
+        }
+        Poll::Ready(item)
+    }
+}
+
+fn blend(average: Option<f64>, sample: f64) -> f64 {
+    average.map_or(sample, |average| {
+        average + SAMPLE_WEIGHT * (sample - average)
+    })
+}
+
+/// The source without its path: one server and its settings, never logged.
+fn source_key(access: &ResolvedSourceAccess) -> [u8; 32] {
+    let ResolvedSourceAccess::OpenDal { kind, config, .. } = access;
+    // The weight is an operator hint, not a setting of the server.
+    let mut settings: Vec<_> = config.iter().filter(|(k, _)| *k != SOURCE_WEIGHT).collect();
+    settings.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(kind.to_string().as_bytes());
+    for (key, value) in settings {
+        for part in [key, value] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Errors of the server rather than of one file or of the caller's access.
+fn unavailable(error: &StagingSourceError) -> bool {
+    matches!(
+        error,
+        StagingSourceError::OperatorCreationFailed(_)
+            | StagingSourceError::CheckError(_)
+            | StagingSourceError::StatError(_)
+            | StagingSourceError::ListError(_)
+            | StagingSourceError::ReadError(_)
+    )
 }
 
 #[cfg(test)]
