@@ -71,107 +71,6 @@ const CLIENT_BURST: u32 = 20;
 /// Client limiter keys above which idle ones are dropped.
 const CLIENT_ENTRIES: usize = 10_000;
 
-/// A v2 site: its object page and the public API route that answers 404 for unknown ids.
-struct Legacy {
-    page: &'static str,
-    api: &'static str,
-}
-
-/// What one asked site said about an identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Holding {
-    Holds,
-    Absent,
-    Unavailable,
-    /// A realm node answered a 503 marked `aruna-placement: unknown`: it can place no such id.
-    Undecided,
-}
-
-/// Realm nodes answer their w3id route, v2 sites their resources route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    Realm,
-    Legacy,
-}
-
-/// One asked site: the redirect target if it holds the id, who it is, and what it said.
-type Asked = (String, Source, Holding);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Answer {
-    Redirect(String),
-    NotFound(&'static str),
-    /// The realm that minted the id is retired; the message names it.
-    Gone(String),
-    Conflict,
-    Unavailable,
-    Busy,
-}
-
-/// A w3id path parsed into a typed id; the request path is never used as a URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Shape {
-    Home,
-    Document(Ulid),
-    Dev(Ulid),
-    Profile(Ulid),
-    /// A data id re-serialized canonically, with its realm when the id names one.
-    Data(Option<RealmId>, String),
-    Unknown,
-}
-
-/// The limiters' clock: the latest request time the resolver was given, never going back, so
-/// limits follow the same time as the cache and tests choose it.
-#[derive(Clone, Debug, Default)]
-struct RequestClock(Arc<AtomicU64>);
-
-impl RequestClock {
-    fn advance_to(&self, now_secs: u64) {
-        let nanos = now_secs.saturating_mul(1_000_000_000);
-        self.0.fetch_max(nanos, Ordering::Relaxed);
-    }
-}
-
-impl Clock for RequestClock {
-    type Instant = Nanos;
-
-    fn now(&self) -> Nanos {
-        Nanos::from(self.0.load(Ordering::Relaxed))
-    }
-}
-
-type SharedLimiter = RateLimiter<NotKeyed, InMemoryState, RequestClock, NoOpMiddleware<Nanos>>;
-type ClientLimiter =
-    RateLimiter<IpAddr, DashMapStateStore<IpAddr>, RequestClock, NoOpMiddleware<Nanos>>;
-
-/// What a realm node is sent: a document, a Profile or a canonical data id.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Item {
-    Document(Ulid),
-    Profile(Ulid),
-    Data(String),
-}
-
-impl Item {
-    /// The path below the node's w3id route; every node of a current realm serves it.
-    fn route(&self) -> String {
-        match self {
-            Self::Document(id) => id.to_string(),
-            Self::Profile(id) => format!("profile/{id}"),
-            Self::Data(path) => format!("data/{path}"),
-        }
-    }
-}
-
-/// A kept guess. A winning realm is kept by id and its target rebuilt from the live
-/// registration on each use, so withdrawal, lease expiry and URL changes apply at once.
-#[derive(Clone)]
-enum Kept {
-    /// The realm whose node held the id.
-    Realm(RealmId),
-    Fixed(Answer),
-}
-
 pub struct Resolver {
     registry: Arc<RegistryState>,
     /// The realm of ids that name none, such as content hashes; used only while approved.
@@ -181,44 +80,6 @@ pub struct Resolver {
     guesses: SharedLimiter,
     clients: ClientLimiter,
     client_source: ClientSource,
-}
-
-/// Where the client address comes from: a header the ingress sets, honoured only from the
-/// trusted proxy addresses, else the peer address.
-#[derive(Clone, Debug, Default)]
-pub struct ClientSource {
-    pub header: Option<HeaderName>,
-    pub trusted_proxies: Vec<IpNet>,
-}
-
-impl ClientSource {
-    /// The last address of the header, which the closest proxy appended; without a trusted
-    /// peer or a usable value the peer address counts.
-    fn address(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
-        if !self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
-            return peer;
-        }
-        self.header
-            .as_ref()
-            .and_then(|name| headers.get_all(name).iter().next_back())
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.rsplit(',').next())
-            .and_then(|address| address.trim().parse().ok())
-            .unwrap_or(peer)
-    }
-}
-
-/// Comma-separated proxy addresses or ranges, for example `10.0.0.0/8, 192.0.2.7`.
-pub fn parse_proxies(value: &str) -> Result<Vec<IpNet>, ipnet::AddrParseError> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| match entry.parse::<IpAddr>() {
-            Ok(address) => Ok(IpNet::from(address)),
-            Err(_) => entry.parse::<IpNet>(),
-        })
-        .collect()
 }
 
 impl Resolver {
@@ -435,6 +296,250 @@ impl Resolver {
     }
 }
 
+impl Resolver {
+    /// `{realm-id}/{path}` of a namespace the realm owns, sent to that realm only.
+    async fn owned(&self, rest: &str, now: u64, client: IpAddr) -> Answer {
+        if !self.admit(client, now) {
+            return Answer::Busy;
+        }
+        let Some((realm, path)) = rest.split_once('/') else {
+            return Answer::NotFound("not an Aruna identifier");
+        };
+        let Ok(realm) = RealmId::from_base64(realm) else {
+            return Answer::NotFound("path is not a realm id");
+        };
+        let item = match parse_path(path) {
+            Shape::Document(id) => Item::Document(id),
+            Shape::Profile(id) => Item::Profile(id),
+            Shape::Data(_, path) => Item::Data(path),
+            _ => return Answer::NotFound("not an Aruna identifier"),
+        };
+        self.direct(realm, &item, now).await
+    }
+}
+
+pub fn router(resolver: Arc<Resolver>) -> Router {
+    Router::new()
+        .route("/aruna", get(resolve_shared))
+        .route("/aruna/", get(resolve_shared))
+        .route("/aruna/{*path}", get(resolve_shared))
+        .route("/realm/{realm_id}/{*path}", get(resolve_owned))
+        .with_state(resolver)
+}
+
+/// Comma-separated proxy addresses or ranges, for example `10.0.0.0/8, 192.0.2.7`.
+pub fn parse_proxies(value: &str) -> Result<Vec<IpNet>, ipnet::AddrParseError> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| match entry.parse::<IpAddr>() {
+            Ok(address) => Ok(IpNet::from(address)),
+            Err(_) => entry.parse::<IpNet>(),
+        })
+        .collect()
+}
+
+/// A realm holds an id when its node redirects to a page or reports it withdrawn; a v2 site
+/// when it serves the resource or refuses it as not public. A 503, as during startup or an
+/// authority failure, is no absence.
+pub fn holding(source: Source, status: StatusCode) -> Holding {
+    match (source, status.as_u16()) {
+        (Source::Realm, 301 | 302 | 303 | 307 | 308 | 410) => Holding::Holds,
+        (Source::Legacy, 200 | 400) => Holding::Holds,
+        (_, 404) => Holding::Absent,
+        _ => Holding::Unavailable,
+    }
+}
+
+/// Asks one site; no redirect is followed, so a probe never leaves the asked host.
+pub async fn probe(egress: &EgressGuard, url: Url, source: Source) -> Holding {
+    let Ok(request) = egress.hop_request(url, &[]) else {
+        return Holding::Unavailable;
+    };
+    let accept = match source {
+        Source::Realm => "application/ld+json",
+        Source::Legacy => "application/json",
+    };
+    match request
+        .header("accept", accept)
+        .timeout(PROBE_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(response) => {
+            let unplaced = response.status() == StatusCode::SERVICE_UNAVAILABLE
+                && response
+                    .headers()
+                    .get("aruna-placement")
+                    .is_some_and(|value| value == "unknown");
+            match source {
+                Source::Realm if unplaced => Holding::Undecided,
+                _ => holding(source, response.status()),
+            }
+        }
+        Err(_) => Holding::Unavailable,
+    }
+}
+
+/// What one asked site said about an identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holding {
+    Holds,
+    Absent,
+    Unavailable,
+    /// A realm node answered a 503 marked `aruna-placement: unknown`: it can place no such id.
+    Undecided,
+}
+
+/// Realm nodes answer their w3id route, v2 sites their resources route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Realm,
+    Legacy,
+}
+
+/// Where the client address comes from: a header the ingress sets, honoured only from the
+/// trusted proxy addresses, else the peer address.
+#[derive(Clone, Debug, Default)]
+pub struct ClientSource {
+    pub header: Option<HeaderName>,
+    pub trusted_proxies: Vec<IpNet>,
+}
+
+impl ClientSource {
+    /// The last address of the header, which the closest proxy appended; without a trusted
+    /// peer or a usable value the peer address counts.
+    fn address(&self, headers: &HeaderMap, peer: IpAddr) -> IpAddr {
+        if !self.trusted_proxies.iter().any(|net| net.contains(&peer)) {
+            return peer;
+        }
+        self.header
+            .as_ref()
+            .and_then(|name| headers.get_all(name).iter().next_back())
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|address| address.trim().parse().ok())
+            .unwrap_or(peer)
+    }
+}
+
+/// A v2 site: its object page and the public API route that answers 404 for unknown ids.
+struct Legacy {
+    page: &'static str,
+    api: &'static str,
+}
+
+/// One asked site: the redirect target if it holds the id, who it is, and what it said.
+type Asked = (String, Source, Holding);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    Redirect(String),
+    NotFound(&'static str),
+    /// The realm that minted the id is retired; the message names it.
+    Gone(String),
+    Conflict,
+    Unavailable,
+    Busy,
+}
+
+/// A w3id path parsed into a typed id; the request path is never used as a URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shape {
+    Home,
+    Document(Ulid),
+    Dev(Ulid),
+    Profile(Ulid),
+    /// A data id re-serialized canonically, with its realm when the id names one.
+    Data(Option<RealmId>, String),
+    Unknown,
+}
+
+/// The limiters' clock: the latest request time the resolver was given, never going back, so
+/// limits follow the same time as the cache and tests choose it.
+#[derive(Clone, Debug, Default)]
+struct RequestClock(Arc<AtomicU64>);
+
+impl RequestClock {
+    fn advance_to(&self, now_secs: u64) {
+        let nanos = now_secs.saturating_mul(1_000_000_000);
+        self.0.fetch_max(nanos, Ordering::Relaxed);
+    }
+}
+
+impl Clock for RequestClock {
+    type Instant = Nanos;
+
+    fn now(&self) -> Nanos {
+        Nanos::from(self.0.load(Ordering::Relaxed))
+    }
+}
+
+type SharedLimiter = RateLimiter<NotKeyed, InMemoryState, RequestClock, NoOpMiddleware<Nanos>>;
+type ClientLimiter =
+    RateLimiter<IpAddr, DashMapStateStore<IpAddr>, RequestClock, NoOpMiddleware<Nanos>>;
+
+/// What a realm node is sent: a document, a Profile or a canonical data id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Item {
+    Document(Ulid),
+    Profile(Ulid),
+    Data(String),
+}
+
+impl Item {
+    /// The path below the node's w3id route; every node of a current realm serves it.
+    fn route(&self) -> String {
+        match self {
+            Self::Document(id) => id.to_string(),
+            Self::Profile(id) => format!("profile/{id}"),
+            Self::Data(path) => format!("data/{path}"),
+        }
+    }
+}
+
+/// A kept guess. A winning realm is kept by id and its target rebuilt from the live
+/// registration on each use, so withdrawal, lease expiry and URL changes apply at once.
+#[derive(Clone)]
+enum Kept {
+    /// The realm whose node held the id.
+    Realm(RealmId),
+    Fixed(Answer),
+}
+
+/// The shared `https://w3id.org/aruna/` namespace; the raw path keeps ARN keys encoded.
+async fn resolve_shared(
+    State(resolver): State<Arc<Resolver>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let path = uri.path().strip_prefix("/aruna").unwrap_or_default();
+    let shape = parse_path(path.strip_prefix('/').unwrap_or(path));
+    let client = resolver.client_source.address(&headers, peer.ip());
+    let egress = &resolver.registry.egress;
+    let answer = resolver
+        .answer(shape, unix_timestamp_secs(), client, |url, source| {
+            probe(egress, url, source)
+        })
+        .await;
+    respond(answer)
+}
+
+/// A namespace a realm owns at w3id.org, whose rule names the realm id in the target.
+async fn resolve_owned(
+    State(resolver): State<Arc<Resolver>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    let rest = uri.path().strip_prefix("/realm/").unwrap_or_default();
+    let client = resolver.client_source.address(&headers, peer.ip());
+    let answer = resolver.owned(rest, unix_timestamp_secs(), client).await;
+    respond(answer)
+}
+
 /// Asks one realm's node about `item` on its w3id route.
 async fn ask_realm<P, F>(
     realm: RealmId,
@@ -493,56 +598,6 @@ fn decide(answers: &[Asked]) -> Answer {
     }
 }
 
-/// A realm holds an id when its node redirects to a page or reports it withdrawn; a v2 site
-/// when it serves the resource or refuses it as not public. A 503, as during startup or an
-/// authority failure, is no absence.
-pub fn holding(source: Source, status: StatusCode) -> Holding {
-    match (source, status.as_u16()) {
-        (Source::Realm, 301 | 302 | 303 | 307 | 308 | 410) => Holding::Holds,
-        (Source::Legacy, 200 | 400) => Holding::Holds,
-        (_, 404) => Holding::Absent,
-        _ => Holding::Unavailable,
-    }
-}
-
-/// Asks one site; no redirect is followed, so a probe never leaves the asked host.
-pub async fn probe(egress: &EgressGuard, url: Url, source: Source) -> Holding {
-    let Ok(request) = egress.hop_request(url, &[]) else {
-        return Holding::Unavailable;
-    };
-    let accept = match source {
-        Source::Realm => "application/ld+json",
-        Source::Legacy => "application/json",
-    };
-    match request
-        .header("accept", accept)
-        .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-    {
-        Ok(response) => {
-            let unplaced = response.status() == StatusCode::SERVICE_UNAVAILABLE
-                && response
-                    .headers()
-                    .get("aruna-placement")
-                    .is_some_and(|value| value == "unknown");
-            match source {
-                Source::Realm if unplaced => Holding::Undecided,
-                _ => holding(source, response.status()),
-            }
-        }
-        Err(_) => Holding::Unavailable,
-    }
-}
-
-/// A canonical 26-character ULID; `from_string` alone would accept an overflowing first digit.
-fn parse_ulid(value: &str) -> Option<Ulid> {
-    let first = value.bytes().next()?;
-    (value.len() == 26 && (b'0'..=b'7').contains(&first))
-        .then(|| Ulid::from_string(value).ok())
-        .flatten()
-}
-
 /// Parses the path after `/aruna/`. A path no rule names, the resolver's own prefixes among
 /// them, is unknown, so a redirect never comes back here.
 fn parse_path(path: &str) -> Shape {
@@ -590,6 +645,14 @@ fn data_path(tail: &str) -> Option<(Option<RealmId>, String)> {
     ))
 }
 
+/// A canonical 26-character ULID; `from_string` alone would accept an overflowing first digit.
+fn parse_ulid(value: &str) -> Option<Ulid> {
+    let first = value.bytes().next()?;
+    (value.len() == 26 && (b'0'..=b'7').contains(&first))
+        .then(|| Ulid::from_string(value).ok())
+        .flatten()
+}
+
 /// A resolver answer: never cached by clients, readable from any origin.
 fn respond(answer: Answer) -> Response {
     let (status, location, message) = match answer {
@@ -623,69 +686,6 @@ fn respond(answer: Answer) -> Response {
         headers.insert(header::LOCATION, value);
     }
     response
-}
-
-pub fn router(resolver: Arc<Resolver>) -> Router {
-    Router::new()
-        .route("/aruna", get(resolve_shared))
-        .route("/aruna/", get(resolve_shared))
-        .route("/aruna/{*path}", get(resolve_shared))
-        .route("/realm/{realm_id}/{*path}", get(resolve_owned))
-        .with_state(resolver)
-}
-
-/// The shared `https://w3id.org/aruna/` namespace; the raw path keeps ARN keys encoded.
-async fn resolve_shared(
-    State(resolver): State<Arc<Resolver>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    let path = uri.path().strip_prefix("/aruna").unwrap_or_default();
-    let shape = parse_path(path.strip_prefix('/').unwrap_or(path));
-    let client = resolver.client_source.address(&headers, peer.ip());
-    let egress = &resolver.registry.egress;
-    let answer = resolver
-        .answer(shape, unix_timestamp_secs(), client, |url, source| {
-            probe(egress, url, source)
-        })
-        .await;
-    respond(answer)
-}
-
-/// A namespace a realm owns at w3id.org, whose rule names the realm id in the target.
-async fn resolve_owned(
-    State(resolver): State<Arc<Resolver>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    uri: Uri,
-) -> Response {
-    let rest = uri.path().strip_prefix("/realm/").unwrap_or_default();
-    let client = resolver.client_source.address(&headers, peer.ip());
-    let answer = resolver.owned(rest, unix_timestamp_secs(), client).await;
-    respond(answer)
-}
-
-impl Resolver {
-    /// `{realm-id}/{path}` of a namespace the realm owns, sent to that realm only.
-    async fn owned(&self, rest: &str, now: u64, client: IpAddr) -> Answer {
-        if !self.admit(client, now) {
-            return Answer::Busy;
-        }
-        let Some((realm, path)) = rest.split_once('/') else {
-            return Answer::NotFound("not an Aruna identifier");
-        };
-        let Ok(realm) = RealmId::from_base64(realm) else {
-            return Answer::NotFound("path is not a realm id");
-        };
-        let item = match parse_path(path) {
-            Shape::Document(id) => Item::Document(id),
-            Shape::Profile(id) => Item::Profile(id),
-            Shape::Data(_, path) => Item::Data(path),
-            _ => return Answer::NotFound("not an Aruna identifier"),
-        };
-        self.direct(realm, &item, now).await
-    }
 }
 
 #[cfg(test)]
