@@ -31,6 +31,15 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
+pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
+    OpenApiRouter::new()
+        .routes(routes!(request_key, open_requests))
+        .routes(routes!(publish_grant))
+        .routes(routes!(own_grants))
+        .routes(routes!(raise_epoch))
+        .routes(routes!(rekey_subtree))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ScopeView {
@@ -89,74 +98,6 @@ impl PageQuery {
             .transpose()
     }
 }
-pub(super) fn router() -> OpenApiRouter<Arc<ServerState>> {
-    OpenApiRouter::new()
-        .routes(routes!(request_key, open_requests))
-        .routes(routes!(publish_grant))
-        .routes(routes!(own_grants))
-        .routes(routes!(raise_epoch))
-        .routes(routes!(rekey_subtree))
-}
-fn request_fields(r: &KeyRequest) -> ServerResult<Value> {
-    let scope = match &r.scope {
-        KeyScope::Exact(value) => json!({"kind":"exact","value":value}),
-        KeyScope::Subtree(value) => json!({"kind":"subtree","value":value}),
-        KeyScope::Writes(writes) => {
-            let value: Vec<_> = (writes.iter())
-                .map(|(key, id)| json!({"key":key,"write_id":id.to_string()}))
-                .collect();
-            json!({"kind":"writes","value":value})
-        }
-    };
-    let epoch = r.epochs.first().copied().unwrap_or_default();
-    Ok(
-        json!({"request_id":r.request_id.to_string(),"requesting_user":r.requesting_user.to_string(),
-        "recipient_user":r.recipient_user.to_string(),"recipient_record":r.recipient_record.map(|v|v.to_string()),
-        "recipient_public":r.recipient_public.map(|v|STANDARD.encode(v)),
-        "recipient_fingerprint":r.recipient_fingerprint.map(|v|STANDARD.encode(v)),
-        "bucket":r.bucket,"parameters":parameter_view(&r.parameters, epoch)?,"scope":scope,
-        "epochs":r.epochs,"credential_id":r.credential_id,"restrictions":r.restrictions,
-        "revisions":r.revisions.iter().map(|v|STANDARD.encode(v)).collect::<Vec<_>>(),
-        "created_at_ms":r.created_at_ms}),
-    )
-}
-fn issuer_view(issuer: &KeyIssuer) -> Value {
-    match issuer {
-        KeyIssuer::User(user) => json!({"kind":"user","id":user.to_string()}),
-        KeyIssuer::Node(node) => json!({"kind":"node","id":node.to_string()}),
-    }
-}
-fn proposal_view(request: KeyRequest, issuer: KeyIssuer) -> ServerResult<RecordView> {
-    let mut fields = request_fields(&request)?;
-    fields["issuer"] = issuer_view(&issuer);
-    let context = GrantContext { request, issuer };
-    let record = postcard::to_allocvec(&context).map_err(|_| ServerError::BadRequest)?;
-    Ok(RecordView {
-        fields,
-        record: STANDARD.encode(record),
-        aad: Some(STANDARD.encode(context.bytes().map_err(abe_error)?)),
-    })
-}
-fn grant_view(grant: KeyGrant) -> ServerResult<RecordView> {
-    let fields = json!({"request":request_fields(&grant.context.request)?,
-        "issuer":issuer_view(&grant.context.issuer),
-        "enc":STANDARD.encode(grant.enc),"ciphertext":STANDARD.encode(&grant.ciphertext)});
-    Ok(RecordView {
-        fields,
-        record: STANDARD.encode(grant.to_bytes().map_err(abe_error)?),
-        aad: Some(STANDARD.encode(grant.context.bytes().map_err(abe_error)?)),
-    })
-}
-async fn execute(
-    state: &ServerState,
-    auth: AuthContext,
-    bucket: String,
-    action: KeyAction,
-) -> ServerResult<KeyResult> {
-    drive_key(bucket, auth, state.get_node_id(), action, &state.get_ctx())
-        .await
-        .map_err(key_error)
-}
 /// A bucket and member whose key request could not be opened; granting again retries it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct KeyRequestFailure {
@@ -180,89 +121,6 @@ impl MemberKeyRequests {
             ..Self::default()
         }
     }
-}
-
-/// Opens key requests for members in the group's encrypted buckets; the membership change holds
-/// whatever fails, and the failed pairs are named so the caller can retry them.
-pub async fn member_requests(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: Ulid,
-    members: Vec<aruna_core::user::id::UserId>,
-) -> MemberKeyRequests {
-    let now = aruna_clock::unix_timestamp_millis();
-    let node = state.get_node_id();
-    let operation = MemberKeysOperation::new(auth.clone(), node, group_id, members, now);
-    match drive(operation, &state.get_ctx()).await {
-        Ok(keys) => MemberKeyRequests {
-            opened: keys.opened.iter().map(Ulid::to_string).collect(),
-            complete: keys.failed.is_empty(),
-            failed: (keys.failed.into_iter())
-                .map(|(bucket, member)| KeyRequestFailure {
-                    bucket,
-                    user_id: member.to_string(),
-                })
-                .collect(),
-        },
-        Err(error) => {
-            tracing::warn!(event = "abe.member_requests.failed", error = %error);
-            MemberKeyRequests::default()
-        }
-    }
-}
-/// Raises the epoch when instant or due, then reopens requests page by page until done.
-pub async fn epoch_run(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket: &str,
-    instant: bool,
-) -> ServerResult<u64> {
-    raise_run(state, auth, bucket, KeyAction::Epoch { instant }).await
-}
-/// Runs a raise action, then reopens requests page by page until done.
-async fn raise_run(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket: &str,
-    action: KeyAction,
-) -> ServerResult<u64> {
-    let KeyResult::Epoch(epoch) = execute(state, auth.clone(), bucket.into(), action).await? else {
-        return Err(unexpected());
-    };
-    let node = state.get_node_id();
-    for _ in 0..100_000 {
-        let now = aruna_clock::unix_timestamp_millis();
-        let page = ReissueOperation::new(bucket.into(), auth.clone(), node, now, MAX_REQUESTS);
-        match drive(page, &state.get_ctx()).await {
-            Ok(true) => {}
-            Ok(false) => break,
-            Err(error) => {
-                tracing::warn!(event = "abe.reissue.failed", error = %error);
-                break;
-            }
-        }
-    }
-    Ok(epoch)
-}
-/// Raises the node managed buckets of a group, or of every group without one, after the change
-/// that lost a READ scope marked them due in its transaction.
-pub async fn epoch_due(state: &ServerState, auth: &AuthContext, group_id: Option<Ulid>) {
-    let now = aruna_clock::unix_timestamp_millis();
-    let managed = match drive(EpochDueOperation::new(group_id, now), &state.get_ctx()).await {
-        Ok(managed) => managed,
-        Err(error) => {
-            tracing::warn!(event = "abe.epoch_due.failed", error = %error);
-            return;
-        }
-    };
-    for bucket in managed {
-        if let Err(error) = epoch_run(state, auth, &bucket, false).await {
-            tracing::warn!(event = "abe.epoch_raise.failed", error = %error);
-        }
-    }
-}
-fn unexpected() -> ServerError {
-    ServerError::InternalError("unexpected encryption result".into())
 }
 
 #[utoipa::path(post, path = "/data/buckets/{bucket}/abe/requests", tag = "data/blobs",
@@ -315,33 +173,6 @@ pub async fn request_key(
         }
         _ => Err(unexpected()),
     }
-}
-
-/// Opens enumerated grants for the readable current files under `prefix`; `200` once all are
-/// issued, else `202` with the open request ids.
-async fn request_writes(
-    state: &ServerState,
-    auth: AuthContext,
-    bucket: String,
-    prefix: String,
-) -> ServerResult<(StatusCode, Json<RecordView>)> {
-    let scope = KeyScope::Subtree(prefix.clone());
-    scope.validate().map_err(|_| ServerError::BadRequest)?;
-    let KeyResult::Opened(ids) = execute(state, auth, bucket, KeyAction::Writes(prefix)).await?
-    else {
-        return Err(unexpected());
-    };
-    let status = match ids.is_empty() {
-        true => StatusCode::OK,
-        false => StatusCode::ACCEPTED,
-    };
-    let ids: Vec<String> = ids.iter().map(Ulid::to_string).collect();
-    let view = RecordView {
-        fields: json!({"request_ids":ids}),
-        record: String::new(),
-        aad: None,
-    };
-    Ok((status, Json(view)))
 }
 
 #[utoipa::path(get, path = "/data/buckets/{bucket}/abe/requests", tag = "data/blobs",
@@ -540,4 +371,174 @@ pub async fn rekey_subtree(
         rekeyed: progress.rekeyed,
         done,
     }))
+}
+
+/// Opens key requests for members in the group's encrypted buckets; the membership change holds
+/// whatever fails, and the failed pairs are named so the caller can retry them.
+pub async fn member_requests(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: Ulid,
+    members: Vec<aruna_core::user::id::UserId>,
+) -> MemberKeyRequests {
+    let now = aruna_clock::unix_timestamp_millis();
+    let node = state.get_node_id();
+    let operation = MemberKeysOperation::new(auth.clone(), node, group_id, members, now);
+    match drive(operation, &state.get_ctx()).await {
+        Ok(keys) => MemberKeyRequests {
+            opened: keys.opened.iter().map(Ulid::to_string).collect(),
+            complete: keys.failed.is_empty(),
+            failed: (keys.failed.into_iter())
+                .map(|(bucket, member)| KeyRequestFailure {
+                    bucket,
+                    user_id: member.to_string(),
+                })
+                .collect(),
+        },
+        Err(error) => {
+            tracing::warn!(event = "abe.member_requests.failed", error = %error);
+            MemberKeyRequests::default()
+        }
+    }
+}
+/// Raises the node managed buckets of a group, or of every group without one, after the change
+/// that lost a READ scope marked them due in its transaction.
+pub async fn epoch_due(state: &ServerState, auth: &AuthContext, group_id: Option<Ulid>) {
+    let now = aruna_clock::unix_timestamp_millis();
+    let managed = match drive(EpochDueOperation::new(group_id, now), &state.get_ctx()).await {
+        Ok(managed) => managed,
+        Err(error) => {
+            tracing::warn!(event = "abe.epoch_due.failed", error = %error);
+            return;
+        }
+    };
+    for bucket in managed {
+        if let Err(error) = epoch_run(state, auth, &bucket, false).await {
+            tracing::warn!(event = "abe.epoch_raise.failed", error = %error);
+        }
+    }
+}
+/// Raises the epoch when instant or due, then reopens requests page by page until done.
+pub async fn epoch_run(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+    instant: bool,
+) -> ServerResult<u64> {
+    raise_run(state, auth, bucket, KeyAction::Epoch { instant }).await
+}
+
+/// Opens enumerated grants for the readable current files under `prefix`; `200` once all are
+/// issued, else `202` with the open request ids.
+async fn request_writes(
+    state: &ServerState,
+    auth: AuthContext,
+    bucket: String,
+    prefix: String,
+) -> ServerResult<(StatusCode, Json<RecordView>)> {
+    let scope = KeyScope::Subtree(prefix.clone());
+    scope.validate().map_err(|_| ServerError::BadRequest)?;
+    let KeyResult::Opened(ids) = execute(state, auth, bucket, KeyAction::Writes(prefix)).await?
+    else {
+        return Err(unexpected());
+    };
+    let status = match ids.is_empty() {
+        true => StatusCode::OK,
+        false => StatusCode::ACCEPTED,
+    };
+    let ids: Vec<String> = ids.iter().map(Ulid::to_string).collect();
+    let view = RecordView {
+        fields: json!({"request_ids":ids}),
+        record: String::new(),
+        aad: None,
+    };
+    Ok((status, Json(view)))
+}
+/// Runs a raise action, then reopens requests page by page until done.
+async fn raise_run(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+    action: KeyAction,
+) -> ServerResult<u64> {
+    let KeyResult::Epoch(epoch) = execute(state, auth.clone(), bucket.into(), action).await? else {
+        return Err(unexpected());
+    };
+    let node = state.get_node_id();
+    for _ in 0..100_000 {
+        let now = aruna_clock::unix_timestamp_millis();
+        let page = ReissueOperation::new(bucket.into(), auth.clone(), node, now, MAX_REQUESTS);
+        match drive(page, &state.get_ctx()).await {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(event = "abe.reissue.failed", error = %error);
+                break;
+            }
+        }
+    }
+    Ok(epoch)
+}
+async fn execute(
+    state: &ServerState,
+    auth: AuthContext,
+    bucket: String,
+    action: KeyAction,
+) -> ServerResult<KeyResult> {
+    drive_key(bucket, auth, state.get_node_id(), action, &state.get_ctx())
+        .await
+        .map_err(key_error)
+}
+fn proposal_view(request: KeyRequest, issuer: KeyIssuer) -> ServerResult<RecordView> {
+    let mut fields = request_fields(&request)?;
+    fields["issuer"] = issuer_view(&issuer);
+    let context = GrantContext { request, issuer };
+    let record = postcard::to_allocvec(&context).map_err(|_| ServerError::BadRequest)?;
+    Ok(RecordView {
+        fields,
+        record: STANDARD.encode(record),
+        aad: Some(STANDARD.encode(context.bytes().map_err(abe_error)?)),
+    })
+}
+fn grant_view(grant: KeyGrant) -> ServerResult<RecordView> {
+    let fields = json!({"request":request_fields(&grant.context.request)?,
+        "issuer":issuer_view(&grant.context.issuer),
+        "enc":STANDARD.encode(grant.enc),"ciphertext":STANDARD.encode(&grant.ciphertext)});
+    Ok(RecordView {
+        fields,
+        record: STANDARD.encode(grant.to_bytes().map_err(abe_error)?),
+        aad: Some(STANDARD.encode(grant.context.bytes().map_err(abe_error)?)),
+    })
+}
+fn issuer_view(issuer: &KeyIssuer) -> Value {
+    match issuer {
+        KeyIssuer::User(user) => json!({"kind":"user","id":user.to_string()}),
+        KeyIssuer::Node(node) => json!({"kind":"node","id":node.to_string()}),
+    }
+}
+fn request_fields(r: &KeyRequest) -> ServerResult<Value> {
+    let scope = match &r.scope {
+        KeyScope::Exact(value) => json!({"kind":"exact","value":value}),
+        KeyScope::Subtree(value) => json!({"kind":"subtree","value":value}),
+        KeyScope::Writes(writes) => {
+            let value: Vec<_> = (writes.iter())
+                .map(|(key, id)| json!({"key":key,"write_id":id.to_string()}))
+                .collect();
+            json!({"kind":"writes","value":value})
+        }
+    };
+    let epoch = r.epochs.first().copied().unwrap_or_default();
+    Ok(
+        json!({"request_id":r.request_id.to_string(),"requesting_user":r.requesting_user.to_string(),
+        "recipient_user":r.recipient_user.to_string(),"recipient_record":r.recipient_record.map(|v|v.to_string()),
+        "recipient_public":r.recipient_public.map(|v|STANDARD.encode(v)),
+        "recipient_fingerprint":r.recipient_fingerprint.map(|v|STANDARD.encode(v)),
+        "bucket":r.bucket,"parameters":parameter_view(&r.parameters, epoch)?,"scope":scope,
+        "epochs":r.epochs,"credential_id":r.credential_id,"restrictions":r.restrictions,
+        "revisions":r.revisions.iter().map(|v|STANDARD.encode(v)).collect::<Vec<_>>(),
+        "created_at_ms":r.created_at_ms}),
+    )
+}
+fn unexpected() -> ServerError {
+    ServerError::InternalError("unexpected encryption result".into())
 }
