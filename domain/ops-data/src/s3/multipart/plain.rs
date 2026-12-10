@@ -29,12 +29,13 @@ use aruna_core::structs::storage::routing::{PlainTarget, RoutingSnapshot};
 use aruna_core::types::{Key, Value};
 use ulid::Ulid;
 
-/// Trail entries one read of the finalize transaction returns.
-const TRAIL_PAGE: usize = 500;
 use aruna_core::structs::storage::backend_import::{
     WriteIntent, WritePrecondition, import_key, intent_key, object_key, tagged_path,
 };
 use aruna_core::structs::storage::multipart::BackendUpload;
+
+/// Trail entries one read of the finalize transaction returns.
+const TRAIL_PAGE: usize = 500;
 
 /// Intent rows of one write, keyspace, key and stored value.
 type IntentRows = Vec<(&'static str, Key, Value)>;
