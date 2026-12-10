@@ -370,31 +370,6 @@ impl From<PlacementPolicyRef> for PolicyRefBody {
     }
 }
 
-/// Joins refs with what this node holds for them. An id this node does not
-/// hold stays a plain reference rather than failing the response.
-async fn named_refs(
-    state: &ServerState,
-    realm_id: aruna_core::structs::identity::realm::RealmId,
-    refs: Vec<PlacementPolicyRef>,
-) -> ServerResult<Vec<PolicyRefBody>> {
-    let names = drive(PolicyNamesOperation::new(realm_id, &refs), &state.get_ctx())
-        .await
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    Ok(refs
-        .into_iter()
-        .map(|policy_ref| {
-            let named = names.get(&policy_ref.policy_id);
-            PolicyRefBody {
-                name: named.map(|named| named.name.clone()),
-                owner_group_id: named
-                    .and_then(|named| named.owner_group_id)
-                    .map(|group_id| group_id.to_string()),
-                ..PolicyRefBody::from(policy_ref)
-            }
-        })
-        .collect())
-}
-
 impl TryFrom<SelectorBody> for PlacementSelector {
     type Error = ServerError;
 
@@ -439,72 +414,6 @@ impl From<PlacementSelector> for SelectorBody {
     }
 }
 
-fn refs_from(policies: Vec<PolicyRefBody>) -> ServerResult<Vec<PlacementPolicyRef>> {
-    policies.into_iter().map(TryInto::try_into).collect()
-}
-
-fn decode_cursor(cursor: Option<String>) -> ServerResult<Option<aruna_core::types::Key>> {
-    cursor
-        .map(|cursor| {
-            hex::decode(cursor)
-                .map(Into::into)
-                .map_err(|_| ServerError::BadRequest)
-        })
-        .transpose()
-}
-
-fn policy_response(document: &PlacementPolicyDocument) -> ServerResult<PolicyResponse> {
-    let policy_ref = document
-        .policy_ref()
-        .map_err(|error| ServerError::InternalError(error.into()))?;
-    Ok(PolicyResponse {
-        policy_id: policy_ref.policy_id.to_string(),
-        digest: hex::encode(policy_ref.digest),
-        name: document.policy.name.clone(),
-        owner_group_id: document
-            .policy
-            .owner_group_id
-            .map(|group_id| group_id.to_string()),
-        allowed: document
-            .policy
-            .allowed
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect(),
-        publisher: document.publication.publisher.to_string(),
-        created_by: document.publication.created_by.to_string(),
-        created_at_ms: document.publication.created_at_ms,
-    })
-}
-
-/// Bucket defaults name policy ids: a realm-configuration reader may see them,
-/// and so may an administrator of the group that owns the bucket, who is also
-/// the one allowed to change them.
-async fn ensure_placement_read(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: aruna_core::types::GroupId,
-) -> ServerResult<()> {
-    let realm_reader = crate::auth::permission_granted(
-        state,
-        auth,
-        aruna_core::structs::placement::policy::document::policy_admin_path(auth.realm_id),
-        aruna_core::structs::identity::auth::Permission::READ,
-    )
-    .await?;
-    if realm_reader {
-        return Ok(());
-    }
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        aruna_core::structs::placement::policy::document::group_admin_path(auth.realm_id, group_id),
-        aruna_core::structs::identity::auth::Permission::READ,
-    )
-    .await
-}
-
 fn blocked_reason(reason: PolicyBlockedReason) -> String {
     match reason {
         PolicyBlockedReason::SourceUnavailable => "source_unavailable",
@@ -512,69 +421,6 @@ fn blocked_reason(reason: PolicyBlockedReason) -> String {
         PolicyBlockedReason::PolicyUnresolved => "policy_unresolved",
     }
     .to_string()
-}
-
-fn bulk_status(status: PolicyStatus) -> String {
-    match status {
-        PolicyStatus::Active => "active",
-        PolicyStatus::Completed => "completed",
-        PolicyStatus::Superseded => "superseded",
-    }
-    .to_string()
-}
-
-/// Requires this node to advertise the subject and accept new governed work.
-/// Realm configuration writers and bucket-group admins may change placement.
-async fn ensure_placement_writer(
-    state: &ServerState,
-    auth: &AuthContext,
-    bucket: &str,
-) -> ServerResult<()> {
-    let realm_id = auth.realm_id;
-    let config_admin =
-        aruna_core::structs::placement::policy::document::policy_admin_path(realm_id);
-    if crate::auth::permission_granted(
-        state,
-        auth,
-        config_admin.clone(),
-        aruna_core::structs::identity::auth::Permission::WRITE,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-    let path = match crate::lookup::get_bucket_group(state, bucket).await? {
-        Some(group_id) => {
-            aruna_core::structs::placement::policy::document::group_admin_path(realm_id, group_id)
-        }
-        None => config_admin,
-    };
-    crate::auth::ensure_permission(
-        state,
-        auth,
-        path,
-        aruna_core::structs::identity::auth::Permission::WRITE,
-    )
-    .await
-}
-
-async fn local_subject(
-    state: &ServerState,
-    realm_id: aruna_core::structs::identity::realm::RealmId,
-) -> ServerResult<aruna_core::structs::placement::policy::PlacementSubject> {
-    let gate = drive(
-        GateOperation::new(realm_id, unix_timestamp_millis()),
-        &state.get_ctx(),
-    )
-    .await
-    .map_err(|error| ServerError::InternalError(error.into()))?
-    .ok_or_else(|| ServerError::ServiceUnavailableReason("no_placement_subject".to_string()))?;
-    if !gate.admitting {
-        return Err(ServerError::ServiceUnavailableReason(
-            "placement_admission_stopped".to_string(),
-        ));
-    }
-    Ok(gate.subject)
 }
 
 #[utoipa::path(
@@ -1817,6 +1663,160 @@ fn quarantine_release(request: &QuarantineResolveRequest) -> ServerResult<Option
             "action must be revalidate or release".to_string(),
         )),
     }
+}
+
+/// Joins refs with what this node holds for them. An id this node does not
+/// hold stays a plain reference rather than failing the response.
+async fn named_refs(
+    state: &ServerState,
+    realm_id: aruna_core::structs::identity::realm::RealmId,
+    refs: Vec<PlacementPolicyRef>,
+) -> ServerResult<Vec<PolicyRefBody>> {
+    let names = drive(PolicyNamesOperation::new(realm_id, &refs), &state.get_ctx())
+        .await
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    Ok(refs
+        .into_iter()
+        .map(|policy_ref| {
+            let named = names.get(&policy_ref.policy_id);
+            PolicyRefBody {
+                name: named.map(|named| named.name.clone()),
+                owner_group_id: named
+                    .and_then(|named| named.owner_group_id)
+                    .map(|group_id| group_id.to_string()),
+                ..PolicyRefBody::from(policy_ref)
+            }
+        })
+        .collect())
+}
+
+fn refs_from(policies: Vec<PolicyRefBody>) -> ServerResult<Vec<PlacementPolicyRef>> {
+    policies.into_iter().map(TryInto::try_into).collect()
+}
+
+fn decode_cursor(cursor: Option<String>) -> ServerResult<Option<aruna_core::types::Key>> {
+    cursor
+        .map(|cursor| {
+            hex::decode(cursor)
+                .map(Into::into)
+                .map_err(|_| ServerError::BadRequest)
+        })
+        .transpose()
+}
+
+fn policy_response(document: &PlacementPolicyDocument) -> ServerResult<PolicyResponse> {
+    let policy_ref = document
+        .policy_ref()
+        .map_err(|error| ServerError::InternalError(error.into()))?;
+    Ok(PolicyResponse {
+        policy_id: policy_ref.policy_id.to_string(),
+        digest: hex::encode(policy_ref.digest),
+        name: document.policy.name.clone(),
+        owner_group_id: document
+            .policy
+            .owner_group_id
+            .map(|group_id| group_id.to_string()),
+        allowed: document
+            .policy
+            .allowed
+            .iter()
+            .cloned()
+            .map(Into::into)
+            .collect(),
+        publisher: document.publication.publisher.to_string(),
+        created_by: document.publication.created_by.to_string(),
+        created_at_ms: document.publication.created_at_ms,
+    })
+}
+
+/// Bucket defaults name policy ids: a realm-configuration reader may see them,
+/// and so may an administrator of the group that owns the bucket, who is also
+/// the one allowed to change them.
+async fn ensure_placement_read(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: aruna_core::types::GroupId,
+) -> ServerResult<()> {
+    let realm_reader = crate::auth::permission_granted(
+        state,
+        auth,
+        aruna_core::structs::placement::policy::document::policy_admin_path(auth.realm_id),
+        aruna_core::structs::identity::auth::Permission::READ,
+    )
+    .await?;
+    if realm_reader {
+        return Ok(());
+    }
+    crate::auth::ensure_permission(
+        state,
+        auth,
+        aruna_core::structs::placement::policy::document::group_admin_path(auth.realm_id, group_id),
+        aruna_core::structs::identity::auth::Permission::READ,
+    )
+    .await
+}
+
+fn bulk_status(status: PolicyStatus) -> String {
+    match status {
+        PolicyStatus::Active => "active",
+        PolicyStatus::Completed => "completed",
+        PolicyStatus::Superseded => "superseded",
+    }
+    .to_string()
+}
+
+/// Requires this node to advertise the subject and accept new governed work.
+/// Realm configuration writers and bucket-group admins may change placement.
+async fn ensure_placement_writer(
+    state: &ServerState,
+    auth: &AuthContext,
+    bucket: &str,
+) -> ServerResult<()> {
+    let realm_id = auth.realm_id;
+    let config_admin =
+        aruna_core::structs::placement::policy::document::policy_admin_path(realm_id);
+    if crate::auth::permission_granted(
+        state,
+        auth,
+        config_admin.clone(),
+        aruna_core::structs::identity::auth::Permission::WRITE,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    let path = match crate::lookup::get_bucket_group(state, bucket).await? {
+        Some(group_id) => {
+            aruna_core::structs::placement::policy::document::group_admin_path(realm_id, group_id)
+        }
+        None => config_admin,
+    };
+    crate::auth::ensure_permission(
+        state,
+        auth,
+        path,
+        aruna_core::structs::identity::auth::Permission::WRITE,
+    )
+    .await
+}
+
+async fn local_subject(
+    state: &ServerState,
+    realm_id: aruna_core::structs::identity::realm::RealmId,
+) -> ServerResult<aruna_core::structs::placement::policy::PlacementSubject> {
+    let gate = drive(
+        GateOperation::new(realm_id, unix_timestamp_millis()),
+        &state.get_ctx(),
+    )
+    .await
+    .map_err(|error| ServerError::InternalError(error.into()))?
+    .ok_or_else(|| ServerError::ServiceUnavailableReason("no_placement_subject".to_string()))?;
+    if !gate.admitting {
+        return Err(ServerError::ServiceUnavailableReason(
+            "placement_admission_stopped".to_string(),
+        ));
+    }
+    Ok(gate.subject)
 }
 
 #[cfg(test)]
