@@ -26,6 +26,12 @@ use std::collections::VecDeque;
 use thiserror::Error;
 use ulid::Ulid;
 
+/// Rows a permanent delete's transaction must still read as the pin check did: the bucket's
+/// release marker, so a release added since fails the delete instead of losing its version.
+pub type ReleaseGuards = Vec<(&'static str, Key, Option<Value>)>;
+
+type PinsOutput = (Vec<bool>, ReleaseGuards);
+
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum PinnedError {
     #[error(
@@ -48,75 +54,6 @@ impl From<IoError> for PinnedError {
     }
 }
 
-fn unchecked(error: impl std::fmt::Display) -> PinnedError {
-    PinnedError::Unchecked(error.to_string())
-}
-
-/// Whether a release pins each queried version, in query order. An answer that may miss a
-/// release refuses, since the deletion could break it.
-pub fn pinned(
-    queries: &[MembershipQuery],
-    output: &MembersOutput,
-) -> Result<Vec<bool>, PinnedError> {
-    if !output.complete || output.answers.len() != queries.len() {
-        return Err(PinnedError::Unchecked(
-            "a release crate could not be read".to_string(),
-        ));
-    }
-    Ok((output.answers.iter())
-        .map(|answer| !answer.releases.is_empty())
-        .collect())
-}
-
-/// Every release of the bucket that pins `queries`, whatever the caller may read. A
-/// distributed bucket deletes no single versions, so only this node's releases count.
-#[derive(Debug, PartialEq)]
-struct RetainedReleases {
-    place: OwnedScope,
-    auth: AuthContext,
-    queries: Vec<MembershipQuery>,
-    loaded: bool,
-}
-
-impl Operation for RetainedReleases {
-    type Output = MembersOutput;
-    type Error = PinnedError;
-
-    fn first(&mut self) -> Result<Next<MembersOutput>, PinnedError> {
-        let load = LoadAccessOperation::new(self.place.scope(), &self.auth);
-        Ok(Next::Call(IoCall::child(load)))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<MembersOutput>, PinnedError> {
-        if self.loaded {
-            let output = result.child::<MembersOutput, ReleaseError>()?;
-            return output.map(Next::Done).map_err(unchecked);
-        }
-        let access = result.child::<Access, ReleaseError>()?.map_err(unchecked)?;
-        self.loaded = true;
-        let place = &self.place;
-        let members = ReleaseMembersOperation::new(MembersConfig {
-            realm_id: place.realm_id,
-            node_id: place.node_id,
-            bucket: place.bucket.clone(),
-            info: place.info.clone(),
-            auth: self.auth.clone(),
-            access,
-            bearer: None,
-            queries: std::mem::take(&mut self.queries),
-            ranges: None,
-            retention: true,
-        });
-        Ok(Next::Call(IoCall::child(members)))
-    }
-}
-
-/// Rows a permanent delete's transaction must still read as the pin check did: the bucket's
-/// release marker, so a release added since fails the delete instead of losing its version.
-pub type ReleaseGuards = Vec<(&'static str, Key, Option<Value>)>;
-
-type PinsOutput = (Vec<bool>, ReleaseGuards);
-
 /// Whether a release pins each of `queries`, and the guards their deletes must keep. The
 /// bucket's release marker is read before its releases.
 #[derive(Debug, PartialEq)]
@@ -125,21 +62,6 @@ pub struct VersionPinsOperation {
     auth: AuthContext,
     queries: Vec<MembershipQuery>,
     guards: Option<ReleaseGuards>,
-}
-
-impl VersionPinsOperation {
-    pub fn new(scope: BucketScope<'_>, auth: &AuthContext, queries: Vec<MembershipQuery>) -> Self {
-        Self {
-            place: OwnedScope::of(scope),
-            auth: auth.clone(),
-            queries,
-            guards: None,
-        }
-    }
-
-    fn marker(&self) -> Key {
-        release_marker(&self.place.bucket).into()
-    }
 }
 
 impl Operation for VersionPinsOperation {
@@ -170,6 +92,21 @@ impl Operation for VersionPinsOperation {
     }
 }
 
+impl VersionPinsOperation {
+    pub fn new(scope: BucketScope<'_>, auth: &AuthContext, queries: Vec<MembershipQuery>) -> Self {
+        Self {
+            place: OwnedScope::of(scope),
+            auth: auth.clone(),
+            queries,
+            guards: None,
+        }
+    }
+
+    fn marker(&self) -> Key {
+        release_marker(&self.place.bucket).into()
+    }
+}
+
 /// Refuses the permanent deletion of one version a release pins; else outputs the guards its
 /// delete must keep.
 #[derive(Debug, PartialEq)]
@@ -177,24 +114,6 @@ pub struct RefusePinnedOperation {
     pins: Option<VersionPinsOperation>,
     key: String,
     version_id: Ulid,
-}
-
-impl RefusePinnedOperation {
-    pub fn new(
-        scope: BucketScope<'_>,
-        auth: &AuthContext,
-        (key, version_id): (&str, Ulid),
-    ) -> Self {
-        let query = MembershipQuery {
-            key: key.to_string(),
-            version_id,
-        };
-        Self {
-            pins: Some(VersionPinsOperation::new(scope, auth, vec![query])),
-            key: key.to_string(),
-            version_id,
-        }
-    }
 }
 
 impl Operation for RefusePinnedOperation {
@@ -219,11 +138,22 @@ impl Operation for RefusePinnedOperation {
     }
 }
 
-/// Whether a release of `prefix` may pin a key the purge `scope` deletes, and the key prefix
-/// to look for in it.
-fn reach<'a>(scope: &'a StoragePurgeScope, prefix: &str) -> Option<&'a str> {
-    let wanted = scope.list_prefix().unwrap_or_default();
-    (wanted.starts_with(prefix) || prefix.starts_with(wanted)).then_some(wanted)
+impl RefusePinnedOperation {
+    pub fn new(
+        scope: BucketScope<'_>,
+        auth: &AuthContext,
+        (key, version_id): (&str, Ulid),
+    ) -> Self {
+        let query = MembershipQuery {
+            key: key.to_string(),
+            version_id,
+        };
+        Self {
+            pins: Some(VersionPinsOperation::new(scope, auth, vec![query])),
+            key: key.to_string(),
+            version_id,
+        }
+    }
 }
 
 type ScopeTurn = Result<Next<()>, PinnedError>;
@@ -236,6 +166,31 @@ pub struct RefuseScopeOperation {
     purge: StoragePurgeScope,
     /// The releases still to look through, once they were listed.
     releases: Option<VecDeque<ValidRelease>>,
+}
+
+impl Operation for RefuseScopeOperation {
+    type Output = ();
+    type Error = PinnedError;
+
+    fn first(&mut self) -> ScopeTurn {
+        if self.place.info.distribution.is_some() {
+            return Ok(Next::Done(()));
+        }
+        let retained = RetainedReleases {
+            place: self.place.clone(),
+            auth: self.auth.clone(),
+            queries: Vec::new(),
+            loaded: false,
+        };
+        Ok(Next::Call(IoCall::child(retained)))
+    }
+
+    fn next(&mut self, result: IoResult) -> ScopeTurn {
+        match self.releases {
+            None => self.listed(result.child::<MembersOutput, PinnedError>()??),
+            Some(_) => self.viewed(result.child::<ReleaseView, ViewError>()?),
+        }
+    }
 }
 
 impl RefuseScopeOperation {
@@ -306,29 +261,74 @@ impl RefuseScopeOperation {
     }
 }
 
-impl Operation for RefuseScopeOperation {
-    type Output = ();
+/// Every release of the bucket that pins `queries`, whatever the caller may read. A
+/// distributed bucket deletes no single versions, so only this node's releases count.
+#[derive(Debug, PartialEq)]
+struct RetainedReleases {
+    place: OwnedScope,
+    auth: AuthContext,
+    queries: Vec<MembershipQuery>,
+    loaded: bool,
+}
+
+impl Operation for RetainedReleases {
+    type Output = MembersOutput;
     type Error = PinnedError;
 
-    fn first(&mut self) -> ScopeTurn {
-        if self.place.info.distribution.is_some() {
-            return Ok(Next::Done(()));
-        }
-        let retained = RetainedReleases {
-            place: self.place.clone(),
-            auth: self.auth.clone(),
-            queries: Vec::new(),
-            loaded: false,
-        };
-        Ok(Next::Call(IoCall::child(retained)))
+    fn first(&mut self) -> Result<Next<MembersOutput>, PinnedError> {
+        let load = LoadAccessOperation::new(self.place.scope(), &self.auth);
+        Ok(Next::Call(IoCall::child(load)))
     }
 
-    fn next(&mut self, result: IoResult) -> ScopeTurn {
-        match self.releases {
-            None => self.listed(result.child::<MembersOutput, PinnedError>()??),
-            Some(_) => self.viewed(result.child::<ReleaseView, ViewError>()?),
+    fn next(&mut self, result: IoResult) -> Result<Next<MembersOutput>, PinnedError> {
+        if self.loaded {
+            let output = result.child::<MembersOutput, ReleaseError>()?;
+            return output.map(Next::Done).map_err(unchecked);
         }
+        let access = result.child::<Access, ReleaseError>()?.map_err(unchecked)?;
+        self.loaded = true;
+        let place = &self.place;
+        let members = ReleaseMembersOperation::new(MembersConfig {
+            realm_id: place.realm_id,
+            node_id: place.node_id,
+            bucket: place.bucket.clone(),
+            info: place.info.clone(),
+            auth: self.auth.clone(),
+            access,
+            bearer: None,
+            queries: std::mem::take(&mut self.queries),
+            ranges: None,
+            retention: true,
+        });
+        Ok(Next::Call(IoCall::child(members)))
     }
+}
+
+/// Whether a release pins each queried version, in query order. An answer that may miss a
+/// release refuses, since the deletion could break it.
+pub fn pinned(
+    queries: &[MembershipQuery],
+    output: &MembersOutput,
+) -> Result<Vec<bool>, PinnedError> {
+    if !output.complete || output.answers.len() != queries.len() {
+        return Err(PinnedError::Unchecked(
+            "a release crate could not be read".to_string(),
+        ));
+    }
+    Ok((output.answers.iter())
+        .map(|answer| !answer.releases.is_empty())
+        .collect())
+}
+
+/// Whether a release of `prefix` may pin a key the purge `scope` deletes, and the key prefix
+/// to look for in it.
+fn reach<'a>(scope: &'a StoragePurgeScope, prefix: &str) -> Option<&'a str> {
+    let wanted = scope.list_prefix().unwrap_or_default();
+    (wanted.starts_with(prefix) || prefix.starts_with(wanted)).then_some(wanted)
+}
+
+fn unchecked(error: impl std::fmt::Display) -> PinnedError {
+    PinnedError::Unchecked(error.to_string())
 }
 
 #[cfg(test)]
