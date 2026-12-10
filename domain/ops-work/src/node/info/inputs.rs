@@ -52,112 +52,22 @@ pub enum InfoFlowError {
     Step(String),
 }
 
-/// The successful answer of a typed child; its error keeps only its message.
-pub(in crate::node) fn child_answer<T: 'static, E: Display + 'static>(
-    result: IoResult,
-) -> Result<T, InfoFlowError> {
-    (result.child::<T, E>()?).map_err(|error| InfoFlowError::Step(error.to_string()))
+/// The epoch and capacity snapshots one advertisement revision states.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevisionInputs {
+    pub epoch: AdvertisementEpoch,
+    pub reservation: ComputeReservationSnapshot,
+    /// The reservations the snapshot sums.
+    pub held: Vec<JobReservationRecord>,
+    pub demand: ComputeDemandSnapshot,
 }
 
-/// Reads this node's placement subject record.
-#[derive(Debug, PartialEq)]
-struct SubjectRecordOperation;
-
-impl Operation for SubjectRecordOperation {
-    type Output = Option<NodeSubjectRecord>;
-    type Error = InfoFlowError;
-
-    fn first(&mut self) -> Result<Next<Self::Output>, InfoFlowError> {
-        let read = read_row(NODE_SUBJECT_KEYSPACE, NODE_SUBJECT_KEY.to_vec());
-        Ok(Next::Call(read))
-    }
-
-    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, InfoFlowError> {
-        let [value] = values::<1>(result)?;
-        let record = value
-            .map(|bytes| NodeSubjectRecord::from_bytes(bytes.as_ref()))
-            .transpose()
-            .map_err(|error| InfoFlowError::Step(error.to_string()))?;
-        Ok(Next::Done(record))
-    }
-}
-
-/// Whether this node may advertise execution targets at all. A User device runs
-/// only its owner's local jobs, so it never offers the realm a target to
-/// dispatch to, whatever compute the owner enabled on the machine.
-pub(in crate::node) fn advertises_executors(config: &RealmConfigDocument, node_id: NodeId) -> bool {
-    node_kind(config, node_id).is_some_and(|kind| kind.is_sync_eligible())
-}
-
-/// This node's advertised execution targets at its placement subject (none without one), with
-/// availability as each backend's static ceilings minus its own local reservations. Ranking only:
-/// exact admission stays the target-side reservation.
-fn advertised_executors(
-    offers: &[ExecutorOffer],
-    record: Option<&NodeSubjectRecord>,
-    held: &[JobReservationRecord],
-    now_ms: u64,
-) -> Result<Vec<ExecutorCapability>, String> {
-    let Some(record) = record else {
-        return Ok(Vec::new());
-    };
-    let mut capabilities = (offers.iter())
-        .map(|offer| offer.capability(&record.subject, record.policy_draining))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("failed to build executor advertisements: {error}"))?;
-    for capability in &mut capabilities {
-        let reserved = backend_reserved(held, &capability.backend);
-        capability.availability = Some(availability(&capability.limits, &reserved, now_ms));
-    }
-    Ok(capabilities)
-}
-
-fn placement_labels(
-    config: &RealmConfigDocument,
-    node_id: NodeId,
-) -> Result<BTreeMap<String, String>, String> {
-    build_view(config)
-        .nodes
-        .into_iter()
-        .find(|node| node.node_id == node_id)
-        .map(|node| node.labels)
-        .ok_or_else(|| format!("node {node_id} is missing from the realm placement view"))
-}
-
-/// The `(strategy, shard)` buckets `node_id` holds across every strategy. A
-/// document counts as held when its recorded placement bucket is in this set,
-/// so everywhere-replicated registry rows are not each counted as local.
-pub(in crate::node) fn held_placement_set(
-    config: &RealmConfigDocument,
-    node_id: NodeId,
-) -> HashSet<(Ulid, u32)> {
-    let mut held = HashSet::new();
-    for strategy in &config.strategies {
-        for shard in held_buckets(config, strategy, node_id) {
-            held.insert((strategy.strategy_id, shard));
-        }
-    }
-    held
-}
-
-/// The fields of a stored `MetadataRegistryRecord` up to its placement, in stored order. Strings
-/// stay borrowed and the fields after the placement, such as its holder keys, are never decoded.
-type PlacedRecord<'a> = (
-    RealmId,
-    Ulid,
-    Ulid,
-    &'a str,
-    &'a str,
-    bool,
-    &'a str,
-    PlacementRef,
-);
-
-/// The placement of a stored registry record.
-fn placement_of(bytes: &[u8]) -> Result<PlacementRef, IoError> {
-    let placed: PlacedRecord<'_> =
-        postcard::from_bytes(bytes).map_err(|error| IoError::Codec(error.to_string()))?;
-    Ok(placed.7)
+/// The advertised executors, labels and utilization of one revision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Telemetry {
+    pub executors: Vec<ExecutorCapability>,
+    pub labels: BTreeMap<String, String>,
+    pub utilization: NodeUtilization,
 }
 
 /// Counts the registry documents in `held` buckets, one page at a time.
@@ -166,17 +76,6 @@ pub struct HeldDocumentsOperation {
     held: HashSet<(Ulid, u32)>,
     pages: PrefixPages,
     count: u64,
-}
-
-impl HeldDocumentsOperation {
-    pub(in crate::node) fn new(held: HashSet<(Ulid, u32)>) -> Self {
-        let prefix = Key::from(Vec::new());
-        Self {
-            held,
-            pages: PrefixPages::new(METADATA_INDEX_KEYSPACE, prefix, FILL_PAGE_SIZE),
-            count: 0,
-        }
-    }
 }
 
 impl Operation for HeldDocumentsOperation {
@@ -205,22 +104,15 @@ impl Operation for HeldDocumentsOperation {
     }
 }
 
-/// The epoch and capacity snapshots one advertisement revision states.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RevisionInputs {
-    pub epoch: AdvertisementEpoch,
-    pub reservation: ComputeReservationSnapshot,
-    /// The reservations the snapshot sums.
-    pub held: Vec<JobReservationRecord>,
-    pub demand: ComputeDemandSnapshot,
-}
-
-#[derive(Debug, PartialEq)]
-enum InputStep {
-    Generation,
-    Settle,
-    Held,
-    Demand,
+impl HeldDocumentsOperation {
+    pub(in crate::node) fn new(held: HashSet<(Ulid, u32)>) -> Self {
+        let prefix = Key::from(Vec::new());
+        Self {
+            held,
+            pages: PrefixPages::new(METADATA_INDEX_KEYSPACE, prefix, FILL_PAGE_SIZE),
+            count: 0,
+        }
+    }
 }
 
 /// Reads the membership generation, settles finished executions, then snapshots this node's
@@ -237,24 +129,12 @@ pub struct RevisionInputsOperation {
     step: InputStep,
 }
 
-impl RevisionInputsOperation {
-    pub(in crate::node) fn new(
-        realm_id: RealmId,
-        publisher_generation: u64,
-        now_ms: u64,
-        serving: Option<(NodeId, RealmId)>,
-    ) -> Self {
-        Self {
-            realm_id,
-            publisher_generation,
-            now_ms,
-            serving,
-            epoch: AdvertisementEpoch::default(),
-            reservation: ComputeReservationSnapshot::default(),
-            held: Vec::new(),
-            step: InputStep::Generation,
-        }
-    }
+#[derive(Debug, PartialEq)]
+enum InputStep {
+    Generation,
+    Settle,
+    Held,
+    Demand,
 }
 
 impl Operation for RevisionInputsOperation {
@@ -316,21 +196,24 @@ impl Operation for RevisionInputsOperation {
     }
 }
 
-/// The advertised executors, labels and utilization of one revision.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Telemetry {
-    pub executors: Vec<ExecutorCapability>,
-    pub labels: BTreeMap<String, String>,
-    pub utilization: NodeUtilization,
-}
-
-#[derive(Debug, PartialEq)]
-enum TelemetryStep {
-    Subject,
-    /// The config record of the executor at this index, whose generation it advertises.
-    Record(usize),
-    Counters,
-    Documents,
+impl RevisionInputsOperation {
+    pub(in crate::node) fn new(
+        realm_id: RealmId,
+        publisher_generation: u64,
+        now_ms: u64,
+        serving: Option<(NodeId, RealmId)>,
+    ) -> Self {
+        Self {
+            realm_id,
+            publisher_generation,
+            now_ms,
+            serving,
+            epoch: AdvertisementEpoch::default(),
+            reservation: ComputeReservationSnapshot::default(),
+            held: Vec::new(),
+            step: InputStep::Generation,
+        }
+    }
 }
 
 /// Builds the telemetry of one revision from the host facts and two local reads. A failed
@@ -345,6 +228,67 @@ pub struct TelemetryOperation {
     built: Option<(Vec<ExecutorCapability>, BTreeMap<String, String>)>,
     storage_bytes_used: u64,
     step: TelemetryStep,
+}
+
+#[derive(Debug, PartialEq)]
+enum TelemetryStep {
+    Subject,
+    /// The config record of the executor at this index, whose generation it advertises.
+    Record(usize),
+    Counters,
+    Documents,
+}
+
+impl Operation for TelemetryOperation {
+    type Output = Telemetry;
+    type Error = InfoFlowError;
+
+    fn first(&mut self) -> Result<Next<Telemetry>, InfoFlowError> {
+        if self.facts.offers.is_empty() || !advertises_executors(&self.config, self.node_id) {
+            return self.build(None);
+        }
+        Ok(Next::Call(IoCall::child(SubjectRecordOperation)))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Telemetry>, InfoFlowError> {
+        match self.step {
+            TelemetryStep::Subject => {
+                let record = child_answer::<Option<NodeSubjectRecord>, InfoFlowError>(result)?;
+                self.build(record.as_ref())
+            }
+            TelemetryStep::Record(index) => {
+                let record = child_answer::<BackendConfigRecord, BackendRecordError>(result)?;
+                let executors = self.built.as_mut().map(|(executors, _)| executors);
+                if let Some(capability) = executors.and_then(|executors| executors.get_mut(index)) {
+                    capability.config_generation = record.config_generation;
+                }
+                self.record_next(index + 1)
+            }
+            TelemetryStep::Counters => {
+                let counters: UsageCounters = child_answer::<_, LoadCountersError>(result)?;
+                self.storage_bytes_used = counters.stored_bytes;
+                self.step = TelemetryStep::Documents;
+                let held = held_placement_set(&self.config, self.node_id);
+                Ok(Next::Call(IoCall::child(HeldDocumentsOperation::new(held))))
+            }
+            TelemetryStep::Documents => {
+                let documents_held = documents_held(result)?;
+                let (executors, labels) = self.built.take().ok_or(IoError::Unfinished)?;
+                Ok(Next::Done(Telemetry {
+                    executors,
+                    labels,
+                    utilization: NodeUtilization {
+                        storage_bytes_used: self.storage_bytes_used,
+                        documents_held,
+                        load_permille: self.facts.load_permille,
+                        heartbeat_at_ms: self.now_ms,
+                        download_slots: self.facts.download_slots,
+                        storage_capacity_bytes: self.facts.storage_capacity,
+                    },
+                }))
+            }
+        }
+    }
 }
 
 impl TelemetryOperation {
@@ -399,6 +343,42 @@ impl TelemetryOperation {
     }
 }
 
+/// Reads this node's placement subject record.
+#[derive(Debug, PartialEq)]
+struct SubjectRecordOperation;
+
+impl Operation for SubjectRecordOperation {
+    type Output = Option<NodeSubjectRecord>;
+    type Error = InfoFlowError;
+
+    fn first(&mut self) -> Result<Next<Self::Output>, InfoFlowError> {
+        let read = read_row(NODE_SUBJECT_KEYSPACE, NODE_SUBJECT_KEY.to_vec());
+        Ok(Next::Call(read))
+    }
+
+    fn next(&mut self, result: IoResult) -> Result<Next<Self::Output>, InfoFlowError> {
+        let [value] = values::<1>(result)?;
+        let record = value
+            .map(|bytes| NodeSubjectRecord::from_bytes(bytes.as_ref()))
+            .transpose()
+            .map_err(|error| InfoFlowError::Step(error.to_string()))?;
+        Ok(Next::Done(record))
+    }
+}
+
+/// The fields of a stored `MetadataRegistryRecord` up to its placement, in stored order. Strings
+/// stay borrowed and the fields after the placement, such as its holder keys, are never decoded.
+type PlacedRecord<'a> = (
+    RealmId,
+    Ulid,
+    Ulid,
+    &'a str,
+    &'a str,
+    bool,
+    &'a str,
+    PlacementRef,
+);
+
 /// The held document count, or `None` with a warning when it could not be read.
 fn documents_held(result: IoResult) -> Result<Option<u64>, IoError> {
     Ok(match result.child::<u64, IoError>()? {
@@ -410,56 +390,76 @@ fn documents_held(result: IoResult) -> Result<Option<u64>, IoError> {
     })
 }
 
-impl Operation for TelemetryOperation {
-    type Output = Telemetry;
-    type Error = InfoFlowError;
+/// Whether this node may advertise execution targets at all. A User device runs
+/// only its owner's local jobs, so it never offers the realm a target to
+/// dispatch to, whatever compute the owner enabled on the machine.
+pub(in crate::node) fn advertises_executors(config: &RealmConfigDocument, node_id: NodeId) -> bool {
+    node_kind(config, node_id).is_some_and(|kind| kind.is_sync_eligible())
+}
 
-    fn first(&mut self) -> Result<Next<Telemetry>, InfoFlowError> {
-        if self.facts.offers.is_empty() || !advertises_executors(&self.config, self.node_id) {
-            return self.build(None);
-        }
-        Ok(Next::Call(IoCall::child(SubjectRecordOperation)))
+/// This node's advertised execution targets at its placement subject (none without one), with
+/// availability as each backend's static ceilings minus its own local reservations. Ranking only:
+/// exact admission stays the target-side reservation.
+fn advertised_executors(
+    offers: &[ExecutorOffer],
+    record: Option<&NodeSubjectRecord>,
+    held: &[JobReservationRecord],
+    now_ms: u64,
+) -> Result<Vec<ExecutorCapability>, String> {
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    let mut capabilities = (offers.iter())
+        .map(|offer| offer.capability(&record.subject, record.policy_draining))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("failed to build executor advertisements: {error}"))?;
+    for capability in &mut capabilities {
+        let reserved = backend_reserved(held, &capability.backend);
+        capability.availability = Some(availability(&capability.limits, &reserved, now_ms));
     }
+    Ok(capabilities)
+}
 
-    fn next(&mut self, result: IoResult) -> Result<Next<Telemetry>, InfoFlowError> {
-        match self.step {
-            TelemetryStep::Subject => {
-                let record = child_answer::<Option<NodeSubjectRecord>, InfoFlowError>(result)?;
-                self.build(record.as_ref())
-            }
-            TelemetryStep::Record(index) => {
-                let record = child_answer::<BackendConfigRecord, BackendRecordError>(result)?;
-                let executors = self.built.as_mut().map(|(executors, _)| executors);
-                if let Some(capability) = executors.and_then(|executors| executors.get_mut(index)) {
-                    capability.config_generation = record.config_generation;
-                }
-                self.record_next(index + 1)
-            }
-            TelemetryStep::Counters => {
-                let counters: UsageCounters = child_answer::<_, LoadCountersError>(result)?;
-                self.storage_bytes_used = counters.stored_bytes;
-                self.step = TelemetryStep::Documents;
-                let held = held_placement_set(&self.config, self.node_id);
-                Ok(Next::Call(IoCall::child(HeldDocumentsOperation::new(held))))
-            }
-            TelemetryStep::Documents => {
-                let documents_held = documents_held(result)?;
-                let (executors, labels) = self.built.take().ok_or(IoError::Unfinished)?;
-                Ok(Next::Done(Telemetry {
-                    executors,
-                    labels,
-                    utilization: NodeUtilization {
-                        storage_bytes_used: self.storage_bytes_used,
-                        documents_held,
-                        load_permille: self.facts.load_permille,
-                        heartbeat_at_ms: self.now_ms,
-                        download_slots: self.facts.download_slots,
-                        storage_capacity_bytes: self.facts.storage_capacity,
-                    },
-                }))
-            }
+fn placement_labels(
+    config: &RealmConfigDocument,
+    node_id: NodeId,
+) -> Result<BTreeMap<String, String>, String> {
+    build_view(config)
+        .nodes
+        .into_iter()
+        .find(|node| node.node_id == node_id)
+        .map(|node| node.labels)
+        .ok_or_else(|| format!("node {node_id} is missing from the realm placement view"))
+}
+
+/// The `(strategy, shard)` buckets `node_id` holds across every strategy. A
+/// document counts as held when its recorded placement bucket is in this set,
+/// so everywhere-replicated registry rows are not each counted as local.
+pub(in crate::node) fn held_placement_set(
+    config: &RealmConfigDocument,
+    node_id: NodeId,
+) -> HashSet<(Ulid, u32)> {
+    let mut held = HashSet::new();
+    for strategy in &config.strategies {
+        for shard in held_buckets(config, strategy, node_id) {
+            held.insert((strategy.strategy_id, shard));
         }
     }
+    held
+}
+
+/// The placement of a stored registry record.
+fn placement_of(bytes: &[u8]) -> Result<PlacementRef, IoError> {
+    let placed: PlacedRecord<'_> =
+        postcard::from_bytes(bytes).map_err(|error| IoError::Codec(error.to_string()))?;
+    Ok(placed.7)
+}
+
+/// The successful answer of a typed child; its error keeps only its message.
+pub(in crate::node) fn child_answer<T: 'static, E: Display + 'static>(
+    result: IoResult,
+) -> Result<T, InfoFlowError> {
+    (result.child::<T, E>()?).map_err(|error| InfoFlowError::Step(error.to_string()))
 }
 
 #[cfg(test)]
