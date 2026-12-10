@@ -20,6 +20,8 @@ use crate::onboarding::create_secret::{
 };
 use crate::onboarding::secret_state::{resolve_secret_state, secret_state_entry};
 
+type ReserveTurn = Result<Next<OnboardingSecretRecord>, ReserveSecretError>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReserveSecretInput {
     pub enrollment_id: Ulid,
@@ -28,25 +30,6 @@ pub struct ReserveSecretInput {
     pub now: u64,
     pub reservation_expires_at: u64,
     pub finalizing: bool,
-}
-
-/// What the reservation transaction waits for.
-#[derive(Clone, Debug, PartialEq)]
-enum Stage {
-    Records,
-    Config { owner: UserId },
-    Count(SlotCount),
-    Write,
-}
-
-/// Reserves the secret for one node in one write transaction, re-checking the owner's device
-/// cap for a device secret.
-#[derive(Debug, PartialEq)]
-pub struct ReserveSecretOperation {
-    input: ReserveSecretInput,
-    stage: Stage,
-    record: Option<OnboardingSecretRecord>,
-    pages: PrefixPages,
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -90,7 +73,60 @@ impl From<IoError> for ReserveSecretError {
     }
 }
 
-type ReserveTurn = Result<Next<OnboardingSecretRecord>, ReserveSecretError>;
+/// Reserves the secret for one node in one write transaction, re-checking the owner's device
+/// cap for a device secret.
+#[derive(Debug, PartialEq)]
+pub struct ReserveSecretOperation {
+    input: ReserveSecretInput,
+    stage: Stage,
+    record: Option<OnboardingSecretRecord>,
+    pages: PrefixPages,
+}
+
+/// What the reservation transaction waits for.
+#[derive(Clone, Debug, PartialEq)]
+enum Stage {
+    Records,
+    Config { owner: UserId },
+    Count(SlotCount),
+    Write,
+}
+
+impl Operation for ReserveSecretOperation {
+    type Output = OnboardingSecretRecord;
+    type Error = ReserveSecretError;
+
+    fn transaction(&self) -> TransactionMode {
+        TransactionMode::Write
+    }
+
+    fn first(&mut self) -> ReserveTurn {
+        Ok(Next::Call(crate::onboarding::secret_reads(
+            self.input.enrollment_id,
+        )))
+    }
+
+    fn next(&mut self, result: IoResult) -> ReserveTurn {
+        match self.stage.clone() {
+            Stage::Records => {
+                let [record, state] = values::<2>(result)?;
+                self.handle_records(record, state)
+            }
+            Stage::Config { owner } => {
+                let [value] = values::<1>(result)?;
+                self.handle_config(owner, value)
+            }
+            Stage::Count(_) => self.handle_page(result),
+            Stage::Write => {
+                result.done()?;
+                self.record
+                    .take()
+                    .map(Next::Done)
+                    .ok_or(ReserveSecretError::NotFinished)
+            }
+        }
+    }
+}
 
 impl ReserveSecretOperation {
     pub fn new(input: ReserveSecretInput) -> Self {
@@ -253,42 +289,6 @@ impl ReserveSecretOperation {
             Counted::Call(call) => Ok(Next::Call(call)),
             Counted::Done => self.reserve_write(),
             Counted::Exceeded(limit) => Err(ReserveSecretError::DeviceCapExceeded { limit }),
-        }
-    }
-}
-
-impl Operation for ReserveSecretOperation {
-    type Output = OnboardingSecretRecord;
-    type Error = ReserveSecretError;
-
-    fn transaction(&self) -> TransactionMode {
-        TransactionMode::Write
-    }
-
-    fn first(&mut self) -> ReserveTurn {
-        Ok(Next::Call(crate::onboarding::secret_reads(
-            self.input.enrollment_id,
-        )))
-    }
-
-    fn next(&mut self, result: IoResult) -> ReserveTurn {
-        match self.stage.clone() {
-            Stage::Records => {
-                let [record, state] = values::<2>(result)?;
-                self.handle_records(record, state)
-            }
-            Stage::Config { owner } => {
-                let [value] = values::<1>(result)?;
-                self.handle_config(owner, value)
-            }
-            Stage::Count(_) => self.handle_page(result),
-            Stage::Write => {
-                result.done()?;
-                self.record
-                    .take()
-                    .map(Next::Done)
-                    .ok_or(ReserveSecretError::NotFinished)
-            }
         }
     }
 }
