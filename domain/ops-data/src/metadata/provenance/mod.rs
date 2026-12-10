@@ -7,6 +7,9 @@
 // caller may not read is named by its global id or the digest that referred to it. The working
 // state is kept on disk, so an export holds no more in memory than the record it reads.
 
+pub mod export;
+pub mod workspace;
+
 use std::collections::BTreeMap;
 
 use self::workspace::Workspace;
@@ -684,9 +687,6 @@ fn inputs(run_crate: &Value) -> Vec<(String, Option<String>)> {
     }
     found
 }
-
-pub mod export;
-pub mod workspace;
 
 #[cfg(test)]
 mod tests;
