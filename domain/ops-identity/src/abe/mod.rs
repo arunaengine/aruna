@@ -103,27 +103,6 @@ impl From<IoError> for KeyError {
     }
 }
 type KeyTurn = Result<Next<KeyResult>, KeyError>;
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum State {
-    Bucket,
-    Settings,
-    Snapshot,
-    Unlock,
-    Keys,
-    Credential,
-    Records,
-    Existing,
-    Reuse,
-    Issue,
-    Count,
-    Holders,
-    HolderWrite,
-    Cleanup,
-    Write,
-    Heads,
-    Writes,
-    Envelopes,
-}
 #[derive(Debug, PartialEq)]
 pub struct KeyOperation {
     deletes: Vec<(&'static str, Key)>,
@@ -162,6 +141,119 @@ pub struct KeyOperation {
     managed: bool,
     result: Option<KeyResult>,
     ids: IdMint,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Bucket,
+    Settings,
+    Snapshot,
+    Unlock,
+    Keys,
+    Credential,
+    Records,
+    Existing,
+    Reuse,
+    Issue,
+    Count,
+    Holders,
+    HolderWrite,
+    Cleanup,
+    Write,
+    Heads,
+    Writes,
+    Envelopes,
+}
+impl Operation for KeyOperation {
+    type Output = KeyResult;
+    type Error = KeyError;
+    fn seed(&mut self, entropy: u128) {
+        self.ids = IdMint::new(entropy);
+    }
+    /// Listings read one snapshot and write nothing; their stale rows go in a later sweep.
+    fn transaction(&self) -> TransactionMode {
+        match (&self.action, self.sweep) {
+            (KeyAction::Open(_) | KeyAction::Grants(_), false) => TransactionMode::ReadSnapshot,
+            _ => TransactionMode::Write,
+        }
+    }
+    fn first(&mut self) -> KeyTurn {
+        if self.auth.user_id.is_nil() {
+            return self.fail(KeyError::Denied);
+        }
+        self.state = State::Bucket;
+        self.read(S3_BUCKET_KEYSPACE, self.bucket.as_bytes().to_vec())
+    }
+    fn next(&mut self, result: IoResult) -> KeyTurn {
+        match self.state {
+            State::Bucket => {
+                let [value] = values::<1>(result)?;
+                // Only an absent bucket is `Missing`; one that does not decode fails.
+                let Some(value) = value else {
+                    return self.fail(KeyError::Missing);
+                };
+                let Ok(info) = BucketInfo::from_bytes(&value) else {
+                    return self.fail(AbeError::Context);
+                };
+                self.info = Some(info);
+                self.state = State::Settings;
+                self.read(BUCKET_ENCRYPTION_KEYSPACE, self.bucket.as_bytes().to_vec())
+            }
+            State::Settings => {
+                let [value] = values::<1>(result)?;
+                self.settings_read(value)
+            }
+            State::Snapshot => {
+                self.snapshot_read(result.values()?)?;
+                if matches!(self.action, KeyAction::Open(_)) {
+                    return self.records();
+                }
+                match self.action {
+                    KeyAction::Epoch { instant } => return self.raise(instant),
+                    KeyAction::Rekey => return self.raise(false),
+                    _ => {}
+                }
+                if self.snapshot.as_ref().is_some_and(|s| s.due) {
+                    return self.due_check();
+                }
+                self.prepare()
+            }
+            State::Unlock => {
+                let Ok(BlobEvent::KeyStatus { generations }) = (result.event()?).into_blob() else {
+                    return self.fail(AbeError::Context);
+                };
+                let key = self.snapshot.as_ref().map(|s| s.parameters.key);
+                if generations.iter().any(|g| g.active && Some(g.key) == key) {
+                    return self.raise_first();
+                }
+                self.prepare()
+            }
+            State::Keys => self.keys_read(result),
+            State::Credential => {
+                let [value] = values::<1>(result)?;
+                self.credential_read(value)
+            }
+            State::Records => self.records_read(result),
+            State::Existing => {
+                let [value] = values::<1>(result)?;
+                self.existing_read(value)
+            }
+            State::Reuse => self.reuse_read(result.page()?.0),
+            State::Count => self.count_read(result.page()?.0),
+            State::Holders => self.holders_read(result.page()?),
+            State::HolderWrite => {
+                result.done()?;
+                self.holders_written()
+            }
+            State::Issue => self.issue_read(result.event()?),
+            State::Cleanup | State::Write => {
+                result.done()?;
+                self.flush()
+            }
+            State::Heads => self.heads_read(outside_answer(result)?.page()?.0),
+            State::Writes => self.writes_read(outside_answer(result)?.values()?),
+            State::Envelopes => self.envelopes_read(outside_answer(result)?.values()?),
+        }
+    }
 }
 impl KeyOperation {
     pub fn new(
@@ -456,98 +548,6 @@ impl KeyOperation {
             }
             Ok(BlobEvent::Error(BlobError::Abe(error))) => self.fail(error),
             _ => self.fail(AbeError::Context),
-        }
-    }
-}
-impl Operation for KeyOperation {
-    type Output = KeyResult;
-    type Error = KeyError;
-    fn seed(&mut self, entropy: u128) {
-        self.ids = IdMint::new(entropy);
-    }
-    /// Listings read one snapshot and write nothing; their stale rows go in a later sweep.
-    fn transaction(&self) -> TransactionMode {
-        match (&self.action, self.sweep) {
-            (KeyAction::Open(_) | KeyAction::Grants(_), false) => TransactionMode::ReadSnapshot,
-            _ => TransactionMode::Write,
-        }
-    }
-    fn first(&mut self) -> KeyTurn {
-        if self.auth.user_id.is_nil() {
-            return self.fail(KeyError::Denied);
-        }
-        self.state = State::Bucket;
-        self.read(S3_BUCKET_KEYSPACE, self.bucket.as_bytes().to_vec())
-    }
-    fn next(&mut self, result: IoResult) -> KeyTurn {
-        match self.state {
-            State::Bucket => {
-                let [value] = values::<1>(result)?;
-                // Only an absent bucket is `Missing`; one that does not decode fails.
-                let Some(value) = value else {
-                    return self.fail(KeyError::Missing);
-                };
-                let Ok(info) = BucketInfo::from_bytes(&value) else {
-                    return self.fail(AbeError::Context);
-                };
-                self.info = Some(info);
-                self.state = State::Settings;
-                self.read(BUCKET_ENCRYPTION_KEYSPACE, self.bucket.as_bytes().to_vec())
-            }
-            State::Settings => {
-                let [value] = values::<1>(result)?;
-                self.settings_read(value)
-            }
-            State::Snapshot => {
-                self.snapshot_read(result.values()?)?;
-                if matches!(self.action, KeyAction::Open(_)) {
-                    return self.records();
-                }
-                match self.action {
-                    KeyAction::Epoch { instant } => return self.raise(instant),
-                    KeyAction::Rekey => return self.raise(false),
-                    _ => {}
-                }
-                if self.snapshot.as_ref().is_some_and(|s| s.due) {
-                    return self.due_check();
-                }
-                self.prepare()
-            }
-            State::Unlock => {
-                let Ok(BlobEvent::KeyStatus { generations }) = (result.event()?).into_blob() else {
-                    return self.fail(AbeError::Context);
-                };
-                let key = self.snapshot.as_ref().map(|s| s.parameters.key);
-                if generations.iter().any(|g| g.active && Some(g.key) == key) {
-                    return self.raise_first();
-                }
-                self.prepare()
-            }
-            State::Keys => self.keys_read(result),
-            State::Credential => {
-                let [value] = values::<1>(result)?;
-                self.credential_read(value)
-            }
-            State::Records => self.records_read(result),
-            State::Existing => {
-                let [value] = values::<1>(result)?;
-                self.existing_read(value)
-            }
-            State::Reuse => self.reuse_read(result.page()?.0),
-            State::Count => self.count_read(result.page()?.0),
-            State::Holders => self.holders_read(result.page()?),
-            State::HolderWrite => {
-                result.done()?;
-                self.holders_written()
-            }
-            State::Issue => self.issue_read(result.event()?),
-            State::Cleanup | State::Write => {
-                result.done()?;
-                self.flush()
-            }
-            State::Heads => self.heads_read(outside_answer(result)?.page()?.0),
-            State::Writes => self.writes_read(outside_answer(result)?.values()?),
-            State::Envelopes => self.envelopes_read(outside_answer(result)?.values()?),
         }
     }
 }
