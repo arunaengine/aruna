@@ -162,112 +162,6 @@ impl Operation for InstallInfoOperation {
     }
 }
 
-#[cfg(test)]
-mod info_tests {
-    use crate::structs::storage::node_info::{NodeUrls, NodeUtilization};
-
-    use super::*;
-
-    fn node(seed: u8) -> NodeId {
-        iroh::SecretKey::from_bytes(&[seed; 32]).public()
-    }
-
-    fn document(node_id: NodeId) -> NodeInfoDocument {
-        NodeInfoDocument {
-            node_id,
-            executors: Vec::new(),
-            labels: Default::default(),
-            urls: NodeUrls {
-                api: None,
-                s3: None,
-            },
-            utilization: NodeUtilization {
-                storage_bytes_used: 0,
-                documents_held: None,
-                load_permille: None,
-                heartbeat_at_ms: 0,
-                download_slots: None,
-                storage_capacity_bytes: None,
-            },
-            updated_at_ms: 0,
-            epoch: Default::default(),
-            compute_draining: false,
-            leaving: false,
-            demand: Default::default(),
-            reservation: Default::default(),
-        }
-    }
-
-    fn reads(node_ids: &[NodeId]) -> Next<BTreeMap<NodeId, NodeInfoDocument>> {
-        Next::Call(IoCall::Read(info_reads(node_ids.iter().copied())))
-    }
-
-    fn row(document: &NodeInfoDocument) -> Option<Value> {
-        Some(Value::from(postcard::to_allocvec(document).unwrap()))
-    }
-
-    fn garbled() -> Option<Value> {
-        Some(Value::from(vec![0xff; 3]))
-    }
-
-    #[test]
-    fn keeps_existing_documents() {
-        let mut operation = ReadInfoOperation::new(vec![node(1), node(2)]);
-        assert_eq!(operation.first(), Ok(reads(&[node(1), node(2)])));
-        let answer = IoResult::Values(vec![None, row(&document(node(2)))]);
-        let documents = BTreeMap::from([(node(2), document(node(2)))]);
-        assert_eq!(operation.next(answer), Ok(Next::Done(documents)));
-        let mut empty = ReadInfoOperation::new(Vec::new());
-        assert_eq!(empty.first(), Ok(Next::Call(IoCall::Read(Vec::new()))));
-        let done = empty.next(IoResult::Values(Vec::new()));
-        assert_eq!(done, Ok(Next::Done(BTreeMap::new())));
-    }
-
-    #[test]
-    fn refuses_bad_answers() {
-        let mut garbled_row = ReadInfoOperation::new(vec![node(1)]);
-        let answer = garbled_row.next(IoResult::Values(vec![garbled()]));
-        assert!(matches!(answer, Err(NodeInfoError::Decode(_))));
-        let mut wrong = ReadInfoOperation::new(vec![node(1)]);
-        assert!(matches!(
-            wrong.next(IoResult::Done),
-            Err(NodeInfoError::Io(_))
-        ));
-    }
-
-    #[test]
-    fn install_writes_changes() {
-        let (same, changed) = (document(node(1)), document(node(2)));
-        let mut stale = changed.clone();
-        stale.updated_at_ms = 7;
-        let mut operation = InstallInfoOperation::new(vec![same.clone(), changed.clone()]);
-        let first = operation.first().unwrap();
-        assert_eq!(
-            first,
-            Next::Call(IoCall::Read(info_reads([node(1), node(2)].into_iter())))
-        );
-        let write = vec![(
-            NODE_INFO_KEYSPACE,
-            Key::from(node_info_key(node(2))),
-            Value::from(changed.to_bytes().unwrap()),
-        )];
-        let answer = IoResult::Values(vec![row(&same), row(&stale)]);
-        assert_eq!(operation.next(answer), Ok(Next::Call(IoCall::Write(write))));
-        assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
-        // Stored rows that match write nothing; an unreadable row stops the install.
-        let mut unchanged = InstallInfoOperation::new(vec![same.clone()]);
-        let answer = unchanged.next(IoResult::Values(vec![row(&same)]));
-        assert_eq!(answer, Ok(Next::Call(IoCall::Write(Vec::new()))));
-        let mut stopped = InstallInfoOperation::new(vec![same]);
-        let answer = stopped.next(IoResult::Values(vec![garbled()]));
-        assert!(matches!(answer, Err(NodeInfoError::Decode(_))));
-        assert!(matches!(
-            stopped.next(IoResult::Woke),
-            Err(NodeInfoError::Io(_))
-        ));
-    }
-}
-
 /// The single durable departure-report row of this node.
 pub const DEPARTURE_KEY: &[u8] = b"departure";
 /// The operator's own compute drain, kept apart from an observed departure so
@@ -398,6 +292,112 @@ impl Operation for SetDrainOperation {
             false => IoCall::Delete(vec![drain_row()]),
         };
         Ok(Next::Call(call))
+    }
+}
+
+#[cfg(test)]
+mod info_tests {
+    use crate::structs::storage::node_info::{NodeUrls, NodeUtilization};
+
+    use super::*;
+
+    fn node(seed: u8) -> NodeId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    fn document(node_id: NodeId) -> NodeInfoDocument {
+        NodeInfoDocument {
+            node_id,
+            executors: Vec::new(),
+            labels: Default::default(),
+            urls: NodeUrls {
+                api: None,
+                s3: None,
+            },
+            utilization: NodeUtilization {
+                storage_bytes_used: 0,
+                documents_held: None,
+                load_permille: None,
+                heartbeat_at_ms: 0,
+                download_slots: None,
+                storage_capacity_bytes: None,
+            },
+            updated_at_ms: 0,
+            epoch: Default::default(),
+            compute_draining: false,
+            leaving: false,
+            demand: Default::default(),
+            reservation: Default::default(),
+        }
+    }
+
+    fn reads(node_ids: &[NodeId]) -> Next<BTreeMap<NodeId, NodeInfoDocument>> {
+        Next::Call(IoCall::Read(info_reads(node_ids.iter().copied())))
+    }
+
+    fn row(document: &NodeInfoDocument) -> Option<Value> {
+        Some(Value::from(postcard::to_allocvec(document).unwrap()))
+    }
+
+    fn garbled() -> Option<Value> {
+        Some(Value::from(vec![0xff; 3]))
+    }
+
+    #[test]
+    fn keeps_existing_documents() {
+        let mut operation = ReadInfoOperation::new(vec![node(1), node(2)]);
+        assert_eq!(operation.first(), Ok(reads(&[node(1), node(2)])));
+        let answer = IoResult::Values(vec![None, row(&document(node(2)))]);
+        let documents = BTreeMap::from([(node(2), document(node(2)))]);
+        assert_eq!(operation.next(answer), Ok(Next::Done(documents)));
+        let mut empty = ReadInfoOperation::new(Vec::new());
+        assert_eq!(empty.first(), Ok(Next::Call(IoCall::Read(Vec::new()))));
+        let done = empty.next(IoResult::Values(Vec::new()));
+        assert_eq!(done, Ok(Next::Done(BTreeMap::new())));
+    }
+
+    #[test]
+    fn refuses_bad_answers() {
+        let mut garbled_row = ReadInfoOperation::new(vec![node(1)]);
+        let answer = garbled_row.next(IoResult::Values(vec![garbled()]));
+        assert!(matches!(answer, Err(NodeInfoError::Decode(_))));
+        let mut wrong = ReadInfoOperation::new(vec![node(1)]);
+        assert!(matches!(
+            wrong.next(IoResult::Done),
+            Err(NodeInfoError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn install_writes_changes() {
+        let (same, changed) = (document(node(1)), document(node(2)));
+        let mut stale = changed.clone();
+        stale.updated_at_ms = 7;
+        let mut operation = InstallInfoOperation::new(vec![same.clone(), changed.clone()]);
+        let first = operation.first().unwrap();
+        assert_eq!(
+            first,
+            Next::Call(IoCall::Read(info_reads([node(1), node(2)].into_iter())))
+        );
+        let write = vec![(
+            NODE_INFO_KEYSPACE,
+            Key::from(node_info_key(node(2))),
+            Value::from(changed.to_bytes().unwrap()),
+        )];
+        let answer = IoResult::Values(vec![row(&same), row(&stale)]);
+        assert_eq!(operation.next(answer), Ok(Next::Call(IoCall::Write(write))));
+        assert_eq!(operation.next(IoResult::Done), Ok(Next::Done(())));
+        // Stored rows that match write nothing; an unreadable row stops the install.
+        let mut unchanged = InstallInfoOperation::new(vec![same.clone()]);
+        let answer = unchanged.next(IoResult::Values(vec![row(&same)]));
+        assert_eq!(answer, Ok(Next::Call(IoCall::Write(Vec::new()))));
+        let mut stopped = InstallInfoOperation::new(vec![same]);
+        let answer = stopped.next(IoResult::Values(vec![garbled()]));
+        assert!(matches!(answer, Err(NodeInfoError::Decode(_))));
+        assert!(matches!(
+            stopped.next(IoResult::Woke),
+            Err(NodeInfoError::Io(_))
+        ));
     }
 }
 
