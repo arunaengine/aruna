@@ -45,6 +45,10 @@ use crate::server::state::ServerState;
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 
+/// Seconds a caller waits before starting a run again after the queue was full; runs leave the
+/// queue as they finish or are resolved.
+const QUEUE_RETRY_SECS: u32 = 60;
+
 pub fn router() -> OpenApiRouter<Arc<ServerState>> {
     OpenApiRouter::new()
         .routes(routes!(start, list))
@@ -173,262 +177,32 @@ pub struct RunPage {
     pub next: Option<String>,
 }
 
-fn view(run: PluginRun) -> RunView {
-    let delivery_id = match &run.trigger {
-        RunTrigger::Webhook(hook) => hook.delivery_id.clone(),
-        _ => None,
-    };
-    let (trigger, started_by, input, occurrence_ms, event) = match run.trigger {
-        RunTrigger::Manual { by, input } => {
-            ("manual", Some(by.to_string()), Some(input), None, None)
-        }
-        RunTrigger::Timer { occurrence_ms } => ("timer", None, None, Some(occurrence_ms), None),
-        RunTrigger::Event(event) => {
-            let event = RunEvent {
-                kind: event.kind.name().into(),
-                path: event.path,
-                resource: event.resource,
-                revision: event.revision,
-                source: event.source,
-                actor: event.actor.map(|actor| actor.to_string()),
-            };
-            ("event", None, None, None, Some(event))
-        }
-        RunTrigger::Webhook(_) => ("webhook", None, None, None, None),
-    };
-    RunView {
-        id: run.run_id.to_string(),
-        install: run.install_id.to_string(),
-        state: run.state.as_str().to_string(),
-        handler: run.handler,
-        trigger: trigger.to_string(),
-        started_by,
-        input,
-        occurrence_ms,
-        event,
-        delivery_id,
-        revision: run.revision,
-        attempts: run.attempts,
-        due_ms: run.due_ms,
-        created_ms: run.created_ms,
-        finished_ms: run.finished_ms,
-        message: run.message,
-        output: run.output,
-        log: (run.log.into_iter())
-            .map(|line| RunLogLine {
-                at_ms: line.at_ms,
-                level: line.level,
-                message: line.message,
-            })
-            .collect(),
-    }
+/// Undelivered events of one kind and reason, summed over the nodes that counted them.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct GapView {
+    /// `dataset_created`, `dataset_updated` or `data_uploaded`.
+    pub kind: String,
+    /// `full`, `pruned`, `expired`, `waited` or `late`.
+    pub reason: String,
+    pub count: u64,
+    /// Whether a range of events of unknown size was lost as well; `count` is a lower bound.
+    pub unknown: bool,
+    /// Origin times of the earliest and the latest event counted.
+    pub earliest_ms: u64,
+    pub latest_ms: u64,
 }
 
-/// One run call as it arrived, so it can be relayed to the receiver unchanged.
-struct Call {
-    method: Method,
-    uri: axum::http::Uri,
-    headers: HeaderMap,
-    body: Bytes,
-}
-
-/// The install a run call is about, after the caller proved admin of its group.
-struct Served {
-    auth: AuthContext,
-    install_id: Ulid,
-    /// `None` once the install was removed; its runs stay on the node that ran them.
-    install: Option<PluginInstall>,
-}
-
-/// Authorizes the caller as admin of the install's group, then answers 503 while the receiver
-/// is lost, relays to the receiver, or serves here. The runs of a removed install stay
-/// readable and resolvable on the node that ran them.
-async fn serve(
-    state: &Arc<ServerState>,
-    auth: AuthContext,
-    id: &str,
-    run: Option<&str>,
-    call: Call,
-) -> Result<Served, Response> {
-    let failed = IntoResponse::into_response;
-    let install_id = parse_id(id).map_err(failed)?;
-    let config = read_config(&state.get_ctx(), state.get_realm_id()).await;
-    let config = config.map_err(|error| {
-        ServerError::ServiceUnavailableReason(error.to_string()).into_response()
-    })?;
-    let Some(install) = (config.installs.iter())
-        .find(|install| install.install_id == install_id)
-        .cloned()
-    else {
-        let group_id = kept_group(state, install_id, run).await?;
-        ensure_admin(state, &auth, group_id).await?;
-        return Ok(Served {
-            auth,
-            install_id,
-            install: None,
-        });
-    };
-    ensure_admin(state, &auth, install.group_id).await?;
-    if let Some(reason) = lost_reason(&config, install.receiver) {
-        return Err(lost(install.receiver, reason));
-    }
-    if install.receiver != state.get_node_id() {
-        let relayed = relay_to_node(
-            state,
-            install.receiver,
-            call.method,
-            &call.uri,
-            &call.headers,
-            call.body,
-        );
-        return Err(relayed.await);
-    }
-    Ok(Served {
-        auth,
-        install_id,
-        install: Some(install),
-    })
-}
-
-/// The group of a removed install whose runs this node keeps, from the named run or any.
-async fn kept_group(
-    state: &ServerState,
-    install_id: Ulid,
-    run: Option<&str>,
-) -> Result<GroupId, Response> {
-    let ctx = state.get_ctx();
-    let kept = match run.map(parse_id) {
-        Some(Ok(run_id)) => drive(read_run(install_id, run_id), &ctx).await.ok(),
-        Some(Err(error)) => return Err(error.into_response()),
-        None => (drive(list_runs(install_id, None, 1), &ctx).await.ok())
-            .and_then(|(runs, _)| runs.into_iter().next()),
-    };
-    kept.map(|run| run.group_id)
-        .ok_or_else(|| ServerError::NotFound.into_response())
-}
-
-async fn ensure_admin(
-    state: &ServerState,
-    auth: &AuthContext,
-    group_id: GroupId,
-) -> Result<(), Response> {
-    let path = group_admin_path(state.get_realm_id(), group_id);
-    (ensure_permission(state, auth, path, Permission::WRITE).await)
-        .map_err(IntoResponse::into_response)
-}
-
-fn lost(receiver: NodeId, reason: &str) -> Response {
-    let message = format!("the install is blocked: {reason} (node {receiver})");
-    ServerError::ServiceUnavailableReason(message).into_response()
-}
-
-fn run_error(error: RunError) -> Response {
-    match error {
-        RunError::NotFound => ServerError::NotFound.into_response(),
-        RunError::NotWaiting(_) | RunError::NotRetried(_) | RunError::NotHeld => {
-            ServerError::Conflict(error.to_string()).into_response()
-        }
-        RunError::Full(_) => {
-            let full = StatusCode::TOO_MANY_REQUESTS;
-            let mut refused =
-                ServerError::Refused(full, "runs_queued", error.to_string()).into_response();
-            let wait = HeaderValue::from(QUEUE_RETRY_SECS);
-            refused.headers_mut().insert(header::RETRY_AFTER, wait);
-            refused
-        }
-        RunError::Store(_) => {
-            ServerError::ServiceUnavailableReason(error.to_string()).into_response()
-        }
-    }
-}
-
-/// A run just queued by hand.
-fn queued_example() -> Value {
-    let mut run = run_example(false);
-    run["state"] = json!("queued");
-    run["attempts"] = json!(0);
-    run["finished_ms"] = Value::Null;
-    run["output"] = Value::Null;
-    run
-}
-
-/// A run a person resolved after it needed attention.
-fn resolved_example() -> Value {
-    let mut run = run_example(false);
-    run["message"] = json!("01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm resolved it as done");
-    run["output"] = Value::Null;
-    run
-}
-
-/// Seconds a caller waits before starting a run again after the queue was full; runs leave the
-/// queue as they finish or are resolved.
-const QUEUE_RETRY_SECS: u32 = 60;
-
-/// A run a completed sync job started.
-fn sync_example() -> Value {
-    let mut run = run_example(false);
-    let event = json!({
-        "kind": "sync_completed",
-        "path": "/realm/g/01JBX7Y3S5M3Q8Y1V9K2T4R6P2/data/ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6/raw/runs/",
-        "resource": "01JBX7Y3S5M3Q8Y1V9K2T4R6P6",
-        "revision": "01JBX7Y3S5M3Q8Y1V9K2T4R6P7",
-        "source": "sync_completed/ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6/01JBX7Y3S5M3Q8Y1V9K2T4R6P7",
-        "actor": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm"
-    });
-    run["id"] = json!("01JBX7Y3S5M3Q8Y1V9K2T4R6Q2");
-    run["handler"] = json!("on_synced");
-    run["trigger"] = json!("event");
-    (run["started_by"], run["input"], run["event"]) = (Value::Null, Value::Null, event);
-    run
-}
-
-/// One run as the run routes answer it.
-fn run_example(log: bool) -> Value {
-    let log = match log {
-        true => {
-            json!([{"at_ms": 1762700001200u64, "level": "info", "message": "posted the dataset to the catalog"}])
-        }
-        false => json!([]),
-    };
-    json!({
-        "id": "01JBX7Y3S5M3Q8Y1V9K2T4R6Q1",
-        "install": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1",
-        "state": "succeeded",
-        "handler": "manual",
-        "trigger": "manual",
-        "started_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm",
-        "input": "{\"dataset\":\"01JBX7Y3S5M3Q8Y1V9K2T4R6P4\"}",
-        "occurrence_ms": null,
-        "event": null,
-        "delivery_id": null,
-        "revision": 2,
-        "attempts": 1,
-        "due_ms": 1762700000000u64,
-        "created_ms": 1762700000000u64,
-        "finished_ms": 1762700001500u64,
-        "message": null,
-        "output": "c-1",
-        "log": log
-    })
-}
-
-fn start_error(error: StartError) -> Response {
-    let message = error.to_string();
-    match error {
-        StartError::Install(InstallError::NotFound) => ServerError::NotFound.into_response(),
-        StartError::Install(InstallError::Unauthorized) => ServerError::Forbidden.into_response(),
-        StartError::Install(InstallError::State(_)) | StartError::NoTrigger(_) => {
-            ServerError::Conflict(message).into_response()
-        }
-        StartError::Input | StartError::Form(_) => {
-            ServerError::BadRequestReason(message).into_response()
-        }
-        StartError::Lost { receiver, reason } => lost(receiver, reason),
-        StartError::Run(error) => run_error(error),
-        StartError::Install(_) | StartError::Elsewhere(_) => {
-            ServerError::ServiceUnavailableReason(message).into_response()
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DeliveryView {
+    /// Events waiting on the receiver for the install record or the account's writes.
+    pub waiting: usize,
+    /// How long the oldest waiting event has waited, in milliseconds.
+    pub oldest_age_ms: Option<u64>,
+    /// Events that were not delivered and will not run, by kind and reason.
+    pub gaps: Vec<GapView>,
+    /// Why the receiver's last replay started at its earliest kept event. Only the receiver's
+    /// own replay is covered; other nodes do not report theirs.
+    pub note: Option<String>,
 }
 
 #[utoipa::path(
@@ -576,134 +350,6 @@ pub async fn list(
 
 #[utoipa::path(
     get,
-    path = "/plugin-installs/{id}/work",
-    tag = "plugins",
-    summary = "List plugin work",
-    description = r#"Lists the install's native work with its kind, state and job, oldest first.
-
-**Authentication**: realm bearer token of an admin of the install's group.
-
-**Behavior**
-- Native work is a copy, a transfer or a container recipe; the list never shows its arguments
-  or answers.
-- The install's receiver keeps its work and answers; every other node relays the call there.
-- While the receiver is drained, gone or no longer a server, the call answers 503 and names
-  the receiver and the reason.
-- `state` is `queued`, `running` or `error` (an attempt failed and is retried) until the work
-  ends `succeeded`, `failed`, `cancelled` or `unknown` (its effect may have happened).
-- When an install is removed, its unfinished work is cancelled and kept until its job ends."#,
-    params(("id" = String, Path, description = "The install id"), RunListQuery),
-    responses(
-        (status = 200, description = "One page of work", body = WorkPage, example = json!({"work": [work_example()], "next": null})),
-        (status = 400, description = "The limit or cursor is invalid", body = ErrorResponse),
-        (status = 403, description = "Caller is not a group admin", body = ErrorResponse),
-        (status = 404, description = "No install has this id", body = ErrorResponse),
-        (status = 503, description = "The install's receiver is unavailable", body = ErrorResponse)
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn list_work(
-    State(state): State<Arc<ServerState>>,
-    RealmAuth(auth): RealmAuth,
-    Path(id): Path<String>,
-    Query(query): Query<RunListQuery>,
-    OriginalUri(uri): OriginalUri,
-    method: Method,
-    headers: HeaderMap,
-) -> Response {
-    let call = Call {
-        method,
-        uri,
-        headers,
-        body: Bytes::new(),
-    };
-    let install_id = match serve(&state, auth, &id, None, call).await {
-        Ok(served) => served.install_id,
-        Err(response) => return response,
-    };
-    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return ServerError::BadRequestReason("limit is 1 to 1000".into()).into_response();
-    }
-    let after = match query.cursor.as_deref().map(parse_id).transpose() {
-        Ok(after) => after,
-        Err(error) => return error.into_response(),
-    };
-    let ctx = state.get_ctx();
-    let unavailable = |error: String| ServerError::ServiceUnavailableReason(error).into_response();
-    let (rows, next) = match drive(list_work_rows(install_id, after, limit), &ctx).await {
-        Ok(page) => page,
-        Err(error) => return unavailable(error.to_string()),
-    };
-    let mut work = Vec::with_capacity(rows.len());
-    for row in rows {
-        match work_view(&ctx, install_id, row).await {
-            Ok(view) => work.push(view),
-            Err(error) => return unavailable(error),
-        }
-    }
-    let next = next.map(|id| id.to_string());
-    Json(WorkPage { work, next }).into_response()
-}
-
-/// One work as the routes show it: its state from the summary or the job record, and the run
-/// its held end waits for.
-async fn work_view(
-    ctx: &aruna_runner::driver::DriverContext,
-    install_id: Ulid,
-    row: WorkRow,
-) -> Result<WorkView, String> {
-    let record = match (row.job, &row.summary) {
-        (Some(job), None) => crate::job_service::read_job_record(ctx, job).await?,
-        _ => None,
-    };
-    let run = match row.notified {
-        true => None,
-        false => drive(read_run(install_id, row.run_id), ctx).await.ok(),
-    };
-    Ok(WorkView {
-        id: row.work_id.to_string(),
-        kind: work_kind(row.kind).into(),
-        source: row.source.clone(),
-        target: row.target.clone(),
-        state: work_state(&row, record.as_ref()).into(),
-        job: row.job.map(|job| job.to_string()),
-        run: row.run_id.to_string(),
-        cancelled: row.cancel,
-        created_ms: row.created_ms,
-        settled_ms: row.settled_ms,
-        waits_for: waits_for(&row, run.map(|run| run.state)).map(|run| run.to_string()),
-    })
-}
-
-fn work_kind(kind: WorkKind) -> &'static str {
-    match kind {
-        WorkKind::Copy => "copy",
-        WorkKind::Download => "download",
-        WorkKind::Upload => "upload",
-        WorkKind::Recipe => "recipe",
-    }
-}
-
-/// One finished copy as the work route lists it.
-fn work_example() -> Value {
-    json!({
-        "id": "01JBX7Y3S5M3Q8Y1V9K2T4R6W1",
-        "kind": "copy",
-        "source": "/01JBX7Y3S5M3Q8Y1V9K2T4R6R1/g/01JBX7Y3S5M3Q8Y1V9K2T4R6G1/data/b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c/raw/reads.fastq",
-        "target": "/01JBX7Y3S5M3Q8Y1V9K2T4R6R1/g/01JBX7Y3S5M3Q8Y1V9K2T4R6G1/data/b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c/shared/reads.fastq",
-        "state": "succeeded",
-        "job": "01JBX7Y3S5M3Q8Y1V9K2T4R6J1",
-        "run": "01JBX7Y3S5M3Q8Y1V9K2T4R6Q1",
-        "cancelled": false,
-        "created_ms": 1762700000000u64,
-        "settled_ms": 1762700030000u64,
-        "waits_for": null
-    })
-}
-
-#[utoipa::path(
-    get,
     path = "/plugin-installs/{id}/runs/{run}",
     operation_id = "get_plugin_run",
     tag = "plugins",
@@ -840,30 +486,6 @@ pub async fn resolve(
         Ok(run) => Json(view(run)).into_response(),
         Err(error) => run_error(error),
     }
-}
-
-/// The audit row of an admin action on install `install_id`'s run `run_id`.
-async fn run_audit(
-    ctx: &aruna_runner::driver::DriverContext,
-    served: &Served,
-    (run_id, action): (Ulid, AdminAuditAction),
-) -> Result<AdminAuditRecord, Response> {
-    let kept = drive(read_run(served.install_id, run_id), ctx).await;
-    let kept = kept.map_err(run_error)?;
-    let actor = served.auth.user_id;
-    let target = served
-        .install
-        .as_ref()
-        .map_or(actor, |install| install.account);
-    Ok(AdminAuditRecord {
-        group_id: Some(kept.group_id),
-        plugin: Some(PluginAudit {
-            plugin: kept.plugin,
-            version: kept.version,
-            install_id: served.install_id,
-        }),
-        ..AdminAuditRecord::new(Ulid::generate(), action, actor, target)
-    })
 }
 
 #[utoipa::path(
@@ -1003,34 +625,6 @@ pub async fn drop_job(
     }
 }
 
-/// Undelivered events of one kind and reason, summed over the nodes that counted them.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct GapView {
-    /// `dataset_created`, `dataset_updated` or `data_uploaded`.
-    pub kind: String,
-    /// `full`, `pruned`, `expired`, `waited` or `late`.
-    pub reason: String,
-    pub count: u64,
-    /// Whether a range of events of unknown size was lost as well; `count` is a lower bound.
-    pub unknown: bool,
-    /// Origin times of the earliest and the latest event counted.
-    pub earliest_ms: u64,
-    pub latest_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub struct DeliveryView {
-    /// Events waiting on the receiver for the install record or the account's writes.
-    pub waiting: usize,
-    /// How long the oldest waiting event has waited, in milliseconds.
-    pub oldest_age_ms: Option<u64>,
-    /// Events that were not delivered and will not run, by kind and reason.
-    pub gaps: Vec<GapView>,
-    /// Why the receiver's last replay started at its earliest kept event. Only the receiver's
-    /// own replay is covered; other nodes do not report theirs.
-    pub note: Option<String>,
-}
-
 #[utoipa::path(
     get,
     path = "/plugin-installs/{id}/delivery",
@@ -1102,6 +696,412 @@ pub async fn delivery(
         note: delivery.note,
     })
     .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/plugin-installs/{id}/work",
+    tag = "plugins",
+    summary = "List plugin work",
+    description = r#"Lists the install's native work with its kind, state and job, oldest first.
+
+**Authentication**: realm bearer token of an admin of the install's group.
+
+**Behavior**
+- Native work is a copy, a transfer or a container recipe; the list never shows its arguments
+  or answers.
+- The install's receiver keeps its work and answers; every other node relays the call there.
+- While the receiver is drained, gone or no longer a server, the call answers 503 and names
+  the receiver and the reason.
+- `state` is `queued`, `running` or `error` (an attempt failed and is retried) until the work
+  ends `succeeded`, `failed`, `cancelled` or `unknown` (its effect may have happened).
+- When an install is removed, its unfinished work is cancelled and kept until its job ends."#,
+    params(("id" = String, Path, description = "The install id"), RunListQuery),
+    responses(
+        (status = 200, description = "One page of work", body = WorkPage, example = json!({"work": [work_example()], "next": null})),
+        (status = 400, description = "The limit or cursor is invalid", body = ErrorResponse),
+        (status = 403, description = "Caller is not a group admin", body = ErrorResponse),
+        (status = 404, description = "No install has this id", body = ErrorResponse),
+        (status = 503, description = "The install's receiver is unavailable", body = ErrorResponse)
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn list_work(
+    State(state): State<Arc<ServerState>>,
+    RealmAuth(auth): RealmAuth,
+    Path(id): Path<String>,
+    Query(query): Query<RunListQuery>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let call = Call {
+        method,
+        uri,
+        headers,
+        body: Bytes::new(),
+    };
+    let install_id = match serve(&state, auth, &id, None, call).await {
+        Ok(served) => served.install_id,
+        Err(response) => return response,
+    };
+    let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return ServerError::BadRequestReason("limit is 1 to 1000".into()).into_response();
+    }
+    let after = match query.cursor.as_deref().map(parse_id).transpose() {
+        Ok(after) => after,
+        Err(error) => return error.into_response(),
+    };
+    let ctx = state.get_ctx();
+    let unavailable = |error: String| ServerError::ServiceUnavailableReason(error).into_response();
+    let (rows, next) = match drive(list_work_rows(install_id, after, limit), &ctx).await {
+        Ok(page) => page,
+        Err(error) => return unavailable(error.to_string()),
+    };
+    let mut work = Vec::with_capacity(rows.len());
+    for row in rows {
+        match work_view(&ctx, install_id, row).await {
+            Ok(view) => work.push(view),
+            Err(error) => return unavailable(error),
+        }
+    }
+    let next = next.map(|id| id.to_string());
+    Json(WorkPage { work, next }).into_response()
+}
+
+/// One run call as it arrived, so it can be relayed to the receiver unchanged.
+struct Call {
+    method: Method,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+/// The install a run call is about, after the caller proved admin of its group.
+struct Served {
+    auth: AuthContext,
+    install_id: Ulid,
+    /// `None` once the install was removed; its runs stay on the node that ran them.
+    install: Option<PluginInstall>,
+}
+
+/// Authorizes the caller as admin of the install's group, then answers 503 while the receiver
+/// is lost, relays to the receiver, or serves here. The runs of a removed install stay
+/// readable and resolvable on the node that ran them.
+async fn serve(
+    state: &Arc<ServerState>,
+    auth: AuthContext,
+    id: &str,
+    run: Option<&str>,
+    call: Call,
+) -> Result<Served, Response> {
+    let failed = IntoResponse::into_response;
+    let install_id = parse_id(id).map_err(failed)?;
+    let config = read_config(&state.get_ctx(), state.get_realm_id()).await;
+    let config = config.map_err(|error| {
+        ServerError::ServiceUnavailableReason(error.to_string()).into_response()
+    })?;
+    let Some(install) = (config.installs.iter())
+        .find(|install| install.install_id == install_id)
+        .cloned()
+    else {
+        let group_id = kept_group(state, install_id, run).await?;
+        ensure_admin(state, &auth, group_id).await?;
+        return Ok(Served {
+            auth,
+            install_id,
+            install: None,
+        });
+    };
+    ensure_admin(state, &auth, install.group_id).await?;
+    if let Some(reason) = lost_reason(&config, install.receiver) {
+        return Err(lost(install.receiver, reason));
+    }
+    if install.receiver != state.get_node_id() {
+        let relayed = relay_to_node(
+            state,
+            install.receiver,
+            call.method,
+            &call.uri,
+            &call.headers,
+            call.body,
+        );
+        return Err(relayed.await);
+    }
+    Ok(Served {
+        auth,
+        install_id,
+        install: Some(install),
+    })
+}
+
+/// The group of a removed install whose runs this node keeps, from the named run or any.
+async fn kept_group(
+    state: &ServerState,
+    install_id: Ulid,
+    run: Option<&str>,
+) -> Result<GroupId, Response> {
+    let ctx = state.get_ctx();
+    let kept = match run.map(parse_id) {
+        Some(Ok(run_id)) => drive(read_run(install_id, run_id), &ctx).await.ok(),
+        Some(Err(error)) => return Err(error.into_response()),
+        None => (drive(list_runs(install_id, None, 1), &ctx).await.ok())
+            .and_then(|(runs, _)| runs.into_iter().next()),
+    };
+    kept.map(|run| run.group_id)
+        .ok_or_else(|| ServerError::NotFound.into_response())
+}
+
+async fn ensure_admin(
+    state: &ServerState,
+    auth: &AuthContext,
+    group_id: GroupId,
+) -> Result<(), Response> {
+    let path = group_admin_path(state.get_realm_id(), group_id);
+    (ensure_permission(state, auth, path, Permission::WRITE).await)
+        .map_err(IntoResponse::into_response)
+}
+
+fn view(run: PluginRun) -> RunView {
+    let delivery_id = match &run.trigger {
+        RunTrigger::Webhook(hook) => hook.delivery_id.clone(),
+        _ => None,
+    };
+    let (trigger, started_by, input, occurrence_ms, event) = match run.trigger {
+        RunTrigger::Manual { by, input } => {
+            ("manual", Some(by.to_string()), Some(input), None, None)
+        }
+        RunTrigger::Timer { occurrence_ms } => ("timer", None, None, Some(occurrence_ms), None),
+        RunTrigger::Event(event) => {
+            let event = RunEvent {
+                kind: event.kind.name().into(),
+                path: event.path,
+                resource: event.resource,
+                revision: event.revision,
+                source: event.source,
+                actor: event.actor.map(|actor| actor.to_string()),
+            };
+            ("event", None, None, None, Some(event))
+        }
+        RunTrigger::Webhook(_) => ("webhook", None, None, None, None),
+    };
+    RunView {
+        id: run.run_id.to_string(),
+        install: run.install_id.to_string(),
+        state: run.state.as_str().to_string(),
+        handler: run.handler,
+        trigger: trigger.to_string(),
+        started_by,
+        input,
+        occurrence_ms,
+        event,
+        delivery_id,
+        revision: run.revision,
+        attempts: run.attempts,
+        due_ms: run.due_ms,
+        created_ms: run.created_ms,
+        finished_ms: run.finished_ms,
+        message: run.message,
+        output: run.output,
+        log: (run.log.into_iter())
+            .map(|line| RunLogLine {
+                at_ms: line.at_ms,
+                level: line.level,
+                message: line.message,
+            })
+            .collect(),
+    }
+}
+
+fn start_error(error: StartError) -> Response {
+    let message = error.to_string();
+    match error {
+        StartError::Install(InstallError::NotFound) => ServerError::NotFound.into_response(),
+        StartError::Install(InstallError::Unauthorized) => ServerError::Forbidden.into_response(),
+        StartError::Install(InstallError::State(_)) | StartError::NoTrigger(_) => {
+            ServerError::Conflict(message).into_response()
+        }
+        StartError::Input | StartError::Form(_) => {
+            ServerError::BadRequestReason(message).into_response()
+        }
+        StartError::Lost { receiver, reason } => lost(receiver, reason),
+        StartError::Run(error) => run_error(error),
+        StartError::Install(_) | StartError::Elsewhere(_) => {
+            ServerError::ServiceUnavailableReason(message).into_response()
+        }
+    }
+}
+
+fn lost(receiver: NodeId, reason: &str) -> Response {
+    let message = format!("the install is blocked: {reason} (node {receiver})");
+    ServerError::ServiceUnavailableReason(message).into_response()
+}
+
+fn run_error(error: RunError) -> Response {
+    match error {
+        RunError::NotFound => ServerError::NotFound.into_response(),
+        RunError::NotWaiting(_) | RunError::NotRetried(_) | RunError::NotHeld => {
+            ServerError::Conflict(error.to_string()).into_response()
+        }
+        RunError::Full(_) => {
+            let full = StatusCode::TOO_MANY_REQUESTS;
+            let mut refused =
+                ServerError::Refused(full, "runs_queued", error.to_string()).into_response();
+            let wait = HeaderValue::from(QUEUE_RETRY_SECS);
+            refused.headers_mut().insert(header::RETRY_AFTER, wait);
+            refused
+        }
+        RunError::Store(_) => {
+            ServerError::ServiceUnavailableReason(error.to_string()).into_response()
+        }
+    }
+}
+
+/// The audit row of an admin action on install `install_id`'s run `run_id`.
+async fn run_audit(
+    ctx: &aruna_runner::driver::DriverContext,
+    served: &Served,
+    (run_id, action): (Ulid, AdminAuditAction),
+) -> Result<AdminAuditRecord, Response> {
+    let kept = drive(read_run(served.install_id, run_id), ctx).await;
+    let kept = kept.map_err(run_error)?;
+    let actor = served.auth.user_id;
+    let target = served
+        .install
+        .as_ref()
+        .map_or(actor, |install| install.account);
+    Ok(AdminAuditRecord {
+        group_id: Some(kept.group_id),
+        plugin: Some(PluginAudit {
+            plugin: kept.plugin,
+            version: kept.version,
+            install_id: served.install_id,
+        }),
+        ..AdminAuditRecord::new(Ulid::generate(), action, actor, target)
+    })
+}
+
+/// One work as the routes show it: its state from the summary or the job record, and the run
+/// its held end waits for.
+async fn work_view(
+    ctx: &aruna_runner::driver::DriverContext,
+    install_id: Ulid,
+    row: WorkRow,
+) -> Result<WorkView, String> {
+    let record = match (row.job, &row.summary) {
+        (Some(job), None) => crate::job_service::read_job_record(ctx, job).await?,
+        _ => None,
+    };
+    let run = match row.notified {
+        true => None,
+        false => drive(read_run(install_id, row.run_id), ctx).await.ok(),
+    };
+    Ok(WorkView {
+        id: row.work_id.to_string(),
+        kind: work_kind(row.kind).into(),
+        source: row.source.clone(),
+        target: row.target.clone(),
+        state: work_state(&row, record.as_ref()).into(),
+        job: row.job.map(|job| job.to_string()),
+        run: row.run_id.to_string(),
+        cancelled: row.cancel,
+        created_ms: row.created_ms,
+        settled_ms: row.settled_ms,
+        waits_for: waits_for(&row, run.map(|run| run.state)).map(|run| run.to_string()),
+    })
+}
+
+fn work_kind(kind: WorkKind) -> &'static str {
+    match kind {
+        WorkKind::Copy => "copy",
+        WorkKind::Download => "download",
+        WorkKind::Upload => "upload",
+        WorkKind::Recipe => "recipe",
+    }
+}
+
+/// A run just queued by hand.
+fn queued_example() -> Value {
+    let mut run = run_example(false);
+    run["state"] = json!("queued");
+    run["attempts"] = json!(0);
+    run["finished_ms"] = Value::Null;
+    run["output"] = Value::Null;
+    run
+}
+
+/// A run a person resolved after it needed attention.
+fn resolved_example() -> Value {
+    let mut run = run_example(false);
+    run["message"] = json!("01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm resolved it as done");
+    run["output"] = Value::Null;
+    run
+}
+
+/// A run a completed sync job started.
+fn sync_example() -> Value {
+    let mut run = run_example(false);
+    let event = json!({
+        "kind": "sync_completed",
+        "path": "/realm/g/01JBX7Y3S5M3Q8Y1V9K2T4R6P2/data/ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6/raw/runs/",
+        "resource": "01JBX7Y3S5M3Q8Y1V9K2T4R6P6",
+        "revision": "01JBX7Y3S5M3Q8Y1V9K2T4R6P7",
+        "source": "sync_completed/ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6/01JBX7Y3S5M3Q8Y1V9K2T4R6P7",
+        "actor": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm"
+    });
+    run["id"] = json!("01JBX7Y3S5M3Q8Y1V9K2T4R6Q2");
+    run["handler"] = json!("on_synced");
+    run["trigger"] = json!("event");
+    (run["started_by"], run["input"], run["event"]) = (Value::Null, Value::Null, event);
+    run
+}
+
+/// One run as the run routes answer it.
+fn run_example(log: bool) -> Value {
+    let log = match log {
+        true => {
+            json!([{"at_ms": 1762700001200u64, "level": "info", "message": "posted the dataset to the catalog"}])
+        }
+        false => json!([]),
+    };
+    json!({
+        "id": "01JBX7Y3S5M3Q8Y1V9K2T4R6Q1",
+        "install": "01JBX7Y3S5M3Q8Y1V9K2T4R6P1",
+        "state": "succeeded",
+        "handler": "manual",
+        "trigger": "manual",
+        "started_by": "01JBX7Y3S5M3Q8Y1V9K2T4R6P3@realm",
+        "input": "{\"dataset\":\"01JBX7Y3S5M3Q8Y1V9K2T4R6P4\"}",
+        "occurrence_ms": null,
+        "event": null,
+        "delivery_id": null,
+        "revision": 2,
+        "attempts": 1,
+        "due_ms": 1762700000000u64,
+        "created_ms": 1762700000000u64,
+        "finished_ms": 1762700001500u64,
+        "message": null,
+        "output": "c-1",
+        "log": log
+    })
+}
+
+/// One finished copy as the work route lists it.
+fn work_example() -> Value {
+    json!({
+        "id": "01JBX7Y3S5M3Q8Y1V9K2T4R6W1",
+        "kind": "copy",
+        "source": "/01JBX7Y3S5M3Q8Y1V9K2T4R6R1/g/01JBX7Y3S5M3Q8Y1V9K2T4R6G1/data/b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c/raw/reads.fastq",
+        "target": "/01JBX7Y3S5M3Q8Y1V9K2T4R6R1/g/01JBX7Y3S5M3Q8Y1V9K2T4R6G1/data/b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c/shared/reads.fastq",
+        "state": "succeeded",
+        "job": "01JBX7Y3S5M3Q8Y1V9K2T4R6J1",
+        "run": "01JBX7Y3S5M3Q8Y1V9K2T4R6Q1",
+        "cancelled": false,
+        "created_ms": 1762700000000u64,
+        "settled_ms": 1762700030000u64,
+        "waits_for": null
+    })
 }
 
 #[cfg(test)]
